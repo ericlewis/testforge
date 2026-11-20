@@ -170,6 +170,38 @@ class TestTorchModules(unittest.TestCase):
         self.assertLess(float((z_a - z_b_restored).abs().max().item()), 1e-5)
         self.assertEqual(int(z_a.argmax()), int(z_b_restored.argmax()))
 
+    def test_cosine_span_head_pre_head_norm_zero_wd_and_config_roundtrip(self) -> None:
+        from testforge.core.types import DecisionConfig, TYPE_CHOICE
+        from testforge.modeling.heads import CosineSpanHead
+        from testforge.training.losses import audit_zero_wd_names, build_optimizer_param_groups
+
+        cfg = DecisionConfig(head_type="cosine", use_input_norm=True)
+        cfg_rt = DecisionConfig.from_dict(cfg.to_dict())
+        self.assertTrue(cfg_rt.use_input_norm)
+
+        class _TinyModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.backbone = nn.Sequential(nn.Linear(32, 32))
+                self.head = CosineSpanHead(hidden_size=32, width=24, use_input_norm=True)
+
+        m = _TinyModel().eval()
+        self.assertIsNotNone(m.head.q_norm)
+        self.assertIsNotNone(m.head.o_norm)
+        groups = build_optimizer_param_groups(m, encoder_lr=2.5e-5, head_lr=3e-4)
+        self.assertEqual(audit_zero_wd_names(groups), [])
+
+        torch.manual_seed(3)
+        q_vec = torch.randn(1, 32) * 20.0
+        o_vecs = torch.randn(1, 5, 32) * 20.0
+        mask = torch.ones(1, 5, dtype=torch.bool)
+        perm = torch.tensor([3, 1, 4, 0, 2])
+        inv_perm = torch.argsort(perm)
+        z_a = m.head.score_pooled(q_vec, o_vecs, mask, torch.tensor([TYPE_CHOICE]), torch.tensor([5]))[0]
+        z_b = m.head.score_pooled(q_vec, o_vecs[:, perm, :], mask, torch.tensor([TYPE_CHOICE]), torch.tensor([5]))[0][inv_perm]
+        self.assertLess(float((z_a - z_b).abs().max().item()), 1e-5)
+        self.assertEqual(int(z_a.argmax()), int(z_b.argmax()))
+
 
 if __name__ == "__main__":
     unittest.main()

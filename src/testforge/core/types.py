@@ -157,6 +157,7 @@ class DecisionConfig:
     sab_heads: int = 6
     sab_ffn: int = 768
     scalar_mix_stride: int = 1
+    use_input_norm: bool = False
     allow_state_to_single_q: bool = False
     compact_option_render: bool = True
     max_seq_len: int = 4096

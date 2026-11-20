@@ -617,6 +617,8 @@ if _HAS_TORCH:
             sequence="tree",
             head_type=args.head,
             head_width=args.head_width,
+            scalar_mix_stride=args.scalar_mix_stride,
+            use_input_norm=args.pre_head_norm,
             allow_state_to_single_q=False,
             max_seq_len=args.max_seq_len,
             pad_multiple=64,
@@ -719,6 +721,8 @@ if _HAS_TORCH:
         tokens_seen = 0
         running_loss = 0.0
         running_micro = 0
+        running_grad_norm = 0.0
+        running_opt_steps = 0
 
         _emit({"event": "start", "device": str(device), "total_steps": total_steps, "frozen_steps": frozen_steps, "train_items": len(train_items), "val_items": len(val_items)})
 
@@ -756,7 +760,9 @@ if _HAS_TORCH:
                 accum_count += 1
 
                 if accum_count >= args.grad_accum:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
+                    running_grad_norm += grad_norm
+                    running_opt_steps += 1
                     enc_lr, head_lr = _set_step_lrs(global_step)
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
@@ -768,8 +774,11 @@ if _HAS_TORCH:
                         elapsed = max(1e-6, time.perf_counter() - t0)
                         eta = elapsed * max(0, total_steps - global_step) / max(1, global_step)
                         avg_loss = running_loss / max(1, running_micro)
+                        avg_grad_norm = running_grad_norm / max(1, running_opt_steps)
                         running_loss = 0.0
                         running_micro = 0
+                        running_grad_norm = 0.0
+                        running_opt_steps = 0
                         scales = [round(float(x), 3) for x in torch.exp(model.head.log_scale.detach()).cpu().tolist()] if hasattr(model.head, "log_scale") else []
                         ev = {
                             "event": "train",
@@ -777,6 +786,7 @@ if _HAS_TORCH:
                             "total_steps": total_steps,
                             "epoch": round(epoch + 1, 2),
                             "loss": round(avg_loss, 5),
+                            "grad_norm": round(avg_grad_norm, 3),
                             "enc_lr": round(enc_lr, 8),
                             "head_lr": round(head_lr, 7),
                             "scales": scales,
@@ -788,14 +798,16 @@ if _HAS_TORCH:
                         }
                         _emit(ev)
                         print(
-                            f"[step {global_step}/{total_steps}] loss={ev['loss']:.4f} scales={scales} "
+                            f"[step {global_step}/{total_steps}] loss={ev['loss']:.4f} gnorm={ev['grad_norm']:.2f} scales={scales} "
                             f"tok/s={ev['tok_per_sec']} eta={ev['eta_s']:.1f}s mem={ev['gpu_mem_gb']}GB",
                             flush=True,
                         )
 
             # Flush trailing partial accumulation at end of epoch
             if accum_count > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
+                running_grad_norm += grad_norm
+                running_opt_steps += 1
                 _set_step_lrs(global_step)
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -859,6 +871,30 @@ if _HAS_TORCH:
         )
         final_val_ema.pop("_cache", None)
 
+        extra_val_ema: dict[str, Any] = {}
+        for spec_str in args.extra_val_parquet:
+            if "=" not in spec_str:
+                raise ValueError(f"--extra-val-parquet entries must be formatted as name=path_or_glob, got: {spec_str!r}")
+            ex_name, ex_pat = spec_str.split("=", 1)
+            ex_examples, ex_stats = load_tern_parquet_examples(
+                [ex_pat], max_rows=args.extra_val_max_rows, seed=args.seed
+            )
+            ex_items, ex_vis = pretokenize_examples(
+                ex_examples, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
+            )
+            ex_res = evaluate_items(
+                model,
+                ex_items,
+                batch_size=args.batch_size * 2,
+                pad_token_id=pad_id,
+                device=device,
+                shadow=best_shadow,
+                calibrator=calibrator if cal_items else None,
+            )
+            ex_res.pop("_cache", None)
+            extra_val_ema[ex_name] = {"data": ex_stats, "visibility": ex_vis, **ex_res}
+            _emit({"event": "extra_eval", "name": ex_name, "overall": ex_res["overall"]})
+
         # Save best EMA weights via TypedDecisionModel.save_pretrained
         save_dir = out_dir / "best_ema"
         with _temporary_shadow(model, best_shadow):
@@ -867,13 +903,23 @@ if _HAS_TORCH:
             model.save_pretrained(save_dir)
             tokenizer.save_pretrained(save_dir)
 
+        peak_gpu_mem_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3) if device.type == "cuda" else 0.0
         summary = {
             "backbone": str(args.backbone),
             "head": args.head,
             "head_width": args.head_width,
+            "use_input_norm": args.pre_head_norm,
+            "scalar_mix_stride": args.scalar_mix_stride,
+            "max_grad_norm": args.max_grad_norm,
+            "encoder_lr": args.encoder_lr,
+            "head_lr": args.head_lr,
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "grad_accum": args.grad_accum,
             "sequence": "tree",
             "local_window_radius": loc_rad,
             "device": str(device),
+            "peak_gpu_mem_gb": peak_gpu_mem_gb,
             "total_steps": global_step,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "perm_invariance": perm_check,
@@ -887,6 +933,7 @@ if _HAS_TORCH:
             "calibration_fit_source": fit_source_name,
             "calibration_thermometer": calibrator.to_dict(),
             "final_val_ema": final_val_ema,
+            "extra_val_ema": extra_val_ema,
             "checkpoint_dir": str(save_dir),
         }
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -900,9 +947,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--train-parquet", nargs="+", required=True)
     parser.add_argument("--val-parquet", nargs="+", required=True)
     parser.add_argument("--cal-parquet", nargs="*", default=[])
+    parser.add_argument("--extra-val-parquet", nargs="*", default=[])
+    parser.add_argument("--extra-val-max-rows", type=int, default=2000)
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--head", default="cosine", choices=["cosine", "hybrid_sab"])
     parser.add_argument("--head-width", type=int, default=384)
+    parser.add_argument("--pre-head-norm", action="store_true")
+    parser.add_argument("--scalar-mix-stride", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
@@ -911,6 +962,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--frozen-head-lr", type=float, default=3e-4)
     parser.add_argument("--encoder-lr", type=float, default=1.2e-5)
     parser.add_argument("--head-lr", type=float, default=1.2e-4)
+    parser.add_argument("--max-grad-norm", type=float, default=5.0)
     parser.add_argument("--llrd", type=float, default=0.94)
     parser.add_argument("--embedding-lr-mult", type=float, default=0.20)
     parser.add_argument("--encoder-wd", type=float, default=0.10)

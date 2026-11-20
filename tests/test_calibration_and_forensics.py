@@ -204,6 +204,24 @@ class TestCalibrationAndForensics(unittest.TestCase):
         est_probs = client.score_option_logprobs("s", "q", [f"opt_{i}" for i in range(35)])
         np.testing.assert_allclose(est_probs, true_probs, atol=1e-5)
 
+    def test_six_param_calibrator_holds_slope_zero_on_tiny_split(self) -> None:
+        rng = np.random.default_rng(17)
+        logits_list = []
+        targets_list = []
+        q_types = []
+        # 18 score rows with spread in K (4..8) < min_slope_samples=50 -> slope b_1 must stay 0.0
+        for idx in range(18):
+            k = 4 + (idx % 5)
+            z_true = rng.normal(0.0, 1.5, size=k)
+            logits_list.append((z_true * 0.7).tolist())
+            targets_list.append(softmax_np(z_true).tolist())
+            q_types.append(TYPE_SCORE)
+
+        cal = LogCardinalityTemperatureCalibrator()
+        cal.fit(logits_list, targets_list, q_types, max_iter=100)
+        self.assertEqual(float(cal.b[TYPE_SCORE]), 0.0)
+        self.assertLess(float(cal.a[TYPE_SCORE]), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

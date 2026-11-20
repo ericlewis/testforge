@@ -267,8 +267,17 @@ if _HAS_TORCH:
     class CosineSpanHead(nn.Module):
         """Compact ~0.8M baseline head (for Gate 1B/1C & 1D-a comparisons) with fixed zero-WD scale."""
 
-        def __init__(self, hidden_size: int, width: int = 512, init_scale: float = 12.0):
+        def __init__(
+            self,
+            hidden_size: int,
+            width: int = 512,
+            init_scale: float = 12.0,
+            use_input_norm: bool = False,
+        ):
             super().__init__()
+            self.use_input_norm = use_input_norm
+            self.q_norm = RMSNormFP32(hidden_size) if use_input_norm else None
+            self.o_norm = RMSNormFP32(hidden_size) if use_input_norm else None
             self.q_proj = nn.Linear(hidden_size, width, bias=False)
             self.o_proj = nn.Linear(hidden_size, width, bias=False)
             self.log_scale = nn.Parameter(torch.full((3,), math.log(init_scale), dtype=torch.float32))
@@ -282,8 +291,14 @@ if _HAS_TORCH:
             q_types: torch.Tensor,
             q_num_opts: torch.Tensor,
         ) -> torch.Tensor:
-            q_hat = F.normalize(self.q_proj(q_vecs.float()), p=2, dim=-1, eps=1e-6)
-            o_hat = F.normalize(self.o_proj(o_vecs.float()), p=2, dim=-1, eps=1e-6)
+            qf = q_vecs.float()
+            of = o_vecs.float()
+            if self.q_norm is not None:
+                qf = self.q_norm(qf)
+            if self.o_norm is not None:
+                of = self.o_norm(of)
+            q_hat = F.normalize(self.q_proj(qf), p=2, dim=-1, eps=1e-6)
+            o_hat = F.normalize(self.o_proj(of), p=2, dim=-1, eps=1e-6)
             cos_sim = (q_hat.unsqueeze(1) * o_hat).sum(dim=-1)
             log_k_ratio = torch.log(q_num_opts.float().clamp_min(2.0) / 2.0)
             scale = torch.exp(self.log_scale[q_types] + self.card_slope[q_types] * log_k_ratio).unsqueeze(1)

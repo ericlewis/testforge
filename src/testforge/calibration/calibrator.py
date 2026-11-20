@@ -65,6 +65,7 @@ class LogCardinalityTemperatureCalibrator:
         brier_weight: float = 0.25,
         l2_reg: float = 1e-4,
         max_iter: int = 200,
+        min_slope_samples: int = 50,
     ) -> dict[str, Any]:
         """Fits per-type (a_t, b_t) in vectorized FP64 via L-BFGS-B minimizing weighted NLL + brier_weight * Brier."""
         n = len(logits_list)
@@ -98,7 +99,7 @@ class LogCardinalityTemperatureCalibrator:
             t_log_k = np.asarray([math.log(max(2, w) / 2.0) for w in t_widths], dtype=np.float64)
             t_w = w_all[idxs]
             t_w = t_w / max(float(np.sum(t_w)), 1e-12)
-            has_k_spread = bool(np.ptp(t_log_k) > 1e-6)
+            has_k_spread = bool(np.ptp(t_log_k) > 1e-6 and n_t >= min_slope_samples)
 
             def _objective(params: np.ndarray) -> float:
                 a_t = float(params[0])

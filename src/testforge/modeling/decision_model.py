@@ -67,7 +67,11 @@ if _HAS_TORCH:
                     scalar_mix_stride=decision_config.scalar_mix_stride,
                 )
             elif decision_config.head_type == "cosine":
-                self.head = CosineSpanHead(hidden_size=hidden_size, width=decision_config.head_width)
+                self.head = CosineSpanHead(
+                    hidden_size=hidden_size,
+                    width=decision_config.head_width,
+                    use_input_norm=decision_config.use_input_norm,
+                )
             elif decision_config.head_type == "lm_head":
                 self.head = LMHeadLogprobReadout()
             else:
