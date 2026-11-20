@@ -31,7 +31,7 @@ import numpy as np
 
 from testforge.calibration.calibrator import LogCardinalityTemperatureCalibrator
 from testforge.calibration.metrics import evaluate_predictions
-from testforge.core.rendering import render_option_compact, render_question_compact
+from testforge.core.rendering import render_option_compact, render_question_compact, render_state_field_lines
 from testforge.core.types import (
     KIND_TO_TYPE_ID,
     TYPE_CHOICE,
@@ -83,21 +83,8 @@ def _maybe_json(val: Any) -> Any:
 
 
 def render_tern_state(raw_state: Any) -> str:
-    """Renders structured Tern `state` JSON cleanly without heavy punctuation noise."""
-    obj = _maybe_json(raw_state)
-    if isinstance(obj, str):
-        return obj
-    if isinstance(obj, Mapping):
-        if list(obj.keys()) == ["input"] and isinstance(obj["input"], str):
-            return obj["input"]
-        lines: list[str] = []
-        for k, v in obj.items():
-            if v is None or v == "":
-                continue
-            v_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, sort_keys=True)
-            lines.append(f"{k}: {v_str}")
-        return "\n".join(lines)
-    return json.dumps(obj, ensure_ascii=False)
+    """Renders structured Tern `state` JSON as recursive plain-text labeled field lines."""
+    return render_state_field_lines(raw_state)
 
 
 def _extract_gold_probs(

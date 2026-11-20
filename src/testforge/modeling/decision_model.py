@@ -281,6 +281,11 @@ if _HAS_TORCH:
             seq: PackedTreeSequence,
             *,
             device: torch.device,
+            is_causal: bool | None = None,
+            local_window_radius: int | None = None,
+            allow_state_to_single_q: bool | None = None,
+            global_bool_mask: torch.Tensor | None = None,
+            local_bool_mask: torch.Tensor | None = None,
             use_bf16_autocast: bool = True,
         ) -> torch.Tensor:
             """
@@ -289,26 +294,41 @@ if _HAS_TORCH:
             """
             input_ids = torch.as_tensor(seq.input_ids, dtype=torch.long, device=device).unsqueeze(0)
             pos_ids = torch.as_tensor(seq.logical_pos, dtype=torch.long, device=device).unsqueeze(0)
-            is_causal = self.decision_config.sequence == "tree_causal" or self.backbone_spec.is_causal
+            causal_flag = (
+                (self.decision_config.sequence == "tree_causal" or self.backbone_spec.is_causal)
+                if is_causal is None
+                else bool(is_causal)
+            )
+            allow_s2q = (
+                self.decision_config.allow_state_to_single_q
+                if allow_state_to_single_q is None
+                else bool(allow_state_to_single_q)
+            )
+            loc_rad = self.backbone_spec.local_window_radius if local_window_radius is None else local_window_radius
 
-            g_bool = torch.as_tensor(
-                build_dense_tree_mask_np(
-                    seq,
-                    is_causal=is_causal,
-                    local_window_radius=None,
-                    allow_state_to_single_q=self.decision_config.allow_state_to_single_q,
-                ),
-                dtype=torch.bool,
-                device=device,
-            ).unsqueeze(0)
-            loc_rad = self.backbone_spec.local_window_radius
-            if loc_rad is not None:
+            g_bool = (
+                global_bool_mask
+                if global_bool_mask is not None
+                else torch.as_tensor(
+                    build_dense_tree_mask_np(
+                        seq,
+                        is_causal=causal_flag,
+                        local_window_radius=None,
+                        allow_state_to_single_q=allow_s2q,
+                    ),
+                    dtype=torch.bool,
+                    device=device,
+                ).unsqueeze(0)
+            )
+            if local_bool_mask is not None:
+                l_bool: torch.Tensor | None = local_bool_mask
+            elif loc_rad is not None:
                 l_bool = torch.as_tensor(
                     build_dense_tree_mask_np(
                         seq,
-                        is_causal=is_causal,
+                        is_causal=causal_flag,
                         local_window_radius=loc_rad,
-                        allow_state_to_single_q=self.decision_config.allow_state_to_single_q,
+                        allow_state_to_single_q=allow_s2q,
                     ),
                     dtype=torch.bool,
                     device=device,
@@ -323,6 +343,59 @@ if _HAS_TORCH:
                 l_bool,
                 use_bf16_autocast=use_bf16_autocast,
             )[0]
+
+        def _pool_question_and_options(
+            self,
+            hidden: torch.Tensor,
+            q_span: tuple[int, int],
+            opt_spans: Sequence[tuple[int, int]],
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if isinstance(self.head, HybridSetAttentionHead):
+                q_vec = self.head.span_pool.pool_spans(hidden, [q_span], role="question")[0]
+                o_vecs = self.head.span_pool.pool_spans(hidden, opt_spans, role="option")
+                return q_vec, o_vecs
+            qs, qe = q_span
+            q_vec = hidden[qs:qe].mean(dim=0)
+            o_vecs = torch.stack([hidden[os_:oe_].mean(dim=0) for os_, oe_ in opt_spans], dim=0)
+            return q_vec, o_vecs
+
+        @torch.no_grad()
+        def score_tree_sequence(
+            self,
+            seq: PackedTreeSequence,
+            q_types: Sequence[int],
+            *,
+            device: torch.device,
+            is_causal: bool | None = None,
+            local_window_radius: int | None = None,
+            allow_state_to_single_q: bool | None = None,
+            global_bool_mask: torch.Tensor | None = None,
+            local_bool_mask: torch.Tensor | None = None,
+            use_bf16_autocast: bool = True,
+        ) -> list[torch.Tensor]:
+            """Scores all questions inside a single or multi-question `PackedTreeSequence` cleanly."""
+            if len(seq.question_spans) != len(q_types):
+                raise ValueError("q_types length must match seq.question_spans length")
+            hidden = self.encode_tree_sequence(
+                seq,
+                device=device,
+                is_causal=is_causal,
+                local_window_radius=local_window_radius,
+                allow_state_to_single_q=allow_state_to_single_q,
+                global_bool_mask=global_bool_mask,
+                local_bool_mask=local_bool_mask,
+                use_bf16_autocast=use_bf16_autocast,
+            )
+            out: list[torch.Tensor] = []
+            for q_span, o_spans, qt in zip(seq.question_spans, seq.option_spans, q_types):
+                q_vec, o_vecs = self._pool_question_and_options(hidden, q_span, o_spans)
+                k = len(o_spans)
+                opt_mask = torch.ones((1, k), dtype=torch.bool, device=device)
+                qt_t = torch.tensor([int(qt)], dtype=torch.long, device=device)
+                kn_t = torch.tensor([k], dtype=torch.long, device=device)
+                logits = self.head.score_pooled(q_vec.unsqueeze(0), o_vecs.unsqueeze(0), opt_mask, qt_t, kn_t)
+                out.append(logits[0])
+            return out
 
         @torch.no_grad()
         def score_single_question_sliced(

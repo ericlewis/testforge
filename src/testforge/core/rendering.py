@@ -2,9 +2,79 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+import json
+from typing import Any, Mapping, Sequence
 
 from testforge.core.types import DecisionQuestion, OptionSpec, PrimitiveKind
+
+
+def _format_scalar(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val).strip()
+
+
+def _format_list_item(item: Any) -> str:
+    if isinstance(item, Mapping):
+        parts = [f"{k}={_format_scalar(v)}" for k, v in item.items() if v is not None and v != ""]
+        return ", ".join(parts)
+    if isinstance(item, (list, tuple)):
+        return ", ".join(_format_list_item(x) for x in item if x is not None and x != "")
+    return _format_scalar(item)
+
+
+def _flatten_field_lines(prefix: str, val: Any, out: list[str]) -> None:
+    if val is None or val == "":
+        return
+    if isinstance(val, Mapping):
+        for k, sub_v in val.items():
+            sub_key = f"{prefix}.{k}" if prefix else str(k)
+            _flatten_field_lines(sub_key, sub_v, out)
+        return
+    if isinstance(val, (list, tuple)):
+        if not val:
+            out.append(f"{prefix}: none" if prefix else "none")
+            return
+        has_mapping = any(isinstance(x, Mapping) for x in val)
+        joined = ("; " if has_mapping else ", ").join(
+            s for s in (_format_list_item(x) for x in val if x is not None and x != "") if s
+        )
+        out.append(f"{prefix}: {joined}" if prefix else joined)
+        return
+    s = _format_scalar(val)
+    if s:
+        out.append(f"{prefix}: {s}" if prefix else s)
+
+
+def render_state_field_lines(raw_state: Any) -> str:
+    """
+    Flattens structured state (dict, list, or JSON string) into recursive plain-text
+    `key: value` lines without raw JSON braces or quotes.
+    """
+    obj = raw_state
+    if isinstance(obj, str):
+        stripped = obj.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError:
+                return obj
+        else:
+            return obj
+
+    if isinstance(obj, Mapping):
+        if list(obj.keys()) == ["input"] and isinstance(obj["input"], str):
+            return obj["input"]
+        lines: list[str] = []
+        _flatten_field_lines("", obj, lines)
+        return "\n".join(lines)
+
+    if isinstance(obj, (list, tuple)):
+        lines = []
+        _flatten_field_lines("items", obj, lines)
+        return "\n".join(lines)
+
+    return _format_scalar(obj)
 
 
 def render_option_compact(
