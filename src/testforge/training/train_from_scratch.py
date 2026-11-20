@@ -635,7 +635,7 @@ if _HAS_TORCH:
         cal_ex = []
         cal_data_stats: dict[str, Any] = {}
         if args.cal_parquet:
-            cal_ex, cal_data_stats = load_tern_parquet_examples(args.cal_parquet, max_rows=args.max_val_rows, seed=args.seed)
+            cal_ex, cal_data_stats = load_tern_parquet_examples(args.cal_parquet, max_rows=args.max_cal_rows, seed=args.seed)
 
         train_items, train_vis = pretokenize_examples(
             train_ex, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
@@ -648,6 +648,7 @@ if _HAS_TORCH:
             cal_items, _ = pretokenize_examples(
                 cal_ex, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
             )
+        print(f"Pretokenized train={len(train_items)} val={len(val_items)} cal={len(cal_items)} items", flush=True)
 
         # Startup Invariants: Permutation Invariance + Zero-WD Audit
         perm_check = verify_prefix_tree_permutation_invariance(
@@ -726,6 +727,44 @@ if _HAS_TORCH:
 
         _emit({"event": "start", "device": str(device), "total_steps": total_steps, "frozen_steps": frozen_steps, "train_items": len(train_items), "val_items": len(val_items)})
 
+        def _run_validation(ep_label: float) -> None:
+            nonlocal best_val_nll, best_ema_idx, best_shadow
+            val_raw = evaluate_items(model, val_items, batch_size=args.batch_size * 2, pad_token_id=pad_id, device=device)
+            val_raw.pop("_cache", None)
+            ep_emas = []
+            for idx_g, g in enumerate(ema.gammas):
+                vr = evaluate_items(
+                    model,
+                    val_items,
+                    batch_size=args.batch_size * 2,
+                    pad_token_id=pad_id,
+                    device=device,
+                    shadow=ema.shadows[idx_g],
+                )
+                vr.pop("_cache", None)
+                ep_emas.append((g, vr))
+                nll = vr["overall"]["soft_nll"]
+                if not ema.paused and nll < best_val_nll:
+                    best_val_nll = nll
+                    best_ema_idx = idx_g
+                    best_shadow = {k: v.detach().clone() for k, v in ema.shadows[idx_g].items()}
+
+            ep_ev = {
+                "event": "eval",
+                "epoch": round(ep_label, 4),
+                "step": global_step,
+                "val_raw": val_raw["overall"],
+                "val_ema_0": ep_emas[0][1]["overall"],
+                "val_ema_1": ep_emas[1][1]["overall"],
+            }
+            _emit(ep_ev)
+            print(
+                f"[epoch {ep_label:.2f} step {global_step} VAL] raw_acc={val_raw['overall']['accuracy']:.4f} kl={val_raw['overall']['kl']:.4f} | "
+                f"ema({ep_emas[0][0]}) acc={ep_emas[0][1]['overall']['accuracy']:.4f} kl={ep_emas[0][1]['overall']['kl']:.4f} ece={ep_emas[0][1]['overall']['debiased_ece']:.4f}",
+                flush=True,
+            )
+            model.train()
+
         for epoch in range(args.epochs):
             model.train()
             optimizer.zero_grad(set_to_none=True)
@@ -803,6 +842,9 @@ if _HAS_TORCH:
                             flush=True,
                         )
 
+                    if args.eval_every > 0 and global_step % args.eval_every == 0 and global_step < total_steps:
+                        _run_validation(float(global_step) / float(max(1, steps_per_epoch)))
+
             # Flush trailing partial accumulation at end of epoch
             if accum_count > 0:
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
@@ -815,40 +857,7 @@ if _HAS_TORCH:
                 global_step += 1
 
             # End-of-epoch validation on Raw & both EDM2 EMA widths
-            val_raw = evaluate_items(model, val_items, batch_size=args.batch_size * 2, pad_token_id=pad_id, device=device)
-            val_raw.pop("_cache", None)
-            ep_emas = []
-            for idx_g, g in enumerate(ema.gammas):
-                vr = evaluate_items(
-                    model,
-                    val_items,
-                    batch_size=args.batch_size * 2,
-                    pad_token_id=pad_id,
-                    device=device,
-                    shadow=ema.shadows[idx_g],
-                )
-                vr.pop("_cache", None)
-                ep_emas.append((g, vr))
-                nll = vr["overall"]["soft_nll"]
-                if nll < best_val_nll:
-                    best_val_nll = nll
-                    best_ema_idx = idx_g
-                    best_shadow = {k: v.detach().clone() for k, v in ema.shadows[idx_g].items()}
-
-            ep_ev = {
-                "event": "eval",
-                "epoch": epoch + 1,
-                "step": global_step,
-                "val_raw": val_raw["overall"],
-                "val_ema_0": ep_emas[0][1]["overall"],
-                "val_ema_1": ep_emas[1][1]["overall"],
-            }
-            _emit(ep_ev)
-            print(
-                f"[epoch {epoch + 1} VAL] raw_acc={val_raw['overall']['accuracy']:.4f} kl={val_raw['overall']['kl']:.4f} | "
-                f"ema({ep_emas[0][0]}) acc={ep_emas[0][1]['overall']['accuracy']:.4f} kl={ep_emas[0][1]['overall']['kl']:.4f} ece={ep_emas[0][1]['overall']['debiased_ece']:.4f}",
-                flush=True,
-            )
+            _run_validation(float(epoch + 1))
 
         # Finalize: fit 6-param FP64 calibrator on best EMA checkpoint using cal_items (or val fallback)
         calibrator = LogCardinalityTemperatureCalibrator()
@@ -882,6 +891,8 @@ if _HAS_TORCH:
             ex_items, ex_vis = pretokenize_examples(
                 ex_examples, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
             )
+            if not ex_items:
+                continue
             ex_res = evaluate_items(
                 model,
                 ex_items,
@@ -971,6 +982,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--w-brier", type=float, default=0.0)
     parser.add_argument("--max-train-rows", type=int, default=None)
     parser.add_argument("--max-val-rows", type=int, default=None)
+    parser.add_argument("--max-cal-rows", type=int, default=None)
+    parser.add_argument("--eval-every", type=int, default=0)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cpu", action="store_true")
