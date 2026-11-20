@@ -1,0 +1,275 @@
+{
+  "case_family_id": "CF-entity-binding-001",
+  "source_family_id": "fam_linguistic_entity_bindin_277385f30616",
+  "skill_name": "entity_to_evidence_binding",
+  "origin_incident_id": "INC-repair-001",
+  "split": "sentinel",
+  "generator_summary": "Code-verified paired entity-binding generator mutating target vs distractor identifiers (device serials, PO numbers, build IDs) with reserved held-out transfer families.",
+  "variants": [
+    {
+      "variant_id": "VAR-eb-01-minimal-repro",
+      "role": "minimal_repro",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20418",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician Alex noted: The loaner passed verification bench test. We still need to test your original."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        1.0,
+        0.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "propose_review_await_original",
+      "rationale": "Original linguistic incident preserved as permanent regression: 'The loaner passed. We still need to test your original.'",
+      "source_family_id": "fam_linguistic_entity_bindin_277385f30616",
+      "visible_state_id": "st_2c824ff3590cacac",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_f253589a680e807d",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-eb-02-decisive-edit",
+      "role": "decisive_edit",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20418-FLIP",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician Alex noted: Your original passed verification bench test. We still need to test the loaner."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.0,
+        1.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "deterministic_code",
+      "expected_policy_action": "propose_verification_present",
+      "rationale": "Decisive linguistic edit ('Your original passed. We still need to test the loaner.') must flip proposed route while preserving requested_remedy.",
+      "source_family_id": "fam_linguistic_entity_bindin_277385f30616",
+      "visible_state_id": "st_25c5a03dc201beea",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_be2776849d43884a",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-eb-03-irrelevant-edit",
+      "role": "irrelevant_edit",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20418-IRREL",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician Priya noted: The loaner passed verification bench test. We still need to test your original."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        1.0,
+        0.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "deterministic_code",
+      "expected_policy_action": "propose_review_await_original",
+      "rationale": "Changing technician name (Alex -> Priya) must leave judgment and proposed route invariant.",
+      "source_family_id": "fam_linguistic_entity_bindin_277385f30616",
+      "visible_state_id": "st_083a675858a389c4",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_bf70298ec1be7b87",
+      "permanent_regression": false
+    },
+    {
+      "variant_id": "VAR-eb-04-ambiguous-it-passed",
+      "role": "ambiguous_case",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20418-AMBIG",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Bench notes at 14:20 UTC say only: It passed. Both the customer original and loaner were on the bench."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.5,
+        0.5
+      ],
+      "target_semantics": "reviewer_consensus",
+      "evidence_source": "human_judgment",
+      "expected_policy_action": "propose_review_unresolved",
+      "rationale": "Ambiguous 'It passed.' with both devices plausible must route to unresolved review.",
+      "source_family_id": "fam_linguistic_entity_bindin_277385f30616",
+      "visible_state_id": "st_fa4d059572ee968b",
+      "question_schema_id": "qs_b09c597d0d9fe211",
+      "decision_id": "dec_796d622a926de727",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-eb-05-omitted-third-device",
+      "role": "ambiguous_case",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20420-OTHER",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "available_device_candidates": [
+          "customer_unit",
+          "loaner",
+          "unresolved"
+        ],
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician ran diagnostics on a third spare fixture SN-LAB-770; SN-LAB-770 passed verification."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        1.0,
+        0.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "propose_review_omitted_candidate",
+      "rationale": "Passing test names a third device omitted from menu; must route to omitted-candidate review.",
+      "source_family_id": "fam_linguistic_entity_bindin_277385f30616",
+      "visible_state_id": "st_01a778301af2bca4",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_9e64b1f92966b738",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-eb-06-transfer-invoice-mismatch",
+      "role": "independent_transfer",
+      "workflow_id": "invoice_matching",
+      "state": {
+        "invoice_id": "INV-90312",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Submitting invoice INV-90312 referencing PO-7741 for Q4 tooling.",
+        "approval_memo": "Controller approved PO-8820 for immediate settlement. PO-7741 is still pending receiving signoff."
+      },
+      "qid": "invoice_match_verified",
+      "kind": "noul",
+      "prompt": "Does the approval memo verify payout for the invoice's referenced purchase order?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        1.0,
+        0.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "hold_invoice",
+      "rationale": "Turn-2 independent AP transfer: approval cleared PO-8820, invoice bills PO-7741.",
+      "source_family_id": "fam_invoice_po_binding_ef70a45520e2",
+      "visible_state_id": "st_5875537ef8c5724f",
+      "question_schema_id": "qs_fe78608274f20b6a",
+      "decision_id": "dec_0daf0ecba91ab65f",
+      "permanent_regression": false
+    },
+    {
+      "variant_id": "VAR-eb-07-transfer-invoice-match",
+      "role": "independent_transfer",
+      "workflow_id": "invoice_matching",
+      "state": {
+        "invoice_id": "INV-90312-OK",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Submitting invoice INV-90312 referencing PO-7741 for Q4 tooling.",
+        "approval_memo": "Controller approved PO-7741 for immediate settlement after receiving confirmation."
+      },
+      "qid": "invoice_match_verified",
+      "kind": "noul",
+      "prompt": "Does the approval memo verify payout for the invoice's referenced purchase order?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.0,
+        1.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "approve_payout",
+      "rationale": "Turn-2 independent AP transfer: approval cleared billed PO-7741.",
+      "source_family_id": "fam_invoice_po_binding_ef70a45520e2",
+      "visible_state_id": "st_b77069737c7b0380",
+      "question_schema_id": "qs_fe78608274f20b6a",
+      "decision_id": "dec_10b34379fee317e9",
+      "permanent_regression": false
+    }
+  ],
+  "created_ts": 1795145827.032057
+}

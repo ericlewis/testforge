@@ -1,0 +1,162 @@
+{
+  "fleet_name": "codex_dgx_spark_fleet",
+  "skill_ref": ".agents/skills/dgx-spark-skills/SKILL.md",
+  "captured_at": "2026-11-19T22:46:38-05:00",
+  "platform_invariants": {
+    "arch": "aarch64",
+    "gpu": "NVIDIA GB10",
+    "compute_capability": "12.1",
+    "cmake_cuda_architectures": "121-real",
+    "min_cuda_toolkit": "13.0",
+    "unified_memory_pool": true,
+    "notes": "Unified CPU+GPU system memory; use Linux Arm64 (aarch64) wheels and NGC containers only."
+  },
+  "safety_rails": {
+    "production_h100_isolation": "Do NOT stop or modify external 8xH100 production run kfih4amf4z50hf without explicit human sign-off.",
+    "preflight_required": [
+      "nvidia-smi --query-gpu=name,utilization.gpu --format=csv,noheader",
+      "free -h",
+      "df -h ~",
+      "ps -eo pid,pcpu,pmem,cmd --sort=-pmem | head -n 10",
+      "cat ~/spark-hold.json"
+    ],
+    "min_free_disk_gib_for_writes": 20,
+    "never_interrupt_active_training": true,
+    "low_disk_nodes_requiring_cleanup": [
+      "codex-bliss",
+      "codex-blossom"
+    ],
+    "active_training_nodes_hands_off": [
+      "codex-bolt"
+    ]
+  },
+  "nodes": [
+    {
+      "ssh_host": "codex-bunny",
+      "fqdn": "bunny.tail6b82b4.ts.net",
+      "unified_memory_gib": 121,
+      "free_memory_gib_observed": 35,
+      "disk_free_observed": "125G / 3.6T",
+      "gpu_util_observed": "0%",
+      "status": "ready_primary",
+      "resident_workloads": [
+        "services/edge0-120b-nvfp4 (idle loopback serve.py on 127.0.0.1:8094)"
+      ],
+      "existing_tern_dirs": [
+        "~/tern-runs/klm-32k-ema-ce-smoke-20261119",
+        "~/tern-runs/tern-21879-quality-20261119",
+        "~/tern-runs/tern-37587-quality-20261119",
+        "~/tern-runs/tern-mix-calibration-11781",
+        "~/tern-runs/ultrabert-input-replay-20261119"
+      ],
+      "recommended_roles": [
+        "pytest GPU suite (tests/test_torch_modules.py)",
+        "inspect and score bare-DMIS UltraBERT candidates",
+        "Step One shard 0 + local 120B teacher endpoint"
+      ]
+    },
+    {
+      "ssh_host": "codex-buttercup",
+      "fqdn": "buttercup.tail6b82b4.ts.net",
+      "unified_memory_gib": 119,
+      "free_memory_gib_observed": 33,
+      "disk_free_observed": "74G / 3.6T",
+      "gpu_util_observed": "0%",
+      "status": "ready",
+      "resident_workloads": [
+        "idle /work/worker.py",
+        "stale spark-hold.json (fivepatch-cold-no973-20261113)"
+      ],
+      "existing_tern_dirs": [
+        "~/tern-runs/gptoss120b-decision",
+        "~/tern-soup-20261118"
+      ],
+      "recommended_roles": [
+        "Step One Decision Index 0.3 shard runner",
+        "SchemaLab CoT-SC / RaoBlackwellMarginalizer teacher rollouts",
+        "Turn 1 paired arm (targeted vs matched ordinary control)"
+      ]
+    },
+    {
+      "ssh_host": "codex-banana",
+      "fqdn": "banana.tail6b82b4.ts.net",
+      "unified_memory_gib": 123,
+      "free_memory_gib_observed": 38,
+      "disk_free_observed": "21G / 3.7T",
+      "gpu_util_observed": "0%",
+      "status": "ready_low_disk_margin",
+      "resident_workloads": [
+        "idle /work/worker.py",
+        "stale spark-hold.json (fivepatch-cold-no973-20261113)"
+      ],
+      "existing_tern_dirs": [
+        "~/tern-runs/gptoss120b-decision",
+        "~/tern-soup-20261118"
+      ],
+      "recommended_roles": [
+        "Step One Decision Index 0.3 shard runner (read-only/light JSONL output)"
+      ]
+    },
+    {
+      "ssh_host": "codex-blossom",
+      "fqdn": "blossom.tail6b82b4.ts.net",
+      "unified_memory_gib": 123,
+      "free_memory_gib_observed": 80,
+      "disk_free_observed": "3.9G / 3.7T",
+      "gpu_util_observed": "0%",
+      "status": "needs_disk_cleanup",
+      "resident_workloads": [
+        "serve.py, finish.py, serve_binding.py"
+      ],
+      "existing_tern_dirs": [
+        "~/tern-artifacts/gptoss-120b-bf16",
+        "~/tern-runs/gemma4-e2b-cf-v1",
+        "~/tern-runs/lfm230m-cf-v1",
+        "~/tern-soup-20261118"
+      ],
+      "recommended_roles": [
+        "Cleanup disk first (< 4G free); high free RAM (80 GiB) makes it strong for UltraBERT / Qwen3 training once disk is freed"
+      ]
+    },
+    {
+      "ssh_host": "codex-bliss",
+      "fqdn": "bliss.tail6b82b4.ts.net",
+      "unified_memory_gib": 123,
+      "free_memory_gib_observed": 37,
+      "disk_free_observed": "2.0G / 3.7T",
+      "gpu_util_observed": "0%",
+      "status": "needs_disk_cleanup",
+      "resident_workloads": [
+        "idle /work/worker.py",
+        "stale spark-hold.json (fivepatch-cold-no973-20261113)"
+      ],
+      "existing_tern_dirs": [
+        "~/tern-runs/gptoss120b-decision",
+        "~/tern-soup-20261118"
+      ],
+      "recommended_roles": [
+        "Do NOT write checkpoints or HF caches until disk is cleaned (only 2.0G free)"
+      ]
+    },
+    {
+      "ssh_host": "codex-bolt",
+      "fqdn": "bolt-1.tail6b82b4.ts.net",
+      "unified_memory_gib": 123,
+      "free_memory_gib_observed": 19,
+      "disk_free_observed": "83G / 3.7T",
+      "gpu_util_observed": "96%",
+      "status": "busy_active_training",
+      "resident_workloads": [
+        "/work/env/bin/python -u /job/code/train.py --base ...MinimaLabs--KLM-1.6 --token-budget 32768"
+      ],
+      "existing_tern_dirs": [
+        "~/tern-runs/klm-32k-ema-ce-smoke-20261119",
+        "~/tern-runs/klm-all-data-packed-20261119",
+        "~/tern-runs/klm-public-core-20261117-01"
+      ],
+      "recommended_roles": [
+        "Hands-off while KLM-1.6 training job is active"
+      ]
+    }
+  ]
+}

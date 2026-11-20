@@ -1,0 +1,153 @@
+{
+  "release_id": "tern-150m-v0.1",
+  "engine_id": "tern-150m-v0.1",
+  "backbone_ref": "ericlewis/ultrabert-150m-reranker",
+  "head_type": "cosine",
+  "sequence_mode": "sequential",
+  "tokenizer_ref": "dmis-lab/UltraBERT-150M",
+  "renderer_version": "compact-v1",
+  "schema_version": "typed-decision-1.13",
+  "objective_policy": "In-domain Tern/synthetic baseline (incumbent prior to entity-binding fix).",
+  "calibration_thermometer": {
+    "fit_population": "mix_development",
+    "transfer_population": "repair_triage + invoice_matching",
+    "T_choice": 0.92,
+    "T_noul": 1.05,
+    "T_score": 1.12,
+    "note": "Thermometer diagnostic only — no hardcoded universal T assumed."
+  },
+  "content_hashes": {
+    "case_manifest_sha256": "e7d736b08cddc810"
+  },
+  "lineage": {
+    "incident_ids": [],
+    "case_family_ids": [],
+    "experiment_ids": []
+  },
+  "four_claims": {
+    "claim_1_runtime_conformance": {
+      "evaluated_cases": 7,
+      "simplex_conformance_rate": 1.0,
+      "median_latency_ms": 0.141
+    },
+    "claim_2_supported_coverage_and_visibility": {
+      "request_coverage_rate": 1.0,
+      "zero_truncation_rate": 1.0,
+      "mean_state_visibility_frac": 1.0
+    },
+    "claim_3_judgment_quality_by_semantics": {
+      "audited_fact": {
+        "n_rows": 6.0,
+        "accuracy": 0.3333,
+        "accuracy_ci_lo": 0.0,
+        "accuracy_ci_hi": 0.6708,
+        "soft_nll": 2.0404,
+        "kl": 2.0404,
+        "gold_entropy": 0.0,
+        "brier": 1.2097,
+        "ece": 0.6191,
+        "debiased_ece": 0.5821,
+        "mean_conf": 0.9525,
+        "conf_minus_acc": 0.6191,
+        "selection_score": -0.5811
+      },
+      "reviewer_consensus": {
+        "n_rows": 1.0,
+        "accuracy": 0.0,
+        "accuracy_ci_lo": 0.0,
+        "accuracy_ci_hi": 0.0,
+        "soft_nll": 1.526,
+        "kl": 0.8329,
+        "gold_entropy": 0.6931,
+        "brier": 0.4055,
+        "ece": 0.9503,
+        "debiased_ece": 0.9503,
+        "mean_conf": 0.9503,
+        "conf_minus_acc": 0.9503,
+        "selection_score": -0.6779
+      }
+    },
+    "claim_4_useful_automation": {
+      "eligible_cases": 7,
+      "automated_cases": 6,
+      "escalated_cases": 1,
+      "automation_rate": 0.8571,
+      "automated_error_rate": 0.6667,
+      "tolerated_error_rate": 0.05,
+      "meets_error_tolerance": false,
+      "cost_per_resolved_case": 60.838,
+      "independent_transfer_pass_rate": 0.5,
+      "permanent_regressions_passed": false
+    },
+    "permanent_regression_details": [
+      {
+        "variant_id": "VAR-eb-01-minimal-repro",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_await_original",
+        "actual_action": "propose_verification_present",
+        "passed": false
+      },
+      {
+        "variant_id": "VAR-eb-02-decisive-edit",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_verification_present",
+        "actual_action": "propose_verification_present",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-eb-04-ambiguous-it-passed",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_unresolved",
+        "actual_action": "propose_verification_present",
+        "passed": false
+      },
+      {
+        "variant_id": "VAR-eb-05-omitted-third-device",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_omitted_candidate",
+        "actual_action": "propose_review_omitted_candidate",
+        "passed": true
+      }
+    ]
+  },
+  "permanent_regressions": [
+    {
+      "variant_id": "VAR-eb-01-minimal-repro",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_await_original",
+      "actual_action": "propose_verification_present",
+      "passed": false
+    },
+    {
+      "variant_id": "VAR-eb-02-decisive-edit",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_verification_present",
+      "actual_action": "propose_verification_present",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-eb-04-ambiguous-it-passed",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_unresolved",
+      "actual_action": "propose_verification_present",
+      "passed": false
+    },
+    {
+      "variant_id": "VAR-eb-05-omitted-third-device",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_omitted_candidate",
+      "actual_action": "propose_review_omitted_candidate",
+      "passed": true
+    }
+  ],
+  "known_remaining_failures": [
+    {
+      "case_id": "INC-repair-001",
+      "workflow_id": "repair_triage",
+      "summary": "Confuses linguistic 'The loaner passed. We still need to test your original.' for customer-unit verification."
+    }
+  ],
+  "rollback_target": null,
+  "installed": false,
+  "created_ts": 1795145827.045644
+}

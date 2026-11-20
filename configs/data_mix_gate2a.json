@@ -1,0 +1,49 @@
+{
+  "name": "gate2a_balanced_mix",
+  "sampling_alpha": 0.40,
+  "per_task_caps": {
+    "jev": 600,
+    "tern": 8000,
+    "public": 10000,
+    "procedural": 12000,
+    "tools": 15000,
+    "routing": 15000,
+    "ordinal": 15000,
+    "high_k": 20000,
+    "schemalab": 15000,
+    "policy_replay": 10000
+  },
+  "firewall": {
+    "ngram_n": 6,
+    "max_eval_df_frac": 0.05,
+    "dedup_train_exact": true
+  },
+  "split_lock": {
+    "path": "project.splits.lock.json",
+    "ratios": [0.85, 0.10, 0.05],
+    "seed": "gate2a-v1"
+  },
+  "admission": {
+    "quarantine_zero_mass": true,
+    "require_complete_menu_logprobs": true,
+    "default_permission_scope": "private_local",
+    "forbid_uniform_fallback": true
+  },
+  "collator": {
+    "hard_neg_expand_prob": 0.25,
+    "expand_k_max_4k": 80,
+    "expand_k_max_long": 150,
+    "hard_neg_ratio": 0.70,
+    "hard_neg_dup_cosine_cap": 0.92,
+    "subsample_prob": 0.15,
+    "abstention_prob": 0.06,
+    "abstention_drop_gold_prob": 0.50,
+    "label_name_dropout_prob": 0.10,
+    "bare_code_compress_prob": 0.10,
+    "noul_polarity_flip_prob": 0.20,
+    "noul_paraphrase_prob": 0.15,
+    "typo_noise_prob": 0.05,
+    "typo_word_corrupt_prob": 0.04,
+    "prompt_injection_prob": 0.025
+  }
+}

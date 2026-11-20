@@ -1,0 +1,45 @@
+{
+  "name": "qwen3_0p6b_tree_causal",
+  "backbone_id": "Qwen/Qwen3-0.6B",
+  "model_type": "qwen3",
+  "decision_config": {
+    "sequence": "tree_causal",
+    "head_type": "cosine",
+    "challenger_head_type": "hybrid_sab",
+    "head_width": 384,
+    "sab_heads": 6,
+    "sab_ffn": 768,
+    "scalar_mix_stride": 2,
+    "allow_state_to_single_q": false,
+    "compact_option_render": true,
+    "max_seq_len": 8192,
+    "pad_multiple": 128
+  },
+  "precision": {
+    "master_weight_dtype": "float32",
+    "autocast_dtype": "bfloat16",
+    "head_and_loss_dtype": "float32"
+  },
+  "optimization": {
+    "optimizer": "adamw_torch_fused",
+    "betas": [0.9, 0.98],
+    "eps": 1e-6,
+    "encoder_lr": 1.0e-5,
+    "head_lr": 1.0e-4,
+    "frozen_warmup_steps": 200,
+    "llrd": 0.95,
+    "embedding_lr_mult": 0.2,
+    "encoder_weight_decay": 0.05,
+    "head_weight_decay": 0.01,
+    "schedule": "wsd",
+    "cooldown_profile": "1-sqrt"
+  },
+  "loss": {
+    "default_objective": "unclamped_soft_ce",
+    "label_smoothing": 0.0,
+    "w_rps": 0.0,
+    "w_brier": 0.0,
+    "rlcd_gaussian_logit": false,
+    "reduction": "sum"
+  }
+}

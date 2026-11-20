@@ -1,0 +1,22 @@
+{
+  "experiment_id": "EXP-003",
+  "incumbent_release_id": "tern-150m-v0.1",
+  "candidate_release_id": null,
+  "hypothesis": "Adding Laya-style Gaussian-logit RLCD (sigma 0.4->0.1) improves calibration over unclamped soft CE.",
+  "control_description": "Identical schedule & data with plain unclamped soft CE (3 paired seeds).",
+  "case_family_ids": [
+    "CF-entity-binding-001"
+  ],
+  "status": "rejected",
+  "metrics_delta": {
+    "post_ts_nll_delta": "+0.004 (worse)",
+    "gradient_variance": "higher"
+  },
+  "cost": {
+    "reviewer_hours": 0.2,
+    "teacher_calls": 0,
+    "gpu_hours": 2.4
+  },
+  "verdict_note": "REJECTED: tied/trailed plain unclamped soft CE after TS; matches Stein equivalence audit.",
+  "created_ts": 1795145827.034751
+}

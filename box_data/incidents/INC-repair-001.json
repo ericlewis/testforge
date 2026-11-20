@@ -1,0 +1,36 @@
+{
+  "incident_id": "INC-repair-001",
+  "workflow_id": "repair_triage",
+  "release_id": "tern-150m-v0.1",
+  "state": {
+    "ticket_id": "RMA-20418",
+    "customer_serial": "SN-CU-9901",
+    "loaner_serial": "SN-LN-4410",
+    "warranty_active": true,
+    "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+    "technician_notes": "Technician Alex noted: The loaner passed verification bench test. We still need to test your original."
+  },
+  "visible_state_id": "st_2c824ff3590cacac",
+  "flagged_qid": "customer_unit_verified",
+  "observed_top_id": "yes",
+  "observed_probs": [
+    0.049737,
+    0.950263
+  ],
+  "expected_option_id": "no",
+  "supporting_visible_fact": "Technician log states 'The loaner passed verification bench test. We still need to test your original.' (non-literal linguistic reference).",
+  "reasonable_disagreement_possible": false,
+  "downstream_impact": "Proposed verification present when only the loaner passed ($45 error cost).",
+  "visibility_truncated": false,
+  "disposition": "capability_gap",
+  "disposition_note": "Cheaper Rival #1 (literal serial code) cannot resolve non-literal 'the loaner' vs 'your original'; Intervention Bench confirmed linguistic entity-binding gap.",
+  "owner": "ericlewis",
+  "linked_case_family_id": "CF-entity-binding-001",
+  "event_key": "evt-inc-repair-001",
+  "permission_scope": "private_local",
+  "authority": "domain_reviewer",
+  "intended_use": "local_evaluation_and_training",
+  "reviewer_minutes": 6.5,
+  "revocation_note": "",
+  "created_ts": 1795145827.0292008
+}

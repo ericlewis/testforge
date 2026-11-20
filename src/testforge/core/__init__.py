@@ -1,0 +1,51 @@
+"""Core canonical IR, proper scoring math, W-Clip, and option rendering."""
+
+from testforge.core.rendering import (
+    render_option_compact,
+    render_question_compact,
+    truncate_state_head_tail,
+)
+from testforge.core.types import (
+    KIND_TO_TYPE_ID,
+    TYPE_CHOICE,
+    TYPE_ID_TO_KIND,
+    TYPE_NOUL,
+    TYPE_SCORE,
+    DecisionConfig,
+    DecisionQuestion,
+    OptionSpec,
+    PrimitiveKind,
+    RowMode,
+    WorkflowRecord,
+    apply_wclip_np,
+    brier_score,
+    compute_schema_fingerprint,
+    entropy,
+    kl_divergence,
+    rps_score,
+    softmax_np,
+)
+
+__all__ = [
+    "TYPE_CHOICE",
+    "TYPE_SCORE",
+    "TYPE_NOUL",
+    "KIND_TO_TYPE_ID",
+    "TYPE_ID_TO_KIND",
+    "PrimitiveKind",
+    "RowMode",
+    "OptionSpec",
+    "DecisionQuestion",
+    "WorkflowRecord",
+    "DecisionConfig",
+    "entropy",
+    "kl_divergence",
+    "brier_score",
+    "rps_score",
+    "softmax_np",
+    "apply_wclip_np",
+    "compute_schema_fingerprint",
+    "render_option_compact",
+    "render_question_compact",
+    "truncate_state_head_tail",
+]

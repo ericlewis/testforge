@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "testforge"
+version = "0.1.0"
+description = "Universal Hugging Face Typed Decision Model Forge (noul / choice / score) and TypeSafe-in-a-Box (Tern) local control plane — sealed evaluation, zero-mass quarantine, proper scoring, governance, schemalab, W-Clip distillation, calibration, and offline RLCD flywheel."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.5",
+]
+hf = [
+    "transformers>=4.46",
+    "accelerate>=1.0",
+    "datasets>=3.0",
+    "safetensors>=0.4",
+    "tokenizers>=0.20",
+]
+serve = [
+    "httpx>=0.27",
+    "pyarrow>=16.0",
+]
+all = [
+    "testforge[torch,hf,serve]",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+testforge = "testforge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

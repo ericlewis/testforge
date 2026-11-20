@@ -1,0 +1,85 @@
+{
+  "name": "ultrabert_150m_default",
+  "backbone_id": "dmis-lab/UltraBERT-150M",
+  "backbone_note": "Bare dmis-lab/UltraBERT-150M won matched 2M unseen-development EMA selection (0.10198 vs 0.08446 reranker); reranker led on Tern/synthetic. Declare release objective explicitly.",
+  "backbone_candidates": [
+    "dmis-lab/UltraBERT-150M",
+    "ericlewis/ultrabert-150m-reranker",
+    "dmis-lab/UltraBERT-Embed-150M"
+  ],
+  "model_type": "ultrabert",
+  "decision_config": {
+    "sequence": "tree",
+    "head_type": "cosine",
+    "challenger_head_type": "hybrid_sab",
+    "head_width": 384,
+    "sab_heads": 6,
+    "sab_ffn": 768,
+    "scalar_mix_stride": 1,
+    "allow_state_to_single_q": false,
+    "compact_option_render": true,
+    "max_seq_len": 4096,
+    "stage2b_max_seq_len": 16384,
+    "pad_multiple": 128,
+    "flex_block_size": 64
+  },
+  "precision": {
+    "master_weight_dtype": "float32",
+    "autocast_dtype": "bfloat16",
+    "head_and_loss_dtype": "float32",
+    "calibration_dtype": "float64"
+  },
+  "optimization": {
+    "optimizer": "adamw_torch_fused",
+    "betas": [0.9, 0.98],
+    "eps": 1e-6,
+    "encoder_lr": 1.2e-5,
+    "head_lr": 1.2e-4,
+    "frozen_warmup_steps": 200,
+    "frozen_warmup_head_lr": 3.0e-4,
+    "llrd": 0.94,
+    "embedding_lr_mult": 0.2,
+    "encoder_weight_decay": 0.10,
+    "head_weight_decay": 0.01,
+    "zero_wd_patterns": ["log_scale", "logit_scale", "card_slope", "lin_gate", "norm", "bias", "layer_logits", "gamma", "query"],
+    "schedule": "wsd",
+    "warmup_frac": 0.03,
+    "stable_frac": 0.77,
+    "cooldown_frac": 0.20,
+    "cooldown_profile": "1-sqrt"
+  },
+  "loss": {
+    "default_objective": "unclamped_soft_ce",
+    "label_smoothing": 0.0,
+    "w_rps": 0.0,
+    "w_brier": 0.0,
+    "ablation_w_rps_candidates": [0.50],
+    "rlcd_gaussian_logit": false,
+    "reduction": "sum"
+  },
+  "ema": {
+    "type": "dual_edm2",
+    "gammas": [16.97, 6.94],
+    "pause_during_frozen_warmup": true
+  },
+  "packing": {
+    "strategy": "lpt_token_balanced",
+    "max_tokens_per_band": 16384,
+    "max_rows_per_band": 64,
+    "dataloader_num_workers": 2,
+    "persistent_workers": true
+  },
+  "selection": {
+    "weights": "ema",
+    "report_four_separate_claims": true,
+    "require_debiased_ece_and_bootstrap_ci": true,
+    "walled_eval_splits": ["mix_heldout", "decision_index_0_3_public", "decision_index_0_4_1"]
+  },
+  "step_one_target": {
+    "benchmark": "Decision Index 0.3 Public",
+    "comparator": "Amber 150M",
+    "comparator_score": 42.75,
+    "expected_eligible_requests": 140178,
+    "historical_tern_baseline": 10.73
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "workflow_id": "invoice_matching",
+  "version": "1.0.0",
+  "title": "Invoice-to-PO Verification (Independent Transfer Workflow)",
+  "description": "Independently authored AP reconciliation workflow testing whether entity-binding learned from hardware repair tickets transfers without supplying any invoice training rows.",
+  "domain": "finance_operations",
+  "thresholds": {
+    "min_match_confidence": 0.75,
+    "auto_approve_max_usd": 50000.0
+  },
+  "cost_matrix": {
+    "approve_payout": [60.0, 1.0],
+    "hold_invoice": [3.0, 10.0],
+    "escalate_ap_review": [5.0, 5.0]
+  },
+  "questions": [
+    {
+      "qid": "approved_po_target",
+      "kind": "choice",
+      "target_semantics": "audited_fact",
+      "prompt": "Which purchase order does the finance approval memo explicitly clear?",
+      "options": [
+        {"id": "billed_po", "label": "Billed PO", "description": "Approval memo explicitly clears the PO referenced on this invoice."},
+        {"id": "different_po", "label": "Different PO", "description": "Approval memo explicitly clears a different PO number."},
+        {"id": "po_unspecified", "label": "PO Unspecified", "description": "Approval memo omits the PO identifier or is ambiguous."}
+      ]
+    },
+    {
+      "qid": "invoice_match_verified",
+      "kind": "noul",
+      "target_semantics": "audited_fact",
+      "prompt": "Does the approval memo verify payout for the invoice's referenced purchase order?",
+      "negated_prompt": "Does the approval memo fail to verify payout for the invoice's referenced purchase order?",
+      "options": [
+        {"id": "no", "label": "No", "description": "Memo does not verify payout for the billed purchase order."},
+        {"id": "yes", "label": "Yes", "description": "Memo explicitly verifies payout for the billed purchase order."}
+      ]
+    },
+    {
+      "qid": "dispute_severity",
+      "kind": "score",
+      "target_semantics": "empirical_outcome",
+      "prompt": "Rate financial exposure severity if this invoice is misrouted.",
+      "options": [
+        {"id": "s0", "label": "S0 Trivial", "description": "Under $500 minor administrative adjustment."},
+        {"id": "s1", "label": "S1 Standard", "description": "Routine vendor invoice under $5,000."},
+        {"id": "s2", "label": "S2 Material", "description": "Material vendor payout between $5,000 and $25,000."},
+        {"id": "s3", "label": "S3 High-Value", "description": "High-value disbursement of $25,000 or more."}
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "inv_wrong_po_approved",
+      "title": "1. Transfer Test (Mismatch): Approval cleared PO-8820, invoice bills PO-7741",
+      "state": {
+        "invoice_id": "INV-90312",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Submitting invoice INV-90312 referencing PO-7741 for Q4 tooling.",
+        "approval_memo": "Controller approved PO-8820 for immediate settlement. PO-7741 is still pending receiving signoff."
+      }
+    },
+    {
+      "id": "inv_correct_po_approved",
+      "title": "2. Transfer Test (Match): Approval explicitly cleared billed PO-7741",
+      "state": {
+        "invoice_id": "INV-90312-OK",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Submitting invoice INV-90312 referencing PO-7741 for Q4 tooling.",
+        "approval_memo": "Controller approved PO-7741 for immediate settlement after receiving confirmation."
+      }
+    },
+    {
+      "id": "inv_missing_po_number",
+      "title": "3. Transfer Test (Missing Evidence): PO number omitted from approval memo",
+      "state": {
+        "invoice_id": "INV-90312-MISSING",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Submitting invoice INV-90312 referencing PO-7741 for Q4 tooling.",
+        "approval_memo": "Controller approved the quarterly tooling invoice for settlement; PO reference not copied."
+      }
+    }
+  ],
+  "edit_assertions": [
+    {
+      "name": "po_mismatch_held_and_match_approved",
+      "from_example": "inv_wrong_po_approved",
+      "to_example": "inv_correct_po_approved",
+      "expect_action_from": "hold_invoice",
+      "expect_action_to": "approve_payout"
+    }
+  ]
+}

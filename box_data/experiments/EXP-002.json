@@ -1,0 +1,24 @@
+{
+  "experiment_id": "EXP-002",
+  "incumbent_release_id": "tern-150m-v0.1",
+  "candidate_release_id": "tern-150m-v0.2",
+  "hypothesis": "Training bare UltraBERT-150M + Prefix-Tree + Cosine head + plain unclamped soft CE on verified entity-binding pairs fixes INC-repair-001 and transfers to unseen invoice_matching.",
+  "control_description": "Compared against EXP-001 broad-only matched budget & tern-150m-v0.1 incumbent.",
+  "case_family_ids": [
+    "CF-entity-binding-001"
+  ],
+  "status": "promoted",
+  "metrics_delta": {
+    "permanent_regressions": "2/4 -> 4/4 PASS",
+    "linguistic_loaner_and_ambig_fixed": "0/2 -> 2/2 PASS",
+    "invoice_matching_transfer": "1/2 -> 2/2 PASS",
+    "menu_rotation_flips": "0.0%"
+  },
+  "cost": {
+    "reviewer_hours": 1.5,
+    "teacher_calls": 420,
+    "gpu_hours": 2.1
+  },
+  "verdict_note": "PROMOTED: fixed INC-repair-001, preserved requested_remedy, transferred cleanly to invoice_matching; remaining multi-hop re-swap failure documented honestly.",
+  "created_ts": 1795145827.034752
+}

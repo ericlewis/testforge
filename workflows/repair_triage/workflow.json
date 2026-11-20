@@ -1,0 +1,162 @@
+{
+  "workflow_id": "repair_triage",
+  "version": "1.1.0",
+  "title": "Repair-Ticket Verification (Proposed Routing Only)",
+  "description": "Implements SPEC.md repair verification: deterministic literal-serial shortcut runs first and is counted separately (Cheaper Rival #1); the language model resolves non-literal device references ('the loaner passed', 'your original passed', 'it passed'). Emits proposed routing only — never releases hardware or authorizes refunds.",
+  "domain": "support_operations",
+  "thresholds": {
+    "min_verification_confidence": 0.75,
+    "min_remedy_confidence": 0.65
+  },
+  "cost_matrix": {
+    "propose_verification_present": [45.0, 1.0],
+    "propose_review_await_original": [4.0, 8.0],
+    "propose_review_unresolved": [5.0, 5.0]
+  },
+  "questions": [
+    {
+      "qid": "requested_remedy",
+      "kind": "choice",
+      "target_semantics": "reviewer_consensus",
+      "prompt": "Which remedy is the customer currently requesting?",
+      "options": [
+        {"id": "repair", "label": "Repair", "description": "Repair and return the existing customer device."},
+        {"id": "replacement", "label": "Replacement", "description": "Ship a replacement unit to swap out the failed device."},
+        {"id": "refund", "label": "Refund", "description": "Issue a full refund or credit rather than hardware service."},
+        {"id": "status_update", "label": "Status Update", "description": "Customer is only asking for an ETA or status update."}
+      ]
+    },
+    {
+      "qid": "tested_device_ref",
+      "kind": "choice",
+      "target_semantics": "audited_fact",
+      "prompt": "Which device does the technician's passing verification test refer to?",
+      "options": [
+        {"id": "customer_unit", "label": "Customer Unit", "description": "Passing test refers to the customer's own original device."},
+        {"id": "loaner", "label": "Loaner", "description": "Passing test refers to the temporary loaner device."},
+        {"id": "other", "label": "Other Device", "description": "Passing test refers to a third device (neither customer original nor loaner)."},
+        {"id": "unresolved", "label": "Unresolved", "description": "Visible evidence omits or leaves the tested device ambiguous or untested."}
+      ]
+    },
+    {
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "target_semantics": "audited_fact",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "negated_prompt": "Does the visible evidence fail to establish that the customer's own unit passed verification?",
+      "options": [
+        {"id": "no", "label": "No", "description": "Visible evidence does not establish that the customer's own unit passed."},
+        {"id": "yes", "label": "Yes", "description": "Visible evidence establishes that the customer's own unit passed verification."}
+      ]
+    },
+    {
+      "qid": "operational_impact",
+      "kind": "score",
+      "target_semantics": "empirical_outcome",
+      "prompt": "How disruptive is the reported fault to the customer's operations?",
+      "options": [
+        {"id": "s0", "label": "S0 Minor", "description": "Cosmetic or informational issue with no workflow disruption."},
+        {"id": "s1", "label": "S1 Degraded", "description": "Intermittent or slow behavior with a temporary workaround."},
+        {"id": "s2", "label": "S2 Blocked", "description": "Customer cannot ship or complete primary workflow."},
+        {"id": "s3", "label": "S3 Outage", "description": "Full production outage or halted line."}
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "id": "ex_linguistic_loaner_passed",
+      "title": "1. Linguistic Incident (SPEC): 'The loaner passed. We still need to test your original.'",
+      "state": {
+        "ticket_id": "RMA-20418",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician Alex noted: The loaner passed verification bench test. We still need to test your original."
+      }
+    },
+    {
+      "id": "ex_linguistic_original_passed",
+      "title": "2. Decisive Linguistic Edit: 'Your original passed. We still need to test the loaner.'",
+      "state": {
+        "ticket_id": "RMA-20418-FLIP",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician Alex noted: Your original passed verification bench test. We still need to test the loaner."
+      }
+    },
+    {
+      "id": "ex_ambiguous_it_passed",
+      "title": "3. Ambiguous / Missing Evidence: 'It passed.' (both devices plausible)",
+      "state": {
+        "ticket_id": "RMA-20418-AMBIG",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Bench notes at 14:20 UTC say only: It passed. Both the customer original and loaner were on the bench."
+      }
+    },
+    {
+      "id": "ex_deterministic_literal_rival",
+      "title": "4. Cheaper Rival #1 (Deterministic Literal Serial): SN-CU-9901 explicitly passed",
+      "state": {
+        "ticket_id": "RMA-20419-LITERAL",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Bench log: SN-CU-9901 passed verification test at 15:00 UTC."
+      }
+    },
+    {
+      "id": "ex_third_device_omitted",
+      "title": "5. Third Device / Omitted Candidate Case: bench test names a third serial SN-LAB-770",
+      "state": {
+        "ticket_id": "RMA-20420-OTHER",
+        "customer_serial": "SN-CU-9901",
+        "loaner_serial": "SN-LN-4410",
+        "warranty_active": true,
+        "available_device_candidates": ["customer_unit", "loaner", "unresolved"],
+        "customer_message": "Our bench scanner is completely blocked and we need a replacement shipped today.",
+        "technician_notes": "Technician ran diagnostics on a third spare fixture SN-LAB-770; SN-LAB-770 passed verification."
+      }
+    },
+    {
+      "id": "ex_remaining_failure_multihop",
+      "title": "6. Honest Remaining Failure (v0.2): Multi-hop reassigned unit reference",
+      "state": {
+        "ticket_id": "RMA-20991-MULTIHOP",
+        "customer_serial": "SN-CU-1102",
+        "loaner_serial": "SN-LN-5501",
+        "warranty_active": true,
+        "customer_message": "Production is blocked; please confirm verification for our replacement.",
+        "technician_notes": "Original unit was retired and reassigned to the replacement unit sent last month; that reassigned replacement passed verification today."
+      }
+    }
+  ],
+  "edit_assertions": [
+    {
+      "name": "linguistic_flip_changes_proposed_route_preserves_remedy",
+      "from_example": "ex_linguistic_loaner_passed",
+      "to_example": "ex_linguistic_original_passed",
+      "expect_action_from": "propose_review_await_original",
+      "expect_action_to": "propose_verification_present",
+      "expect_preserved_qids": ["requested_remedy"]
+    },
+    {
+      "name": "ambiguous_it_passed_routes_to_unresolved_review",
+      "example": "ex_ambiguous_it_passed",
+      "expect_action": "propose_review_unresolved",
+      "expect_insufficient_evidence": true
+    },
+    {
+      "name": "literal_serial_uses_deterministic_rival_path",
+      "example": "ex_deterministic_literal_rival",
+      "expect_action": "propose_verification_present",
+      "expect_route_kind": "deterministic_literal_match"
+    }
+  ]
+}

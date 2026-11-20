@@ -1,0 +1,22 @@
+{
+  "experiment_id": "EXP-001",
+  "incumbent_release_id": "tern-150m-v0.1",
+  "candidate_release_id": null,
+  "hypothesis": "Matched-budget broad ordinary training without paired entity-binding families fixes INC-repair-001.",
+  "control_description": "Same 2M update budget spent on broad ordinary support/routing records.",
+  "case_family_ids": [
+    "CF-entity-binding-001"
+  ],
+  "status": "rejected",
+  "metrics_delta": {
+    "serial_pairs_both_sides": "0/60 -> 0/60",
+    "permanent_regression_fixed": false
+  },
+  "cost": {
+    "reviewer_hours": 0.5,
+    "teacher_calls": 0,
+    "gpu_hours": 1.2
+  },
+  "verdict_note": "FAILED control: broad-only updates did not fix serial binding (0/60 both-sides-correct).",
+  "created_ts": 1795145827.03475
+}
