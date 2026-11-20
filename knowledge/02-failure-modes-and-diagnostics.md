@@ -13,7 +13,39 @@ Every engineering change in TestForge must trace to a **verified intervention**,
 | **Option-token truncation (`Sev`)** | Increasing option-token budget `256 → 512` raised base Laya zero-shot Banking77 accuracy from **15.8% → 31.2%** (`512/192 → 1024/256` lifted CE training accuracy `78.2% → 78.9%`). | Mandatory **Visibility Accounting** on every request and release scorecard: verify which state evidence and option definitions actually reached the model. |
 | **Repair counterfactual experiment (Gemma)** | Broad-only control got **0/60** serial pairs and **10/60** intent pairs right on both sides; paired tuning reached **37/60** and **60/60**, *yet still missed signoff on the original hard ticket*. | Build 5-artifact case families AND preserve the original user incident as a **permanent named regression**—average lift and an unresolved user incident can coexist. |
 | **LR overshoot & EMA ECE shift (Step 14,586)** | Raw slightly beat EMA on Original Tern 5k (`87.92% vs 87.68%`), while EMA lifted unseen `mix_heldout` `+3.08 pp` (`52.54% → 55.62%`)—yet EMA *worsened* ECE on 4 of 5 panels because weight averaging dampens alignment norms while raising accuracy. | Use gentler UltraBERT LR (`1.2e-5` enc / `1.2e-4` head), exempt scales/norms from WD, and always fit post-hoc calibration on **EMA/merged weights** (never raw weights). |
+| **Workflow state format & over-deferral (Checkpoint `83,402`, 216 cases)** | On identical facts/rules/questions/labels, original accuracy shifted from **28/216** (JSON) and **22/216** (tickets/memos) to **67/216** (plain-text field lines); decisive-edit pairs went **8/216** (JSON) and **2/216** (memos) → **42/216** (field lines). Entity binding jumped **0/36 → 17/36 → 34/36** (**30/36** decisive pairs) and attachment rose **596/864 → 852/864** in memos, yet complete cases still deferred **188/216** (JSON/memos) and **148/216** (field lines), with `waiver` and `corroboration` at **0/36** in every format. | Render structured states as **plain-text labeled field lines** (`key: value`) rather than JSON; always measure complete-case false-review deferral alongside missing-evidence escalation; test/train across both field lines and realistic prose memos; track per-mechanism decisive-edit pairs explicitly. |
 | **Probability semantics conflation** | A `0.70` can mean audited service record fact, 7/10 reviewer consensus, 70% empirical reopen rate, or one teacher's confidence. | Require explicit `target_semantics` on every workflow question and label; never mix them silently in a single scorecard. |
+
+---
+
+## 1.1 State Presentation Format & Over-Deferral Forensics (Checkpoint `83,402`)
+
+Paired 216-case evaluation on UltraBERT checkpoint **83,402** (`ema-unit`, 6 mechanisms × 36 families = 216 cases; identical underlying facts, rules, questions, and labels) comparing **JSON** vs. **realistic tickets and memos** vs. **plain-text field lines** ([workflow-format-comparison.json](file:///Users/ericlewis/.codex/visualizations/2026/11/20/01a1f72a-d808-7e80-b0f4-24d86dac232d/workflow-format-comparison.json), [testforge-216-memos.jsonl](file:///Users/ericlewis/.codex/visualizations/2026/11/20/01a1f72a-d808-7e80-b0f4-24d86dac232d/testforge-216-memos.jsonl)):
+
+| Result Metric | JSON | Tickets and Memos | Plain-Text Field Lines |
+| :--- | :---: | :---: | :---: |
+| **Original judgment correct** (`/216`) | `28/216` | `22/216` | **`67/216`** |
+| **Both sides of decisive edit correct** (`/216`) | `8/216` | `2/216` | **`42/216`** |
+| **Complete originals deferred to `review`** (`/216`) | `188/216` | `188/216` | **`148/216`** |
+| **Stable on irrelevant edit** (`/216`) | `214/216` | **`216/216`** | `209/216` |
+| **Missing evidence routed to `review`** (`/216`) | **`216/216`** | `204/216` | `211/216` |
+| **Sibling / attachment question correct** (`/864`) | `596/864` | **`852/864`** | `642/864` |
+
+Per-mechanism original accuracy (`/36`) and decisive-edit pairs correct (`dec_both / 36`):
+
+| Mechanism (`n = 36` families) | JSON (`orig` / `dec_both`) | Tickets & Memos (`orig` / `dec_both`) | Plain-Text Field Lines (`orig` / `dec_both`) |
+| :--- | :---: | :---: | :---: |
+| `entity_binding` | `0/36` (`0`) | `17/36` (`2`) | **`34/36` (`30`)** |
+| `approval_limit` | `23/36` (`8`) | `0/36` (`0`) | **`23/36` (`12`)** |
+| `prerequisites` | `5/36` (`0`) | `2/36` (`0`) | **`10/36`** (`0`) |
+| `latest_revision` | `0/36` (`0`) | **`3/36`** (`0`) | `0/36` (`0`) |
+| `corroboration` | `0/36` (`0`) | `0/36` (`0`) | `0/36` (`0`) |
+| `waiver` | `0/36` (`0`) | `0/36` (`0`) | `0/36` (`0`) |
+
+**Operating rules enforced across TestForge:**
+1. **Default to plain-text labeled field lines (`key: value`)** instead of raw JSON when rendering structured workflow state (`render_tern_state` should keep flattening nested structures into labeled lines rather than falling back to JSON syntax).
+2. **Track over-deferral explicitly:** never evaluate routing solely on missing-evidence safety (`216/216` review on incomplete inputs means little if `148–188/216` complete cases also collapse into `review`).
+3. **Train and test on both labeled field lines and realistic prose tickets/memos** once specializing on workflows, and require per-mechanism decisive-pair gates so aggregate attachment gains (`852/864`) never mask `0/36` failures on `waiver`, `corroboration`, `latest_revision`, or `prerequisites`.
 
 ---
 
