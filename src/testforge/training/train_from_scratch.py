@@ -336,6 +336,7 @@ if _HAS_TORCH:
         local_window_radius: int | None,
         pad_token_id: int = 0,
         pad_multiple: int = 64,
+        allow_state_to_single_q: bool = False,
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
         B = len(items)
@@ -361,11 +362,19 @@ if _HAS_TORCH:
             pos_ids[b, :ul] = seq.logical_pos[:ul]
 
             # Masks computed on exact unpadded length `ul`, then placed into `[ul, ul]` slice!
-            g_sub = build_dense_tree_mask_np(seq, is_causal=False, local_window_radius=None)
+            g_sub = build_dense_tree_mask_np(
+                seq,
+                is_causal=False,
+                local_window_radius=None,
+                allow_state_to_single_q=allow_state_to_single_q,
+            )
             g_mask[b, :ul, :ul] = g_sub[:ul, :ul]
             if l_mask is not None and local_window_radius is not None:
                 l_sub = build_dense_tree_mask_np(
-                    seq, is_causal=False, local_window_radius=local_window_radius
+                    seq,
+                    is_causal=False,
+                    local_window_radius=local_window_radius,
+                    allow_state_to_single_q=allow_state_to_single_q,
                 )
                 l_mask[b, :ul, :ul] = l_sub[:ul, :ul]
 
@@ -460,6 +469,7 @@ if _HAS_TORCH:
         device: torch.device,
         shadow: Mapping[str, torch.Tensor] | None = None,
         calibrator: LogCardinalityTemperatureCalibrator | None = None,
+        allow_state_to_single_q: bool | None = None,
     ) -> dict[str, Any]:
         model.eval()
         logits_list: list[list[float]] = []
@@ -468,10 +478,19 @@ if _HAS_TORCH:
         q_types_list: list[int] = []
 
         loc_rad = model.backbone_spec.local_window_radius
+        s2q = (
+            model.decision_config.allow_state_to_single_q
+            if allow_state_to_single_q is None
+            else bool(allow_state_to_single_q)
+        )
         with _temporary_shadow(model, shadow):
             for chunk in iter_bucketed_batches(items, batch_size, shuffle=False):
                 batch = collate_tree_batch(
-                    chunk, local_window_radius=loc_rad, pad_token_id=pad_token_id, device=device
+                    chunk,
+                    local_window_radius=loc_rad,
+                    pad_token_id=pad_token_id,
+                    allow_state_to_single_q=s2q,
+                    device=device,
                 )
                 logits = model.forward_tree_batch(batch).cpu().float().numpy()
                 for row_idx, it in enumerate(chunk):
@@ -559,8 +578,13 @@ if _HAS_TORCH:
             state_truncated=False,
         )
         loc_rad = model.backbone_spec.local_window_radius
-        ba = collate_tree_batch([item_a], local_window_radius=loc_rad, pad_token_id=pad_token_id, device=device)
-        bb = collate_tree_batch([item_b], local_window_radius=loc_rad, pad_token_id=pad_token_id, device=device)
+        s2q = model.decision_config.allow_state_to_single_q
+        ba = collate_tree_batch(
+            [item_a], local_window_radius=loc_rad, pad_token_id=pad_token_id, allow_state_to_single_q=s2q, device=device
+        )
+        bb = collate_tree_batch(
+            [item_b], local_window_radius=loc_rad, pad_token_id=pad_token_id, allow_state_to_single_q=s2q, device=device
+        )
         za = model.forward_tree_batch(ba)[0].cpu().float()
         zb = model.forward_tree_batch(bb)[0].cpu().float()[inv_perm]
         max_diff = float((za - zb).abs().max().item())
@@ -598,15 +622,19 @@ if _HAS_TORCH:
 
         hf_cfg = AutoConfig.from_pretrained(args.backbone, trust_remote_code=True, local_files_only=True)
         spec = inspect_hf_model_config(hf_cfg)
+        head_width = int(args.head_width)
+        jh_cfg_file = Path(args.backbone) / "joint_head_config.json"
+        if args.head == "native_cosine" and head_width == 384 and jh_cfg_file.exists():
+            head_width = int(json.loads(jh_cfg_file.read_text(encoding="utf-8")).get("width", 512))
         dec_cfg = DecisionConfig(
             backbone_id=str(args.backbone),
             model_type=spec.model_type,
             sequence="tree",
             head_type=args.head,
-            head_width=args.head_width,
+            head_width=head_width,
             scalar_mix_stride=args.scalar_mix_stride,
             use_input_norm=args.pre_head_norm,
-            allow_state_to_single_q=False,
+            allow_state_to_single_q=bool(args.allow_state_to_single_q),
             max_seq_len=args.max_seq_len,
             pad_multiple=64,
         )
@@ -765,7 +793,11 @@ if _HAS_TORCH:
                     print(f"[step {global_step}] Unfroze backbone & reset DualEDM2PowerEMA (t=1 starts clean)", flush=True)
 
                 batch = collate_tree_batch(
-                    chunk, local_window_radius=loc_rad, pad_token_id=pad_id, device=device
+                    chunk,
+                    local_window_radius=loc_rad,
+                    pad_token_id=pad_id,
+                    allow_state_to_single_q=args.allow_state_to_single_q,
+                    device=device,
                 )
                 tokens_seen += int(batch["input_ids"].numel())
                 logits = model.forward_tree_batch(batch)
@@ -805,7 +837,12 @@ if _HAS_TORCH:
                         running_micro = 0
                         running_grad_norm = 0.0
                         running_opt_steps = 0
-                        scales = [round(float(x), 3) for x in torch.exp(model.head.log_scale.detach()).cpu().tolist()] if hasattr(model.head, "log_scale") else []
+                        if hasattr(model.head, "log_scale"):
+                            scales = [round(float(x), 3) for x in torch.exp(model.head.log_scale.detach()).cpu().tolist()]
+                        elif hasattr(model.head, "logit_scale"):
+                            scales = [round(float(torch.exp(model.head.logit_scale.detach()).item()), 3)]
+                        else:
+                            scales = []
                         ev = {
                             "event": "train",
                             "step": global_step,
@@ -905,9 +942,10 @@ if _HAS_TORCH:
         summary = {
             "backbone": str(args.backbone),
             "head": args.head,
-            "head_width": args.head_width,
+            "head_width": head_width,
             "use_input_norm": args.pre_head_norm,
             "scalar_mix_stride": args.scalar_mix_stride,
+            "allow_state_to_single_q": args.allow_state_to_single_q,
             "max_grad_norm": args.max_grad_norm,
             "encoder_lr": args.encoder_lr,
             "head_lr": args.head_lr,
@@ -948,9 +986,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--extra-val-parquet", nargs="*", default=[])
     parser.add_argument("--extra-val-max-rows", type=int, default=2000)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--head", default="cosine", choices=["cosine", "hybrid_sab"])
+    parser.add_argument("--head", default="cosine", choices=["cosine", "hybrid_sab", "native_cosine"])
     parser.add_argument("--head-width", type=int, default=384)
     parser.add_argument("--pre-head-norm", action="store_true")
+    parser.add_argument("--allow-state-to-single-q", action="store_true")
     parser.add_argument("--scalar-mix-stride", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--batch-size", type=int, default=16)

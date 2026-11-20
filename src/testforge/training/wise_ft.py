@@ -18,6 +18,7 @@ try:
 
     from testforge.eval.workflow_bench import predict_workflow_records, render_workflow_state, score_workflow_predictions
     from testforge.modeling.decision_model import TypedDecisionModel
+    from testforge.modeling.heads import NativeJointCosineHead
     from testforge.schemalab.workflow_generator import generate_workflows
     from testforge.training.train_from_scratch import evaluate_items, load_tern_parquet_examples, pretokenize_examples
 
@@ -90,6 +91,22 @@ if _HAS_TORCH:
         ).to(device)
         ft_model.eval()
         ft_bb_sd = {k: v.detach().cpu().clone() for k, v in ft_model.backbone.state_dict().items()}
+        ft_head_sd = {k: v.detach().cpu().clone() for k, v in ft_model.head.state_dict().items()}
+
+        base_head_sd: dict[str, torch.Tensor] | None = None
+        base_path = Path(base_model_dir)
+        if isinstance(ft_model.head, NativeJointCosineHead) and (base_path / "joint_head.safetensors").exists():
+            from safetensors.torch import load_file
+
+            cand = load_file(str(base_path / "joint_head.safetensors"))
+            if set(cand.keys()) == set(ft_head_sd.keys()) and all(cand[k].shape == ft_head_sd[k].shape for k in ft_head_sd):
+                base_head_sd = {k: v.detach().cpu().clone() for k, v in cand.items()}
+        elif (base_path / "decision_head.pt").exists():
+            cand = torch.load(base_path / "decision_head.pt", map_location="cpu")
+            if isinstance(cand, dict) and set(cand.keys()) == set(ft_head_sd.keys()) and all(
+                cand[k].shape == ft_head_sd[k].shape for k in ft_head_sd
+            ):
+                base_head_sd = {k: v.detach().cpu().clone() for k, v in cand.items()}
 
         eval_datasets: dict[str, Any] = {}
         for spec_str in eval_specs:
@@ -107,6 +124,7 @@ if _HAS_TORCH:
         results: dict[str, Any] = {
             "base_model": str(base_model_dir),
             "finetuned_model": str(finetuned_dir),
+            "head_blended": bool(base_head_sd is not None),
             "alphas": [float(a) for a in alphas],
             "sweep": [],
         }
@@ -121,6 +139,11 @@ if _HAS_TORCH:
             ft_model.backbone.load_state_dict(
                 {k: v.to(device=device) for k, v in blended_bb.items()}, strict=True
             )
+            if base_head_sd is not None:
+                blended_hd = blend_state_dicts_fp64(base_head_sd, ft_head_sd, a_val)
+                ft_model.head.load_state_dict(
+                    {k: v.to(device=device) for k, v in blended_hd.items()}, strict=True
+                )
             row: dict[str, Any] = {"alpha": a_val, "eval": {}}
             for name, items in eval_datasets.items():
                 ev = evaluate_items(ft_model, items, batch_size=batch_size, pad_token_id=pad_id, device=device)
@@ -154,6 +177,9 @@ if _HAS_TORCH:
         if save_best_dir is not None and best_alpha is not None:
             blended_bb = blend_state_dicts_fp64(base_bb_sd, ft_bb_sd, best_alpha)
             ft_model.backbone.load_state_dict({k: v.to(device=device) for k, v in blended_bb.items()}, strict=True)
+            if base_head_sd is not None:
+                blended_hd = blend_state_dicts_fp64(base_head_sd, ft_head_sd, best_alpha)
+                ft_model.head.load_state_dict({k: v.to(device=device) for k, v in blended_hd.items()}, strict=True)
             out_dir = Path(save_best_dir)
             ft_model.save_pretrained(out_dir)
             tokenizer.save_pretrained(out_dir)

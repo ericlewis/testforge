@@ -305,6 +305,35 @@ if _HAS_TORCH:
             return (scale * cos_sim).masked_fill(~opt_mask, -1e4)
 
 
+    class NativeJointCosineHead(nn.Module):
+        """
+        Drop-in FP32 head matching `ericlewis/tern-ultrabert-150m-decisions-17m`
+        (`joint_head.safetensors`: 9 tensors with Linear+LayerNorm projections and shared `logit_scale`).
+        """
+
+        def __init__(self, hidden_size: int, width: int = 512, init_scale: float = 8.0):
+            super().__init__()
+            self.hidden_size = int(hidden_size)
+            self.width = int(width)
+            self.question_projection = nn.Sequential(nn.Linear(hidden_size, width), nn.LayerNorm(width))
+            self.option_projection = nn.Sequential(nn.Linear(hidden_size, width), nn.LayerNorm(width))
+            self.logit_scale = nn.Parameter(torch.tensor(math.log(init_scale), dtype=torch.float32))
+
+        def score_pooled(
+            self,
+            q_vecs: torch.Tensor,
+            o_vecs: torch.Tensor,
+            opt_mask: torch.Tensor,
+            q_types: torch.Tensor,
+            q_num_opts: torch.Tensor,
+        ) -> torch.Tensor:
+            q_hat = F.normalize(self.question_projection(q_vecs.float()), p=2, dim=-1, eps=1e-6)
+            o_hat = F.normalize(self.option_projection(o_vecs.float()), p=2, dim=-1, eps=1e-6)
+            cos_sim = (q_hat.unsqueeze(1) * o_hat).sum(dim=-1)
+            scale = self.logit_scale.float().clamp(max=math.log(100.0)).exp()
+            return (scale * cos_sim).masked_fill(~opt_mask, -1e4)
+
+
     class LMHeadLogprobReadout(nn.Module):
         """
         Extracts calibrated option logits directly from a pretrained HF causal decoder's

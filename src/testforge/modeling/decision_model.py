@@ -30,7 +30,12 @@ try:
     import torch.nn as nn
     import torch.nn.functional as F
 
-    from testforge.modeling.heads import CosineSpanHead, HybridSetAttentionHead, LMHeadLogprobReadout
+    from testforge.modeling.heads import (
+        CosineSpanHead,
+        HybridSetAttentionHead,
+        LMHeadLogprobReadout,
+        NativeJointCosineHead,
+    )
 
     _HAS_TORCH = True
 except ImportError:  # pragma: no cover
@@ -72,6 +77,11 @@ if _HAS_TORCH:
                     width=decision_config.head_width,
                     use_input_norm=decision_config.use_input_norm,
                 )
+            elif decision_config.head_type == "native_cosine":
+                self.head = NativeJointCosineHead(
+                    hidden_size=hidden_size,
+                    width=decision_config.head_width,
+                )
             elif decision_config.head_type == "lm_head":
                 self.head = LMHeadLogprobReadout()
             else:
@@ -90,12 +100,27 @@ if _HAS_TORCH:
 
             path = Path(model_id_or_path)
             cfg_file = path / "decision_config.json"
+            joint_head_path = path / "joint_head.safetensors"
+            joint_cfg_path = path / "joint_head_config.json"
             if decision_config is None and cfg_file.exists():
                 decision_config = DecisionConfig.from_dict(json.loads(cfg_file.read_text(encoding="utf-8")))
 
             hf_cfg = AutoConfig.from_pretrained(model_id_or_path, trust_remote_code=trust_remote_code)
             spec = inspect_hf_model_config(hf_cfg)
-            if decision_config is None:
+            if decision_config is None and joint_head_path.exists():
+                jh_cfg = json.loads(joint_cfg_path.read_text(encoding="utf-8")) if joint_cfg_path.exists() else {}
+                decision_config = DecisionConfig(
+                    backbone_id=str(model_id_or_path),
+                    model_type=spec.model_type,
+                    sequence="tree",
+                    head_type="native_cosine",
+                    head_width=int(jh_cfg.get("width", 512)),
+                    scalar_mix_stride=spec.recommended_scalar_mix_stride,
+                    allow_state_to_single_q=False,
+                    max_seq_len=min(4096, spec.native_max_context),
+                    pad_multiple=64,
+                )
+            elif decision_config is None:
                 decision_config = DecisionConfig(
                     backbone_id=str(model_id_or_path),
                     model_type=spec.model_type,
@@ -120,6 +145,10 @@ if _HAS_TORCH:
             head_path = path / "decision_head.pt"
             if head_path.exists():
                 model.head.load_state_dict(torch.load(head_path, map_location="cpu"))
+            elif isinstance(model.head, NativeJointCosineHead) and joint_head_path.exists():
+                from safetensors.torch import load_file
+
+                model.head.load_state_dict(load_file(str(joint_head_path)), strict=True)
             return model
 
         def save_pretrained(self, save_dir: str | Path) -> None:
@@ -128,6 +157,18 @@ if _HAS_TORCH:
             if hasattr(self.backbone, "save_pretrained"):
                 self.backbone.save_pretrained(out)
             torch.save(self.head.state_dict(), out / "decision_head.pt")
+            if isinstance(self.head, NativeJointCosineHead):
+                from safetensors.torch import save_file
+
+                head_sd = {k: v.detach().cpu().contiguous() for k, v in self.head.state_dict().items()}
+                save_file(head_sd, str(out / "joint_head.safetensors"))
+                jh_cfg = {
+                    "kind": "cosine",
+                    "hidden_size": self.head.hidden_size,
+                    "width": self.head.width,
+                    "scale": round(float(self.head.logit_scale.detach().exp().item()), 6),
+                }
+                (out / "joint_head_config.json").write_text(json.dumps(jh_cfg, indent=2), encoding="utf-8")
             (out / "decision_config.json").write_text(
                 json.dumps(self.decision_config.to_dict(), indent=2), encoding="utf-8"
             )

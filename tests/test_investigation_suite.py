@@ -189,6 +189,75 @@ class TestInvestigationSuite(unittest.TestCase):
         self.assertTrue(torch.allclose(mid["w"], torch.tensor([2.0, 4.0], dtype=torch.float32)))
         self.assertTrue(torch.equal(mid["head_only"], ft_sd["head_only"]))
 
+    @unittest.skipUnless(_HAS_TORCH, "PyTorch not installed in local environment")
+    def test_native_joint_cosine_head_schema_zero_wd_and_roundtrip(self) -> None:
+        from safetensors.torch import load_file, save_file
+        from testforge.core.types import TYPE_CHOICE, DecisionConfig
+        from testforge.modeling.decision_model import TypedDecisionModel
+        from testforge.modeling.heads import NativeJointCosineHead
+        from testforge.training.losses import audit_zero_wd_names, build_optimizer_param_groups
+
+        class _MockConfig:
+            model_type = "modernbert"
+            hidden_size = 32
+            num_hidden_layers = 2
+            max_position_embeddings = 512
+
+        class _TinyBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = _MockConfig()
+                self.lin = nn.Linear(32, 32)
+
+        class _TinyModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.backbone = _TinyBackbone()
+                self.head = NativeJointCosineHead(hidden_size=32, width=16, init_scale=8.0)
+
+        m = _TinyModel().eval()
+        expected_keys = {
+            "logit_scale",
+            "question_projection.0.weight",
+            "question_projection.0.bias",
+            "question_projection.1.weight",
+            "question_projection.1.bias",
+            "option_projection.0.weight",
+            "option_projection.0.bias",
+            "option_projection.1.weight",
+            "option_projection.1.bias",
+        }
+        self.assertEqual(set(m.head.state_dict().keys()), expected_keys)
+        groups = build_optimizer_param_groups(m, encoder_lr=1.5e-5, head_lr=3e-4)
+        self.assertEqual(audit_zero_wd_names(groups), [])
+
+        # Choice permutation invariance & TypedDecisionModel save_pretrained -> joint_head.safetensors
+        torch.manual_seed(9)
+        q_vec = torch.randn(1, 32)
+        o_vecs = torch.randn(1, 4, 32)
+        mask = torch.ones(1, 4, dtype=torch.bool)
+        perm = torch.tensor([2, 0, 3, 1])
+        inv_perm = torch.argsort(perm)
+        z_a = m.head.score_pooled(q_vec, o_vecs, mask, torch.tensor([TYPE_CHOICE]), torch.tensor([4]))[0]
+        z_b = m.head.score_pooled(q_vec, o_vecs[:, perm, :], mask, torch.tensor([TYPE_CHOICE]), torch.tensor([4]))[0][inv_perm]
+        self.assertLess(float((z_a - z_b).abs().max().item()), 1e-5)
+
+        cfg = DecisionConfig(backbone_id="mock", model_type="modernbert", sequence="tree", head_type="native_cosine", head_width=16)
+        dm = TypedDecisionModel(_TinyBackbone(), cfg)
+        dm.head.load_state_dict(m.head.state_dict(), strict=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            dm.save_pretrained(tmp)
+            jh_path = Path(tmp) / "joint_head.safetensors"
+            jh_cfg_path = Path(tmp) / "joint_head_config.json"
+            self.assertTrue(jh_path.exists())
+            self.assertTrue(jh_cfg_path.exists())
+            reloaded = load_file(str(jh_path))
+            self.assertEqual(set(reloaded.keys()), expected_keys)
+            for k in expected_keys:
+                self.assertTrue(torch.equal(reloaded[k], m.head.state_dict()[k]))
+            # Verify explicit save_file roundtrip
+            save_file(reloaded, str(jh_path))
+
 
 if __name__ == "__main__":
     unittest.main()

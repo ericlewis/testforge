@@ -152,7 +152,7 @@ class DecisionConfig:
     backbone_id: str = "ericlewis/ultrabert-150m-reranker"
     model_type: str = "ultrabert"
     sequence: Literal["tree", "tree_causal", "lm_head", "sequential"] = "tree"
-    head_type: Literal["hybrid_sab", "cosine", "lm_head"] = "hybrid_sab"
+    head_type: Literal["hybrid_sab", "cosine", "native_cosine", "lm_head"] = "hybrid_sab"
     head_width: int = 384
     sab_heads: int = 6
     sab_ffn: int = 768
