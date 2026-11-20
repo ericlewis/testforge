@@ -60,6 +60,22 @@ class TestInvestigationSuite(unittest.TestCase):
         # Single-key {"input": ...} passthrough preserved
         self.assertEqual(render_state_field_lines(json.dumps({"input": "hello world"})), "hello world")
 
+        # Nested lists-of-lists and nested dicts-inside-lists must preserve structure cleanly
+        nested = render_state_field_lines(
+            json.dumps(
+                {
+                    "directed_edges": [["node_0", "node_1"], ["node_0", "node_5"]],
+                    "worlds": [{"attributes": {"warm": True, "heavy": False}, "weight": 3}],
+                }
+            )
+        )
+        self.assertNotIn("{", nested)
+        self.assertNotIn("}", nested)
+        self.assertNotIn("True", nested)
+        self.assertNotIn("False", nested)
+        self.assertIn("directed_edges: [node_0, node_1]; [node_0, node_5]", nested)
+        self.assertIn("worlds: attributes=(warm=true, heavy=false), weight=3", nested)
+
     def test_workflow_bench_scoring_memo_and_disjoint_export_guard(self) -> None:
         recs = list(generate_workflows(seed=3407, families_per_cell=12))
         self.assertEqual(len(recs), 864)  # 216 families x 4 variants

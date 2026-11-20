@@ -14,12 +14,23 @@ def _format_scalar(val: Any) -> str:
     return str(val).strip()
 
 
+def _format_inline_value(val: Any) -> str:
+    if isinstance(val, Mapping):
+        parts = [f"{k}={_format_inline_value(v)}" for k, v in val.items() if v is not None and v != ""]
+        return "(" + ", ".join(parts) + ")"
+    if isinstance(val, (list, tuple)):
+        parts = [_format_inline_value(x) for x in val if x is not None and x != ""]
+        return "[" + ", ".join(parts) + "]"
+    return _format_scalar(val)
+
+
 def _format_list_item(item: Any) -> str:
     if isinstance(item, Mapping):
-        parts = [f"{k}={_format_scalar(v)}" for k, v in item.items() if v is not None and v != ""]
+        parts = [f"{k}={_format_inline_value(v)}" for k, v in item.items() if v is not None and v != ""]
         return ", ".join(parts)
     if isinstance(item, (list, tuple)):
-        return ", ".join(_format_list_item(x) for x in item if x is not None and x != "")
+        parts = [_format_inline_value(x) for x in item if x is not None and x != ""]
+        return "[" + ", ".join(parts) + "]"
     return _format_scalar(item)
 
 
@@ -35,8 +46,8 @@ def _flatten_field_lines(prefix: str, val: Any, out: list[str]) -> None:
         if not val:
             out.append(f"{prefix}: none" if prefix else "none")
             return
-        has_mapping = any(isinstance(x, Mapping) for x in val)
-        joined = ("; " if has_mapping else ", ").join(
+        has_structured = any(isinstance(x, (Mapping, list, tuple)) for x in val)
+        joined = ("; " if has_structured else ", ").join(
             s for s in (_format_list_item(x) for x in val if x is not None and x != "") if s
         )
         out.append(f"{prefix}: {joined}" if prefix else joined)
