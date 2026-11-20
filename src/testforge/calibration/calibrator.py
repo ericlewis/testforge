@@ -64,8 +64,9 @@ class LogCardinalityTemperatureCalibrator:
         sample_weights: Sequence[float] | None = None,
         brier_weight: float = 0.25,
         l2_reg: float = 1e-4,
+        max_iter: int = 200,
     ) -> dict[str, Any]:
-        """Fits per-type (a_t, b_t) in FP64 via L-BFGS-B minimizing weighted NLL + brier_weight * Brier."""
+        """Fits per-type (a_t, b_t) in vectorized FP64 via L-BFGS-B minimizing weighted NLL + brier_weight * Brier."""
         n = len(logits_list)
         if n == 0:
             raise ValueError("Cannot fit calibrator on empty dataset")
@@ -81,9 +82,20 @@ class LogCardinalityTemperatureCalibrator:
             idxs = [i for i, qt in enumerate(q_types) if int(qt) == t_id]
             if not idxs:
                 continue
-            t_logits = [np.asarray(logits_list[i], dtype=np.float64) for i in idxs]
-            t_targets = [np.asarray(targets_list[i], dtype=np.float64) for i in idxs]
-            t_log_k = np.asarray([math.log(max(2, len(z)) / 2.0) for z in t_logits], dtype=np.float64)
+            n_t = len(idxs)
+            t_widths = [len(logits_list[i]) for i in idxs]
+            max_k = max(t_widths)
+            Z = np.zeros((n_t, max_k), dtype=np.float64)
+            Y = np.zeros((n_t, max_k), dtype=np.float64)
+            valid_mask = np.zeros((n_t, max_k), dtype=bool)
+            for r, idx in enumerate(idxs):
+                w = t_widths[r]
+                if w > 0:
+                    Z[r, :w] = np.asarray(logits_list[idx], dtype=np.float64)
+                    Y[r, :w] = np.asarray(targets_list[idx], dtype=np.float64)
+                    valid_mask[r, :w] = True
+
+            t_log_k = np.asarray([math.log(max(2, w) / 2.0) for w in t_widths], dtype=np.float64)
             t_w = w_all[idxs]
             t_w = t_w / max(float(np.sum(t_w)), 1e-12)
             has_k_spread = bool(np.ptp(t_log_k) > 1e-6)
@@ -91,17 +103,17 @@ class LogCardinalityTemperatureCalibrator:
             def _objective(params: np.ndarray) -> float:
                 a_t = float(params[0])
                 b_t = float(params[1]) if has_k_spread else 0.0
-                total = 0.0
-                for z, y, lk, wi in zip(t_logits, t_targets, t_log_k, t_w):
-                    temp = math.exp(max(-2.5, min(2.5, a_t + b_t * lk)))
-                    scaled = z / temp
-                    scaled = scaled - np.max(scaled)
-                    lse = math.log(float(np.sum(np.exp(scaled))))
-                    log_p = scaled - lse
-                    p = np.exp(log_p)
-                    nll = -float(np.sum(y * log_p))
-                    brier = float(np.sum((p - y) ** 2))
-                    total += wi * (nll + brier_weight * brier)
+                temps = np.exp(np.clip(a_t + b_t * t_log_k, -2.5, 2.5))[:, None]
+                scaled = Z / temps
+                row_max = np.max(np.where(valid_mask, scaled, -np.inf), axis=-1, keepdims=True)
+                shifted = np.where(valid_mask, scaled - row_max, 0.0)
+                exp_s = np.where(valid_mask, np.exp(shifted), 0.0)
+                lse = np.log(np.clip(np.sum(exp_s, axis=-1, keepdims=True), 1e-300, None))
+                log_p = np.where(valid_mask, shifted - lse, 0.0)
+                p = np.where(valid_mask, np.exp(log_p), 0.0)
+                nll = -np.sum(np.where(valid_mask, Y * log_p, 0.0), axis=-1)
+                brier = np.sum(np.where(valid_mask, (p - Y) ** 2, 0.0), axis=-1)
+                total = float(np.dot(t_w, nll + brier_weight * brier))
                 reg = l2_reg * (a_t * a_t + b_t * b_t)
                 return float(total + reg)
 
@@ -110,6 +122,7 @@ class LogCardinalityTemperatureCalibrator:
                 x0=np.array([self.a[t_id], self.b[t_id] if has_k_spread else 0.0], dtype=np.float64),
                 method="L-BFGS-B",
                 bounds=[(-2.5, 2.5), (-1.5, 1.5)],
+                options={"maxiter": max_iter},
             )
             self.a[t_id] = float(res.x[0])
             self.b[t_id] = float(res.x[1]) if has_k_spread else 0.0

@@ -47,7 +47,7 @@ class LPTTokenBalancedStepBatches(_BaseSampler):
         mega_window: int = 8192,
         pad_align: int = 128,
     ):
-        super().__init__(None)
+        super().__init__()
         self.lengths = [min(int(x), max_seq_len) for x in lengths]
         self.max_tokens_per_band = max_tokens_per_band
         self.max_seq_len = max_seq_len
