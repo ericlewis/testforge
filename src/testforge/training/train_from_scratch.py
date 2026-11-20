@@ -31,7 +31,14 @@ import numpy as np
 
 from testforge.calibration.calibrator import LogCardinalityTemperatureCalibrator
 from testforge.calibration.metrics import evaluate_predictions
-from testforge.core.rendering import render_option_compact, render_question_compact, render_state_field_lines
+from testforge.core.rendering import (
+    render_option_compact,
+    render_option_lean_start,
+    render_question_compact,
+    render_question_lean_start,
+    render_state_field_lines,
+    render_state_lean_start,
+)
 from testforge.core.types import (
     KIND_TO_TYPE_ID,
     TYPE_CHOICE,
@@ -126,13 +133,21 @@ def _extract_gold_probs(
     return []
 
 
-def parse_tern_parquet_row(row: Mapping[str, Any]) -> tuple[list[dict[str, Any]], int]:
+def parse_tern_parquet_row(
+    row: Mapping[str, Any],
+    *,
+    render_format: str = "compact",
+) -> tuple[list[dict[str, Any]], int]:
     """
     Parses one row from `tern-amber-like-gold-v1` or `tern-public-core-v1`.
     Returns `(admitted_examples, quarantined_count)` where every admitted example has
     a validated, normalized `DecisionQuestion` (`eligible_soft_target == True`).
     """
-    state_text = render_tern_state(row.get("state"))
+    state_text = (
+        render_state_lean_start(row.get("state"))
+        if render_format == "lean_start"
+        else render_tern_state(row.get("state"))
+    )
     q_dict = _maybe_json(row.get("questions"))
     g_dict = _maybe_json(row.get("gold"))
     if not isinstance(q_dict, Mapping) or not isinstance(g_dict, Mapping):
@@ -207,6 +222,7 @@ def load_tern_parquet_examples(
     *,
     max_rows: int | None = None,
     seed: int = 42,
+    render_format: str = "compact",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Loads & parses Tern Parquet files with strict zero-mass quarantine accounting."""
     import pyarrow.parquet as pq
@@ -229,7 +245,7 @@ def load_tern_parquet_examples(
         sub = table.select(keep).to_pylist()
         for row in sub:
             rows_read += 1
-            adm, q_cnt = parse_tern_parquet_row(row)
+            adm, q_cnt = parse_tern_parquet_row(row, render_format=render_format)
             quarantined_total += q_cnt
             for ex in adm:
                 counts_by_type[ex["question"].kind] += 1
@@ -267,6 +283,8 @@ def pretokenize_examples(
     max_seq_len: int = 1024,
     pad_token_id: int = 0,
     sep_token_id: int | None = None,
+    bos_token_id: int | None = None,
+    render_format: str = "compact",
 ) -> tuple[list[TokenizedTreeItem], dict[str, Any]]:
     """
     Tokenizes examples ONCE upfront with exact Q+O budgeting first (options NEVER truncated)
@@ -279,10 +297,16 @@ def pretokenize_examples(
 
     for ex in examples:
         q: DecisionQuestion = ex["question"]
-        q_str = render_question_compact(q)
-        opt_strs = [render_option_compact(o, q.kind, i) for i, o in enumerate(q.options)]
+        if render_format == "lean_start":
+            q_str = render_question_lean_start(q)
+            opt_strs = [render_option_lean_start(o) for o in q.options]
+        else:
+            q_str = render_question_compact(q)
+            opt_strs = [render_option_compact(o, q.kind, i) for i, o in enumerate(q.options)]
 
         s_ids = tokenizer.encode(ex["state_text"], add_special_tokens=False)
+        if render_format == "lean_start" and bos_token_id is not None:
+            s_ids = [int(bos_token_id)] + list(s_ids)
         q_ids = tokenizer.encode(q_str, add_special_tokens=False)
         o_ids = [tokenizer.encode(s, add_special_tokens=False) for s in opt_strs]
 
@@ -337,6 +361,7 @@ if _HAS_TORCH:
         pad_token_id: int = 0,
         pad_multiple: int = 64,
         allow_state_to_single_q: bool = False,
+        attention_mode: str = "tree",
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
         B = len(items)
@@ -359,24 +384,31 @@ if _HAS_TORCH:
             seq = it.seq
             ul = seq.unpadded_len
             in_ids[b, :ul] = seq.input_ids[:ul]
-            pos_ids[b, :ul] = seq.logical_pos[:ul]
+            if attention_mode == "flat":
+                idx = np.arange(ul, dtype=np.int64)
+                pos_ids[b, :ul] = idx
+                g_mask[b, :ul, :ul] = True
+                if l_mask is not None and local_window_radius is not None:
+                    l_mask[b, :ul, :ul] = np.abs(idx[:, None] - idx[None, :]) <= int(local_window_radius)
+            else:
+                pos_ids[b, :ul] = seq.logical_pos[:ul]
 
-            # Masks computed on exact unpadded length `ul`, then placed into `[ul, ul]` slice!
-            g_sub = build_dense_tree_mask_np(
-                seq,
-                is_causal=False,
-                local_window_radius=None,
-                allow_state_to_single_q=allow_state_to_single_q,
-            )
-            g_mask[b, :ul, :ul] = g_sub[:ul, :ul]
-            if l_mask is not None and local_window_radius is not None:
-                l_sub = build_dense_tree_mask_np(
+                # Masks computed on exact unpadded length `ul`, then placed into `[ul, ul]` slice!
+                g_sub = build_dense_tree_mask_np(
                     seq,
                     is_causal=False,
-                    local_window_radius=local_window_radius,
+                    local_window_radius=None,
                     allow_state_to_single_q=allow_state_to_single_q,
                 )
-                l_mask[b, :ul, :ul] = l_sub[:ul, :ul]
+                g_mask[b, :ul, :ul] = g_sub[:ul, :ul]
+                if l_mask is not None and local_window_radius is not None:
+                    l_sub = build_dense_tree_mask_np(
+                        seq,
+                        is_causal=False,
+                        local_window_radius=local_window_radius,
+                        allow_state_to_single_q=allow_state_to_single_q,
+                    )
+                    l_mask[b, :ul, :ul] = l_sub[:ul, :ul]
 
             qs, qe = seq.question_spans[0]
             if qe > qs:
@@ -470,6 +502,7 @@ if _HAS_TORCH:
         shadow: Mapping[str, torch.Tensor] | None = None,
         calibrator: LogCardinalityTemperatureCalibrator | None = None,
         allow_state_to_single_q: bool | None = None,
+        attention_mode: str = "tree",
     ) -> dict[str, Any]:
         model.eval()
         logits_list: list[list[float]] = []
@@ -490,6 +523,7 @@ if _HAS_TORCH:
                     local_window_radius=loc_rad,
                     pad_token_id=pad_token_id,
                     allow_state_to_single_q=s2q,
+                    attention_mode=attention_mode,
                     device=device,
                 )
                 logits = model.forward_tree_batch(batch).cpu().float().numpy()
@@ -532,6 +566,7 @@ if _HAS_TORCH:
         pad_token_id: int,
         sep_token_id: int | None,
         device: torch.device,
+        attention_mode: str = "tree",
     ) -> dict[str, Any]:
         """Startup self-test on a 4-way Choice example verifying 0 flips under menu rotation."""
         model.eval()
@@ -580,15 +615,31 @@ if _HAS_TORCH:
         loc_rad = model.backbone_spec.local_window_radius
         s2q = model.decision_config.allow_state_to_single_q
         ba = collate_tree_batch(
-            [item_a], local_window_radius=loc_rad, pad_token_id=pad_token_id, allow_state_to_single_q=s2q, device=device
+            [item_a],
+            local_window_radius=loc_rad,
+            pad_token_id=pad_token_id,
+            allow_state_to_single_q=s2q,
+            attention_mode=attention_mode,
+            device=device,
         )
         bb = collate_tree_batch(
-            [item_b], local_window_radius=loc_rad, pad_token_id=pad_token_id, allow_state_to_single_q=s2q, device=device
+            [item_b],
+            local_window_radius=loc_rad,
+            pad_token_id=pad_token_id,
+            allow_state_to_single_q=s2q,
+            attention_mode=attention_mode,
+            device=device,
         )
         za = model.forward_tree_batch(ba)[0].cpu().float()
         zb = model.forward_tree_batch(bb)[0].cpu().float()[inv_perm]
         max_diff = float((za - zb).abs().max().item())
         winner_flipped = int(za.argmax()) != int(zb.argmax())
+        if attention_mode == "flat":
+            return {
+                "skipped_for_flat_mode": True,
+                "winner_flipped": winner_flipped,
+                "max_abs_logit_diff": round(max_diff, 6),
+            }
         if winner_flipped or max_diff > 5e-2:
             raise RuntimeError(
                 f"Prefix-Tree permutation invariance check FAILED: flipped={winner_flipped}, max_diff={max_diff:.5f}"
@@ -616,6 +667,7 @@ if _HAS_TORCH:
         tokenizer = AutoTokenizer.from_pretrained(args.backbone, trust_remote_code=True, local_files_only=True)
         pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
         sep_id = tokenizer.sep_token_id if tokenizer.sep_token_id is not None else tokenizer.eos_token_id
+        bos_id = tokenizer.bos_token_id
 
         # Inspect backbone defaults & configure fresh head from scratch
         from transformers import AutoConfig
@@ -629,7 +681,7 @@ if _HAS_TORCH:
         dec_cfg = DecisionConfig(
             backbone_id=str(args.backbone),
             model_type=spec.model_type,
-            sequence="tree",
+            sequence="sequential" if args.attention_mode == "flat" else "tree",
             head_type=args.head,
             head_width=head_width,
             scalar_mix_stride=args.scalar_mix_stride,
@@ -645,29 +697,58 @@ if _HAS_TORCH:
             local_files_only=True,
         ).to(device)
 
-        train_ex, train_data_stats = load_tern_parquet_examples(args.train_parquet, max_rows=args.max_train_rows, seed=args.seed)
-        val_ex, val_data_stats = load_tern_parquet_examples(args.val_parquet, max_rows=args.max_val_rows, seed=args.seed)
+        train_ex, train_data_stats = load_tern_parquet_examples(
+            args.train_parquet, max_rows=args.max_train_rows, seed=args.seed, render_format=args.render_format
+        )
+        val_ex, val_data_stats = load_tern_parquet_examples(
+            args.val_parquet, max_rows=args.max_val_rows, seed=args.seed, render_format=args.render_format
+        )
         cal_ex = []
         cal_data_stats: dict[str, Any] = {}
         if args.cal_parquet:
-            cal_ex, cal_data_stats = load_tern_parquet_examples(args.cal_parquet, max_rows=args.max_cal_rows, seed=args.seed)
+            cal_ex, cal_data_stats = load_tern_parquet_examples(
+                args.cal_parquet, max_rows=args.max_cal_rows, seed=args.seed, render_format=args.render_format
+            )
 
         train_items, train_vis = pretokenize_examples(
-            train_ex, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
+            train_ex,
+            tokenizer,
+            max_seq_len=args.max_seq_len,
+            pad_token_id=pad_id,
+            sep_token_id=sep_id,
+            bos_token_id=bos_id,
+            render_format=args.render_format,
         )
         val_items, val_vis = pretokenize_examples(
-            val_ex, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
+            val_ex,
+            tokenizer,
+            max_seq_len=args.max_seq_len,
+            pad_token_id=pad_id,
+            sep_token_id=sep_id,
+            bos_token_id=bos_id,
+            render_format=args.render_format,
         )
         cal_items: list[TokenizedTreeItem] = []
         if cal_ex:
             cal_items, _ = pretokenize_examples(
-                cal_ex, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
+                cal_ex,
+                tokenizer,
+                max_seq_len=args.max_seq_len,
+                pad_token_id=pad_id,
+                sep_token_id=sep_id,
+                bos_token_id=bos_id,
+                render_format=args.render_format,
             )
         print(f"Pretokenized train={len(train_items)} val={len(val_items)} cal={len(cal_items)} items", flush=True)
 
         # Startup Invariants: Permutation Invariance + Zero-WD Audit
         perm_check = verify_prefix_tree_permutation_invariance(
-            model, tokenizer, pad_token_id=pad_id, sep_token_id=sep_id, device=device
+            model,
+            tokenizer,
+            pad_token_id=pad_id,
+            sep_token_id=sep_id,
+            device=device,
+            attention_mode=args.attention_mode,
         )
         print(f"PERMUTATION_INVARIANCE_OK: {perm_check}", flush=True)
 
@@ -744,7 +825,14 @@ if _HAS_TORCH:
 
         def _run_validation(ep_label: float) -> None:
             nonlocal best_val_nll, best_ema_idx, best_shadow
-            val_raw = evaluate_items(model, val_items, batch_size=args.batch_size * 2, pad_token_id=pad_id, device=device)
+            val_raw = evaluate_items(
+                model,
+                val_items,
+                batch_size=args.batch_size * 2,
+                pad_token_id=pad_id,
+                device=device,
+                attention_mode=args.attention_mode,
+            )
             val_raw.pop("_cache", None)
             ep_emas = []
             for idx_g, g in enumerate(ema.gammas):
@@ -755,6 +843,7 @@ if _HAS_TORCH:
                     pad_token_id=pad_id,
                     device=device,
                     shadow=ema.shadows[idx_g],
+                    attention_mode=args.attention_mode,
                 )
                 vr.pop("_cache", None)
                 ep_emas.append((g, vr))
@@ -797,6 +886,7 @@ if _HAS_TORCH:
                     local_window_radius=loc_rad,
                     pad_token_id=pad_id,
                     allow_state_to_single_q=args.allow_state_to_single_q,
+                    attention_mode=args.attention_mode,
                     device=device,
                 )
                 tokens_seen += int(batch["input_ids"].numel())
@@ -888,7 +978,13 @@ if _HAS_TORCH:
         fit_source_name = "calibration_split" if cal_items else "validation_half_split"
         if cal_items:
             cal_res = evaluate_items(
-                model, cal_items, batch_size=args.batch_size * 2, pad_token_id=pad_id, device=device, shadow=best_shadow
+                model,
+                cal_items,
+                batch_size=args.batch_size * 2,
+                pad_token_id=pad_id,
+                device=device,
+                shadow=best_shadow,
+                attention_mode=args.attention_mode,
             )
             c = cal_res["_cache"]
             calibrator.fit(c["logits"], c["targets"], c["q_types"], max_iter=150)
@@ -901,6 +997,7 @@ if _HAS_TORCH:
             device=device,
             shadow=best_shadow,
             calibrator=calibrator if cal_items else None,
+            attention_mode=args.attention_mode,
         )
         final_val_ema.pop("_cache", None)
 
@@ -910,10 +1007,16 @@ if _HAS_TORCH:
                 raise ValueError(f"--extra-val-parquet entries must be formatted as name=path_or_glob, got: {spec_str!r}")
             ex_name, ex_pat = spec_str.split("=", 1)
             ex_examples, ex_stats = load_tern_parquet_examples(
-                [ex_pat], max_rows=args.extra_val_max_rows, seed=args.seed
+                [ex_pat], max_rows=args.extra_val_max_rows, seed=args.seed, render_format=args.render_format
             )
             ex_items, ex_vis = pretokenize_examples(
-                ex_examples, tokenizer, max_seq_len=args.max_seq_len, pad_token_id=pad_id, sep_token_id=sep_id
+                ex_examples,
+                tokenizer,
+                max_seq_len=args.max_seq_len,
+                pad_token_id=pad_id,
+                sep_token_id=sep_id,
+                bos_token_id=bos_id,
+                render_format=args.render_format,
             )
             if not ex_items:
                 continue
@@ -925,6 +1028,7 @@ if _HAS_TORCH:
                 device=device,
                 shadow=best_shadow,
                 calibrator=calibrator if cal_items else None,
+                attention_mode=args.attention_mode,
             )
             ex_res.pop("_cache", None)
             extra_val_ema[ex_name] = {"data": ex_stats, "visibility": ex_vis, **ex_res}
@@ -946,13 +1050,15 @@ if _HAS_TORCH:
             "use_input_norm": args.pre_head_norm,
             "scalar_mix_stride": args.scalar_mix_stride,
             "allow_state_to_single_q": args.allow_state_to_single_q,
+            "render_format": args.render_format,
+            "attention_mode": args.attention_mode,
             "max_grad_norm": args.max_grad_norm,
             "encoder_lr": args.encoder_lr,
             "head_lr": args.head_lr,
             "epochs": args.epochs,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
-            "sequence": "tree",
+            "sequence": "sequential" if args.attention_mode == "flat" else "tree",
             "local_window_radius": loc_rad,
             "device": str(device),
             "peak_gpu_mem_gb": peak_gpu_mem_gb,
@@ -990,6 +1096,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--head-width", type=int, default=384)
     parser.add_argument("--pre-head-norm", action="store_true")
     parser.add_argument("--allow-state-to-single-q", action="store_true")
+    parser.add_argument("--render-format", default="compact", choices=["compact", "lean_start"])
+    parser.add_argument("--attention-mode", default="tree", choices=["tree", "flat"])
     parser.add_argument("--scalar-mix-stride", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--batch-size", type=int, default=16)

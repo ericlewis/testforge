@@ -274,6 +274,58 @@ class TestInvestigationSuite(unittest.TestCase):
             # Verify explicit save_file roundtrip
             save_file(reloaded, str(jh_path))
 
+    def test_lean_start_renderers(self) -> None:
+        from testforge.core.rendering import (
+            render_option_lean_start,
+            render_question_lean_start,
+            render_state_lean_start,
+        )
+        from testforge.core.types import DecisionQuestion, OptionSpec
+
+        self.assertEqual(
+            render_state_lean_start(json.dumps({"b": 2, "a": True})),
+            '{"a":true,"b":2}',
+        )
+        self.assertEqual(render_state_lean_start(json.dumps("plain text passage")), "plain text passage")
+        self.assertEqual(render_state_lean_start("raw unquoted passage"), "raw unquoted passage")
+        q = DecisionQuestion(
+            qid="q1",
+            kind="choice",
+            prompt="  Route request.  ",
+            options=[
+                OptionSpec(id="proceed", label="proceed", description="Approve now"),
+                OptionSpec(id="hold", label="hold", description=""),
+            ],
+            target_probs=[1.0, 0.0],
+        )
+        self.assertEqual(render_question_lean_start(q), "Route request.")
+        self.assertEqual(render_option_lean_start(q.options[0]), '{"description":"Approve now","option_id":"proceed"}')
+        self.assertEqual(render_option_lean_start(q.options[1]), '{"description":"hold","option_id":"hold"}')
+
+    @unittest.skipUnless(_HAS_TORCH, "PyTorch not installed in local environment")
+    def test_collate_flat_attention_mode_masks_and_positions(self) -> None:
+        from testforge.modeling.sequence import build_prefix_tree_sequence
+        from testforge.training.train_from_scratch import TokenizedTreeItem, collate_tree_batch
+
+        seq = build_prefix_tree_sequence([1, 2, 3], [[4, 5]], [[[6], [7]]], max_seq_len=64, pad_multiple=1, sep_token_id=15)
+        item = TokenizedTreeItem(seq=seq, q_type=0, target_probs=[1.0, 0.0], state_truncated=False)
+        batch = collate_tree_batch(
+            [item],
+            local_window_radius=2,
+            pad_token_id=0,
+            pad_multiple=8,
+            attention_mode="flat",
+            device=torch.device("cpu"),
+        )
+        ul = seq.unpadded_len
+        self.assertTrue(torch.equal(batch["pos_ids"][0, :ul], torch.arange(ul, dtype=torch.long)))
+        self.assertTrue(bool(batch["global_mask"][0, :ul, :ul].all()))
+        self.assertFalse(bool(batch["global_mask"][0, :ul, ul:].any()))
+        # Local window radius=2 -> token 0 sees 0..2 but not 3
+        self.assertTrue(bool(batch["local_mask"][0, 0, 2]))
+        if ul > 3:
+            self.assertFalse(bool(batch["local_mask"][0, 0, 3]))
+
 
 if __name__ == "__main__":
     unittest.main()

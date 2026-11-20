@@ -129,6 +129,40 @@ def render_question_compact(q: DecisionQuestion) -> str:
     return f"[{q.kind}] {q.prompt.strip()}"
 
 
+def render_state_lean_start(raw_state: Any) -> str:
+    """Renders Tern `state` matching Clef's exact `lean-start` compact JSON / string format."""
+    if isinstance(raw_state, str):
+        stripped = raw_state.strip()
+        if stripped.startswith(("{", "[", '"')):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return raw_state
+            if isinstance(parsed, str):
+                return parsed
+            if isinstance(parsed, (Mapping, list, tuple)):
+                return json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            return str(parsed)
+        return raw_state
+    if isinstance(raw_state, (Mapping, list, tuple)):
+        return json.dumps(raw_state, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return "" if raw_state is None else str(raw_state)
+
+
+def render_question_lean_start(q: DecisionQuestion) -> str:
+    return q.prompt.strip()
+
+
+def render_option_lean_start(opt: OptionSpec) -> str:
+    desc = (opt.description or opt.label).strip()
+    return json.dumps(
+        {"description": desc, "option_id": str(opt.id)},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
 def truncate_state_head_tail(
     state_tokens: Sequence[int],
     max_state_tokens: int,
