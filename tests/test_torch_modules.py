@@ -104,6 +104,72 @@ class TestTorchModules(unittest.TestCase):
         self.assertTrue(torch.isfinite(z2.grad).all())
         self.assertEqual(rm["should_halt"], 0.0)
 
+    def test_typed_decision_model_forward_tree_batch_and_permutation_invariance(self) -> None:
+        from testforge.core.types import DecisionConfig, TYPE_CHOICE
+        from testforge.modeling.decision_model import TypedDecisionModel
+        from testforge.modeling.sequence import build_prefix_tree_sequence
+        from testforge.training.train_from_scratch import TokenizedTreeItem, collate_tree_batch
+
+        class _MockConfig:
+            model_type = "modernbert"
+            hidden_size = 32
+            num_hidden_layers = 2
+            max_position_embeddings = 512
+
+        class _MockOutput:
+            def __init__(self, last_hidden_state: torch.Tensor) -> None:
+                self.last_hidden_state = last_hidden_state
+                self.hidden_states = None
+
+        class _MockBackbone(nn.Module):
+            """Positional+mask-respecting toy encoder verifying exact Prefix-Tree tree batching."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = _MockConfig()
+                self.emb = nn.Embedding(100, 32)
+                self.pos_emb = nn.Embedding(128, 32)
+                self.proj = nn.Linear(32, 32)
+
+            def forward(self, input_ids, position_ids=None, attention_mask=None, **kwargs):
+                x = self.emb(input_ids) + self.pos_emb(position_ids.clamp(0, 127))
+                # Masked mean over allowed keys (proves mask blocks sibling leak & PAD!)
+                attn = attention_mask[:, 0].float()  # [B, L, L]
+                attn = attn / attn.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                mixed = torch.bmm(attn, self.proj(x))
+                return _MockOutput(mixed)
+
+        torch.manual_seed(7)
+        cfg = DecisionConfig(backbone_id="mock", model_type="modernbert", sequence="tree", head_type="cosine", head_width=24)
+        dm = TypedDecisionModel(_MockBackbone(), cfg).eval()
+
+        s_ids = [10, 11, 12, 13]
+        q_ids = [20, 21]
+        opts_a = [[30, 31], [40, 41], [50, 51]]
+        perm = [2, 0, 1]
+        opts_b = [opts_a[i] for i in perm]
+        inv_perm = [perm.index(i) for i in range(3)]
+
+        it_a = TokenizedTreeItem(
+            seq=build_prefix_tree_sequence(s_ids, [q_ids], [opts_a], max_seq_len=64, pad_multiple=1, sep_token_id=2),
+            q_type=TYPE_CHOICE,
+            target_probs=[0.0, 1.0, 0.0],
+            state_truncated=False,
+        )
+        it_b = TokenizedTreeItem(
+            seq=build_prefix_tree_sequence(s_ids, [q_ids], [opts_b], max_seq_len=64, pad_multiple=1, sep_token_id=2),
+            q_type=TYPE_CHOICE,
+            target_probs=[0.0, 0.0, 1.0],
+            state_truncated=False,
+        )
+        batch = collate_tree_batch([it_a, it_b], local_window_radius=128, pad_multiple=8, device=torch.device("cpu"))
+        logits = dm.forward_tree_batch(batch, use_bf16_autocast=False)
+        self.assertEqual(tuple(logits.shape), (2, 3))
+        z_a = logits[0]
+        z_b_restored = logits[1][inv_perm]
+        self.assertLess(float((z_a - z_b_restored).abs().max().item()), 1e-5)
+        self.assertEqual(int(z_a.argmax()), int(z_b_restored.argmax()))
+
 
 if __name__ == "__main__":
     unittest.main()

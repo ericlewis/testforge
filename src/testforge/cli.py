@@ -10,6 +10,7 @@ from testforge.box.cases import CaseLibraryStore
 from testforge.box.demo_seed import get_historical_step_one_status, seed_section7_demo
 from testforge.box.engines import build_default_engine_registry
 from testforge.box.releases import ShadowModeRunner, compute_company_metrics
+from testforge.box.spark_monitor import query_spark_fleet_status
 from testforge.box.workbench import WorkbenchApp, create_workbench_server
 from testforge.box.workflows import list_workflows, load_workflow_dir, run_workflow
 from testforge.distill.wclip_distill import estimate_cot_sc_budget
@@ -38,6 +39,9 @@ def main(argv: list[str] | None = None) -> None:
     p_sl = sub.add_parser("schemalab", help="Closed-loop SchemaLab commands")
     p_sl_sub = p_sl.add_subparsers(dest="sl_cmd", required=True)
     p_sl_sub.add_parser("smoke-test", help="Run zero-dependency offline SchemaLab smoke test")
+    p_gen = p_sl_sub.add_parser("generate-workflows", help="Emit offline oracle-labeled workflow JSONL")
+    p_gen.add_argument("--seed", type=int, default=3407)
+    p_gen.add_argument("--families-per-cell", type=int, default=1)
 
     p_bud = sub.add_parser("distill-budget", help="Estimate wall-clock hours for Gate 3 M-sample CoT-SC distillation")
     p_bud.add_argument("--rows", type=int, default=50_000)
@@ -70,6 +74,11 @@ def main(argv: list[str] | None = None) -> None:
     p_idx = sub.add_parser("index", help="Rebuild local SQLite lineage index from Git-tracked box_data/")
     p_idx.add_argument("--box-data-dir", default="box_data")
 
+    p_spk = sub.add_parser("spark-status", help="Read-only live GPU/RAM/disk/telemetry status across DGX Spark fleet")
+    p_spk.add_argument("--fleet-config", default="configs/dgx_spark_fleet.json")
+    p_spk.add_argument("--hosts", nargs="*", default=None)
+    p_spk.add_argument("--run-dir", default=None, help="Optional remote run directory with telemetry.jsonl / summary.json")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "inspect-model":
@@ -97,6 +106,15 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps(run_smoke_test(), indent=2))
         return
 
+    if args.cmd == "schemalab" and args.sl_cmd == "generate-workflows":
+        from testforge.schemalab.workflow_generator import generate_workflows
+
+        if args.families_per_cell < 1:
+            p_gen.error("--families-per-cell must be positive")
+        for record in generate_workflows(seed=args.seed, families_per_cell=args.families_per_cell):
+            print(record.to_json())
+        return
+
     if args.cmd == "distill-budget":
         est = estimate_cot_sc_budget(
             n_rows=args.rows,
@@ -116,6 +134,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "index":
         store = CaseLibraryStore(args.box_data_dir)
         print(json.dumps({"rebuilt": store.rebuild_index()}, indent=2))
+        return
+
+    if args.cmd == "spark-status":
+        out = query_spark_fleet_status(args.fleet_config, hosts=args.hosts, run_dir=args.run_dir)
+        print(json.dumps(out, indent=2))
         return
 
     if args.cmd == "shadow":

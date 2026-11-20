@@ -90,6 +90,49 @@ class TestCoreAndWClip(unittest.TestCase):
         cfg2 = DecisionConfig.from_dict(cfg.to_dict())
         self.assertEqual(cfg, cfg2)
 
+    def test_tern_parquet_parser_and_zero_mass_quarantine(self) -> None:
+        import json as _json
+        from testforge.training.train_from_scratch import parse_tern_parquet_row
+
+        # Choice + Score + Noul valid parsing
+        row_ok = {
+            "id": "r1",
+            "source_family": "demo_fam",
+            "state": _json.dumps({"claim": "Water boils at 100C at 1 atm."}),
+            "questions": _json.dumps(
+                {
+                    "verdict": {"type": "noul", "instructions": "Is the claim true?", "criteria": {"false": "No", "true": "Yes"}},
+                    "rating": {"type": "score", "instructions": "Confidence?", "criteria": ["Low", "Med", "High"]},
+                    "topic": {"type": "choice", "instructions": "Field?", "criteria": {"chem": "Chemistry", "hist": "History"}},
+                }
+            ),
+            "gold": _json.dumps(
+                {
+                    "verdict": {"probabilities": {"false": 0.05, "true": 0.95}},
+                    "rating": {"probabilities": {"0": 0.1, "1": 0.2, "2": 0.7}},
+                    "topic": {"probabilities": {"chem": 1.0, "hist": 0.0}},
+                }
+            ),
+        }
+        adm, q_cnt = parse_tern_parquet_row(row_ok)
+        self.assertEqual(len(adm), 3)
+        self.assertEqual(q_cnt, 0)
+        self.assertAlmostEqual(adm[0]["question"].target_probs[1], 0.95, places=6)  # true == index 1
+        self.assertEqual(adm[1]["question"].kind, "score")
+        self.assertEqual(adm[2]["question"].options[0].id, "chem")
+
+        # Zero-mass gold row MUST be quarantined (never fabricated uniform!)
+        row_zero = {
+            "id": "r_bad",
+            "source_family": "demo_fam",
+            "state": _json.dumps({"input": "Corrupt"}),
+            "questions": _json.dumps({"q0": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}}}),
+            "gold": _json.dumps({"q0": {"probabilities": {"a": 0.0, "b": 0.0}}}),
+        }
+        adm_bad, q_bad = parse_tern_parquet_row(row_zero)
+        self.assertEqual(adm_bad, [])
+        self.assertEqual(q_bad, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ Llama-3, Gemma-3, etc.) with:
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -27,6 +28,7 @@ from testforge.modeling.sequence import (
 try:
     import torch
     import torch.nn as nn
+    import torch.nn.functional as F
 
     from testforge.modeling.heads import CosineSpanHead, HybridSetAttentionHead, LMHeadLogprobReadout
 
@@ -102,6 +104,9 @@ if _HAS_TORCH:
             # Enforce FP32 master weight loading for UltraBERT and sensitive encoders
             if spec.require_fp32_master_weights:
                 hf_kwargs.setdefault("torch_dtype", torch.float32)
+            # Ensure 4D SDPA masks preserve exact sibling isolation (FlashAttn ignores arbitrary 4D tree masks)
+            if spec.model_type == "ultrabert":
+                hf_kwargs.setdefault("attn_implementation", "sdpa")
 
             backbone = AutoModel.from_pretrained(
                 model_id_or_path, config=hf_cfg, trust_remote_code=trust_remote_code, **hf_kwargs
@@ -123,6 +128,150 @@ if _HAS_TORCH:
                 json.dumps(self.decision_config.to_dict(), indent=2), encoding="utf-8"
             )
 
+        def _forward_backbone_tree(
+            self,
+            input_ids: torch.Tensor,          # [B, L] long
+            pos_ids: torch.Tensor,            # [B, L] long
+            global_bool_mask: torch.Tensor,   # [B, L, L] bool
+            local_bool_mask: torch.Tensor | None = None,  # [B, L, L] bool
+            *,
+            use_bf16_autocast: bool = True,
+        ) -> torch.Tensor:
+            """
+            Runs a batch `[B, L]` through any supported HF backbone under FP32 master weights
+            + optional BF16 CUDA autocast, preserving exact Prefix-Tree global + local window masks
+            and shared logical `pos_ids`. Returns FP32 hidden states `[B, L, H]`.
+            """
+            B, L = input_ids.shape
+            device = input_ids.device
+            need_all_layers = isinstance(self.head, HybridSetAttentionHead) and self.head.use_scalar_mix
+            autocast_enabled = use_bf16_autocast and device.type == "cuda"
+
+            # Guarantee every PAD row has at least a self-loop so SDPA softmax never sees all -inf
+            eye = torch.eye(L, dtype=torch.bool, device=device).unsqueeze(0)
+            g_safe = global_bool_mask | ((~global_bool_mask.any(dim=-1, keepdim=True)) & eye)
+            if local_bool_mask is not None:
+                l_safe = local_bool_mask | ((~local_bool_mask.any(dim=-1, keepdim=True)) & eye)
+            else:
+                l_safe = g_safe
+
+            b_cfg = getattr(self.backbone, "config", None)
+            is_native_ultrabert = (
+                getattr(b_cfg, "model_type", "") == "ultrabert"
+                and hasattr(self.backbone, "embed_tokens")
+                and hasattr(self.backbone, "layers")
+                and hasattr(self.backbone, "rotary_emb")
+                and hasattr(self.backbone, "norm")
+            )
+
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
+                if is_native_ultrabert:
+                    hidden_states = self.backbone.embed_tokens(input_ids)
+                    min_val = torch.finfo(hidden_states.dtype).min
+                    g_add = torch.where(g_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
+                    l_add = torch.where(l_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
+                    mask_by_win = {None: g_add}
+                    windows = list(getattr(b_cfg, "attention_windows", []))
+                    for w in set(windows):
+                        if w is not None:
+                            mask_by_win[w] = l_add
+
+                    rope_thetas = list(getattr(b_cfg, "rope_theta", []))
+                    pos_embs = {}
+                    for base in set(rope_thetas):
+                        key = str(base).replace(".", "_")
+                        if key not in self.backbone.rotary_emb:
+                            key = str(float(base)).replace(".", "_")
+                        pos_embs[base] = self.backbone.rotary_emb[key](hidden_states, pos_ids)
+
+                    all_hidden: list[torch.Tensor] = []
+                    n_layers = int(getattr(b_cfg, "num_hidden_layers", len(self.backbone.layers)))
+                    for i, decoder_layer in enumerate(self.backbone.layers[:n_layers]):
+                        win = windows[i] if i < len(windows) else None
+                        layer_mask = mask_by_win.get(win, l_add if win is not None else g_add)
+                        layer_kwargs: dict[str, Any] = {
+                            "attention_mask": layer_mask,
+                            "position_ids": pos_ids,
+                        }
+                        if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
+                            layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
+                        if win is not None:
+                            layer_kwargs["sliding_window"] = win
+                        hidden_states = decoder_layer(hidden_states, **layer_kwargs)
+                        if need_all_layers:
+                            all_hidden.append(hidden_states)
+
+                    hidden_states = self.backbone.norm(hidden_states)
+                    if need_all_layers and all_hidden:
+                        all_hidden[-1] = hidden_states
+                        assert isinstance(self.head, HybridSetAttentionHead) and self.head.scalar_mix is not None
+                        return self.head.scalar_mix(tuple(all_hidden)).float()
+                    return hidden_states.float()
+
+                # Generic HF AutoModel fallback
+                outputs = self.backbone(
+                    input_ids=input_ids,
+                    position_ids=pos_ids,
+                    attention_mask=g_safe.unsqueeze(1),
+                    output_hidden_states=need_all_layers,
+                    return_dict=True,
+                )
+
+            if need_all_layers and outputs.hidden_states is not None:
+                assert isinstance(self.head, HybridSetAttentionHead) and self.head.scalar_mix is not None
+                return self.head.scalar_mix(outputs.hidden_states).float()
+            return outputs.last_hidden_state.float()
+
+        def forward_tree_batch(
+            self,
+            batch: dict[str, torch.Tensor],
+            *,
+            use_bf16_autocast: bool = True,
+        ) -> torch.Tensor:
+            """
+            End-to-end differentiable forward pass for a padded batch of single-question Prefix-Tree
+            sequences. Pools question + option spans cleanly in FP32 and returns logits `[B, max_K]`.
+            """
+            hidden = self._forward_backbone_tree(
+                batch["input_ids"],
+                batch["pos_ids"],
+                batch["global_mask"],
+                batch.get("local_mask"),
+                use_bf16_autocast=use_bf16_autocast,
+            )  # [B, L, H] float32
+            B, _, H = hidden.shape
+            q_mask = batch["q_token_mask"].bool()          # [B, L]
+            opt_masks = batch["opt_token_masks"].bool()    # [B, K, L]
+            opt_valid = batch["opt_valid"].bool()          # [B, K]
+
+            if isinstance(self.head, HybridSetAttentionHead):
+                scale = 1.0 / math.sqrt(H)
+                q_scores = torch.matmul(hidden, self.head.span_pool.q_query.float()) * scale  # [B, L]
+                q_has = q_mask.any(dim=-1, keepdim=True)
+                q_scores = q_scores.masked_fill(~q_mask & q_has, -1e9)
+                q_attn = F.softmax(q_scores, dim=-1) * q_mask.float()
+                q_vecs = torch.bmm(q_attn.unsqueeze(1), hidden).squeeze(1)
+
+                o_scores = torch.matmul(hidden, self.head.span_pool.o_query.float()) * scale  # [B, L]
+                o_scores_bk = o_scores.unsqueeze(1).expand(-1, opt_masks.size(1), -1)         # [B, K, L]
+                o_has = opt_masks.any(dim=-1, keepdim=True)
+                o_scores_bk = o_scores_bk.masked_fill(~opt_masks & o_has, -1e9)
+                o_attn = F.softmax(o_scores_bk, dim=-1) * opt_masks.float()
+                o_vecs = torch.bmm(o_attn, hidden)                                            # [B, K, H]
+            else:
+                qm = q_mask.float().unsqueeze(-1)
+                q_vecs = (hidden * qm).sum(dim=1) / qm.sum(dim=1).clamp_min(1.0)
+                om = opt_masks.float()
+                o_vecs = torch.bmm(om, hidden) / om.sum(dim=-1, keepdim=True).clamp_min(1.0)
+
+            return self.head.score_pooled(
+                q_vecs,
+                o_vecs,
+                opt_valid,
+                batch["q_types"].long(),
+                batch["q_num_opts"].long(),
+            )
+
         def encode_tree_sequence(
             self,
             seq: PackedTreeSequence,
@@ -132,37 +281,44 @@ if _HAS_TORCH:
         ) -> torch.Tensor:
             """
             Runs a single packed Prefix-Tree sequence through the HF backbone using shared
-            logical `position_ids` and exact 4D tree attention mask (with BF16 autocast on CUDA).
-            Returns FP32 mixed token hidden states `[L, H]`.
+            logical `position_ids` and exact global + local 4D tree masks. Returns `[L, H]` float32.
             """
             input_ids = torch.as_tensor(seq.input_ids, dtype=torch.long, device=device).unsqueeze(0)
             pos_ids = torch.as_tensor(seq.logical_pos, dtype=torch.long, device=device).unsqueeze(0)
             is_causal = self.decision_config.sequence == "tree_causal" or self.backbone_spec.is_causal
 
-            bool_mask = build_dense_tree_mask_np(
-                seq,
-                is_causal=is_causal,
-                local_window_radius=None,  # Global mask; local layers apply logical window inside backbone hook
-                allow_state_to_single_q=self.decision_config.allow_state_to_single_q,
-            )
-            # Additive 4D attention mask `[1, 1, L, L]` compatible with HF SDPA implementations
-            attn_mask = torch.as_tensor(bool_mask, dtype=torch.bool, device=device)[None, None, :, :]
-            need_all_layers = isinstance(self.head, HybridSetAttentionHead) and self.head.use_scalar_mix
+            g_bool = torch.as_tensor(
+                build_dense_tree_mask_np(
+                    seq,
+                    is_causal=is_causal,
+                    local_window_radius=None,
+                    allow_state_to_single_q=self.decision_config.allow_state_to_single_q,
+                ),
+                dtype=torch.bool,
+                device=device,
+            ).unsqueeze(0)
+            loc_rad = self.backbone_spec.local_window_radius
+            if loc_rad is not None:
+                l_bool = torch.as_tensor(
+                    build_dense_tree_mask_np(
+                        seq,
+                        is_causal=is_causal,
+                        local_window_radius=loc_rad,
+                        allow_state_to_single_q=self.decision_config.allow_state_to_single_q,
+                    ),
+                    dtype=torch.bool,
+                    device=device,
+                ).unsqueeze(0)
+            else:
+                l_bool = None
 
-            autocast_enabled = use_bf16_autocast and device.type == "cuda"
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-                outputs = self.backbone(
-                    input_ids=input_ids,
-                    position_ids=pos_ids,
-                    attention_mask=attn_mask,
-                    output_hidden_states=need_all_layers,
-                    return_dict=True,
-                )
-
-            if need_all_layers and outputs.hidden_states is not None:
-                assert isinstance(self.head, HybridSetAttentionHead) and self.head.scalar_mix is not None
-                return self.head.scalar_mix(outputs.hidden_states)[0].float()
-            return outputs.last_hidden_state[0].float()
+            return self._forward_backbone_tree(
+                input_ids,
+                pos_ids,
+                g_bool,
+                l_bool,
+                use_bf16_autocast=use_bf16_autocast,
+            )[0]
 
         @torch.no_grad()
         def score_single_question_sliced(
