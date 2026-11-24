@@ -1039,7 +1039,7 @@ if _HAS_TORCH:
         loc_rad = model.backbone_spec.local_window_radius
         attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", ""))
         use_flat_2d = attention_mode == "flat" and (
-            attn_impl == "flash_attention_2" or model.backbone_spec.model_type == "klm"
+            attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type == "klm"
         )
         s2q = (
             model.decision_config.allow_state_to_single_q
@@ -1155,7 +1155,7 @@ if _HAS_TORCH:
         loc_rad = model.backbone_spec.local_window_radius
         attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", ""))
         use_flat_2d = attention_mode == "flat" and (
-            attn_impl == "flash_attention_2" or model.backbone_spec.model_type == "klm"
+            attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type == "klm"
         )
         s2q = model.decision_config.allow_state_to_single_q
         ba = collate_tree_batch(
@@ -1539,7 +1539,7 @@ if _HAS_TORCH:
         loc_rad = model.backbone_spec.local_window_radius
         actual_attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", "sdpa"))
         use_flat_2d = args.attention_mode == "flat" and (
-            actual_attn_impl == "flash_attention_2" or model.backbone_spec.model_type == "klm"
+            actual_attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type == "klm"
         )
         use_tf32 = bool(getattr(args, "tf32", True)) and device.type == "cuda"
         best_val_nll = float("inf")
@@ -2025,7 +2025,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--attention-mode", default="tree", choices=["tree", "flat"])
-    parser.add_argument("--attn-implementation", default="auto", choices=["auto", "sdpa", "flash_attention_2"])
+    parser.add_argument("--attn-implementation", default="auto", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--prefetch", type=int, default=3)
     parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True)

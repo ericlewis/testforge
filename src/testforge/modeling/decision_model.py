@@ -54,6 +54,17 @@ def _has_flash_attn() -> bool:
     )
 
 
+def _has_flex_attn() -> bool:
+    if not (_HAS_TORCH and torch.cuda.is_available()):
+        return False
+    try:
+        from transformers.utils import is_torch_flex_attn_available
+
+        return bool(is_torch_flex_attn_available())
+    except Exception:
+        return False
+
+
 if _HAS_TORCH:
 
     class TypedDecisionModel(nn.Module):
@@ -200,13 +211,15 @@ if _HAS_TORCH:
             # Enforce FP32 master weight loading for UltraBERT and sensitive encoders
             if spec.require_fp32_master_weights:
                 hf_kwargs.setdefault("torch_dtype", torch.float32)
-            # Use FlashAttention-2 for flat sequential UltraBERT when available; keep 4D SDPA for tree isolation
+            # Use FlashAttention-2 (or FlexAttention) for flat sequential UltraBERT when available; keep 4D SDPA for tree isolation
             if spec.model_type == "ultrabert":
-                want_fa2 = decision_config.sequence == "sequential" and _has_flash_attn()
-                hf_kwargs.setdefault(
-                    "attn_implementation",
-                    "flash_attention_2" if want_fa2 else "sdpa",
-                )
+                if decision_config.sequence == "sequential" and _has_flash_attn():
+                    default_impl = "flash_attention_2"
+                elif decision_config.sequence == "sequential" and _has_flex_attn():
+                    default_impl = "flex_attention"
+                else:
+                    default_impl = "sdpa"
+                hf_kwargs.setdefault("attn_implementation", default_impl)
             elif spec.model_type == "klm":
                 # Keep native KLM FP32 master weights, FLA cache=None mode, and optional context extension
                 hf_cfg.auto_map = {}
@@ -360,15 +373,21 @@ if _HAS_TORCH:
                 and hasattr(self.backbone, "norm")
             )
             is_native_klm = getattr(b_cfg, "model_type", "") == "klm"
+            attn_impl_name = str(getattr(b_cfg, "_attn_implementation", ""))
             use_fa2_flat = (
                 is_native_ultrabert
                 and flat_attention_mask is not None
-                and str(getattr(b_cfg, "_attn_implementation", "")) == "flash_attention_2"
+                and attn_impl_name == "flash_attention_2"
+            )
+            use_flex_flat = (
+                is_native_ultrabert
+                and flat_attention_mask is not None
+                and attn_impl_name == "flex_attention"
             )
 
             g_safe: torch.Tensor | None = None
             l_safe: torch.Tensor | None = None
-            if not use_fa2_flat and not is_native_klm:
+            if not use_fa2_flat and not use_flex_flat and not is_native_klm:
                 if global_bool_mask is None:
                     assert flat_attention_mask is not None, "Expected either global_bool_mask or flat_attention_mask"
                     valid = flat_attention_mask.bool()
@@ -392,7 +411,7 @@ if _HAS_TORCH:
 
             with bb_grad_ctx:
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-                    if use_fa2_flat:
+                    if use_fa2_flat or use_flex_flat:
                         hidden_states = self.backbone.embed_tokens(input_ids)
                         windows = list(getattr(b_cfg, "attention_windows", []))
                         rope_thetas = list(getattr(b_cfg, "rope_theta", []))
@@ -407,18 +426,58 @@ if _HAS_TORCH:
                                 sin = sin.to(torch.bfloat16)
                             pos_embs[base] = (cos, sin)
 
+                        flex_masks: dict[int | None, Any] = {}
+                        if use_flex_flat:
+                            from torch.nn.attention.flex_attention import create_block_mask
+
+                            assert flat_attention_mask is not None
+                            valid = flat_attention_mask.bool()
+                            B = int(input_ids.shape[0])
+
+                            def _make_global_mod(_v: torch.Tensor):
+                                def _mod(b, _h, q_idx, kv_idx):
+                                    return (_v[b, q_idx] & _v[b, kv_idx]) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
+                                return _mod
+
+                            def _make_local_mod(_v: torch.Tensor, _rad: int):
+                                def _mod(b, _h, q_idx, kv_idx):
+                                    return (
+                                        _v[b, q_idx] & _v[b, kv_idx] & ((q_idx - kv_idx).abs() <= _rad)
+                                    ) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
+                                return _mod
+
+                            for w in set(windows) | {None}:
+                                if w is None:
+                                    flex_masks[None] = create_block_mask(
+                                        _make_global_mod(valid),
+                                        B=B,
+                                        H=None,
+                                        Q_LEN=L,
+                                        KV_LEN=L,
+                                        device=device,
+                                    )
+                                else:
+                                    flex_masks[w] = create_block_mask(
+                                        _make_local_mod(valid, int(w)),
+                                        B=B,
+                                        H=None,
+                                        Q_LEN=L,
+                                        KV_LEN=L,
+                                        device=device,
+                                    )
+
                         selected_hidden: dict[int, torch.Tensor] = {}
                         n_layers = int(getattr(b_cfg, "num_hidden_layers", len(self.backbone.layers)))
                         for i, decoder_layer in enumerate(self.backbone.layers[:n_layers]):
                             win = windows[i] if i < len(windows) else None
                             layer_kwargs: dict[str, Any] = {
-                                "attention_mask": flat_attention_mask,
+                                "attention_mask": flex_masks[win] if use_flex_flat else flat_attention_mask,
                                 "position_ids": pos_ids,
                             }
                             if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
                                 layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
                             if win is not None:
-                                layer_kwargs["sliding_window"] = int(win) + 1
+                                layer_kwargs["sliding_window"] = (int(win) + 1) if use_fa2_flat else win
                             if self.training and self.gradient_checkpointing and not backbone_frozen:
                                 from torch.utils.checkpoint import checkpoint as _ckpt
 

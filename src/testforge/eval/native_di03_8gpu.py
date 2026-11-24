@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Native TypedDecisionModel 8-GPU fixed-1k & Official DI 0.3 Evaluator (no unsloth required)."""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _qspec_to_spec(qid: str, qspec: dict[str, Any]):
+    from testforge.core.types import DecisionQuestion, OptionSpec
+
+    qt = str(qspec["type"])
+    crit = qspec.get("criteria")
+    if qt == "choice":
+        items = [(str(k), str(v)) for k, v in crit.items()]
+        opts = [OptionSpec(id=k, label=k, description=v) for k, v in items]
+        probs = [1.0 / len(opts)] * len(opts)
+        return (
+            DecisionQuestion(qid=qid, kind="choice", prompt=str(qspec.get("instructions", "")), options=opts, target_probs=probs),
+            {"keys": [k for k, _ in items]},
+        )
+    if qt == "noul":
+        no_txt = str((crit or {}).get("no", (crit or {}).get("false", "No")))
+        yes_txt = str((crit or {}).get("yes", (crit or {}).get("true", "Yes")))
+        opts = [OptionSpec(id="no", label="no", description=no_txt), OptionSpec(id="yes", label="yes", description=yes_txt)]
+        return (
+            DecisionQuestion(qid=qid, kind="noul", prompt=str(qspec.get("instructions", "")), options=opts, target_probs=[0.5, 0.5]),
+            {},
+        )
+    items = [(str(k), str(v)) for k, v in crit.items()] if isinstance(crit, dict) else [(str(i), str(v)) for i, v in enumerate(crit)]
+    opts = [OptionSpec(id=k, label=k, description=v) for k, v in items]
+    probs = [1.0 / len(opts)] * len(opts)
+    return (
+        DecisionQuestion(qid=qid, kind="score", prompt=str(qspec.get("instructions", "")), options=opts, target_probs=probs),
+        {"legend": {k: v for k, v in items}},
+    )
+
+
+def _run_shard_worker(args: argparse.Namespace) -> None:
+    import torch
+    import torch.nn.functional as F
+    from transformers import AutoTokenizer
+
+    for entry in (str(args.kit_dir), str(args.eval_dir)):
+        if entry and entry not in sys.path:
+            sys.path.insert(0, entry)
+
+    from decision_index import runner
+    from testforge.core.types import DecisionConfig
+    from testforge.modeling.decision_model import TypedDecisionModel
+    from testforge.training.train_from_scratch import collate_tree_batch, pretokenize_examples
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    model_dir = Path(args.model_dir).resolve()
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True, local_files_only=True)
+    jh_cfg = json.loads((model_dir / "joint_head_config.json").read_text(encoding="utf-8"))
+    cfg = DecisionConfig(
+        backbone_id=str(model_dir),
+        model_type="ultrabert",
+        sequence="sequential",
+        layout="state_first",
+        head_type="hybrid_sab",
+        head_width=int(jh_cfg.get("width", 384)),
+        sab_heads=int(jh_cfg.get("sab_heads", 6)),
+        sab_ffn=int(jh_cfg.get("sab_ffn", 768)),
+        scalar_mix_stride=int(jh_cfg.get("scalar_mix_stride", 2)),
+        use_scalar_mix=bool(jh_cfg.get("use_scalar_mix", True)),
+        per_type_scalar_mix=bool(jh_cfg.get("per_type_scalar_mix", True)),
+        allow_state_to_single_q=False,
+        max_seq_len=32768,
+        pad_multiple=64,
+    )
+    load_kw: dict[str, Any] = {"decision_config": cfg, "trust_remote_code": True, "local_files_only": True}
+    if args.attn_implementation != "auto":
+        load_kw["attn_implementation"] = args.attn_implementation
+    model = TypedDecisionModel.from_hf_pretrained(str(model_dir), **load_kw).to(device)
+    model.eval()
+
+    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else 0)
+    sep_id = int(tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id)
+    bos_id = tok.bos_token_id
+    loc_rad = model.backbone_spec.local_window_radius
+    attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", "sdpa"))
+    engine_name = f"native_typed_{attn_impl}"
+
+    rows_path = Path(args.shard_jsonl)
+    out_path = Path(args.out_jsonl)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    ok_cnt = 0
+    unsup_cnt = 0
+
+    with rows_path.open("r", encoding="utf-8") as in_fh, out_path.open("w", encoding="utf-8") as out_fh, torch.no_grad():
+        for line in in_fh:
+            if not line.strip():
+                continue
+            row_t0 = time.monotonic()
+            row = json.loads(line)
+            ev = row["_evaluation"]
+            state_obj = row["state"]
+            state_txt = state_obj if isinstance(state_obj, str) else json.dumps(state_obj, ensure_ascii=False)
+            qs = row["questions"]
+            exs = []
+            metas = []
+            for qid, qspec in qs.items():
+                qs_obj, meta = _qspec_to_spec(str(qid), qspec)
+                exs.append({
+                    "row_id": f"{ev['run_id']}::{qid}",
+                    "source_family": "eval",
+                    "source": "eval",
+                    "raw_state": state_obj,
+                    "state_text": state_txt,
+                    "question": qs_obj,
+                })
+                metas.append((str(qid), qspec, meta))
+            items, _ = pretokenize_examples(
+                exs,
+                tok,
+                max_seq_len=32768,
+                pad_token_id=pad_id,
+                sep_token_id=sep_id,
+                bos_token_id=bos_id,
+                render_format="lean_start",
+                layout="state_first",
+            )
+            answers: dict[str, Any] = {}
+            if len(items) == len(exs):
+                mb = 1 if max(it.seq.unpadded_len for it in items) > args.long_solo_threshold else args.batch_size
+                for b0 in range(0, len(items), mb):
+                    sub_items = items[b0 : b0 + mb]
+                    sub_meta = metas[b0 : b0 + mb]
+                    batch = collate_tree_batch(
+                        sub_items,
+                        local_window_radius=loc_rad,
+                        pad_token_id=pad_id,
+                        allow_state_to_single_q=False,
+                        attention_mode="flat",
+                        skip_dense_masks=True,
+                        device=device,
+                    )
+                    logits = model.forward_tree_batch(batch).cpu().float()
+                    q_row = 0
+                    for (qid, qspec, meta), it in zip(sub_meta, sub_items):
+                        for tgt in it.resolved_targets:
+                            k = len(tgt)
+                            p = F.softmax(logits[q_row, :k], dim=-1).tolist()
+                            qt = qspec["type"]
+                            if qt == "choice":
+                                pmap = {opt: float(v) for opt, v in zip(meta["keys"], p)}
+                                answers[qid] = {"type": "choice", "choice": max(pmap, key=pmap.get), "probabilities": pmap}
+                            elif qt == "noul":
+                                answers[qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[1])))}
+                            else:
+                                legend = meta["legend"]
+                                pmap = {opt: float(v) for opt, v in zip(legend.keys(), p)}
+                                answers[qid] = {
+                                    "type": "score",
+                                    "score": sum((i + 1) * float(v) for i, v in enumerate(p)),
+                                    "confidence": max(p),
+                                    "legend": legend,
+                                    "probabilities": pmap,
+                                }
+                            q_row += 1
+                resp = {"model": str(model_dir), "answers": answers}
+                runner.validate(qs, resp)
+                wall_ms = round((time.monotonic() - row_t0) * 1000.0, 2)
+                rec = {**ev, "engine": engine_name, "status": "ok", "total_wall_ms": wall_ms, "http_wall_ms": wall_ms, "response": resp}
+                ok_cnt += 1
+            else:
+                wall_ms = round((time.monotonic() - row_t0) * 1000.0, 2)
+                rec = {**ev, "engine": engine_name, "status": "unsupported", "total_wall_ms": wall_ms, "http_wall_ms": wall_ms, "error": "truncated"}
+                unsup_cnt += 1
+            out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    print(f"SHARD_DONE ok={ok_cnt} unsupported={unsup_cnt} out={out_path}", flush=True)
+
+
+def _run_coordinator(args: argparse.Namespace) -> None:
+    eval_dir = Path(args.eval_dir).resolve()
+    kit_dir = Path(args.kit_dir).resolve()
+    if str(kit_dir) not in sys.path:
+        sys.path.insert(0, str(kit_dir))
+
+    from decision_index import editions
+    from decision_index.pipeline import score_run
+    from decision_index.suite.io import Suite
+
+    model_dir = Path(args.model_dir).resolve()
+    sums = model_dir / "SHA256SUMS"
+    if sums.is_file():
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS", "--quiet"], cwd=str(model_dir), check=True)
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shards_dir = out_dir / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+
+    if args.mode == "fixed1k":
+        fixture = eval_dir / "fixed-1k.jsonl.gz"
+        with gzip.open(fixture, "rt", encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+
+        class _Sample:
+            edition = editions.get("0.3")
+            def rows(self, apply_exclusions: bool = False):
+                return iter(rows)
+
+        sample_obj: Any = _Sample()
+    else:
+        suite_dir = Path(args.suite_dir).resolve()
+        if not (suite_dir / "selected-rows.jsonl.gz").is_file():
+            from decision_index.suite.download import download
+
+            download(suite_dir, edition="0.3")
+        suite_obj = Suite(suite_dir, "0.3")
+        rows = list(suite_obj.rows(apply_exclusions=False))
+        sample_obj = suite_obj
+
+    ngpu = max(1, int(args.gpus))
+    shard_inputs = [shards_dir / f"in_{i}.jsonl" for i in range(ngpu)]
+    shard_outputs = [shards_dir / f"out_{i}.jsonl" for i in range(ngpu)]
+    fhs = [p.open("w", encoding="utf-8") for p in shard_inputs]
+    try:
+        for idx, r in enumerate(rows):
+            fhs[idx % ngpu].write(json.dumps(r, ensure_ascii=False) + "\n")
+    finally:
+        for f in fhs:
+            f.close()
+
+    def _launch(idx: int) -> tuple[int, int]:
+        env = {
+            **os.environ,
+            "CUDA_VISIBLE_DEVICES": str(idx),
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "TOKENIZERS_PARALLELISM": "false",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "2",
+        }
+        cmd = [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            "--worker",
+            "--model-dir", str(model_dir),
+            "--shard-jsonl", str(shard_inputs[idx]),
+            "--out-jsonl", str(shard_outputs[idx]),
+            "--eval-dir", str(eval_dir),
+            "--kit-dir", str(kit_dir),
+            "--attn-implementation", str(args.attn_implementation),
+            "--batch-size", str(args.batch_size),
+            "--long-solo-threshold", str(args.long_solo_threshold),
+        ]
+        log_f = shards_dir / f"gpu_{idx}.log"
+        with log_f.open("w", encoding="utf-8") as lf:
+            rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, check=False).returncode
+        return idx, rc
+
+    with ThreadPoolExecutor(max_workers=ngpu) as pool:
+        rcs = list(pool.map(_launch, range(ngpu)))
+    failed = [(i, rc) for i, rc in rcs if rc != 0]
+    if failed:
+        raise RuntimeError(f"Native eval workers failed: {failed}")
+
+    merged_path = out_dir / ("results.jsonl.gz" if args.mode == "full" else "results.jsonl")
+    seen: set[str] = set()
+    counts = {"ok": 0, "unsupported": 0, "other": 0}
+    opener = (lambda p: gzip.open(p, "wt", encoding="utf-8", compresslevel=6)) if args.mode == "full" else (lambda p: p.open("w", encoding="utf-8"))
+    with opener(merged_path) as out_fh:
+        for sp in shard_outputs:
+            with sp.open("r", encoding="utf-8") as in_fh:
+                for line in in_fh:
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line)
+                    rid = str(obj["run_id"])
+                    assert rid not in seen, f"Duplicate run_id {rid}"
+                    seen.add(rid)
+                    st = obj.get("status")
+                    if st == "ok":
+                        counts["ok"] += 1
+                    elif st == "unsupported":
+                        counts["unsupported"] += 1
+                    else:
+                        counts["other"] += 1
+                    out_fh.write(line if line.endswith("\n") else line + "\n")
+
+    scored_dir = out_dir / "scored"
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    score_run(sample_obj, merged_path, args.name, scored_dir)
+    idx = json.loads((scored_dir / "index.json").read_text(encoding="utf-8"))
+    bms = idx.get("benchmarks", {})
+    summary = {
+        "name": args.name,
+        "mode": args.mode,
+        "requests": len(seen),
+        "counts": counts,
+        "balanced_skill": round(idx["scores"]["balanced_skill"], 2),
+        "balanced_raw": round(idx["scores"]["balanced_raw"], 2),
+        "breadth_skill": round(idx["scores"]["breadth_skill"], 2),
+        "sgd": round(bms.get("10", {}).get("skill", 0.0) * 100, 2),
+        "sb": round(bms.get("34", {}).get("skill", 0.0) * 100, 2),
+        "arcC": round(bms.get("27", {}).get("skill", 0.0) * 100, 2),
+        "nli4ct": round(bms.get("42", {}).get("skill", 0.0) * 100, 2),
+        "router": round(bms.get("6", {}).get("skill", 0.0) * 100, 2),
+        "elapsed_s": round(time.monotonic() - t0, 1),
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print("NATIVE_EVAL_DONE", json.dumps(summary), flush=True)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--worker", action="store_true")
+    p.add_argument("--mode", choices=["fixed1k", "full"], default="fixed1k")
+    p.add_argument("--model-dir", required=True)
+    p.add_argument("--name", default="eval")
+    p.add_argument("--out-dir", default="/tmp/native_eval")
+    p.add_argument("--eval-dir", default="/workspace/testforge/eval")
+    p.add_argument("--kit-dir", default="/workspace/testforge/eval/kit")
+    p.add_argument("--suite-dir", default="/dev/shm/suite-0.3")
+    p.add_argument("--gpus", type=int, default=8)
+    p.add_argument("--attn-implementation", default="sdpa", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--long-solo-threshold", type=int, default=4096)
+    p.add_argument("--shard-jsonl", default="")
+    p.add_argument("--out-jsonl", default="")
+    args = p.parse_args()
+    if args.worker:
+        _run_shard_worker(args)
+    else:
+        _run_coordinator(args)
+
+
+if __name__ == "__main__":
+    main()
