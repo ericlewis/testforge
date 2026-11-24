@@ -152,12 +152,18 @@ class DecisionConfig:
     backbone_id: str = "ericlewis/ultrabert-150m-reranker"
     model_type: str = "ultrabert"
     sequence: Literal["tree", "tree_causal", "lm_head", "sequential"] = "tree"
-    head_type: Literal["hybrid_sab", "cosine", "native_cosine", "lm_head"] = "hybrid_sab"
+    layout: Literal["state_first", "qo_first", "q_state_o"] = "state_first"
+    head_type: Literal["hybrid_sab", "cosine", "native_cosine", "amber_mlp", "lm_head"] = "hybrid_sab"
     head_width: int = 384
     sab_heads: int = 6
     sab_ffn: int = 768
     scalar_mix_stride: int = 1
+    scalar_mix_layer_indices: list[int] | None = None
+    use_scalar_mix: bool = True
+    per_type_scalar_mix: bool = False
+    aux_gold_head: bool = False
     use_input_norm: bool = False
+    use_listwise_centering: bool = False
     allow_state_to_single_q: bool = False
     compact_option_render: bool = True
     max_seq_len: int = 4096
@@ -185,11 +191,29 @@ def entropy(probs: Sequence[float]) -> float:
 
 
 def kl_divergence(target: Sequence[float], pred: Sequence[float], eps: float = 1e-12) -> float:
-    return sum(
-        float(q) * math.log(max(float(q), eps) / max(float(p), eps))
-        for q, p in zip(target, pred)
-        if float(q) > 1e-12
-    )
+    """Numerically stable, term-wise non-negative discrete Forward KL(target || pred)."""
+    q_raw = [max(0.0, float(q)) for q in target]
+    p_raw = [max(0.0, float(p)) for p in pred]
+    q_sum = math.fsum(q_raw)
+    p_sum = math.fsum(p_raw)
+    q_norm = [q / q_sum for q in q_raw] if q_sum > 0.0 else q_raw
+    p_norm = [p / p_sum for p in p_raw] if p_sum > 0.0 else p_raw
+
+    terms: list[float] = []
+    for q, p in zip(q_norm, p_norm):
+        if q <= 1e-12:
+            if p > 0.0:
+                terms.append(p)
+            continue
+        p_safe = max(p, eps)
+        r = (p_safe - q) / q
+        if abs(r) <= 0.05:
+            u = math.log1p(r)
+            g = (u * u) * (0.5 + u * (1.0 / 6.0 + u * (1.0 / 24.0 + u * (1.0 / 120.0 + u / 720.0))))
+            terms.append(q * g)
+        else:
+            terms.append((p_safe - q) - q * math.log(p_safe / q))
+    return max(0.0, math.fsum(terms))
 
 
 def brier_score(pred: Sequence[float], target: Sequence[float]) -> float:

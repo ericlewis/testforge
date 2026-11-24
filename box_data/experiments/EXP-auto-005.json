@@ -1,0 +1,25 @@
+{
+  "experiment_id": "EXP-auto-005",
+  "incumbent_release_id": "tern-150m-v0.2",
+  "candidate_release_id": "tern-150m-v0.3",
+  "hypothesis": "Train bare UltraBERT-150M + Prefix-Tree + Cosine head on sealed CF-auto-reswap-002 to fix transitive unit reassignments and transfer zero-shot to amended POs.",
+  "control_description": "Matched against EXP-auto-004 ordinary rival and tern-150m-v0.2 incumbent.",
+  "case_family_ids": [
+    "CF-entity-binding-001",
+    "CF-auto-reswap-002"
+  ],
+  "status": "promoted",
+  "metrics_delta": {
+    "permanent_regressions": "7/7 PASS",
+    "sealed_both_sides_correct": "100%",
+    "independent_transfer": "100%",
+    "menu_rotation_flips": "0.0%"
+  },
+  "cost": {
+    "reviewer_hours": 0.0,
+    "teacher_calls": 180.0,
+    "gpu_hours": 1.1
+  },
+  "verdict_note": "PROMOTED VIA AUTOPILOT: fixed INC-auto-reswap-002 (RMA-20991-MULTIHOP), preserved 100% permanent regressions, and transferred to superseded-PO AP cases.",
+  "created_ts": 1795506031.410593
+}

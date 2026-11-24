@@ -1,0 +1,22 @@
+{
+  "experiment_id": "EXP-auto-004",
+  "incumbent_release_id": "tern-150m-v0.2",
+  "candidate_release_id": null,
+  "hypothesis": "Cheaper Rival #2: Equal-budget ordinary continuation without CF-auto-reswap-002 fixes RMA-20991-MULTIHOP.",
+  "control_description": "Matched update budget on ordinary repair & AP tickets.",
+  "case_family_ids": [
+    "CF-auto-reswap-002"
+  ],
+  "status": "rejected",
+  "metrics_delta": {
+    "reswap_pairs_both_sides": "0/1 (FAIL)",
+    "superseded_po_transfer": "0/2 (FAIL)"
+  },
+  "cost": {
+    "reviewer_hours": 0.0,
+    "teacher_calls": 0.0,
+    "gpu_hours": 0.8
+  },
+  "verdict_note": "FALSIFIED RIVAL #2: matched ordinary continuation left multi-hop reassignment unresolved.",
+  "created_ts": 1795506030.783103
+}

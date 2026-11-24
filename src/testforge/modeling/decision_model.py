@@ -11,6 +11,8 @@ Llama-3, Gemma-3, etc.) with:
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -31,15 +33,25 @@ try:
     import torch.nn.functional as F
 
     from testforge.modeling.heads import (
+        AmberMLPHead,
         CosineSpanHead,
         HybridSetAttentionHead,
         LMHeadLogprobReadout,
         NativeJointCosineHead,
+        _pool_spans,
     )
 
     _HAS_TORCH = True
 except ImportError:  # pragma: no cover
     _HAS_TORCH = False
+
+
+def _has_flash_attn() -> bool:
+    return bool(
+        _HAS_TORCH
+        and torch.cuda.is_available()
+        and importlib.util.find_spec("flash_attn") is not None
+    )
 
 
 if _HAS_TORCH:
@@ -57,11 +69,15 @@ if _HAS_TORCH:
             self.backbone = backbone
             self.decision_config = decision_config
             self.backbone_spec = backbone_spec or inspect_hf_model_config(getattr(backbone, "config", {}))
+            self.gradient_checkpointing: bool = False
 
             hf_cfg = getattr(backbone, "config", None)
             hidden_size = int(getattr(hf_cfg, "hidden_size", 768))
             num_layers = int(getattr(hf_cfg, "num_hidden_layers", 24))
 
+            self.aux_head: HybridSetAttentionHead | None = None
+            if decision_config.aux_gold_head and decision_config.head_type != "hybrid_sab":
+                raise ValueError(f"aux_gold_head is only supported with head_type='hybrid_sab', got {decision_config.head_type!r}")
             if decision_config.head_type == "hybrid_sab":
                 self.head: nn.Module = HybridSetAttentionHead(
                     hidden_size=hidden_size,
@@ -70,15 +86,36 @@ if _HAS_TORCH:
                     sab_heads=decision_config.sab_heads,
                     sab_ffn=decision_config.sab_ffn,
                     scalar_mix_stride=decision_config.scalar_mix_stride,
+                    use_scalar_mix=decision_config.use_scalar_mix,
+                    per_type_scalar_mix=decision_config.per_type_scalar_mix,
                 )
+                if decision_config.aux_gold_head:
+                    self.aux_head = HybridSetAttentionHead(
+                        hidden_size=hidden_size,
+                        num_layers=num_layers,
+                        width=decision_config.head_width,
+                        sab_heads=decision_config.sab_heads,
+                        sab_ffn=decision_config.sab_ffn,
+                        scalar_mix_stride=decision_config.scalar_mix_stride,
+                        use_scalar_mix=decision_config.use_scalar_mix,
+                        per_type_scalar_mix=decision_config.per_type_scalar_mix,
+                    )
             elif decision_config.head_type == "cosine":
                 self.head = CosineSpanHead(
                     hidden_size=hidden_size,
                     width=decision_config.head_width,
                     use_input_norm=decision_config.use_input_norm,
+                    use_listwise_centering=decision_config.use_listwise_centering,
+                    num_layers=num_layers,
+                    global_layer_indices=decision_config.scalar_mix_layer_indices,
                 )
             elif decision_config.head_type == "native_cosine":
                 self.head = NativeJointCosineHead(
+                    hidden_size=hidden_size,
+                    width=decision_config.head_width,
+                )
+            elif decision_config.head_type == "amber_mlp":
+                self.head = AmberMLPHead(
                     hidden_size=hidden_size,
                     width=decision_config.head_width,
                 )
@@ -99,6 +136,18 @@ if _HAS_TORCH:
             from transformers import AutoConfig, AutoModel
 
             path = Path(model_id_or_path)
+            hf_cfg_file = path / "config.json"
+            if hf_cfg_file.is_file():
+                try:
+                    if json.loads(hf_cfg_file.read_text(encoding="utf-8")).get("model_type") == "klm":
+                        import testforge.modeling.klm  # noqa: F401 - register native FLA KLM AutoConfig/AutoModel
+                except json.JSONDecodeError:
+                    pass
+            else:
+                try:
+                    import testforge.modeling.klm  # noqa: F401
+                except ImportError:
+                    pass
             cfg_file = path / "decision_config.json"
             joint_head_path = path / "joint_head.safetensors"
             joint_cfg_path = path / "joint_head_config.json"
@@ -109,17 +158,35 @@ if _HAS_TORCH:
             spec = inspect_hf_model_config(hf_cfg)
             if decision_config is None and joint_head_path.exists():
                 jh_cfg = json.loads(joint_cfg_path.read_text(encoding="utf-8")) if joint_cfg_path.exists() else {}
-                decision_config = DecisionConfig(
-                    backbone_id=str(model_id_or_path),
-                    model_type=spec.model_type,
-                    sequence="tree",
-                    head_type="native_cosine",
-                    head_width=int(jh_cfg.get("width", 512)),
-                    scalar_mix_stride=spec.recommended_scalar_mix_stride,
-                    allow_state_to_single_q=False,
-                    max_seq_len=min(4096, spec.native_max_context),
-                    pad_multiple=64,
-                )
+                jh_kind = str(jh_cfg.get("kind", "cosine"))
+                if jh_kind == "hybrid_sab":
+                    decision_config = DecisionConfig(
+                        backbone_id=str(model_id_or_path),
+                        model_type=spec.model_type,
+                        sequence=spec.default_sequence_mode,
+                        head_type="hybrid_sab",
+                        head_width=int(jh_cfg.get("width", 384)),
+                        sab_heads=int(jh_cfg.get("sab_heads", 6)),
+                        sab_ffn=int(jh_cfg.get("sab_ffn", 768)),
+                        scalar_mix_stride=int(jh_cfg.get("scalar_mix_stride", spec.recommended_scalar_mix_stride)),
+                        use_scalar_mix=bool(jh_cfg.get("use_scalar_mix", True)),
+                        per_type_scalar_mix=bool(jh_cfg.get("per_type_scalar_mix", False)),
+                        allow_state_to_single_q=False,
+                        max_seq_len=min(4096, spec.native_max_context),
+                        pad_multiple=64,
+                    )
+                else:
+                    decision_config = DecisionConfig(
+                        backbone_id=str(model_id_or_path),
+                        model_type=spec.model_type,
+                        sequence="tree",
+                        head_type="native_cosine",
+                        head_width=int(jh_cfg.get("width", 512)),
+                        scalar_mix_stride=spec.recommended_scalar_mix_stride,
+                        allow_state_to_single_q=False,
+                        max_seq_len=min(4096, spec.native_max_context),
+                        pad_multiple=64,
+                    )
             elif decision_config is None:
                 decision_config = DecisionConfig(
                     backbone_id=str(model_id_or_path),
@@ -133,9 +200,25 @@ if _HAS_TORCH:
             # Enforce FP32 master weight loading for UltraBERT and sensitive encoders
             if spec.require_fp32_master_weights:
                 hf_kwargs.setdefault("torch_dtype", torch.float32)
-            # Ensure 4D SDPA masks preserve exact sibling isolation (FlashAttn ignores arbitrary 4D tree masks)
+            # Use FlashAttention-2 for flat sequential UltraBERT when available; keep 4D SDPA for tree isolation
             if spec.model_type == "ultrabert":
-                hf_kwargs.setdefault("attn_implementation", "sdpa")
+                want_fa2 = decision_config.sequence == "sequential" and _has_flash_attn()
+                hf_kwargs.setdefault(
+                    "attn_implementation",
+                    "flash_attention_2" if want_fa2 else "sdpa",
+                )
+            elif spec.model_type == "klm":
+                # Keep native KLM FP32 master weights, FLA cache=None mode, and optional context extension
+                hf_cfg.auto_map = {}
+                hf_cfg.use_cache = False
+                hf_cfg.max_position_embeddings = max(
+                    int(getattr(hf_cfg, "max_position_embeddings", 2048)),
+                    int(decision_config.max_seq_len),
+                )
+                hf_kwargs.setdefault(
+                    "attn_implementation",
+                    "flash_attention_2" if _has_flash_attn() else "sdpa",
+                )
 
             backbone = AutoModel.from_pretrained(
                 model_id_or_path, config=hf_cfg, trust_remote_code=trust_remote_code, **hf_kwargs
@@ -145,11 +228,56 @@ if _HAS_TORCH:
             head_path = path / "decision_head.pt"
             if head_path.exists():
                 model.head.load_state_dict(torch.load(head_path, map_location="cpu"))
-            elif isinstance(model.head, NativeJointCosineHead) and joint_head_path.exists():
+            elif isinstance(model.head, (NativeJointCosineHead, HybridSetAttentionHead)) and joint_head_path.exists():
                 from safetensors.torch import load_file
 
-                model.head.load_state_dict(load_file(str(joint_head_path)), strict=True)
+                jh_kind = (
+                    str(json.loads(joint_cfg_path.read_text(encoding="utf-8")).get("kind", "cosine"))
+                    if joint_cfg_path.exists()
+                    else "cosine"
+                )
+                expected_kind = "cosine" if isinstance(model.head, NativeJointCosineHead) else "hybrid_sab"
+                if jh_kind == expected_kind:
+                    jh_sd = load_file(str(joint_head_path))
+                    if isinstance(model.head, HybridSetAttentionHead) and model.head.per_type_scalar_mix:
+                        if "scalar_mix.layer_logits" in jh_sd and jh_sd["scalar_mix.layer_logits"].ndim == 1:
+                            jh_sd["scalar_mix.layer_logits"] = (
+                                jh_sd["scalar_mix.layer_logits"].unsqueeze(0).expand(3, -1).clone()
+                            )
+                        if "scalar_mix.gamma" in jh_sd and jh_sd["scalar_mix.gamma"].shape == (1,):
+                            jh_sd["scalar_mix.gamma"] = jh_sd["scalar_mix.gamma"].expand(3).clone()
+                    model.head.load_state_dict(jh_sd, strict=True)
+                    if model.aux_head is not None:
+                        model.aux_head.load_state_dict({k: v.clone() for k, v in jh_sd.items()}, strict=True)
             return model
+
+        def enable_gradient_checkpointing(self, enabled: bool = True) -> None:
+            """Enables or disables activation checkpointing across backbone layers during training."""
+            self.gradient_checkpointing = bool(enabled)
+            if getattr(getattr(self.backbone, "config", None), "model_type", "") == "klm":
+                if self.gradient_checkpointing and hasattr(self.backbone, "gradient_checkpointing_enable"):
+                    self.backbone.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                elif not self.gradient_checkpointing and hasattr(self.backbone, "gradient_checkpointing_disable"):
+                    self.backbone.gradient_checkpointing_disable()
+
+        def prepare_for_serving(
+            self,
+            *,
+            quantize: str | None = "none",
+            compile_layers: bool = False,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            """Applies serving precision / FP8 quantization and optional layer compilation."""
+            from testforge.modeling.quantization import prepare_for_serving as _prepare_for_serving
+
+            return _prepare_for_serving(
+                self,
+                quantize=quantize,
+                compile_layers=compile_layers,
+                **kwargs,
+            )
 
         def save_pretrained(self, save_dir: str | Path) -> None:
             out = Path(save_dir)
@@ -169,36 +297,59 @@ if _HAS_TORCH:
                     "scale": round(float(self.head.logit_scale.detach().exp().item()), 6),
                 }
                 (out / "joint_head_config.json").write_text(json.dumps(jh_cfg, indent=2), encoding="utf-8")
+            elif isinstance(self.head, HybridSetAttentionHead):
+                from safetensors.torch import save_file
+
+                head_sd = {
+                    k: v.detach().cpu().to(torch.float32).contiguous()
+                    for k, v in self.head.state_dict().items()
+                }
+                save_file(head_sd, str(out / "joint_head.safetensors"))
+                jh_cfg = {
+                    "kind": "hybrid_sab",
+                    "hidden_size": int(self.head.hidden_size),
+                    "num_layers": (
+                        int(self.head.scalar_mix.num_layers)
+                        if self.head.scalar_mix is not None
+                        else int(getattr(getattr(self.backbone, "config", None), "num_hidden_layers", 24))
+                    ),
+                    "width": int(self.head.width),
+                    "sab_heads": int(self.head.sab.num_heads),
+                    "sab_ffn": int(self.head.sab.ffn_in.out_features),
+                    "scalar_mix_stride": int(self.decision_config.scalar_mix_stride),
+                    "use_scalar_mix": bool(self.head.use_scalar_mix),
+                    "per_type_scalar_mix": bool(self.head.per_type_scalar_mix),
+                }
+                (out / "joint_head_config.json").write_text(json.dumps(jh_cfg, indent=2), encoding="utf-8")
+            saved_cfg = self.decision_config.to_dict()
+            saved_cfg["aux_gold_head"] = False
             (out / "decision_config.json").write_text(
-                json.dumps(self.decision_config.to_dict(), indent=2), encoding="utf-8"
+                json.dumps(saved_cfg, indent=2), encoding="utf-8"
             )
 
         def _forward_backbone_tree(
             self,
             input_ids: torch.Tensor,          # [B, L] long
             pos_ids: torch.Tensor,            # [B, L] long
-            global_bool_mask: torch.Tensor,   # [B, L, L] bool
+            global_bool_mask: torch.Tensor | None = None,   # [B, L, L] bool
             local_bool_mask: torch.Tensor | None = None,  # [B, L, L] bool
             *,
+            flat_attention_mask: torch.Tensor | None = None,  # [B, L] long/bool
             use_bf16_autocast: bool = True,
-        ) -> torch.Tensor:
+            q_types: torch.Tensor | None = None,  # [B] long when mixing per-type
+            return_raw_map: bool = False,
+        ) -> torch.Tensor | tuple[dict[int, torch.Tensor] | tuple[torch.Tensor, ...] | None, torch.Tensor | None]:
             """
             Runs a batch `[B, L]` through any supported HF backbone under FP32 master weights
-            + optional BF16 CUDA autocast, preserving exact Prefix-Tree global + local window masks
-            and shared logical `pos_ids`. Returns FP32 hidden states `[B, L, H]`.
+            + optional BF16 CUDA autocast, supporting O(L) FlashAttention-2 in flat mode and
+            exact Prefix-Tree global + local window masks in tree/SDPA mode. Returns FP32 `[B, L, H]`.
             """
-            B, L = input_ids.shape
+            _, L = input_ids.shape
             device = input_ids.device
-            need_all_layers = isinstance(self.head, HybridSetAttentionHead) and self.head.use_scalar_mix
+            scalar_mix = getattr(self.head, "scalar_mix", None)
+            need_all_layers = scalar_mix is not None
+            wanted_layers = set(scalar_mix.selected_indices) if scalar_mix is not None else set()
             autocast_enabled = use_bf16_autocast and device.type == "cuda"
-
-            # Guarantee every PAD row has at least a self-loop so SDPA softmax never sees all -inf
-            eye = torch.eye(L, dtype=torch.bool, device=device).unsqueeze(0)
-            g_safe = global_bool_mask | ((~global_bool_mask.any(dim=-1, keepdim=True)) & eye)
-            if local_bool_mask is not None:
-                l_safe = local_bool_mask | ((~local_bool_mask.any(dim=-1, keepdim=True)) & eye)
-            else:
-                l_safe = g_safe
 
             b_cfg = getattr(self.backbone, "config", None)
             is_native_ultrabert = (
@@ -208,113 +359,379 @@ if _HAS_TORCH:
                 and hasattr(self.backbone, "rotary_emb")
                 and hasattr(self.backbone, "norm")
             )
+            is_native_klm = getattr(b_cfg, "model_type", "") == "klm"
+            use_fa2_flat = (
+                is_native_ultrabert
+                and flat_attention_mask is not None
+                and str(getattr(b_cfg, "_attn_implementation", "")) == "flash_attention_2"
+            )
 
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
-                if is_native_ultrabert:
-                    hidden_states = self.backbone.embed_tokens(input_ids)
-                    min_val = torch.finfo(hidden_states.dtype).min
-                    g_add = torch.where(g_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
-                    l_add = torch.where(l_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
-                    mask_by_win = {None: g_add}
-                    windows = list(getattr(b_cfg, "attention_windows", []))
-                    for w in set(windows):
-                        if w is not None:
-                            mask_by_win[w] = l_add
+            g_safe: torch.Tensor | None = None
+            l_safe: torch.Tensor | None = None
+            if not use_fa2_flat and not is_native_klm:
+                if global_bool_mask is None:
+                    assert flat_attention_mask is not None, "Expected either global_bool_mask or flat_attention_mask"
+                    valid = flat_attention_mask.bool()
+                    global_bool_mask = valid.unsqueeze(2) & valid.unsqueeze(1)
+                    if local_bool_mask is None and self.backbone_spec.local_window_radius is not None:
+                        r = int(self.backbone_spec.local_window_radius)
+                        idx = torch.arange(L, device=device)
+                        local_bool_mask = global_bool_mask & ((idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= r).unsqueeze(0)
+                # Guarantee every PAD row has at least a self-loop so SDPA softmax never sees all -inf
+                eye = torch.eye(L, dtype=torch.bool, device=device).unsqueeze(0)
+                g_safe = global_bool_mask | ((~global_bool_mask.any(dim=-1, keepdim=True)) & eye)
+                if local_bool_mask is not None:
+                    l_safe = local_bool_mask | ((~local_bool_mask.any(dim=-1, keepdim=True)) & eye)
+                else:
+                    l_safe = g_safe
 
-                    rope_thetas = list(getattr(b_cfg, "rope_theta", []))
-                    pos_embs = {}
-                    for base in set(rope_thetas):
-                        key = str(base).replace(".", "_")
-                        if key not in self.backbone.rotary_emb:
-                            key = str(float(base)).replace(".", "_")
-                        pos_embs[base] = self.backbone.rotary_emb[key](hidden_states, pos_ids)
+            backbone_frozen = not any(p.requires_grad for p in self.backbone.parameters())
+            bb_grad_ctx = torch.no_grad() if backbone_frozen else contextlib.nullcontext()
+            raw_hidden_map: tuple[torch.Tensor, ...] | dict[int, torch.Tensor] | None = None
+            raw_hidden_last: torch.Tensor | None = None
 
-                    all_hidden: list[torch.Tensor] = []
-                    n_layers = int(getattr(b_cfg, "num_hidden_layers", len(self.backbone.layers)))
-                    for i, decoder_layer in enumerate(self.backbone.layers[:n_layers]):
-                        win = windows[i] if i < len(windows) else None
-                        layer_mask = mask_by_win.get(win, l_add if win is not None else g_add)
-                        layer_kwargs: dict[str, Any] = {
-                            "attention_mask": layer_mask,
-                            "position_ids": pos_ids,
-                        }
-                        if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
-                            layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
-                        if win is not None:
-                            layer_kwargs["sliding_window"] = win
-                        hidden_states = decoder_layer(hidden_states, **layer_kwargs)
-                        if need_all_layers:
-                            all_hidden.append(hidden_states)
+            with bb_grad_ctx:
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
+                    if use_fa2_flat:
+                        hidden_states = self.backbone.embed_tokens(input_ids)
+                        windows = list(getattr(b_cfg, "attention_windows", []))
+                        rope_thetas = list(getattr(b_cfg, "rope_theta", []))
+                        pos_embs = {}
+                        for base in set(rope_thetas):
+                            key = str(base).replace(".", "_")
+                            if key not in self.backbone.rotary_emb:
+                                key = str(float(base)).replace(".", "_")
+                            cos, sin = self.backbone.rotary_emb[key](hidden_states, pos_ids)
+                            if autocast_enabled:
+                                cos = cos.to(torch.bfloat16)
+                                sin = sin.to(torch.bfloat16)
+                            pos_embs[base] = (cos, sin)
 
-                    hidden_states = self.backbone.norm(hidden_states)
-                    if need_all_layers and all_hidden:
-                        all_hidden[-1] = hidden_states
-                        assert isinstance(self.head, HybridSetAttentionHead) and self.head.scalar_mix is not None
-                        return self.head.scalar_mix(tuple(all_hidden)).float()
-                    return hidden_states.float()
+                        selected_hidden: dict[int, torch.Tensor] = {}
+                        n_layers = int(getattr(b_cfg, "num_hidden_layers", len(self.backbone.layers)))
+                        for i, decoder_layer in enumerate(self.backbone.layers[:n_layers]):
+                            win = windows[i] if i < len(windows) else None
+                            layer_kwargs: dict[str, Any] = {
+                                "attention_mask": flat_attention_mask,
+                                "position_ids": pos_ids,
+                            }
+                            if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
+                                layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
+                            if win is not None:
+                                layer_kwargs["sliding_window"] = int(win) + 1
+                            if self.training and self.gradient_checkpointing and not backbone_frozen:
+                                from torch.utils.checkpoint import checkpoint as _ckpt
 
-                # Generic HF AutoModel fallback
-                outputs = self.backbone(
-                    input_ids=input_ids,
-                    position_ids=pos_ids,
-                    attention_mask=g_safe.unsqueeze(1),
-                    output_hidden_states=need_all_layers,
-                    return_dict=True,
+                                hidden_states = _ckpt(
+                                    lambda h, _dl=decoder_layer, _kw=layer_kwargs: _dl(h, **_kw),
+                                    hidden_states,
+                                    use_reentrant=False,
+                                )
+                            else:
+                                hidden_states = decoder_layer(hidden_states, **layer_kwargs)
+                            if need_all_layers and i in wanted_layers:
+                                selected_hidden[i] = hidden_states
+
+                        hidden_states = self.backbone.norm(hidden_states)
+                        if need_all_layers and selected_hidden:
+                            if (n_layers - 1) in wanted_layers:
+                                selected_hidden[n_layers - 1] = hidden_states
+                            raw_hidden_map = {
+                                idx: (h.detach() if backbone_frozen else h)
+                                for idx, h in selected_hidden.items()
+                            }
+                        else:
+                            raw_hidden_last = hidden_states.detach() if backbone_frozen else hidden_states
+                    elif is_native_ultrabert:
+                        assert g_safe is not None and l_safe is not None
+                        hidden_states = self.backbone.embed_tokens(input_ids)
+                        min_val = torch.finfo(hidden_states.dtype).min
+                        g_add = torch.where(g_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
+                        l_add = torch.where(l_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
+                        mask_by_win = {None: g_add}
+                        windows = list(getattr(b_cfg, "attention_windows", []))
+                        for w in set(windows):
+                            if w is not None:
+                                mask_by_win[w] = l_add
+
+                        rope_thetas = list(getattr(b_cfg, "rope_theta", []))
+                        pos_embs = {}
+                        for base in set(rope_thetas):
+                            key = str(base).replace(".", "_")
+                            if key not in self.backbone.rotary_emb:
+                                key = str(float(base)).replace(".", "_")
+                            pos_embs[base] = self.backbone.rotary_emb[key](hidden_states, pos_ids)
+
+                        selected_hidden = {}
+                        n_layers = int(getattr(b_cfg, "num_hidden_layers", len(self.backbone.layers)))
+                        for i, decoder_layer in enumerate(self.backbone.layers[:n_layers]):
+                            win = windows[i] if i < len(windows) else None
+                            layer_mask = mask_by_win.get(win, l_add if win is not None else g_add)
+                            layer_kwargs = {
+                                "attention_mask": layer_mask,
+                                "position_ids": pos_ids,
+                            }
+                            if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
+                                layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
+                            if win is not None:
+                                layer_kwargs["sliding_window"] = win
+                            if self.training and self.gradient_checkpointing and not backbone_frozen:
+                                from torch.utils.checkpoint import checkpoint as _ckpt
+
+                                hidden_states = _ckpt(
+                                    lambda h, _dl=decoder_layer, _kw=layer_kwargs: _dl(h, **_kw),
+                                    hidden_states,
+                                    use_reentrant=False,
+                                )
+                            else:
+                                hidden_states = decoder_layer(hidden_states, **layer_kwargs)
+                            if need_all_layers and i in wanted_layers:
+                                selected_hidden[i] = hidden_states
+
+                        hidden_states = self.backbone.norm(hidden_states)
+                        if need_all_layers and selected_hidden:
+                            if (n_layers - 1) in wanted_layers:
+                                selected_hidden[n_layers - 1] = hidden_states
+                            raw_hidden_map = {
+                                idx: (h.detach() if backbone_frozen else h)
+                                for idx, h in selected_hidden.items()
+                            }
+                        else:
+                            raw_hidden_last = hidden_states.detach() if backbone_frozen else hidden_states
+                    elif is_native_klm:
+                        attn_2d = flat_attention_mask
+                        if attn_2d is None:
+                            pad_id = int(getattr(b_cfg, "pad_token_id", 0) or 0)
+                            attn_2d = (input_ids != pad_id).long()
+                        outputs = self.backbone(
+                            input_ids=input_ids,
+                            attention_mask=attn_2d,
+                            use_cache=False,
+                            output_hidden_states=False,
+                            return_dict=True,
+                        )
+                        hs = outputs.last_hidden_state
+                        raw_hidden_last = hs.detach() if backbone_frozen else hs
+                    else:
+                        # Generic HF AutoModel fallback
+                        assert g_safe is not None
+                        outputs = self.backbone(
+                            input_ids=input_ids,
+                            position_ids=pos_ids,
+                            attention_mask=g_safe.unsqueeze(1),
+                            output_hidden_states=need_all_layers,
+                            return_dict=True,
+                        )
+                        if need_all_layers and outputs.hidden_states is not None:
+                            raw_hidden_map = tuple(
+                                h.detach() if backbone_frozen else h for h in outputs.hidden_states
+                            )
+                        else:
+                            hs = outputs.last_hidden_state
+                            raw_hidden_last = hs.detach() if backbone_frozen else hs
+
+            if return_raw_map:
+                return raw_hidden_map, raw_hidden_last
+            # Keep head.scalar_mix outside `no_grad()` so head mix weights still train on frozen backbones!
+            if raw_hidden_map is not None:
+                assert scalar_mix is not None
+                return scalar_mix(raw_hidden_map, q_types=q_types).float()
+            assert raw_hidden_last is not None
+            return raw_hidden_last.float()
+
+        def forward(
+            self,
+            batch: dict[str, torch.Tensor],
+            *,
+            use_bf16_autocast: bool = True,
+            span_pool_mode: str = "auto",
+        ) -> torch.Tensor:
+            """Standard nn.Module forward entry point (required for DistributedDataParallel)."""
+            return self.forward_tree_batch(
+                batch,
+                use_bf16_autocast=use_bf16_autocast,
+                span_pool_mode=span_pool_mode,
+            )
+
+        def _mix_hidden_for_head(
+            self,
+            head: nn.Module,
+            raw_hidden_map: dict[int, torch.Tensor] | tuple[torch.Tensor, ...] | None,
+            raw_hidden_last: torch.Tensor | None,
+            batch: dict[str, torch.Tensor],
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            scalar_mix = getattr(head, "scalar_mix", None)
+            q_seq = batch["q_seq_index"].long() if "q_seq_index" in batch else None
+            if raw_hidden_map is None or scalar_mix is None:
+                assert raw_hidden_last is not None
+                hidden = raw_hidden_last.float()
+                h_q = hidden[q_seq] if q_seq is not None else hidden
+                return hidden, h_q, q_seq
+            if not getattr(scalar_mix, "per_type", False):
+                hidden = scalar_mix(raw_hidden_map).float()
+                h_q = hidden[q_seq] if q_seq is not None else hidden
+                return hidden, h_q, q_seq
+
+            q_types = batch["q_types"].long()
+            bsz = int(batch["input_ids"].size(0))
+            q_total = int(q_types.size(0))
+            if q_seq is None or q_total == bsz:
+                if q_seq is None:
+                    seq_t = q_types
+                else:
+                    seq_t = torch.empty(bsz, dtype=q_types.dtype, device=q_types.device)
+                    seq_t[q_seq] = q_types
+                hidden = scalar_mix(raw_hidden_map, q_types=seq_t).float()
+                h_q = hidden[q_seq] if q_seq is not None else hidden
+                return hidden, h_q, q_seq
+
+            unique_types = [int(t) for t in torch.unique(q_types).tolist()]
+            if len(unique_types) == 1:
+                seq_t = torch.full((bsz,), unique_types[0], dtype=torch.long, device=q_types.device)
+                hidden = scalar_mix(raw_hidden_map, q_types=seq_t).float()
+                return hidden, hidden[q_seq], q_seq
+
+            assert q_seq is not None
+            first_h = scalar_mix(
+                raw_hidden_map, q_types=torch.full((bsz,), unique_types[0], dtype=torch.long, device=q_types.device)
+            ).float()
+            _, seq_len, hidden_dim = first_h.shape
+            h_q = first_h.new_empty((q_total, seq_len, hidden_dim))
+            m0 = q_types == unique_types[0]
+            h_q[m0] = first_h[q_seq[m0]]
+            for ut in unique_types[1:]:
+                h_t = scalar_mix(
+                    raw_hidden_map, q_types=torch.full((bsz,), ut, dtype=torch.long, device=q_types.device)
+                ).float()
+                mt = q_types == ut
+                h_q[mt] = h_t[q_seq[mt]]
+            return h_q, h_q, None
+
+        def _score_with_head(
+            self,
+            head: nn.Module,
+            hidden: torch.Tensor,
+            h_q: torch.Tensor,
+            q_seq: torch.Tensor | None,
+            batch: dict[str, torch.Tensor],
+            *,
+            span_pool_mode: str,
+        ) -> torch.Tensor:
+            q_mask = batch["q_token_mask"].bool()          # [Q_total, L]
+            opt_masks = batch["opt_token_masks"].bool()    # [Q_total, K, L]
+            opt_valid = batch["opt_valid"].bool()          # [Q_total, K]
+            _, _, H = h_q.shape
+
+            if isinstance(head, HybridSetAttentionHead):
+                scale = 1.0 / math.sqrt(H)
+                q_scores = torch.matmul(h_q, head.span_pool.q_query.float()) * scale  # [Q_total, L]
+                q_has = q_mask.any(dim=-1, keepdim=True)
+                q_scores = q_scores.masked_fill(~q_mask & q_has, -1e9)
+                q_attn = F.softmax(q_scores, dim=-1) * q_mask.float()
+                q_vecs = torch.bmm(q_attn.unsqueeze(1), h_q).squeeze(1)
+
+                o_scores = torch.matmul(h_q, head.span_pool.o_query.float()) * scale  # [Q_total, L]
+                o_scores_bk = o_scores.unsqueeze(1).expand(-1, opt_masks.size(1), -1)         # [Q_total, K, L]
+                o_has = opt_masks.any(dim=-1, keepdim=True)
+                o_scores_bk = o_scores_bk.masked_fill(~opt_masks & o_has, -1e9)
+                o_attn = F.softmax(o_scores_bk, dim=-1) * opt_masks.float()
+                o_vecs = torch.bmm(o_attn, h_q)                                               # [Q_total, K, H]
+            else:
+                qm = q_mask.float().unsqueeze(-1)
+                if "q_spans" in batch and "opt_spans" in batch:
+                    q_seq_resolved = (
+                        q_seq if q_seq is not None else torch.arange(hidden.size(0), device=hidden.device)
+                    )
+                    all_spans = torch.cat([batch["q_spans"].unsqueeze(1), batch["opt_spans"]], dim=1)
+                    pooled = _pool_spans(hidden, all_spans, mode=span_pool_mode, seq_indices=q_seq_resolved)
+                    q_vecs = pooled[:, 0, :]
+                    o_vecs = pooled[:, 1:, :] * opt_valid.unsqueeze(-1).float()
+                else:
+                    q_vecs = (h_q * qm).sum(dim=1) / qm.sum(dim=1).clamp_min(1.0)
+                    om = opt_masks.float()
+                    o_vecs = torch.bmm(om, h_q) / om.sum(dim=-1, keepdim=True).clamp_min(1.0)
+
+            if isinstance(head, AmberMLPHead):
+                q_seq_resolved = (
+                    q_seq if q_seq is not None else torch.arange(hidden.size(0), device=hidden.device)
                 )
-
-            if need_all_layers and outputs.hidden_states is not None:
-                assert isinstance(self.head, HybridSetAttentionHead) and self.head.scalar_mix is not None
-                return self.head.scalar_mix(outputs.hidden_states).float()
-            return outputs.last_hidden_state.float()
+                cls_vecs = hidden[q_seq_resolved, 0, :]
+                opt_starts = batch["opt_spans"][..., 0].long().clamp(0, hidden.size(1) - 1)
+                marker_vecs = (
+                    hidden[q_seq_resolved.unsqueeze(-1).expand_as(opt_starts), opt_starts]
+                    * opt_valid.unsqueeze(-1).float()
+                )
+                return head.score_pooled(
+                    q_vecs,
+                    o_vecs,
+                    opt_valid,
+                    batch["q_types"].long(),
+                    batch["q_num_opts"].long(),
+                    cls_vecs=cls_vecs,
+                    opt_marker_vecs=marker_vecs,
+                )
+            return head.score_pooled(
+                q_vecs,
+                o_vecs,
+                opt_valid,
+                batch["q_types"].long(),
+                batch["q_num_opts"].long(),
+            )
 
         def forward_tree_batch(
             self,
             batch: dict[str, torch.Tensor],
             *,
             use_bf16_autocast: bool = True,
-        ) -> torch.Tensor:
+            span_pool_mode: str = "auto",
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
             """
             End-to-end differentiable forward pass for a padded batch of single-question Prefix-Tree
-            sequences. Pools question + option spans cleanly in FP32 and returns logits `[B, max_K]`.
+            sequences. Pools question + option spans cleanly in FP32 and returns logits `[B, max_K]`
+            (or `(logits, aux_logits)` when training with `aux_head`).
             """
+            want_aux = self.training and self.aux_head is not None
+            per_type = bool(getattr(getattr(self.head, "scalar_mix", None), "per_type", False))
+            if want_aux or per_type:
+                raw_hidden_map, raw_hidden_last = self._forward_backbone_tree(
+                    batch["input_ids"],
+                    batch["pos_ids"],
+                    batch.get("global_mask"),
+                    batch.get("local_mask"),
+                    flat_attention_mask=batch.get("attention_mask_2d"),
+                    use_bf16_autocast=use_bf16_autocast,
+                    return_raw_map=True,
+                )
+                hidden, h_q, q_seq = self._mix_hidden_for_head(
+                    self.head, raw_hidden_map, raw_hidden_last, batch
+                )
+                logits = self._score_with_head(
+                    self.head, hidden, h_q, q_seq, batch, span_pool_mode=span_pool_mode
+                )
+                if want_aux:
+                    assert self.aux_head is not None
+                    aux_hidden, aux_h_q, aux_q_seq = self._mix_hidden_for_head(
+                        self.aux_head, raw_hidden_map, raw_hidden_last, batch
+                    )
+                    aux_logits = self._score_with_head(
+                        self.aux_head, aux_hidden, aux_h_q, aux_q_seq, batch, span_pool_mode=span_pool_mode
+                    )
+                    return logits, aux_logits
+                return logits
+
             hidden = self._forward_backbone_tree(
                 batch["input_ids"],
                 batch["pos_ids"],
-                batch["global_mask"],
+                batch.get("global_mask"),
                 batch.get("local_mask"),
+                flat_attention_mask=batch.get("attention_mask_2d"),
                 use_bf16_autocast=use_bf16_autocast,
             )  # [B, L, H] float32
-            B, _, H = hidden.shape
-            q_mask = batch["q_token_mask"].bool()          # [B, L]
-            opt_masks = batch["opt_token_masks"].bool()    # [B, K, L]
-            opt_valid = batch["opt_valid"].bool()          # [B, K]
-
-            if isinstance(self.head, HybridSetAttentionHead):
-                scale = 1.0 / math.sqrt(H)
-                q_scores = torch.matmul(hidden, self.head.span_pool.q_query.float()) * scale  # [B, L]
-                q_has = q_mask.any(dim=-1, keepdim=True)
-                q_scores = q_scores.masked_fill(~q_mask & q_has, -1e9)
-                q_attn = F.softmax(q_scores, dim=-1) * q_mask.float()
-                q_vecs = torch.bmm(q_attn.unsqueeze(1), hidden).squeeze(1)
-
-                o_scores = torch.matmul(hidden, self.head.span_pool.o_query.float()) * scale  # [B, L]
-                o_scores_bk = o_scores.unsqueeze(1).expand(-1, opt_masks.size(1), -1)         # [B, K, L]
-                o_has = opt_masks.any(dim=-1, keepdim=True)
-                o_scores_bk = o_scores_bk.masked_fill(~opt_masks & o_has, -1e9)
-                o_attn = F.softmax(o_scores_bk, dim=-1) * opt_masks.float()
-                o_vecs = torch.bmm(o_attn, hidden)                                            # [B, K, H]
-            else:
-                qm = q_mask.float().unsqueeze(-1)
-                q_vecs = (hidden * qm).sum(dim=1) / qm.sum(dim=1).clamp_min(1.0)
-                om = opt_masks.float()
-                o_vecs = torch.bmm(om, hidden) / om.sum(dim=-1, keepdim=True).clamp_min(1.0)
-
-            return self.head.score_pooled(
-                q_vecs,
-                o_vecs,
-                opt_valid,
-                batch["q_types"].long(),
-                batch["q_num_opts"].long(),
+            assert isinstance(hidden, torch.Tensor)
+            q_seq = batch["q_seq_index"].long() if "q_seq_index" in batch else None
+            h_q = hidden[q_seq] if q_seq is not None else hidden
+            return self._score_with_head(
+                self.head, hidden, h_q, q_seq, batch, span_pool_mode=span_pool_mode
             )
 
         def encode_tree_sequence(
@@ -328,10 +745,13 @@ if _HAS_TORCH:
             global_bool_mask: torch.Tensor | None = None,
             local_bool_mask: torch.Tensor | None = None,
             use_bf16_autocast: bool = True,
-        ) -> torch.Tensor:
+            q_types: torch.Tensor | Sequence[int] | None = None,
+            return_raw_map: bool = False,
+        ) -> torch.Tensor | tuple[dict[int, torch.Tensor] | tuple[torch.Tensor, ...] | None, torch.Tensor | None]:
             """
             Runs a single packed Prefix-Tree sequence through the HF backbone using shared
-            logical `position_ids` and exact global + local 4D tree masks. Returns `[L, H]` float32.
+            logical `position_ids` and exact global + local 4D tree masks. Returns `[L, H]` float32
+            (or `(raw_hidden_map, raw_hidden_last)` when `return_raw_map=True`).
             """
             input_ids = torch.as_tensor(seq.input_ids, dtype=torch.long, device=device).unsqueeze(0)
             pos_ids = torch.as_tensor(seq.logical_pos, dtype=torch.long, device=device).unsqueeze(0)
@@ -377,13 +797,25 @@ if _HAS_TORCH:
             else:
                 l_bool = None
 
-            return self._forward_backbone_tree(
+            qt_tensor = (
+                torch.as_tensor([int(q_types[0])], dtype=torch.long, device=device)
+                if (q_types is not None and not return_raw_map)
+                else None
+            )
+            res = self._forward_backbone_tree(
                 input_ids,
                 pos_ids,
                 g_bool,
                 l_bool,
                 use_bf16_autocast=use_bf16_autocast,
-            )[0]
+                q_types=qt_tensor,
+                return_raw_map=return_raw_map,
+            )
+            if return_raw_map:
+                assert isinstance(res, tuple)
+                return res
+            assert isinstance(res, torch.Tensor)
+            return res[0]
 
         def _pool_question_and_options(
             self,
@@ -417,19 +849,53 @@ if _HAS_TORCH:
             """Scores all questions inside a single or multi-question `PackedTreeSequence` cleanly."""
             if len(seq.question_spans) != len(q_types):
                 raise ValueError("q_types length must match seq.question_spans length")
-            hidden = self.encode_tree_sequence(
-                seq,
-                device=device,
-                is_causal=is_causal,
-                local_window_radius=local_window_radius,
-                allow_state_to_single_q=allow_state_to_single_q,
-                global_bool_mask=global_bool_mask,
-                local_bool_mask=local_bool_mask,
-                use_bf16_autocast=use_bf16_autocast,
-            )
+            scalar_mix = getattr(self.head, "scalar_mix", None)
+            if getattr(scalar_mix, "per_type", False) and q_types:
+                raw_res = self.encode_tree_sequence(
+                    seq,
+                    device=device,
+                    is_causal=is_causal,
+                    local_window_radius=local_window_radius,
+                    allow_state_to_single_q=allow_state_to_single_q,
+                    global_bool_mask=global_bool_mask,
+                    local_bool_mask=local_bool_mask,
+                    use_bf16_autocast=use_bf16_autocast,
+                    return_raw_map=True,
+                )
+                assert isinstance(raw_res, tuple)
+                raw_map, raw_last = raw_res
+                u_types = sorted({int(qt) for qt in q_types})
+                if raw_map is not None:
+                    assert scalar_mix is not None
+                    hidden_by_type = {
+                        ut: scalar_mix(
+                            raw_map, q_types=torch.tensor([ut], dtype=torch.long, device=device)
+                        ).float()[0]
+                        for ut in u_types
+                    }
+                else:
+                    assert raw_last is not None
+                    h0 = raw_last.float()[0]
+                    hidden_by_type = {ut: h0 for ut in u_types}
+                single_hidden = None
+            else:
+                enc_hidden = self.encode_tree_sequence(
+                    seq,
+                    device=device,
+                    is_causal=is_causal,
+                    local_window_radius=local_window_radius,
+                    allow_state_to_single_q=allow_state_to_single_q,
+                    global_bool_mask=global_bool_mask,
+                    local_bool_mask=local_bool_mask,
+                    use_bf16_autocast=use_bf16_autocast,
+                )
+                assert isinstance(enc_hidden, torch.Tensor)
+                single_hidden = enc_hidden
+                hidden_by_type = {}
             out: list[torch.Tensor] = []
             for q_span, o_spans, qt in zip(seq.question_spans, seq.option_spans, q_types):
-                q_vec, o_vecs = self._pool_question_and_options(hidden, q_span, o_spans)
+                h_q = hidden_by_type[int(qt)] if single_hidden is None else single_hidden
+                q_vec, o_vecs = self._pool_question_and_options(h_q, q_span, o_spans)
                 k = len(o_spans)
                 opt_mask = torch.ones((1, k), dtype=torch.bool, device=device)
                 qt_t = torch.tensor([int(qt)], dtype=torch.long, device=device)
@@ -466,8 +932,15 @@ if _HAS_TORCH:
                     option_ids_nested=[chunk_opts],
                     max_seq_len=self.decision_config.max_seq_len,
                     pad_multiple=self.decision_config.pad_multiple,
+                    layout=self.decision_config.layout,
                 )
-                hidden = self.encode_tree_sequence(seq, device=device, use_bf16_autocast=use_bf16_autocast)
+                hidden = self.encode_tree_sequence(
+                    seq,
+                    device=device,
+                    use_bf16_autocast=use_bf16_autocast,
+                    q_types=[q_type_id],
+                )
+                assert isinstance(hidden, torch.Tensor)
                 if isinstance(self.head, HybridSetAttentionHead):
                     if q_vec is None:
                         q_vec = self.head.span_pool.pool_spans(hidden, [seq.question_spans[0]], role="question")[0]

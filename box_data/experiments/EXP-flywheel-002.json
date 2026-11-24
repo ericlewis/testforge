@@ -1,0 +1,30 @@
+{
+  "experiment_id": "EXP-flywheel-002",
+  "incumbent_release_id": "breadth-500k-tool15-192k",
+  "candidate_release_id": "wave2-superpack",
+  "hypothesis": "Closing the ~14 missing skill families across Arts/Taste (BPoMP, NewYorker, Habermas, Humicroedit, CFColor), Groundedness/NLI (ContractNLI, HoVer, RAGTruth, ANLI), and Language/Reasoning (HellaSwag, WinoGrande, ACOS-ABSA, Stance, iSarcasm) via firewalled dual-teacher soft targets unlocks large multi-area DI 0.3 jumps.",
+  "control_description": "Matched breadth+tool15 replay vs Wave 2 modular task-vector tracks.",
+  "case_family_ids": [
+    "step1-wave2-arts",
+    "step1-wave2-grounded_nli",
+    "step1-wave2-language_reasoning"
+  ],
+  "status": "proposed",
+  "metrics_delta": {
+    "tracks": [
+      "arts",
+      "grounded_nli",
+      "language_reasoning"
+    ],
+    "total_train_rows": 40684,
+    "total_val_rows": 6223,
+    "cost_usd": 1.58047
+  },
+  "cost": {
+    "reviewer_hours": 0.25,
+    "teacher_calls": 54040.0,
+    "gpu_hours": 0.0
+  },
+  "verdict_note": "Wave 2 Super-Pack built & sealed; staged on DGX Sparks for matched continuation + task-vector merge.",
+  "created_ts": 1795171692.094537
+}

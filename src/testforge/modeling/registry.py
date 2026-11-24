@@ -26,7 +26,7 @@ class BackboneSpec:
     family: BackboneFamily
     is_causal: bool
     position_encoding: Literal["rope", "relative_bias", "absolute"]
-    default_sequence_mode: Literal["tree", "tree_causal", "lm_head"]
+    default_sequence_mode: Literal["tree", "tree_causal", "lm_head", "sequential"]
     default_head_type: Literal["hybrid_sab", "cosine", "lm_head"]
     attention_backend: Literal["flex_or_sdpa", "sdpa_4d"]
     local_window_radius: int | None  # Half-window radius (e.g., 128 for UltraBERT ±128)
@@ -548,6 +548,28 @@ _REGISTRY: dict[str, BackboneSpec] = {
         recommended_scalar_mix_stride=2,
         layer_name_hint="model.layers",
         notes="Mistral / Ministral sliding-window causal decoder.",
+    ),
+    "klm": BackboneSpec(
+        model_type="klm",
+        family=BackboneFamily.CAUSAL_DECODER,
+        is_causal=True,
+        position_encoding="rope",
+        default_sequence_mode="sequential",
+        default_head_type="hybrid_sab",
+        attention_backend="flex_or_sdpa",
+        local_window_radius=None,
+        global_layer_every=4,
+        native_max_context=32768,
+        require_fp32_master_weights=True,
+        supports_kv_state_cache=False,
+        supports_mlm_scoring=False,
+        recommended_enc_lr=1.5e-4,
+        recommended_head_lr=6.0e-4,
+        recommended_llrd=0.95,
+        recommended_enc_wd=0.05,
+        recommended_scalar_mix_stride=1,
+        layer_name_hint="layers",
+        notes="MinimaLabs KLM-1.6 hybrid Gated DeltaNet-2 + full-attention backbone with native FLA kernels.",
     ),
 }
 

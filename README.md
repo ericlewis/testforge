@@ -64,6 +64,23 @@ PYTHONPATH=src python3 -m testforge.cli schemalab smoke-test
 PYTHONPATH=src python3 -m testforge.cli distill-budget --rows 50000 --rollouts 8 --avg-tokens 192 --tok-per-sec 12000
 ```
 
+### Generate a small offline workflow corpus
+
+```bash
+PYTHONPATH=src python3 -m testforge.cli schemalab generate-workflows > workflows.jsonl
+```
+
+The default produces 18 case families and 72 native `WorkflowRecord` rows. It crosses entity binding,
+latest revision, corroboration, approval limits, prerequisites, and waivers with repair, accounts payable,
+and facilities. Each family contains the original case, a decisive edit, an irrelevant edit, and
+a missing-evidence case. A deterministic oracle reads the displayed facts to supply the main Choice label.
+A second Noul question checks an attachment that stays fixed across the four cases.
+The proposed policy action lives in record metadata.
+
+Use `--families-per-cell 12` for 216 families (864 records) and `--seed` to reproduce or vary the cases.
+Rows with a shared `family_id` belong in the same split. For an independent workflow transfer test,
+reserve whole mechanisms or domains and use separately authored confirmation cases.
+
 ### Full GPU Install (Training / HF / Serving)
 ```bash
 pip install -e ".[all,dev]"

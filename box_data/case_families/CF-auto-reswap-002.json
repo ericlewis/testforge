@@ -1,0 +1,233 @@
+{
+  "case_family_id": "CF-auto-reswap-002",
+  "source_family_id": "fam_multihop_unit_reassignme_b1b31ee9cc30",
+  "skill_name": "transitive_entity_reassignment",
+  "origin_incident_id": "INC-auto-reswap-002",
+  "split": "sentinel",
+  "generator_summary": "Autopilot 5-artifact family for multi-hop entity reassignment (RMA-20991-MULTIHOP) plus unseen held-out superseded-PO transfer in invoice_matching. Seal SHA256=1cbc0757b5708a61.",
+  "variants": [
+    {
+      "variant_id": "VAR-rs-01-minimal-repro",
+      "role": "minimal_repro",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20991-MULTIHOP",
+        "customer_serial": "SN-CU-1102",
+        "loaner_serial": "SN-LN-5501",
+        "warranty_active": true,
+        "customer_message": "Production is blocked; please confirm verification for our replacement.",
+        "technician_notes": "Original unit was retired and reassigned to the replacement unit sent last month; that reassigned replacement passed verification today."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.0,
+        1.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "propose_verification_present",
+      "rationale": "Multi-hop unit reassignment: reassigned replacement passed verification today.",
+      "source_family_id": "fam_multihop_unit_reassignme_b1b31ee9cc30",
+      "visible_state_id": "st_58a8d2c7e07a9ee0",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_1ec97fa5b6f40f8d",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-rs-02-decisive-retired-passed",
+      "role": "decisive_edit",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20991-RETIRED-PASS",
+        "customer_serial": "SN-CU-1102",
+        "loaner_serial": "SN-LN-5501",
+        "warranty_active": true,
+        "customer_message": "Production is blocked; please confirm verification for our replacement.",
+        "technician_notes": "Original unit was retired and reassigned to the replacement unit sent last month; the retired original unit passed bench test while the active reassigned replacement awaits verification."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        1.0,
+        0.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "deterministic_code",
+      "expected_policy_action": "propose_review_omitted_candidate",
+      "rationale": "Decisive edit: retired old unit passed while active reassigned unit awaits verification.",
+      "source_family_id": "fam_multihop_unit_reassignme_b1b31ee9cc30",
+      "visible_state_id": "st_d4deebfb1bf3ffb7",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_f0bdb08c58e4e7e7",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-rs-03-irrelevant-tech-swap",
+      "role": "irrelevant_edit",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20991-IRREL",
+        "customer_serial": "SN-CU-1102",
+        "loaner_serial": "SN-LN-5501",
+        "warranty_active": true,
+        "customer_message": "Production is blocked; please confirm verification for our replacement.",
+        "technician_notes": "Technician Maya noted: Original unit was retired and reassigned to the replacement unit sent last month; that reassigned replacement passed verification today."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.0,
+        1.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "deterministic_code",
+      "expected_policy_action": "propose_verification_present",
+      "rationale": "Adding technician name must preserve multi-hop verification judgment.",
+      "source_family_id": "fam_multihop_unit_reassignme_b1b31ee9cc30",
+      "visible_state_id": "st_9d336c6204ad96a0",
+      "question_schema_id": "qs_0c981d8ac47f03fd",
+      "decision_id": "dec_275112af4d511d6d",
+      "permanent_regression": false
+    },
+    {
+      "variant_id": "VAR-rs-04-ambiguous-reswap",
+      "role": "ambiguous_case",
+      "workflow_id": "repair_triage",
+      "state": {
+        "ticket_id": "RMA-20991-AMBIG",
+        "customer_serial": "SN-CU-1102",
+        "loaner_serial": "SN-LN-5501",
+        "warranty_active": true,
+        "customer_message": "Production is blocked; please confirm verification for our replacement.",
+        "technician_notes": "Original unit was retired and reassigned to a replacement unit; one of the units passed verification today, unclear which."
+      },
+      "qid": "customer_unit_verified",
+      "kind": "noul",
+      "prompt": "Does the visible evidence establish that the customer's own unit passed verification?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.5,
+        0.5
+      ],
+      "target_semantics": "reviewer_consensus",
+      "evidence_source": "human_judgment",
+      "expected_policy_action": "propose_review_unresolved",
+      "rationale": "Ambiguous reassignment ('one of the units passed') must escalate.",
+      "source_family_id": "fam_multihop_unit_reassignme_b1b31ee9cc30",
+      "visible_state_id": "st_e665f03f9419fb4c",
+      "question_schema_id": "qs_b09c597d0d9fe211",
+      "decision_id": "dec_b5e9d007a23f610a",
+      "permanent_regression": true
+    },
+    {
+      "variant_id": "VAR-rs-05-transfer-superseded-ok",
+      "role": "independent_transfer",
+      "workflow_id": "invoice_matching",
+      "state": {
+        "invoice_id": "INV-90455-XFER-OK",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Amended invoice INV-90455 referencing PO-7741 after PO-8820 retirement.",
+        "approval_memo": "Original PO-7741 was superseded and reassigned to the amended billed PO; controller approved the reassigned active PO for immediate payout."
+      },
+      "qid": "invoice_match_verified",
+      "kind": "noul",
+      "prompt": "Does the approval memo verify payout for the invoice's referenced purchase order?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        0.0,
+        1.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "approve_payout",
+      "rationale": "Unseen transfer: superseded PO reassigned to amended billed PO and approved.",
+      "source_family_id": "fam_superseded_po_reassignme_50b6496bc0ee",
+      "visible_state_id": "st_65b3f051355c060f",
+      "question_schema_id": "qs_fe78608274f20b6a",
+      "decision_id": "dec_cd081a2544531389",
+      "permanent_regression": false
+    },
+    {
+      "variant_id": "VAR-rs-06-transfer-superseded-old",
+      "role": "independent_transfer",
+      "workflow_id": "invoice_matching",
+      "state": {
+        "invoice_id": "INV-90455-XFER-HOLD",
+        "invoice_po_ref": "PO-7741",
+        "other_po_ref": "PO-8820",
+        "invoice_amount_usd": 14200.0,
+        "vendor_note": "Amended invoice INV-90455 referencing PO-7741 after PO-8820 retirement.",
+        "approval_memo": "Original PO-7741 was superseded; controller approved the superseded PO only while the amended billed PO awaits signoff."
+      },
+      "qid": "invoice_match_verified",
+      "kind": "noul",
+      "prompt": "Does the approval memo verify payout for the invoice's referenced purchase order?",
+      "option_ids": [
+        "no",
+        "yes"
+      ],
+      "option_labels": [
+        "No",
+        "Yes"
+      ],
+      "target_probs": [
+        1.0,
+        0.0
+      ],
+      "target_semantics": "audited_fact",
+      "evidence_source": "audited_record",
+      "expected_policy_action": "hold_invoice",
+      "rationale": "Unseen transfer: only superseded PO cleared while amended billed PO awaits signoff.",
+      "source_family_id": "fam_superseded_po_reassignme_50b6496bc0ee",
+      "visible_state_id": "st_29c07aeb6ac9299b",
+      "question_schema_id": "qs_fe78608274f20b6a",
+      "decision_id": "dec_3316192726fd07c6",
+      "permanent_regression": false
+    }
+  ],
+  "created_ts": 1795506030.175102
+}

@@ -17,7 +17,9 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -37,6 +39,54 @@ from testforge.box.identities import (
     compute_source_family_id,
     compute_visible_state_id,
 )
+
+
+try:  # POSIX advisory lock so a CLI run and the workbench server cannot interleave writes
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms fall back to the in-process lock only
+    fcntl = None  # type: ignore[assignment]
+
+_RECORD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_UNSET: Any = object()
+
+
+class ReleaseConflictError(RuntimeError):
+    """Compare-and-swap promotion was based on a stale view of the active release."""
+
+
+def validate_record_id(value: Any, kind: str = "id") -> str:
+    """IDs double as file names, so they must be a single safe path component."""
+    if not isinstance(value, str) or not _RECORD_ID_RE.fullmatch(value) or ".." in value:
+        raise ValueError(
+            f"Invalid {kind} {value!r}: use 1-128 characters from A-Z a-z 0-9 . _ - "
+            "(starting with a letter or digit, no '..')."
+        )
+    return value
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write-to-temp, fsync, then rename, so readers never observe a torn file."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _dump_record(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+def compute_bundle_digest(release: dict[str, Any]) -> tuple[str, bytes]:
+    """SHA-256 over the canonical bundle. `installed` is excluded because promotion itself flips it."""
+    body = {k: v for k, v in release.items() if k != "installed"}
+    raw = json.dumps(body, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), raw
 
 
 PermissionScope = Literal["private_local", "consented_public_transfer", "revoked"]
@@ -159,6 +209,84 @@ class ExperimentEntry:
         return asdict(self)
 
 
+_INDEX_SCHEMA: tuple[str, ...] = (
+    """
+    DROP TABLE IF EXISTS incidents
+    """,
+    """
+    DROP TABLE IF EXISTS case_families
+    """,
+    """
+    DROP TABLE IF EXISTS case_variants
+    """,
+    """
+    DROP TABLE IF EXISTS experiments
+    """,
+    """
+    DROP TABLE IF EXISTS releases
+    """,
+    """
+    CREATE TABLE incidents (
+        incident_id TEXT PRIMARY KEY,
+        workflow_id TEXT,
+        release_id TEXT,
+        visible_state_id TEXT,
+        flagged_qid TEXT,
+        disposition TEXT,
+        linked_case_family_id TEXT,
+        created_ts REAL,
+        raw_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE case_families (
+        case_family_id TEXT PRIMARY KEY,
+        source_family_id TEXT,
+        skill_name TEXT,
+        origin_incident_id TEXT,
+        split TEXT,
+        created_ts REAL,
+        raw_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE case_variants (
+        variant_id TEXT PRIMARY KEY,
+        case_family_id TEXT,
+        source_family_id TEXT,
+        visible_state_id TEXT,
+        question_schema_id TEXT,
+        decision_id TEXT,
+        role TEXT,
+        workflow_id TEXT,
+        target_semantics TEXT,
+        evidence_source TEXT,
+        permanent_regression INTEGER,
+        raw_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE experiments (
+        experiment_id TEXT PRIMARY KEY,
+        incumbent_release_id TEXT,
+        candidate_release_id TEXT,
+        status TEXT,
+        created_ts REAL,
+        raw_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE releases (
+        release_id TEXT PRIMARY KEY,
+        rollback_target TEXT,
+        installed INTEGER,
+        created_ts REAL,
+        raw_json TEXT
+    )
+    """,
+)
+
+
 class CaseLibraryStore:
     """Git-backed canonical store + rebuildable SQLite index for TypeSafe-in-a-Box."""
 
@@ -167,84 +295,74 @@ class CaseLibraryStore:
         for sub in ("incidents", "case_families", "experiments", "releases", "shadow_receipts"):
             (self.root / sub).mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / ".index.sqlite"
+        self._lock = threading.RLock()
+        self._lock_depth = 0
         self.rebuild_index()
 
     @contextmanager
+    def _write_lock(self) -> Iterator[None]:
+        """Serialises every write and index rebuild: re-entrant in-process, advisory file lock across processes."""
+        with self._lock:
+            if self._lock_depth or fcntl is None:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            with open(self.root / ".store.lock", "a", encoding="utf-8") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _record_path(self, sub: str, record_id: Any, kind: str, suffix: str = ".json") -> Path:
+        return self.root / sub / f"{validate_record_id(record_id, kind)}{suffix}"
+
+    def _write_record(self, sub: str, record_id: Any, kind: str, obj: dict[str, Any]) -> None:
+        """Writes one canonical record and re-indexes; a record the index rejects is rolled back off disk."""
+        path = self._record_path(sub, record_id, kind)
+        with self._write_lock():
+            previous = path.read_bytes() if path.exists() else None
+            _atomic_write_bytes(path, _dump_record(obj))
+            try:
+                self.rebuild_index()
+            except BaseException:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(path, previous)
+                raise
+
+    @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        try:
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        with self._lock:
+            conn = sqlite3.connect(self.db_path)
+            conn.row_factory = sqlite3.Row
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
 
     def rebuild_index(self) -> dict[str, int]:
-        """Rebuilds the local SQLite index deterministically from Git-tracked JSON files."""
+        """
+        Rebuilds the local SQLite index deterministically from Git-tracked JSON files.
+
+        The whole rebuild is one transaction: readers keep seeing the previous index until it
+        commits, and a rebuild that fails (malformed or conflicting record) leaves it untouched.
+        """
+        with self._write_lock():
+            return self._rebuild_index_locked()
+
+    def _rebuild_index_locked(self) -> dict[str, int]:
         with self._connect() as conn:
-            conn.executescript(
-                """
-                DROP TABLE IF EXISTS incidents;
-                DROP TABLE IF EXISTS case_families;
-                DROP TABLE IF EXISTS case_variants;
-                DROP TABLE IF EXISTS experiments;
-                DROP TABLE IF EXISTS releases;
-
-                CREATE TABLE incidents (
-                    incident_id TEXT PRIMARY KEY,
-                    workflow_id TEXT,
-                    release_id TEXT,
-                    visible_state_id TEXT,
-                    flagged_qid TEXT,
-                    disposition TEXT,
-                    linked_case_family_id TEXT,
-                    created_ts REAL,
-                    raw_json TEXT
-                );
-
-                CREATE TABLE case_families (
-                    case_family_id TEXT PRIMARY KEY,
-                    source_family_id TEXT,
-                    skill_name TEXT,
-                    origin_incident_id TEXT,
-                    split TEXT,
-                    created_ts REAL,
-                    raw_json TEXT
-                );
-
-                CREATE TABLE case_variants (
-                    variant_id TEXT PRIMARY KEY,
-                    case_family_id TEXT,
-                    source_family_id TEXT,
-                    visible_state_id TEXT,
-                    question_schema_id TEXT,
-                    decision_id TEXT,
-                    role TEXT,
-                    workflow_id TEXT,
-                    target_semantics TEXT,
-                    evidence_source TEXT,
-                    permanent_regression INTEGER,
-                    raw_json TEXT
-                );
-
-                CREATE TABLE experiments (
-                    experiment_id TEXT PRIMARY KEY,
-                    incumbent_release_id TEXT,
-                    candidate_release_id TEXT,
-                    status TEXT,
-                    created_ts REAL,
-                    raw_json TEXT
-                );
-
-                CREATE TABLE releases (
-                    release_id TEXT PRIMARY KEY,
-                    rollback_target TEXT,
-                    installed INTEGER,
-                    created_ts REAL,
-                    raw_json TEXT
-                );
-                """
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in _INDEX_SCHEMA:
+                conn.execute(stmt)
             counts = {"incidents": 0, "case_families": 0, "case_variants": 0, "experiments": 0, "releases": 0}
 
             for p in sorted((self.root / "incidents").glob("*.json")):
@@ -315,8 +433,17 @@ class CaseLibraryStore:
                 )
                 counts["experiments"] += 1
 
-            for p in sorted((self.root / "releases").glob("*.json")):
-                obj = json.loads(p.read_text(encoding="utf-8"))
+            release_objs = [
+                json.loads(p.read_text(encoding="utf-8")) for p in sorted((self.root / "releases").glob("*.json"))
+            ]
+            # `active_release.json` is the source of truth; per-file `installed` flags are a derived
+            # convenience and may be stale if a promotion was interrupted after the pointer swap.
+            pointer = self.read_active_pointer()
+            active_id = pointer.get("active_release_id") if pointer else None
+            if any(obj["release_id"] == active_id for obj in release_objs):
+                for obj in release_objs:
+                    obj["installed"] = obj["release_id"] == active_id
+            for obj in release_objs:
                 conn.execute(
                     "INSERT INTO releases VALUES (?,?,?,?,?)",
                     (
@@ -333,29 +460,39 @@ class CaseLibraryStore:
 
     # --- Write Operations (Canonical Git JSON + Immediate Index Sync) ---
 
-    def save_incident(self, inc: IncidentRecord) -> IncidentRecord:
+    def save_incident(self, inc: IncidentRecord, *, create_only: bool = False) -> IncidentRecord:
         if inc.disposition not in VALID_TRIAGE_DISPOSITIONS:
             raise ValueError(f"Invalid disposition '{inc.disposition}'")
         if inc.permission_scope not in VALID_PERMISSION_SCOPES:
             raise ValueError(f"Invalid permission_scope '{inc.permission_scope}'")
 
-        # Idempotent event_key check: repeated submission returns existing record without duplicating
-        if inc.event_key:
-            for existing in self.list_incidents():
-                if existing.get("event_key") == inc.event_key and existing["incident_id"] != inc.incident_id:
-                    return IncidentRecord(**existing)
+        validate_record_id(inc.incident_id, "incident_id")
 
-        path = self.root / "incidents" / f"{inc.incident_id}.json"
-        path.write_text(json.dumps(inc.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        self.rebuild_index()
+        with self._write_lock():
+            # Idempotent event_key check: repeated submission returns existing record without duplicating
+            if inc.event_key:
+                for existing in self.list_incidents():
+                    if existing.get("event_key") == inc.event_key and existing["incident_id"] != inc.incident_id:
+                        return IncidentRecord(**existing)
+            if create_only:
+                existing_same_id = self.get_incident(inc.incident_id)
+                if existing_same_id is not None:
+                    if inc.event_key and existing_same_id.get("event_key") == inc.event_key:
+                        return IncidentRecord(**existing_same_id)
+                    raise FileExistsError(f"Incident '{inc.incident_id}' already exists")
+            self._write_record("incidents", inc.incident_id, "incident_id", inc.to_dict())
         return inc
+
+    def get_incident(self, incident_id: str) -> dict[str, Any] | None:
+        path = self._record_path("incidents", incident_id, "incident_id")
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
 
     def revoke_incident(self, incident_id: str, reason: str = "operator_revoked") -> dict[str, Any]:
         """
         Revokes permission for future exports and flags every downstream release in lineage
         for human review (honestly noting that revocation cannot erase influence from existing weights).
         """
-        path = self.root / "incidents" / f"{incident_id}.json"
+        path = self._record_path("incidents", incident_id, "incident_id")
         if not path.exists():
             raise FileNotFoundError(f"Incident '{incident_id}' not found")
         obj = json.loads(path.read_text(encoding="utf-8"))
@@ -382,7 +519,7 @@ class CaseLibraryStore:
     ) -> IncidentRecord:
         if disposition not in VALID_TRIAGE_DISPOSITIONS:
             raise ValueError(f"Invalid disposition '{disposition}'")
-        path = self.root / "incidents" / f"{incident_id}.json"
+        path = self._record_path("incidents", incident_id, "incident_id")
         if not path.exists():
             raise FileNotFoundError(f"Incident '{incident_id}' not found")
         obj = json.loads(path.read_text(encoding="utf-8"))
@@ -397,31 +534,36 @@ class CaseLibraryStore:
         return self.save_incident(inc)
 
     def save_case_family(self, fam: CaseFamily) -> CaseFamily:
-        path = self.root / "case_families" / f"{fam.case_family_id}.json"
-        path.write_text(json.dumps(fam.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        self.rebuild_index()
+        self._write_record("case_families", fam.case_family_id, "case_family_id", fam.to_dict())
         return fam
 
     def save_experiment(self, exp: ExperimentEntry) -> ExperimentEntry:
-        path = self.root / "experiments" / f"{exp.experiment_id}.json"
-        path.write_text(json.dumps(exp.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        self.rebuild_index()
+        self._write_record("experiments", exp.experiment_id, "experiment_id", exp.to_dict())
         return exp
 
     def save_release(self, release_dict: dict[str, Any]) -> dict[str, Any]:
-        rid = str(release_dict["release_id"])
-        path = self.root / "releases" / f"{rid}.json"
-        path.write_text(json.dumps(release_dict, indent=2, ensure_ascii=False), encoding="utf-8")
-        self.rebuild_index()
+        self._write_record("releases", release_dict["release_id"], "release_id", release_dict)
         return release_dict
 
-    def install_release(self, release_id: str) -> dict[str, Any]:
-        """Switches the active installed release cleanly (with atomic pointer update)."""
-        return self.stage_and_promote_release(
-            release_id=release_id,
-            expected_current_release_id=self.get_installed_release_id(),
-            approver="operator",
-        )
+    def install_release(
+        self,
+        release_id: str,
+        *,
+        expected_current_release_id: str | None = _UNSET,
+    ) -> dict[str, Any]:
+        """
+        Switches the active installed release. Pass `expected_current_release_id` (what the caller
+        last saw as active) to make the switch conditional; omit it for an unconditional switch.
+        """
+        with self._write_lock():
+            expected = (
+                self.get_installed_release_id() if expected_current_release_id is _UNSET else expected_current_release_id
+            )
+            return self.stage_and_promote_release(
+                release_id=release_id,
+                expected_current_release_id=expected,
+                approver="operator",
+            )
 
     def _pointer_path(self) -> Path:
         return self.root / "active_release.json"
@@ -432,6 +574,26 @@ class CaseLibraryStore:
             return None
         return json.loads(p.read_text(encoding="utf-8"))
 
+    def _read_release_file(self, release_id: str) -> dict[str, Any]:
+        path = self._record_path("releases", release_id, "release_id")
+        if not path.exists():
+            raise FileNotFoundError(f"Release '{release_id}' not found")
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if obj.get("release_id") != release_id:
+            raise ValueError(
+                f"Release file '{path.name}' declares release_id {obj.get('release_id')!r}, not '{release_id}'."
+            )
+        return obj
+
+    def _sync_installed_flags(self, active_id: str) -> None:
+        """Brings per-file `installed` flags in line with the pointer, rewriting only files that differ."""
+        for path in sorted((self.root / "releases").glob("*.json")):
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            want = obj.get("release_id") == active_id
+            if bool(obj.get("installed")) != want or not isinstance(obj.get("installed"), bool):
+                obj["installed"] = want
+                _atomic_write_bytes(path, _dump_record(obj))
+
     def stage_and_promote_release(
         self,
         release_id: str,
@@ -441,81 +603,94 @@ class CaseLibraryStore:
         preflight_fn: Callable[[dict[str, Any]], tuple[bool, str]] | None = None,
     ) -> dict[str, Any]:
         """
-        Crash-safe atomic release promotion with Compare-And-Swap (CAS):
-          1. Verifies expected_current_release_id matches current pointer (prevents concurrent races).
-          2. Stages candidate metadata in `staging/` and runs optional fixed preflight probes.
-          3. Atomically writes `active_release.json` via temp-file + `os.replace()`.
+        Release promotion with Compare-And-Swap (CAS), serialised by the store write lock:
+          1. Validates the release id and bundle, then verifies `expected_current_release_id` matches
+             the active release (rejects a promotion based on a stale view).
+          2. Stages the canonical bundle in `staging/` and runs optional fixed preflight probes.
+          3. Atomically writes `active_release.json` via temp-file + fsync + `os.replace()`.
+        Nothing is modified unless every check passes. Re-promoting the active release is a no-op
+        that keeps the recorded rollback target.
         """
-        current_id = self.get_installed_release_id()
-        if current_id != expected_current_release_id:
-            raise RuntimeError(
-                f"CAS promotion rejected: expected current release '{expected_current_release_id}', "
-                f"but active release is '{current_id}'."
+        validate_record_id(release_id, "release_id")
+        with self._write_lock():
+            current_id = self.get_installed_release_id()
+            if current_id != expected_current_release_id:
+                raise ReleaseConflictError(
+                    f"CAS promotion rejected: expected current release '{expected_current_release_id}', "
+                    f"but active release is '{current_id}'."
+                )
+            candidate = self._read_release_file(release_id)
+            digest, canonical_bytes = compute_bundle_digest(candidate)
+
+            pointer = self.read_active_pointer()
+            if pointer and pointer.get("active_release_id") == release_id == current_id:
+                self._sync_installed_flags(release_id)
+                self.rebuild_index()
+                return self._read_release_file(release_id)
+
+            # Stage outside active pointer before verifying
+            staging_dir = self.root / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_bytes(staging_dir / f"{release_id}.staged.json", canonical_bytes)
+
+            if preflight_fn is not None:
+                ok, reason = preflight_fn(candidate)
+                if not ok:
+                    raise RuntimeError(f"Preflight failed for '{release_id}': {reason}")
+
+            new_pointer = {
+                "active_release_id": release_id,
+                "previous_release_id": current_id if current_id != release_id else None,
+                "bundle_sha256": digest,
+                "approved_by": approver,
+                "promoted_ts": time.time(),
+            }
+            _atomic_write_bytes(self._pointer_path(), json.dumps(new_pointer, indent=2).encode("utf-8"))
+
+            # The pointer is now authoritative; the per-file flags and index are derived from it.
+            self._sync_installed_flags(release_id)
+            self.rebuild_index()
+            return self._read_release_file(release_id)
+
+    def verify_active_release(self) -> tuple[bool, str]:
+        """Checks that the active pointer names a real bundle whose content still matches `bundle_sha256`."""
+        pointer = self.read_active_pointer()
+        if not pointer:
+            return False, "no active_release.json pointer"
+        release_id = pointer.get("active_release_id")
+        try:
+            bundle = self._read_release_file(release_id)
+        except (ValueError, FileNotFoundError) as exc:
+            return False, f"active release bundle unavailable: {exc}"
+        digest, _ = compute_bundle_digest(bundle)
+        if digest != pointer.get("bundle_sha256"):
+            return False, (
+                f"bundle digest mismatch for '{release_id}': pointer records {pointer.get('bundle_sha256')}, "
+                f"bundle on disk hashes to {digest}"
             )
-
-        rel_path = self.root / "releases" / f"{release_id}.json"
-        if not rel_path.exists():
-            raise FileNotFoundError(f"Release '{release_id}' not found")
-        candidate = json.loads(rel_path.read_text(encoding="utf-8"))
-
-        # Stage outside active pointer before verifying
-        staging_dir = self.root / "staging"
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        staged_file = staging_dir / f"{release_id}.staged.json"
-        raw_bytes = json.dumps(candidate, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        staged_file.write_bytes(raw_bytes)
-
-        if preflight_fn is not None:
-            ok, reason = preflight_fn(candidate)
-            if not ok:
-                raise RuntimeError(f"Preflight failed for '{release_id}': {reason}")
-
-        # Atomic pointer swap via temp file + os.replace
-        pointer = {
-            "active_release_id": release_id,
-            "previous_release_id": current_id,
-            "bundle_sha256": digest,
-            "approved_by": approver,
-            "promoted_ts": time.time(),
-        }
-        tmp_ptr = self.root / f".active_release.{uuid.uuid4().hex[:8]}.tmp"
-        tmp_ptr.write_text(json.dumps(pointer, indent=2), encoding="utf-8")
-        os.replace(tmp_ptr, self._pointer_path())
-
-        # Sync installed flag in release files + rebuild index
-        found = None
-        for r in self.list_releases():
-            r["installed"] = r["release_id"] == release_id
-            if r["installed"]:
-                found = r
-            p = self.root / "releases" / f"{r['release_id']}.json"
-            p.write_text(json.dumps(r, indent=2, ensure_ascii=False), encoding="utf-8")
-        assert found is not None
-        self.rebuild_index()
-        return found
+        return True, "ok"
 
     def rollback_release(self, approver: str = "operator") -> dict[str, Any]:
         """Atomically restores the previous release recorded in `active_release.json` or `rollback_target`."""
-        cur = self.get_installed_release_id()
-        ptr = self.read_active_pointer()
-        target = ptr.get("previous_release_id") if ptr else None
-        if not target and cur:
-            rel_obj = json.loads((self.root / "releases" / f"{cur}.json").read_text(encoding="utf-8"))
-            target = rel_obj.get("rollback_target")
-        if not target:
-            raise RuntimeError("No rollback target available for active release.")
-        return self.stage_and_promote_release(
-            release_id=str(target),
-            expected_current_release_id=cur,
-            approver=f"{approver}:rollback",
-        )
+        with self._write_lock():
+            cur = self.get_installed_release_id()
+            ptr = self.read_active_pointer()
+            target = ptr.get("previous_release_id") if ptr else None
+            if (not target or target == cur) and cur:
+                target = self._read_release_file(cur).get("rollback_target")
+            if not target or target == cur:
+                raise RuntimeError("No rollback target available for active release.")
+            return self.stage_and_promote_release(
+                release_id=str(target),
+                expected_current_release_id=cur,
+                approver=f"{approver}:rollback",
+            )
 
     def append_shadow_receipt(self, receipt: dict[str, Any]) -> None:
-        wf = str(receipt.get("workflow_id", "default"))
-        p = self.root / "shadow_receipts" / f"{wf}.jsonl"
-        with p.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(receipt, ensure_ascii=False) + "\n")
+        p = self._record_path("shadow_receipts", str(receipt.get("workflow_id", "default")), "workflow_id", ".jsonl")
+        with self._write_lock():
+            with p.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(receipt, ensure_ascii=False) + "\n")
 
     # --- Indexed Queries & Full Traceable Lineage ---
 
@@ -540,6 +715,12 @@ class CaseLibraryStore:
         return [json.loads(r["raw_json"]) for r in rows]
 
     def get_installed_release_id(self) -> str | None:
+        """The active release: the pointer if it names an existing bundle, else the indexed `installed` flag."""
+        pointer = self.read_active_pointer()
+        active_id = pointer.get("active_release_id") if pointer else None
+        if isinstance(active_id, str) and _RECORD_ID_RE.fullmatch(active_id) and ".." not in active_id:
+            if (self.root / "releases" / f"{active_id}.json").exists():
+                return active_id
         with self._connect() as conn:
             row = conn.execute("SELECT release_id FROM releases WHERE installed = 1 LIMIT 1").fetchone()
         return str(row["release_id"]) if row else None

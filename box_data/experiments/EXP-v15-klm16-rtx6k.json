@@ -1,0 +1,23 @@
+{
+  "experiment_id": "EXP-v15-klm16-rtx6k",
+  "incumbent_release_id": "v14_soup_3way_eq_q1_o1",
+  "candidate_release_id": "v15_klm_s1s2",
+  "hypothesis": "Training MinimaLabs/KLM-1.6 (native FLA GatedDeltaNet + FA2 hybrid) on the 1,023,732-row master KD pack (Stage 1 seq=2048 -> Stage 2 seq=8192 -> soup) unlocks higher capacity beyond UltraBERT-150M.",
+  "control_description": "8x RTX PRO 6000 S1 (1.02M rows, bs=24, enc_lr=1.5e-4, head_lr=6e-4) -> S2 (60k rows, seq=8192, 2 epochs) -> S1+S2 soup.",
+  "case_family_ids": [
+    "step1-wave15-klm16-master1m"
+  ],
+  "status": "proposed",
+  "metrics_delta": {
+    "train_rows_s1": 1023732,
+    "train_rows_s2": 60000,
+    "target_di03": 42.75
+  },
+  "cost": {
+    "reviewer_hours": 0.5,
+    "teacher_calls": 0.0,
+    "gpu_hours": 16.0
+  },
+  "verdict_note": "Active on 8x RTX PRO 6000 (Stage 1 in progress); DI 0.3 eval scripts CPU-verified.",
+  "created_ts": 1795481809.68712
+}

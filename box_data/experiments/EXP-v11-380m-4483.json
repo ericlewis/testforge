@@ -1,0 +1,25 @@
+{
+  "experiment_id": "EXP-v11-380m-4483",
+  "incumbent_release_id": "v10_380m_sab_anchor_5050",
+  "candidate_release_id": "v11_1_380m_anchor_5050_q1_o1",
+  "hypothesis": "Wave 11.1 teacher-scored UltraBERT-380M with 50:50 S1+S2 anchor soup surpasses the Amber 150M comparator (42.75) on full 140,178-req DI 0.3.",
+  "control_description": "v10_380m_sab_anchor_5050 (43.22) vs v11_1_380m_anchor_5050_q1_o1 on all 140,178 official DI 0.3 requests.",
+  "case_family_ids": [
+    "step1-wave11-380m-anchor5050"
+  ],
+  "status": "promoted",
+  "metrics_delta": {
+    "decision_index": 44.83,
+    "raw_index": 57.84,
+    "breadth_skill": 41.61,
+    "delta_vs_amber_150m": 2.08,
+    "delta_vs_v10": 1.61
+  },
+  "cost": {
+    "reviewer_hours": 0.5,
+    "teacher_calls": 0.0,
+    "gpu_hours": 16.0
+  },
+  "verdict_note": "Step One PASSED on full 140,178-req DI 0.3 at 44.83 (+2.08 over Amber 150M).",
+  "created_ts": 1795447609.68712
+}

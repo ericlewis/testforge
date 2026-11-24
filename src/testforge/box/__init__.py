@@ -1,5 +1,10 @@
 """TypeSafe-in-a-Box: Workflows, 4-Identity Case Library, Intervention Bench, Releases, Shadow Mode & 5-View Workbench."""
 
+from testforge.box.autopilot import (
+    CompanyAutopilot,
+    auto_build_workflow_from_raw_input,
+    auto_diagnose_state,
+)
 from testforge.box.cases import (
     CaseFamily,
     CaseLibraryStore,
@@ -8,7 +13,13 @@ from testforge.box.cases import (
     IncidentRecord,
     SealAdmissionValidator,
 )
-from testforge.box.engines import DecisionEngine, EngineRegistry, EntityBindingDemoEngine, build_default_engine_registry
+from testforge.box.engines import (
+    DecisionEngine,
+    EngineRegistry,
+    EntityBindingDemoEngine,
+    EscalatingDecisionEngine,
+    build_default_engine_registry,
+)
 from testforge.box.identities import (
     EvidenceSource,
     ReadoutReceipt,
@@ -74,9 +85,13 @@ __all__ = [
     "CaseLibraryStore",
     "SealAdmissionValidator",
     "InterventionBench",
+    "CompanyAutopilot",
+    "auto_diagnose_state",
+    "auto_build_workflow_from_raw_input",
     "DecisionEngine",
     "EngineRegistry",
     "EntityBindingDemoEngine",
+    "EscalatingDecisionEngine",
     "build_default_engine_registry",
     "ReleaseBundle",
     "ShadowModeRunner",

@@ -1,0 +1,36 @@
+{
+  "incident_id": "INC-auto-reswap-002",
+  "workflow_id": "repair_triage",
+  "release_id": "tern-150m-v0.2",
+  "state": {
+    "ticket_id": "RMA-20991-MULTIHOP",
+    "customer_serial": "SN-CU-1102",
+    "loaner_serial": "SN-LN-5501",
+    "warranty_active": true,
+    "customer_message": "Production is blocked; please confirm verification for our replacement.",
+    "technician_notes": "Original unit was retired and reassigned to the replacement unit sent last month; that reassigned replacement passed verification today."
+  },
+  "visible_state_id": "st_58a8d2c7e07a9ee0",
+  "flagged_qid": "customer_unit_verified",
+  "observed_top_id": "no",
+  "observed_probs": [
+    0.845535,
+    0.154465
+  ],
+  "expected_option_id": "yes",
+  "supporting_visible_fact": "Original unit was retired and reassigned to last month's replacement; the reassigned replacement passed verification today.",
+  "reasonable_disagreement_possible": false,
+  "downstream_impact": "False escalation 'propose_review_unresolved' (p_verified=0.15) on transitive unit reassignment ($5 review cost).",
+  "visibility_truncated": false,
+  "disposition": "capability_gap",
+  "disposition_note": "7-Probe Bench completed (visibility 100%, Rival #1 N/A): Expected 'propose_verification_present' but got 'propose_review_unresolved' with 100% visibility and Rival #1 inapplicable; genuine linguistic/entity-binding capability gap.",
+  "owner": "company-autopilot",
+  "linked_case_family_id": "CF-auto-reswap-002",
+  "event_key": "evt-auto-reswap-002",
+  "permission_scope": "private_local",
+  "authority": "domain_reviewer",
+  "intended_use": "local_evaluation_and_training",
+  "reviewer_minutes": 0.0,
+  "revocation_note": "",
+  "created_ts": 1795506028.958878
+}

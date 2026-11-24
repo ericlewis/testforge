@@ -1,0 +1,24 @@
+{
+  "experiment_id": "EXP-step1-500k",
+  "incumbent_release_id": "tern-150m-v0.1",
+  "candidate_release_id": "breadth-500k",
+  "hypothesis": "Broad native lean_start training at 500k updates sets baseline general performance.",
+  "control_description": "Complete 140,178-request Decision Index 0.3 reference baseline (rev 77985aba).",
+  "case_family_ids": [
+    "step1-public-0.3"
+  ],
+  "status": "promoted",
+  "metrics_delta": {
+    "decision_index_0_3": 19.12,
+    "raw_index": 38.26,
+    "tools_skill": 17.51,
+    "when2call_raw": 17.11
+  },
+  "cost": {
+    "reviewer_hours": 0.0,
+    "teacher_calls": 0,
+    "gpu_hours": 0.0
+  },
+  "verdict_note": "Verified complete public DI 0.3 = 19.12 (1K smoke = 18.90). Tools 17.51; When2Call skill 0.0.",
+  "created_ts": 1795170122.2828171
+}

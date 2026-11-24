@@ -1,0 +1,27 @@
+{
+  "experiment_id": "EXP-step1-tool15-192k",
+  "incumbent_release_id": "breadth-500k-ordinary-192k",
+  "candidate_release_id": "breadth-500k-tool15-192k",
+  "hypothesis": "Replacing 15% of ordinary continuation tokens with tool calls lifts Tools & overall DI 0.3.",
+  "control_description": "Matched 192k continuation replacing 23,837 decisions (rev 38edb718 vs b17a0acd).",
+  "case_family_ids": [
+    "step1-public-0.3"
+  ],
+  "status": "promoted",
+  "metrics_delta": {
+    "decision_index_0_3": 20.92,
+    "raw_index": 39.83,
+    "tools_skill": 26.98,
+    "bfcl_delta_skill": "+19.44",
+    "api_bank_delta_skill": "+13.64",
+    "when2call_raw": 12.81,
+    "when2call_delta_raw_vs_ordinary": -6.77
+  },
+  "cost": {
+    "reviewer_hours": 0.0,
+    "teacher_calls": 0,
+    "gpu_hours": 2.0
+  },
+  "verdict_note": "Complete public DI 0.3 jumped 19.12 -> 20.92 (+1.80) via BFCL/API-Bank, but When2Call MCQ raw dropped -6.77 pp vs ordinary (12.81% vs 25% chance).",
+  "created_ts": 1795170122.28282
+}

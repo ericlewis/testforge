@@ -1,0 +1,25 @@
+{
+  "experiment_id": "EXP-v15-rlcd-5spark",
+  "incumbent_release_id": "v14_soup_3way_eq_q1_o1",
+  "candidate_release_id": "v14_rlcd_soup50",
+  "hypothesis": "Execution-feedback RLCD rollouts across 5 DGX Sparks (BANDIT_ACTION + BANDIT_UTILITY) + >=2:1 supervised+RLCD polish improves calibrated routing & workflow accuracy without degrading DI 0.3.",
+  "control_description": "50,160 Spark rollout steps (seeds 50001..50005, clip_frac=0.042, ess=0.692) + 8-GPU HybridRLCDLoss polish vs v14_soup_3way_eq.",
+  "case_family_ids": [
+    "step1-wave15-spark-rlcd-50k"
+  ],
+  "status": "proposed",
+  "metrics_delta": {
+    "rlcd_rollout_steps": 50160,
+    "bandit_action_steps": 15120,
+    "bandit_utility_steps": 35040,
+    "aggregate_ips_clip_frac": 0.042045,
+    "aggregate_ips_ess_ratio": 0.692435
+  },
+  "cost": {
+    "reviewer_hours": 0.25,
+    "teacher_calls": 0.0,
+    "gpu_hours": 2.0
+  },
+  "verdict_note": "All 5 Spark shards collected and merged (/dev/shm/v15_rlcd/data/spark_rlcd_rollouts.parquet); 10-step smoke check passed on breeze; queued for 8x RTX PRO 6000 after KLM-1.6.",
+  "created_ts": 1795483009.68712
+}

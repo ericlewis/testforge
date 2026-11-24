@@ -26,6 +26,8 @@ try:
     import torch.nn as nn
     import torch.nn.functional as F
 
+    from testforge.training.losses import stable_forward_kl_from_log_probs
+
     _HAS_TORCH = True
 except ImportError:  # pragma: no cover
     _HAS_TORCH = False
@@ -393,12 +395,9 @@ if _HAS_TORCH:
 
             log_p_t_base = torch.log(p_t_clean.clamp_min(1e-12)).masked_fill(~opt_mask, -1e9)
             log_p_t_tau = F.log_softmax(log_p_t_base / self.tau, dim=-1)
-            p_t_tau = log_p_t_tau.exp() * opt_mask.float()
             log_p_s_tau = F.log_softmax(z_s / self.tau, dim=-1)
 
-            fwd_kl = torch.where(
-                opt_mask, p_t_tau * (log_p_t_tau - log_p_s_tau), torch.zeros_like(p_t_tau)
-            ).sum(dim=-1)
+            fwd_kl = stable_forward_kl_from_log_probs(log_p_t_tau, log_p_s_tau, opt_mask)
             kd_term = (self.tau ** 2) * fwd_kl
 
             log_p_s = F.log_softmax(z_s, dim=-1)

@@ -1,0 +1,31 @@
+{
+  "experiment_id": "EXP-flywheel-003",
+  "incumbent_release_id": "breadth-500k-tool15-192k",
+  "candidate_release_id": "wave3-reasoning-synth",
+  "hypothesis": "Synthesizing decontaminated episodes with a strong reasoning generator and filtering through a blind dual-teacher agreement gate closes the 6 largest uncovered DI 0.3 deficits (ToolRet, BRIGHT, SATA-Bench, BBH, PhishNChips, NLI4CT).",
+  "control_description": "Wave 2 replay vs Wave 2 + Wave 3 reasoning-synthesized pack & task-vector merge.",
+  "case_family_ids": [
+    "step1-wave3-bbh_reasoning",
+    "step1-wave3-bright_reasoning",
+    "step1-wave3-nli4ct_clinical",
+    "step1-wave3-phishnchips_pairs",
+    "step1-wave3-sata_multilabel",
+    "step1-wave3-toolret_retrieval"
+  ],
+  "status": "proposed",
+  "metrics_delta": {
+    "train_rows": 962,
+    "train_questions": 2895,
+    "val_rows": 109,
+    "val_questions": 329,
+    "agreement_rate": 0.9197,
+    "cost_usd": 7.082
+  },
+  "cost": {
+    "reviewer_hours": 0.25,
+    "teacher_calls": 1620.0,
+    "gpu_hours": 0.0
+  },
+  "verdict_note": "Wave 3 reasoning-synthesized pack built, agreement-gated, and staged on DGX Sparks.",
+  "created_ts": 1795173348.238305
+}

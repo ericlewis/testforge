@@ -14,3 +14,12 @@ build/
 box_data/staging/
 box_data/.active_release.*.tmp
 .DS_Store
+.env
+.env.*
+secrets.env
+data_packs/
+*.parquet
+box_data/shadow_receipts/*.jsonl
+box_data/.store.lock
+box_data/**/.*.tmp
+runs/

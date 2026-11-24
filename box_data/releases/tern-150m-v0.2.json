@@ -158,6 +158,6 @@
     }
   ],
   "rollback_target": "tern-150m-v0.1",
-  "installed": true,
+  "installed": false,
   "created_ts": 1795145827.0456462
 }

@@ -1,0 +1,24 @@
+{
+  "experiment_id": "EXP-step1-ordinary-192k",
+  "incumbent_release_id": "breadth-500k",
+  "candidate_release_id": "breadth-500k-ordinary-192k",
+  "hypothesis": "Matched 192k ordinary continuation from breadth-500k measures control drift without targeted tools.",
+  "control_description": "Equal-budget 500-update 4xH100 continuation on ordinary data (rev b17a0acd).",
+  "case_family_ids": [
+    "step1-public-0.3"
+  ],
+  "status": "rejected",
+  "metrics_delta": {
+    "decision_index_0_3": 19.46,
+    "raw_index": 38.14,
+    "tools_skill": 15.19,
+    "when2call_raw": 19.58
+  },
+  "cost": {
+    "reviewer_hours": 0.0,
+    "teacher_calls": 0,
+    "gpu_hours": 2.0
+  },
+  "verdict_note": "Matched ordinary control (+0.34 DI vs parent; Tools dropped -2.32 to 15.19).",
+  "created_ts": 1795170122.282819
+}

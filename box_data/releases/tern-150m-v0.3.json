@@ -1,0 +1,199 @@
+{
+  "release_id": "tern-150m-v0.3",
+  "engine_id": "tern-150m-v0.3",
+  "backbone_ref": "dmis-lab/UltraBERT-150M",
+  "head_type": "cosine",
+  "sequence_mode": "tree",
+  "tokenizer_ref": "dmis-lab/UltraBERT-150M",
+  "renderer_version": "compact-v1",
+  "schema_version": "typed-decision-1.13",
+  "objective_policy": "Autonomous Turn-2 transitive entity reassignment + unseen superseded-PO transfer (UltraBERT-150M + Prefix-Tree + Cosine + unclamped soft CE).",
+  "calibration_thermometer": {
+    "fit_population": "mix_development",
+    "transfer_population": "repair_triage + invoice_matching (incl. superseded PO)",
+    "T_choice": 1.0,
+    "T_noul": 1.0,
+    "T_score": 1.02,
+    "note": "Zero temperature drift on unseen transfer after Turn-2 update."
+  },
+  "content_hashes": {
+    "case_manifest_sha256": "8c9c88ce3c9596b3",
+    "predictions_sha256": "cd0e995727544b77"
+  },
+  "lineage": {
+    "incident_ids": [
+      "INC-repair-001",
+      "INC-auto-reswap-002"
+    ],
+    "case_family_ids": [
+      "CF-entity-binding-001",
+      "CF-auto-reswap-002"
+    ],
+    "experiment_ids": [
+      "EXP-002",
+      "EXP-auto-005"
+    ]
+  },
+  "four_claims": {
+    "claim_1_runtime_conformance": {
+      "evaluated_cases": 13,
+      "simplex_conformance_rate": 1.0,
+      "median_latency_ms": 0.126
+    },
+    "claim_2_supported_coverage_and_visibility": {
+      "request_coverage_rate": 1.0,
+      "zero_truncation_rate": 1.0,
+      "mean_state_visibility_frac": 1.0
+    },
+    "claim_3_judgment_quality_by_semantics": {
+      "audited_fact": {
+        "n_rows": 11.0,
+        "accuracy": 1.0,
+        "accuracy_ci_lo": 1.0,
+        "accuracy_ci_hi": 1.0,
+        "soft_nll": 0.0426,
+        "kl": 0.0426,
+        "gold_entropy": 0.0,
+        "brier": 0.0035,
+        "ece": 0.0417,
+        "debiased_ece": 0.0417,
+        "mean_conf": 0.9583,
+        "conf_minus_acc": -0.0417,
+        "selection_score": 0.9774
+      },
+      "reviewer_consensus": {
+        "n_rows": 2.0,
+        "accuracy": 1.0,
+        "accuracy_ci_lo": 1.0,
+        "accuracy_ci_hi": 1.0,
+        "soft_nll": 0.6939,
+        "kl": 0.0008,
+        "gold_entropy": 0.6931,
+        "brier": 0.0008,
+        "ece": 0.48,
+        "debiased_ece": 0.48,
+        "mean_conf": 0.52,
+        "conf_minus_acc": -0.48,
+        "selection_score": 0.7596
+      }
+    },
+    "claim_4_useful_automation": {
+      "eligible_cases": 13,
+      "automated_cases": 7,
+      "escalated_cases": 6,
+      "automation_rate": 0.5385,
+      "automated_error_rate": 0.0,
+      "tolerated_error_rate": 0.05,
+      "meets_error_tolerance": true,
+      "cost_per_resolved_case": 1.1558,
+      "independent_transfer_pass_rate": 1.0,
+      "permanent_regressions_passed": true
+    },
+    "permanent_regression_details": [
+      {
+        "variant_id": "VAR-rs-01-minimal-repro",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_verification_present",
+        "actual_action": "propose_verification_present",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-rs-02-decisive-retired-passed",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_omitted_candidate",
+        "actual_action": "propose_review_omitted_candidate",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-rs-04-ambiguous-reswap",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_unresolved",
+        "actual_action": "propose_review_unresolved",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-eb-01-minimal-repro",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_await_original",
+        "actual_action": "propose_review_await_original",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-eb-02-decisive-edit",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_verification_present",
+        "actual_action": "propose_verification_present",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-eb-04-ambiguous-it-passed",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_unresolved",
+        "actual_action": "propose_review_unresolved",
+        "passed": true
+      },
+      {
+        "variant_id": "VAR-eb-05-omitted-third-device",
+        "workflow_id": "repair_triage",
+        "expected_action": "propose_review_omitted_candidate",
+        "actual_action": "propose_review_omitted_candidate",
+        "passed": true
+      }
+    ]
+  },
+  "permanent_regressions": [
+    {
+      "variant_id": "VAR-rs-01-minimal-repro",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_verification_present",
+      "actual_action": "propose_verification_present",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-rs-02-decisive-retired-passed",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_omitted_candidate",
+      "actual_action": "propose_review_omitted_candidate",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-rs-04-ambiguous-reswap",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_unresolved",
+      "actual_action": "propose_review_unresolved",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-eb-01-minimal-repro",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_await_original",
+      "actual_action": "propose_review_await_original",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-eb-02-decisive-edit",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_verification_present",
+      "actual_action": "propose_verification_present",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-eb-04-ambiguous-it-passed",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_unresolved",
+      "actual_action": "propose_review_unresolved",
+      "passed": true
+    },
+    {
+      "variant_id": "VAR-eb-05-omitted-third-device",
+      "workflow_id": "repair_triage",
+      "expected_action": "propose_review_omitted_candidate",
+      "actual_action": "propose_review_omitted_candidate",
+      "passed": true
+    }
+  ],
+  "known_remaining_failures": [],
+  "rollback_target": "tern-150m-v0.2",
+  "installed": true,
+  "created_ts": 1795506031.408431
+}

@@ -1,0 +1,25 @@
+{
+  "experiment_id": "EXP-v14-150m-soup-3862",
+  "incumbent_release_id": "v11_150m_gx_a60_q1_o1",
+  "candidate_release_id": "v14_soup_3way_eq_q1_o1",
+  "hypothesis": "3-way equal weight soup (v14 Qwen3 KD + v11 gx_a60 + v13 dark KD) lifts UltraBERT-150M frontier across knowledge, language, and retrieval.",
+  "control_description": "v11_150m_gx_a60_q1_o1 (38.38) vs v14_soup_3way_eq_q1_o1 (0.34/0.33/0.33 soup) on full 140,178-req DI 0.3.",
+  "case_family_ids": [
+    "step1-wave14-150m-3way-soup"
+  ],
+  "status": "promoted",
+  "metrics_delta": {
+    "decision_index": 38.62,
+    "raw_index": 53.61,
+    "breadth_skill": 34.94,
+    "median_latency_ms": 27.9,
+    "delta_vs_v11_150m": 0.24
+  },
+  "cost": {
+    "reviewer_hours": 0.5,
+    "teacher_calls": 64340.0,
+    "gpu_hours": 12.0
+  },
+  "verdict_note": "Promoted as 150M frontier (38.62 DI 0.3, 53.61 raw, 140,178/140,178 ok); published to HF ericlewis/tern-ultrabert-150m-decisions-17m.",
+  "created_ts": 1795469209.68712
+}

@@ -1,31 +1,51 @@
-"""Zero-Build Python Local Server & 5-View Workbench UI for TypeSafe-in-a-Box.
+"""Zero-Build Python Local Server & Autonomous TypeSafe-in-a-Box Control Plane.
 
-Exposes all five visible views over one repository + rebuildable SQLite index:
-  1. Workbench       — side-by-side release comparison, "Change One Fact", Visibility Accounting,
-                       7-probe Intervention Bench, and Flag Mistake w/ mandatory triage disposition
-  2. Case Library    — skills, 5-artifact case families, 4 canonical IDs, provenance, permanent regressions
-  3. Research Desk   — falsifiable hypotheses, matched controls, failed experiments & cost ledger
-  4. Release Shelf   — Step One benchmark status banner, 4 separate release claims, calibration thermometer,
-                       known failures, install & atomic CAS rollback (`/api/rollback`)
-  5. Runtime & SDK   — Python SDK snippet, live Shadow Mode stratified audit queue, 3 company metrics
+Exposes the self-driving TypeSafe-in-a-Box company loop, auto-workflow builder,
+7-probe Intervention Bench, Git + SQLite lineage, sealed evaluation receipts,
+official DI 0.3 leaderboard, and live 16-GPU cluster telemetry across 5 views:
+  1. Company HQ               — autonomous 6-stage loop, north-star pillars, live traffic & feed
+  2. Auto-Onboard & Workbench — zero-config raw text -> workflow, 1-click mutations, 7-probe bench
+  3. Case Factory & Lineage   — interactive Incident -> Family -> Experiment -> Release graph & ledger
+  4. Releases, Receipts & SDK — Step One gate, 4 claims, sealed receipts, thermometer, shadow & CAS
+  5. Compute Fleet & DI 0.3   — 8x RTX PRO 6000 + 8x DGX Spark telemetry, worker & DI 0.3 leaderboard
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Iterable
+from urllib.parse import parse_qs, urlparse, urlsplit
 
-from testforge.box.cases import CaseLibraryStore, IncidentRecord, make_incident_id
+from testforge.box.autopilot import (
+    CompanyAutopilot,
+    auto_build_workflow_from_raw_input,
+    auto_diagnose_state,
+    save_auto_workflow_dir,
+)
+from testforge.box.cases import (
+    CaseLibraryStore,
+    IncidentRecord,
+    ReleaseConflictError,
+    make_incident_id,
+    validate_record_id,
+)
 from testforge.box.demo_seed import get_historical_step_one_status
-from testforge.box.engines import EngineRegistry, build_default_engine_registry
+from testforge.box.engines import EngineRegistry, EntityBindingDemoEngine, build_default_engine_registry
 from testforge.box.identities import compute_visible_state_id
 from testforge.box.interventions import InterventionBench
+from testforge.box.live_telemetry import LiveClusterPoller, scan_official_di03_leaderboard
 from testforge.box.releases import ShadowModeRunner, compute_company_metrics
+from testforge.box.ui_template import WORKBENCH_HTML
 from testforge.box.workflows import WorkflowPackage, list_workflows, run_workflow
+from testforge.flywheel.orchestrator import HypothesisLedger
+from testforge.flywheel.turn_runner import diagnose_decision_index_deficits
+from testforge.flywheel.worker import FlywheelJobRecord, FlywheelWorker
+
+_WORKBENCH_HTML = WORKBENCH_HTML
 
 
 class WorkbenchApp:
@@ -36,12 +56,147 @@ class WorkbenchApp:
         workflows_dir: str | Path,
         box_data_dir: str | Path,
         engine_registry: EngineRegistry | None = None,
+        runs_dir: str | Path | None = None,
     ):
         self.workflows_dir = Path(workflows_dir).resolve()
+        self.runs_dir = Path(runs_dir).resolve() if runs_dir else (self.workflows_dir.parent / "runs").resolve()
         self.store = CaseLibraryStore(box_data_dir)
         self.engines = engine_registry or build_default_engine_registry()
+        if (self.store.root / "releases" / "tern-150m-v0.3.json").is_file() and "tern-150m-v0.3" not in self.engines.list_ids():
+            self.engines.register(EntityBindingDemoEngine("tern-150m-v0.3", mode="candidate_v0_3"))
+        self.poller = LiveClusterPoller(ttl_seconds=15.0, runs_dir=self.runs_dir)
         self.workflows: dict[str, WorkflowPackage] = {
             w.workflow_id: w for w in list_workflows(self.workflows_dir)
+        }
+        auto_wf_root = self.store.root / "autopilot" / "workflows"
+        if auto_wf_root.is_dir():
+            for w in list_workflows(auto_wf_root):
+                self.workflows[w.workflow_id] = w
+        self.autopilot = CompanyAutopilot(self)
+
+    def _load_step_one_status(self) -> dict[str, Any]:
+        custom = self.store.root / "step_one_status.json"
+        if custom.is_file():
+            try:
+                return json.loads(custom.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return get_historical_step_one_status()
+
+    def get_leaderboard(self) -> dict[str, Any]:
+        lb = scan_official_di03_leaderboard(self.runs_dir)
+        deficit_diag = None
+        best_150 = lb.get("best_150m")
+        if best_150 and best_150.get("source_relpath") and self.runs_dir.is_dir():
+            scores_p = self.runs_dir / str(best_150["source_relpath"])
+            if scores_p.is_file():
+                try:
+                    deficit_diag = diagnose_decision_index_deficits(
+                        json.loads(scores_p.read_text(encoding="utf-8")),
+                        top_n=10,
+                    )
+                except Exception:
+                    deficit_diag = None
+        lb["deficit_diagnosis"] = deficit_diag
+        return lb
+
+    def get_live_telemetry(self, *, force: bool = False) -> dict[str, Any]:
+        return self.poller.poll(force=force)
+
+    def _read_worker_summary_readonly(self) -> dict[str, Any]:
+        worker_dir = self.store.root / "worker"
+        jobs_dir = worker_dir / "jobs"
+        lock_path = worker_dir / ".worker.lock"
+        ledger_path = self.store.root / "flywheel_ledger.jsonl"
+
+        ledger = HypothesisLedger(ledger_path) if ledger_path.is_file() else None
+        ledger_recs = ledger.records if ledger is not None else []
+        promoted_since_audit = ledger.promoted_count_since_last_audit() if ledger is not None else 0
+
+        lock_active = False
+        if lock_path.is_file():
+            try:
+                with lock_path.open("a+", encoding="utf-8") as fh:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        lock_active = True
+                    else:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                lock_active = False
+
+        jobs: list[FlywheelJobRecord] = []
+        if jobs_dir.is_dir():
+            for p in sorted(jobs_dir.glob("*.json")):
+                try:
+                    jobs.append(FlywheelJobRecord.from_dict(json.loads(p.read_text(encoding="utf-8"))))
+                except Exception:
+                    continue
+            jobs.sort(key=lambda j: (j.created_ts, j.job_id))
+
+        counts_by_state: dict[str, int] = {}
+        for j in jobs:
+            counts_by_state[j.state] = counts_by_state.get(j.state, 0) + 1
+
+        return {
+            "box_data_dir": str(self.store.root),
+            "worker_dir": str(worker_dir),
+            "lock_active": lock_active,
+            "promoted_since_last_audit": promoted_since_audit,
+            "audit_every_n_promotions": 12,
+            "ledger_total_records": len(ledger_recs),
+            "counts_by_state": counts_by_state,
+            "jobs": [
+                {
+                    "job_id": j.job_id,
+                    "hypothesis_id": j.hypothesis_id,
+                    "experiment_id": j.experiment_id,
+                    "state": j.state,
+                    "retries": j.retries,
+                    "gpu_hours": round(j.gpu_hours, 4),
+                    "last_message": j.last_message,
+                }
+                for j in jobs
+            ],
+            "fleet": None,
+        }
+
+    def get_company_snapshot(self) -> dict[str, Any]:
+        fw_ledger_p = self.store.root / "flywheel_ledger.jsonl"
+        fw_recs = HypothesisLedger(fw_ledger_p).records if fw_ledger_p.is_file() else []
+        ap_recs = HypothesisLedger(self.autopilot.ledger_path).records if self.autopilot.ledger_path.is_file() else []
+        merged_ledger = [
+            {
+                "hypothesis_id": r.hypothesis_id,
+                "target_slice": r.target_slice,
+                "expected_delta": r.expected_delta,
+                "status": r.status,
+                "created_ts": r.created_ts,
+                "source": "flywheel",
+            }
+            for r in fw_recs
+        ] + [
+            {
+                "hypothesis_id": r.hypothesis_id,
+                "target_slice": r.target_slice,
+                "expected_delta": r.expected_delta,
+                "status": r.status,
+                "created_ts": r.created_ts,
+                "source": "autopilot",
+            }
+            for r in ap_recs
+        ]
+        merged_ledger.sort(key=lambda x: float(x.get("created_ts") or 0.0), reverse=True)
+        return {
+            "autopilot": self.autopilot.snapshot(),
+            "worker_summary": self._read_worker_summary_readonly(),
+            "merged_ledger": merged_ledger,
+            "sealed_eval_latest": self.autopilot.get_latest_sealed_eval(),
+            "company_metrics": compute_company_metrics(self.store),
+            "installed_release_id": self.store.get_installed_release_id(),
+            "active_pointer": self.store.read_active_pointer(),
+            "step_one_status": self._load_step_one_status(),
         }
 
     def snapshot_state(self) -> dict[str, Any]:
@@ -55,7 +210,7 @@ class WorkbenchApp:
             "case_families": self.store.list_case_families(),
             "experiments": self.store.list_experiments(),
             "company_metrics": compute_company_metrics(self.store),
-            "step_one_status": get_historical_step_one_status(),
+            "step_one_status": self._load_step_one_status(),
         }
 
     def compare_releases(
@@ -73,6 +228,61 @@ class WorkbenchApp:
             "release_a": trace_a.to_dict(),
             "release_b": trace_b.to_dict(),
             "action_changed": trace_a.outcome.action != trace_b.outcome.action,
+        }
+
+    def auto_diagnose(
+        self,
+        workflow_id: str,
+        release_id: str,
+        state: dict[str, Any],
+        *,
+        edited_state: dict[str, Any] | None = None,
+        expected_action: str | None = None,
+    ) -> dict[str, Any]:
+        return auto_diagnose_state(
+            self.workflows[workflow_id],
+            self.engines.get(release_id),
+            state,
+            edited_state=edited_state,
+            expected_action=expected_action,
+        )
+
+    def auto_onboard_workflow(
+        self,
+        raw_text: str,
+        *,
+        title: str | None = None,
+        register: bool = True,
+    ) -> dict[str, Any]:
+        wf = auto_build_workflow_from_raw_input(raw_text, title=title)
+        if register:
+            save_auto_workflow_dir(wf, self.store.root / "autopilot" / "workflows")
+            self.workflows[wf.workflow_id] = wf
+            self.autopilot._push_event(
+                "Workflow Factory",
+                f"Auto-built & registered workflow '{wf.title}' ({wf.workflow_id}).",
+                "ok",
+                wf.workflow_id,
+            )
+        engines = self.engines.list_ids()
+        rel_a = engines[0]
+        rel_b = engines[-1]
+        first_state = wf.examples[0]["state"]
+        trace_a = run_workflow(wf, self.engines.get(rel_a), first_state)
+        trace_b = run_workflow(wf, self.engines.get(rel_b), first_state)
+        installed_id = self.store.get_installed_release_id()
+        diag_rel = installed_id if installed_id in engines else rel_b
+        diag = auto_diagnose_state(wf, self.engines.get(diag_rel), first_state)
+        return {
+            "workflow": wf.to_manifest_dict(),
+            "registered": bool(register),
+            "comparison": {
+                "workflow_id": wf.workflow_id,
+                "release_a": trace_a.to_dict(),
+                "release_b": trace_b.to_dict(),
+                "action_changed": trace_a.outcome.action != trace_b.outcome.action,
+            },
+            "diagnosis": diag,
         }
 
     def run_intervention(
@@ -110,10 +320,14 @@ class WorkbenchApp:
         rel_id = str(payload["release_id"])
         state = dict(payload["state"])
         qid = str(payload["flagged_qid"])
+        # A caller-chosen id may name a new incident but never replace a recorded one
+        # (a replay carrying the same event_key gets the recorded incident back).
+        supplied_id = payload.get("incident_id")
+        incident_id = validate_record_id(supplied_id, "incident_id") if supplied_id else make_incident_id(wf_id)
         trace = run_workflow(self.workflows[wf_id], self.engines.get(rel_id), state)
         j = trace.judgments[qid]
         inc = IncidentRecord(
-            incident_id=str(payload.get("incident_id") or make_incident_id(wf_id)),
+            incident_id=incident_id,
             workflow_id=wf_id,
             release_id=rel_id,
             state=state,
@@ -129,9 +343,10 @@ class WorkbenchApp:
             disposition=payload.get("disposition", "open"),
             disposition_note=str(payload.get("disposition_note", "")),
             owner=str(payload.get("owner", "operator")),
+            event_key=str(payload.get("event_key", "")),
         )
-        self.store.save_incident(inc)
-        return inc.to_dict()
+        saved = self.store.save_incident(inc, create_only=True)
+        return saved.to_dict()
 
     def run_shadow(self, workflow_id: str, incumbent_id: str, candidate_id: str) -> dict[str, Any]:
         wf = self.workflows[workflow_id]
@@ -145,286 +360,137 @@ class WorkbenchApp:
         return runner.run_batch(states, persist=False)
 
 
-_WORKBENCH_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>TestForge — TypeSafe-in-a-Box Decision Lab</title>
-<style>
-  :root { --bg:#0f172a; --panel:#1e293b; --border:#334155; --fg:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
-  header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; border-bottom:1px solid var(--border); background:#0b1220; }
-  header h1 { margin:0; font-size:17px; letter-spacing:0.3px; }
-  nav { display:flex; gap:8px; flex-wrap:wrap; }
-  nav button { background:var(--panel); color:var(--fg); border:1px solid var(--border); padding:7px 13px; border-radius:6px; cursor:pointer; font-size:13px; }
-  nav button.active { background:var(--accent); color:#0b1220; font-weight:600; border-color:var(--accent); }
-  main { padding:18px 20px; max-width:1360px; margin:0 auto; }
-  .view { display:none; } .view.active { display:block; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:14px; }
-  .card h3 { margin:0 0 10px 0; font-size:14px; color:var(--accent); text-transform:uppercase; letter-spacing:0.5px; }
-  label { display:block; font-size:12px; color:var(--muted); margin:6px 0 3px; }
-  select, input, textarea { width:100%; background:#0b1220; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:8px; font-family:inherit; font-size:13px; }
-  textarea { min-height:92px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
-  button.primary { background:var(--accent); color:#0b1220; border:none; border-radius:6px; padding:8px 14px; font-weight:600; cursor:pointer; margin-top:8px; }
-  button.secondary { background:#334155; color:var(--fg); border:none; border-radius:6px; padding:6px 10px; cursor:pointer; font-size:12px; margin:4px 4px 0 0; }
-  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
-  .pill.ok { background:rgba(34,197,94,.2); color:#86efac; }
-  .pill.warn { background:rgba(245,158,11,.2); color:#fde68a; }
-  .pill.bad { background:rgba(239,68,68,.2); color:#fca5a5; }
-  .bar-wrap { background:#0b1220; border-radius:4px; height:8px; overflow:hidden; margin-top:2px; }
-  .bar { background:var(--accent); height:100%; }
-  pre { background:#0b1220; border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; font-size:12px; }
-  table { width:100%; border-collapse:collapse; font-size:12px; }
-  th, td { border-bottom:1px solid var(--border); padding:6px 8px; text-align:left; }
-  th { color:var(--muted); font-weight:600; }
-</style>
-</head>
-<body>
-<header>
-  <h1>TestForge &mdash; TypeSafe-in-a-Box Decision Lab</h1>
-  <nav id="nav">
-    <button data-view="workbench" class="active">1. Workbench</button>
-    <button data-view="cases">2. Case Library</button>
-    <button data-view="research">3. Research Desk</button>
-    <button data-view="releases">4. Release Shelf</button>
-    <button data-view="runtime">5. Runtime &amp; SDK</button>
-  </nav>
-</header>
-<main>
-  <section id="view-workbench" class="view active">
-    <div class="grid">
-      <div class="card">
-        <h3>Workflow &amp; One-Fact Editor</h3>
-        <label>Workflow</label>
-        <select id="wf-select"></select>
-        <label>Example Preset (try serial flip, missing serial, or honest remaining failure)</label>
-        <select id="ex-select"></select>
-        <div class="grid" style="grid-template-columns:1fr 1fr; gap:8px;">
-          <div><label>Release A (Incumbent)</label><select id="rel-a"></select></div>
-          <div><label>Release B (Candidate)</label><select id="rel-b"></select></div>
-        </div>
-        <label>Visible State JSON (edit one fact live!)</label>
-        <textarea id="state-json"></textarea>
-        <button class="primary" id="btn-compare">Compare Releases</button>
-        <div style="margin-top:10px;">
-          <strong style="font-size:12px;color:var(--muted);">Intervention Bench (on Release A):</strong><br/>
-          <button class="secondary" onclick="runProbe('menu_rotation')">Menu Rotation</button>
-          <button class="secondary" onclick="runProbe('evidence_removal')">Remove Evidence</button>
-          <button class="secondary" onclick="runProbe('wording_swap')">Drop Label Names</button>
-          <button class="secondary" onclick="runProbe('entity_grouping')">Single vs Grouped</button>
-          <button class="secondary" onclick="runProbe('cross_request_independence')">Cross-Request Independence</button>
-          <button class="secondary" onclick="runProbe('geometric_rotation_pooling')">Geo Rotation Pool (Choice)</button>
-        </div>
-      </div>
-      <div class="card">
-        <h3>Side-by-Side Judgments &amp; Policy Outcome</h3>
-        <div id="compare-out">Loading...</div>
-      </div>
-    </div>
-    <div class="grid" style="margin-top:14px;">
-      <div class="card">
-        <h3>Intervention Bench Diagnosis</h3>
-        <pre id="probe-out">Click any intervention probe above before opening a training hypothesis.</pre>
-      </div>
-      <div class="card">
-        <h3>Flag Mistake &rarr; Triage Disposition</h3>
-        <label>Flagged Question ID</label><input id="flag-qid" value="customer_unit_verified" />
-        <label>Expected Option ID</label><input id="flag-exp" value="no" />
-        <label>Supporting Visible Fact</label><input id="flag-fact" placeholder="Which visible fact supports expected answer?" />
-        <label>Downstream Application Impact</label><input id="flag-impact" placeholder="e.g. Erroneously released replacement device" />
-        <label>Mandatory Triage Disposition</label>
-        <select id="flag-disp">
-          <option value="capability_gap">capability_gap (build 5-artifact case family)</option>
-          <option value="missing_evidence">missing_evidence (fix app input / escalation)</option>
-          <option value="ambiguous_question">ambiguous_question (clarify workflow prompt)</option>
-          <option value="renderer_issue">renderer_issue (fix truncation / visibility)</option>
-          <option value="threshold_issue">threshold_issue (adjust policy thresholds/costs)</option>
-          <option value="deterministic_code_fix">deterministic_code_fix (move rule to policy.py)</option>
-        </select>
-        <button class="primary" id="btn-flag">Record Incident to Git + SQLite</button>
-        <div id="flag-status" style="margin-top:6px;font-size:12px;color:var(--ok);"></div>
-      </div>
-    </div>
-  </section>
+MAX_BODY_BYTES = 1024 * 1024
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_WILDCARD_BINDS = frozenset({"", "0.0.0.0", "::"})
 
-  <section id="view-cases" class="view"><div class="card"><h3>Case Library &amp; Traceable Lineage</h3><div id="cases-out"></div></div></section>
-  <section id="view-research" class="view"><div class="card"><h3>Research Desk &mdash; Hypotheses, Controls &amp; Failures</h3><div id="research-out"></div></div></section>
-  <section id="view-releases" class="view"><div class="card"><h3>Release Shelf &mdash; 4 Separate Claims &amp; Known Failures</h3><div id="releases-out"></div></div></section>
-  <section id="view-runtime" class="view">
-    <div class="grid">
-      <div class="card"><h3>3 Compounding Company Metrics</h3><pre id="company-metrics"></pre></div>
-      <div class="card"><h3>Live Shadow Mode (Stratified Audit Queue)</h3><button class="primary" id="btn-shadow">Run Shadow Comparison</button><pre id="shadow-out">Click to compare incumbent vs candidate across workflow examples.</pre></div>
-    </div>
-  </section>
-</main>
-<script>
-let STATE = null;
-async function api(path, body) {
-  const res = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
-  return res.json();
-}
-document.querySelectorAll('#nav button').forEach(btn => btn.onclick = () => {
-  document.querySelectorAll('#nav button').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById('view-' + btn.dataset.view).classList.add('active');
-});
-function renderProbBlock(trace) {
-  const o = trace.outcome;
-  const vis = trace.visibility;
-  const badge = o.insufficient_evidence ? '<span class="pill warn">INSUFFICIENT EVIDENCE</span>' : (o.automated ? '<span class="pill ok">AUTOMATED</span>' : '<span class="pill warn">ESCALATED</span>');
-  const trunc = vis.any_truncated ? '<span class="pill bad">TRUNCATED</span>' : '<span class="pill ok">100% VISIBLE</span>';
-  let html = `<div style="margin-bottom:8px;"><strong>${trace.release_id}</strong> &rarr; <code>${o.action}</code> ${badge} ${trunc}<br/><small style="color:var(--muted)">${o.reason} (${trace.latency_ms} ms)</small></div>`;
-  for (const [qid, j] of Object.entries(trace.judgments)) {
-    html += `<div style="margin:6px 0;padding:6px;background:#0b1220;border-radius:6px;">
-      <div style="display:flex;justify-content:space-between;font-size:12px;"><strong>${qid}</strong><span style="color:var(--muted)">${j.kind} &middot; ${j.target_semantics}</span></div>`;
-    j.option_ids.forEach((oid, idx) => {
-      const pct = (j.probs[idx] * 100).toFixed(1);
-      html += `<div style="font-size:11px;margin-top:3px;">${j.option_labels[idx]}: <strong>${pct}%</strong><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div></div></div>`;
-    });
-    html += `</div>`;
-  }
-  return html;
-}
-async function doCompare() {
-  const wf = document.getElementById('wf-select').value;
-  const relA = document.getElementById('rel-a').value;
-  const relB = document.getElementById('rel-b').value;
-  const st = JSON.parse(document.getElementById('state-json').value);
-  const res = await api('/api/compare', {workflow_id: wf, state: st, release_a: relA, release_b: relB});
-  document.getElementById('compare-out').innerHTML = `<div class="grid" style="grid-template-columns:1fr 1fr;"><div>${renderProbBlock(res.release_a)}</div><div>${renderProbBlock(res.release_b)}</div></div>`;
-}
-async function runProbe(probe) {
-  const wf = document.getElementById('wf-select').value;
-  const relA = document.getElementById('rel-a').value;
-  const st = JSON.parse(document.getElementById('state-json').value);
-  const notes = st.technician_notes || '';
-  const substr = notes.includes('Your original') ? 'Your original'
-    : (notes.includes('The loaner') ? 'The loaner'
-    : (st.customer_serial && notes.includes(st.customer_serial) ? st.customer_serial
-    : (st.loaner_serial && notes.includes(st.loaner_serial) ? st.loaner_serial : null)));
-  const res = await api('/api/intervene', {workflow_id: wf, release_id: relA, probe, state: st, field_name: 'technician_notes', remove_substring: substr});
-  document.getElementById('probe-out').textContent = JSON.stringify(res, null, 2);
-}
-async function installRelease(rid) {
-  await api('/api/install', {release_id: rid});
-  await boot();
-}
-async function rollbackRelease() {
-  await api('/api/rollback', {});
-  await boot();
-}
-async function boot() {
-  STATE = await api('/api/state');
-  const wfSel = document.getElementById('wf-select');
-  wfSel.innerHTML = STATE.workflows.map(w => `<option value="${w.workflow_id}">${w.title} (v${w.version})</option>`).join('');
-  const relA = document.getElementById('rel-a');
-  const relB = document.getElementById('rel-b');
-  relA.innerHTML = STATE.available_engines.map(r => `<option value="${r}">${r}</option>`).join('');
-  relB.innerHTML = STATE.available_engines.map(r => `<option value="${r}">${r}</option>`).join('');
-  if (STATE.available_engines.length > 1) relB.selectedIndex = 1;
 
-  function loadExamples() {
-    const wf = STATE.workflows.find(w => w.workflow_id === wfSel.value);
-    const exSel = document.getElementById('ex-select');
-    exSel.innerHTML = wf.examples.map((e, i) => `<option value="${i}">${e.title}</option>`).join('');
-    document.getElementById('state-json').value = JSON.stringify(wf.examples[0].state, null, 2);
-    doCompare();
-  }
-  wfSel.onchange = loadExamples;
-  document.getElementById('ex-select').onchange = () => {
-    const wf = STATE.workflows.find(w => w.workflow_id === wfSel.value);
-    const ex = wf.examples[Number(document.getElementById('ex-select').value)];
-    document.getElementById('state-json').value = JSON.stringify(ex.state, null, 2);
-    doCompare();
-  };
-  document.getElementById('btn-compare').onclick = doCompare;
-  document.getElementById('btn-flag').onclick = async () => {
-    const inc = await api('/api/flag', {
-      workflow_id: wfSel.value, release_id: relA.value, state: JSON.parse(document.getElementById('state-json').value),
-      flagged_qid: document.getElementById('flag-qid').value, expected_option_id: document.getElementById('flag-exp').value,
-      supporting_visible_fact: document.getElementById('flag-fact').value, downstream_impact: document.getElementById('flag-impact').value,
-      disposition: document.getElementById('flag-disp').value
-    });
-    document.getElementById('flag-status').textContent = `Saved ${inc.incident_id} (${inc.disposition}) to Git + SQLite.`;
-    boot();
-  };
-  document.getElementById('btn-shadow').onclick = async () => {
-    const res = await api('/api/shadow', {workflow_id: wfSel.value, incumbent_id: relA.value, candidate_id: relB.value});
-    document.getElementById('shadow-out').textContent = JSON.stringify(res, null, 2);
-  };
+class _RequestRejected(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
 
-  document.getElementById('cases-out').innerHTML = `<h4>Incidents (${STATE.incidents.length})</h4><pre>${JSON.stringify(STATE.incidents, null, 2)}</pre><h4>5-Artifact Case Families (${STATE.case_families.length})</h4><pre>${JSON.stringify(STATE.case_families, null, 2)}</pre>`;
-  document.getElementById('research-out').innerHTML = `<pre>${JSON.stringify(STATE.experiments, null, 2)}</pre>`;
-  const s1 = STATE.step_one_status;
-  const s1Banner = `<div style="margin-bottom:14px;padding:12px;background:#0b1220;border-radius:6px;border:1px solid var(--warn);">
-    <div style="display:flex;justify-content:space-between;align-items:center;">
-      <strong>Step One Benchmark Milestone &mdash; ${s1.benchmark_edition}</strong>
-      <span class="pill ${s1.step_one_passed ? 'ok' : 'warn'}">${s1.status} (${s1.candidate.score} vs ${s1.comparator.name} ${s1.comparator.score}, gap ${s1.candidate.gap_to_comparator})</span>
-    </div>
-    <p style="font-size:12px;color:var(--muted);margin:6px 0 0 0;">Offline workflow rehearsals below exercise pipeline plumbing only; Step One stays OPEN until a frozen general-purpose Tern v0 exceeds ${s1.comparator.score} on all ${s1.comparator.expected_eligible_requests.toLocaleString()} public requests.</p>
-  </div>`;
-  document.getElementById('releases-out').innerHTML = s1Banner + `<div style="margin-bottom:10px;"><button class="secondary" onclick="rollbackRelease()">Atomic Rollback Active Release</button></div>` + STATE.releases.map(r => `
-    <div style="margin-bottom:14px;padding:12px;background:#0b1220;border-radius:6px;border:1px solid var(--border);">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong>${r.release_id} ${r.installed ? '<span class="pill ok">INSTALLED</span>' : ''}</strong>
-        <button class="secondary" onclick="installRelease('${r.release_id}')">${r.installed ? 'Active' : 'Install / Switch'}</button>
-      </div>
-      <p style="font-size:12px;color:var(--muted)">Objective: ${r.objective_policy} | Rollback: ${r.rollback_target || 'none'}</p>
-      <pre>${JSON.stringify({four_claims: r.four_claims, lineage: r.lineage, known_remaining_failures: r.known_remaining_failures}, null, 2)}</pre>
-    </div>`).join('');
-  document.getElementById('company-metrics').textContent = JSON.stringify(STATE.company_metrics, null, 2);
-  loadExamples();
-}
-boot();
-</script>
-</body>
-</html>
-"""
+
+def _hostname(netloc: str) -> str | None:
+    """Host part of a `Host` header value (port and IPv6 brackets stripped), lower-cased."""
+    try:
+        return urlsplit("//" + netloc).hostname
+    except ValueError:
+        return None
 
 
 def create_workbench_server(
     app: WorkbenchApp,
     host: str = "127.0.0.1",
     port: int = 8765,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> ThreadingHTTPServer:
-    """Creates a local stdlib ThreadingHTTPServer exposing the 5-View Workbench & REST API."""
+    """
+    Creates a local stdlib ThreadingHTTPServer exposing the Autonomous Company + 5-View Workbench & REST API.
+
+    The API has no authentication, so it only answers requests addressed to an allowed host name
+    (loopback names plus `host` by default; blocks DNS rebinding) and only accepts state-changing
+    requests that are same-origin JSON (blocks cross-site form posts and fetches). Binding a wildcard
+    address disables the host-name allowlist unless `allowed_hosts` is given.
+    """
+    if allowed_hosts is not None:
+        host_allowlist: frozenset[str] | None = frozenset(h.lower() for h in allowed_hosts)
+    elif host in _WILDCARD_BINDS:
+        host_allowlist = None
+    else:
+        host_allowlist = _LOOPBACK_HOSTS | {host.lower().strip("[]")}
+
+    if port != 0:
+        app.poller.start_background(interval_seconds=10.0)
+        app.autopilot.start_background(interval_seconds=2.5)
 
     class Handler(BaseHTTPRequestHandler):
-        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        timeout = 30  # seconds; a stalled client cannot pin a handler thread forever
+
+        def _send(self, raw: bytes, content_type: str, status: int) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+            self._send(json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
 
         def _send_html(self, html: str) -> None:
-            raw = html.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send(html.encode("utf-8"), "text/html; charset=utf-8", HTTPStatus.OK)
+
+        def _reject(self, exc: _RequestRejected) -> None:
+            self.close_connection = True  # the request body may be unread
+            self._send_json({"error": str(exc)}, status=exc.status)
+
+        def _check_host(self) -> None:
+            if host_allowlist is None:
+                return
+            if _hostname(self.headers.get("Host", "")) not in host_allowlist:
+                raise _RequestRejected(HTTPStatus.FORBIDDEN, "Host header is not an allowed name for this workbench")
+
+        def _check_same_origin(self) -> None:
+            site = self.headers.get("Sec-Fetch-Site")
+            if site is not None and site.strip().lower() not in ("same-origin", "none"):
+                raise _RequestRejected(HTTPStatus.FORBIDDEN, "cross-site request refused")
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                try:
+                    origin_netloc = urlsplit(origin).netloc.lower()
+                except ValueError:
+                    origin_netloc = ""
+                if not origin_netloc or origin_netloc != self.headers.get("Host", "").strip().lower():
+                    raise _RequestRejected(HTTPStatus.FORBIDDEN, "cross-origin request refused")
 
         def _read_json(self) -> dict[str, Any]:
-            n = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(n) if n > 0 else b"{}"
-            return json.loads(raw.decode("utf-8"))
+            if self.headers.get_content_type() != "application/json":
+                raise _RequestRejected(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json")
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                raise _RequestRejected(HTTPStatus.BAD_REQUEST, "invalid Content-Length") from None
+            if n < 0:
+                raise _RequestRejected(HTTPStatus.BAD_REQUEST, "invalid Content-Length")
+            if n > MAX_BODY_BYTES:
+                raise _RequestRejected(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body exceeds {MAX_BODY_BYTES} bytes"
+                )
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            if not isinstance(body, dict):
+                raise ValueError("request body must be a JSON object")
+            return body
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
         def do_GET(self) -> None:
+            try:
+                self._check_host()
+            except _RequestRejected as exc:
+                self._reject(exc)
+                return
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
                 self._send_html(_WORKBENCH_HTML)
                 return
             if parsed.path == "/api/state":
                 self._send_json(app.snapshot_state())
+                return
+            if parsed.path == "/api/company":
+                self._send_json(app.get_company_snapshot())
+                return
+            if parsed.path == "/api/leaderboard":
+                self._send_json(app.get_leaderboard())
+                return
+            if parsed.path == "/api/live":
+                qs = parse_qs(parsed.query)
+                force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                self._send_json(app.get_live_telemetry(force=force))
                 return
             if parsed.path.startswith("/api/lineage/"):
                 inc_id = parsed.path.split("/api/lineage/", 1)[1]
@@ -438,12 +504,49 @@ def create_workbench_server(
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             try:
+                self._check_host()
+                self._check_same_origin()
                 body = self._read_json()
                 if parsed.path == "/api/compare":
                     res = app.compare_releases(
                         body["workflow_id"], body["state"], body["release_a"], body["release_b"]
                     )
                     self._send_json(res)
+                    return
+                if parsed.path == "/api/auto-diagnose":
+                    res = app.auto_diagnose(
+                        body["workflow_id"],
+                        body["release_id"],
+                        body["state"],
+                        edited_state=body.get("edited_state"),
+                        expected_action=body.get("expected_action"),
+                    )
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/auto-workflow":
+                    res = app.auto_onboard_workflow(
+                        body["raw_text"],
+                        title=body.get("title"),
+                        register=bool(body.get("register", True)),
+                    )
+                    self._send_json(res)
+                    return
+                if parsed.path == "/api/autopilot/mode":
+                    self._send_json(app.autopilot.set_mode(str(body["mode"])))
+                    return
+                if parsed.path == "/api/autopilot/step":
+                    stage_res = app.autopilot.advance_stage()
+                    app.autopilot.step_traffic()
+                    self._send_json({"stage_result": stage_res, "autopilot": app.autopilot.snapshot()})
+                    return
+                if parsed.path == "/api/autopilot/run-turn":
+                    self._send_json(app.autopilot.run_full_turn_sync())
+                    return
+                if parsed.path == "/api/autopilot/remediate":
+                    self._send_json(app.autopilot.remediate_incident_auto(body), status=HTTPStatus.CREATED)
+                    return
+                if parsed.path == "/api/autopilot/reset":
+                    self._send_json(app.autopilot.reset_to_baseline(replay=bool(body.get("replay", False))))
                     return
                 if parsed.path == "/api/intervene":
                     res = app.run_intervention(
@@ -471,19 +574,41 @@ def create_workbench_server(
                     )
                     self._send_json(inc.to_dict())
                     return
+                if parsed.path == "/api/revoke":
+                    res = app.store.revoke_incident(
+                        str(body["incident_id"]),
+                        reason=str(body.get("reason", "operator_revoked")),
+                    )
+                    self._send_json(res)
+                    return
                 if parsed.path == "/api/shadow":
                     res = app.run_shadow(body["workflow_id"], body["incumbent_id"], body["candidate_id"])
                     self._send_json(res)
                     return
                 if parsed.path == "/api/install":
-                    rel = app.store.install_release(body["release_id"])
+                    install_kwargs: dict[str, Any] = {}
+                    if "expected_current_release_id" in body:
+                        install_kwargs["expected_current_release_id"] = body["expected_current_release_id"]
+                    rel = app.store.install_release(body["release_id"], **install_kwargs)
+                    app.autopilot._sync_stage_state_from_store()
                     self._send_json(rel)
                     return
                 if parsed.path == "/api/rollback":
                     rel = app.store.rollback_release(approver=str(body.get("approver", "operator")))
+                    app.autopilot._sync_stage_state_from_store()
                     self._send_json(rel)
                     return
+                if parsed.path == "/api/worker/sync":
+                    with app.store._lock:
+                        worker = FlywheelWorker(box_data_dir=app.store.root, eval_root=app.workflows_dir)
+                        synced = worker.sync_queue_from_ledger(persist=True)
+                    self._send_json({"synced_job_ids": synced, "worker_summary": app._read_worker_summary_readonly()})
+                    return
                 self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+            except _RequestRejected as exc:
+                self._reject(exc)
+            except (ReleaseConflictError, FileExistsError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 

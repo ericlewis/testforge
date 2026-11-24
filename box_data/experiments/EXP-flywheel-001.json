@@ -1,0 +1,24 @@
+{
+  "experiment_id": "EXP-flywheel-001",
+  "incumbent_release_id": "breadth-500k-tool15-192k",
+  "candidate_release_id": "turn1-when2call-pack",
+  "hypothesis": "Adding firewalled balanced 4-mode When2Call soft targets (tool_call / request_for_info / cannot_answer / direct_answer) plus counterfactual families cures tool over-calling and lifts Benchmark 62 above 25% floor without regressing BFCL or API-Bank.",
+  "control_description": "Matched ordinary breadth+tool15 replay vs +When2Call Flywheel Turn 1 mix.",
+  "case_family_ids": [
+    "step1-when2call-turn1"
+  ],
+  "status": "proposed",
+  "metrics_delta": {
+    "admitted_rows": 16349,
+    "teacher_choice_gold_acc": 0.8238,
+    "teacher_mode_gold_acc": 0.757,
+    "seal_sha256": "84f8aee2fd258516"
+  },
+  "cost": {
+    "reviewer_hours": 0.25,
+    "teacher_calls": 20461.0,
+    "gpu_hours": 0.0
+  },
+  "verdict_note": "Flywheel Turn 1 data pack registered; awaiting matched 150M UltraBERT training turn.",
+  "created_ts": 1795170122.282827
+}

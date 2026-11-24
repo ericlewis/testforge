@@ -52,11 +52,15 @@ def build_prefix_tree_sequence(
     sep_token_id: int | None = None,
     doc_id_value: int = 0,
     head_frac: float = 0.65,
+    layout: Literal["state_first", "qo_first", "q_state_o"] = "state_first",
 ) -> PackedTreeSequence:
     """
     Measures Question + Option tokens FIRST, applies head+tail truncation to State only,
-    then constructs contiguous Prefix-Tree tensors with Shared Logical RoPE positions.
+    then constructs contiguous Prefix-Tree tensors with Shared Logical RoPE positions and
+    strict right-padding under `state_first`, `qo_first`, or `q_state_o`.
     """
+    if layout not in ("state_first", "qo_first", "q_state_o"):
+        raise ValueError(f"Unknown sequence layout {layout!r}")
     if len(question_ids_list) != len(option_ids_nested):
         raise ValueError("question_ids_list and option_ids_nested must have identical length")
 
@@ -71,33 +75,41 @@ def build_prefix_tree_sequence(
             qo_budget += len(sep) + len(o_ids)
 
     max_state = max(0, max_seq_len - len(prefix_bos) - qo_budget)
-    trimmed_state = prefix_bos + truncate_state_head_tail(
+    trimmed_body = truncate_state_head_tail(
         state_ids, max_state_tokens=max_state, head_frac=head_frac
     )
-    state_len = len(trimmed_state)
 
-    in_ids: list[int] = list(trimmed_state)
-    lpos: list[int] = list(range(state_len))
-    bkind: list[int] = [BLOCK_STATE] * state_len
-    qix_l: list[int] = [-1] * state_len
-    oix_l: list[int] = [-1] * state_len
-
+    in_ids: list[int] = []
+    lpos: list[int] = []
+    bkind: list[int] = []
+    qix_l: list[int] = []
+    oix_l: list[int] = []
     q_spans: list[tuple[int, int]] = []
     opt_spans: list[list[tuple[int, int]]] = []
 
-    for qi, (q_toks, opts) in enumerate(zip(question_ids_list, option_ids_nested)):
+    def _append_state(toks: Sequence[int], pos_start: int) -> int:
+        n = len(toks)
+        in_ids.extend(toks)
+        lpos.extend(range(pos_start, pos_start + n))
+        bkind.extend([BLOCK_STATE] * n)
+        qix_l.extend([-1] * n)
+        oix_l.extend([-1] * n)
+        return pos_start + n
+
+    def _append_question(qi: int, q_toks: Sequence[int], pos_start: int) -> int:
         q_block = sep + list(q_toks)
         q_start = len(in_ids)
         in_ids.extend(q_block)
-        lpos.extend(range(state_len, state_len + len(q_block)))
+        lpos.extend(range(pos_start, pos_start + len(q_block)))
         bkind.extend([BLOCK_QUESTION] * len(q_block))
         qix_l.extend([qi] * len(q_block))
         oix_l.extend([-1] * len(q_block))
-        q_end = len(in_ids)
-        q_spans.append((q_start + len(sep), q_end))
+        q_spans.append((q_start + len(sep), len(in_ids)))
+        return pos_start + len(q_block)
 
-        opt_base = state_len + len(q_block)
+    def _append_options(qi: int, opts: Sequence[Sequence[int]], opt_base: int) -> int:
         this_q_opts: list[tuple[int, int]] = []
+        max_pos = opt_base
         for oi, o_toks in enumerate(opts):
             o_block = sep + list(o_toks)
             o_start = len(in_ids)
@@ -107,9 +119,32 @@ def build_prefix_tree_sequence(
             bkind.extend([BLOCK_OPTION] * len(o_block))
             qix_l.extend([qi] * len(o_block))
             oix_l.extend([oi] * len(o_block))
-            o_end = len(in_ids)
-            this_q_opts.append((o_start + len(sep), o_end))
+            this_q_opts.append((o_start + len(sep), len(in_ids)))
+            max_pos = max(max_pos, opt_base + len(o_block))
         opt_spans.append(this_q_opts)
+        return max_pos
+
+    if layout == "state_first":
+        state_len = _append_state(prefix_bos + list(trimmed_body), 0)
+        for qi, (q_toks, opts) in enumerate(zip(question_ids_list, option_ids_nested)):
+            opt_base = _append_question(qi, q_toks, state_len)
+            _append_options(qi, opts, opt_base)
+    elif layout == "qo_first":
+        lpos_base = _append_state(prefix_bos, 0)
+        max_qo_logical = lpos_base
+        for qi, (q_toks, opts) in enumerate(zip(question_ids_list, option_ids_nested)):
+            opt_base = _append_question(qi, q_toks, lpos_base)
+            max_q_end = _append_options(qi, opts, opt_base)
+            max_qo_logical = max(max_qo_logical, max_q_end)
+        _append_state(trimmed_body, max_qo_logical)
+    else:  # layout == "q_state_o"
+        lpos_base = _append_state(prefix_bos, 0)
+        max_q_logical = lpos_base
+        for qi, q_toks in enumerate(question_ids_list):
+            max_q_logical = max(max_q_logical, _append_question(qi, q_toks, lpos_base))
+        opt_base = _append_state(trimmed_body, max_q_logical)
+        for qi, opts in enumerate(option_ids_nested):
+            _append_options(qi, opts, opt_base)
 
     unpadded = len(in_ids)
     if unpadded > max_seq_len:

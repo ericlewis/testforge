@@ -1,5 +1,11 @@
 """Universal Hugging Face backbone adapters, Prefix-Tree sequence builder, and readout heads."""
 
+from testforge.modeling.quantization import (
+    SUPPORTED_QUANTIZE_MODES,
+    compute_weight_storage_bytes,
+    prepare_for_serving,
+    resolve_encoder_and_head,
+)
 from testforge.modeling.registry import (
     BackboneFamily,
     BackboneSpec,
@@ -34,4 +40,8 @@ __all__ = [
     "build_dense_tree_mask_np",
     "slice_option_chunks",
     "verify_tree_invariants",
+    "SUPPORTED_QUANTIZE_MODES",
+    "compute_weight_storage_bytes",
+    "prepare_for_serving",
+    "resolve_encoder_and_head",
 ]

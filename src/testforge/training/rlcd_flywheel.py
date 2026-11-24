@@ -26,7 +26,7 @@ try:
     import torch.nn as nn
     import torch.nn.functional as F
 
-    from testforge.training.losses import exact_differentiable_rps
+    from testforge.training.losses import exact_differentiable_rps, stable_forward_kl_from_log_probs
 
     _HAS_TORCH = True
 except ImportError:  # pragma: no cover
@@ -306,8 +306,7 @@ if _HAS_TORCH:
             if ref_logits is not None:
                 z_ref = ref_logits.float().masked_fill(~opt_mask, -1e4)
                 log_p_ref = F.log_softmax(z_ref, dim=-1)
-                p_ref = log_p_ref.exp()
-                kl_vec = torch.where(opt_mask, p_ref * (log_p_ref - log_p), torch.zeros_like(p_ref)).sum(dim=-1)
+                kl_vec = stable_forward_kl_from_log_probs(log_p_ref, log_p, opt_mask)
                 if has_ref_mask is not None:
                     kl_vec = torch.where(has_ref_mask, kl_vec, torch.zeros_like(kl_vec))
                     denom = has_ref_mask.float().sum().clamp_min(1.0)
