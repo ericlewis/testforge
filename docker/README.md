@@ -25,7 +25,7 @@ Optional flags:
 ## Vast.ai Template Settings
 
 - **Image:** `ericlewis/testforge-train:cu132` (Docker Hub or `ghcr.io/<org>/testforge-train:cu132`)
-- **Launch Mode:** Interactive SSH / Jupyter (preserves Vast.ai's built-in entrypoint and supervisor)
+- **Launch Mode:** `Interactive shell server, SSH` (`runtype=ssh` so Vast maps SSH port `22` automatically)
 - **On-start Script:** `/usr/local/bin/testforge-onstart.sh`
 - **Recommended Environment Variables:**
   - `HF_TOKEN=<your_token>` (authenticates private HF Storage Buckets, datasets, and models; `HF_XET_HIGH_PERFORMANCE=1` is baked in)
