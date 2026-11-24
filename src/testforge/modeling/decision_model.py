@@ -65,6 +65,40 @@ def _has_flex_attn() -> bool:
         return False
 
 
+_FLEX_DYNAMO_CONFIGURED = False
+
+
+def _configure_flex_dynamo() -> None:
+    """Prevent Dynamo recompile_limit fallbacks across train/eval grad_mode switches."""
+    global _FLEX_DYNAMO_CONFIGURED
+    if _FLEX_DYNAMO_CONFIGURED:
+        return
+    try:
+        import torch._dynamo as _dynamo
+
+        _dynamo.config.cache_size_limit = max(int(getattr(_dynamo.config, "cache_size_limit", 8)), 64)
+        _dynamo.config.recompile_limit = max(int(getattr(_dynamo.config, "recompile_limit", 8)), 64)
+    except Exception:
+        pass
+    _FLEX_DYNAMO_CONFIGURED = True
+
+
+def _make_flex_global_mod(_v: torch.Tensor):
+    def _mod(b, _h, q_idx, kv_idx):
+        return (_v[b, q_idx] & _v[b, kv_idx]) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
+
+    return _mod
+
+
+def _make_flex_local_mod(_v: torch.Tensor, _rad: int):
+    def _mod(b, _h, q_idx, kv_idx):
+        return (
+            _v[b, q_idx] & _v[b, kv_idx] & ((q_idx - kv_idx).abs() <= _rad)
+        ) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
+
+    return _mod
+
+
 if _HAS_TORCH:
 
     class TypedDecisionModel(nn.Module):
@@ -430,26 +464,15 @@ if _HAS_TORCH:
                         if use_flex_flat:
                             from torch.nn.attention.flex_attention import create_block_mask
 
+                            _configure_flex_dynamo()
                             assert flat_attention_mask is not None
                             valid = flat_attention_mask.bool()
                             B = int(input_ids.shape[0])
 
-                            def _make_global_mod(_v: torch.Tensor):
-                                def _mod(b, _h, q_idx, kv_idx):
-                                    return (_v[b, q_idx] & _v[b, kv_idx]) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
-                                return _mod
-
-                            def _make_local_mod(_v: torch.Tensor, _rad: int):
-                                def _mod(b, _h, q_idx, kv_idx):
-                                    return (
-                                        _v[b, q_idx] & _v[b, kv_idx] & ((q_idx - kv_idx).abs() <= _rad)
-                                    ) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
-                                return _mod
-
                             for w in set(windows) | {None}:
                                 if w is None:
                                     flex_masks[None] = create_block_mask(
-                                        _make_global_mod(valid),
+                                        _make_flex_global_mod(valid),
                                         B=B,
                                         H=None,
                                         Q_LEN=L,
@@ -458,7 +481,7 @@ if _HAS_TORCH:
                                     )
                                 else:
                                     flex_masks[w] = create_block_mask(
-                                        _make_local_mod(valid, int(w)),
+                                        _make_flex_local_mod(valid, int(w)),
                                         B=B,
                                         H=None,
                                         Q_LEN=L,
