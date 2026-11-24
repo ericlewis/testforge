@@ -225,7 +225,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         if not (suite_dir / "selected-rows.jsonl.gz").is_file():
             from decision_index.suite.download import download
 
-            download(suite_dir, edition="0.3")
+            download(suite_dir, dataset=args.suite_dataset, edition="0.3")
         suite_obj = Suite(suite_dir, "0.3")
         rows = list(suite_obj.rows(apply_exclusions=False))
         sample_obj = suite_obj
@@ -334,6 +334,7 @@ def main() -> None:
     p.add_argument("--eval-dir", default="/workspace/testforge/eval")
     p.add_argument("--kit-dir", default="/workspace/testforge/eval/kit")
     p.add_argument("--suite-dir", default="/dev/shm/suite-0.3")
+    p.add_argument("--suite-dataset", default="ericlewis/decision-index-suite-0.3")
     p.add_argument("--gpus", type=int, default=8)
     p.add_argument("--attn-implementation", default="sdpa", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
     p.add_argument("--batch-size", type=int, default=8)
