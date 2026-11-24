@@ -25,7 +25,38 @@ if [ -n "${TESTFORGE_GIT_REPO:-}" ]; then
   ) || echo "[testforge-onstart] WARN: git update skipped (offline or unreachable)"
 fi
 
-# Optionally pull private Hugging Face Storage Bucket artifacts into /dev/shm on boot
+verify_and_link_master_tree() {
+  local root="$1"
+  if [ -f "${root}/SHA256SUMS" ]; then
+    (cd "${root}" && sha256sum -c SHA256SUMS --quiet) && echo "[testforge-onstart] SHA256SUMS_OK (${root})" \
+      || echo "[testforge-onstart] WARN: SHA256SUMS verification failed (${root})"
+  fi
+
+  link_if_present() {
+    local src="${root}/$1"
+    local dst="$2"
+    if [ -f "${src}" ] && { [ ! -e "${dst}" ] || [ -L "${dst}" ]; }; then
+      mkdir -p "$(dirname "${dst}")"
+      ln -sfn "${src}" "${dst}"
+    fi
+  }
+
+  link_if_present "eval_cal/v11_val_balanced.parquet" "/dev/shm/v11/data/v11_val_balanced.parquet"
+  link_if_present "eval_cal/v11_ood_cal.parquet" "/dev/shm/v11/data/v11_ood_cal.parquet"
+  link_if_present "eval_cal/amber_gold_val.parquet" "/dev/shm/v2_data/amber_gold/heldout/validation-00000.parquet"
+  link_if_present "eval_cal/public_core_val.parquet" "/dev/shm/v2_data/public_core/released/validation-00000.parquet"
+  link_if_present "eval_cal/routing_cal.parquet" "/dev/shm/routing_ablation/routing_cal.parquet"
+  link_if_present "eval_cal/when2call_pref_val.parquet" "/workspace/testforge/data/flywheel_turn001_when2call/when2call_pref_val.parquet"
+  link_if_present "eval_cal/nli_144_confirmation.parquet" "/workspace/testforge/data/flywheel_nli_6912_amber_logits/nli_144_confirmation.parquet"
+  link_if_present "stage1/v19_stage1_820k_karpo_kd.parquet" "/dev/shm/v19_karpo/data/v19_stage1_820k_karpo_kd.parquet"
+  link_if_present "stage2/v16_stage2_karpo_kd.parquet" "/dev/shm/v16_karpo/data/v16_stage2_karpo_kd.parquet"
+  link_if_present "stage2/v20_stage2_karpo_kd.parquet" "/dev/shm/v20_karpo/data/v20_stage2_karpo_kd.parquet"
+  link_if_present "stage2/v20_stage2_260k_karpo_kd.parquet" "/dev/shm/v20_karpo/data/v20_stage2_260k_karpo_kd.parquet"
+  link_if_present "stage3_pending/v21_longctx_16k_32k_unscored.parquet" "/dev/shm/v21_karpo/data/v21_longctx_16k_32k_unscored.parquet"
+  link_if_present "stage3_pending/v21_v10_novel_s2_unscored.parquet" "/dev/shm/v21_karpo/data/v21_v10_novel_s2_unscored.parquet"
+}
+
+# Optionally pull private Hugging Face Storage Bucket artifacts (e.g. ericlewis/tern-decisions-master-v20) into /dev/shm on boot
 if [ -n "${HF_BUCKET:-}" ] && [ "${HF_BUCKET_SYNC_ON_START:-1}" != "0" ]; then
   BUCKET_URI="${HF_BUCKET}"
   case "${BUCKET_URI}" in
@@ -47,9 +78,10 @@ if [ -n "${HF_BUCKET:-}" ] && [ "${HF_BUCKET_SYNC_ON_START:-1}" != "0" ]; then
     /venv/main/bin/hf buckets sync --ignore-existing "${BUCKET_URI}" "${BUCKET_DEST}" \
       || echo "[testforge-onstart] WARN: bucket sync skipped or failed"
   fi
+  verify_and_link_master_tree "${BUCKET_DEST}"
 fi
 
-# Optionally pull private Hugging Face dataset repo (e.g. ericlewis/tern-decisions-master-v20) into /dev/shm on boot
+# Optionally pull private Hugging Face dataset repo into /dev/shm on boot
 if [ -n "${HF_DATASET_REPO:-}" ] && [ "${HF_DATASET_SYNC_ON_START:-1}" != "0" ]; then
   DATASET_DEST="${HF_DATASET_DEST:-/dev/shm/data/master}"
   mkdir -p "${DATASET_DEST}"
@@ -59,36 +91,10 @@ if [ -n "${HF_DATASET_REPO:-}" ] && [ "${HF_DATASET_SYNC_ON_START:-1}" != "0" ];
   fi
 
   if /venv/main/bin/hf download "${HF_DATASET_REPO}" "${DL_ARGS[@]}"; then
-    if [ -f "${DATASET_DEST}/SHA256SUMS" ]; then
-      (cd "${DATASET_DEST}" && sha256sum -c SHA256SUMS --quiet) && echo "[testforge-onstart] SHA256SUMS_OK" \
-        || echo "[testforge-onstart] WARN: SHA256SUMS verification failed"
-    fi
+    verify_and_link_master_tree "${DATASET_DEST}"
   else
     echo "[testforge-onstart] WARN: dataset download failed for ${HF_DATASET_REPO}"
   fi
-
-  link_if_present() {
-    local src="${DATASET_DEST}/$1"
-    local dst="$2"
-    if [ -f "${src}" ] && { [ ! -e "${dst}" ] || [ -L "${dst}" ]; }; then
-      mkdir -p "$(dirname "${dst}")"
-      ln -sfn "${src}" "${dst}"
-    fi
-  }
-
-  link_if_present "eval_cal/v11_val_balanced.parquet" "/dev/shm/v11/data/v11_val_balanced.parquet"
-  link_if_present "eval_cal/v11_ood_cal.parquet" "/dev/shm/v11/data/v11_ood_cal.parquet"
-  link_if_present "eval_cal/amber_gold_val.parquet" "/dev/shm/v2_data/amber_gold/heldout/validation-00000.parquet"
-  link_if_present "eval_cal/public_core_val.parquet" "/dev/shm/v2_data/public_core/released/validation-00000.parquet"
-  link_if_present "eval_cal/routing_cal.parquet" "/dev/shm/routing_ablation/routing_cal.parquet"
-  link_if_present "eval_cal/when2call_pref_val.parquet" "/workspace/testforge/data/flywheel_turn001_when2call/when2call_pref_val.parquet"
-  link_if_present "eval_cal/nli_144_confirmation.parquet" "/workspace/testforge/data/flywheel_nli_6912_amber_logits/nli_144_confirmation.parquet"
-  link_if_present "stage1/v19_stage1_820k_karpo_kd.parquet" "/dev/shm/v19_karpo/data/v19_stage1_820k_karpo_kd.parquet"
-  link_if_present "stage2/v16_stage2_karpo_kd.parquet" "/dev/shm/v16_karpo/data/v16_stage2_karpo_kd.parquet"
-  link_if_present "stage2/v20_stage2_karpo_kd.parquet" "/dev/shm/v20_karpo/data/v20_stage2_karpo_kd.parquet"
-  link_if_present "stage2/v20_stage2_260k_karpo_kd.parquet" "/dev/shm/v20_karpo/data/v20_stage2_260k_karpo_kd.parquet"
-  link_if_present "stage3_pending/v21_longctx_16k_32k_unscored.parquet" "/dev/shm/v21_karpo/data/v21_longctx_16k_32k_unscored.parquet"
-  link_if_present "stage3_pending/v21_v10_novel_s2_unscored.parquet" "/dev/shm/v21_karpo/data/v21_v10_novel_s2_unscored.parquet"
 fi
 
 # Optionally pull private/base HF model repos (space-separated) into /dev/shm/models/<name> on boot
