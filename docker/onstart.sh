@@ -25,6 +25,30 @@ if [ -n "${TESTFORGE_GIT_REPO:-}" ]; then
   ) || echo "[testforge-onstart] WARN: git update skipped (offline or unreachable)"
 fi
 
+# Optionally pull private Hugging Face Storage Bucket artifacts into /dev/shm on boot
+if [ -n "${HF_BUCKET:-}" ] && [ "${HF_BUCKET_SYNC_ON_START:-1}" != "0" ]; then
+  BUCKET_URI="${HF_BUCKET}"
+  case "${BUCKET_URI}" in
+    hf://buckets/*) ;;
+    *) BUCKET_URI="hf://buckets/${BUCKET_URI#hf://}" ;;
+  esac
+  BUCKET_URI="${BUCKET_URI%/}"
+  BUCKET_DEST="${HF_BUCKET_DEST:-/dev/shm/bucket}"
+  mkdir -p "${BUCKET_DEST}"
+
+  if [ -n "${HF_BUCKET_SUBPATHS:-}" ]; then
+    for sub in ${HF_BUCKET_SUBPATHS}; do
+      sub="${sub#/}"
+      mkdir -p "${BUCKET_DEST}/${sub}"
+      /venv/main/bin/hf buckets sync --ignore-existing "${BUCKET_URI}/${sub}" "${BUCKET_DEST}/${sub}" \
+        || echo "[testforge-onstart] WARN: bucket sync skipped for ${sub}"
+    done
+  else
+    /venv/main/bin/hf buckets sync --ignore-existing "${BUCKET_URI}" "${BUCKET_DEST}" \
+      || echo "[testforge-onstart] WARN: bucket sync skipped or failed"
+  fi
+fi
+
 /venv/main/bin/python - <<'PY'
 import torch
 import transformers
@@ -40,7 +64,7 @@ def _ver(mod_name: str) -> str:
 print(
     f"torch={torch.__version__} cuda={torch.version.cuda} gpus={torch.cuda.device_count()} "
     f"transformers={transformers.__version__} testforge={getattr(testforge, '__name__', 'ok')} "
-    f"karpo_decision={_ver('karpo_decision')} flash_attn={_ver('flash_attn')}"
+    f"karpo_decision={_ver('karpo_decision')} hf_xet={_ver('hf_xet')} flash_attn={_ver('flash_attn')}"
 )
 PY
 

@@ -28,9 +28,22 @@ Optional flags:
 - **Launch Mode:** Interactive SSH / Jupyter (preserves Vast.ai's built-in entrypoint and supervisor)
 - **On-start Script:** `/usr/local/bin/testforge-onstart.sh`
 - **Recommended Environment Variables:**
-  - `HF_TOKEN=<your_token>` (only if pulling gated/private repos at runtime)
+  - `HF_TOKEN=<your_token>` (authenticates private HF Storage Buckets and gated repos; `HF_XET_HIGH_PERFORMANCE=1` is baked in)
+  - `HF_BUCKET=hf://buckets/<owner>/tern-forge` (optional private HF Storage Bucket synced into `/dev/shm/bucket` on boot)
+  - `HF_BUCKET_DEST=/dev/shm/bucket` (optional override for local bucket sync destination)
+  - `HF_BUCKET_SUBPATHS="data portables"` (optional space-separated bucket subpaths to sync instead of the whole bucket; set `HF_BUCKET_SYNC_ON_START=0` to disable auto-sync)
   - `SYNC_SSH_PUBKEY=<ssh-ed25519 ...>` (optional key appended to `/root/.ssh/authorized_keys` for peer `rsync` across clusters)
   - `TESTFORGE_GIT_REPO=<https_or_ssh_url>` and optional `TESTFORGE_GIT_REF=main` (optional boot-time sync for `/workspace/testforge`)
+
+## Private HF Storage Buckets (Fast Artifact Sync)
+
+Create a private Xet-backed bucket once, then sync parquets, RLCD shards, and `150M` checkpoints straight from `/dev/shm`:
+
+```bash
+/venv/main/bin/hf buckets create ericlewis/tern-forge --private
+/venv/main/bin/hf buckets sync /dev/shm/v20_karpo/data hf://buckets/ericlewis/tern-forge/data/v20_karpo
+/venv/main/bin/hf buckets sync /dev/shm/v19_karpo/portables hf://buckets/ericlewis/tern-forge/portables/v19
+```
 
 ## GitHub Actions (GHCR) + Lightweight GitOps
 

@@ -11,7 +11,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONPATH=/workspace/testforge/src \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     TOKENIZERS_PARALLELISM=false \
-    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_XET_HIGH_PERFORMANCE=1 \
     TRITON_CACHE_DIR=/tmp/triton_cache
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -40,7 +40,7 @@ RUN uv pip install --python /venv/main/bin/python --no-cache \
       sentencepiece \
       protobuf \
       huggingface_hub \
-      hf_transfer \
+      hf_xet \
       "httpx>=0.28.0" \
       pytest
 
