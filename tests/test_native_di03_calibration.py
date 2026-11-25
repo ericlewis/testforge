@@ -14,8 +14,29 @@ from testforge.eval.native_di03_8gpu import (
     _clef_parsed_state,
     _clef_question_options,
     _clef_render,
+    _finalize_choice_answer,
     _load_calibrator,
+    _option_orders,
 )
+
+
+def test_option_orders_and_averaging() -> None:
+    assert _option_orders(2, 1) == [[0, 1]]
+    assert _option_orders(2, 4) == [[0, 1], [1, 0]]
+    assert _option_orders(3, 4) == [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]]
+    assert _option_orders(6, 2) == [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0]]
+
+    orig = ["B", "A", "C"]
+    runs = [
+        {"A": 0.6, "B": 0.3, "C": 0.1},
+        {"A": 0.2, "B": 0.7, "C": 0.1},
+    ]
+    ans = _finalize_choice_answer(orig, runs)
+    assert ans["type"] == "choice"
+    assert ans["choice"] == "B"
+    assert list(ans["probabilities"].keys()) == ["B", "A", "C"]
+    assert math.isclose(sum(ans["probabilities"].values()), 1.0, rel_tol=1e-9)
+    assert math.isclose(ans["probabilities"]["B"], 0.5, rel_tol=1e-9)
 
 
 def test_clef_render_and_question_options() -> None:

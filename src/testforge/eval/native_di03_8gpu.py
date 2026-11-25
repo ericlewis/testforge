@@ -72,6 +72,32 @@ def _clef_question_options(qspec: Mapping[str, Any]) -> tuple[list[tuple[str, An
 _QT_TO_ID = {"choice": 0, "score": 1, "noul": 2}
 
 
+def _option_orders(n: int, k: int) -> list[list[int]]:
+    """Return the first ``k`` distinct of: given, reversed, rotated by half, rotated and reversed."""
+    given = list(range(n))
+    rotated = given[n // 2 :] + given[: n // 2]
+    out: list[list[int]] = []
+    for perm in (given, given[::-1], rotated, rotated[::-1])[:k]:
+        if perm not in out:
+            out.append(perm)
+    return out
+
+
+def _finalize_choice_answer(orig_keys: list[str], prob_runs: list[dict[str, float]]) -> dict[str, Any]:
+    """Average per-option probabilities across option-order passes in original criteria key order and renormalize."""
+    if len(prob_runs) == 1:
+        probs = {k: float(prob_runs[0][k]) for k in orig_keys}
+    else:
+        avg = {k: sum(float(run[k]) for run in prob_runs) / len(prob_runs) for k in orig_keys}
+        tot = sum(avg.values())
+        probs = (
+            {k: val / tot for k, val in avg.items()}
+            if tot > 0.0
+            else {k: float(prob_runs[0][k]) for k in orig_keys}
+        )
+    return {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs}
+
+
 def _build_clef_lean_item(
     tok: Any,
     state_obj: Any,
@@ -83,6 +109,7 @@ def _build_clef_lean_item(
     pad_token_id: int = 0,
     sep_token_id: int | None = None,
     bos_token_id: int | None = None,
+    choice_perm: list[int] | None = None,
 ):
     """Build a TokenizedTreeItem matching Clef lean-start encoding and sequence layout token-for-token."""
     from testforge.modeling.sequence import build_prefix_tree_sequence
@@ -90,6 +117,9 @@ def _build_clef_lean_item(
 
     qt = str(qspec["type"])
     opt_pairs, meta = _clef_question_options(qspec)
+    if qt == "choice" and choice_perm is not None:
+        opt_pairs = [opt_pairs[j] for j in choice_perm]
+        meta = {**meta, "sorted_keys": [k for k, _ in opt_pairs]}
     state_str = _clef_render(_clef_parsed_state(state_obj))
     raw_s_ids = tok.encode(state_str, add_special_tokens=False)
 
@@ -226,6 +256,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
     unsup_cnt = 0
     chunk_rows = max(1, int(args.eval_chunk_rows))
     token_budget = max(1024, int(args.token_budget))
+    eval_orders = max(1, min(4, int(getattr(args, "orders", 1))))
     use_bf16 = bool(device.type == "cuda" and not args.no_bf16)
 
     def _pack_eval_batches(valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]]) -> list[list[Any]]:
@@ -263,34 +294,52 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
             return
         chunk_t0 = time.monotonic()
         valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]] = []
-        row_expected_q: list[int] = [0] * len(pending_rows)
-        row_seen_q: list[int] = [0] * len(pending_rows)
+        row_expected_passes: list[int] = [0] * len(pending_rows)
+        row_seen_passes: list[int] = [0] * len(pending_rows)
+        row_expected_qs: list[int] = [len(r["questions"]) for r in pending_rows]
         row_answers: list[dict[str, Any]] = [{} for _ in pending_rows]
+        choice_accum: list[dict[str, list[dict[str, float]]]] = [{} for _ in pending_rows]
+        choice_orig_keys: list[dict[str, list[str]]] = [{} for _ in pending_rows]
         s_idx = 0
 
         for r_idx, row in enumerate(pending_rows):
             state_obj = row["state"]
             qs = row["questions"]
-            row_expected_q[r_idx] = len(qs)
             for qid, qspec in qs.items():
-                it, meta = _build_clef_lean_item(
-                    tok,
-                    state_obj,
-                    str(qid),
-                    qspec,
-                    source_index=s_idx,
-                    max_seq_len=32768,
-                    pad_token_id=pad_id,
-                    sep_token_id=sep_id,
-                    bos_token_id=bos_id,
-                )
-                if it is not None:
-                    valid_entries.append((s_idx, r_idx, str(qid), qspec, meta, it))
-                    row_seen_q[r_idx] += 1
-                s_idx += 1
+                sqid = str(qid)
+                if eval_orders >= 2 and qspec["type"] == "choice":
+                    opt_pairs, base_meta = _clef_question_options(qspec)
+                    perms: list[list[int] | None] = (
+                        _option_orders(len(opt_pairs), eval_orders)
+                        if len(opt_pairs) >= 2
+                        else [None]
+                    )
+                    choice_orig_keys[r_idx][sqid] = base_meta["orig_keys"]
+                else:
+                    perms = [None]
+                row_expected_passes[r_idx] += len(perms)
+                for perm in perms:
+                    it, meta = _build_clef_lean_item(
+                        tok,
+                        state_obj,
+                        sqid,
+                        qspec,
+                        source_index=s_idx,
+                        max_seq_len=32768,
+                        pad_token_id=pad_id,
+                        sep_token_id=sep_id,
+                        bos_token_id=bos_id,
+                        choice_perm=perm,
+                    )
+                    if it is not None:
+                        if qspec["type"] == "choice" and sqid not in choice_orig_keys[r_idx]:
+                            choice_orig_keys[r_idx][sqid] = meta["orig_keys"]
+                        valid_entries.append((s_idx, r_idx, sqid, qspec, meta, it))
+                        row_seen_passes[r_idx] += 1
+                    s_idx += 1
 
-        # Filter to only items belonging to complete rows (all questions untrunced/present).
-        complete_rows = {i for i in range(len(pending_rows)) if row_seen_q[i] == row_expected_q[i] and row_expected_q[i] > 0}
+        # Filter to only items belonging to complete rows (all passes untrunced/present).
+        complete_rows = {i for i in range(len(pending_rows)) if row_seen_passes[i] == row_expected_passes[i] and row_expected_passes[i] > 0}
         eval_entries = [e for e in valid_entries if e[1] in complete_rows]
         amp_ctx = (
             torch.amp.autocast("cuda", dtype=torch.bfloat16)
@@ -319,8 +368,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
                     p = F.softmax(row_logits, dim=-1).tolist()
                     if qt == "choice":
                         pmap_sorted = {opt: float(v) for opt, v in zip(meta["sorted_keys"], p)}
-                        pmap = {k_orig: pmap_sorted[k_orig] for k_orig in meta["orig_keys"]}
-                        row_answers[r_idx][qid] = {"type": "choice", "choice": max(pmap, key=pmap.get), "probabilities": pmap}
+                        choice_accum[r_idx].setdefault(qid, []).append(pmap_sorted)
                     elif qt == "noul":
                         row_answers[r_idx][qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[0])))}
                     else:
@@ -335,11 +383,15 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
                         }
                     q_row += 1
 
+        for r_idx in complete_rows:
+            for qid, prob_runs in choice_accum[r_idx].items():
+                row_answers[r_idx][qid] = _finalize_choice_answer(choice_orig_keys[r_idx][qid], prob_runs)
+
         avg_wall_ms = round(((time.monotonic() - chunk_t0) * 1000.0) / max(1, len(pending_rows)), 2)
         for r_idx, row in enumerate(pending_rows):
             ev = row["_evaluation"]
             qs = row["questions"]
-            if r_idx in complete_rows and len(row_answers[r_idx]) == row_expected_q[r_idx]:
+            if r_idx in complete_rows and len(row_answers[r_idx]) == row_expected_qs[r_idx]:
                 resp = {"model": str(model_dir), "answers": row_answers[r_idx]}
                 runner.validate(qs, resp)
                 rec = {**ev, "engine": engine_name, "status": "ok", "total_wall_ms": avg_wall_ms, "http_wall_ms": avg_wall_ms, "response": resp}
@@ -451,6 +503,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             "--token-budget", str(args.token_budget),
             "--eval-chunk-rows", str(args.eval_chunk_rows),
             "--eval-max-batch", str(args.eval_max_batch),
+            "--orders", str(args.orders),
             *(["--cal-json", str(args.cal_json)] if args.cal_json else []),
             *(["--no-bf16"] if args.no_bf16 else []),
         ]
@@ -531,6 +584,7 @@ def main() -> None:
     p.add_argument("--eval-chunk-rows", type=int, default=512)
     p.add_argument("--eval-max-batch", type=int, default=64)
     p.add_argument("--no-bf16", action="store_true")
+    p.add_argument("--orders", type=int, default=1, choices=[1, 2, 3, 4], help="Option-order averaging passes (1-4) for choice questions")
     p.add_argument("--cal-json", default="", help="Optional JSON file with {'cal_a': [...], 'cal_b': [...]} overriding model_dir/decision_config.json")
     p.add_argument("--shard-jsonl", default="")
     p.add_argument("--out-jsonl", default="")
