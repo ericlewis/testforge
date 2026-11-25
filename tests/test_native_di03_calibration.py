@@ -9,7 +9,60 @@ from pathlib import Path
 import numpy as np
 
 from testforge.core.types import softmax_np
-from testforge.eval.native_di03_8gpu import _apply_calibrator_to_logits, _load_calibrator
+from testforge.eval.native_di03_8gpu import (
+    _apply_calibrator_to_logits,
+    _clef_parsed_state,
+    _clef_question_options,
+    _clef_render,
+    _load_calibrator,
+)
+
+
+def test_clef_render_and_question_options() -> None:
+    assert _clef_render("raw string") == "raw string"
+    assert _clef_render({"b": 1, "a": [1, 2]}) == '{"a":[1,2],"b":1}'
+    assert _clef_parsed_state('{"x": 1}') == {"x": 1}
+
+    noul_opts, _ = _clef_question_options(
+        {
+            "type": "noul",
+            "instructions": "Supported?",
+            "criteria": {"false": "Unsupported", "true": "Supported"},
+        }
+    )
+    assert noul_opts == [("true", "Supported"), ("false", "Unsupported")]
+
+    choice_opts, choice_meta = _clef_question_options(
+        {
+            "type": "choice",
+            "instructions": "Pick",
+            "criteria": {"option_10": "ten", "option_2": "two", "option_1": "one"},
+        }
+    )
+    assert [k for k, _ in choice_opts] == ["option_1", "option_10", "option_2"]
+    assert choice_meta["sorted_keys"] == ["option_1", "option_10", "option_2"]
+    assert choice_meta["orig_keys"] == ["option_10", "option_2", "option_1"]
+
+    cf_opts, _ = _clef_question_options(
+        {
+            "type": "choice",
+            "instructions": "Palette",
+            "criteria": {"B": ["#111", "#222"], "A": ["#aaa", "#bbb"]},
+        }
+    )
+    assert [
+        _clef_render({"option_id": k, "description": desc}) for k, desc in cf_opts
+    ] == [
+        '{"description":["#aaa","#bbb"],"option_id":"A"}',
+        '{"description":["#111","#222"],"option_id":"B"}',
+    ]
+
+    score_opts, score_meta = _clef_question_options(
+        {"type": "score", "instructions": "Rate", "criteria": ["low", "mid", "high"]}
+    )
+    assert score_opts == [("0", "low"), ("1", "mid"), ("2", "high")]
+    assert score_meta["levels"] == ["0", "1", "2"]
+    assert score_meta["legend"] == {"0": "low", "1": "mid", "2": "high"}
 
 
 def test_load_calibrator_none_and_zero(tmp_path: Path) -> None:

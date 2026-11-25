@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -20,34 +21,119 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def _qspec_to_spec(qid: str, qspec: dict[str, Any]):
-    from testforge.core.types import DecisionQuestion, OptionSpec
+def _clef_render(value: Any) -> str:
+    """Match unsloth/models/clef.py render(): raw str passthrough or sorted-key compact JSON."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
+
+def _clef_parsed_state(state: Any) -> Any:
+    """Match unsloth/models/decision.py _parsed(): JSON-parse serialized dict/list/str states."""
+    if isinstance(state, str):
+        stripped = state.strip()
+        if stripped.startswith(("{", "[", '"')):
+            try:
+                return json.loads(stripped)
+            except json.JSONDecodeError:
+                return state
+    return state
+
+
+def _clef_question_options(qspec: Mapping[str, Any]) -> tuple[list[tuple[str, Any]], dict[str, Any]]:
+    """Match Clef option ordering and semantics for choice, noul, and score questions."""
     qt = str(qspec["type"])
     crit = qspec.get("criteria")
-    if qt == "choice":
-        items = [(str(k), str(v)) for k, v in crit.items()]
-        opts = [OptionSpec(id=k, label=k, description=v) for k, v in items]
-        probs = [1.0 / len(opts)] * len(opts)
-        return (
-            DecisionQuestion(qid=qid, kind="choice", prompt=str(qspec.get("instructions", "")), options=opts, target_probs=probs),
-            {"keys": [k for k, _ in items]},
-        )
     if qt == "noul":
-        no_txt = str((crit or {}).get("no", (crit or {}).get("false", "No")))
-        yes_txt = str((crit or {}).get("yes", (crit or {}).get("true", "Yes")))
-        opts = [OptionSpec(id="no", label="no", description=no_txt), OptionSpec(id="yes", label="yes", description=yes_txt)]
-        return (
-            DecisionQuestion(qid=qid, kind="noul", prompt=str(qspec.get("instructions", "")), options=opts, target_probs=[0.5, 0.5]),
-            {},
-        )
-    items = [(str(k), str(v)) for k, v in crit.items()] if isinstance(crit, dict) else [(str(i), str(v)) for i, v in enumerate(crit)]
-    opts = [OptionSpec(id=k, label=k, description=v) for k, v in items]
-    probs = [1.0 / len(opts)] * len(opts)
-    return (
-        DecisionQuestion(qid=qid, kind="score", prompt=str(qspec.get("instructions", "")), options=opts, target_probs=probs),
-        {"legend": {k: v for k, v in items}},
+        base = {
+            "true": "The proposition is true or the answer is yes.",
+            "false": "The proposition is false or the answer is no.",
+        }
+        if isinstance(crit, Mapping):
+            base.update({str(k): v for k, v in crit.items()})
+        return [("true", base["true"]), ("false", base["false"])], {}
+    if qt == "choice":
+        if isinstance(crit, list):
+            crit_map: Mapping[Any, Any] = dict.fromkeys(crit)
+        else:
+            crit_map = crit
+        orig_keys = [str(k) for k in crit_map.keys()]
+        opt_pairs = sorted((str(k), v) for k, v in crit_map.items())
+        return opt_pairs, {"sorted_keys": [k for k, _ in opt_pairs], "orig_keys": orig_keys}
+    if isinstance(crit, list):
+        opt_pairs = [(str(i), v) for i, v in enumerate(crit)]
+        legend = {str(i): v for i, v in enumerate(crit)}
+    else:
+        opt_pairs = [(str(k), v) for k, v in crit.items()]
+        legend = {str(k): v for k, v in crit.items()}
+    return opt_pairs, {"levels": [k for k, _ in opt_pairs], "legend": legend}
+
+
+_QT_TO_ID = {"choice": 0, "score": 1, "noul": 2}
+
+
+def _build_clef_lean_item(
+    tok: Any,
+    state_obj: Any,
+    qid: str,
+    qspec: Mapping[str, Any],
+    *,
+    source_index: int,
+    max_seq_len: int = 32768,
+    pad_token_id: int = 0,
+    sep_token_id: int | None = None,
+    bos_token_id: int | None = None,
+):
+    """Build a TokenizedTreeItem matching Clef lean-start encoding and sequence layout token-for-token."""
+    from testforge.modeling.sequence import build_prefix_tree_sequence
+    from testforge.training.train_from_scratch import TokenizedTreeItem
+
+    qt = str(qspec["type"])
+    opt_pairs, meta = _clef_question_options(qspec)
+    state_str = _clef_render(_clef_parsed_state(state_obj))
+    raw_s_ids = tok.encode(state_str, add_special_tokens=False)
+
+    instructions = qspec.get("instructions")
+    if instructions is None or instructions == "":
+        instructions = str(qid)
+    q_ids = tok.encode(_clef_render(instructions), add_special_tokens=False)
+
+    o_ids: list[list[int]] = []
+    for opt_id, desc in opt_pairs:
+        semantics: dict[str, Any] = {"option_id": opt_id}
+        if desc is not None:
+            semantics["description"] = desc
+        o_ids.append(tok.encode(_clef_render(semantics), add_special_tokens=False))
+
+    bos_ids = [int(bos_token_id)] if bos_token_id is not None else []
+    sep_unit = 1 if sep_token_id is not None else 0
+    qo_len = len(q_ids) + sum(len(o) for o in o_ids) + sep_unit * (1 + len(o_ids))
+    room = max_seq_len - len(bos_ids) - qo_len
+    if room < 0:
+        return None, meta
+
+    was_trunc = len(raw_s_ids) > room
+    s_ids = bos_ids + list(raw_s_ids[:room])
+    seq = build_prefix_tree_sequence(
+        state_ids=s_ids,
+        question_ids_list=[q_ids],
+        option_ids_nested=[o_ids],
+        max_seq_len=max_seq_len,
+        pad_token_id=pad_token_id,
+        pad_multiple=1,
+        bos_token_id=None,
+        sep_token_id=sep_token_id,
+        layout="state_first",
     )
+    k = len(o_ids)
+    item = TokenizedTreeItem(
+        seq=seq,
+        q_type=_QT_TO_ID[qt],
+        target_probs=[1.0 / k] * k,
+        state_truncated=was_trunc,
+        source_index=source_index,
+    )
+    return item, meta
 
 
 def _load_calibrator(model_dir: Path, cal_json: str = ""):
@@ -63,9 +149,6 @@ def _load_calibrator(model_dir: Path, cal_json: str = ""):
     if not any(abs(x) > 1e-9 for x in (*cal_a, *cal_b)):
         return None
     return LogCardinalityTemperatureCalibrator(a=cal_a, b=cal_b)
-
-
-_QT_TO_ID = {"choice": 0, "score": 1, "noul": 2}
 
 
 def _apply_calibrator_to_logits(row_logits: Any, q_type: str, calibrator: Any) -> Any:
@@ -89,7 +172,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
     from decision_index import runner
     from testforge.core.types import DecisionConfig
     from testforge.modeling.decision_model import TypedDecisionModel, _has_flash_attn, _has_flex_attn
-    from testforge.training.train_from_scratch import collate_tree_batch, pretokenize_examples
+    from testforge.training.train_from_scratch import collate_tree_batch
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model_dir = Path(args.model_dir).resolve()
@@ -179,48 +262,32 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
         if not pending_rows:
             return
         chunk_t0 = time.monotonic()
-        exs: list[dict[str, Any]] = []
-        q_metas: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+        valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]] = []
         row_expected_q: list[int] = [0] * len(pending_rows)
         row_seen_q: list[int] = [0] * len(pending_rows)
         row_answers: list[dict[str, Any]] = [{} for _ in pending_rows]
+        s_idx = 0
 
         for r_idx, row in enumerate(pending_rows):
-            ev = row["_evaluation"]
             state_obj = row["state"]
-            state_txt = state_obj if isinstance(state_obj, str) else json.dumps(state_obj, ensure_ascii=False)
             qs = row["questions"]
             row_expected_q[r_idx] = len(qs)
             for qid, qspec in qs.items():
-                qs_obj, meta = _qspec_to_spec(str(qid), qspec)
-                exs.append({
-                    "row_id": f"{ev['run_id']}::{qid}",
-                    "source_family": "eval",
-                    "source": "eval",
-                    "raw_state": state_obj,
-                    "state_text": state_txt,
-                    "question": qs_obj,
-                })
-                q_metas.append((r_idx, str(qid), qspec, meta))
-
-        items, _ = pretokenize_examples(
-            exs,
-            tok,
-            max_seq_len=32768,
-            pad_token_id=pad_id,
-            sep_token_id=sep_id,
-            bos_token_id=bos_id,
-            render_format="lean_start",
-            layout="state_first",
-        )
-        valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]] = []
-        for it in items:
-            s_idx = it.source_index
-            if s_idx is None:
-                continue
-            r_idx, qid, qspec, meta = q_metas[int(s_idx)]
-            valid_entries.append((int(s_idx), r_idx, qid, qspec, meta, it))
-            row_seen_q[r_idx] += 1
+                it, meta = _build_clef_lean_item(
+                    tok,
+                    state_obj,
+                    str(qid),
+                    qspec,
+                    source_index=s_idx,
+                    max_seq_len=32768,
+                    pad_token_id=pad_id,
+                    sep_token_id=sep_id,
+                    bos_token_id=bos_id,
+                )
+                if it is not None:
+                    valid_entries.append((s_idx, r_idx, str(qid), qspec, meta, it))
+                    row_seen_q[r_idx] += 1
+                s_idx += 1
 
         # Filter to only items belonging to complete rows (all questions untrunced/present).
         complete_rows = {i for i in range(len(pending_rows)) if row_seen_q[i] == row_expected_q[i] and row_expected_q[i] > 0}
@@ -251,16 +318,17 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
                     row_logits = _apply_calibrator_to_logits(logits[q_row, :k], str(qt), calibrator)
                     p = F.softmax(row_logits, dim=-1).tolist()
                     if qt == "choice":
-                        pmap = {opt: float(v) for opt, v in zip(meta["keys"], p)}
+                        pmap_sorted = {opt: float(v) for opt, v in zip(meta["sorted_keys"], p)}
+                        pmap = {k_orig: pmap_sorted[k_orig] for k_orig in meta["orig_keys"]}
                         row_answers[r_idx][qid] = {"type": "choice", "choice": max(pmap, key=pmap.get), "probabilities": pmap}
                     elif qt == "noul":
-                        row_answers[r_idx][qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[1])))}
+                        row_answers[r_idx][qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[0])))}
                     else:
                         legend = meta["legend"]
-                        pmap = {opt: float(v) for opt, v in zip(legend.keys(), p)}
+                        pmap = {lvl: float(v) for lvl, v in zip(meta["levels"], p)}
                         row_answers[r_idx][qid] = {
                             "type": "score",
-                            "score": sum((i + 1) * float(v) for i, v in enumerate(p)),
+                            "score": sum(i * float(v) for i, v in enumerate(p)),
                             "confidence": max(p),
                             "legend": legend,
                             "probabilities": pmap,
