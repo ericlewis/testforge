@@ -102,19 +102,56 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ok_cnt = 0
     unsup_cnt = 0
+    chunk_rows = max(1, int(args.eval_chunk_rows))
+    token_budget = max(1024, int(args.token_budget))
+    use_bf16 = bool(device.type == "cuda" and not args.no_bf16)
 
-    with rows_path.open("r", encoding="utf-8") as in_fh, out_path.open("w", encoding="utf-8") as out_fh, torch.no_grad():
-        for line in in_fh:
-            if not line.strip():
-                continue
-            row_t0 = time.monotonic()
-            row = json.loads(line)
+    def _pack_eval_batches(valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]]) -> list[list[Any]]:
+        # Sort short->long so similar-length rows pack into padded rectangles with near-zero waste.
+        valid_entries.sort(key=lambda e: int(e[5].seq.unpadded_len))
+        batches: list[list[Any]] = []
+        cur: list[Any] = []
+        cur_max_l = 0
+        for entry in valid_entries:
+            u_len = int(entry[5].seq.unpadded_len)
+            a_len = ((u_len + 63) // 64) * 64
+            if u_len > 8192:
+                cap = 1
+            elif u_len > 4096:
+                cap = min(4, args.eval_max_batch)
+            elif u_len > 2048:
+                cap = min(16, args.eval_max_batch)
+            else:
+                cap = args.eval_max_batch
+            cand_max = max(cur_max_l, a_len)
+            if cur and (cand_max * (len(cur) + 1) > token_budget or len(cur) >= cap or cap == 1):
+                batches.append(cur)
+                cur = [entry]
+                cur_max_l = a_len
+            else:
+                cur.append(entry)
+                cur_max_l = cand_max
+        if cur:
+            batches.append(cur)
+        return batches
+
+    def _flush_chunk(pending_rows: list[dict[str, Any]], out_fh) -> None:
+        nonlocal ok_cnt, unsup_cnt
+        if not pending_rows:
+            return
+        chunk_t0 = time.monotonic()
+        exs: list[dict[str, Any]] = []
+        q_metas: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+        row_expected_q: list[int] = [0] * len(pending_rows)
+        row_seen_q: list[int] = [0] * len(pending_rows)
+        row_answers: list[dict[str, Any]] = [{} for _ in pending_rows]
+
+        for r_idx, row in enumerate(pending_rows):
             ev = row["_evaluation"]
             state_obj = row["state"]
             state_txt = state_obj if isinstance(state_obj, str) else json.dumps(state_obj, ensure_ascii=False)
             qs = row["questions"]
-            exs = []
-            metas = []
+            row_expected_q[r_idx] = len(qs)
             for qid, qspec in qs.items():
                 qs_obj, meta = _qspec_to_spec(str(qid), qspec)
                 exs.append({
@@ -125,65 +162,97 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
                     "state_text": state_txt,
                     "question": qs_obj,
                 })
-                metas.append((str(qid), qspec, meta))
-            items, _ = pretokenize_examples(
-                exs,
-                tok,
-                max_seq_len=32768,
+                q_metas.append((r_idx, str(qid), qspec, meta))
+
+        items, _ = pretokenize_examples(
+            exs,
+            tok,
+            max_seq_len=32768,
+            pad_token_id=pad_id,
+            sep_token_id=sep_id,
+            bos_token_id=bos_id,
+            render_format="lean_start",
+            layout="state_first",
+        )
+        valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]] = []
+        for it in items:
+            s_idx = it.source_index
+            if s_idx is None:
+                continue
+            r_idx, qid, qspec, meta = q_metas[int(s_idx)]
+            valid_entries.append((int(s_idx), r_idx, qid, qspec, meta, it))
+            row_seen_q[r_idx] += 1
+
+        # Filter to only items belonging to complete rows (all questions untrunced/present).
+        complete_rows = {i for i in range(len(pending_rows)) if row_seen_q[i] == row_expected_q[i] and row_expected_q[i] > 0}
+        eval_entries = [e for e in valid_entries if e[1] in complete_rows]
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if use_bf16
+            else torch.amp.autocast("cpu", enabled=False)
+        )
+        for grp in _pack_eval_batches(eval_entries):
+            batch = collate_tree_batch(
+                [e[5] for e in grp],
+                local_window_radius=loc_rad,
                 pad_token_id=pad_id,
-                sep_token_id=sep_id,
-                bos_token_id=bos_id,
-                render_format="lean_start",
-                layout="state_first",
+                allow_state_to_single_q=False,
+                attention_mode="flat",
+                skip_dense_masks=True,
+                device=device,
             )
-            answers: dict[str, Any] = {}
-            if len(items) == len(exs):
-                mb = 1 if max(it.seq.unpadded_len for it in items) > args.long_solo_threshold else args.batch_size
-                for b0 in range(0, len(items), mb):
-                    sub_items = items[b0 : b0 + mb]
-                    sub_meta = metas[b0 : b0 + mb]
-                    batch = collate_tree_batch(
-                        sub_items,
-                        local_window_radius=loc_rad,
-                        pad_token_id=pad_id,
-                        allow_state_to_single_q=False,
-                        attention_mode="flat",
-                        skip_dense_masks=True,
-                        device=device,
-                    )
-                    logits = model.forward_tree_batch(batch).cpu().float()
-                    q_row = 0
-                    for (qid, qspec, meta), it in zip(sub_meta, sub_items):
-                        for tgt in it.resolved_targets:
-                            k = len(tgt)
-                            p = F.softmax(logits[q_row, :k], dim=-1).tolist()
-                            qt = qspec["type"]
-                            if qt == "choice":
-                                pmap = {opt: float(v) for opt, v in zip(meta["keys"], p)}
-                                answers[qid] = {"type": "choice", "choice": max(pmap, key=pmap.get), "probabilities": pmap}
-                            elif qt == "noul":
-                                answers[qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[1])))}
-                            else:
-                                legend = meta["legend"]
-                                pmap = {opt: float(v) for opt, v in zip(legend.keys(), p)}
-                                answers[qid] = {
-                                    "type": "score",
-                                    "score": sum((i + 1) * float(v) for i, v in enumerate(p)),
-                                    "confidence": max(p),
-                                    "legend": legend,
-                                    "probabilities": pmap,
-                                }
-                            q_row += 1
-                resp = {"model": str(model_dir), "answers": answers}
+            with amp_ctx:
+                logits = model.forward_tree_batch(batch)
+            logits = logits.cpu().float()
+            q_row = 0
+            for _s_idx, r_idx, qid, qspec, meta, it in grp:
+                for tgt in it.resolved_targets:
+                    k = len(tgt)
+                    p = F.softmax(logits[q_row, :k], dim=-1).tolist()
+                    qt = qspec["type"]
+                    if qt == "choice":
+                        pmap = {opt: float(v) for opt, v in zip(meta["keys"], p)}
+                        row_answers[r_idx][qid] = {"type": "choice", "choice": max(pmap, key=pmap.get), "probabilities": pmap}
+                    elif qt == "noul":
+                        row_answers[r_idx][qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[1])))}
+                    else:
+                        legend = meta["legend"]
+                        pmap = {opt: float(v) for opt, v in zip(legend.keys(), p)}
+                        row_answers[r_idx][qid] = {
+                            "type": "score",
+                            "score": sum((i + 1) * float(v) for i, v in enumerate(p)),
+                            "confidence": max(p),
+                            "legend": legend,
+                            "probabilities": pmap,
+                        }
+                    q_row += 1
+
+        avg_wall_ms = round(((time.monotonic() - chunk_t0) * 1000.0) / max(1, len(pending_rows)), 2)
+        for r_idx, row in enumerate(pending_rows):
+            ev = row["_evaluation"]
+            qs = row["questions"]
+            if r_idx in complete_rows and len(row_answers[r_idx]) == row_expected_q[r_idx]:
+                resp = {"model": str(model_dir), "answers": row_answers[r_idx]}
                 runner.validate(qs, resp)
-                wall_ms = round((time.monotonic() - row_t0) * 1000.0, 2)
-                rec = {**ev, "engine": engine_name, "status": "ok", "total_wall_ms": wall_ms, "http_wall_ms": wall_ms, "response": resp}
+                rec = {**ev, "engine": engine_name, "status": "ok", "total_wall_ms": avg_wall_ms, "http_wall_ms": avg_wall_ms, "response": resp}
                 ok_cnt += 1
             else:
-                wall_ms = round((time.monotonic() - row_t0) * 1000.0, 2)
-                rec = {**ev, "engine": engine_name, "status": "unsupported", "total_wall_ms": wall_ms, "http_wall_ms": wall_ms, "error": "truncated"}
+                rec = {**ev, "engine": engine_name, "status": "unsupported", "total_wall_ms": avg_wall_ms, "http_wall_ms": avg_wall_ms, "error": "truncated"}
                 unsup_cnt += 1
             out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    with rows_path.open("r", encoding="utf-8") as in_fh, out_path.open("w", encoding="utf-8") as out_fh, torch.no_grad():
+        buf: list[dict[str, Any]] = []
+        for line in in_fh:
+            if not line.strip():
+                continue
+            buf.append(json.loads(line))
+            if len(buf) >= chunk_rows:
+                _flush_chunk(buf, out_fh)
+                buf.clear()
+        if buf:
+            _flush_chunk(buf, out_fh)
+            buf.clear()
 
     print(f"SHARD_DONE ok={ok_cnt} unsupported={unsup_cnt} out={out_path}", flush=True)
 
@@ -265,6 +334,10 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             "--attn-implementation", str(args.attn_implementation),
             "--batch-size", str(args.batch_size),
             "--long-solo-threshold", str(args.long_solo_threshold),
+            "--token-budget", str(args.token_budget),
+            "--eval-chunk-rows", str(args.eval_chunk_rows),
+            "--eval-max-batch", str(args.eval_max_batch),
+            *(["--no-bf16"] if args.no_bf16 else []),
         ]
         log_f = shards_dir / f"gpu_{idx}.log"
         with log_f.open("w", encoding="utf-8") as lf:
@@ -339,6 +412,10 @@ def main() -> None:
     p.add_argument("--attn-implementation", default="sdpa", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--long-solo-threshold", type=int, default=4096)
+    p.add_argument("--token-budget", type=int, default=32768)
+    p.add_argument("--eval-chunk-rows", type=int, default=512)
+    p.add_argument("--eval-max-batch", type=int, default=64)
+    p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--shard-jsonl", default="")
     p.add_argument("--out-jsonl", default="")
     args = p.parse_args()

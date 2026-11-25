@@ -103,6 +103,82 @@ def _maybe_json(val: Any) -> Any:
     return val
 
 
+def build_bucketed_batches(
+    items: Sequence[Any],
+    batch_size: int,
+    *,
+    shuffle: bool = True,
+    seed: int = 42,
+    sync_seed: int | None = None,
+    max_tokens_per_batch: int = 0,
+    max_rows_per_batch: int = 0,
+    target_batches: int = 0,
+    pad_align: int = 64,
+) -> list[list[Any]]:
+    """
+    Groups length-sorted items into microbatches (optionally token-budgeted) and,
+    when `sync_seed` is provided, aligns batch token costs across DDP ranks by
+    sorting batches descending by padded token cost before applying a shared
+    permutation across ranks.
+    """
+    if not items:
+        return []
+    bs = max(1, int(batch_size))
+    idxs = list(range(len(items)))
+
+    def _pack_sorted(sorted_idxs: list[int]) -> list[list[Any]]:
+        if max_tokens_per_batch <= 0:
+            return [[items[i] for i in sorted_idxs[s : s + bs]] for s in range(0, len(sorted_idxs), bs)]
+        row_cap = max_rows_per_batch if max_rows_per_batch > 0 else max(bs * 4, bs)
+        packed: list[list[Any]] = []
+        cur: list[Any] = []
+        cur_max_a = 0
+        for idx in sorted_idxs:
+            it = items[idx]
+            u_len = int(it.seq.unpadded_len)
+            a_len = ((u_len + pad_align - 1) // pad_align) * pad_align
+            cand_max = max(cur_max_a, a_len)
+            if cur and (cand_max * (len(cur) + 1) > max_tokens_per_batch or len(cur) >= row_cap):
+                packed.append(cur)
+                cur = [it]
+                cur_max_a = a_len
+            else:
+                cur.append(it)
+                cur_max_a = cand_max
+        if cur:
+            packed.append(cur)
+        return packed
+
+    if shuffle:
+        rng = random.Random(seed)
+        rng.shuffle(idxs)
+        mega = max(bs * 128, 4096)
+        batches: list[list[Any]] = []
+        for s in range(0, len(idxs), mega):
+            chunk = idxs[s : s + mega]
+            chunk.sort(key=lambda i: int(items[i].seq.unpadded_len), reverse=True)
+            batches.extend(_pack_sorted(chunk))
+
+        if sync_seed is not None:
+            # Sort batches globally by padded token cost so rank quantiles match before shared shuffle.
+            batches.sort(
+                key=lambda b: (
+                    max(int(it.seq.unpadded_len) for it in b) * len(b),
+                    max(int(it.seq.unpadded_len) for it in b),
+                ),
+                reverse=True,
+            )
+            if 0 < target_batches < len(batches):
+                batches = [batches[(i * len(batches)) // target_batches] for i in range(target_batches)]
+            random.Random(sync_seed).shuffle(batches)
+        else:
+            rng.shuffle(batches)
+        return batches
+
+    idxs.sort(key=lambda i: int(items[i].seq.unpadded_len), reverse=True)
+    return _pack_sorted(idxs)
+
+
 def render_tern_state(raw_state: Any) -> str:
     """Renders structured Tern `state` JSON as recursive plain-text labeled field lines."""
     return render_state_field_lines(raw_state)
@@ -974,29 +1050,20 @@ if _HAS_TORCH:
         *,
         shuffle: bool = True,
         seed: int = 42,
+        sync_seed: int | None = None,
+        max_tokens_per_batch: int = 0,
+        max_rows_per_batch: int = 0,
     ) -> Iterator[list[TokenizedTreeItem]]:
-        idxs = list(range(len(items)))
-        if shuffle:
-            rng = random.Random(seed)
-            rng.shuffle(idxs)
-            # Mega-window sort reduces sequence padding waste while preserving global randomness
-            mega = batch_size * 32
-            ordered: list[int] = []
-            for s in range(0, len(idxs), mega):
-                chunk = idxs[s : s + mega]
-                chunk.sort(key=lambda i: items[i].seq.unpadded_len, reverse=True)
-                ordered.extend(chunk)
-            batches = [
-                [items[i] for i in ordered[s : s + batch_size]]
-                for s in range(0, len(ordered), batch_size)
-            ]
-            rng.shuffle(batches)
-            for b in batches:
-                yield b
-        else:
-            idxs.sort(key=lambda i: items[i].seq.unpadded_len, reverse=True)
-            for s in range(0, len(idxs), batch_size):
-                yield [items[i] for i in idxs[s : s + batch_size]]
+        for b in build_bucketed_batches(
+            items,
+            batch_size,
+            shuffle=shuffle,
+            seed=seed,
+            sync_seed=sync_seed,
+            max_tokens_per_batch=max_tokens_per_batch,
+            max_rows_per_batch=max_rows_per_batch,
+        ):
+            yield b
 
     @contextlib.contextmanager
     def _temporary_shadow(model: nn.Module, shadow: Mapping[str, torch.Tensor] | None):
@@ -1047,7 +1114,14 @@ if _HAS_TORCH:
             else bool(allow_state_to_single_q)
         )
         with _temporary_shadow(model, shadow):
-            for chunk in iter_bucketed_batches(items, batch_size, shuffle=False):
+            eval_mb = max(int(batch_size), 32)
+            for chunk in iter_bucketed_batches(
+                items,
+                eval_mb,
+                shuffle=False,
+                max_tokens_per_batch=32768,
+                max_rows_per_batch=max(eval_mb, 64),
+            ):
                 batch = collate_tree_batch(
                     chunk,
                     local_window_radius=loc_rad,
@@ -1477,12 +1551,23 @@ if _HAS_TORCH:
             fused=(device.type == "cuda"),
         )
 
+        max_tok_mb = int(getattr(args, "max_tokens_per_batch", 0) or 0)
         batch_iter_fn = iter_triplet_collocated_batches if group_triplets else iter_bucketed_batches
-        local_mb_per_epoch = (
-            sum(1 for _ in batch_iter_fn(train_items, args.batch_size, shuffle=True, seed=args.seed + rank))
-            if group_triplets
-            else math.ceil(len(train_items) / args.batch_size)
-        )
+        if group_triplets:
+            local_mb_per_epoch = sum(1 for _ in batch_iter_fn(train_items, args.batch_size, shuffle=True, seed=args.seed + rank))
+        elif max_tok_mb > 0:
+            local_mb_per_epoch = len(
+                build_bucketed_batches(
+                    train_items,
+                    args.batch_size,
+                    shuffle=True,
+                    seed=args.seed + rank,
+                    sync_seed=args.seed,
+                    max_tokens_per_batch=max_tok_mb,
+                )
+            )
+        else:
+            local_mb_per_epoch = math.ceil(len(train_items) / args.batch_size)
         if is_ddp:
             mb_t = torch.tensor([local_mb_per_epoch], dtype=torch.long, device=device)
             dist.all_reduce(mb_t, op=dist.ReduceOp.MIN)
@@ -1622,12 +1707,23 @@ if _HAS_TORCH:
             optimizer.zero_grad(set_to_none=True)
             accum_count = 0
 
-            raw_batches = list(
-                batch_iter_fn(
+            raw_batches = (
+                list(
+                    iter_triplet_collocated_batches(
+                        train_items,
+                        args.batch_size,
+                        shuffle=True,
+                        seed=args.seed + epoch * 997 + (rank if is_ddp else 0),
+                    )
+                )
+                if group_triplets
+                else build_bucketed_batches(
                     train_items,
                     args.batch_size,
                     shuffle=True,
                     seed=args.seed + epoch * 997 + (rank if is_ddp else 0),
+                    sync_seed=(None if is_ddp else args.seed + epoch * 997),
+                    max_tokens_per_batch=max_tok_mb,
                 )
             )
             if is_ddp:
@@ -1638,7 +1734,25 @@ if _HAS_TORCH:
                     raise RuntimeError(
                         f"Not enough microbatches ({len(raw_batches)}) on rank {rank} for DDP world_size={world_size}"
                     )
-                rank_batches = raw_batches[:usable_batches]
+                if group_triplets:
+                    rank_batches = raw_batches[:usable_batches]
+                else:
+                    # Sort globally by padded token cost, downsample uniformly to min rank count, then apply shared permutation so all ranks execute matched lengths per step.
+                    raw_batches.sort(
+                        key=lambda b: (
+                            max(int(it.seq.unpadded_len) for it in b) * len(b),
+                            max(int(it.seq.unpadded_len) for it in b),
+                        ),
+                        reverse=True,
+                    )
+                    if len(raw_batches) > usable_batches:
+                        rank_batches = [
+                            raw_batches[(i * len(raw_batches)) // usable_batches]
+                            for i in range(usable_batches)
+                        ]
+                    else:
+                        rank_batches = raw_batches
+                    random.Random(args.seed + epoch * 997).shuffle(rank_batches)
             else:
                 rank_batches = raw_batches
 
@@ -2032,6 +2146,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scalar-mix-stride", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--max-tokens-per-batch", type=int, default=0, help="Optional token budget per microbatch for dynamic length-packed batching")
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--frozen-warmup-steps", type=int, default=30)
