@@ -61,7 +61,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
 
     from decision_index import runner
     from testforge.core.types import DecisionConfig
-    from testforge.modeling.decision_model import TypedDecisionModel
+    from testforge.modeling.decision_model import TypedDecisionModel, _has_flash_attn, _has_flex_attn
     from testforge.training.train_from_scratch import collate_tree_batch, pretokenize_examples
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -84,9 +84,20 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
         max_seq_len=32768,
         pad_multiple=64,
     )
-    load_kw: dict[str, Any] = {"decision_config": cfg, "trust_remote_code": True, "local_files_only": True}
-    if args.attn_implementation != "auto":
-        load_kw["attn_implementation"] = args.attn_implementation
+    resolved_attn = args.attn_implementation
+    if resolved_attn == "auto":
+        if device.type == "cuda" and _has_flash_attn():
+            resolved_attn = "flash_attention_2"
+        elif device.type == "cuda" and _has_flex_attn():
+            resolved_attn = "flex_attention"
+        else:
+            resolved_attn = "sdpa"
+    load_kw: dict[str, Any] = {
+        "decision_config": cfg,
+        "trust_remote_code": True,
+        "local_files_only": True,
+        "attn_implementation": resolved_attn,
+    }
     model = TypedDecisionModel.from_hf_pretrained(str(model_dir), **load_kw).to(device)
     model.eval()
 
@@ -240,6 +251,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
                 rec = {**ev, "engine": engine_name, "status": "unsupported", "total_wall_ms": avg_wall_ms, "http_wall_ms": avg_wall_ms, "error": "truncated"}
                 unsup_cnt += 1
             out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        out_fh.flush()
 
     with rows_path.open("r", encoding="utf-8") as in_fh, out_path.open("w", encoding="utf-8") as out_fh, torch.no_grad():
         buf: list[dict[str, Any]] = []
@@ -414,7 +426,7 @@ def main() -> None:
     p.add_argument("--suite-dir", default="/dev/shm/suite-0.3")
     p.add_argument("--suite-dataset", default="ericlewis/decision-index-suite-0.3")
     p.add_argument("--gpus", type=int, default=8)
-    p.add_argument("--attn-implementation", default="sdpa", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
+    p.add_argument("--attn-implementation", default="auto", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--long-solo-threshold", type=int, default=4096)
     p.add_argument("--token-budget", type=int, default=32768)
