@@ -50,6 +50,33 @@ def _qspec_to_spec(qid: str, qspec: dict[str, Any]):
     )
 
 
+def _load_calibrator(model_dir: Path, cal_json: str = ""):
+    """Load optional LogCardinalityTemperatureCalibrator from --cal-json or model_dir/decision_config.json."""
+    from testforge.calibration.calibrator import LogCardinalityTemperatureCalibrator
+
+    cfg_path = Path(cal_json) if cal_json else (model_dir / "decision_config.json")
+    if not cfg_path.is_file():
+        return None
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cal_a = [float(x) for x in data.get("cal_a", [0.0, 0.0, 0.0])]
+    cal_b = [float(x) for x in data.get("cal_b", [0.0, 0.0, 0.0])]
+    if not any(abs(x) > 1e-9 for x in (*cal_a, *cal_b)):
+        return None
+    return LogCardinalityTemperatureCalibrator(a=cal_a, b=cal_b)
+
+
+_QT_TO_ID = {"choice": 0, "score": 1, "noul": 2}
+
+
+def _apply_calibrator_to_logits(row_logits: Any, q_type: str, calibrator: Any) -> Any:
+    """Scale 1D logit slice in-place-safe float tensor by 1 / T(q_type, K) when calibrated."""
+    if calibrator is None:
+        return row_logits
+    qt_id = _QT_TO_ID.get(q_type, 0)
+    temp = float(calibrator.temperature(qt_id, int(row_logits.shape[-1])))
+    return row_logits / temp
+
+
 def _run_shard_worker(args: argparse.Namespace) -> None:
     import torch
     import torch.nn.functional as F
@@ -66,6 +93,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model_dir = Path(args.model_dir).resolve()
+    calibrator = _load_calibrator(model_dir, getattr(args, "cal_json", ""))
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True, local_files_only=True)
     jh_cfg = json.loads((model_dir / "joint_head_config.json").read_text(encoding="utf-8"))
     cfg = DecisionConfig(
@@ -219,8 +247,9 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
             for _s_idx, r_idx, qid, qspec, meta, it in grp:
                 for tgt in it.resolved_targets:
                     k = len(tgt)
-                    p = F.softmax(logits[q_row, :k], dim=-1).tolist()
                     qt = qspec["type"]
+                    row_logits = _apply_calibrator_to_logits(logits[q_row, :k], str(qt), calibrator)
+                    p = F.softmax(row_logits, dim=-1).tolist()
                     if qt == "choice":
                         pmap = {opt: float(v) for opt, v in zip(meta["keys"], p)}
                         row_answers[r_idx][qid] = {"type": "choice", "choice": max(pmap, key=pmap.get), "probabilities": pmap}
@@ -354,6 +383,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             "--token-budget", str(args.token_budget),
             "--eval-chunk-rows", str(args.eval_chunk_rows),
             "--eval-max-batch", str(args.eval_max_batch),
+            *(["--cal-json", str(args.cal_json)] if args.cal_json else []),
             *(["--no-bf16"] if args.no_bf16 else []),
         ]
         log_f = shards_dir / f"gpu_{idx}.log"
@@ -433,6 +463,7 @@ def main() -> None:
     p.add_argument("--eval-chunk-rows", type=int, default=512)
     p.add_argument("--eval-max-batch", type=int, default=64)
     p.add_argument("--no-bf16", action="store_true")
+    p.add_argument("--cal-json", default="", help="Optional JSON file with {'cal_a': [...], 'cal_b': [...]} overriding model_dir/decision_config.json")
     p.add_argument("--shard-jsonl", default="")
     p.add_argument("--out-jsonl", default="")
     args = p.parse_args()
