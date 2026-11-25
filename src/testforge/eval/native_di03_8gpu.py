@@ -299,7 +299,11 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         rows = list(suite_obj.rows(apply_exclusions=False))
         sample_obj = suite_obj
 
+    raw_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    visible_gpus = [x.strip() for x in raw_cvd.split(",") if x.strip()] if raw_cvd else []
     ngpu = max(1, int(args.gpus))
+    if visible_gpus:
+        assert ngpu <= len(visible_gpus), f"--gpus={ngpu} exceeds CUDA_VISIBLE_DEVICES={raw_cvd}"
     shard_inputs = [shards_dir / f"in_{i}.jsonl" for i in range(ngpu)]
     shard_outputs = [shards_dir / f"out_{i}.jsonl" for i in range(ngpu)]
     fhs = [p.open("w", encoding="utf-8") for p in shard_inputs]
@@ -311,9 +315,10 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             f.close()
 
     def _launch(idx: int) -> tuple[int, int]:
+        gpu_id = visible_gpus[idx] if visible_gpus else str(idx)
         env = {
             **os.environ,
-            "CUDA_VISIBLE_DEVICES": str(idx),
+            "CUDA_VISIBLE_DEVICES": gpu_id,
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "TOKENIZERS_PARALLELISM": "false",
