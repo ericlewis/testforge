@@ -1,7 +1,7 @@
 {
-  "milestone": "step_one_general_model_win",
-  "step_one_passed": true,
-  "status": "PASSED",
+  "milestone": "step_one_herb_150m_vs_amber_150m",
+  "step_one_passed": false,
+  "status": "OPEN",
   "benchmark_edition": "Decision Index 0.3 Public",
   "comparator": {
     "name": "Amber 150M",
@@ -11,14 +11,42 @@
     "expected_eligible_requests": 140178
   },
   "candidate": {
-    "release_id": "tern-380m (v11_1_380m_anchor_5050_q1_o1)",
-    "score": 44.83,
-    "raw_score": 44.83,
-    "gap_to_comparator": 2.08,
+    "release_id": "herb-150m (z23a_asym_z22aenc_z18ahead_orders4; orders=1 main z30c=42.12)",
+    "score": 42.34,
+    "raw_score": 56.73,
+    "orders1_score": 42.12,
+    "gap_to_comparator": -0.41,
     "eligible_requests_scored": 140178,
     "unsupported_count": 0,
     "inference_error_count": 0,
     "coverage_rate": 1.0,
+    "area_scores": {
+      "knowledge": 14.24,
+      "language": 45.27,
+      "retrieval": 65.29,
+      "tools": 59.28,
+      "arts": 30.46
+    }
+  },
+  "digests": {
+    "receipt_sha256": "fb4ce36fe057381c1b3c05eac14e7e58e0659ea2a75da548a2a73daea927e498",
+    "orders1_main_receipt_sha256": "e66e56527278c29a00d68423f5c9285eb1874d857806aae7364d42e32603fed3",
+    "renderer_sha256": "4a41e205634a5a534a4f5653b17db0c657232a9c95235143d737ad2e02128425",
+    "suite_sha256": "b2b56d6fb636837ca469e689087bdbf373dda8de7638aa2da6793e6eda0792d5",
+    "scorer_sha256": "ae4b04253073122206335e5d20e62900a738f09d867d5aa14ad71b19ef60f852"
+  },
+  "informed_development_on_miss": true,
+  "reasons": [
+    "Step One remains OPEN: best complete Herb-150M receipt z23a_asym_z22aenc_z18ahead_orders4 (42.34) trails Amber 150M (42.75) by -0.41 (live orders=1 main z30c=42.12)."
+  ],
+  "separate_380m_milestone": {
+    "milestone": "separate_380m_public_suite_benchmark",
+    "note": "Archived 380M public-suite result only; does not satisfy the 150M Step One gate.",
+    "release_id": "herb-380m-legacy (v11_1_380m_anchor_5050_q1_o1)",
+    "score": 44.83,
+    "raw_score": 57.84,
+    "eligible_requests_scored": 140178,
+    "receipt_sha256": "f0778dbeca6ce1eac95de54b9ca5baab3ae4c97f3fdff7b0728f20a2f4084270",
     "area_scores": {
       "knowledge": 18.58,
       "language": 53.58,
@@ -26,59 +54,5 @@
       "tools": 56.27,
       "arts": 33.69
     }
-  },
-  "digests": {
-    "model_sha256": "v11_1_380m_anchor_5050_q1_o1_rtx6000",
-    "renderer_sha256": "lean_start_qpc1_o1",
-    "suite_sha256": "b2b56d6fb636837ca469e689087bdbf373dda8de7638aa2da6793e6eda0792d5",
-    "scorer_sha256": "official_di_0_3_scorer",
-    "predictions_sha256": "aa59dd2c4d88da2c68e3f06e674ded0fb49d3858743215ecf2663d4e4e76656a"
-  },
-  "informed_development_on_miss": false,
-  "reasons": [
-    "PASS: tern-380m (v11_1_380m_anchor_5050_q1_o1) (44.83) > Amber 150M (42.75) on full 140,178 suite."
-  ],
-  "frontier_150m": {
-    "milestone": "step_one_general_model_win",
-    "step_one_passed": false,
-    "status": "OPEN",
-    "benchmark_edition": "Decision Index 0.3 Public",
-    "comparator": {
-      "name": "Amber 150M",
-      "revision": "experiments/competitors_20261113/amber-hub.json",
-      "score": 42.75,
-      "published_precision": 2,
-      "expected_eligible_requests": 140178
-    },
-    "candidate": {
-      "release_id": "tern-150m (v14_soup_3way_eq_q1_o1)",
-      "score": 38.62,
-      "raw_score": 38.62,
-      "gap_to_comparator": -4.13,
-      "eligible_requests_scored": 140178,
-      "unsupported_count": 0,
-      "inference_error_count": 0,
-      "coverage_rate": 1.0,
-      "area_scores": {
-        "knowledge": 12.5,
-        "language": 46.06,
-        "retrieval": 55.04,
-        "tools": 52.54,
-        "arts": 28.58
-      }
-    },
-    "digests": {
-      "model_sha256": "7f66cac0e408e0eb44c30e231371991329cf5cc00767c40491425eff5a4e16ce",
-      "renderer_sha256": "lean_start_qpc1_o1",
-      "suite_sha256": "b2b56d6fb636837ca469e689087bdbf373dda8de7638aa2da6793e6eda0792d5",
-      "scorer_sha256": "official_di_0_3_scorer",
-      "predictions_sha256": "74c5c65d22c00d26f95f4752f4e6eb9c9f5cf29b4723307d848b5860fb00ff47"
-    },
-    "informed_development_on_miss": true,
-    "reasons": [
-      "Score 38.62 did not exceed comparator Amber 150M (42.75); gap=-4.13."
-    ]
-  },
-  "raw_index": 57.84,
-  "frontier_150m_raw_index": 53.61
+  }
 }

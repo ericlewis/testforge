@@ -20,7 +20,7 @@ from testforge.box.demo_seed import seed_section7_demo
 from testforge.box.workbench import WorkbenchApp, create_workbench_server
 
 _WORKFLOWS_DIR = Path(__file__).resolve().parents[1] / "workflows"
-V1, V2 = "tern-150m-v0.1", "tern-150m-v0.2"
+V1, V2 = "herb-150m-v0.1", "herb-150m-v0.2"
 
 
 def _incident(incident_id: str) -> IncidentRecord:

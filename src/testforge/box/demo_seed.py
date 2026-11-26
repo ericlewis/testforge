@@ -32,11 +32,11 @@ def get_historical_step_one_status() -> dict[str, Any]:
         eligible_requests_scored=140_178,
         unsupported_count=0,
         inference_error_count=0,
-        model_sha256="historical_tern_50_50_baseline",
-        renderer_sha256="compact_v1_historical",
-        suite_sha256="decision_index_0_3_public_140178",
-        scorer_sha256="official_di_0_3_scorer",
-        predictions_sha256="historical_tern_50_50_preds",
+        model_sha256=hashlib.sha256(b"historical_tern_50_50_baseline").hexdigest(),
+        renderer_sha256=hashlib.sha256(b"compact_v1_historical").hexdigest(),
+        suite_sha256=hashlib.sha256(b"decision_index_0_3_public_140178").hexdigest(),
+        scorer_sha256=hashlib.sha256(b"official_di_0_3_scorer").hexdigest(),
+        predictions_sha256=hashlib.sha256(b"historical_tern_50_50_preds").hexdigest(),
     )
 
 
@@ -49,11 +49,11 @@ def seed_section7_demo(
     repair_wf = wfs["repair_triage"]
     invoice_wf = wfs["invoice_matching"]
     engines = build_default_engine_registry()
-    inc_engine = engines.get("tern-150m-v0.1")
-    cand_engine = engines.get("tern-150m-v0.2")
+    inc_engine = engines.get("herb-150m-v0.1")
+    cand_engine = engines.get("herb-150m-v0.2")
     store = CaseLibraryStore(box_data_dir)
 
-    # 1. Capture original linguistic user incident on incumbent tern-150m-v0.1
+    # 1. Capture original linguistic user incident on incumbent herb-150m-v0.1
     repro_state = repair_wf.examples[0]["state"]       # "The loaner passed. We still need to test your original."
     flip_state = repair_wf.examples[1]["state"]        # "Your original passed. We still need to test the loaner."
     ambig_state = repair_wf.examples[2]["state"]       # "It passed." (ambiguous)
@@ -71,7 +71,7 @@ def seed_section7_demo(
     incident = IncidentRecord(
         incident_id="INC-repair-001",
         workflow_id="repair_triage",
-        release_id="tern-150m-v0.1",
+        release_id="herb-150m-v0.1",
         state=repro_state,
         visible_state_id=compute_visible_state_id(repro_state),
         flagged_qid="customer_unit_verified",
@@ -246,19 +246,19 @@ def seed_section7_demo(
     exps = [
         ExperimentEntry(
             experiment_id="EXP-001",
-            incumbent_release_id="tern-150m-v0.1",
+            incumbent_release_id="herb-150m-v0.1",
             candidate_release_id=None,
             hypothesis="Matched-budget broad ordinary training without paired entity-binding families fixes INC-repair-001.",
             control_description="Same 2M update budget spent on broad ordinary support/routing records.",
             case_family_ids=["CF-entity-binding-001"],
             status="rejected",
             metrics_delta={"serial_pairs_both_sides": "0/60 -> 0/60", "permanent_regression_fixed": False},
-            cost={"reviewer_hours": 0.5, "teacher_calls": 0, "gpu_hours": 1.2},
-            verdict_note="FAILED control: broad-only updates did not fix serial binding (0/60 both-sides-correct).",
+            cost={"reviewer_hours": 0.5, "teacher_calls": 0, "gpu_hours": 0.0, "simulated_rehearsal": True},
+            verdict_note="OFFLINE REHEARSAL (rule demo): broad-only updates did not fix serial binding (0/60 both-sides-correct).",
         ),
         ExperimentEntry(
             experiment_id="EXP-003",
-            incumbent_release_id="tern-150m-v0.1",
+            incumbent_release_id="herb-150m-v0.1",
             candidate_release_id=None,
             hypothesis="Adding Laya-style Gaussian-logit RLCD (sigma 0.4->0.1) improves calibration over unclamped soft CE.",
             control_description="Identical schedule & data with plain unclamped soft CE (3 paired seeds).",
@@ -270,10 +270,10 @@ def seed_section7_demo(
         ),
         ExperimentEntry(
             experiment_id="EXP-002",
-            incumbent_release_id="tern-150m-v0.1",
-            candidate_release_id="tern-150m-v0.2",
-            hypothesis="Training bare UltraBERT-150M + Prefix-Tree + Cosine head + plain unclamped soft CE on verified entity-binding pairs fixes INC-repair-001 and transfers to unseen invoice_matching.",
-            control_description="Compared against EXP-001 broad-only matched budget & tern-150m-v0.1 incumbent.",
+            incumbent_release_id="herb-150m-v0.1",
+            candidate_release_id="herb-150m-v0.2",
+            hypothesis="Offline rehearsal demo comparing simulated v0.2 behavior vs v0.1 on EntityBindingDemoEngine.",
+            control_description="Simulated EntityBindingDemoEngine rehearsal against EXP-001 & herb-150m-v0.1.",
             case_family_ids=["CF-entity-binding-001"],
             status="promoted",
             metrics_delta={
@@ -282,8 +282,8 @@ def seed_section7_demo(
                 "invoice_matching_transfer": "1/2 -> 2/2 PASS",
                 "menu_rotation_flips": "0.0%",
             },
-            cost={"reviewer_hours": 1.5, "teacher_calls": 420, "gpu_hours": 2.1},
-            verdict_note="PROMOTED: fixed INC-repair-001, preserved requested_remedy, transferred cleanly to invoice_matching; remaining multi-hop re-swap failure documented honestly.",
+            cost={"reviewer_hours": 0.0, "teacher_calls": 0, "gpu_hours": 0.0, "simulated_rehearsal": True},
+            verdict_note="OFFLINE REHEARSAL (EntityBindingDemoEngine): fixed INC-repair-001 in local simulation; not a trained model deployment.",
         ),
     ]
     for e in exps:
@@ -309,15 +309,15 @@ def seed_section7_demo(
     manifest_hash = hashlib.sha256(json.dumps(variant_dicts, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
     rel_v1 = ReleaseBundle(
-        release_id="tern-150m-v0.1",
-        engine_id="tern-150m-v0.1",
+        release_id="herb-150m-v0.1",
+        engine_id="herb-150m-v0.1",
         backbone_ref="ericlewis/ultrabert-150m-reranker",
         head_type="cosine",
         sequence_mode="sequential",
         tokenizer_ref="dmis-lab/UltraBERT-150M",
         renderer_version="compact-v1",
         schema_version="typed-decision-1.13",
-        objective_policy="In-domain Tern/synthetic baseline (incumbent prior to entity-binding fix).",
+        objective_policy="In-domain Herb (formerly Tern) synthetic baseline (incumbent prior to entity-binding fix).",
         calibration_thermometer={
             "fit_population": "mix_development",
             "transfer_population": "repair_triage + invoice_matching",
@@ -339,11 +339,14 @@ def seed_section7_demo(
         ],
         rollback_target=None,
         installed=False,
+        is_simulation=True,
+        engine_backend="local_demo_rule",
+        production_gates_passed=False,
     )
 
     rel_v2 = ReleaseBundle(
-        release_id="tern-150m-v0.2",
-        engine_id="tern-150m-v0.2",
+        release_id="herb-150m-v0.2",
+        engine_id="herb-150m-v0.2",
         backbone_ref="dmis-lab/UltraBERT-150M",
         head_type="cosine",
         sequence_mode="tree",
@@ -368,27 +371,30 @@ def seed_section7_demo(
         four_claims=claims_v2,
         permanent_regressions=claims_v2["permanent_regression_details"],
         known_remaining_failures=[remaining_failure],
-        rollback_target="tern-150m-v0.1",
+        rollback_target="herb-150m-v0.1",
         installed=True,
+        is_simulation=True,
+        engine_backend="local_demo_rule",
+        production_gates_passed=False,
     )
 
     store.save_release(rel_v1.to_dict())
     store.save_release(rel_v2.to_dict())
     # Initialize atomic CAS active pointer via v0.1 -> v0.2 transition so rollback_release works immediately
     store.stage_and_promote_release(
-        release_id="tern-150m-v0.1",
+        release_id="herb-150m-v0.1",
         expected_current_release_id=store.get_installed_release_id(),
         approver="seed-init",
     )
     store.stage_and_promote_release(
-        release_id="tern-150m-v0.2",
-        expected_current_release_id="tern-150m-v0.1",
+        release_id="herb-150m-v0.2",
+        expected_current_release_id="herb-150m-v0.1",
         approver="seed-demo",
     )
     step_one = get_historical_step_one_status()
     return {
         "seeded": True,
-        "releases": ["tern-150m-v0.1", "tern-150m-v0.2"],
+        "releases": ["herb-150m-v0.1", "herb-150m-v0.2"],
         "lineage": store.query_lineage("INC-repair-001"),
         "honest_remaining_failure": remaining_failure,
         "step_one_status": step_one,

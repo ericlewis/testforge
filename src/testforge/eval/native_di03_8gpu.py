@@ -98,12 +98,28 @@ def _finalize_choice_answer(orig_keys: list[str], prob_runs: list[dict[str, floa
     return {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs}
 
 
-def _build_clef_lean_item(
-    tok: Any,
-    state_obj: Any,
-    qid: str,
-    qspec: Mapping[str, Any],
+def _tokenize_clef_question(tok: Any, qid: str, qspec: Mapping[str, Any]) -> tuple[list[int], list[list[int]], dict[str, Any]]:
+    opt_pairs, meta = _clef_question_options(qspec)
+    instructions = qspec.get("instructions")
+    if instructions is None or instructions == "":
+        instructions = str(qid)
+    q_ids = tok.encode(_clef_render(instructions), add_special_tokens=False)
+    o_ids: list[list[int]] = []
+    for opt_id, desc in opt_pairs:
+        semantics: dict[str, Any] = {"option_id": opt_id}
+        if desc is not None:
+            semantics["description"] = desc
+        o_ids.append(tok.encode(_clef_render(semantics), add_special_tokens=False))
+    return q_ids, o_ids, meta
+
+
+def _build_clef_lean_item_from_ids(
+    raw_s_ids: list[int],
+    q_ids: list[int],
+    o_ids: list[list[int]],
+    meta: dict[str, Any],
     *,
+    qt: str,
     source_index: int,
     max_seq_len: int = 32768,
     pad_token_id: int = 0,
@@ -111,29 +127,12 @@ def _build_clef_lean_item(
     bos_token_id: int | None = None,
     choice_perm: list[int] | None = None,
 ):
-    """Build a TokenizedTreeItem matching Clef lean-start encoding and sequence layout token-for-token."""
     from testforge.modeling.sequence import build_prefix_tree_sequence
     from testforge.training.train_from_scratch import TokenizedTreeItem
 
-    qt = str(qspec["type"])
-    opt_pairs, meta = _clef_question_options(qspec)
     if qt == "choice" and choice_perm is not None:
-        opt_pairs = [opt_pairs[j] for j in choice_perm]
-        meta = {**meta, "sorted_keys": [k for k, _ in opt_pairs]}
-    state_str = _clef_render(_clef_parsed_state(state_obj))
-    raw_s_ids = tok.encode(state_str, add_special_tokens=False)
-
-    instructions = qspec.get("instructions")
-    if instructions is None or instructions == "":
-        instructions = str(qid)
-    q_ids = tok.encode(_clef_render(instructions), add_special_tokens=False)
-
-    o_ids: list[list[int]] = []
-    for opt_id, desc in opt_pairs:
-        semantics: dict[str, Any] = {"option_id": opt_id}
-        if desc is not None:
-            semantics["description"] = desc
-        o_ids.append(tok.encode(_clef_render(semantics), add_special_tokens=False))
+        o_ids = [o_ids[j] for j in choice_perm]
+        meta = {**meta, "sorted_keys": [meta["sorted_keys"][j] for j in choice_perm]}
 
     bos_ids = [int(bos_token_id)] if bos_token_id is not None else []
     sep_unit = 1 if sep_token_id is not None else 0
@@ -164,6 +163,38 @@ def _build_clef_lean_item(
         source_index=source_index,
     )
     return item, meta
+
+
+def _build_clef_lean_item(
+    tok: Any,
+    state_obj: Any,
+    qid: str,
+    qspec: Mapping[str, Any],
+    *,
+    source_index: int,
+    max_seq_len: int = 32768,
+    pad_token_id: int = 0,
+    sep_token_id: int | None = None,
+    bos_token_id: int | None = None,
+    choice_perm: list[int] | None = None,
+):
+    """Build a TokenizedTreeItem matching Clef lean-start encoding and sequence layout token-for-token."""
+    qt = str(qspec["type"])
+    raw_s_ids = tok.encode(_clef_render(_clef_parsed_state(state_obj)), add_special_tokens=False)
+    q_ids, o_ids, meta = _tokenize_clef_question(tok, qid, qspec)
+    return _build_clef_lean_item_from_ids(
+        raw_s_ids,
+        q_ids,
+        o_ids,
+        meta,
+        qt=qt,
+        source_index=source_index,
+        max_seq_len=max_seq_len,
+        pad_token_id=pad_token_id,
+        sep_token_id=sep_token_id,
+        bos_token_id=bos_token_id,
+        choice_perm=choice_perm,
+    )
 
 
 def _load_calibrator(model_dir: Path, cal_json: str = ""):
@@ -257,6 +288,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
     chunk_rows = max(1, int(args.eval_chunk_rows))
     token_budget = max(1024, int(args.token_budget))
     eval_orders = max(1, min(4, int(getattr(args, "orders", 1))))
+    orders_margin = max(0.0, float(getattr(args, "orders_margin", 0.0)))
     use_bf16 = bool(device.type == "cuda" and not args.no_bf16)
 
     def _pack_eval_batches(valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]]) -> list[list[Any]]:
@@ -294,49 +326,65 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
             return
         chunk_t0 = time.monotonic()
         valid_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]] = []
+        row_expected_qs: list[int] = [len(r["questions"]) for r in pending_rows]
         row_expected_passes: list[int] = [0] * len(pending_rows)
         row_seen_passes: list[int] = [0] * len(pending_rows)
-        row_expected_qs: list[int] = [len(r["questions"]) for r in pending_rows]
         row_answers: list[dict[str, Any]] = [{} for _ in pending_rows]
         choice_accum: list[dict[str, list[dict[str, float]]]] = [{} for _ in pending_rows]
         choice_orig_keys: list[dict[str, list[str]]] = [{} for _ in pending_rows]
+        deferred_q_cache: dict[tuple[int, str], tuple[list[int], list[int], list[list[int]], dict[str, Any], list[list[int]]]] = {}
         s_idx = 0
+        adaptive = eval_orders >= 2 and orders_margin > 0.0
 
         for r_idx, row in enumerate(pending_rows):
             state_obj = row["state"]
+            raw_s_ids = tok.encode(_clef_render(_clef_parsed_state(state_obj)), add_special_tokens=False)
             qs = row["questions"]
             for qid, qspec in qs.items():
                 sqid = str(qid)
-                if eval_orders >= 2 and qspec["type"] == "choice":
-                    opt_pairs, base_meta = _clef_question_options(qspec)
+                qt = str(qspec["type"])
+                q_ids, o_ids, base_meta = _tokenize_clef_question(tok, sqid, qspec)
+                if eval_orders >= 2 and qt == "choice":
+                    choice_orig_keys[r_idx][sqid] = base_meta["orig_keys"]
                     perms: list[list[int] | None] = (
-                        _option_orders(len(opt_pairs), eval_orders)
-                        if len(opt_pairs) >= 2
+                        _option_orders(len(o_ids), eval_orders)
+                        if len(o_ids) >= 2
                         else [None]
                     )
-                    choice_orig_keys[r_idx][sqid] = base_meta["orig_keys"]
                 else:
                     perms = [None]
-                row_expected_passes[r_idx] += len(perms)
-                for perm in perms:
-                    it, meta = _build_clef_lean_item(
-                        tok,
-                        state_obj,
-                        sqid,
-                        qspec,
-                        source_index=s_idx,
-                        max_seq_len=32768,
-                        pad_token_id=pad_id,
-                        sep_token_id=sep_id,
-                        bos_token_id=bos_id,
-                        choice_perm=perm,
+                if adaptive:
+                    row_expected_passes[r_idx] += 1
+                    it0, meta0 = _build_clef_lean_item_from_ids(
+                        raw_s_ids, q_ids, o_ids, base_meta,
+                        qt=qt, source_index=s_idx, max_seq_len=32768,
+                        pad_token_id=pad_id, sep_token_id=sep_id, bos_token_id=bos_id,
+                        choice_perm=perms[0],
                     )
-                    if it is not None:
-                        if qspec["type"] == "choice" and sqid not in choice_orig_keys[r_idx]:
-                            choice_orig_keys[r_idx][sqid] = meta["orig_keys"]
-                        valid_entries.append((s_idx, r_idx, sqid, qspec, meta, it))
+                    if it0 is not None:
+                        if qt == "choice" and sqid not in choice_orig_keys[r_idx]:
+                            choice_orig_keys[r_idx][sqid] = meta0["orig_keys"]
+                        valid_entries.append((s_idx, r_idx, sqid, qspec, meta0, it0))
                         row_seen_passes[r_idx] += 1
+                        extra_perms = [p for p in perms[1:] if p is not None]
+                        if qt == "choice" and extra_perms:
+                            deferred_q_cache[(r_idx, sqid)] = (raw_s_ids, q_ids, o_ids, base_meta, extra_perms)
                     s_idx += 1
+                else:
+                    row_expected_passes[r_idx] += len(perms)
+                    for perm in perms:
+                        it, meta = _build_clef_lean_item_from_ids(
+                            raw_s_ids, q_ids, o_ids, base_meta,
+                            qt=qt, source_index=s_idx, max_seq_len=32768,
+                            pad_token_id=pad_id, sep_token_id=sep_id, bos_token_id=bos_id,
+                            choice_perm=perm,
+                        )
+                        if it is not None:
+                            if qt == "choice" and sqid not in choice_orig_keys[r_idx]:
+                                choice_orig_keys[r_idx][sqid] = meta["orig_keys"]
+                            valid_entries.append((s_idx, r_idx, sqid, qspec, meta, it))
+                            row_seen_passes[r_idx] += 1
+                        s_idx += 1
 
         # Filter to only items belonging to complete rows (all passes untrunced/present).
         complete_rows = {i for i in range(len(pending_rows)) if row_seen_passes[i] == row_expected_passes[i] and row_expected_passes[i] > 0}
@@ -346,42 +394,69 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
             if use_bf16
             else torch.amp.autocast("cpu", enabled=False)
         )
-        for grp in _pack_eval_batches(eval_entries):
-            batch = collate_tree_batch(
-                [e[5] for e in grp],
-                local_window_radius=loc_rad,
-                pad_token_id=pad_id,
-                allow_state_to_single_q=False,
-                attention_mode="flat",
-                skip_dense_masks=True,
-                device=device,
-            )
-            with amp_ctx:
-                logits = model.forward_tree_batch(batch)
-            logits = logits.cpu().float()
-            q_row = 0
-            for _s_idx, r_idx, qid, qspec, meta, it in grp:
-                for tgt in it.resolved_targets:
-                    k = len(tgt)
-                    qt = qspec["type"]
-                    row_logits = _apply_calibrator_to_logits(logits[q_row, :k], str(qt), calibrator)
-                    p = F.softmax(row_logits, dim=-1).tolist()
-                    if qt == "choice":
-                        pmap_sorted = {opt: float(v) for opt, v in zip(meta["sorted_keys"], p)}
-                        choice_accum[r_idx].setdefault(qid, []).append(pmap_sorted)
-                    elif qt == "noul":
-                        row_answers[r_idx][qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[0])))}
-                    else:
-                        legend = meta["legend"]
-                        pmap = {lvl: float(v) for lvl, v in zip(meta["levels"], p)}
-                        row_answers[r_idx][qid] = {
-                            "type": "score",
-                            "score": sum(i * float(v) for i, v in enumerate(p)),
-                            "confidence": max(p),
-                            "legend": legend,
-                            "probabilities": pmap,
-                        }
-                    q_row += 1
+
+        def _score_batches(entries_list: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]], check_margin: bool) -> list[tuple[int, str]]:
+            uncertain: list[tuple[int, str]] = []
+            for grp in _pack_eval_batches(entries_list):
+                batch = collate_tree_batch(
+                    [e[5] for e in grp],
+                    local_window_radius=loc_rad,
+                    pad_token_id=pad_id,
+                    allow_state_to_single_q=False,
+                    attention_mode="flat",
+                    skip_dense_masks=True,
+                    device=device,
+                )
+                with amp_ctx:
+                    logits = model.forward_tree_batch(batch)
+                logits = logits.cpu().float()
+                q_row = 0
+                for _s_idx, r_idx, qid, qspec, meta, it in grp:
+                    for tgt in it.resolved_targets:
+                        k = len(tgt)
+                        qt = qspec["type"]
+                        row_logits = _apply_calibrator_to_logits(logits[q_row, :k], str(qt), calibrator)
+                        p = F.softmax(row_logits, dim=-1).tolist()
+                        if qt == "choice":
+                            pmap_sorted = {opt: float(v) for opt, v in zip(meta["sorted_keys"], p)}
+                            choice_accum[r_idx].setdefault(qid, []).append(pmap_sorted)
+                            if check_margin and k >= 2 and (r_idx, qid) in deferred_q_cache:
+                                top2 = torch.topk(row_logits, 2).values
+                                if float(top2[0] - top2[1]) < orders_margin:
+                                    uncertain.append((r_idx, qid))
+                        elif qt == "noul":
+                            row_answers[r_idx][qid] = {"type": "noul", "noul": min(1.0, max(0.0, float(p[0])))}
+                        else:
+                            legend = meta["legend"]
+                            pmap = {lvl: float(v) for lvl, v in zip(meta["levels"], p)}
+                            row_answers[r_idx][qid] = {
+                                "type": "score",
+                                "score": sum(i * float(v) for i, v in enumerate(p)),
+                                "confidence": max(p),
+                                "legend": legend,
+                                "probabilities": pmap,
+                            }
+                        q_row += 1
+            return uncertain
+
+        uncertain_pairs = _score_batches(eval_entries, check_margin=adaptive)
+        if uncertain_pairs:
+            extra_entries: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]] = []
+            for r_idx, sqid in uncertain_pairs:
+                raw_s_ids, q_ids, o_ids, base_meta, extra_perms = deferred_q_cache[(r_idx, sqid)]
+                qspec = pending_rows[r_idx]["questions"][sqid]
+                for perm in extra_perms:
+                    it, meta = _build_clef_lean_item_from_ids(
+                        raw_s_ids, q_ids, o_ids, base_meta,
+                        qt="choice", source_index=s_idx, max_seq_len=32768,
+                        pad_token_id=pad_id, sep_token_id=sep_id, bos_token_id=bos_id,
+                        choice_perm=perm,
+                    )
+                    if it is not None:
+                        extra_entries.append((s_idx, r_idx, sqid, qspec, meta, it))
+                    s_idx += 1
+            if extra_entries:
+                _score_batches(extra_entries, check_margin=False)
 
         for r_idx in complete_rows:
             for qid, prob_runs in choice_accum[r_idx].items():
@@ -504,6 +579,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             "--eval-chunk-rows", str(args.eval_chunk_rows),
             "--eval-max-batch", str(args.eval_max_batch),
             "--orders", str(args.orders),
+            *(["--orders-margin", str(args.orders_margin)] if getattr(args, "orders_margin", 0.0) > 0.0 else []),
             *(["--cal-json", str(args.cal_json)] if args.cal_json else []),
             *(["--no-bf16"] if args.no_bf16 else []),
         ]
@@ -585,6 +661,7 @@ def main() -> None:
     p.add_argument("--eval-max-batch", type=int, default=64)
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--orders", type=int, default=1, choices=[1, 2, 3, 4], help="Option-order averaging passes (1-4) for choice questions")
+    p.add_argument("--orders-margin", type=float, default=0.0, help="Confidence-gated multi-order threshold: only re-score extra orders when pass-0 top1-top2 logit margin < threshold (0 = always run all passes)")
     p.add_argument("--cal-json", default="", help="Optional JSON file with {'cal_a': [...], 'cal_b': [...]} overriding model_dir/decision_config.json")
     p.add_argument("--shard-jsonl", default="")
     p.add_argument("--out-jsonl", default="")

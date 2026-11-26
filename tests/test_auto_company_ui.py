@@ -41,8 +41,8 @@ def _http_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
 class TestAutonomousCompanyUI(unittest.TestCase):
     def test_auto_diagnose_7_probes_and_rival1_detection(self) -> None:
         repair_wf = load_workflow_dir(_WORKFLOWS_DIR / "repair_triage")
-        v1 = EntityBindingDemoEngine("tern-150m-v0.1", mode="incumbent_v0_1")
-        v2 = EntityBindingDemoEngine("tern-150m-v0.2", mode="candidate_v0_2")
+        v1 = EntityBindingDemoEngine("herb-150m-v0.1", mode="incumbent_v0_1")
+        v2 = EntityBindingDemoEngine("herb-150m-v0.2", mode="candidate_v0_2")
 
         # 1. Incumbent v0.1 exhibits positional menu-rotation drift and capability gap on linguistic trap
         d1 = auto_diagnose_state(
@@ -87,15 +87,15 @@ class TestAutonomousCompanyUI(unittest.TestCase):
             cmp_match = app.compare_releases(
                 res["workflow"]["workflow_id"],
                 res["workflow"]["examples"][1]["state"],
-                "tern-150m-v0.1",
-                "tern-150m-v0.2",
+                "herb-150m-v0.1",
+                "herb-150m-v0.2",
             )
             self.assertEqual(cmp_match["release_b"]["outcome"]["action"], "propose_auto_clear")
             cmp_mismatch = app.compare_releases(
                 res["workflow"]["workflow_id"],
                 res["workflow"]["examples"][2]["state"],
-                "tern-150m-v0.1",
-                "tern-150m-v0.2",
+                "herb-150m-v0.1",
+                "herb-150m-v0.2",
             )
             self.assertEqual(cmp_mismatch["release_b"]["outcome"]["action"], "propose_hold_mismatch")
 
@@ -131,19 +131,20 @@ class TestAutonomousCompanyUI(unittest.TestCase):
                 st_code, html = _http_get(f"{base}/")
                 self.assertEqual(st_code, 200)
                 self.assertIn("TestForge — TypeSafe-in-a-Box Decision Lab", html)
-                self.assertIn("flywheel-track", html)
-                self.assertIn(">Loop<", html)
+                self.assertIn("flywheel-svg", html)
+                self.assertIn("sub-rtx", html)
+                self.assertIn("HERB-150M", html)
 
                 _, comp_raw = _http_get(f"{base}/api/company")
                 comp0 = json.loads(comp_raw)
-                self.assertEqual(comp0["installed_release_id"], "tern-150m-v0.2")
+                self.assertEqual(comp0["installed_release_id"], "herb-150m-v0.2")
                 self.assertEqual(len(comp0["autopilot"]["stages"]), 6)
                 self.assertTrue(comp0["sealed_eval_latest"]["integrity_verified"])
 
                 # Run complete 6-stage autonomous remediation turn via REST
                 turn_res = _http_post(f"{base}/api/autopilot/run-turn", {})
                 self.assertEqual(len(turn_res["executed_stages"]), 6)
-                self.assertEqual(turn_res["installed_release_id"], "tern-150m-v0.3")
+                self.assertEqual(turn_res["installed_release_id"], "herb-150m-v0.3")
 
                 # Verify sealed predictions + integrity
                 se_dir = bd / "autopilot" / "sealed_eval"
@@ -158,7 +159,7 @@ class TestAutonomousCompanyUI(unittest.TestCase):
                 self.assertGreater(turn_res["sealed_eval"]["behavior_receipt"]["paired_vs_comparator"]["delta"], 0.0)
 
                 # Verify v0.3 solves RMA-20991-MULTIHOP & superseded PO transfer while preserving CF-entity-binding-001
-                v3 = app.engines.get("tern-150m-v0.3")
+                v3 = app.engines.get("herb-150m-v0.3")
                 repair_wf = app.workflows["repair_triage"]
                 inv_wf = app.workflows["invoice_matching"]
                 self.assertEqual(
@@ -209,7 +210,7 @@ class TestAutonomousCompanyUI(unittest.TestCase):
                     f"{base}/api/auto-diagnose",
                     {
                         "workflow_id": "repair_triage",
-                        "release_id": "tern-150m-v0.3",
+                        "release_id": "herb-150m-v0.3",
                         "state": repair_wf.examples[0]["state"],
                     },
                 )
@@ -219,7 +220,7 @@ class TestAutonomousCompanyUI(unittest.TestCase):
                     f"{base}/api/autopilot/remediate",
                     {
                         "workflow_id": "repair_triage",
-                        "release_id": "tern-150m-v0.2",
+                        "release_id": "herb-150m-v0.2",
                         "state": repair_wf.examples[5]["state"],
                         "expected_action": "propose_verification_present",
                         "disposition": "auto",
@@ -230,12 +231,12 @@ class TestAutonomousCompanyUI(unittest.TestCase):
 
                 rev = _http_post(f"{base}/api/revoke", {"incident_id": "INC-auto-reswap-002", "reason": "test_revoke"})
                 self.assertEqual(rev["permission_scope"], "revoked")
-                self.assertIn("tern-150m-v0.3", rev["affected_releases_flagged_for_review"])
+                self.assertIn("herb-150m-v0.3", rev["affected_releases_flagged_for_review"])
 
-                # Verify autopilot reset restores tern-150m-v0.2 cleanly without harming EXP-001..003 or flywheel_ledger
+                # Verify autopilot reset restores herb-150m-v0.2 cleanly without harming EXP-001..003 or flywheel_ledger
                 rst = _http_post(f"{base}/api/autopilot/reset", {"replay": False})
-                self.assertEqual(rst["installed_release_id"], "tern-150m-v0.2")
-                self.assertEqual(app.store.get_installed_release_id(), "tern-150m-v0.2")
+                self.assertEqual(rst["installed_release_id"], "herb-150m-v0.2")
+                self.assertEqual(app.store.get_installed_release_id(), "herb-150m-v0.2")
                 remaining_exps = {e["experiment_id"] for e in app.store.list_experiments()}
                 self.assertTrue({"EXP-001", "EXP-002", "EXP-003"}.issubset(remaining_exps))
                 self.assertNotIn("EXP-auto-005", remaining_exps)

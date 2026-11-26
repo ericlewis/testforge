@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -369,6 +370,60 @@ def verify_release_scorecard_integrity(
     return len(errors) == 0, errors
 
 
+class PromotionGateError(RuntimeError):
+    """Raised when a release candidate fails required non-simulation, Behavior, or Use gates."""
+
+
+def check_promotion_gates(
+    scorecard: Mapping[str, Any],
+    *,
+    is_simulation: bool = False,
+    enforce: bool = True,
+) -> dict[str, Any]:
+    """
+    Enforces the three production promotion requirements from SPEC.md:
+      1. Candidate must not be an offline rule-based / demo simulation (`is_simulation=False`).
+      2. Paired Behavior gate (`+5 pp` and 95% family bootstrap CI lower bound > 0) must pass.
+      3. Sealed Use risk bound (`use_receipt.verdict_scope == 'meets_production_risk_bound'`,
+         requiring n >= 149 independent families at 0 errors for 95% UCB <= 2%) must pass.
+    """
+    blocked: list[str] = []
+    non_sim_ok = not bool(is_simulation)
+    if not non_sim_ok:
+        blocked.append("Simulation / local demo engine cannot be promoted as a production release.")
+
+    beh = scorecard.get("behavior_receipt") or {}
+    paired = beh.get("paired_vs_comparator")
+    beh_ok = bool(isinstance(paired, Mapping) and paired.get("meets_5pp_and_ci_gate") is True)
+    if not beh_ok:
+        blocked.append("Paired behavior gate (delta >= +5 pp with 95% CI > 0) is not satisfied.")
+
+    use_rec = scorecard.get("use_receipt") or {}
+    use_scope = str(use_rec.get("verdict_scope") or "")
+    use_ok = use_scope == "meets_production_risk_bound"
+    if not use_ok:
+        blocked.append(
+            f"Use risk gate is '{use_scope or 'missing'}' "
+            f"(independent_auto_families={use_rec.get('independent_auto_families')}, "
+            f"exact_binomial_95_risk_ucb={use_rec.get('exact_binomial_95_risk_ucb')})."
+        )
+
+    passed = non_sim_ok and beh_ok and use_ok
+    report = {
+        "passed": passed,
+        "non_simulation_passed": non_sim_ok,
+        "behavior_gate_passed": beh_ok,
+        "use_gate_passed": use_ok,
+        "blocked_reasons": blocked,
+    }
+    if enforce and not passed:
+        raise PromotionGateError("Production promotion blocked: " + " ".join(blocked))
+    return report
+
+
+_HEX_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{10,64}$")
+
+
 # -----------------------------------------------------------------------------
 # Step One Competitive Benchmark Gate (Amber 150M 42.75 on Full Decision Index 0.3)
 # -----------------------------------------------------------------------------
@@ -419,8 +474,9 @@ def evaluate_step_one_benchmark_gate(
         ("scorer_sha256", scorer_sha256),
         ("predictions_sha256", predictions_sha256),
     ):
-        if not digest or len(digest.strip()) < 8:
-            reasons.append(f"Missing required artifact digest '{label}'.")
+        clean_digest = str(digest or "").strip()
+        if not _HEX_DIGEST_RE.match(clean_digest):
+            reasons.append(f"Invalid or non-hex artifact SHA-256 digest '{label}': {clean_digest!r}.")
 
     cand_rounded = round(float(candidate_score), published_precision)
     comp_rounded = round(float(comparator_score), published_precision)

@@ -599,7 +599,7 @@ if _HAS_TORCH:
 
     class NativeJointCosineHead(nn.Module):
         """
-        Drop-in FP32 head matching `ericlewis/tern-ultrabert-150m-decisions-17m`
+        Drop-in FP32 head matching `ericlewis/herb-ultrabert-150m-decisions-17m` (formerly `ericlewis/tern-ultrabert-150m-decisions-17m`)
         (`joint_head.safetensors`: 9 tensors with Linear+LayerNorm projections and shared `logit_scale`).
         """
 

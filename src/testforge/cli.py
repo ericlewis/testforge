@@ -23,7 +23,8 @@ def _default_repo_root() -> Path:
 
 
 def _ensure_seeded(workflows_dir: Path, box_data_dir: Path) -> None:
-    if not (box_data_dir / "releases" / "tern-150m-v0.2.json").exists():
+    releases_dir = box_data_dir / "releases"
+    if not (releases_dir / "herb-150m-v0.2.json").exists() and not (releases_dir / "tern-150m-v0.2.json").exists():
         seed_section7_demo(workflows_dir, box_data_dir)
 
 
@@ -66,8 +67,8 @@ def main(argv: list[str] | None = None) -> None:
 
     p_shd = sub.add_parser("shadow", help="Run incumbent vs candidate shadow mode with stratified audit sampling")
     p_shd.add_argument("--workflow", default="repair_triage")
-    p_shd.add_argument("--incumbent", default="tern-150m-v0.1")
-    p_shd.add_argument("--candidate", default="tern-150m-v0.2")
+    p_shd.add_argument("--incumbent", default="herb-150m-v0.1")
+    p_shd.add_argument("--candidate", default="herb-150m-v0.2")
     p_shd.add_argument("--workflows-dir", default="workflows")
     p_shd.add_argument("--box-data-dir", default="box_data")
 
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p_fw_w2c = p_fw_sub.add_parser("build-when2call", help="Build firewalled Turn 1 (When2Call) teacher-scored pack")
     p_fw_w2c.add_argument("--out-dir", default="data_packs/flywheel_turn001_when2call")
-    p_fw_w2c.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="both")
+    p_fw_w2c.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="openai")
     p_fw_w2c.add_argument("--pilot-rows", type=int, default=0)
     p_fw_w2c.add_argument("--pref-train-rows", type=int, default=7500)
     p_fw_w2c.add_argument("--pref-val-rows", type=int, default=800)
@@ -114,7 +115,7 @@ def main(argv: list[str] | None = None) -> None:
     p_fw_w2 = p_fw_sub.add_parser("build-wave2", help="Build Wave 2 Multi-Deficit Super-Pack (Arts, NLI/RAG, Lang)")
     p_fw_w2.add_argument("--track", choices=["arts", "grounded_nli", "language_reasoning", "all"], default="all")
     p_fw_w2.add_argument("--base-data-dir", default="data_packs")
-    p_fw_w2.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="both")
+    p_fw_w2.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="openai")
     p_fw_w2.add_argument("--pilot-per-task", type=int, default=0)
     p_fw_w2.add_argument("--secondary-fraction", type=float, default=0.15)
     p_fw_w2.add_argument("--secondary-weight", type=float, default=0.40)
@@ -136,7 +137,7 @@ def main(argv: list[str] | None = None) -> None:
     p_fw_mine.add_argument("--max-seq-len", type=int, default=2048)
     p_fw_mine.add_argument("--batch-size", type=int, default=16)
     p_fw_mine.add_argument("--attention-mode", choices=["tree", "flat"], default="tree")
-    p_fw_mine.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="both")
+    p_fw_mine.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="openai")
     p_fw_mine.add_argument("--secondary-fraction", type=float, default=0.15)
     p_fw_mine.add_argument("--gold-anchor", type=float, default=0.50)
 
@@ -144,7 +145,7 @@ def main(argv: list[str] | None = None) -> None:
     p_fw_cal.add_argument("--base-data-dir", default="data_packs")
     p_fw_cal.add_argument("--out-dir", default="data_packs/flywheel_cal_3k")
     p_fw_cal.add_argument("--target-rows", type=int, default=3000)
-    p_fw_cal.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="both")
+    p_fw_cal.add_argument("--teacher", choices=["openai", "typesafe", "both"], default="openai")
     p_fw_cal.add_argument("--secondary-fraction", type=float, default=0.25)
     p_fw_cal.add_argument("--val-parquets", nargs="*", default=None)
 
@@ -598,30 +599,30 @@ def main(argv: list[str] | None = None) -> None:
 
         summary = {
             "1_linguistic_incident_loaner_passed": {
-                "v0_1_action": run_workflow(repair_wf, app.engines.get("tern-150m-v0.1"), repair_wf.examples[0]["state"]).outcome.action,
-                "v0_2_action": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[0]["state"]).outcome.action,
+                "v0_1_action": run_workflow(repair_wf, app.engines.get("herb-150m-v0.1"), repair_wf.examples[0]["state"]).outcome.action,
+                "v0_2_action": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[0]["state"]).outcome.action,
             },
             "2_decisive_linguistic_flip_original_passed": {
-                "v0_2_action": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[1]["state"]).outcome.action,
-                "v0_2_remedy_preserved": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[1]["state"]).judgments["requested_remedy"]["top_id"],
+                "v0_2_action": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[1]["state"]).outcome.action,
+                "v0_2_remedy_preserved": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[1]["state"]).judgments["requested_remedy"]["top_id"],
             },
             "3_ambiguous_it_passed_escalation": {
-                "v0_2_outcome": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[2]["state"]).outcome.to_dict(),
+                "v0_2_outcome": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[2]["state"]).outcome.to_dict(),
             },
             "4_cheaper_rival_deterministic_literal_serial": {
-                "v0_2_outcome": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[3]["state"]).outcome.to_dict(),
+                "v0_2_outcome": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[3]["state"]).outcome.to_dict(),
             },
             "5_omitted_third_device_review": {
-                "v0_2_outcome": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[4]["state"]).outcome.to_dict(),
+                "v0_2_outcome": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[4]["state"]).outcome.to_dict(),
             },
             "6_turn2_independent_transfer_invoice_matching": {
-                "mismatch_v0_1": run_workflow(inv_wf, app.engines.get("tern-150m-v0.1"), inv_wf.examples[0]["state"]).outcome.action,
-                "mismatch_v0_2": run_workflow(inv_wf, app.engines.get("tern-150m-v0.2"), inv_wf.examples[0]["state"]).outcome.action,
-                "match_v0_2": run_workflow(inv_wf, app.engines.get("tern-150m-v0.2"), inv_wf.examples[1]["state"]).outcome.action,
+                "mismatch_v0_1": run_workflow(inv_wf, app.engines.get("herb-150m-v0.1"), inv_wf.examples[0]["state"]).outcome.action,
+                "mismatch_v0_2": run_workflow(inv_wf, app.engines.get("herb-150m-v0.2"), inv_wf.examples[0]["state"]).outcome.action,
+                "match_v0_2": run_workflow(inv_wf, app.engines.get("herb-150m-v0.2"), inv_wf.examples[1]["state"]).outcome.action,
             },
             "7_honest_remaining_failure_multihop_reswap": {
                 "expected": "propose_verification_present",
-                "v0_2_actual": run_workflow(repair_wf, app.engines.get("tern-150m-v0.2"), repair_wf.examples[5]["state"]).outcome.action,
+                "v0_2_actual": run_workflow(repair_wf, app.engines.get("herb-150m-v0.2"), repair_wf.examples[5]["state"]).outcome.action,
             },
             "8_traceable_lineage_ids": {
                 "incident": "INC-repair-001",
@@ -637,7 +638,7 @@ def main(argv: list[str] | None = None) -> None:
                 "comparator": get_historical_step_one_status()["comparator"]["name"],
                 "comparator_score": get_historical_step_one_status()["comparator"]["score"],
                 "gap": get_historical_step_one_status()["candidate"]["gap_to_comparator"],
-                "note": "Offline CLI demo exercises pipeline plumbing only; Step One stays OPEN until a frozen Tern v0 beats 42.75 on all 140,178 public Decision Index 0.3 requests.",
+                "note": "Offline CLI demo exercises pipeline plumbing only; Step One stays OPEN until a frozen Herb-150M beats 42.75 on all 140,178 public Decision Index 0.3 requests.",
             },
         }
         print(json.dumps(summary, indent=2))

@@ -38,6 +38,9 @@ class ReleaseBundle:
     known_remaining_failures: list[dict[str, Any]]
     rollback_target: str | None = None
     installed: bool = False
+    is_simulation: bool = False
+    engine_backend: str = "unknown"
+    production_gates_passed: bool | None = None
     created_ts: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -274,31 +277,42 @@ class ShadowModeRunner:
 
 
 def compute_company_metrics(store: CaseLibraryStore) -> dict[str, Any]:
-    """Computes the 3 headline compounding company metrics across all indexed releases & experiments."""
+    """Computes headline metrics across indexed releases & experiments, separating simulations from production."""
     releases = store.list_releases()
     experiments = store.list_experiments()
     installed = next((r for r in releases if r.get("installed")), releases[-1] if releases else None)
 
     promoted_exps = [e for e in experiments if e.get("status") == "promoted"]
-    total_gpu_hrs = sum(float(e.get("cost", {}).get("gpu_hours", 0.0)) for e in promoted_exps)
-    total_rev_hrs = sum(float(e.get("cost", {}).get("reviewer_hours", 0.0)) for e in promoted_exps)
-    total_teacher = sum(int(e.get("cost", {}).get("teacher_calls", 0)) for e in promoted_exps)
+    sim_exps = [e for e in promoted_exps if isinstance(e.get("cost"), dict) and e["cost"].get("simulated_rehearsal")]
+    prod_exps = [e for e in promoted_exps if e not in sim_exps]
+    total_gpu_hrs = sum(float(e.get("cost", {}).get("gpu_hours", 0.0)) for e in prod_exps)
+    total_rev_hrs = sum(float(e.get("cost", {}).get("reviewer_hours", 0.0)) for e in prod_exps)
+    total_teacher = sum(int(e.get("cost", {}).get("teacher_calls", 0)) for e in prod_exps)
 
+    is_sim_release = bool((installed or {}).get("is_simulation", False))
     c4 = (installed or {}).get("four_claims", {}).get("claim_4_useful_automation", {})
     return {
         "installed_release": installed["release_id"] if installed else None,
+        "claim_scope": "offline_rehearsal_simulation" if is_sim_release else "verified_production",
+        "simulation_only": is_sim_release or len(prod_exps) == 0,
+        "production_gates_passed": (installed or {}).get("production_gates_passed"),
         "1_useful_automation": {
             "automation_rate": c4.get("automation_rate"),
             "automated_error_rate": c4.get("automated_error_rate"),
+            "observed_error_rate_within_tolerance": c4.get("observed_error_rate_within_tolerance"),
+            "exact_binomial_95_risk_ucb": c4.get("exact_binomial_95_risk_ucb"),
+            "meets_production_risk_bound": c4.get("meets_production_risk_bound"),
             "meets_error_tolerance": c4.get("meets_error_tolerance"),
             "cost_per_resolved_case_usd": c4.get("cost_per_resolved_case"),
         },
         "2_learning_efficiency": {
             "promoted_experiments": len(promoted_exps),
+            "production_promoted_experiments": len(prod_exps),
+            "simulation_rehearsal_experiments": len(sim_exps),
             "failed_experiments_preserved": sum(1 for e in experiments if e.get("status") == "rejected"),
-            "gpu_hours_per_confirmed_gain": round(total_gpu_hrs / max(1, len(promoted_exps)), 3),
-            "reviewer_hours_per_confirmed_gain": round(total_rev_hrs / max(1, len(promoted_exps)), 3),
-            "teacher_calls_per_confirmed_gain": round(total_teacher / max(1, len(promoted_exps)), 1),
+            "gpu_hours_per_confirmed_gain": round(total_gpu_hrs / max(1, len(prod_exps)), 3) if prod_exps else 0.0,
+            "reviewer_hours_per_confirmed_gain": round(total_rev_hrs / max(1, len(prod_exps)), 3) if prod_exps else 0.0,
+            "teacher_calls_per_confirmed_gain": round(total_teacher / max(1, len(prod_exps)), 1) if prod_exps else 0.0,
         },
         "3_transfer": {
             "independent_transfer_pass_rate": c4.get("independent_transfer_pass_rate"),

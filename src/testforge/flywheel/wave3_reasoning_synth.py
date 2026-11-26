@@ -1241,7 +1241,7 @@ def build_wave3_reasoning_synth_pack(
     reasoning_effort: str = "medium",
     bbh_verifier: OpenAIReasoningGenerator | None = None,
     bbh_verifier_model: str | None = "gpt-6-sol",
-    teacher_mode: str = "both",
+    teacher_mode: str = "openai",
     secondary_fraction: float = 0.20,
     gold_anchor_weight: float = 0.25,
     exempt_gold_anchor_weight: float = 0.65,

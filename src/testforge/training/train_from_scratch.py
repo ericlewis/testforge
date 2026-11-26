@@ -1642,6 +1642,18 @@ if _HAS_TORCH:
 
         _emit({"event": "start", "device": str(device), "world_size": world_size, "tf32": use_tf32, "attn_implementation": actual_attn_impl, "total_steps": total_steps, "frozen_steps": frozen_steps, "train_items": total_train_items, "rank0_train_items": len(train_items), "val_items": len(val_items)})
 
+        def _atomic_save_shadow(dst_dir: Path, shadow: dict[str, torch.Tensor]) -> None:
+            tmp_dir = dst_dir.parent / f".{dst_dir.name}.tmp_{os.getpid()}"
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            with _temporary_shadow(model, shadow):
+                model.save_pretrained(tmp_dir)
+                tokenizer.save_pretrained(tmp_dir)
+            if dst_dir.exists():
+                shutil.rmtree(dst_dir, ignore_errors=True)
+            tmp_dir.rename(dst_dir)
+
         def _run_validation(ep_label: float) -> None:
             nonlocal best_val_nll, best_ema_idx, best_shadow
             assert ema is not None
@@ -1655,6 +1667,9 @@ if _HAS_TORCH:
             )
             val_raw.pop("_cache", None)
             ep_emas = []
+            improved = False
+            step_best_idx = 0
+            step_best_nll = float("inf")
             for idx_g, g in enumerate(ema.gammas):
                 vr = evaluate_items(
                     model,
@@ -1668,7 +1683,11 @@ if _HAS_TORCH:
                 vr.pop("_cache", None)
                 ep_emas.append((g, vr))
                 nll = vr["overall"]["soft_nll"]
+                if nll < step_best_nll:
+                    step_best_nll = nll
+                    step_best_idx = idx_g
                 if not ema.paused and nll < best_val_nll:
+                    improved = True
                     best_val_nll = nll
                     best_ema_idx = idx_g
                     best_shadow = {k: v.detach().clone() for k, v in ema.shadows[idx_g].items()}
@@ -1681,6 +1700,13 @@ if _HAS_TORCH:
                 "val_ema_0": ep_emas[0][1]["overall"],
                 "val_ema_1": ep_emas[1][1]["overall"],
             }
+            if improved and best_shadow is not None and bool(getattr(args, "save_best_live", True)):
+                _atomic_save_shadow(out_dir / "best_ema", best_shadow)
+                ep_ev["saved_best_ema"] = True
+            if not ema.paused and bool(getattr(args, "save_eval_checkpoints", False)) and global_step > 0:
+                step_tag = f"step_{global_step:06d}"
+                _atomic_save_shadow(out_dir / step_tag, ema.shadows[step_best_idx])
+                ep_ev["saved_step_dir"] = step_tag
             _emit(ep_ev)
             print(
                 f"[epoch {ep_label:.2f} step {global_step} VAL] raw_acc={val_raw['overall']['accuracy']:.4f} kl={val_raw['overall']['kl']:.4f} | "
@@ -2035,6 +2061,14 @@ if _HAS_TORCH:
             dec_cfg.cal_b = calibrator.b.tolist()
             model.save_pretrained(save_dir)
             tokenizer.save_pretrained(save_dir)
+        final_ema_dir: Path | None = None
+        if bool(getattr(args, "save_eval_checkpoints", False)) and ema is not None and not ema.paused:
+            final_ema_dir = out_dir / "final_ema"
+            with _temporary_shadow(model, ema.shadows[best_ema_idx]):
+                dec_cfg.cal_a = calibrator.a.tolist()
+                dec_cfg.cal_b = calibrator.b.tolist()
+                model.save_pretrained(final_ema_dir)
+                tokenizer.save_pretrained(final_ema_dir)
 
         peak_gpu_mem_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3) if device.type == "cuda" else 0.0
         summary = {
@@ -2099,6 +2133,8 @@ if _HAS_TORCH:
             "extra_val_ema": extra_val_ema,
             "checkpoint_dir": str(save_dir),
         }
+        if final_ema_dir is not None:
+            summary["final_ema_dir"] = str(final_ema_dir)
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         _emit({"event": "complete", "summary_path": str(out_dir / "summary.json"), "best_val_nll": round(best_val_nll, 5)})
         return summary
@@ -2164,6 +2200,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-val-rows", type=int, default=None)
     parser.add_argument("--max-cal-rows", type=int, default=None)
     parser.add_argument("--eval-every", type=int, default=0)
+    parser.add_argument(
+        "--save-eval-checkpoints",
+        action="store_true",
+        help="Save portable EMA snapshot at every --eval-every step as out_dir/step_{step:06d}, flush best_ema live, and save final_ema.",
+    )
+    parser.add_argument(
+        "--save-best-live",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Atomically flush out_dir/best_ema to disk on every --eval-every improvement.",
+    )
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--pack-shared-state", action="store_true")

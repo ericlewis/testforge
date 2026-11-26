@@ -35,6 +35,7 @@ from testforge.box.identities import (
 from testforge.box.interventions import InterventionBench
 from testforge.box.releases import ReleaseBundle, ShadowModeRunner, evaluate_four_claims
 from testforge.box.sealed_eval import (
+    check_promotion_gates,
     freeze_predictions,
     score_sealed_predictions,
     verify_release_scorecard_integrity,
@@ -846,9 +847,11 @@ class CompanyAutopilot:
         self._seed_initial_stream()
 
     def _sync_stage_state_from_store(self) -> None:
-        v3_exists = (self.app.store.root / "releases" / "tern-150m-v0.3.json").is_file()
+        v3_exists = (self.app.store.root / "releases" / "herb-150m-v0.3.json").is_file() or (
+            self.app.store.root / "releases" / "tern-150m-v0.3.json"
+        ).is_file()
         installed = self.app.store.get_installed_release_id()
-        if v3_exists and installed == "tern-150m-v0.3":
+        if v3_exists and installed in ("herb-150m-v0.3", "tern-150m-v0.3"):
             for sid, _, _ in PIPELINE_STAGES:
                 self._stage_states[sid] = "done"
             self._current_stage_idx = len(PIPELINE_STAGES)
@@ -857,7 +860,7 @@ class CompanyAutopilot:
             self._stage_details["3_case_seal"] = "CF-auto-reswap-002 (6 variants sealed)"
             self._stage_details["4_research_rival"] = "EXP-auto-004 falsified · EXP-auto-005 built"
             self._stage_details["5_sealed_eval"] = "Confirmation scorecard verified"
-            self._stage_details["6_cas_promote"] = "tern-150m-v0.3 active via CAS"
+            self._stage_details["6_cas_promote"] = f"{installed} active via CAS"
         else:
             for sid, _, desc in PIPELINE_STAGES:
                 self._stage_states[sid] = "pending"
@@ -914,7 +917,7 @@ class CompanyAutopilot:
     def _seed_initial_stream(self) -> None:
         self._push_event(
             "Company HQ",
-            f"Booted Tern runtime ({self.app.store.get_installed_release_id() or 'tern-150m-v0.2'}) with automated shadow & lineage.",
+            f"Booted Herb runtime ({self.app.store.get_installed_release_id() or 'herb-150m-v0.2'}) with automated shadow & lineage.",
             "ok",
             self.app.store.get_installed_release_id(),
         )
@@ -923,10 +926,10 @@ class CompanyAutopilot:
 
     def _active_shadow_comparator(self, active_id: str) -> str:
         avail = self.app.engines.list_ids()
-        if active_id == "tern-150m-v0.3" and "tern-150m-v0.2" in avail:
-            return "tern-150m-v0.2"
-        if "tern-150m-v0.1" in avail and active_id != "tern-150m-v0.1":
-            return "tern-150m-v0.1"
+        if active_id in ("herb-150m-v0.3", "tern-150m-v0.3") and "herb-150m-v0.2" in avail:
+            return "herb-150m-v0.2"
+        if "herb-150m-v0.1" in avail and active_id not in ("herb-150m-v0.1", "tern-150m-v0.1"):
+            return "herb-150m-v0.1"
         return active_id
 
     def step_traffic(self) -> dict[str, Any] | None:
@@ -937,12 +940,14 @@ class CompanyAutopilot:
             wf, ex_id, state, title = catalog[self._traffic_cursor % len(catalog)]
             self._traffic_cursor += 1
 
-            active_id = self.app.store.get_installed_release_id() or "tern-150m-v0.2"
-            if active_id not in self.app.engines.list_ids():
+            active_id = self.app.store.get_installed_release_id() or "herb-150m-v0.2"
+            try:
+                active_eng = self.app.engines.get(active_id)
+            except KeyError:
                 active_id = self.app.engines.list_ids()[-1]
+                active_eng = self.app.engines.get(active_id)
             shadow_id = self._active_shadow_comparator(active_id)
 
-            active_eng = self.app.engines.get(active_id)
             shadow_eng = self.app.engines.get(shadow_id)
             tr = run_workflow(wf, active_eng, state)
             sh_tr = run_workflow(wf, shadow_eng, state) if shadow_id != active_id else tr
@@ -1053,8 +1058,8 @@ class CompanyAutopilot:
         p_v2 = se_dir / "preds_v0_2.jsonl"
         p_key = se_dir / "key.jsonl"
         p_key.write_text("\n".join(json.dumps(r) for r in keys_rows) + "\n", encoding="utf-8")
-        freeze_predictions(self.app.engines.get("tern-150m-v0.1"), self.app.workflows, blind_reqs, p_v1)
-        freeze_predictions(self.app.engines.get("tern-150m-v0.2"), self.app.workflows, blind_reqs, p_v2)
+        freeze_predictions(self.app.engines.get("herb-150m-v0.1"), self.app.workflows, blind_reqs, p_v1)
+        freeze_predictions(self.app.engines.get("herb-150m-v0.2"), self.app.workflows, blind_reqs, p_v2)
         sc = score_sealed_predictions(p_v2, p_key, split_role="confirmation", comparator_predictions_jsonl=p_v1)
         ok, errs = verify_release_scorecard_integrity(sc, p_v2, p_key, expected_split_role="confirmation")
         sc["integrity_verified"] = ok
@@ -1065,13 +1070,13 @@ class CompanyAutopilot:
     def _stage_1_capture(self) -> None:
         repair_wf = self.app.workflows["repair_triage"]
         repro_state = repair_wf.examples[5]["state"]
-        v2 = self.app.engines.get("tern-150m-v0.2")
+        v2 = self.app.engines.get("herb-150m-v0.2")
         tr = run_workflow(repair_wf, v2, repro_state)
         self.app.flag_incident(
             {
                 "incident_id": "INC-auto-reswap-002",
                 "workflow_id": "repair_triage",
-                "release_id": "tern-150m-v0.2",
+                "release_id": "herb-150m-v0.2",
                 "state": repro_state,
                 "flagged_qid": "customer_unit_verified",
                 "expected_option_id": "yes",
@@ -1101,7 +1106,7 @@ class CompanyAutopilot:
     def _stage_2_diagnose(self) -> None:
         repair_wf = self.app.workflows["repair_triage"]
         repro_state = repair_wf.examples[5]["state"]
-        v2 = self.app.engines.get("tern-150m-v0.2")
+        v2 = self.app.engines.get("herb-150m-v0.2")
         diag = auto_diagnose_state(
             repair_wf,
             v2,
@@ -1343,51 +1348,51 @@ class CompanyAutopilot:
         self.app.store.save_experiment(
             ExperimentEntry(
                 experiment_id="EXP-auto-004",
-                incumbent_release_id="tern-150m-v0.2",
+                incumbent_release_id="herb-150m-v0.2",
                 candidate_release_id=None,
                 hypothesis="Cheaper Rival #2: Equal-budget ordinary continuation without CF-auto-reswap-002 fixes RMA-20991-MULTIHOP.",
                 control_description="Matched update budget on ordinary repair & AP tickets.",
                 case_family_ids=["CF-auto-reswap-002"],
                 status="rejected",
                 metrics_delta={"reswap_pairs_both_sides": "0/1 (FAIL)", "superseded_po_transfer": "0/2 (FAIL)"},
-                cost={"reviewer_hours": 0.0, "teacher_calls": 0.0, "gpu_hours": 0.8},
-                verdict_note="FALSIFIED RIVAL #2: matched ordinary continuation left multi-hop reassignment unresolved.",
+                cost={"reviewer_hours": 0.0, "teacher_calls": 0, "gpu_hours": 0.0, "simulated_rehearsal": True},
+                verdict_note="OFFLINE REHEARSAL (Rival #2): simulated continuation left multi-hop reassignment unresolved.",
             )
         )
 
-        # Register candidate v0.3 engine and propose EXP-auto-005
-        if "tern-150m-v0.3" not in self.app.engines.list_ids():
-            self.app.engines.register(EntityBindingDemoEngine("tern-150m-v0.3", mode="candidate_v0_3"))
+        # Register candidate v0.3 demo engine and propose offline rehearsal EXP-auto-005
+        if "herb-150m-v0.3" not in self.app.engines.list_ids():
+            self.app.engines.register(EntityBindingDemoEngine("herb-150m-v0.3", mode="candidate_v0_3"))
 
         self.app.store.save_experiment(
             ExperimentEntry(
                 experiment_id="EXP-auto-005",
-                incumbent_release_id="tern-150m-v0.2",
-                candidate_release_id="tern-150m-v0.3",
+                incumbent_release_id="herb-150m-v0.2",
+                candidate_release_id="herb-150m-v0.3",
                 hypothesis=(
-                    "Train bare UltraBERT-150M + Prefix-Tree + Cosine head on sealed CF-auto-reswap-002 "
-                    "to fix transitive unit reassignments and transfer zero-shot to amended POs."
+                    "Offline rehearsal: evaluate simulated EntityBindingDemoEngine(candidate_v0_3) "
+                    "on CF-auto-reswap-002 before promoting any real trained checkpoint."
                 ),
-                control_description="Compared against EXP-auto-004 ordinary rival and tern-150m-v0.2 incumbent.",
+                control_description="Simulated EntityBindingDemoEngine rehearsal vs EXP-auto-004 and herb-150m-v0.2.",
                 case_family_ids=["CF-entity-binding-001", "CF-auto-reswap-002"],
                 status="proposed",
                 metrics_delta={"status": "awaiting_sealed_eval"},
-                cost={"reviewer_hours": 0.0, "teacher_calls": 180.0, "gpu_hours": 1.1},
-                verdict_note="Candidate tern-150m-v0.3 trained; queued for prediction-first sealed evaluation.",
+                cost={"reviewer_hours": 0.0, "teacher_calls": 0, "gpu_hours": 0.0, "simulated_rehearsal": True},
+                verdict_note="OFFLINE REHEARSAL: demo candidate herb-150m-v0.3 queued for prediction-first sealed evaluation.",
             )
         )
         self._stage_states["4_research_rival"] = "done"
-        self._stage_details["4_research_rival"] = "Rival #2 rejected · tern-150m-v0.3 ready"
+        self._stage_details["4_research_rival"] = "Rival #2 rejected · herb-150m-v0.3 ready"
         self._push_event(
             "Research Desk",
-            "Falsified Cheaper Rival #2 (EXP-auto-004); registered candidate tern-150m-v0.3 (EXP-auto-005).",
+            "Falsified Cheaper Rival #2 (EXP-auto-004); registered candidate herb-150m-v0.3 (EXP-auto-005).",
             "violet",
             "EXP-auto-005",
         )
 
     def _stage_5_sealed_eval(self) -> None:
-        if "tern-150m-v0.3" not in self.app.engines.list_ids():
-            self.app.engines.register(EntityBindingDemoEngine("tern-150m-v0.3", mode="candidate_v0_3"))
+        if "herb-150m-v0.3" not in self.app.engines.list_ids():
+            self.app.engines.register(EntityBindingDemoEngine("herb-150m-v0.3", mode="candidate_v0_3"))
 
         fams = self.app.store.list_case_families()
         all_variants: list[dict[str, Any]] = []
@@ -1430,8 +1435,8 @@ class CompanyAutopilot:
         p_key = se_dir / "sealed_key.jsonl"
         p_key.write_text("\n".join(json.dumps(r) for r in keys_rows) + "\n", encoding="utf-8")
 
-        v2 = self.app.engines.get("tern-150m-v0.2")
-        v3 = self.app.engines.get("tern-150m-v0.3")
+        v2 = self.app.engines.get("herb-150m-v0.2")
+        v3 = self.app.engines.get("herb-150m-v0.3")
         freeze_predictions(v2, self.app.workflows, blind_reqs, p_v2)
         freeze_predictions(v3, self.app.workflows, blind_reqs, p_v3)
 
@@ -1461,9 +1466,9 @@ class CompanyAutopilot:
         self._stage_details["5_sealed_eval"] = f"Both-sides {bsc*100:.0f}% ({delta*100:+.0f}pp) · Verified"
         self._push_event(
             "Sealed Evaluator",
-            f"Verified blind confirmation receipts for tern-150m-v0.3: {bsc*100:.0f}% decisive pairs ({delta*100:+.0f}pp vs v0.2).",
+            f"Verified blind confirmation receipts for herb-150m-v0.3: {bsc*100:.0f}% decisive pairs ({delta*100:+.0f}pp vs v0.2).",
             "ok",
-            "tern-150m-v0.3",
+            "herb-150m-v0.3",
         )
 
     def _stage_6_cas_promote(self) -> None:
@@ -1477,27 +1482,30 @@ class CompanyAutopilot:
                 all_variants.extend(f.get("variants") or [])
         if claims_v3 is None:
             claims_v3 = evaluate_four_claims(
-                self.app.engines.get("tern-150m-v0.3"), self.app.workflows, all_variants, tolerated_error_rate=0.05
+                self.app.engines.get("herb-150m-v0.3"), self.app.workflows, all_variants, tolerated_error_rate=0.05
             )
         manifest_hash = hashlib.sha256(json.dumps(all_variants, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
+        gate_report = check_promotion_gates(sc, is_simulation=True, enforce=False)
+        sc["production_promotion_gates"] = gate_report
+
         bundle = ReleaseBundle(
-            release_id="tern-150m-v0.3",
-            engine_id="tern-150m-v0.3",
-            backbone_ref="dmis-lab/UltraBERT-150M",
-            head_type="cosine",
+            release_id="herb-150m-v0.3",
+            engine_id="herb-150m-v0.3",
+            backbone_ref="local_demo_rule:EntityBindingDemoEngine(candidate_v0_3)",
+            head_type="rule_demo",
             sequence_mode="tree",
-            tokenizer_ref="dmis-lab/UltraBERT-150M",
+            tokenizer_ref="local_demo_rule",
             renderer_version="compact-v1",
             schema_version="typed-decision-1.13",
-            objective_policy="Autonomous Turn-2 transitive entity reassignment + unseen superseded-PO transfer (UltraBERT-150M + Prefix-Tree + Cosine + unclamped soft CE).",
+            objective_policy="Offline rehearsal only (rule-based EntityBindingDemoEngine; production Behavior/Use gates blocked).",
             calibration_thermometer={
                 "fit_population": "mix_development",
                 "transfer_population": "repair_triage + invoice_matching (incl. superseded PO)",
                 "T_choice": 1.00,
                 "T_noul": 1.00,
                 "T_score": 1.02,
-                "note": "Zero temperature drift on unseen transfer after Turn-2 update.",
+                "note": "Offline rehearsal simulation values; not from a deployed checkpoint.",
             },
             content_hashes={
                 "case_manifest_sha256": manifest_hash,
@@ -1511,12 +1519,15 @@ class CompanyAutopilot:
             four_claims=claims_v3,
             permanent_regressions=claims_v3["permanent_regression_details"],
             known_remaining_failures=[],
-            rollback_target="tern-150m-v0.2",
+            rollback_target="herb-150m-v0.2",
             installed=False,
+            is_simulation=True,
+            engine_backend="local_demo_rule",
+            production_gates_passed=gate_report["passed"],
         )
         self.app.store.save_release(bundle.to_dict())
 
-        # Promote EXP-auto-005 and update ledger
+        # Promote offline rehearsal EXP-auto-005 (clearly flagged simulated_rehearsal=True) and update ledger
         bsc = sc.get("behavior_receipt", {}).get("both_sides_correct_rate", 1.0)
         xfer = claims_v3["claim_4_useful_automation"].get("independent_transfer_pass_rate", 1.0)
         perms = claims_v3["permanent_regression_details"]
@@ -1525,25 +1536,26 @@ class CompanyAutopilot:
         self.app.store.save_experiment(
             ExperimentEntry(
                 experiment_id="EXP-auto-005",
-                incumbent_release_id="tern-150m-v0.2",
-                candidate_release_id="tern-150m-v0.3",
+                incumbent_release_id="herb-150m-v0.2",
+                candidate_release_id="herb-150m-v0.3",
                 hypothesis=(
-                    "Train bare UltraBERT-150M + Prefix-Tree + Cosine head on sealed CF-auto-reswap-002 "
-                    "to fix transitive unit reassignments and transfer zero-shot to amended POs."
+                    "Offline rehearsal: evaluate simulated EntityBindingDemoEngine(candidate_v0_3) "
+                    "on CF-auto-reswap-002 before promoting any real trained checkpoint."
                 ),
-                control_description="Matched against EXP-auto-004 ordinary rival and tern-150m-v0.2 incumbent.",
+                control_description="Simulated EntityBindingDemoEngine rehearsal vs EXP-auto-004 and herb-150m-v0.2.",
                 case_family_ids=["CF-entity-binding-001", "CF-auto-reswap-002"],
                 status="promoted",
                 metrics_delta={
                     "permanent_regressions": f"{n_perm_ok}/{n_perm} PASS",
                     "sealed_both_sides_correct": f"{bsc * 100:.0f}%",
                     "independent_transfer": f"{(xfer or 0.0) * 100:.0f}%",
+                    "production_gates_passed": gate_report["passed"],
                     "menu_rotation_flips": "0.0%",
                 },
-                cost={"reviewer_hours": 0.0, "teacher_calls": 180.0, "gpu_hours": 1.1},
+                cost={"reviewer_hours": 0.0, "teacher_calls": 0, "gpu_hours": 0.0, "simulated_rehearsal": True},
                 verdict_note=(
-                    "PROMOTED VIA AUTOPILOT: fixed INC-auto-reswap-002 (RMA-20991-MULTIHOP), "
-                    "preserved 100% permanent regressions, and transferred to superseded-PO AP cases."
+                    "OFFLINE REHEARSAL (EntityBindingDemoEngine): fixed CF-auto-reswap-002 in demo CAS swap; "
+                    f"production promotion gates blocked ({len(gate_report['blocked_reasons'])} checks)."
                 ),
             )
         )
@@ -1567,17 +1579,17 @@ class CompanyAutopilot:
 
         cur_id = self.app.store.get_installed_release_id()
         self.app.store.stage_and_promote_release(
-            release_id="tern-150m-v0.3",
+            release_id="herb-150m-v0.3",
             expected_current_release_id=cur_id,
             approver="autopilot-cas-gate",
         )
         self._stage_states["6_cas_promote"] = "done"
-        self._stage_details["6_cas_promote"] = "tern-150m-v0.3 active via CAS"
+        self._stage_details["6_cas_promote"] = "herb-150m-v0.3 demo active (prod gates blocked)"
         self._push_event(
             "Release Shelf",
-            "Atomic CAS swap promoted tern-150m-v0.3 (0 remaining known failures, rollback -> v0.2).",
+            "Offline rehearsal CAS swap installed herb-150m-v0.3 (EntityBindingDemoEngine; production Behavior/Use gates blocked: underpowered / simulation).",
             "ok",
-            "tern-150m-v0.3",
+            "herb-150m-v0.3",
         )
 
     def advance_stage(self) -> dict[str, Any]:
@@ -1628,7 +1640,7 @@ class CompanyAutopilot:
         """Auto-captures, runs all 7 probes, triages, builds & seals a 5-artifact family if capability_gap."""
         with self._lock:
             wf_id = str(payload["workflow_id"])
-            rel_id = str(payload.get("release_id") or self.app.store.get_installed_release_id() or "tern-150m-v0.2")
+            rel_id = str(payload.get("release_id") or self.app.store.get_installed_release_id() or "herb-150m-v0.2")
             state = dict(payload["state"])
             wf = self.app.workflows[wf_id]
             engine = self.app.engines.get(rel_id)
@@ -1841,14 +1853,15 @@ class CompanyAutopilot:
             return out
 
     def reset_to_baseline(self, *, replay: bool = False) -> dict[str, Any]:
-        """Resets ONLY autopilot-generated artifacts back to seeded `tern-150m-v0.2` baseline."""
+        """Resets ONLY autopilot-generated artifacts back to seeded `herb-150m-v0.2` baseline."""
         with self._lock:
             root = self.app.store.root
             cur = self.app.store.get_installed_release_id()
-            if cur == "tern-150m-v0.3" and (root / "releases" / "tern-150m-v0.2.json").is_file():
+            v2_target = "herb-150m-v0.2" if (root / "releases" / "herb-150m-v0.2.json").is_file() else "tern-150m-v0.2"
+            if cur in ("herb-150m-v0.3", "tern-150m-v0.3") and (root / "releases" / f"{v2_target}.json").is_file():
                 self.app.store.stage_and_promote_release(
-                    release_id="tern-150m-v0.2",
-                    expected_current_release_id="tern-150m-v0.3",
+                    release_id=v2_target,
+                    expected_current_release_id=cur,
                     approver="autopilot-reset",
                 )
 
@@ -1859,9 +1872,10 @@ class CompanyAutopilot:
                 p.unlink(missing_ok=True)
             for p in (root / "experiments").glob("EXP-auto-*.json"):
                 p.unlink(missing_ok=True)
-            (root / "releases" / "tern-150m-v0.3.json").unlink(missing_ok=True)
-            (root / "staging" / "tern-150m-v0.3.staged.json").unlink(missing_ok=True)
-            self.app.engines.unregister("tern-150m-v0.3")
+            for v3_slug in ("herb-150m-v0.3", "tern-150m-v0.3"):
+                (root / "releases" / f"{v3_slug}.json").unlink(missing_ok=True)
+                (root / "staging" / f"{v3_slug}.staged.json").unlink(missing_ok=True)
+                self.app.engines.unregister(v3_slug)
 
             for f in (self.ledger_path,):
                 if f.is_file():
@@ -1878,7 +1892,7 @@ class CompanyAutopilot:
             self._latest_sealed_eval = None
             self._latest_shadow_batch = None
             self._sync_stage_state_from_store()
-            self._push_event("Company HQ", "Reset autonomous Turn-2 artifacts to tern-150m-v0.2 baseline.", "cyan", "tern-150m-v0.2")
+            self._push_event("Company HQ", f"Reset autonomous Turn-2 artifacts to {v2_target} baseline.", "cyan", v2_target)
 
             if replay:
                 self.mode = "full_auto"
@@ -1900,9 +1914,12 @@ class CompanyAutopilot:
             self.step_traffic()
             if self.mode == "full_auto":
                 installed = self.app.store.get_installed_release_id()
-                if installed != "tern-150m-v0.3" and self._current_stage_idx < len(PIPELINE_STAGES):
+                v3_file_exists = (self.app.store.root / "releases" / "herb-150m-v0.3.json").is_file() or (
+                    self.app.store.root / "releases" / "tern-150m-v0.3.json"
+                ).is_file()
+                if installed not in ("herb-150m-v0.3", "tern-150m-v0.3") and self._current_stage_idx < len(PIPELINE_STAGES):
                     self.advance_stage()
-                elif self._current_stage_idx < len(PIPELINE_STAGES) and (self.app.store.root / "releases" / "tern-150m-v0.3.json").is_file():
+                elif self._current_stage_idx < len(PIPELINE_STAGES) and v3_file_exists:
                     self._sync_stage_state_from_store()
             return self.snapshot()
 

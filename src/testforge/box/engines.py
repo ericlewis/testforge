@@ -1,4 +1,4 @@
-"""Pluggable DecisionEngine adapters (Tern, JevTrainer, Hugging Face, and Section 7 local demo engines)."""
+"""Pluggable DecisionEngine adapters (Herb — formerly Tern — JevTrainer, Hugging Face, and Section 7 local demo engines)."""
 
 from __future__ import annotations
 
@@ -35,9 +35,9 @@ class DecisionEngine(Protocol):
 
 
 class TernRuntimeAdapter:
-    """Thin HTTP adapter pointing at a local Tern / Mac Studio inference server."""
+    """Thin HTTP adapter pointing at a local Herb (formerly Tern) / Mac Studio inference server."""
 
-    backend_kind = "tern_http"
+    backend_kind = "herb_http"
 
     def __init__(self, release_id: str, base_url: str = "http://127.0.0.1:8080", timeout_sec: float = 30.0):
         self.release_id = release_id
@@ -829,9 +829,18 @@ class EngineRegistry:
         self._engines.pop(release_id, None)
 
     def get(self, release_id: str) -> DecisionEngine:
-        if release_id not in self._engines:
-            raise KeyError(f"Unknown release engine '{release_id}'. Available: {sorted(self._engines.keys())}")
-        return self._engines[release_id]
+        if release_id in self._engines:
+            return self._engines[release_id]
+        # Preserve backward compatibility between herb-150m-* and legacy tern-150m-* slugs
+        if release_id.startswith("tern-150m-"):
+            alias = "herb-150m-" + release_id[len("tern-150m-") :]
+            if alias in self._engines:
+                return self._engines[alias]
+        elif release_id.startswith("herb-150m-"):
+            alias = "tern-150m-" + release_id[len("herb-150m-") :]
+            if alias in self._engines:
+                return self._engines[alias]
+        raise KeyError(f"Unknown release engine '{release_id}'. Available: {sorted(self._engines.keys())}")
 
     def list_ids(self) -> list[str]:
         return sorted(self._engines.keys())
@@ -997,8 +1006,11 @@ class EscalatingDecisionEngine:
         return local_out
 
 
+HerbRuntimeAdapter = TernRuntimeAdapter
+
+
 def build_default_engine_registry() -> EngineRegistry:
     reg = EngineRegistry()
-    reg.register(EntityBindingDemoEngine("tern-150m-v0.1", mode="incumbent_v0_1"))
-    reg.register(EntityBindingDemoEngine("tern-150m-v0.2", mode="candidate_v0_2"))
+    reg.register(EntityBindingDemoEngine("herb-150m-v0.1", mode="incumbent_v0_1"))
+    reg.register(EntityBindingDemoEngine("herb-150m-v0.2", mode="candidate_v0_2"))
     return reg

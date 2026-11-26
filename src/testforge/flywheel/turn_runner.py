@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -146,7 +147,7 @@ def register_step_one_baselines_and_turn1(
     baselines = [
         ExperimentEntry(
             experiment_id="EXP-step1-500k",
-            incumbent_release_id="tern-150m-v0.1",
+            incumbent_release_id="herb-150m-v0.1",
             candidate_release_id="breadth-500k",
             hypothesis="Broad native lean_start training at 500k updates sets baseline general performance.",
             control_description="Complete 140,178-request Decision Index 0.3 reference baseline (rev 77985aba).",
@@ -253,7 +254,7 @@ def register_step_one_baselines_and_turn1(
 def run_when2call_turn_build(
     *,
     out_dir: str | Path = "data_packs/flywheel_turn001_when2call",
-    teacher_mode: str = "both",
+    teacher_mode: str = "openai",
     pilot_rows: int = 0,
     pref_train_rows: int = 7500,
     pref_val_rows: int = 800,
@@ -355,6 +356,11 @@ def _resolve_teacher_pair(
 ):
     if teacher_mode == "openai":
         return OpenAIDecisionsTeacher(max_concurrency=primary_concurrency), None, 0.0
+    if teacher_mode in ("typesafe", "both") and os.environ.get("TESTFORGE_ALLOW_TYPESAFE_TEACHER") != "1":
+        raise PermissionError(
+            "TypeSafe/Jev teacher output is disabled by default per TypeSafe MCA §2.3(b). "
+            "Set TESTFORGE_ALLOW_TYPESAFE_TEACHER=1 only if you hold separate written permission."
+        )
     if teacher_mode == "typesafe":
         return TypeSafeJevTeacher(max_concurrency=primary_concurrency), None, 0.0
     if teacher_mode == "both":
@@ -439,7 +445,7 @@ def run_wave2_superpack_build(
     *,
     track: str = "all",
     base_data_dir: str | Path = "data_packs",
-    teacher_mode: str = "both",
+    teacher_mode: str = "openai",
     pilot_per_task: int = 0,
     secondary_fraction: float = 0.15,
     secondary_weight: float = 0.40,
@@ -567,7 +573,7 @@ def run_mine_and_rescore(
     secondary_checkpoint_dir: str | Path | None = None,
     jsd_threshold: float = 0.04,
     entropy_ratio_threshold: float = 0.50,
-    teacher_mode: str = "both",
+    teacher_mode: str = "openai",
     secondary_fraction: float = 0.15,
     secondary_weight: float = 0.40,
     blend_mode: str = "linear",
@@ -689,7 +695,7 @@ def build_calibration_3k(
     base_data_dir: str | Path = "data_packs",
     out_dir: str | Path = "data_packs/flywheel_cal_3k",
     target_rows: int = 3000,
-    teacher_mode: str = "both",
+    teacher_mode: str = "openai",
     secondary_fraction: float = 0.25,
     secondary_weight: float = 0.40,
     blend_mode: str = "linear",
@@ -998,7 +1004,7 @@ def run_wave3_synth_build(
     generator_model: str = "gpt-5.4",
     reasoning_effort: str = "medium",
     bbh_verifier_model: str | None = "gpt-6-sol",
-    teacher_mode: str = "both",
+    teacher_mode: str = "openai",
     secondary_fraction: float = 0.20,
     gold_anchor_weight: float = 0.25,
     max_cost_usd: float = 10.0,

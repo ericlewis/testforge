@@ -87,22 +87,16 @@ WORKBENCH_HTML = r"""<!doctype html>
     padding: 44px 20px 18px;
   }
 
-  /* ---- Monumental Symbolic Dial ---- */
+  /* ---- Monumental Chronograph Dial ---- */
   .dial-wrap {
-    width: min(500px, 84vw, 56vh);
-    aspect-ratio: 496 / 476;
+    width: min(460px, 84vw, 56vh);
+    aspect-ratio: 488 / 412;
   }
-  .sym-node .sym-ring { transition: stroke 0.35s ease, filter 0.35s ease; }
-  .sym-node.active-cyan .sym-ring { stroke: var(--sky); filter: drop-shadow(0 0 4px rgba(90,200,250,0.5)); }
-  .sym-node.active-violet .sym-ring { stroke: var(--violet); filter: drop-shadow(0 0 4px rgba(191,90,242,0.5)); }
-  .sym-node.active-ok .sym-ring { stroke: var(--ok); filter: drop-shadow(0 0 4px rgba(48,209,88,0.45)); }
-  .sym-node.active-gold .sym-ring { stroke: var(--warn); filter: drop-shadow(0 0 4px rgba(255,159,10,0.5)); }
-  .sym-node.dim .sym-ring { stroke: rgba(255, 255, 255, 0.12); }
 
-  /* ---- Integrated Chronograph Complications ---- */
-  .subdial-val { fill: #ffffff; font-size: 16.5px; font-weight: 600; font-family: var(--rounded); font-variant-numeric: tabular-nums; }
+  /* ---- Integrated Bicompax Chronograph Complications ---- */
+  .subdial-val { fill: #ffffff; font-size: 14.5px; font-weight: 600; font-family: var(--rounded); font-variant-numeric: tabular-nums; }
   .subdial-val.alert { fill: var(--bad); }
-  .subdial-lbl { fill: rgba(235, 235, 245, 0.48); font-size: 8.5px; font-weight: 600; font-family: var(--sans); letter-spacing: 0.06em; }
+  .subdial-lbl { fill: rgba(235, 235, 245, 0.48); font-size: 7.5px; font-weight: 600; font-family: var(--sans); letter-spacing: 0.07em; }
   .seg-idle { animation: pulse-bar 1.5s infinite; }
   @keyframes pulse-bar { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 
@@ -146,8 +140,8 @@ WORKBENCH_HTML = r"""<!doctype html>
 </head>
 <body>
   <div class="corner-tl">
-    <div class="logo">T</div>
-    <span class="brand">Tern</span>
+    <div class="logo">H</div>
+    <span class="brand">Herb</span>
   </div>
 
   <div class="corner-tr">
@@ -160,7 +154,7 @@ WORKBENCH_HTML = r"""<!doctype html>
   <main class="stage">
     <!-- CENTERPIECE: MULTI-RING CHRONOGRAPH DIAL -->
     <div class="dial-wrap">
-      <svg id="flywheel-svg" viewBox="-28 10 496 476" style="width:100%;height:100%;display:block;overflow:visible;">
+      <svg id="flywheel-svg" viewBox="-24 14 488 412" style="width:100%;height:100%;display:block;overflow:visible;">
         <defs>
           <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
             <feGaussianBlur stdDeviation="1.8" result="b"/>
@@ -200,52 +194,17 @@ WORKBENCH_HTML = r"""<!doctype html>
         <path id="spark-ring-arc" fill="none" stroke="url(#gradPurple)" stroke-width="4.5" stroke-linecap="round" />
         <circle id="spark-ring-tip" cx="220" cy="72" r="2.4" fill="#ffffff" />
 
-        <!-- Ring 4: Inner Concentric Autonomous Loop Track (r = 120) -->
-        <path id="flywheel-track" d="M 220,100 A 120,120 0 1 1 219.99,100 Z"
-              fill="none" stroke="rgba(255,255,255,0.085)" stroke-width="1.2" stroke-dasharray="3 5" />
+        <!-- Inner Dial Plate & Typography -->
+        <circle cx="220" cy="220" r="138" fill="rgba(255,255,255,0.014)" stroke="rgba(255,255,255,0.055)" stroke-width="0.9" />
+        <text x="220" y="114" text-anchor="middle" fill="rgba(235,235,245,0.30)" font-size="8.5" font-weight="600" letter-spacing="1.8">HERB-150M</text>
 
-        <!-- Orbiting Loop Pulses -->
-        <g id="flywheel-pulses">
-          <circle r="2.6" fill="#5AC8FA" filter="url(#softGlow)">
-            <animateMotion dur="9s" repeatCount="indefinite" begin="0s"><mpath href="#flywheel-track"/></animateMotion>
-          </circle>
-          <circle r="2.4" fill="#BF5AF2">
-            <animateMotion dur="9s" repeatCount="indefinite" begin="-4.5s"><mpath href="#flywheel-track"/></animateMotion>
-          </circle>
-        </g>
+        <!-- Upper-Center Readout & 6:00 Chronograph Timer -->
+        <text id="hero-score" x="220" y="166" text-anchor="middle" fill="#ffffff" font-size="52" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif" letter-spacing="-1.5">--.--</text>
+        <text id="hero-sub" x="220" y="188" text-anchor="middle" fill="rgba(235,235,245,0.52)" font-size="11.5" font-weight="500" font-family="-apple-system, 'SF Pro Text', sans-serif">Official DI 0.3</text>
+        <text id="pulse-phase" x="220" y="210" text-anchor="middle" fill="#5AC8FA" font-size="10" font-weight="600" font-family="-apple-system, 'SF Pro Text', sans-serif" letter-spacing="0.9">CONNECTING</text>
+        <text id="pulse-eta" x="220" y="335" text-anchor="middle" fill="#30D158" font-size="18.5" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif">--:--</text>
 
-        <!-- Monumental Center Readout & Chronograph Countdown -->
-        <text id="hero-score" x="220" y="190" text-anchor="middle" fill="#ffffff" font-size="56" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif" letter-spacing="-1.5">--.--</text>
-        <text id="hero-sub" x="220" y="213" text-anchor="middle" fill="rgba(235,235,245,0.52)" font-size="11.5" font-weight="500" font-family="-apple-system, 'SF Pro Text', sans-serif">Official DI 0.3</text>
-        <text id="pulse-phase" x="220" y="244" text-anchor="middle" fill="#5AC8FA" font-size="10.5" font-weight="600" font-family="-apple-system, 'SF Pro Text', sans-serif" letter-spacing="0.9">CONNECTING</text>
-        <text id="pulse-eta" x="220" y="274" text-anchor="middle" fill="#30D158" font-size="26" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif">--:--</text>
-
-        <!-- 4 Pure Geometric Symbol Nodes on Ring 4 (N / E / S / W) -->
-        <g id="sym-data" class="sym-node dim" transform="translate(220,100)">
-          <title>Karpo-31B &amp; Hard-Example Mining</title>
-          <circle class="sym-ring" r="13" fill="#141416" stroke-width="1.6" />
-          <polygon points="0,-5 5,0 0,5 -5,0" fill="none" stroke="#BF5AF2" stroke-width="1.5" stroke-linejoin="round" />
-        </g>
-        <g id="sym-train" class="sym-node dim" transform="translate(340,220)">
-          <title>32× RTX 6000 150M Training</title>
-          <circle class="sym-ring" r="13" fill="#141416" stroke-width="1.6" />
-          <polygon points="0,-4.8 4.8,4 -4.8,4" fill="none" stroke="#5AC8FA" stroke-width="1.5" stroke-linejoin="round" />
-        </g>
-        <g id="sym-eval" class="sym-node dim" transform="translate(220,340)">
-          <title>Official 140k DI 0.3 &amp; Soup Sweeps</title>
-          <circle class="sym-ring" r="13" fill="#141416" stroke-width="1.6" />
-          <circle r="4.8" fill="none" stroke="#30D158" stroke-width="1.4" />
-          <circle r="1.6" fill="#30D158" />
-        </g>
-        <g id="sym-ship" class="sym-node dim" transform="translate(100,220)">
-          <title>Amber 42.75 Gate</title>
-          <circle class="sym-ring" r="13" fill="#141416" stroke-width="1.6" />
-          <polygon points="0,-5.2 4.5,-2.6 4.5,2.6 0,5.2 -4.5,2.6 -4.5,-2.6" fill="none" stroke="#FF9F0A" stroke-width="1.4" stroke-linejoin="round" />
-        </g>
-
-        <!-- Integrated Chronograph Complications (7:00 32x RTX & 5:00 8x Spark) -->
-        <line x1="149.3" y1="370.2" x2="146.7" y2="375.7" stroke="rgba(255,255,255,0.14)" stroke-width="1.2" stroke-linecap="round" />
-        <line x1="290.7" y1="370.2" x2="293.3" y2="375.7" stroke="rgba(255,255,255,0.14)" stroke-width="1.2" stroke-linecap="round" />
+        <!-- Integrated Bicompax Complications (8:00 32x RTX & 4:00 8x Spark) -->
         <g id="sub-rtx"></g>
         <g id="sub-spark"></g>
       </svg>
@@ -444,17 +403,6 @@ function renderDial(lb, st, live, offline) {
     phaseEl.setAttribute('fill', 'rgba(235,235,245,0.40)');
   }
   tickTimer();
-
-  const alloc = brief.resource_allocation || {};
-  const counts = alloc.counts || {};
-  const hasData = (counts.karpo || 0) + (counts.rollouts || 0) > 0;
-  const hasTrain = (counts.train || 0) > 0;
-  const hasEval = (counts.eval || 0) > 0;
-
-  document.getElementById('sym-data').setAttribute('class', 'sym-node ' + (hasData ? 'active-violet' : 'dim'));
-  document.getElementById('sym-train').setAttribute('class', 'sym-node ' + (hasTrain ? 'active-cyan' : 'dim'));
-  document.getElementById('sym-eval').setAttribute('class', 'sym-node ' + (hasEval ? 'active-cyan' : ((lb?.total_official_runs || 0) > 0 ? 'active-ok' : 'dim')));
-  document.getElementById('sym-ship').setAttribute('class', 'sym-node ' + (gap >= 0 ? 'active-gold' : 'dim'));
 }
 
 const SUBDIAL_COLORS = {
@@ -471,10 +419,10 @@ function renderSubDial(groupId, cx, cy, units, centerVal, centerSub, isAlert) {
   if (!el) return;
   const n = units.length || 8;
   const step = 360 / Math.max(1, n);
-  const gap = n > 16 ? 1.6 : (n > 1 ? 5 : 0);
-  const strokeW = n > 16 ? 4.8 : 5.5;
-  let segs = '<circle cx="' + cx + '" cy="' + cy + '" r="49" fill="#141416" stroke="rgba(255,255,255,0.10)" stroke-width="1" />'
-    + '<circle cx="' + cx + '" cy="' + cy + '" r="32" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="0.75" />';
+  const gap = n > 16 ? 1.5 : (n > 1 ? 5 : 0);
+  const strokeW = n > 16 ? 4.2 : 4.8;
+  let segs = '<circle cx="' + cx + '" cy="' + cy + '" r="43" fill="#0E0E10" stroke="rgba(255,255,255,0.11)" stroke-width="0.9" />'
+    + '<circle cx="' + cx + '" cy="' + cy + '" r="27" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="0.7" />';
   for (let i = 0; i < units.length; i++) {
     const u = units[i] || {};
     const kind = SUBDIAL_COLORS[u.kind] ? u.kind : 'reserved';
@@ -483,12 +431,12 @@ function renderSubDial(groupId, cx, cy, units, centerVal, centerSub, isAlert) {
     const a1 = 270 + i * step + gap;
     const a2 = 270 + (i + 1) * step - gap;
     const tip = esc(u.name || ('GPU ' + i)) + ' · ' + Math.round(Number(u.util_pct || 0)) + '% · ' + esc(u.activity || kind);
-    segs += '<path' + cls + ' d="' + arcPath(cx, cy, 40, a1, a2) + '" fill="none" stroke="' + color + '" stroke-width="' + strokeW + '" stroke-linecap="round"><title>' + tip + '</title></path>';
+    segs += '<path' + cls + ' d="' + arcPath(cx, cy, 35, a1, a2) + '" fill="none" stroke="' + color + '" stroke-width="' + strokeW + '" stroke-linecap="round"><title>' + tip + '</title></path>';
   }
   const valCls = isAlert ? 'subdial-val mono alert' : 'subdial-val mono';
   el.innerHTML = segs
     + '<text x="' + cx + '" y="' + (cy - 1) + '" text-anchor="middle" class="' + valCls + '">' + esc(centerVal) + '</text>'
-    + '<text x="' + cx + '" y="' + (cy + 13) + '" text-anchor="middle" class="subdial-lbl mono">' + esc(centerSub) + '</text>';
+    + '<text x="' + cx + '" y="' + (cy + 11.5) + '" text-anchor="middle" class="subdial-lbl mono">' + esc(centerSub) + '</text>';
 }
 
 function renderSubDials(live) {
@@ -511,8 +459,8 @@ function renderSubDials(live) {
   const rtxActive = rtxUnits.filter(u => u.kind !== 'idle' && u.kind !== 'reserved').length;
   const spActive = sparkUnits.filter(u => u.kind !== 'idle' && u.kind !== 'reserved').length;
 
-  renderSubDial('sub-rtx', 126, 420, rtxUnits.length ? rtxUnits : Array.from({length: 32}, () => ({kind:'reserved'})), avgRtx + '%', (rtxUnits.length || 32) + '× RTX', rtxActive === 0 && rtxUnits.length > 0);
-  renderSubDial('sub-spark', 314, 420, sparkUnits.length ? sparkUnits : Array.from({length: 8}, () => ({kind:'reserved'})), spActive + '/' + (sparkUnits.length || 8), 'SPARK', false);
+  renderSubDial('sub-rtx', 162, 266, rtxUnits.length ? rtxUnits : Array.from({length: 32}, () => ({kind:'reserved'})), avgRtx + '%', (rtxUnits.length || 32) + '× RTX', rtxActive === 0 && rtxUnits.length > 0);
+  renderSubDial('sub-spark', 278, 266, sparkUnits.length ? sparkUnits : Array.from({length: 8}, () => ({kind:'reserved'})), spActive + '/' + (sparkUnits.length || 8), 'SPARK', false);
 }
 
 function renderClusterStrip(live) {
@@ -537,8 +485,9 @@ function renderClusterStrip(live) {
       + '<span class="mono">' + esc(Math.round(Number(c.pct || 0)) + '% · ' + metric) + '</span>'
       + '</div>';
   }
-  const spBits = [esc((aux.v21_chunks_done ?? 0) + '/36 v21')];
-  if (aux.bunny?.pass_tag) spBits.push(esc('bunny ' + Math.round(Number(aux.bunny.pct || 0)) + '%'));
+  const spLabel = (aux.spark_chunks_done ?? aux.v21_chunks_done ?? 0) + '/' + (aux.spark_chunks_total ?? aux.v21_chunks_total ?? 36) + ' ' + (aux.spark_dataset || 'v21');
+  const spBits = [esc(spLabel)];
+  if (aux.bunny?.pass_tag) spBits.push(esc('bunny ' + (aux.bunny.pct != null ? Math.round(Number(aux.bunny.pct)) + '%' : aux.bunny.pass_tag)));
   if (aux.blossom?.round) spBits.push(esc('blossom ' + aux.blossom.round + (aux.blossom.best_di1k ? ' ' + Number(aux.blossom.best_di1k).toFixed(2) : '')));
   html += '<div class="cluster-pill">'
     + '<span class="dot karpo"></span>'
@@ -568,7 +517,7 @@ function renderBlurb(lb, st, live) {
     const activeCls = clusters.filter(c => c.kind !== 'idle');
     const phases = activeCls.map(c => '<strong>' + esc(c.label) + '</strong> ' + esc(c.phase)).join(', ');
     const tokBit = tokK > 0 ? ' at <strong>' + esc(tokK) + 'k tok/s</strong>' : '';
-    const spBit = '<strong>' + esc(aux.v21_chunks_done ?? 0) + '/36</strong> v21 chunks';
+    const spBit = '<strong>' + esc(aux.spark_chunks_done ?? aux.v21_chunks_done ?? 0) + '/' + esc(aux.spark_chunks_total ?? aux.v21_chunks_total ?? 36) + '</strong> ' + esc(aux.spark_dataset || 'v21') + ' chunks';
     s1Html = '<strong>' + esc(freeActive) + '/' + esc(freeTotal) + '</strong> free GPUs active (' + esc(pwrKw) + ' kW' + tokBit + '): '
       + (phases || '<span class="blurb-alert">clusters idle</span>') + ' · Sparks ' + spBit + '.';
   }
@@ -589,7 +538,7 @@ function renderBlurb(lb, st, live) {
 
   let s2Html = '';
   if (latest150) {
-    const cleanLatest = String(latest150.model_id || 'Tern-150M').replace(/_q1_o1$/i, '').replace(/_di03$/i, '');
+    const cleanLatest = String(latest150.model_id || 'Herb-150M').replace(/_q1_o1$/i, '').replace(/_di03$/i, '');
     const latestScore = Number(latest150.decision_index);
     const sameAsBest = Math.abs(latestScore - best150Score) < 0.005 && latest150.model_id === lb?.best_150m?.model_id;
     s2Html = sameAsBest

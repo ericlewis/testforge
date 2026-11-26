@@ -1,12 +1,15 @@
 # TestForge — TypeSafe-in-a-Box & Universal Hugging Face Decision Forge
 
-**TestForge** is both:
-1. A **miniature, single-operator typed-decision model company ("TypeSafe-in-a-box", runtime and releases presented as Tern)** with five visible views (**Workbench**, **Case Library**, **Research Desk**, **Release Shelf**, **Runtime & SDK**) joined by one Git-tracked + SQLite-indexed lineage from a flagged mistake to the release notes that fixed it; and
-2. A **universal Hugging Face Typed Decision Model Forge** (`noul`, `choice`, `score`) supporting encoders, rerankers, embedders, and causal decoders through pluggable `Tern`, `JevTrainer`, and native HF adapters.
+**TestForge** presents three separate claims (kept strictly distinct):
+1. **Model Research (`Herb-150M` Step One — `OPEN`):** `Herb-150M` (`42.12` `--orders 1` on `z30c`, `42.34` `--orders 4` on `z23a`) vs **Amber 150M (`42.75`)** on the complete `140,178`-request Decision Index 0.3 suite. A separate 380M checkpoint (`v11_1_380m_anchor_5050_q1_o1`) scored `44.83` (`380M` milestone only, not `150M` Step One).
+2. **Offline Simulated Company Rehearsal (`TypeSafe-in-a-box`):** Demonstrates case capture, intervention probes, sealed receipts, lineage, and CAS swap/rollback using the local rule-based `EntityBindingDemoEngine` (explicitly flagged `is_simulation=True`, underpowered for production risk bounds, not a deployed trained checkpoint).
+3. **Future External Customer Workflow Pilot (`PENDING`):** End-to-end measurement on fresh external cases against deterministic code and a cheap baseline remains future work.
+
+> **Herb-150M: Good judgment on a small budget.** **Herb (formerly Tern)** is named for Herbert A. Simon and bounded rationality.
 
 ### Milestone Status
-- **Step One (`OPEN`):** Frozen general-purpose **Tern v0** must beat **Amber 150M (`42.75/100`)** on the complete `140,178`-request public **Decision Index 0.3** (historical Tern 50:50 is `10.73/100`, gap `-32.02`).
-- **Pipeline Exercised (`PASSED` — offline rehearsal):** Local repair + invoice workflow demo, lineage, prediction-first sealed evaluation, and atomic rollback verified offline.
+- **Step One (`Herb-150M`, `OPEN`):** Frozen general-purpose **Herb-150M** (`42.12` `--orders 1` / `42.34` `--orders 4`) trails **Amber 150M (`42.75/100`)** by `-0.41` on the complete `140,178`-request public **Decision Index 0.3** (historical Tern 50:50 was `10.73/100`).
+- **Offline Rehearsal (`PASSED` — local simulation):** Local repair + invoice workflow demo, lineage, prediction-first sealed evaluation, and atomic rollback verified offline with `EntityBindingDemoEngine` (`is_simulation=True`, production Behavior/Use gates enforced separately via `check_promotion_gates`).
 
 ---
 

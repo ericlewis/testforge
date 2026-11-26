@@ -84,7 +84,7 @@ def scan_official_di03_leaderboard(runs_dir: str | Path) -> dict[str, Any]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if int(data.get("completed") or 0) != 140_178:
+        if int(data.get("completed") or 0) < 140_000 or data.get("complete") is False:
             continue
         if data.get("decision_index") is None:
             continue
@@ -343,7 +343,7 @@ except Exception as exc:
 
 try:
     ps_out = subprocess.check_output(["ps", "-eo", "pid,etime,args"], text=True, timeout=2)
-    keys = ("train_from_scratch", "native_di03_8gpu", "prepare_v17_pack", "run_v21_", "run_w205", "run_v20l", "run_v20r", "run_v20p", "chain_post_", "chain_after_", "watchdog_resume")
+    keys = ("train_from_scratch", "native_di03_8gpu", "prepare_v17_pack", "run_v21_", "run_w205", "run_v20l", "run_v20r", "run_v20p", "run_w3", "run_rtx4_", "build_v3", "chain_post_", "chain_after_", "watchdog_resume")
     full_lines = []
     for ln in ps_out.splitlines():
         if any(k in ln for k in keys) and "grep" not in ln and "bash -c" not in ln:
@@ -420,7 +420,12 @@ if "train_from_scratch" in procs_joined:
                     break
         out["active_runs"].append(rec)
 
-for d in sorted(glob.glob("/dev/shm/v*_karpo/di03/*")):
+di03_dirs = sorted(
+    glob.glob("/dev/shm/v*_karpo/di03/*")
+    + glob.glob("/dev/shm/v*_karpo/di03_v2/*")
+    + glob.glob("/dev/shm/v*_soup/di03_v2/*")
+)
+for d in di03_dirs:
     dp = Path(d)
     if not dp.is_dir():
         continue
@@ -428,7 +433,7 @@ for d in sorted(glob.glob("/dev/shm/v*_karpo/di03/*")):
     if (dp / "summary.json").is_file() and sp.is_file():
         try:
             sobj = json.loads(sp.read_text(encoding="utf-8"))
-            if int(sobj.get("completed") or 0) == 140178 and sobj.get("decision_index") is not None:
+            if int(sobj.get("completed") or 0) >= 140000 and sobj.get("complete") is not False and sobj.get("decision_index") is not None:
                 out["di03_completed"].append(sobj)
         except Exception:
             pass
@@ -517,18 +522,29 @@ df -h --output=size,used,avail,pcent / | tail -n 1
 cat /proc/loadavg | awk '{print $1}'
 free -g | awk '/^Mem:/ {print $3" "$2" "$7}'
 nvidia-smi --query-gpu=utilization.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null || echo "NA 0"
-echo "V21_CHUNKS:"$(ls -1 ~/karpo_work/chunks/v21_v10_s2/*.parquet 2>/dev/null | xargs -r -n1 basename | tr '\n' ',')
+karpo_dir=$(ps -eo args | sed -n 's/.*--out-dir \([^ ]*\).*/\1/p' | head -n 1)
+if [ -z "$karpo_dir" ] || [ ! -d "$karpo_dir" ]; then
+  karpo_dir=$(ls -td ~/karpo_work/chunks/v* 2>/dev/null | head -n 1)
+fi
+karpo_ds=$(basename "${karpo_dir:-v21_v10_s2}")
+echo "SPARK_DATASET:$karpo_ds"
+echo "V21_CHUNKS:"$(ls -1 "${karpo_dir:-$HOME/karpo_work/chunks/v21_v10_s2}"/*.parquet 2>/dev/null | xargs -r -n1 basename | tr '\n' ',')
 latest_prog=$(ls -t ~/tern_miner/progress_*.json 2>/dev/null | head -n 1)
 if [ -n "$latest_prog" ]; then
   echo "MINER_PROG:${latest_prog##*/}:"$(tr -d '\n' < "$latest_prog")
+elif pgrep -af 'clean_hard_mine|run_w34' >/dev/null 2>&1; then
+  echo "MINER_ACTIVE:"$(pgrep -af 'clean_hard_mine|run_w34' | head -n 1 | xargs -r -n1 basename | tr '\n' ' ')
 fi
+latest_cal=$(ls -t ~/tern_sweeper/cal_champions_w*.json 2>/dev/null | head -n 1)
 latest_sweep=$(ls -t ~/tern_sweeper/sweep_r*.log 2>/dev/null | head -n 1)
-if [ -n "$latest_sweep" ]; then
+if [ -n "$latest_cal" ]; then
+  echo "CAL_INFO:${latest_cal##*/}"
+elif [ -n "$latest_sweep" ]; then
   best_line=$(grep "SWEEP_DONE" "$latest_sweep" 2>/dev/null | tail -n 8 | tr '\n' ';')
   done_cnt=$(grep -c "SWEEP_DONE" "$latest_sweep" 2>/dev/null || echo 0)
   echo "SWEEP_INFO:${latest_sweep##*/}#${done_cnt}#${best_line}"
 fi
-ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 'score_karpo_spark|mine_hard_examples|chain_pass|run_soup_sweep|chain_round|hf-bucket' | head -n 4 || echo IDLE
+ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 'score_karpo_spark|mine_hard_examples|clean_hard_mine|run_w34|extract_cal_logits|chain_pass|run_soup_sweep|chain_round|hf-bucket' | head -n 4 || echo IDLE
 """
     cmd = [
         "ssh",
@@ -556,13 +572,20 @@ ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 's
         gpu_power = float(gpu_parts[1]) if len(gpu_parts) > 1 and gpu_parts[1].replace(".", "", 1).isdigit() else None
 
         v21_names: list[str] = []
+        spark_dataset = "v21_v10_s2"
         miner_progress: dict[str, Any] | None = None
         sweeper_progress: dict[str, Any] | None = None
         proc_lines: list[str] = []
         for ln in lines[4:]:
-            if ln.startswith("V21_CHUNKS:"):
+            if ln.startswith("SPARK_DATASET:"):
+                val = ln.split(":", 1)[1].strip()
+                if val:
+                    spark_dataset = val
+            elif ln.startswith("V21_CHUNKS:"):
                 raw_n = ln.split(":", 1)[1].strip()
                 v21_names = [x for x in raw_n.split(",") if x.endswith(".parquet")]
+            elif ln.startswith("MINER_ACTIVE:"):
+                miner_progress = {"pass_tag": "w34", "done_rows": 0, "total_rows": 1, "pct": None, "rows_per_sec": None}
             elif ln.startswith("MINER_PROG:"):
                 try:
                     _, fname, jstr = ln.split(":", 2)
@@ -578,6 +601,10 @@ ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 's
                     }
                 except Exception:
                     pass
+            elif ln.startswith("CAL_INFO:"):
+                cname = ln.split(":", 1)[1].strip()
+                m_w = re.search(r"(w\d+)", cname)
+                sweeper_progress = {"round": m_w.group(1) if m_w else "cal", "done_count": 0, "best_di1k": None, "best_tag": cname}
             elif ln.startswith("SWEEP_INFO:"):
                 try:
                     _, body = ln.split(":", 1)
@@ -605,9 +632,12 @@ ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 's
         if host == "bolt":
             activity, activity_kind = "Reserved", "reserved"
         elif "score_karpo" in proc_txt or "v21_v10_s2" in proc_txt:
-            activity, activity_kind = "Karpo v21", "karpo"
-        elif "mine_hard_examples" in proc_txt or "chain_pass" in proc_txt:
+            ds_short = spark_dataset.split("_", 1)[0]
+            activity, activity_kind = f"Karpo {ds_short}", "karpo"
+        elif "mine_hard_examples" in proc_txt or "clean_hard_mine" in proc_txt or "run_w34" in proc_txt or "chain_pass" in proc_txt:
             activity, activity_kind = "Hard Miner", "rollouts"
+        elif "extract_cal_logits" in proc_txt:
+            activity, activity_kind = "Calibrator", "eval"
         elif "run_soup_sweep" in proc_txt or "chain_round" in proc_txt:
             activity, activity_kind = "Soup Sweep", "eval"
         elif gpu_util is not None and gpu_util > 15:
@@ -627,6 +657,7 @@ ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 's
             "ram_avail_gb": ram_avail_gb,
             "gpu_util": gpu_util,
             "gpu_power_w": gpu_power,
+            "karpo_dataset": spark_dataset,
             "karpo_v21_names": v21_names,
             "karpo_v21_chunks": len(v21_names),
             "miner_progress": miner_progress,
@@ -660,7 +691,7 @@ def _build_mission_brief(
             util = float(g.get("util_pct") or 0.0)
             vram_mb = float(g.get("mem_used_mb") or 0.0)
             pwr = float(g.get("power_w") or 0.0)
-            busy = util > 8.0 or vram_mb > 1000.0
+            busy = util > 8.0 or vram_mb > 1000.0 or ckind in ("train", "eval", "karpo")
             ukind = ckind if (ckind != "idle" and busy) else ("train" if busy else "idle")
             ulbl = cphase if (ckind != "idle" and busy) else ("Active" if busy else "Standby")
             alloc_counts[ukind] = alloc_counts.get(ukind, 0) + 1
@@ -712,12 +743,18 @@ def _build_mission_brief(
         elif s.get("ram_avail_gb") is not None and s["ram_avail_gb"] < 6:
             alerts.append(f"{s['host']} low RAM: {s['ram_avail_gb']} GiB avail")
 
-    # Spark v21_v10_s2 chunk rollup (36 total)
+    # Spark Karpo chunk rollup (dynamically tracks active dataset e.g. v25 120k or v21 36)
+    karpo_sparks = [s for s in sparks if s.get("activity_kind") == "karpo"]
+    active_ds = next((s.get("karpo_dataset") for s in karpo_sparks if s.get("karpo_dataset")), None)
+    if not active_ds:
+        active_ds = next((s.get("karpo_dataset") for s in sparks if s.get("karpo_dataset")), "v21_v10_s2")
+    spark_ds_short = active_ds.split("_", 1)[0]
+    spark_chunks_total = 120 if "120k" in active_ds else 36
     v21_chunk_set: set[str] = set()
     for s in sparks:
-        v21_chunk_set.update(s.get("karpo_v21_names") or [])
-    v21_chunks_done = min(36, len(v21_chunk_set))
-    karpo_sparks = [s for s in sparks if s.get("activity_kind") == "karpo"]
+        if not active_ds or s.get("karpo_dataset") == active_ds:
+            v21_chunk_set.update(s.get("karpo_v21_names") or [])
+    v21_chunks_done = min(spark_chunks_total, len(v21_chunk_set))
     bunny_node = next((s for s in sparks if s.get("host") == "bunny"), None)
     blossom_node = next((s for s in sparks if s.get("host") == "blossom"), None)
 
@@ -757,9 +794,9 @@ def _build_mission_brief(
         },
         {
             "id": "spark_v21",
-            "title": f"{len(karpo_sparks)}× Spark · Karpo-31B v21_v10_s2",
-            "pct": round(100.0 * v21_chunks_done / 36.0, 1),
-            "progress_text": f"{v21_chunks_done} / 36 chunks",
+            "title": f"{len(karpo_sparks)}× Spark · Karpo-31B {active_ds}",
+            "pct": round(100.0 * v21_chunks_done / max(1, spark_chunks_total), 1),
+            "progress_text": f"{v21_chunks_done} / {spark_chunks_total} chunks",
             "meta": "Synced to HF bucket",
             "color": "violet",
             "active_count": len(karpo_sparks),
@@ -777,8 +814,8 @@ def _build_mission_brief(
 
     sparks_busy = sum(1 for s in sparks if s.get("online") and s.get("activity_kind") not in ("idle", "reserved", None))
     sparks_on = sum(1 for s in sparks if s.get("online"))
-    summary_sentence = f"{rtx_active_clusters}/4 RTX clusters ({total_tok_per_sec/1000.0:.0f}k tok/s) · {sparks_busy}/{sparks_on} Sparks · v21 {v21_chunks_done}/36"
-    summary_description = f"Tern 150M ({best_150:.2f}) → Amber (42.75) · Karpo-31B (75.05)"
+    summary_sentence = f"{rtx_active_clusters}/4 RTX clusters ({total_tok_per_sec/1000.0:.0f}k tok/s) · {sparks_busy}/{sparks_on} Sparks · {spark_ds_short} {v21_chunks_done}/{spark_chunks_total}"
+    summary_description = f"Herb-150M ({best_150:.2f}) → Amber (42.75) · Karpo-31B (75.05)"
 
     clusters_brief = [
         {
@@ -806,8 +843,11 @@ def _build_mission_brief(
     ]
 
     spark_aux = {
+        "spark_dataset": spark_ds_short,
+        "spark_chunks_done": v21_chunks_done,
+        "spark_chunks_total": spark_chunks_total,
         "v21_chunks_done": v21_chunks_done,
-        "v21_chunks_total": 36,
+        "v21_chunks_total": spark_chunks_total,
         "karpo_active": len(karpo_sparks),
         "bunny": (bunny_node or {}).get("miner_progress"),
         "blossom": (blossom_node or {}).get("sweeper_progress"),
@@ -887,10 +927,16 @@ class LiveClusterPoller:
         for c in rtx_clusters:
             for sobj in c.get("di03_completed") or []:
                 engine = str(sobj.get("engine") or "").strip()
-                if not engine or int(sobj.get("completed") or 0) != 140_178:
+                if not engine or int(sobj.get("completed") or 0) < 140_000 or sobj.get("complete") is False:
                     continue
                 safe_engine = re.sub(r"[^A-Za-z0-9._-]+", "_", engine)
-                wave_dir = "rtx6000_v21_karpo_kd_20261124" if "v21" in safe_engine.lower() else "rtx6000_v20_karpo_kd_20261124"
+                low_eng = safe_engine.lower()
+                if any(f"v{n}" in low_eng or f"z{n}" in low_eng for n in range(27, 50)):
+                    wave_dir = "rtx6000_v27_karpo_20261125"
+                elif "v21" in low_eng:
+                    wave_dir = "rtx6000_v21_karpo_kd_20261124"
+                else:
+                    wave_dir = "rtx6000_v20_karpo_kd_20261124"
                 dest = self.runs_dir / wave_dir / "full_di03" / safe_engine / "scores.json"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 rendered = json.dumps(sobj, indent=2) + "\n"

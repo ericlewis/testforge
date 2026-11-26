@@ -97,8 +97,9 @@ def compute_useful_automation(
 ) -> dict[str, Any]:
     """
     Company Metric #1 — Useful Automation:
-      Measures the fraction of eligible cases auto-resolved, empirical error rate on automated
-      cases, whether the tolerated error bound is met, and average cost per correctly resolved case.
+      Measures the fraction of eligible cases auto-resolved, empirical error rate AND exact
+      one-sided 95% Clopper-Pearson upper error bound (`exact_binomial_95_risk_ucb`) on
+      automated cases, whether the tolerated error bound is met, and cost per correctly resolved case.
     """
     n = len(automated_flags)
     if n == 0:
@@ -106,13 +107,20 @@ def compute_useful_automation(
             "eligible_cases": 0,
             "automation_rate": 0.0,
             "automated_error_rate": 0.0,
-            "meets_error_tolerance": True,
+            "observed_error_rate_within_tolerance": True,
+            "exact_binomial_95_risk_ucb": 1.0,
+            "meets_production_risk_bound": False,
+            "meets_error_tolerance": False,
             "cost_per_resolved_case": 0.0,
         }
     n_auto = sum(1 for f in automated_flags if f)
     n_auto_err = sum(1 for f, ok in zip(automated_flags, automated_correct_flags) if f and not ok)
     n_escalated = n - n_auto
     auto_err_rate = float(n_auto_err) / float(n_auto) if n_auto > 0 else 0.0
+    from testforge.box.identities import exact_binomial_risk_ucb
+
+    risk_ucb = exact_binomial_risk_ucb(n_auto_err, n_auto, confidence=0.95)
+    meets_bound = bool(n_auto > 0 and risk_ucb <= float(tolerated_error_rate))
     total_cost = n * cost_inference + n_escalated * cost_review + n_auto_err * cost_error
     n_resolved_correctly = (n_auto - n_auto_err) + n_escalated  # escalated handled by human review
     return {
@@ -122,7 +130,10 @@ def compute_useful_automation(
         "automation_rate": round(float(n_auto) / float(n), 4),
         "automated_error_rate": round(auto_err_rate, 4),
         "tolerated_error_rate": float(tolerated_error_rate),
-        "meets_error_tolerance": auto_err_rate <= tolerated_error_rate,
+        "observed_error_rate_within_tolerance": auto_err_rate <= float(tolerated_error_rate),
+        "exact_binomial_95_risk_ucb": round(float(risk_ucb), 4),
+        "meets_production_risk_bound": meets_bound,
+        "meets_error_tolerance": meets_bound,
         "cost_per_resolved_case": round(total_cost / max(1, n_resolved_correctly), 4),
     }
 

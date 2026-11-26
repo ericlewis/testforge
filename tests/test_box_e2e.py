@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -223,8 +224,10 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
         repair_wf = load_workflow_dir(_WORKFLOWS_DIR / "repair_triage")
         invoice_wf = load_workflow_dir(_WORKFLOWS_DIR / "invoice_matching")
         engines = build_default_engine_registry()
-        v1 = engines.get("tern-150m-v0.1")
-        v2 = engines.get("tern-150m-v0.2")
+        v1 = engines.get("herb-150m-v0.1")
+        v2 = engines.get("herb-150m-v0.2")
+        self.assertIs(engines.get("tern-150m-v0.1"), v1)
+        self.assertIs(engines.get("tern-150m-v0.2"), v2)
 
         # 1. Linguistic incident ("The loaner passed. We still need to test your original.")
         t_v1_trap = run_workflow(repair_wf, v1, repair_wf.examples[0]["state"])
@@ -331,8 +334,10 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
         repair_wf = load_workflow_dir(_WORKFLOWS_DIR / "repair_triage")
         wfs = {"repair_triage": repair_wf}
         engines = build_default_engine_registry()
-        v1 = engines.get("tern-150m-v0.1")
-        v2 = engines.get("tern-150m-v0.2")
+        v1 = engines.get("herb-150m-v0.1")
+        v2 = engines.get("herb-150m-v0.2")
+        self.assertIs(engines.get("tern-150m-v0.1"), v1)
+        self.assertIs(engines.get("tern-150m-v0.2"), v2)
 
         blind_requests = [
             {"request_id": "req_1", "workflow_id": "repair_triage", "state": repair_wf.examples[0]["state"]},
@@ -451,7 +456,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
         self.assertTrue(hist["informed_development_on_miss"])
 
         mock_try = evaluate_step_one_benchmark_gate(
-            candidate_release_id="tern-mock",
+            candidate_release_id="herb-mock",
             candidate_score=55.0,
             eligible_requests_scored=140_178,
             unsupported_count=0,
@@ -466,7 +471,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
         self.assertFalse(mock_try["step_one_passed"])
 
         partial_try = evaluate_step_one_benchmark_gate(
-            candidate_release_id="tern-partial",
+            candidate_release_id="herb-partial",
             candidate_score=55.0,
             eligible_requests_scored=5_000,
             unsupported_count=0,
@@ -480,7 +485,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
         self.assertFalse(partial_try["step_one_passed"])
 
         valid_win = evaluate_step_one_benchmark_gate(
-            candidate_release_id="tern-v0-candidate",
+            candidate_release_id="herb-v0-candidate",
             candidate_score=44.10,
             eligible_requests_scored=140_178,
             unsupported_count=0,
@@ -504,7 +509,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
             store = CaseLibraryStore(bd)
             lineage = store.query_lineage("INC-repair-001")
             self.assertEqual([f["case_family_id"] for f in lineage["case_families"]], ["CF-entity-binding-001"])
-            self.assertEqual([r["release_id"] for r in lineage["releases"]], ["tern-150m-v0.2"])
+            self.assertEqual([r["release_id"] for r in lineage["releases"]], ["herb-150m-v0.2"])
             self.assertGreaterEqual(len(lineage["experiments"]), 3)
 
             # Idempotent event_key capture: saving a new incident with duplicate event_key returns existing record
@@ -513,7 +518,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
                 IncidentRecord(
                     incident_id="INC-repair-DUP",
                     workflow_id="repair_triage",
-                    release_id="tern-150m-v0.1",
+                    release_id="herb-150m-v0.1",
                     state={"ticket_id": "RMA-20418"},
                     visible_state_id="vis_dup",
                     flagged_qid="customer_unit_verified",
@@ -532,16 +537,16 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
             # Atomic CAS promotion rejects stale expected_current_release_id
             with self.assertRaises(RuntimeError):
                 store.stage_and_promote_release(
-                    release_id="tern-150m-v0.1",
+                    release_id="herb-150m-v0.1",
                     expected_current_release_id="wrong-release-id",
                 )
             ptr = store.read_active_pointer()
             self.assertIsNotNone(ptr)
-            self.assertEqual(ptr["active_release_id"], "tern-150m-v0.2")
-            self.assertEqual(ptr["previous_release_id"], "tern-150m-v0.1")
+            self.assertEqual(ptr["active_release_id"], "herb-150m-v0.2")
+            self.assertEqual(ptr["previous_release_id"], "herb-150m-v0.1")
 
             # 4 separate claims + honest remaining failure
-            rel_v2 = next(r for r in store.list_releases() if r["release_id"] == "tern-150m-v0.2")
+            rel_v2 = next(r for r in store.list_releases() if r["release_id"] == "herb-150m-v0.2")
             self.assertIn("audited_fact", rel_v2["four_claims"]["claim_3_judgment_quality_by_semantics"])
             self.assertIn("reviewer_consensus", rel_v2["four_claims"]["claim_3_judgment_quality_by_semantics"])
             self.assertTrue(rel_v2["four_claims"]["claim_4_useful_automation"]["permanent_regressions_passed"])
@@ -553,8 +558,8 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
             engines = build_default_engine_registry()
             runner = ShadowModeRunner(
                 repair_wf,
-                engines.get("tern-150m-v0.1"),
-                engines.get("tern-150m-v0.2"),
+                engines.get("herb-150m-v0.1"),
+                engines.get("herb-150m-v0.2"),
                 store=store,
                 agreement_audit_rate=1.0,
                 confident_auto_audit_rate=1.0,
@@ -577,7 +582,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as resp:
                     st_data = json.loads(resp.read().decode("utf-8"))
-                    self.assertEqual(st_data["installed_release_id"], "tern-150m-v0.2")
+                    self.assertEqual(st_data["installed_release_id"], "herb-150m-v0.2")
                     self.assertEqual(st_data["step_one_status"]["status"], "OPEN")
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/lineage/INC-repair-001", timeout=5) as resp:
@@ -599,8 +604,8 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
                     {
                         "workflow_id": "repair_triage",
                         "state": repair_wf.examples[0]["state"],
-                        "release_a": "tern-150m-v0.1",
-                        "release_b": "tern-150m-v0.2",
+                        "release_a": "herb-150m-v0.1",
+                        "release_b": "herb-150m-v0.2",
                     },
                 )
                 self.assertTrue(cmp_res["action_changed"])
@@ -609,7 +614,7 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
                     "/api/flag",
                     {
                         "workflow_id": "repair_triage",
-                        "release_id": "tern-150m-v0.2",
+                        "release_id": "herb-150m-v0.2",
                         "state": repair_wf.examples[5]["state"],
                         "flagged_qid": "customer_unit_verified",
                         "expected_option_id": "yes",
@@ -620,19 +625,71 @@ class TestTypeSafeInABoxE2E(unittest.TestCase):
                 )
                 self.assertEqual(flagged["disposition"], "capability_gap")
 
-                # Atomic rollback via POST /api/rollback restores tern-150m-v0.1
+                # Atomic rollback via POST /api/rollback restores herb-150m-v0.1
                 rolled = _post("/api/rollback", {"approver": "test-op"})
                 self.assertTrue(rolled["installed"])
-                self.assertEqual(app.store.get_installed_release_id(), "tern-150m-v0.1")
+                self.assertEqual(app.store.get_installed_release_id(), "herb-150m-v0.1")
 
-                # Revocation blocks future exports & flags tern-150m-v0.2 in lineage
+                # Revocation blocks future exports & flags herb-150m-v0.2 in lineage
                 rev = store.revoke_incident("INC-repair-001", reason="customer_erasure_request")
                 self.assertEqual(rev["permission_scope"], "revoked")
                 self.assertTrue(rev["future_export_blocked"])
-                self.assertIn("tern-150m-v0.2", rev["affected_releases_flagged_for_review"])
+                self.assertIn("herb-150m-v0.2", rev["affected_releases_flagged_for_review"])
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_audit_hardening_gates_hex_digests_and_teacher_compliance(self) -> None:
+        from testforge.box.sealed_eval import PromotionGateError, check_promotion_gates
+        from testforge.calibration.metrics import compute_useful_automation
+        from testforge.flywheel.turn_runner import _resolve_teacher_pair
+
+        # 1. Binomial 95% risk UCB: 7 error-free cases gives >34% UCB -> fails 5% production risk bound
+        ua7 = compute_useful_automation([True] * 7, [True] * 7, tolerated_error_rate=0.05)
+        self.assertTrue(ua7["observed_error_rate_within_tolerance"])
+        self.assertGreater(ua7["exact_binomial_95_risk_ucb"], 0.30)
+        self.assertFalse(ua7["meets_production_risk_bound"])
+        self.assertFalse(ua7["meets_error_tolerance"])
+
+        # 2. Promotion gate blocks simulation & underpowered scorecards
+        underpowered_sc = {
+            "behavior_receipt": {"paired_vs_comparator": {"delta": 0.5, "ci_lo": 0.1, "meets_5pp_and_ci_gate": True}},
+            "use_receipt": {
+                "verdict_scope": "offline_research_verdict_only_underpowered",
+                "independent_auto_families": 4,
+                "exact_binomial_95_risk_ucb": 0.5271,
+            },
+        }
+        with self.assertRaises(PromotionGateError):
+            check_promotion_gates(underpowered_sc, is_simulation=True, enforce=True)
+        with self.assertRaises(PromotionGateError):
+            check_promotion_gates(underpowered_sc, is_simulation=False, enforce=True)
+
+        # 3. Step One gate rejects non-hex descriptive strings as digests
+        fake_digest_res = evaluate_step_one_benchmark_gate(
+            candidate_release_id="fake",
+            candidate_score=45.0,
+            eligible_requests_scored=140_178,
+            unsupported_count=0,
+            inference_error_count=0,
+            model_sha256="v11_1_380m_anchor_5050_q1_o1_rtx6000",
+            renderer_sha256="lean_start_qpc1_o1",
+            suite_sha256="b2b56d6fb636837ca469e689087bdbf373dda8de7638aa2da6793e6eda0792d5",
+            scorer_sha256="official_di_0_3_scorer",
+            predictions_sha256="aa59dd2c4d88da2c68e3f06e674ded0fb49d3858743215ecf2663d4e4e76656a",
+        )
+        self.assertFalse(fake_digest_res["step_one_passed"])
+
+        # 4. TypeSafe/Jev teacher requires explicit env opt-in (compliance guard)
+        prev = os.environ.pop("TESTFORGE_ALLOW_TYPESAFE_TEACHER", None)
+        try:
+            with self.assertRaises(PermissionError):
+                _resolve_teacher_pair("both", primary_concurrency=1, secondary_concurrency=1, secondary_fraction=0.1)
+            with self.assertRaises(PermissionError):
+                _resolve_teacher_pair("typesafe", primary_concurrency=1, secondary_concurrency=1, secondary_fraction=0.1)
+        finally:
+            if prev is not None:
+                os.environ["TESTFORGE_ALLOW_TYPESAFE_TEACHER"] = prev
 
 
 if __name__ == "__main__":

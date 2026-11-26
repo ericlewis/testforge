@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "testforge"
 version = "0.1.0"
-description = "Universal Hugging Face Typed Decision Model Forge (noul / choice / score) and TypeSafe-in-a-Box (Tern) local control plane — sealed evaluation, zero-mass quarantine, proper scoring, governance, schemalab, W-Clip distillation, calibration, and offline RLCD flywheel."
+description = "Universal Hugging Face Typed Decision Model Forge (noul / choice / score) and TypeSafe-in-a-Box (Herb, formerly Tern) local control plane — sealed evaluation, zero-mass quarantine, proper scoring, governance, schemalab, W-Clip distillation, calibration, and offline RLCD flywheel."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}

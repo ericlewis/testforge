@@ -39,6 +39,7 @@ from testforge.box.identities import compute_visible_state_id
 from testforge.box.interventions import InterventionBench
 from testforge.box.live_telemetry import LiveClusterPoller, scan_official_di03_leaderboard
 from testforge.box.releases import ShadowModeRunner, compute_company_metrics
+from testforge.box.sealed_eval import check_promotion_gates
 from testforge.box.ui_template import WORKBENCH_HTML
 from testforge.box.workflows import WorkflowPackage, list_workflows, run_workflow
 from testforge.flywheel.orchestrator import HypothesisLedger
@@ -62,8 +63,9 @@ class WorkbenchApp:
         self.runs_dir = Path(runs_dir).resolve() if runs_dir else (self.workflows_dir.parent / "runs").resolve()
         self.store = CaseLibraryStore(box_data_dir)
         self.engines = engine_registry or build_default_engine_registry()
-        if (self.store.root / "releases" / "tern-150m-v0.3.json").is_file() and "tern-150m-v0.3" not in self.engines.list_ids():
-            self.engines.register(EntityBindingDemoEngine("tern-150m-v0.3", mode="candidate_v0_3"))
+        for v3_slug in ("herb-150m-v0.3", "tern-150m-v0.3"):
+            if (self.store.root / "releases" / f"{v3_slug}.json").is_file() and v3_slug not in self.engines.list_ids():
+                self.engines.register(EntityBindingDemoEngine(v3_slug, mode="candidate_v0_3"))
         self.poller = LiveClusterPoller(ttl_seconds=15.0, runs_dir=self.runs_dir)
         self.workflows: dict[str, WorkflowPackage] = {
             w.workflow_id: w for w in list_workflows(self.workflows_dir)
@@ -586,10 +588,18 @@ def create_workbench_server(
                     self._send_json(res)
                     return
                 if parsed.path == "/api/install":
+                    rel_id = body["release_id"]
+                    if body.get("scorecard") is not None:
+                        rel_meta = next((r for r in app.store.list_releases() if r.get("release_id") == rel_id), {})
+                        check_promotion_gates(
+                            body["scorecard"],
+                            is_simulation=bool(rel_meta.get("is_simulation", False)),
+                            enforce=True,
+                        )
                     install_kwargs: dict[str, Any] = {}
                     if "expected_current_release_id" in body:
                         install_kwargs["expected_current_release_id"] = body["expected_current_release_id"]
-                    rel = app.store.install_release(body["release_id"], **install_kwargs)
+                    rel = app.store.install_release(rel_id, **install_kwargs)
                     app.autopilot._sync_stage_state_from_store()
                     self._send_json(rel)
                     return
