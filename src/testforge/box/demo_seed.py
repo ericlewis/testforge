@@ -317,7 +317,7 @@ def seed_section7_demo(
         tokenizer_ref="dmis-lab/UltraBERT-150M",
         renderer_version="compact-v1",
         schema_version="typed-decision-1.13",
-        objective_policy="In-domain Herb (formerly Tern) synthetic baseline (incumbent prior to entity-binding fix).",
+        objective_policy="In-domain Herb synthetic baseline (incumbent prior to entity-binding fix).",
         calibration_thermometer={
             "fit_population": "mix_development",
             "transfer_population": "repair_triage + invoice_matching",

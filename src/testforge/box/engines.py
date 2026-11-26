@@ -1,4 +1,4 @@
-"""Pluggable DecisionEngine adapters (Herb — formerly Tern — JevTrainer, Hugging Face, and Section 7 local demo engines)."""
+"""Pluggable DecisionEngine adapters (Herb, JevTrainer, Hugging Face, and Section 7 local demo engines)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class DecisionEngine(Protocol):
 
 
 class TernRuntimeAdapter:
-    """Thin HTTP adapter pointing at a local Herb (formerly Tern) / Mac Studio inference server."""
+    """Thin HTTP adapter pointing at a local Herb / Mac Studio inference server."""
 
     backend_kind = "herb_http"
 

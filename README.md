@@ -5,7 +5,7 @@
 2. **Offline Simulated Company Rehearsal (`TypeSafe-in-a-box`):** Demonstrates case capture, intervention probes, sealed receipts, lineage, and CAS swap/rollback using the local rule-based `EntityBindingDemoEngine` (explicitly flagged `is_simulation=True`, underpowered for production risk bounds, not a deployed trained checkpoint).
 3. **Future External Customer Workflow Pilot (`PENDING`):** End-to-end measurement on fresh external cases against deterministic code and a cheap baseline remains future work.
 
-> **Herb-150M: Good judgment on a small budget.** **Herb (formerly Tern)** is named for Herbert A. Simon and bounded rationality.
+> **Herb-150M: Good judgment on a small budget.** **Herb** is named for Herbert A. Simon and bounded rationality.
 
 ### Milestone Status
 - **Step One (`Herb-150M`, `OPEN`):** Frozen general-purpose **Herb-150M** (`42.12` `--orders 1` / `42.34` `--orders 4`) trails **Amber 150M (`42.75/100`)** by `-0.41` on the complete `140,178`-request public **Decision Index 0.3** (historical Tern 50:50 was `10.73/100`).
