@@ -46,8 +46,15 @@ RUN mkdir -p src \
     && rm -rf src target/release/herb-serve target/release/deps/herb_serve* target/release/deps/libherb_serve*
 
 COPY src ./src
-RUN cargo build --release --features cuda,flash-attn \
-    --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'
+RUN rm -rf target/release/.fingerprint/herb-serve-* \
+           target/release/herb-serve \
+           target/release/deps/herb_serve* \
+           target/release/deps/libherb_serve* \
+    && find src -type f -exec touch {} + \
+    && cargo build --release --features cuda,flash-attn \
+       --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"' \
+    && LD_LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH}" \
+       /build/target/release/herb-serve --help | grep -q "Zero-Python Rust inference server"
 
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
 
@@ -67,9 +74,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /build/target/release/herb-serve /usr/local/bin/herb-serve
 
-# Fail at build time if any non-driver shared library is missing from the runtime image
-RUN ldd /usr/local/bin/herb-serve \
-    && ! (ldd /usr/local/bin/herb-serve | grep -v "libcuda.so.1" | grep "not found")
+# Fail at build time if any non-driver shared library is missing or the binary is a stub
+RUN ls -lh /usr/local/bin/herb-serve \
+    && ldd /usr/local/bin/herb-serve \
+    && ! (ldd /usr/local/bin/herb-serve | grep -v "libcuda.so.1" | grep "not found") \
+    && test "$(stat -c%s /usr/local/bin/herb-serve)" -gt 5000000 \
+    && grep -aq "Zero-Python Rust inference server" /usr/local/bin/herb-serve \
+    && grep -aq "run_mha" /usr/local/bin/herb-serve
 
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/herb-serve"]
