@@ -175,3 +175,16 @@ def join_prose_evidence(
             lines.append(f"FLAG: CONFLICTING_TIMESTAMPS ({', '.join(sorted(dup_ts))})")
 
     return "\n".join(lines)
+
+
+def should_escalate(joined_state: Any) -> bool:
+    """Returns True when pre-joined structured facts or prose evidence signal missing or conflicting data."""
+    if isinstance(joined_state, Mapping):
+        if joined_state.get("evidence_status") in ("missing_evidence", "conflict_detected"):
+            return True
+        if joined_state.get("missing_keys") or joined_state.get("conflicts"):
+            return True
+        return False
+    if isinstance(joined_state, str):
+        return "FLAG: MISSING_EVIDENCE" in joined_state or "FLAG: CONFLICTING_TIMESTAMPS" in joined_state
+    return False

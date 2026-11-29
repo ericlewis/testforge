@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import unittest
 
-from testforge.fact_join import JoinHop, join_prose_evidence, join_structured_facts
+from testforge.fact_join import JoinHop, join_prose_evidence, join_structured_facts, should_escalate
 
 
 class TestFactJoin(unittest.TestCase):
@@ -119,6 +119,63 @@ class TestFactJoin(unittest.TestCase):
             chunks + [{"chunk_id": "c4", "ts": "2026-11-26", "text": "Contradictory INV-418 payout note."}],
         )
         self.assertIn("FLAG: CONFLICTING_TIMESTAMPS (2026-11-26)", conflict)
+
+    def test_should_escalate_structured_and_prose(self) -> None:
+        tables = self._sample_tables()
+        hops = [JoinHop(from_field="active_shipment_id", to_table="shipments", to_key="shipment_id", label="shipment")]
+
+        ok_struct = join_structured_facts(
+            tables,
+            root_table="customers",
+            root_key="customer_id",
+            target_id="CUST-1",
+            hops=hops,
+            root_label="customer",
+            event_table="carrier_events",
+            event_fk="shipment_id",
+        )
+        self.assertFalse(should_escalate(ok_struct))
+
+        missing_struct = join_structured_facts(
+            dict(tables, shipments=[]),
+            root_table="customers",
+            root_key="customer_id",
+            target_id="CUST-1",
+            hops=hops,
+            root_label="customer",
+            event_table="carrier_events",
+            event_fk="shipment_id",
+        )
+        self.assertTrue(should_escalate(missing_struct))
+
+        conflict_struct = join_structured_facts(
+            dict(
+                tables,
+                carrier_events=list(tables["carrier_events"])
+                + [{"event_id": "E-3", "shipment_id": "SHIP-9", "ts": "2026-11-26T18:00:00Z", "status": "lost"}],
+            ),
+            root_table="customers",
+            root_key="customer_id",
+            target_id="CUST-1",
+            hops=hops,
+            root_label="customer",
+            event_table="carrier_events",
+            event_fk="shipment_id",
+        )
+        self.assertTrue(should_escalate(conflict_struct))
+
+        clean_prose = join_prose_evidence("INV-418", [{"chunk_id": "c1", "ts": "2026-11-26", "text": "INV-418 paid."}])
+        missing_prose = join_prose_evidence("INV-000", [{"chunk_id": "c1", "ts": "2026-11-26", "text": "INV-418 paid."}])
+        conflict_prose = join_prose_evidence(
+            "INV-418",
+            [
+                {"chunk_id": "c1", "ts": "2026-11-26", "text": "INV-418 paid."},
+                {"chunk_id": "c2", "ts": "2026-11-26", "text": "INV-418 disputed."},
+            ],
+        )
+        self.assertFalse(should_escalate(clean_prose))
+        self.assertTrue(should_escalate(missing_prose))
+        self.assertTrue(should_escalate(conflict_prose))
 
 
 if __name__ == "__main__":
