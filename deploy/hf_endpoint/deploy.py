@@ -1,0 +1,458 @@
+"""Upload custom HF handler/server files, provision/update a Dedicated Inference Endpoint, and smoke-test it."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from huggingface_hub import (
+    CommitOperationAdd,
+    HfApi,
+    create_inference_endpoint,
+    get_inference_endpoint,
+    get_token,
+)
+from huggingface_hub.errors import HfHubHTTPError
+
+HERE = Path(__file__).resolve().parent
+
+
+def upload_handler_files(api: HfApi, repo_id: str) -> tuple[str | None, str]:
+    """Uploads `handler.py`, `server.py`, and `requirements.txt` to the Hub repo in one commit."""
+    ops = [
+        CommitOperationAdd(path_in_repo="handler.py", path_or_fileobj=str(HERE / "handler.py")),
+        CommitOperationAdd(path_in_repo="server.py", path_or_fileobj=str(HERE / "server.py")),
+        CommitOperationAdd(path_in_repo="requirements.txt", path_or_fileobj=str(HERE / "requirements.txt")),
+    ]
+    commit_info = api.create_commit(
+        repo_id=repo_id,
+        repo_type="model",
+        operations=ops,
+        commit_message="Update custom FastAPI server + EndpointHandler for HF Dedicated Inference",
+    )
+    oid = getattr(commit_info, "oid", None)
+    url = str(getattr(commit_info, "commit_url", oid))
+    return oid, url
+
+
+def fetch_endpoint_logs(namespace: str, name: str, token: str | None) -> str:
+    """Fetches recent container logs from HF Inference Endpoints API."""
+    url = f"https://api.endpoints.huggingface.cloud/v2/endpoint/{namespace}/{name}/logs"
+    headers = {"User-Agent": "testforge-hf-deploy"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        return f"<unable to fetch logs: {exc}>"
+
+
+def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
+    env_vars: dict[str, str] = {}
+    if args.compile:
+        env_vars["HERB_COMPILE"] = "1"
+        env_vars["HERB_COMPILE_MODE"] = args.compile_mode
+    for item in args.env or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid --env entry {item!r}; expected KEY=VAL.")
+        k, v = item.split("=", 1)
+        env_vars[k.strip()] = v
+    return env_vars
+
+
+def _custom_container_spec(args: argparse.Namespace) -> tuple[dict[str, Any], list[str], list[str]]:
+    custom_image: dict[str, Any] = {
+        "url": args.image_url,
+        "port": int(args.port),
+        "health_route": args.health_route,
+    }
+    if args.registry_username:
+        creds: dict[str, str] = {"username": args.registry_username}
+        if args.registry_password:
+            creds["password"] = args.registry_password
+        custom_image["credentials"] = creds
+
+    if args.prebuilt:
+        container_command = ["uvicorn", "--app-dir", "/app", "server:app", "--host", "0.0.0.0", "--port", str(int(args.port))]
+        container_args: list[str] = []
+    else:
+        container_command = ["/bin/bash", "-c"]
+        container_args = [
+            "pip install --break-system-packages --no-cache-dir -q -r /repository/requirements.txt && "
+            f"exec uvicorn --app-dir /repository server:app --host 0.0.0.0 --port {int(args.port)}"
+        ]
+    return custom_image, container_command, container_args
+
+
+def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | None = None) -> Any:
+    """Updates an existing endpoint (via `api.update_inference_endpoint` so `env` is sent) or creates a new one."""
+    custom_image, container_command, container_args = _custom_container_spec(args)
+    env_vars = _parse_env_vars(args)
+    target_rev = revision or "main"
+
+    try:
+        ep = get_inference_endpoint(name=args.name, namespace=args.namespace)
+        print(f"Found existing endpoint {args.namespace}/{args.name} (status={ep.status}, url={ep.url})")
+        print(
+            f"Updating endpoint to custom_image={args.image_url} prebuilt={args.prebuilt} "
+            f"port={args.port} health_route={args.health_route} revision={target_rev} env={env_vars}..."
+        )
+        try:
+            ep = api.update_inference_endpoint(
+                name=args.name,
+                namespace=args.namespace,
+                repository=args.repo,
+                revision=target_rev,
+                framework="custom",
+                task="custom",
+                custom_image=custom_image,
+                container_command=container_command,
+                container_args=container_args,
+                env=env_vars,
+                min_replica=args.min_replica,
+                max_replica=args.max_replica,
+                scale_to_zero_timeout=args.scale_to_zero_timeout,
+            )
+        except HfHubHTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (400, 422):
+                print(f"Retrying update with framework='pytorch' after validation error: {exc}")
+                ep = api.update_inference_endpoint(
+                    name=args.name,
+                    namespace=args.namespace,
+                    repository=args.repo,
+                    revision=target_rev,
+                    framework="pytorch",
+                    task="custom",
+                    custom_image=custom_image,
+                    container_command=container_command,
+                    container_args=container_args,
+                    env=env_vars,
+                    min_replica=args.min_replica,
+                    max_replica=args.max_replica,
+                    scale_to_zero_timeout=args.scale_to_zero_timeout,
+                )
+            else:
+                raise
+        if ep.status == "paused":
+            print("Resuming paused endpoint...")
+            ep.resume()
+        return ep
+    except HfHubHTTPError as exc:
+        if exc.response is None or exc.response.status_code != 404:
+            raise
+
+    print(
+        f"Creating endpoint {args.namespace}/{args.name} for {args.repo} ({target_rev}) on "
+        f"{args.vendor}/{args.region} {args.instance_type} ({args.instance_size}), "
+        f"image={args.image_url}, prebuilt={args.prebuilt}, env={env_vars}, "
+        f"replicas={args.min_replica}..{args.max_replica}, scale_to_zero={args.scale_to_zero_timeout}m, "
+        f"type={args.endpoint_type}..."
+    )
+    create_kwargs: dict[str, Any] = dict(
+        name=args.name,
+        repository=args.repo,
+        revision=target_rev,
+        namespace=args.namespace,
+        accelerator="gpu",
+        instance_size=args.instance_size,
+        instance_type=args.instance_type,
+        region=args.region,
+        vendor=args.vendor,
+        min_replica=args.min_replica,
+        max_replica=args.max_replica,
+        scale_to_zero_timeout=args.scale_to_zero_timeout,
+        task="custom",
+        custom_image=custom_image,
+        container_command=container_command,
+        container_args=container_args,
+        env=env_vars,
+        type=args.endpoint_type,
+    )
+    try:
+        return create_inference_endpoint(framework="custom", **create_kwargs)
+    except HfHubHTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (400, 422):
+            print(f"Retrying create with framework='pytorch' after validation error: {exc}")
+            return create_inference_endpoint(framework="pytorch", **create_kwargs)
+        raise
+
+
+def wait_until_running(ep: Any, *, namespace: str, name: str, token: str | None, timeout_s: int = 600) -> Any:
+    """Polls endpoint status until `running` or raises on `failed`/timeout."""
+    deadline = time.monotonic() + timeout_s
+    last_status = None
+    while time.monotonic() < deadline:
+        ep.fetch()
+        if ep.status != last_status:
+            print(f"[{time.strftime('%H:%M:%S')}] status={ep.status} url={ep.url}")
+            last_status = ep.status
+        if ep.status == "running":
+            return ep
+        if ep.status in ("failed", "updateFailed"):
+            logs = fetch_endpoint_logs(namespace, name, token)
+            raise RuntimeError(
+                f"Endpoint {namespace}/{name} entered status={ep.status}.\n--- Container logs ---\n{logs}"
+            )
+        time.sleep(10)
+    logs = fetch_endpoint_logs(namespace, name, token)
+    raise TimeoutError(
+        f"Timed out after {timeout_s}s waiting for {namespace}/{name} (last status={ep.status}).\n"
+        f"--- Container logs ---\n{logs}"
+    )
+
+
+def _get_json(url: str, *, timeout_s: int = 300) -> tuple[int, Any, float]:
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "X-Scale-Up-Timeout": "300",
+            "User-Agent": "testforge-hf-smoke",
+        },
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            parsed = json.loads(resp.read().decode("utf-8"))
+            return resp.status, parsed, elapsed_ms
+    except urllib.error.HTTPError as err:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        detail = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GET {url} -> HTTP {err.code} after {elapsed_ms:.1f}ms: {detail}") from err
+
+
+def _post_json(url: str, payload: dict[str, Any], *, timeout_s: int = 300) -> tuple[int, Any, float]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Scale-Up-Timeout": "300",
+            "User-Agent": "testforge-hf-smoke",
+        },
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            parsed = json.loads(resp.read().decode("utf-8"))
+            return resp.status, parsed, elapsed_ms
+    except urllib.error.HTTPError as err:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        detail = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {err.code} after {elapsed_ms:.1f}ms: {detail}") from err
+
+
+def _assert_probs_sum(probs: dict[str, float]) -> None:
+    tot = sum(float(v) for v in probs.values())
+    if not (0.99 <= tot <= 1.01):
+        raise AssertionError(f"Expected probabilities to sum to ~1.0, got {tot} ({probs})")
+
+
+def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list[dict[str, Any]]:
+    """Runs unauthenticated public /health, 6 POST checks, and a 5-call warm latency loop."""
+    if not endpoint_url:
+        raise ValueError("Endpoint URL is empty.")
+
+    base = endpoint_url.rstrip("/")
+    health_url = f"{base}{health_route if health_route.startswith('/') else '/' + health_route}"
+    h_status, h_body, h_ms = _get_json(health_url)
+    assert h_status == 200 and h_body.get("status") == "ok", f"health check failed: {h_status} {h_body}"
+    print(f"[PASS] {'health':18s} ({h_ms:6.1f} ms) -> {json.dumps(h_body)}")
+
+    cases: list[tuple[str, dict[str, Any]]] = [
+        (
+            "choose_orders1",
+            {
+                "state": {
+                    "user_tier": "enterprise",
+                    "action": "refund",
+                    "amount_cents": 65000,
+                    "limit_cents": 50000,
+                },
+                "question": "Select policy-compliant next action.",
+                "options": {
+                    "approve_full": "Approve full refund immediately",
+                    "escalate_billing": "Escalate over-limit refund to billing review",
+                },
+                "orders": 1,
+            },
+        ),
+        (
+            "choose_orders4",
+            {
+                "state": "Customer reports duplicate charge after timeout; invoice #418 paid twice.",
+                "question": "Which tool should handle this ticket?",
+                "options": {
+                    "issue_refund": "Reverse duplicate payment",
+                    "reset_password": "Send password reset email",
+                    "close_ticket": "Close ticket with no action",
+                },
+                "orders": 4,
+            },
+        ),
+        (
+            "verify_hf_envelope",
+            {
+                "inputs": {
+                    "state": "Invoice #418 ($240.00) was paid on 2026-11-26 via ACH.",
+                    "question": "The invoice is unpaid.",
+                },
+                "parameters": {"kind": "noul"},
+            },
+        ),
+        (
+            "score",
+            {
+                "state": "Answer is concise, accurate, and cites the exact clause from the contract.",
+                "question": "Rate response quality.",
+                "kind": "score",
+                "levels": ["poor", "fair", "good", "excellent"],
+            },
+        ),
+        (
+            "ask_many",
+            {
+                "state": "Invoice #418 ($240.00) was paid on 2026-11-26 via ACH.",
+                "questions": [
+                    "Is the invoice unpaid?",
+                    {
+                        "question": "How was it paid?",
+                        "options": {"ach": "ACH bank transfer", "card": "Credit card"},
+                    },
+                ],
+            },
+        ),
+        (
+            "decide_batch",
+            {
+                "requests": [
+                    {
+                        "state": "Server returned 503 during health check.",
+                        "question": "Is the service healthy?",
+                    },
+                    {
+                        "state": "User asked to schedule a meeting tomorrow at 2pm.",
+                        "question": "Which tool should run?",
+                        "options": {
+                            "calendar_create": "Create calendar event",
+                            "send_email": "Send an email",
+                        },
+                    },
+                ]
+            },
+        ),
+    ]
+
+    results: list[dict[str, Any]] = [{"case": "health", "latency_ms": round(h_ms, 2), "response": h_body}]
+    for label, payload in cases:
+        status, body, ms = _post_json(base, payload)
+        assert status == 200, f"{label}: expected 200, got {status}"
+
+        if label.startswith("choose"):
+            assert body.get("type") == "choice" and "choice" in body, f"{label}: unexpected body {body}"
+            _assert_probs_sum(body["probabilities"])
+        elif label == "verify_hf_envelope":
+            assert body.get("type") == "noul" and isinstance(body.get("value"), bool), f"{label}: {body}"
+            _assert_probs_sum(body["probabilities"])
+        elif label == "score":
+            assert body.get("type") == "score" and "score" in body and "expected" in body, f"{label}: {body}"
+            _assert_probs_sum(body["probabilities"])
+        elif label in ("ask_many", "decide_batch"):
+            assert isinstance(body, list) and len(body) == 2, f"{label}: expected list[2], got {body}"
+            for item in body:
+                _assert_probs_sum(item["probabilities"])
+
+        print(f"[PASS] {label:18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+        results.append({"case": label, "latency_ms": round(ms, 2), "response": body})
+
+    warm_payload = {
+        "state": "Invoice #418 ($240.00) was paid on 2026-11-26 via ACH.",
+        "question": "The invoice is unpaid.",
+        "kind": "noul",
+    }
+    warm_latencies: list[float] = []
+    for _ in range(5):
+        w_status, w_body, w_ms = _post_json(base, warm_payload)
+        assert w_status == 200 and w_body.get("type") == "noul"
+        warm_latencies.append(w_ms)
+    print(
+        f"[WARM] verify x5 (e2e HTTPS): min={min(warm_latencies):.1f} ms, "
+        f"median={statistics.median(warm_latencies):.1f} ms, max={max(warm_latencies):.1f} ms"
+    )
+    return results
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Deploy Herb-150M to Hugging Face Dedicated Inference Endpoints.")
+    p.add_argument("--repo", default="ericlewis/herb-150m")
+    p.add_argument("--name", default="herb-150m")
+    p.add_argument("--namespace", default="ericlewis")
+    p.add_argument("--vendor", default="aws", choices=["aws", "gcp"])
+    p.add_argument("--region", default="us-east-1")
+    p.add_argument("--instance-type", default="nvidia-l4")
+    p.add_argument("--instance-size", default="x1")
+    p.add_argument("--min-replica", type=int, default=0)
+    p.add_argument("--max-replica", type=int, default=1)
+    p.add_argument("--scale-to-zero-timeout", type=int, default=15)
+    p.add_argument("--endpoint-type", default="public", choices=["public", "protected", "private"])
+    p.add_argument("--image-url", default="pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime")
+    p.add_argument("--prebuilt", action="store_true", help="Image already contains server.py + requirements; skip pip install.")
+    p.add_argument("--compile", action="store_true", help="Enable HERB_COMPILE=1 on the endpoint.")
+    p.add_argument("--compile-mode", default="reduce-overhead")
+    p.add_argument("--env", action="append", default=[], help="Extra KEY=VAL container environment variable.")
+    p.add_argument("--registry-username", default=None)
+    p.add_argument("--registry-password", default=None)
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--health-route", default="/health")
+    p.add_argument("--wait-timeout", type=int, default=600)
+    p.add_argument("--skip-upload", action="store_true")
+    p.add_argument("--skip-create", action="store_true")
+    p.add_argument("--skip-smoke", action="store_true")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    api = HfApi()
+    token = get_token()
+
+    commit_oid: str | None = None
+    if not args.skip_upload:
+        commit_oid, commit_url = upload_handler_files(api, args.repo)
+        print(f"Uploaded handler.py + server.py + requirements.txt to {args.repo}: {commit_url}")
+
+    if args.skip_create:
+        ep = get_inference_endpoint(name=args.name, namespace=args.namespace)
+    else:
+        ep = ensure_endpoint(api, args, revision=commit_oid)
+
+    ep = wait_until_running(
+        ep,
+        namespace=args.namespace,
+        name=args.name,
+        token=token,
+        timeout_s=args.wait_timeout,
+    )
+    print(f"Endpoint ready: {ep.url}")
+
+    if not args.skip_smoke:
+        run_smoke_tests(ep.url, health_route=args.health_route)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
