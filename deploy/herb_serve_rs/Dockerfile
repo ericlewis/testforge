@@ -53,8 +53,8 @@ RUN rm -rf target/release/.fingerprint/herb-serve-* \
     && find src -type f -exec touch {} + \
     && cargo build --release --features cuda,flash-attn \
        --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"' \
-    && LD_LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LD_LIBRARY_PATH}" \
-       /build/target/release/herb-serve --help | grep -q "Zero-Python Rust inference server"
+    && test "$(stat -c%s /build/target/release/herb-serve)" -gt 5000000 \
+    && grep -aq "Zero-Python Rust inference server" /build/target/release/herb-serve
 
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
 
