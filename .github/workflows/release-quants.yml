@@ -1,0 +1,59 @@
+name: Export & Publish Herb FP8/INT8 Companion Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Source HF model repository"
+        required: false
+        default: "ericlewis/herb-150m"
+      revision:
+        description: "Source HF branch, tag, or commit SHA"
+        required: false
+        default: "main"
+      verify:
+        description: "Verify exported bundles via AutoModelForMultipleChoice and pipeline('decision')"
+        required: false
+        type: boolean
+        default: true
+      push:
+        description: "Push updated companion weights to -fp8 and -int8 Hub repositories"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  export-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install export dependencies (CPU)
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install --no-cache-dir \
+            torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir \
+            "transformers>=5.24.0" "safetensors>=0.4.5" "huggingface_hub>=0.28.0"
+
+      - name: Export, verify, and publish FP8 & INT8 companions
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          FLAGS=()
+          if [ "${{ github.event.inputs.verify }}" = "true" ]; then
+            FLAGS+=("--verify")
+          fi
+          if [ "${{ github.event.inputs.push }}" = "true" ]; then
+            FLAGS+=("--push")
+          fi
+          python3 -u deploy/hf_endpoint/export_quants.py \
+            --source-repo "${{ github.event.inputs.source_repo }}" \
+            --revision "${{ github.event.inputs.revision }}" \
+            "${FLAGS[@]}"
