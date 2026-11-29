@@ -58,7 +58,13 @@ def fetch_endpoint_logs(namespace: str, name: str, token: str | None) -> str:
 
 def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
     env_vars: dict[str, str] = {}
-    if args.compile:
+    runtime = getattr(args, "runtime", "python")
+    if runtime == "rust":
+        env_vars["HF_MODEL_DIR"] = "/repository"
+        env_vars["HERB_DEVICE"] = "cuda"
+        env_vars["HERB_DTYPE"] = "bf16"
+        env_vars["HERB_BATCH_WAIT_US"] = "500"
+    elif args.compile:
         env_vars["HERB_COMPILE"] = "1"
         env_vars["HERB_COMPILE_MODE"] = args.compile_mode
     for item in args.env or []:
@@ -81,9 +87,13 @@ def _custom_container_spec(args: argparse.Namespace) -> tuple[dict[str, Any], li
             creds["password"] = args.registry_password
         custom_image["credentials"] = creds
 
-    if args.prebuilt:
+    runtime = getattr(args, "runtime", "python")
+    if runtime == "rust":
+        container_command = ["/usr/local/bin/herb-serve"]
+        container_args = ["--host", "0.0.0.0", "--port", str(int(args.port))]
+    elif args.prebuilt:
         container_command = ["uvicorn", "--app-dir", "/app", "server:app", "--host", "0.0.0.0", "--port", str(int(args.port))]
-        container_args: list[str] = []
+        container_args = []
     else:
         container_command = ["/bin/bash", "-c"]
         container_args = [
@@ -272,6 +282,16 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
     assert h_status == 200 and h_body.get("status") == "ok", f"health check failed: {h_status} {h_body}"
     print(f"[PASS] {'health':18s} ({h_ms:6.1f} ms) -> {json.dumps(h_body)}")
 
+    m_status, m_body, m_ms = _get_json(f"{base}/v1/models")
+    models_list = m_body.get("models") if isinstance(m_body, dict) else None
+    assert m_status == 200 and isinstance(models_list, list) and models_list, f"models check failed: {m_status} {m_body}"
+    for entry in models_list:
+        assert isinstance(entry, dict) and {"name", "description", "release_date"} <= set(entry.keys()), (
+            f"invalid model metadata entry: {entry}"
+        )
+    smoke_model = str(models_list[0]["name"])
+    print(f"[PASS] {'models':18s} ({m_ms:6.1f} ms) -> {json.dumps(m_body)[:220]}")
+
     cases: list[tuple[str, dict[str, Any]]] = [
         (
             "choose_orders1",
@@ -364,11 +384,35 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
                 },
             },
         ),
+        (
+            "systemone",
+            {
+                "model": smoke_model,
+                "state": "The customer asks for a refund of a duplicate payment.",
+                "questions": {
+                    "refund": {"type": "noul", "instructions": "Does the customer request a refund?"},
+                    "rail": {
+                        "type": "choice",
+                        "instructions": "Which rail?",
+                        "criteria": {"ach": "ACH bank transfer", "card": "Credit card"},
+                    },
+                    "urgency": {"type": "score", "criteria": ["Can wait", "This week", "Today", "Now"]},
+                },
+            },
+        ),
     ]
 
-    results: list[dict[str, Any]] = [{"case": "health", "latency_ms": round(h_ms, 2), "response": h_body}]
+    results: list[dict[str, Any]] = [
+        {"case": "health", "latency_ms": round(h_ms, 2), "response": h_body},
+        {"case": "models", "latency_ms": round(m_ms, 2), "response": m_body},
+    ]
     for label, payload in cases:
-        target = f"{base}/v1/predict" if label == "predict_systemone" else base
+        if label == "predict_systemone":
+            target = f"{base}/v1/predict"
+        elif label == "systemone":
+            target = f"{base}/v1/systemone"
+        else:
+            target = base
         status, body, ms = _post_json(target, payload)
         assert status == 200, f"{label}: expected 200, got {status}"
 
@@ -391,8 +435,32 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
             ref = answers["refund"]
             urg = answers["urgency"]
             assert ref.get("type") == "noul" and isinstance(ref.get("noul"), (int, float)), f"{label}: {ref}"
-            assert urg.get("type") == "score" and "score" in urg and "confidence" in urg, f"{label}: {urg}"
+            assert (
+                urg.get("type") == "score"
+                and isinstance(urg.get("score"), (int, float))
+                and not isinstance(urg.get("score"), bool)
+                and "confidence" in urg
+            ), f"{label}: {urg}"
             _assert_probs_sum(ref["probabilities"])
+            _assert_probs_sum(urg["probabilities"])
+        elif label == "systemone":
+            assert set(body.keys()) == {"model", "answers", "usage"}, f"{label}: unexpected top-level keys {body}"
+            usage = body["usage"]
+            assert isinstance(usage.get("input_tokens"), int) and isinstance(usage.get("output_tokens"), int), (
+                f"{label}: invalid usage {usage}"
+            )
+            answers = body["answers"]
+            ref = answers["refund"]
+            rail = answers["rail"]
+            urg = answers["urgency"]
+            assert set(ref.keys()) == {"type", "noul"} and isinstance(ref["noul"], (int, float)), f"{label}: {ref}"
+            assert set(rail.keys()) == {"type", "choice", "confidence", "probabilities"}, f"{label}: {rail}"
+            assert (
+                set(urg.keys()) == {"type", "score", "confidence", "legend", "probabilities"}
+                and isinstance(urg["score"], (int, float))
+                and not isinstance(urg["score"], bool)
+            ), f"{label}: {urg}"
+            _assert_probs_sum(rail["probabilities"])
             _assert_probs_sum(urg["probabilities"])
 
         print(f"[PASS] {label:18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
@@ -428,6 +496,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-replica", type=int, default=1)
     p.add_argument("--scale-to-zero-timeout", type=int, default=15)
     p.add_argument("--endpoint-type", default="public", choices=["public", "protected", "private"])
+    p.add_argument("--runtime", default="python", choices=["python", "rust"], help="Serving container runtime.")
     p.add_argument("--image-url", default="pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime")
     p.add_argument("--prebuilt", action="store_true", help="Image already contains server.py + requirements; skip pip install.")
     p.add_argument("--compile", action="store_true", help="Enable HERB_COMPILE=1 on the endpoint.")
@@ -450,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     token = get_token()
 
     commit_oid: str | None = None
-    if not args.skip_upload:
+    if not args.skip_upload and args.runtime != "rust":
         commit_oid, commit_url = upload_handler_files(api, args.repo)
         print(f"Uploaded handler.py + server.py + requirements.txt to {args.repo}: {commit_url}")
 

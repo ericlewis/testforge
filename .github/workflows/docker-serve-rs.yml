@@ -1,0 +1,78 @@
+name: Build & Push Rust Herb Inference Serving Image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "deploy/herb_serve_rs/**"
+      - ".github/workflows/docker-serve-rs.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Primary Docker image tag"
+        required: false
+        default: "rust-cu126"
+      cuda_compute_cap:
+        description: "Target CUDA compute capability (e.g. 89 for L4, 80 for A100, 90 for H100)"
+        required: false
+        default: "89"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-serve-rs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Maximize runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare image metadata
+        id: meta
+        run: |
+          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="${{ github.event.inputs.tag || 'rust-cu126' }}"
+          CAP="${{ github.event.inputs.cuda_compute_cap || '89' }}"
+          echo "image=ghcr.io/${OWNER_LOWER}/herb-serve" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "cuda_compute_cap=${CAP}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push linux/amd64 Rust CUDA+FA2 image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/herb_serve_rs
+          file: deploy/herb_serve_rs/Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            CUDA_COMPUTE_CAP=${{ steps.meta.outputs.cuda_compute_cap }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:rust-latest
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:rust-sha-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:rust-buildcache
+          cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:rust-buildcache,mode=max

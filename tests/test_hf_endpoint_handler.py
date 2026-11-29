@@ -13,13 +13,25 @@ from pathlib import Path
 from unittest.mock import patch
 
 HANDLER_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "handler.py"
+SERVER_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "server.py"
 CLIENT_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "client.py"
+
+try:
+    import fastapi as _fastapi  # noqa: F401
+    import httpx as _httpx  # noqa: F401
+    from fastapi.testclient import TestClient
+
+    _HAS_FASTAPI_TESTCLIENT = True
+except ImportError:
+    TestClient = None  # type: ignore[assignment]
+    _HAS_FASTAPI_TESTCLIENT = False
 
 
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -30,6 +42,10 @@ def _load_handler_module():
 
 def _load_client_module():
     return _load_module("hf_endpoint_client", CLIENT_PATH)
+
+
+def _load_server_module():
+    return _load_module("hf_endpoint_server", SERVER_PATH)
 
 
 class _FakeModel:
@@ -59,15 +75,57 @@ class _FakeModel:
             if isinstance(q, dict) and q.get("type") == "choice":
                 opts = q.get("options") or q.get("criteria") or {"a": "A", "b": "B"}
                 keys = list(opts.keys()) if isinstance(opts, dict) else [str(x) for x in opts]
-                probs = {k: (0.85 if idx == 0 else 0.15 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
-                out.append({"type": "choice", "choice": keys[0], "probabilities": probs})
+                if set(keys) == {"angry", "calm", "excited"}:
+                    probs = {"angry": 0.15, "calm": 0.8, "excited": 0.05}
+                    best = "calm"
+                else:
+                    probs = {k: (0.85 if idx == 0 else 0.15 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
+                    best = keys[0]
+                out.append(
+                    {
+                        "type": "choice",
+                        "choice": best,
+                        "probabilities": probs,
+                        "truncated": False,
+                        "dropped_state_tokens": 0,
+                        "input_tokens": 35,
+                    }
+                )
             elif isinstance(q, dict) and q.get("type") == "score":
                 lvls = q.get("levels") or q.get("criteria") or ["0", "1", "2", "3"]
                 keys = list(lvls.keys()) if isinstance(lvls, dict) else [str(i) for i in range(len(lvls))]
-                probs = {k: (0.85 if idx == len(keys) - 1 else 0.15 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
-                out.append({"type": "score", "score": float(len(keys) - 1), "expected": 2.7, "probabilities": probs})
+                if len(keys) == 3:
+                    probs = {keys[0]: 0.1, keys[1]: 0.1, keys[2]: 0.8}
+                    expected = 1.7
+                else:
+                    probs = {
+                        k: (0.85 if idx == len(keys) - 1 else 0.15 / max(1, len(keys) - 1))
+                        for idx, k in enumerate(keys)
+                    }
+                    expected = 2.7
+                out.append(
+                    {
+                        "type": "score",
+                        "score": keys[-1],
+                        "expected": expected,
+                        "probabilities": probs,
+                        "truncated": False,
+                        "dropped_state_tokens": 0,
+                        "input_tokens": 42,
+                    }
+                )
             else:
-                out.append({"type": "noul", "value": True, "probabilities": {"false": 0.08, "true": 0.92}, "ok": True})
+                out.append(
+                    {
+                        "type": "noul",
+                        "value": True,
+                        "probabilities": {"false": 0.08, "true": 0.92},
+                        "truncated": False,
+                        "dropped_state_tokens": 0,
+                        "input_tokens": 28,
+                        "ok": True,
+                    }
+                )
         return out
 
     def decide_batch(self, *args, **kwargs) -> list[dict]:
@@ -288,9 +346,13 @@ class TestEndpointHandler(unittest.TestCase):
                 }
             )
             self.assertIsInstance(out, dict)
+            self.assertEqual(out["model"], "herb-150m")
+            self.assertEqual(out["usage"], {"input_tokens": 28 + 35 + 42, "output_tokens": 0})
             self.assertEqual(set(out["answers"].keys()), {"refund", "rail", "urgency"})
             self.assertAlmostEqual(out["answers"]["refund"]["noul"], 0.92)
             self.assertAlmostEqual(out["answers"]["rail"]["confidence"], 0.70, places=6)
+            self.assertIsInstance(out["answers"]["urgency"]["score"], float)
+            self.assertAlmostEqual(out["answers"]["urgency"]["score"], 2.7, places=6)
             self.assertEqual(
                 out["answers"]["urgency"]["legend"],
                 {"0": "Can wait", "1": "This week", "2": "Today", "3": "Now"},
@@ -305,9 +367,10 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(args[1][2]["levels"], ["Can wait", "This week", "Today", "Now"])
             self.assertEqual(args[1][2]["question"], "")
 
-            server_src = (Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "server.py").read_text()
-            self.assertIn('@app.post("/v1/predict")', server_src)
-            self.assertIn('@app.post("/v1/systemone")', server_src)
+            server_src = SERVER_PATH.read_text()
+            self.assertIn('"/v1/predict"', server_src)
+            self.assertIn('"/v1/systemone"', server_src)
+            self.assertIn('"/v1/models"', server_src)
 
             # HF envelope wrapping keyed questions
             out_env = h(
@@ -367,6 +430,471 @@ class TestEndpointHandler(unittest.TestCase):
                 h({"state": "only state"})
             with self.assertRaises(ValueError):
                 h(["not", "a", "dict"])  # type: ignore[arg-type]
+
+    def test_systemone_strict_contract_models_and_client(self) -> None:
+        handler_mod = _load_handler_module()
+        client_mod = _load_client_module()
+        mods, created = _make_fake_modules(cuda_available=True)
+
+        env = {
+            "HERB_MODEL_NAME": "herb-150m",
+            "HERB_MODEL_ALIASES": "jev-compat, herb-custom",
+            "HERB_MODEL_DESCRIPTION": "Custom Herb model.",
+            "HERB_MODEL_RELEASE_DATE": "2026-11-29",
+            "HERB_STANDARD_MAX_SEQ_LEN": "8192",
+            "HERB_LONG_CONTEXT_MAX_SEQ_LEN": "32768",
+        }
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, env, clear=True):
+            h = handler_mod.EndpointHandler("/repo")
+            m = created[0]
+
+            models_resp = h.list_models()
+            self.assertEqual(set(models_resp.keys()), {"models"})
+            names = [entry["name"] for entry in models_resp["models"]]
+            self.assertEqual(names, ["herb-150m", "herb-latest", "jev-compat", "herb-custom"])
+            self.assertEqual(models_resp["models"][0]["description"], "Custom Herb model.")
+            self.assertEqual(models_resp["models"][0]["release_date"], "2026-11-29")
+
+            resp = h.systemone(
+                {
+                    "model": "herb-latest",
+                    "state": "I was charged twice for my subscription this month.",
+                    "questions": {
+                        "billing": {
+                            "type": "noul",
+                            "instructions": "Is this message about billing?",
+                            "criteria": {"true": None, "false": "Not about billing"},
+                        },
+                        "tone": {
+                            "type": "choice",
+                            "instructions": "What is the tone?",
+                            "criteria": {
+                                "angry": None,
+                                "calm": "A neutral or polite message",
+                                "excited": "An enthusiastic message",
+                            },
+                        },
+                        "urgency": {
+                            "type": "score",
+                            "instructions": "How urgent is this message?",
+                            "criteria": ["Can wait", "Needs attention this week", "Needs attention today"],
+                        },
+                    },
+                },
+                long_context=True,
+            )
+
+            self.assertEqual(set(resp.keys()), {"model", "answers", "usage"})
+            self.assertEqual(resp["model"], "herb-150m")
+            self.assertEqual(resp["usage"], {"input_tokens": 28 + 35 + 42, "output_tokens": 0})
+
+            billing = resp["answers"]["billing"]
+            self.assertEqual(set(billing.keys()), {"type", "noul"})
+            self.assertEqual(billing["type"], "noul")
+            self.assertAlmostEqual(billing["noul"], 0.92, places=6)
+
+            tone = resp["answers"]["tone"]
+            self.assertEqual(set(tone.keys()), {"type", "choice", "confidence", "probabilities"})
+            self.assertEqual(tone["choice"], "calm")
+            self.assertAlmostEqual(tone["confidence"], 0.70, places=6)
+
+            urgency = resp["answers"]["urgency"]
+            self.assertEqual(set(urgency.keys()), {"type", "score", "confidence", "legend", "probabilities"})
+            self.assertIsInstance(urgency["score"], float)
+            self.assertAlmostEqual(urgency["score"], 1.7, places=6)
+            self.assertAlmostEqual(urgency["confidence"], 0.55, places=6)
+            self.assertEqual(
+                urgency["legend"],
+                {"0": "Can wait", "1": "Needs attention this week", "2": "Needs attention today"},
+            )
+
+            # Verify noul null-criteria stripping and long_context max_seq_len propagation
+            _, args, kw = m.calls[-1]
+            self.assertEqual(args[1][0]["criteria"], {"false": "Not about billing"})
+            self.assertEqual(kw["max_seq_len"], 32768)
+
+            # Standard context uses HERB_STANDARD_MAX_SEQ_LEN when long_context=False
+            h.systemone(
+                {
+                    "model": "herb-150m",
+                    "state": "short",
+                    "questions": {"q": {"type": "noul", "instructions": "ok?"}},
+                },
+                long_context=False,
+            )
+            _, _, kw_std = m.calls[-1]
+            self.assertEqual(kw_std["max_seq_len"], 8192)
+
+            # Unknown model rejected
+            with self.assertRaisesRegex(ValueError, "Unknown model"):
+                h.systemone(
+                    {
+                        "model": "unknown-model",
+                        "state": "text",
+                        "questions": {"q": {"type": "noul"}},
+                    }
+                )
+
+            # Assets and box rejected
+            with self.assertRaisesRegex(ValueError, "Image assets"):
+                h.systemone(
+                    {
+                        "model": "herb-150m",
+                        "state": "photo",
+                        "questions": {"q": {"type": "noul"}},
+                        "assets": {"photo": {"type": "image", "format": "png", "data_base64": "AA=="}},
+                    }
+                )
+            with self.assertRaisesRegex(ValueError, "Box questions"):
+                h.systemone(
+                    {
+                        "model": "herb-150m",
+                        "state": "photo",
+                        "questions": {"rect": {"type": "box", "instructions": "Locate box."}},
+                    }
+                )
+
+        # HERB_ALLOW_ANY_MODEL=1 permits arbitrary model names
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, {"HERB_ALLOW_ANY_MODEL": "1"}, clear=True):
+            h_any = handler_mod.EndpointHandler("/repo")
+            res_any = h_any.systemone(
+                {
+                    "model": "jev-latest",
+                    "state": "hello",
+                    "questions": {"q": {"type": "noul"}},
+                }
+            )
+            self.assertEqual(res_any["model"], "herb-150m")
+
+        # Verify HerbEndpointClient.models() and systemone()
+        captured_calls: list[dict[str, object]] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def _fake_urlopen(req, timeout=0):
+            captured_calls.append(
+                {
+                    "url": req.full_url,
+                    "method": req.get_method(),
+                    "headers": {k.lower(): v for k, v in req.header_items()},
+                    "body": json.loads(req.data.decode("utf-8")) if req.data else None,
+                }
+            )
+            if req.full_url.endswith("/v1/models"):
+                return _FakeResp(
+                    json.dumps(
+                        {"models": [{"name": "herb-150m", "description": "Herb", "release_date": "2026-11-29"}]}
+                    ).encode("utf-8")
+                )
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "model": "herb-150m",
+                        "answers": {"q": {"type": "noul", "noul": 0.9}},
+                        "usage": {"input_tokens": 10, "output_tokens": 0},
+                    }
+                ).encode("utf-8")
+            )
+
+        client = client_mod.HerbEndpointClient("https://example.endpoints.huggingface.cloud/", api_token="tok-123")
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            m_res = client.models()
+            s_res = client.systemone(
+                "Duplicate payment.",
+                {"q": {"type": "noul", "instructions": "Billing?"}},
+                model="herb-latest",
+                long_context=True,
+            )
+        self.assertEqual(m_res["models"][0]["name"], "herb-150m")
+        self.assertEqual(s_res["answers"]["q"]["noul"], 0.9)
+        self.assertEqual(captured_calls[0]["url"], "https://example.endpoints.huggingface.cloud/v1/models")
+        self.assertEqual(captured_calls[0]["method"], "GET")
+        self.assertEqual(captured_calls[1]["url"], "https://example.endpoints.huggingface.cloud/v1/systemone")
+        self.assertEqual(captured_calls[1]["method"], "POST")
+        self.assertEqual(
+            captured_calls[1]["headers"]["typesafe-danger-zone-long-context"],  # type: ignore[index]
+            "true",
+        )
+        self.assertEqual(
+            captured_calls[1]["headers"]["authorization"],  # type: ignore[index]
+            "Bearer tok-123",
+        )
+        self.assertEqual(
+            captured_calls[1]["body"],
+            {
+                "model": "herb-latest",
+                "state": "Duplicate payment.",
+                "questions": {"q": {"type": "noul", "instructions": "Billing?"}},
+            },
+        )
+
+    def test_deploy_rust_runtime_container_spec_and_env(self) -> None:
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.CommitOperationAdd = object
+        fake_hf.HfApi = object
+        fake_hf.create_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_token = lambda: None
+        fake_hf_err = types.ModuleType("huggingface_hub.errors")
+        fake_hf_err.HfHubHTTPError = Exception
+        deploy_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "deploy.py"
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf, "huggingface_hub.errors": fake_hf_err}):
+            deploy_mod = _load_module("hf_endpoint_deploy_test", deploy_path)
+            args = deploy_mod.parse_args(
+                [
+                    "--runtime",
+                    "rust",
+                    "--image-url",
+                    "ghcr.io/ericlewis/herb-serve:rust-cu126",
+                    "--env",
+                    "HERB_BATCH_WAIT_US=250",
+                ]
+            )
+            img, cmd, cargs = deploy_mod._custom_container_spec(args)
+            env = deploy_mod._parse_env_vars(args)
+            self.assertEqual(img["url"], "ghcr.io/ericlewis/herb-serve:rust-cu126")
+            self.assertEqual(cmd, ["/usr/local/bin/herb-serve"])
+            self.assertEqual(cargs, ["--host", "0.0.0.0", "--port", "8000"])
+            self.assertEqual(env["HF_MODEL_DIR"], "/repository")
+            self.assertEqual(env["HERB_DEVICE"], "cuda")
+            self.assertEqual(env["HERB_DTYPE"], "bf16")
+            self.assertEqual(env["HERB_BATCH_WAIT_US"], "250")
+
+
+@unittest.skipUnless(_HAS_FASTAPI_TESTCLIENT, "fastapi + httpx not installed")
+class TestSystemOneFastAPIServer(unittest.TestCase):
+    def _make_client_context(self, env: dict[str, str] | None = None):
+        mods, _ = _make_fake_modules(cuda_available=True)
+        server_mod = _load_server_module()
+        return mods, server_mod, env or {}
+
+    def test_systemone_models_openapi_validation_and_auth(self) -> None:
+        mods, server_mod, base_env = self._make_client_context()
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, base_env, clear=True):
+            with TestClient(server_mod.app) as client:
+                # Health + GET /v1/models
+                r_health = client.get("/health")
+                self.assertEqual(r_health.status_code, 200)
+                self.assertEqual(r_health.json()["status"], "ok")
+
+                r_models = client.get("/v1/models")
+                self.assertEqual(r_models.status_code, 200)
+                models_json = r_models.json()
+                self.assertEqual(set(models_json.keys()), {"models"})
+                self.assertGreaterEqual(len(models_json["models"]), 2)
+                self.assertEqual(models_json["models"][0]["name"], "herb-150m")
+
+                # OpenAPI schema contains TypeSafe paths & schemas
+                openapi = client.get("/openapi.json").json()
+                self.assertIn("/v1/systemone", openapi["paths"])
+                self.assertIn("/v1/models", openapi["paths"])
+                self.assertIn("HTTPBearer", openapi["components"]["securitySchemes"])
+                schemas = openapi["components"]["schemas"]
+                for name in ("SystemOneRequest", "SystemOneResponse", "ModelMetadataList"):
+                    self.assertIn(name, schemas)
+
+                # Happy path: mixed noul + choice + score, structured instructions, dict/list state
+                r_ok = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Long-Context": "true"},
+                    json={
+                        "model": "herb-latest",
+                        "state": {"subject": "Duplicate charge", "items": [1, 2]},
+                        "questions": {
+                            "billing": {
+                                "type": "noul",
+                                "instructions": {"task": "Check billing"},
+                                "criteria": {"true": "Billing issue", "false": None},
+                            },
+                            "tone": {
+                                "type": "choice",
+                                "instructions": None,
+                                "criteria": {
+                                    "angry": None,
+                                    "calm": "Neutral or polite",
+                                    "excited": ["Enthusiastic"],
+                                },
+                            },
+                            "urgency": {
+                                "type": "score",
+                                "criteria": ["Can wait", "Needs attention this week", "Needs attention today"],
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                body = r_ok.json()
+                self.assertEqual(set(body.keys()), {"model", "answers", "usage"})
+                self.assertEqual(body["model"], "herb-150m")
+                self.assertEqual(body["usage"], {"input_tokens": 105, "output_tokens": 0})
+                self.assertEqual(set(body["answers"]["billing"].keys()), {"type", "noul"})
+                self.assertEqual(
+                    set(body["answers"]["tone"].keys()), {"type", "choice", "confidence", "probabilities"}
+                )
+                self.assertAlmostEqual(body["answers"]["tone"]["confidence"], 0.7, places=6)
+                urg = body["answers"]["urgency"]
+                self.assertEqual(set(urg.keys()), {"type", "score", "confidence", "legend", "probabilities"})
+                self.assertIsInstance(urg["score"], float)
+                self.assertAlmostEqual(urg["score"], 1.7, places=6)
+                self.assertAlmostEqual(urg["confidence"], 0.55, places=6)
+
+                # 422 validation errors
+                invalid_payloads = [
+                    {"model": "herb-latest", "questions": {"q": {"type": "noul"}}},  # missing state
+                    {"model": "herb-latest", "state": None, "questions": {"q": {"type": "noul"}}},
+                    {"model": "herb-latest", "state": 123, "questions": {"q": {"type": "noul"}}},
+                    {"state": "hi", "questions": {"q": {"type": "noul"}}},  # missing model
+                    {"model": "", "state": "hi", "questions": {"q": {"type": "noul"}}},
+                    {"model": "herb-latest", "state": "hi", "questions": {}},  # empty questions
+                    {"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "choice", "criteria": {}}}},
+                    {
+                        "model": "herb-latest",
+                        "state": "hi",
+                        "questions": {"q": {"type": "choice", "criteria": {f"k{i}": "v" for i in range(256)}}},
+                    },
+                    {"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "score", "criteria": []}}},
+                    {
+                        "model": "herb-latest",
+                        "state": "hi",
+                        "questions": {"q": {"type": "score", "criteria": [str(i) for i in range(11)]}},
+                    },
+                    {"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "score", "criteria": [None]}}},
+                    {
+                        "model": "herb-latest",
+                        "state": "hi",
+                        "questions": {"q": {"type": "score", "criteria": {"0": "low"}}},
+                    },
+                    {
+                        "model": "herb-latest",
+                        "state": "hi",
+                        "questions": {"q": {"type": "noul"}},
+                        "assets": {},
+                    },
+                    {"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "verify"}}},
+                ]
+                for idx, bad in enumerate(invalid_payloads):
+                    r_bad = client.post("/v1/systemone", json=bad)
+                    self.assertEqual(r_bad.status_code, 422, f"case {idx} expected 422, got {r_bad.status_code}: {r_bad.text}")
+
+                # Invalid danger-zone header value -> 422
+                r_bad_hdr = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "false"},
+                    json={"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "noul"}}},
+                )
+                self.assertEqual(r_bad_hdr.status_code, 422)
+
+                # 400 application errors: unknown model, box, assets, multipart
+                r_unk = client.post(
+                    "/v1/systemone",
+                    json={"model": "does-not-exist", "state": "hi", "questions": {"q": {"type": "noul"}}},
+                )
+                self.assertEqual(r_unk.status_code, 400)
+                self.assertIn("detail", r_unk.json())
+
+                r_box = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "true"},
+                    json={"model": "herb-latest", "state": "photo", "questions": {"b": {"type": "box"}}},
+                )
+                self.assertEqual(r_box.status_code, 400)
+
+                r_assets = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "true"},
+                    json={
+                        "model": "herb-latest",
+                        "state": "photo",
+                        "questions": {"q": {"type": "noul"}},
+                        "assets": {"photo": {"type": "image", "format": "png", "data_base64": "AA=="}},
+                    },
+                )
+                self.assertEqual(r_assets.status_code, 400)
+
+                r_mp = client.post(
+                    "/v1/systemone",
+                    files={"request": (None, json.dumps({"model": "herb-latest", "state": "photo", "questions": {"q": {"type": "noul"}}}), "application/json")},
+                )
+                self.assertEqual(r_mp.status_code, 400)
+                self.assertIn("multipart/form-data", r_mp.json()["detail"])
+
+                # Backward compatibility on legacy routes
+                self.assertEqual(
+                    client.post(
+                        "/v1/predict",
+                        json={"state": "hi", "questions": {"q": {"type": "verify", "instructions": "ok?"}}},
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.post("/v1/verify", json={"state": "hi", "question": "ok?"}).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.post(
+                        "/v1/choose",
+                        json={"state": "hi", "question": "which?", "options": {"a": "A", "b": "B"}},
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.post(
+                        "/v1/score",
+                        json={"state": "hi", "question": "rate?", "levels": ["low", "high"]},
+                    ).status_code,
+                    200,
+                )
+
+                # Optional Bearer auth enforcement when HERB_API_KEY is set
+                with patch.dict(os.environ, {"HERB_API_KEY": "secret-token"}):
+                    self.assertEqual(client.get("/health").status_code, 200)
+                    self.assertEqual(client.get("/v1/models").status_code, 401)
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone",
+                            json={"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "noul"}}},
+                        ).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone",
+                            headers={"Authorization": "Bearer wrong-token"},
+                            json={"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "noul"}}},
+                        ).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone",
+                            files={"request": (None, "{}", "application/json")},
+                        ).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/v1/predict",
+                            json={"state": "hi", "question": "ok?"},
+                        ).status_code,
+                        401,
+                    )
+                    self.assertEqual(
+                        client.get("/v1/models", headers={"Authorization": "Bearer secret-token"}).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/v1/systemone",
+                            headers={"Authorization": "Bearer secret-token"},
+                            json={"model": "herb-latest", "state": "hi", "questions": {"q": {"type": "noul"}}},
+                        ).status_code,
+                        200,
+                    )
 
 
 if __name__ == "__main__":

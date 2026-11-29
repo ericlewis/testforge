@@ -24,7 +24,13 @@ class HerbEndpointClient:
         self.api_token = api_token
         self.scale_up_timeout_s = int(scale_up_timeout_s)
 
-    def _request(self, path: str, payload: Mapping[str, Any] | None = None) -> Any:
+    def _request(
+        self,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> Any:
         target = f"{self.url}{path}" if path.startswith("/") else f"{self.url}/{path}"
         headers = {
             "X-Scale-Up-Timeout": str(self.scale_up_timeout_s),
@@ -32,6 +38,8 @@ class HerbEndpointClient:
         }
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
+        if extra_headers:
+            headers.update(extra_headers)
         data: bytes | None = None
         method = "GET"
         if payload is not None:
@@ -50,13 +58,29 @@ class HerbEndpointClient:
     def health(self) -> dict[str, Any]:
         return self._request("/health")
 
+    def models(self) -> dict[str, Any]:
+        return self._request("/v1/models")
+
+    def systemone(
+        self,
+        state: Any,
+        questions: Mapping[str, Any],
+        *,
+        model: str = "herb-latest",
+        long_context: bool = False,
+    ) -> dict[str, Any]:
+        """Evaluates keyed `questions` dict via strict TypeSafe `POST /v1/systemone`."""
+        payload: dict[str, Any] = {"model": model, "state": state, "questions": dict(questions)}
+        extra_headers = {"TypeSafe-Danger-Zone-Long-Context": "true"} if long_context else None
+        return self._request("/v1/systemone", payload, extra_headers=extra_headers)
+
     def predict(
         self,
         state: Any,
         questions: Mapping[str, Any],
         **params: Any,
     ) -> dict[str, Any]:
-        """Evaluates keyed `questions` dict over one shared `state`, returning `{\"answers\": {qid: ...}}`."""
+        """Evaluates keyed `questions` dict over one shared `state`, returning `{\"model\": ..., \"answers\": {qid: ...}, \"usage\": ...}`."""
         payload: dict[str, Any] = {"state": state, "questions": dict(questions), **params}
         return self._request("/v1/predict", payload)
 
