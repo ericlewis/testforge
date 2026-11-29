@@ -1,4 +1,4 @@
-# Multi-stage CUDA 12.6 + FlashAttention-2 Rust serving image for Herb decision models.
+# Multi-stage CUDA 12.6 + slim hdim=128 FlashAttention-2 Rust serving image for Herb decision models.
 # Compatible with Hugging Face Dedicated Inference Endpoints (HF_MODEL_DIR=/repository, port 8000, GET /health).
 
 ARG CUDA_COMPUTE_CAP=89
@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       curl \
       git \
       pkg-config \
+      python3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -27,16 +28,26 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 
 WORKDIR /build
 COPY Cargo.toml ./
+COPY scripts/trim_fa2.py ./scripts/trim_fa2.py
 
-# Pre-build dependencies (including candle-flash-attn CUDA kernels) in a cached layer
-RUN mkdir -p src "${CANDLE_FLASH_ATTN_BUILD_DIR}" \
+# Fetch candle-flash-attn 0.11.1 and trim to Herb's 3 hdim=128 non-causal .cu files (~15x faster build, ~10x smaller binary)
+RUN mkdir -p /build/vendor "${CANDLE_FLASH_ATTN_BUILD_DIR}" \
+    && curl -sSL https://static.crates.io/crates/candle-flash-attn/candle-flash-attn-0.11.1.crate \
+       | tar -xz -C /build/vendor \
+    && mv /build/vendor/candle-flash-attn-0.11.1 /build/vendor/candle-flash-attn \
+    && python3 /build/scripts/trim_fa2.py /build/vendor/candle-flash-attn
+
+# Pre-build dependencies (including trimmed candle-flash-attn CUDA kernels) in a cached layer
+RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
     && touch src/lib.rs \
     && cargo build --release --features cuda,flash-attn \
+       --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"' \
     && rm -rf src target/release/herb-serve target/release/deps/herb_serve* target/release/deps/libherb_serve*
 
 COPY src ./src
-RUN cargo build --release --features cuda,flash-attn
+RUN cargo build --release --features cuda,flash-attn \
+    --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'
 
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
 
