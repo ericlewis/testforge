@@ -354,11 +354,22 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
                 ]
             },
         ),
+        (
+            "predict_systemone",
+            {
+                "state": "The customer asks for a refund of a duplicate payment.",
+                "questions": {
+                    "refund": {"type": "noul", "instructions": "Does the customer request a refund?"},
+                    "urgency": {"type": "score", "criteria": ["Can wait", "This week", "Today", "Now"]},
+                },
+            },
+        ),
     ]
 
     results: list[dict[str, Any]] = [{"case": "health", "latency_ms": round(h_ms, 2), "response": h_body}]
     for label, payload in cases:
-        status, body, ms = _post_json(base, payload)
+        target = f"{base}/v1/predict" if label == "predict_systemone" else base
+        status, body, ms = _post_json(target, payload)
         assert status == 200, f"{label}: expected 200, got {status}"
 
         if label.startswith("choose"):
@@ -374,6 +385,15 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
             assert isinstance(body, list) and len(body) == 2, f"{label}: expected list[2], got {body}"
             for item in body:
                 _assert_probs_sum(item["probabilities"])
+        elif label == "predict_systemone":
+            answers = body.get("answers")
+            assert isinstance(answers, dict), f"{label}: expected answers dict, got {body}"
+            ref = answers["refund"]
+            urg = answers["urgency"]
+            assert ref.get("type") == "noul" and isinstance(ref.get("noul"), (int, float)), f"{label}: {ref}"
+            assert urg.get("type") == "score" and "score" in urg and "confidence" in urg, f"{label}: {urg}"
+            _assert_probs_sum(ref["probabilities"])
+            _assert_probs_sum(urg["probabilities"])
 
         print(f"[PASS] {label:18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
         results.append({"case": label, "latency_ms": round(ms, 2), "response": body})

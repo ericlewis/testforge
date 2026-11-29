@@ -42,6 +42,11 @@ from testforge.flywheel.toolret_hard_negatives import (
     rank_candidates_bm25_fts5,
     score_ranking_suite,
 )
+from testforge.flywheel.negation_noul_pack import (
+    evaluate_negation_noul_suite,
+    generate_negation_noul_eval_suite,
+    generate_negation_noul_train_pack,
+)
 from testforge.flywheel.worker import (
     FlywheelJobRecord,
     FlywheelWorker,
@@ -73,8 +78,11 @@ __all__ = [
     "build_wave3_reasoning_synth_pack",
     "compute_disagreement_mining_scores",
     "diagnose_decision_index_deficits",
+    "evaluate_negation_noul_suite",
     "evaluate_temperature_modes_offline",
     "evaluate_toolret_checkpoint",
+    "generate_negation_noul_eval_suite",
+    "generate_negation_noul_train_pack",
     "rank_candidates_bm25_fts5",
     "register_step_one_baselines_and_turn1",
     "register_wave2_experiment",

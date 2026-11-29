@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 import os
 import sys
 import types
@@ -11,14 +13,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 HANDLER_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "handler.py"
+CLIENT_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "client.py"
 
 
-def _load_handler_module():
-    spec = importlib.util.spec_from_file_location("hf_endpoint_handler", HANDLER_PATH)
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_handler_module():
+    return _load_module("hf_endpoint_handler", HANDLER_PATH)
+
+
+def _load_client_module():
+    return _load_module("hf_endpoint_client", CLIENT_PATH)
 
 
 class _FakeModel:
@@ -43,7 +54,21 @@ class _FakeModel:
 
     def ask_many(self, *args, **kwargs) -> list[dict]:
         self.calls.append(("ask_many", args, kwargs))
-        return [{"type": "noul", "ok": True} for _ in args[1]]
+        out = []
+        for q in args[1]:
+            if isinstance(q, dict) and q.get("type") == "choice":
+                opts = q.get("options") or q.get("criteria") or {"a": "A", "b": "B"}
+                keys = list(opts.keys()) if isinstance(opts, dict) else [str(x) for x in opts]
+                probs = {k: (0.85 if idx == 0 else 0.15 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
+                out.append({"type": "choice", "choice": keys[0], "probabilities": probs})
+            elif isinstance(q, dict) and q.get("type") == "score":
+                lvls = q.get("levels") or q.get("criteria") or ["0", "1", "2", "3"]
+                keys = list(lvls.keys()) if isinstance(lvls, dict) else [str(i) for i in range(len(lvls))]
+                probs = {k: (0.85 if idx == len(keys) - 1 else 0.15 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
+                out.append({"type": "score", "score": float(len(keys) - 1), "expected": 2.7, "probabilities": probs})
+            else:
+                out.append({"type": "noul", "value": True, "probabilities": {"false": 0.08, "true": 0.92}, "ok": True})
+        return out
 
     def decide_batch(self, *args, **kwargs) -> list[dict]:
         self.calls.append(("decide_batch", args, kwargs))
@@ -236,6 +261,100 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(name, "decide_batch")
             self.assertEqual(len(args[0]), 2)
             self.assertEqual(kw["orders"], 4)
+
+    def test_keyed_questions_predict_and_client(self) -> None:
+        handler_mod = _load_handler_module()
+        client_mod = _load_client_module()
+        mods, created = _make_fake_modules(cuda_available=True)
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, {}, clear=True):
+            h = handler_mod.EndpointHandler("/repo")
+            m = created[0]
+
+            out = h(
+                {
+                    "state": "The customer asks for a refund of a duplicate payment.",
+                    "questions": {
+                        "refund": {"type": "noul", "instructions": "Does the customer request a refund?"},
+                        "rail": {
+                            "type": "choice",
+                            "instructions": "Which rail?",
+                            "criteria": {"ach": "ACH", "card": "Card"},
+                        },
+                        "urgency": {
+                            "type": "score",
+                            "criteria": ["Can wait", "This week", "Today", "Now"],
+                        },
+                    },
+                }
+            )
+            self.assertIsInstance(out, dict)
+            self.assertEqual(set(out["answers"].keys()), {"refund", "rail", "urgency"})
+            self.assertAlmostEqual(out["answers"]["refund"]["noul"], 0.92)
+            self.assertAlmostEqual(out["answers"]["rail"]["confidence"], 0.70, places=6)
+            self.assertEqual(
+                out["answers"]["urgency"]["legend"],
+                {"0": "Can wait", "1": "This week", "2": "Today", "3": "Now"},
+            )
+            self.assertAlmostEqual(out["answers"]["urgency"]["confidence"], 0.70, places=6)
+            name, args, _ = m.calls[-1]
+            self.assertEqual(name, "ask_many")
+            self.assertEqual(args[0], "The customer asks for a refund of a duplicate payment.")
+            self.assertEqual(len(args[1]), 3)
+            self.assertEqual(args[1][0]["type"], "noul")
+            self.assertEqual(args[1][1]["options"], {"ach": "ACH", "card": "Card"})
+            self.assertEqual(args[1][2]["levels"], ["Can wait", "This week", "Today", "Now"])
+            self.assertEqual(args[1][2]["question"], "")
+
+            server_src = (Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "server.py").read_text()
+            self.assertIn('@app.post("/v1/predict")', server_src)
+            self.assertIn('@app.post("/v1/systemone")', server_src)
+
+            # HF envelope wrapping keyed questions
+            out_env = h(
+                {
+                    "inputs": {
+                        "state": "Paid via ACH.",
+                        "questions": {"unpaid": {"type": "verify", "instructions": "Is it unpaid?"}},
+                    },
+                    "parameters": {"orders": 2},
+                }
+            )
+            self.assertIn("unpaid", out_env["answers"])
+            _, args_env, kw_env = m.calls[-1]
+            self.assertEqual(args_env[1][0]["type"], "noul")
+            self.assertEqual(kw_env["orders"], 2)
+
+        # Verify HerbEndpointClient.predict request URL & JSON payload
+        captured: dict[str, object] = {}
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def _fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return _FakeResp(json.dumps({"answers": {"refund": {"type": "noul", "value": True}}}).encode("utf-8"))
+
+        client = client_mod.HerbEndpointClient("https://example.endpoints.huggingface.cloud/")
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = client.predict(
+                "The customer asks for a refund of a duplicate payment.",
+                {"refund": {"type": "noul", "instructions": "Does the customer request a refund?"}},
+            )
+        self.assertTrue(res["answers"]["refund"]["value"])
+        self.assertEqual(captured["url"], "https://example.endpoints.huggingface.cloud/v1/predict")
+        self.assertEqual(
+            captured["body"],
+            {
+                "state": "The customer asks for a refund of a duplicate payment.",
+                "questions": {"refund": {"type": "noul", "instructions": "Does the customer request a refund?"}},
+            },
+        )
 
     def test_invalid_payloads_raise_value_error(self) -> None:
         handler_mod = _load_handler_module()

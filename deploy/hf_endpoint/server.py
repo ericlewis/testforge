@@ -76,6 +76,16 @@ def predict(payload: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
     return _invoke(payload)
 
 
+@app.post("/v1/predict")
+def v1_predict(payload: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
+    return _invoke(payload)
+
+
+@app.post("/v1/systemone")
+def v1_systemone(payload: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
+    return _invoke(payload)
+
+
 @app.post("/v1/decide")
 def v1_decide(payload: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
     return _invoke(payload)

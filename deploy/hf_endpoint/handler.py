@@ -40,6 +40,85 @@ def _normalize_kind(kind: Any) -> str | None:
     return norm
 
 
+def _normalize_question_spec(spec: Any) -> Any:
+    if not isinstance(spec, Mapping):
+        return spec
+    out = dict(spec)
+    raw_kind = out.get("kind", out.get("type"))
+    norm_kind = _normalize_kind(raw_kind)
+    if "type" in out:
+        out["type"] = norm_kind
+    if "kind" in out:
+        out["kind"] = norm_kind
+    if norm_kind == "score" and "criteria" in out and "levels" not in out:
+        out["levels"] = out["criteria"]
+    elif norm_kind == "choice" and "criteria" in out and "options" not in out:
+        out["options"] = out["criteria"]
+    if out.get("question") is None and out.get("instructions") is None:
+        out["question"] = ""
+    return out
+
+
+def _enrich_systemone_answer(ans: Any, spec: Any) -> Any:
+    if not isinstance(ans, Mapping):
+        return ans
+    out = dict(ans)
+    ans_type = _normalize_kind(out.get("type"))
+    probs = out.get("probabilities")
+
+    if ans_type == "noul":
+        if "noul" not in out and isinstance(probs, Mapping) and "true" in probs:
+            out["noul"] = float(probs["true"])
+        return out
+
+    if ans_type == "choice":
+        if "confidence" not in out and isinstance(probs, Mapping) and probs:
+            n_options = len(probs)
+            p_best = max(float(v) for v in probs.values())
+            out["confidence"] = (
+                1.0 if n_options <= 1 else max(0.0, (p_best - 1.0 / n_options) / (1.0 - 1.0 / n_options))
+            )
+        return out
+
+    if ans_type == "score":
+        criteria = spec.get("criteria", spec.get("levels")) if isinstance(spec, Mapping) else None
+        if "legend" not in out:
+            if isinstance(criteria, Mapping):
+                out["legend"] = {str(k): v for k, v in criteria.items()}
+            elif isinstance(criteria, (list, tuple)):
+                out["legend"] = {str(i): item for i, item in enumerate(criteria)}
+        if "confidence" not in out and isinstance(probs, Mapping) and probs:
+            bins_map = probs.get("bins") if isinstance(probs.get("bins"), Mapping) else probs
+            if isinstance(bins_map, Mapping) and bins_map:
+                if isinstance(criteria, (list, tuple)) and len(criteria) == len(bins_map):
+                    ordered_keys = [str(i) for i in range(len(criteria))]
+                    prob_vals = (
+                        [float(bins_map[k]) for k in ordered_keys]
+                        if all(k in bins_map for k in ordered_keys)
+                        else [float(v) for v in bins_map.values()]
+                    )
+                elif isinstance(criteria, Mapping) and len(criteria) == len(bins_map):
+                    ordered_keys = [str(k) for k in criteria.keys()]
+                    prob_vals = (
+                        [float(bins_map[k]) for k in ordered_keys]
+                        if all(k in bins_map for k in ordered_keys)
+                        else [float(v) for v in bins_map.values()]
+                    )
+                else:
+                    prob_vals = [float(v) for v in bins_map.values()]
+                n_options = len(prob_vals)
+                if n_options <= 1:
+                    out["confidence"] = 1.0
+                else:
+                    best_idx = max(range(n_options), key=lambda idx: prob_vals[idx])
+                    distance = sum(p * abs(level - best_idx) for level, p in enumerate(prob_vals))
+                    uniform_distance = sum(abs(level - (n_options - 1) / 2.0) for level in range(n_options)) / n_options
+                    out["confidence"] = 1.0 if uniform_distance <= 0.0 else max(0.0, 1.0 - distance / uniform_distance)
+        return out
+
+    return out
+
+
 def _merge_payload(data: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
     """Unwraps optional HF `{\"inputs\": ..., \"parameters\": {...}}` envelope without mutating `data`."""
     raw_inputs = data.get("inputs")
@@ -143,7 +222,7 @@ class EndpointHandler:
         if not isinstance(data, Mapping):
             raise ValueError(
                 "Request payload must be a JSON object containing `question` (single), "
-                "`questions` (shared-state batch), or `requests` (heterogeneous batch)."
+                "`questions` (shared-state list or keyed dict), or `requests` (heterogeneous batch)."
             )
 
         payload, raw_inputs = _merge_payload(data)
@@ -157,20 +236,35 @@ class EndpointHandler:
                 raise ValueError("`requests` (or list `inputs`) must be a list of decision request objects.")
             return self._call_model(self.model.decide_batch, list(requests), **self._batch_kwargs(payload))
 
-        # 2. Shared-state multi-question batch: {"state": ..., "questions": [...]}
+        # 2. Shared-state multi-question batch:
+        #    a) keyed dict {"state": ..., "questions": {qid: spec}} -> {"answers": {qid: result}}
+        #    b) list {"state": ..., "questions": [...]} -> list[result]
         if "questions" in payload:
             questions = payload.get("questions")
-            if not isinstance(questions, list):
-                raise ValueError("`questions` must be a list of question strings or question objects.")
-            return self._call_model(
-                self.model.ask_many, payload.get("state"), questions, **self._batch_kwargs(payload)
-            )
+            if isinstance(questions, Mapping):
+                qids = list(questions.keys())
+                q_list = [_normalize_question_spec(questions[qid]) for qid in qids]
+                results = self._call_model(
+                    self.model.ask_many, payload.get("state"), q_list, **self._batch_kwargs(payload)
+                )
+                return {
+                    "answers": {
+                        str(qid): _enrich_systemone_answer(ans, questions[qid])
+                        for qid, ans in zip(qids, results)
+                    }
+                }
+            if isinstance(questions, list):
+                q_list = [_normalize_question_spec(q) for q in questions]
+                return self._call_model(
+                    self.model.ask_many, payload.get("state"), q_list, **self._batch_kwargs(payload)
+                )
+            raise ValueError("`questions` must be a dict `{qid: spec}` or a list of question strings/objects.")
 
         # 3. Single decision: choose / verify (noul) / score
         question = payload.get("question", payload.get("instructions"))
         if question is None:
             raise ValueError(
-                "Invalid payload: provide `question` (single decision), `questions` (ask_many), "
+                "Invalid payload: provide `question` (single decision), `questions` (ask_many / predict), "
                 "or `requests` (decide_batch). Also supports HF `{\"inputs\": ..., \"parameters\": ...}`."
             )
 
