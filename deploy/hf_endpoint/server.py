@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import io
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -99,13 +100,17 @@ class ScoreAnswer(BaseModel):
     probabilities: dict[str, float]
 
 
+class BoxCoordinates(BaseModel):
+    top: float
+    bottom: float
+    left: float
+    right: float
+
+
 class BoxAnswer(BaseModel):
     type: Literal["box"]
-    top: float
-    left: float
-    bottom: float
-    right: float
-    confidence: float
+    box: BoxCoordinates
+    confidence: float | None = None
 
 
 Answer = Annotated[
@@ -211,6 +216,116 @@ async def lifespan(app_instance: FastAPI):
         app_instance.state.error = f"{type(exc).__name__}: {exc}"
         raise
     yield
+
+
+def _decompress_zstd(raw: bytes, *, max_bytes: int) -> bytes:
+    """Decompresses a zstd request body (supports Python 3.14 stdlib and `zstandard`) with a size cap."""
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore[import-not-found]
+
+        decompressor = stdlib_zstd.ZstdDecompressor()
+        out = decompressor.decompress(raw, max_length=max_bytes + 1)
+        if len(out) > max_bytes or not decompressor.eof:
+            raise OverflowError("Decompressed zstd body exceeds size limit.")
+        return out
+    except ImportError:
+        pass
+
+    import zstandard as zstd  # type: ignore[import-not-found]
+
+    dctx = zstd.ZstdDecompressor()
+    chunks: list[bytes] = []
+    total = 0
+    with dctx.stream_reader(io.BytesIO(raw)) as reader:
+        while True:
+            chunk = reader.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OverflowError("Decompressed zstd body exceeds size limit.")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+class _ZstdRequestMiddleware:
+    """Pure ASGI middleware that transparently inflates `Content-Encoding: zstd` request bodies."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        headers = list(scope.get("headers") or [])
+        encoding_val = ""
+        for k, v in headers:
+            if k.lower() == b"content-encoding":
+                encoding_val = v.decode("latin-1").strip().lower()
+                break
+
+        if encoding_val != "zstd":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        raw_chunks: list[bytes] = []
+        raw_total = 0
+        while True:
+            msg = await receive()
+            if msg.get("type") == "http.disconnect":
+                return
+            body = msg.get("body", b"")
+            if body:
+                raw_total += len(body)
+                if raw_total > _MAX_MULTIPART_TOTAL_BYTES:
+                    resp = JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": "Compressed request body exceeds 50 MiB limit."},
+                    )
+                    await resp(scope, receive, send)
+                    return
+                raw_chunks.append(body)
+            if not msg.get("more_body", False):
+                break
+
+        try:
+            decompressed = _decompress_zstd(b"".join(raw_chunks), max_bytes=_MAX_MULTIPART_TOTAL_BYTES)
+        except OverflowError as exc:
+            resp = JSONResponse(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                content={"detail": str(exc)},
+            )
+            await resp(scope, receive, send)
+            return
+        except Exception as exc:
+            resp = JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": f"Invalid zstd request body: {exc}"},
+            )
+            await resp(scope, receive, send)
+            return
+
+        new_headers = [
+            (k, v)
+            for k, v in headers
+            if k.lower() not in (b"content-encoding", b"content-length")
+        ]
+        new_headers.append((b"content-length", str(len(decompressed)).encode("ascii")))
+        new_scope = dict(scope)
+        new_scope["headers"] = new_headers
+
+        body_sent = False
+
+        async def _inflated_receive() -> dict[str, Any]:
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": decompressed, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await self.asgi_app(new_scope, _inflated_receive, send)
 
 
 app = FastAPI(title="Herb Typed Decision Server", lifespan=lifespan)
@@ -446,3 +561,7 @@ def v1_ask_many(payload: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]
 @app.post("/v1/decide_batch", dependencies=[Depends(_require_bearer_auth)])
 def v1_decide_batch(payload: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
     return _invoke(payload)
+
+
+# Register outermost so `Content-Encoding: zstd` is inflated before both multipart middleware and JSON parsing.
+app.add_middleware(_ZstdRequestMiddleware)

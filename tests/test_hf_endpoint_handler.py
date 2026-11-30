@@ -1207,20 +1207,25 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
     def test_multimodal_box_head_when_enabled(self) -> None:
         mods, created = _make_fake_modules(cuda_available=True, model_cls=_FakeBoxVLModel)
         server_mod = _load_server_module()
-        png_bytes = _make_test_png_bytes()
-        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        png_a = _make_test_png_bytes(width=8, height=8)
+        png_b = _make_test_png_bytes(width=12, height=12)
+        b64_a = base64.b64encode(png_a).decode("ascii")
+        b64_b = base64.b64encode(png_b).decode("ascii")
 
         with patch.dict(sys.modules, mods), patch.dict(os.environ, {}, clear=True):
             with TestClient(server_mod.app) as client:
                 m = created[0]
                 self.assertTrue(client.get("/health").json()["capabilities"]["box"])
+                self.assertIn("BoxCoordinates", client.get("/openapi.json").json()["components"]["schemas"])
 
+                # 1. Exact TypeSafe OpenAPI 3.1.0 nested BoxAnswer + default high_res=True
                 r = client.post(
                     "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "true"},
                     json={
                         "model": "herb-240m-vl",
                         "state": "UI screen",
-                        "assets": {"img": {"type": "image", "format": "png", "data_base64": png_b64}},
+                        "assets": {"img": {"type": "image", "format": "png", "data_base64": b64_a}},
                         "questions": {
                             "has_btn": {"type": "noul", "instructions": "Is there a submit button?"},
                             "btn_box": {"type": "box", "instructions": "Locate submit button"},
@@ -1230,10 +1235,112 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
                 self.assertEqual(r.status_code, 200, r.text)
                 body = r.json()
                 self.assertEqual(list(body["answers"].keys()), ["has_btn", "btn_box"])
-                self.assertEqual(body["answers"]["btn_box"]["type"], "box")
-                self.assertAlmostEqual(body["answers"]["btn_box"]["confidence"], 0.94, places=6)
+                box_ans = body["answers"]["btn_box"]
+                self.assertEqual(set(box_ans.keys()), {"type", "box", "confidence"})
+                self.assertEqual(box_ans["type"], "box")
+                self.assertEqual(
+                    box_ans["box"],
+                    {"top": 0.1, "left": 0.2, "bottom": 0.8, "right": 0.9},
+                )
+                self.assertAlmostEqual(box_ans["confidence"], 0.94, places=6)
                 self.assertEqual(body["usage"]["input_tokens"], 28 + 19)
                 self.assertEqual(m.calls[-1][0], "box")
+                self.assertIs(m.calls[-1][2]["high_res"], True)
+                self.assertEqual(m.calls[-1][2]["images"], [png_a])
+
+                # 2. Multi-image placeholder routing: backtick field ref, direct placeholder ref, and question-local assets
+                m.calls.clear()
+                r2 = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "true"},
+                    json={
+                        "model": "herb-240m-vl",
+                        "state": {"found": "a3f1c2e8-found", "kitchen": "6e1d0b7c-kitchen"},
+                        "assets": {
+                            "a3f1c2e8-found": {"type": "image", "format": "png", "data_base64": b64_a},
+                            "6e1d0b7c-kitchen": {"type": "image", "format": "png", "data_base64": b64_b},
+                            "77b0d4a1-poster": {"type": "image", "format": "png", "data_base64": b64_b},
+                        },
+                        "questions": {
+                            "has_collar": {"type": "noul", "instructions": "Does the dog in `found` have a collar?"},
+                            "same_dog": {
+                                "type": "noul",
+                                "instructions": "Same dog as in 77b0d4a1-poster?",
+                            },
+                            "mug_backtick": {"type": "box", "instructions": "the coffee mug in `kitchen`"},
+                            "poster_direct": {"type": "box", "instructions": "the dog in 77b0d4a1-poster"},
+                        },
+                    },
+                )
+                self.assertEqual(r2.status_code, 200, r2.text)
+                body2 = r2.json()
+                self.assertEqual(
+                    list(body2["answers"].keys()),
+                    ["has_collar", "same_dog", "mug_backtick", "poster_direct"],
+                )
+                ask_calls = [c for c in m.calls if c[0] == "ask_many"]
+                box_calls = [c for c in m.calls if c[0] == "box"]
+                self.assertEqual(len(ask_calls), 2)
+                # Cleaned state has human-readable placeholders instead of raw UUID keys
+                self.assertEqual(ask_calls[0][1][0], {"found": "[image 1]", "kitchen": "[image 2]"})
+                # has_collar only gets state images [a, b], while same_dog also gets question-local poster [a, b, b]
+                self.assertEqual(ask_calls[0][2]["images"], [png_a, png_b])
+                self.assertEqual(ask_calls[1][2]["images"], [png_a, png_b, png_b])
+                self.assertIn("[image 3]", ask_calls[1][1][1][0]["instructions"])
+                # Both box calls routed specifically to png_b (not png_a!)
+                self.assertEqual(len(box_calls), 2)
+                self.assertEqual(box_calls[0][2]["images"], [png_b])
+                self.assertEqual(box_calls[1][2]["images"], [png_b])
+                self.assertEqual(box_calls[1][1][1], "the dog in [image 3]")
+
+                # 3. Explicit high_res=False is honored on box questions
+                m.calls.clear()
+                r3 = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-240m-vl",
+                        "state": "Chart",
+                        "high_res": False,
+                        "assets": {"img": {"type": "image", "format": "png", "data_base64": b64_a}},
+                        "questions": {"b": {"type": "box", "instructions": "the bar"}},
+                    },
+                )
+                self.assertEqual(r3.status_code, 200, r3.text)
+                self.assertIs(m.calls[-1][2]["high_res"], False)
+
+                # 4. Content-Encoding: zstd transparent decompression (used by typesafe-sdk >=1KB)
+                try:
+                    import zstandard as zstd
+                except ImportError:
+                    zstd = None
+                if zstd is not None:
+                    z_payload = json.dumps(
+                        {
+                            "model": "herb-240m-vl",
+                            "state": "Zstd compressed state " + ("x" * 1200),
+                            "assets": {"img": {"type": "image", "format": "png", "data_base64": b64_a}},
+                            "questions": {"b": {"type": "box", "instructions": "the bar"}},
+                        }
+                    ).encode("utf-8")
+                    z_body = zstd.ZstdCompressor().compress(z_payload)
+                    r_z = client.post(
+                        "/v1/systemone",
+                        content=z_body,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Content-Encoding": "zstd",
+                            "TypeSafe-Danger-Zone-Images": "true",
+                        },
+                    )
+                    self.assertEqual(r_z.status_code, 200, r_z.text)
+                    self.assertEqual(r_z.json()["answers"]["b"]["box"]["top"], 0.1)
+
+                    r_z_bad = client.post(
+                        "/v1/systemone",
+                        content=b"not-valid-zstd-bytes",
+                        headers={"Content-Type": "application/json", "Content-Encoding": "zstd"},
+                    )
+                    self.assertEqual(r_z_bad.status_code, 400)
 
 
 if __name__ == "__main__":

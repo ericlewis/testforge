@@ -7,6 +7,7 @@ import binascii
 import io
 import json
 import os
+import re
 import threading
 import wave
 from pathlib import Path
@@ -205,6 +206,140 @@ def _is_media_runtime_error(exc: Exception) -> bool:
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
     return "image" in name or "soundfile" in name or "cannot identify image" in msg
+
+
+_BACKTICK_REF_RE = re.compile(r"`([^`\n]+)`")
+
+
+def _compile_asset_patterns(keys: Sequence[str]) -> dict[str, re.Pattern[str]]:
+    return {k: re.compile(rf"(?<!\w){re.escape(k)}(?!\w)") for k in keys if k}
+
+
+def _find_referenced_asset_keys(
+    obj: Any,
+    keys: Sequence[str],
+    patterns: Mapping[str, re.Pattern[str]],
+) -> list[str]:
+    if not keys:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _walk(val: Any) -> None:
+        if isinstance(val, str):
+            for k in keys:
+                if k in seen:
+                    continue
+                pat = patterns.get(k)
+                if val == k or (pat is not None and pat.search(val)):
+                    seen.add(k)
+                    found.append(k)
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                _walk(v)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _walk(item)
+
+    _walk(obj)
+    return found
+
+
+def _map_state_paths_to_asset_keys(
+    state: Any,
+    keys: Sequence[str],
+    patterns: Mapping[str, re.Pattern[str]],
+) -> dict[str, list[str]]:
+    if not keys:
+        return {}
+    path_map: dict[str, list[str]] = {}
+
+    def _walk(val: Any, path: str) -> list[str]:
+        if isinstance(val, str):
+            hits = _find_referenced_asset_keys(val, keys, patterns)
+            if path and hits:
+                path_map[path] = hits
+            return hits
+        if isinstance(val, Mapping):
+            merged: list[str] = []
+            seen: set[str] = set()
+            for k, v in val.items():
+                sub_path = f"{path}.{k}" if path else str(k)
+                for h in _walk(v, sub_path):
+                    if h not in seen:
+                        seen.add(h)
+                        merged.append(h)
+            if path and merged:
+                path_map[path] = merged
+            return merged
+        if isinstance(val, (list, tuple)):
+            merged = []
+            seen = set()
+            for idx, item in enumerate(val):
+                sub_path = f"{path}.{idx}" if path else str(idx)
+                for h in _walk(item, sub_path):
+                    if h not in seen:
+                        seen.add(h)
+                        merged.append(h)
+            if path and merged:
+                path_map[path] = merged
+            return merged
+        return []
+
+    _walk(state, "")
+    return path_map
+
+
+def _extract_backtick_paths(obj: Any) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _walk(val: Any) -> None:
+        if isinstance(val, str):
+            for m in _BACKTICK_REF_RE.finditer(val):
+                ref = m.group(1).strip()
+                if ref and ref not in seen:
+                    seen.add(ref)
+                    out.append(ref)
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                _walk(v)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _walk(item)
+
+    _walk(obj)
+    return out
+
+
+def _replace_asset_placeholders(
+    obj: Any,
+    replacements: Mapping[str, str],
+    patterns: Mapping[str, re.Pattern[str]],
+) -> Any:
+    if not replacements:
+        return obj
+    ordered_keys = sorted(replacements.keys(), key=len, reverse=True)
+
+    def _walk(val: Any) -> Any:
+        if isinstance(val, str):
+            if val in replacements:
+                return replacements[val]
+            out = val
+            for k in ordered_keys:
+                pat = patterns.get(k)
+                if pat is not None and k in out:
+                    out = pat.sub(lambda _m, rep=replacements[k]: rep, out)
+            return out
+        if isinstance(val, Mapping):
+            return {k: _walk(v) for k, v in val.items()}
+        if isinstance(val, list):
+            return [_walk(item) for item in val]
+        if isinstance(val, tuple):
+            return tuple(_walk(item) for item in val)
+        return val
+
+    return _walk(obj)
 
 
 def _normalize_question_spec(spec: Any) -> Any:
@@ -407,14 +542,21 @@ def _enrich_systemone_answer(ans: Any, spec: Any, *, strict: bool = False) -> An
             }
         return out
 
-    if ans_type == "box" or ("top" in out and "left" in out and "bottom" in out and "right" in out):
-        box_ans = {
+    if ans_type == "box" or isinstance(out.get("box"), Mapping) or (
+        "top" in out and "left" in out and "bottom" in out and "right" in out
+    ):
+        raw_box = out.get("box") if isinstance(out.get("box"), Mapping) else out
+        box_coords = {
+            "top": float(raw_box["top"]),
+            "bottom": float(raw_box["bottom"]),
+            "left": float(raw_box["left"]),
+            "right": float(raw_box["right"]),
+        }
+        conf_val = float(out["confidence"]) if _is_number(out.get("confidence")) else None
+        box_ans: dict[str, Any] = {
             "type": "box",
-            "top": float(out["top"]),
-            "left": float(out["left"]),
-            "bottom": float(out["bottom"]),
-            "right": float(out["right"]),
-            "confidence": float(out.get("confidence", 1.0)),
+            "box": box_coords,
+            "confidence": conf_val,
         }
         return box_ans if strict else {**out, **box_ans}
 
@@ -514,13 +656,14 @@ class EndpointHandler:
         else:
             self.model_name = "herb-150m"
 
+        q_types_desc = "noul, choice, score, box" if self.supports_box else "noul, choice, score"
         default_desc = (
-            f"{self.model_name} multimodal decision model (text, vision, audio; noul, choice, score)."
+            f"{self.model_name} multimodal decision model (text, vision, audio; {q_types_desc})."
             if self.supports_audio
             else (
-                f"{self.model_name} vision-language decision model (text, vision; noul, choice, score)."
+                f"{self.model_name} vision-language decision model (text, vision; {q_types_desc})."
                 if self.supports_vision
-                else f"{self.model_name} typed decision model (noul, choice, score)."
+                else f"{self.model_name} typed decision model ({q_types_desc})."
             )
         )
         self.model_description = (os.environ.get("HERB_MODEL_DESCRIPTION") or "").strip() or default_desc
@@ -605,21 +748,22 @@ class EndpointHandler:
                 raise ValueError(f"Invalid media payload: {exc}") from exc
             raise
 
-    def _extract_media_kwargs(
+    def _extract_named_assets(
         self,
         payload: Mapping[str, Any],
         *,
         multipart_files: Mapping[str, bytes] | None = None,
-    ) -> dict[str, Any]:
-        decoded_images: list[bytes] = []
-        decoded_audio: list[dict[str, Any]] = []
+    ) -> tuple[dict[str, bytes], dict[str, dict[str, Any]]]:
+        image_assets: dict[str, bytes] = {}
+        audio_assets: dict[str, dict[str, Any]] = {}
         default_sr = int(payload.get("sampling_rate") or 16000)
 
         assets = payload.get("assets")
         if assets is not None:
             if not isinstance(assets, Mapping):
                 raise ValueError("`assets` must be a JSON object mapping asset names to asset specs.")
-            for name, spec in assets.items():
+            for raw_name, spec in assets.items():
+                name = str(raw_name)
                 if not isinstance(spec, Mapping):
                     raise ValueError(f"Asset {name!r} must be an object.")
                 atype = str(spec.get("type") or "").strip().lower()
@@ -628,8 +772,8 @@ class EndpointHandler:
                         raise ValueError(
                             "Image assets require a vision-language model and are not supported by this text-only model."
                         )
-                    decoded_images.append(
-                        _decode_image_input(spec, multipart_files=multipart_files, label=f"assets.{name}")
+                    image_assets[name] = _decode_image_input(
+                        spec, multipart_files=multipart_files, label=f"assets.{name}"
                     )
                 elif atype == "audio":
                     if not self.supports_audio:
@@ -637,16 +781,31 @@ class EndpointHandler:
                             "Audio assets require an audio-capable model (e.g. herb-omni) and are not supported by this model."
                         )
                     asset_sr = int(spec.get("sampling_rate") or default_sr)
-                    decoded_audio.append(
-                        _decode_audio_input(
-                            spec,
-                            default_sr=asset_sr,
-                            multipart_files=multipart_files,
-                            label=f"assets.{name}",
-                        )
+                    audio_assets[name] = _decode_audio_input(
+                        spec,
+                        default_sr=asset_sr,
+                        multipart_files=multipart_files,
+                        label=f"assets.{name}",
                     )
                 else:
                     raise ValueError(f"Unsupported asset type {atype!r} for asset {name!r}; expected 'image' or 'audio'.")
+        return image_assets, audio_assets
+
+    def _extract_media_kwargs(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        multipart_files: Mapping[str, bytes] | None = None,
+        named_assets: tuple[dict[str, bytes], dict[str, dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        image_assets, audio_assets = (
+            named_assets
+            if named_assets is not None
+            else self._extract_named_assets(payload, multipart_files=multipart_files)
+        )
+        decoded_images: list[bytes] = list(image_assets.values())
+        decoded_audio: list[dict[str, Any]] = list(audio_assets.values())
+        default_sr = int(payload.get("sampling_rate") or 16000)
 
         if payload.get("images") is not None:
             if not self.supports_vision:
@@ -704,6 +863,7 @@ class EndpointHandler:
         *,
         include_orders: bool = True,
         multipart_files: Mapping[str, bytes] | None = None,
+        named_assets: tuple[dict[str, bytes], dict[str, dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if include_orders:
@@ -711,7 +871,9 @@ class EndpointHandler:
         for key in ("max_seq_len", "on_overflow", "warn_on_truncate", "parse_json_state", "calibrate"):
             if key in payload and payload[key] is not None:
                 kwargs[key] = payload[key]
-        kwargs.update(self._extract_media_kwargs(payload, multipart_files=multipart_files))
+        kwargs.update(
+            self._extract_media_kwargs(payload, multipart_files=multipart_files, named_assets=named_assets)
+        )
         return kwargs
 
     def _batch_kwargs(
@@ -719,8 +881,11 @@ class EndpointHandler:
         payload: Mapping[str, Any],
         *,
         multipart_files: Mapping[str, bytes] | None = None,
+        named_assets: tuple[dict[str, bytes], dict[str, dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
-        kwargs = self._common_kwargs(payload, include_orders=True, multipart_files=multipart_files)
+        kwargs = self._common_kwargs(
+            payload, include_orders=True, multipart_files=multipart_files, named_assets=named_assets
+        )
         for key in ("batch_size", "max_batch_tokens"):
             if key in payload and payload[key] is not None:
                 kwargs[key] = int(payload[key])
@@ -767,7 +932,10 @@ class EndpointHandler:
         if not isinstance(questions, Mapping) or not questions:
             raise ValueError("`questions` must be a non-empty object mapping question names to specs.")
 
-        batch_kwargs = self._batch_kwargs(payload, multipart_files=multipart_files)
+        image_assets, audio_assets = self._extract_named_assets(payload, multipart_files=multipart_files)
+        batch_kwargs = self._batch_kwargs(
+            payload, multipart_files=multipart_files, named_assets=(image_assets, audio_assets)
+        )
 
         qids = list(questions.keys())
         box_qids: list[Any] = []
@@ -792,27 +960,119 @@ class EndpointHandler:
             elif not long_context and self.standard_max_seq_len is not None:
                 batch_kwargs["max_seq_len"] = self.standard_max_seq_len
 
+        img_keys = list(image_assets.keys())
+        aud_keys = list(audio_assets.keys())
+        all_asset_keys = img_keys + aud_keys
+        asset_patterns = _compile_asset_patterns(all_asset_keys)
+
+        state_val = payload["state"]
+        state_img_keys = _find_referenced_asset_keys(state_val, img_keys, asset_patterns)
+        state_aud_keys = _find_referenced_asset_keys(state_val, aud_keys, asset_patterns)
+        state_path_to_img_keys = _map_state_paths_to_asset_keys(state_val, img_keys, asset_patterns)
+        leaf_to_img_paths: dict[str, list[str]] = {}
+        for path in state_path_to_img_keys:
+            leaf = path.rsplit(".", 1)[-1]
+            leaf_to_img_paths.setdefault(leaf, []).append(path)
+
+        q_ref_imgs: dict[Any, list[str]] = {}
+        q_ref_auds: dict[Any, list[str]] = {}
+        any_referenced_imgs: set[str] = set(state_img_keys)
+        any_referenced_auds: set[str] = set(state_aud_keys)
+        for qid in qids:
+            q_spec = questions[qid]
+            ri = _find_referenced_asset_keys(q_spec, img_keys, asset_patterns)
+            ra = _find_referenced_asset_keys(q_spec, aud_keys, asset_patterns)
+            q_ref_imgs[qid] = ri
+            q_ref_auds[qid] = ra
+            any_referenced_imgs.update(ri)
+            any_referenced_auds.update(ra)
+
+        # Unreferenced assets (e.g. callers who attach assets without placeholder strings) remain shared.
+        shared_img_keys = list(state_img_keys) + [k for k in img_keys if k not in any_referenced_imgs]
+        shared_aud_keys = list(state_aud_keys) + [k for k in aud_keys if k not in any_referenced_auds]
+
+        # Replace raw opaque placeholder strings with crisp tokens so UUID keys do not pollute text context.
+        replacements: dict[str, str] = {}
+        for idx, k in enumerate(img_keys, start=1):
+            replacements[k] = "[image]" if len(img_keys) == 1 else f"[image {idx}]"
+        for idx, k in enumerate(aud_keys, start=1):
+            replacements[k] = "[audio]" if len(aud_keys) == 1 else f"[audio {idx}]"
+
+        cleaned_state = _replace_asset_placeholders(state_val, replacements, asset_patterns)
+
         raw_results_by_qid: dict[Any, Any] = {}
         all_results: list[Any] = []
 
         if other_qids:
-            q_list = [_normalize_question_spec(questions[qid]) for qid in other_qids]
-            other_results = self._call_model(self.model.ask_many, payload["state"], q_list, **batch_kwargs)
-            for qid, q_spec, ans in zip(other_qids, q_list, other_results):
-                q_t = q_spec.get("type") if isinstance(q_spec, Mapping) else "noul"
-                norm_ans = _normalize_model_result(ans, inferred_type=q_t)
-                raw_results_by_qid[qid] = norm_ans
-                all_results.append(norm_ans)
+            # Group non-box questions by their effective (image_keys, audio_keys) so shared-state questions
+            # stay batched in one `ask_many` call while question-local assets stay scoped to their question.
+            grouped_qids: dict[tuple[tuple[str, ...], tuple[str, ...]], list[Any]] = {}
+            for qid in other_qids:
+                eff_imgs = list(dict.fromkeys(shared_img_keys + q_ref_imgs[qid]))
+                eff_auds = list(dict.fromkeys(shared_aud_keys + q_ref_auds[qid]))
+                grouped_qids.setdefault((tuple(eff_imgs), tuple(eff_auds)), []).append(qid)
+
+            for (eff_img_keys, eff_aud_keys), group_qids in grouped_qids.items():
+                group_kwargs = dict(batch_kwargs)
+                if image_assets:
+                    if eff_img_keys:
+                        group_kwargs["images"] = [image_assets[k] for k in eff_img_keys]
+                    else:
+                        group_kwargs.pop("images", None)
+                if audio_assets:
+                    if eff_aud_keys:
+                        aud_vals = [audio_assets[k] for k in eff_aud_keys]
+                        group_kwargs["audio"] = aud_vals[0] if len(aud_vals) == 1 else aud_vals
+                    else:
+                        group_kwargs.pop("audio", None)
+
+                q_list = [
+                    _normalize_question_spec(_replace_asset_placeholders(questions[qid], replacements, asset_patterns))
+                    for qid in group_qids
+                ]
+                other_results = self._call_model(self.model.ask_many, cleaned_state, q_list, **group_kwargs)
+                for qid, q_spec, ans in zip(group_qids, q_list, other_results):
+                    q_t = q_spec.get("type") if isinstance(q_spec, Mapping) else "noul"
+                    norm_ans = _normalize_model_result(ans, inferred_type=q_t)
+                    raw_results_by_qid[qid] = norm_ans
+                    all_results.append(norm_ans)
 
         if box_qids:
-            box_kwargs: dict[str, Any] = {"images": batch_kwargs["images"]}
-            for k in ("high_res", "max_patches"):
-                if k in batch_kwargs:
-                    box_kwargs[k] = batch_kwargs[k]
+            base_box_kwargs: dict[str, Any] = {}
+            if "high_res" in batch_kwargs:
+                base_box_kwargs["high_res"] = batch_kwargs["high_res"]
+            elif "max_patches" not in batch_kwargs:
+                # Standard TypeSafe Box requests do not pass high_res; default to @512 for peak grounding accuracy.
+                base_box_kwargs["high_res"] = True
+            if "max_patches" in batch_kwargs:
+                base_box_kwargs["max_patches"] = batch_kwargs["max_patches"]
+
             for qid in box_qids:
                 spec = questions[qid]
-                instr = spec.get("instructions") if isinstance(spec, Mapping) else ""
-                ans = self._call_model(self.model.box, payload["state"], instr or "", **box_kwargs)
+                raw_instr = spec.get("instructions") if isinstance(spec, Mapping) else ""
+                target_img_key: str | None = None
+                if image_assets:
+                    direct_hits = _find_referenced_asset_keys(raw_instr, img_keys, asset_patterns)
+                    if direct_hits:
+                        target_img_key = direct_hits[0]
+                    else:
+                        for ref in _extract_backtick_paths(raw_instr):
+                            if ref in state_path_to_img_keys:
+                                target_img_key = state_path_to_img_keys[ref][0]
+                                break
+                            matches = leaf_to_img_paths.get(ref, [])
+                            if len(matches) == 1:
+                                target_img_key = state_path_to_img_keys[matches[0]][0]
+                                break
+                    if target_img_key is None:
+                        target_img_key = shared_img_keys[0] if shared_img_keys else img_keys[0]
+                    target_images = [image_assets[target_img_key]]
+                else:
+                    target_images = [batch_kwargs["images"][0]]
+
+                cleaned_instr = _replace_asset_placeholders(raw_instr, replacements, asset_patterns)
+                box_kwargs = {**base_box_kwargs, "images": target_images}
+                ans = self._call_model(self.model.box, cleaned_state, cleaned_instr or "", **box_kwargs)
                 norm_ans = _normalize_model_result(ans, inferred_type="box")
                 raw_results_by_qid[qid] = norm_ans
                 all_results.append(norm_ans)

@@ -67,12 +67,21 @@ class HerbEndpointClient:
         questions: Mapping[str, Any],
         *,
         model: str = "herb-latest",
+        assets: Mapping[str, Any] | None = None,
         long_context: bool = False,
+        danger_zone_images: bool | None = None,
     ) -> dict[str, Any]:
         """Evaluates keyed `questions` dict via strict TypeSafe `POST /v1/systemone`."""
         payload: dict[str, Any] = {"model": model, "state": state, "questions": dict(questions)}
-        extra_headers = {"TypeSafe-Danger-Zone-Long-Context": "true"} if long_context else None
-        return self._request("/v1/systemone", payload, extra_headers=extra_headers)
+        if assets is not None:
+            payload["assets"] = dict(assets)
+        extra_headers: dict[str, str] = {}
+        if long_context:
+            extra_headers["TypeSafe-Danger-Zone-Long-Context"] = "true"
+        has_box = any(isinstance(q, Mapping) and q.get("type") == "box" for q in questions.values())
+        if danger_zone_images is True or (danger_zone_images is None and (assets is not None or has_box)):
+            extra_headers["TypeSafe-Danger-Zone-Images"] = "true"
+        return self._request("/v1/systemone", payload, extra_headers=extra_headers or None)
 
     def predict(
         self,
