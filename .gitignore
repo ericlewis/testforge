@@ -24,3 +24,4 @@ box_data/.store.lock
 box_data/**/.*.tmp
 runs/
 deploy/herb_serve_rs/target/
+wandb/

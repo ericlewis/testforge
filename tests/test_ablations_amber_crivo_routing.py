@@ -7,8 +7,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import torch
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn.functional as F
+    from testforge.modeling.heads import AmberMLPHead
+    from testforge.training.losses import (
+        audit_zero_wd_names,
+        build_optimizer_param_groups,
+        logit_distillation_loss,
+    )
+
+    _HAS_TORCH = True
+except ImportError:
+    _HAS_TORCH = False
 
 from testforge.core.types import DecisionConfig, TYPE_CHOICE, TYPE_NOUL, TYPE_SCORE
 from testforge.distill.distill_ablation import (
@@ -28,16 +39,11 @@ from testforge.flywheel.routing_continuation import (
     verify_routing_contract,
     verify_zero_overlap,
 )
-from testforge.modeling.heads import AmberMLPHead
 from testforge.modeling.sequence import build_prefix_tree_sequence
-from testforge.training.losses import (
-    audit_zero_wd_names,
-    build_optimizer_param_groups,
-    logit_distillation_loss,
-)
 from testforge.training.train_from_scratch import parse_tern_parquet_row
 
 
+@unittest.skipUnless(_HAS_TORCH, "PyTorch not installed in local environment")
 class TestAmberMLPHead(unittest.TestCase):
     def test_permutation_equivariance_and_mask_isolation(self) -> None:
         torch.manual_seed(7)
@@ -150,6 +156,7 @@ class TestAmberMLPHead(unittest.TestCase):
         self.assertEqual(audit_zero_wd_names(groups), [])
 
 
+@unittest.skipUnless(_HAS_TORCH, "PyTorch not installed in local environment")
 class TestBlendAndTauGt2Losses(unittest.TestCase):
     def test_blend_50_50_exact_gradient_equivalence_at_tau1(self) -> None:
         torch.manual_seed(19)
@@ -323,6 +330,11 @@ class TestRoutingContinuationAndDistillAudit(unittest.TestCase):
         self.assertEqual(v_cap.action, "cannot_answer")
         self.assertEqual(v_cap.policy_violation, "tool_unavailable_in_catalog")
 
+        try:
+            import pyarrow  # noqa: F401
+        except ImportError:
+            self.skipTest("pyarrow not installed in local environment")
+
         with tempfile.TemporaryDirectory() as tmp:
             manifest = build_routing_ablation_suite(
                 tmp,
@@ -394,8 +406,11 @@ class TestRoutingContinuationAndDistillAudit(unittest.TestCase):
         self.assertEqual(cap_gap_seen, 16)
 
     def test_distill_ablation_k_stratification_and_c1_qualification_filter(self) -> None:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            self.skipTest("pyarrow not installed in local environment")
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "cal.parquet"
