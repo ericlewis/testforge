@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
+use std::collections::HashMap;
 
 use crate::config::DashengAudioConfig;
 use crate::model::nn_ops::{layer_norm_unparam, linear, sdpa_dense, LayerNorm};
@@ -29,6 +30,26 @@ impl DashengAttention {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (b, seq, d) = x.dims3()?;
+        #[cfg(feature = "flash-attn")]
+        if x.device().is_cuda() && matches!(x.dtype(), DType::BF16 | DType::F16) {
+            let qkv = self.qkv.forward(x)?; // [b, seq, 3 * d]
+            let q = qkv
+                .narrow(2, 0, d)?
+                .contiguous()?
+                .reshape((b, seq, self.num_heads, self.head_dim))?;
+            let k = qkv
+                .narrow(2, d, d)?
+                .contiguous()?
+                .reshape((b, seq, self.num_heads, self.head_dim))?;
+            let v = qkv
+                .narrow(2, 2 * d, d)?
+                .contiguous()?
+                .reshape((b, seq, self.num_heads, self.head_dim))?;
+            let out = candle_flash_attn::flash_attn(&q, &k, &v, self.scale as f32, false)?
+                .reshape((b, seq, d))?;
+            return Ok(self.proj.forward(&out)?);
+        }
+
         let qkv = self
             .qkv
             .forward(x)?
@@ -38,6 +59,37 @@ impl DashengAttention {
         let v = qkv.i((.., .., 2, .., ..))?.transpose(1, 2)?;
         let attn = sdpa_dense(&q, &k, &v, None, self.scale)?;
         let out = attn.transpose(1, 2)?.contiguous()?.reshape((b, seq, d))?;
+        Ok(self.proj.forward(&out)?)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    fn forward_varlen(&self, x: &Tensor, cu_seqlens: &Tensor, max_seqlen: usize) -> Result<Tensor> {
+        let (total_tok, d) = x.dims2()?;
+        let qkv = self.qkv.forward(x)?; // [total_tok, 3 * d]
+        let q = qkv
+            .narrow(1, 0, d)?
+            .contiguous()?
+            .reshape((total_tok, self.num_heads, self.head_dim))?;
+        let k = qkv
+            .narrow(1, d, d)?
+            .contiguous()?
+            .reshape((total_tok, self.num_heads, self.head_dim))?;
+        let v = qkv
+            .narrow(1, 2 * d, d)?
+            .contiguous()?
+            .reshape((total_tok, self.num_heads, self.head_dim))?;
+        let out = candle_flash_attn::flash_attn_varlen(
+            &q,
+            &k,
+            &v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            self.scale as f32,
+            false,
+        )?
+        .reshape((total_tok, d))?;
         Ok(self.proj.forward(&out)?)
     }
 }
@@ -80,6 +132,16 @@ impl DashengBlock {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let h = self.attn.forward(&self.norm1.forward(x)?)?;
+        let x = (x + h)?;
+        let m = self.mlp.forward(&self.norm2.forward(&x)?)?;
+        Ok((x + m)?)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    fn forward_varlen(&self, x: &Tensor, cu_seqlens: &Tensor, max_seqlen: usize) -> Result<Tensor> {
+        let h = self
+            .attn
+            .forward_varlen(&self.norm1.forward(x)?, cu_seqlens, max_seqlen)?;
         let x = (x + h)?;
         let m = self.mlp.forward(&self.norm2.forward(&x)?)?;
         Ok((x + m)?)
@@ -222,8 +284,7 @@ impl DashengAudioEncoder {
         Ok(self.norm.forward(&h)?) // [S, n_tok, embed_dim]
     }
 
-    /// Encode a single clip log-mel `[64, T_mel]` (row-major `f32`) -> `[T_patches, embed_dim]`.
-    pub fn forward_single(&self, mel_64_x_t: &[f32], t_mel: usize) -> Result<Tensor> {
+    fn prepare_clip_chunks(&self, mel_64_x_t: &[f32], t_mel: usize) -> Result<(Vec<Tensor>, usize)> {
         let x = Tensor::from_slice(mel_64_x_t, (1, self.n_mels, t_mel), &self.device)?;
         // Apply FP32 init_bn
         let mut x = x
@@ -232,14 +293,17 @@ impl DashengAudioEncoder {
 
         let mut cur_t = t_mel;
         if cur_t < self.patch_t {
-            let pad = Tensor::zeros((1, self.n_mels, self.patch_t - cur_t), DType::F32, &self.device)?;
+            let pad = Tensor::zeros(
+                (1, self.n_mels, self.patch_t - cur_t),
+                DType::F32,
+                &self.device,
+            )?;
             x = Tensor::cat(&[x, pad], 2)?;
             cur_t = self.patch_t;
         }
 
         if cur_t <= self.target_length {
-            let feats = self.forward_features(&x)?;
-            return Ok(feats.squeeze(0)?); // [T_patches, embed_dim]
+            return Ok((vec![x], 0));
         }
 
         // Split into target_length chunks matching modeling_dasheng.py lines 153-170
@@ -263,6 +327,36 @@ impl DashengAudioEncoder {
                 break;
             }
         }
+        Ok((splits, padding_start))
+    }
+
+    #[cfg(feature = "flash-attn")]
+    fn embed_single_chunk(&self, x_1_f_t: &Tensor) -> Result<Tensor> {
+        let (_, f_dim, t_len) = x_1_f_t.dims3()?;
+        let n_tok = t_len / self.patch_t;
+        let x_cast = x_1_f_t
+            .narrow(2, 0, n_tok * self.patch_t)?
+            .to_dtype(self.dtype)?;
+        let patches = x_cast
+            .reshape((f_dim, n_tok, self.patch_t))?
+            .transpose(0, 1)?
+            .contiguous()?
+            .reshape((n_tok, f_dim * self.patch_t))?;
+        let h = patches
+            .matmul(&self.patch_w_t)?
+            .broadcast_add(&self.patch_b.squeeze(0)?)?;
+        let t_pos = self.time_pos_embed.narrow(0, 0, n_tok)?;
+        Ok(h.broadcast_add(&t_pos)?.broadcast_add(&self.freq_pos_embed)?)
+    }
+
+    /// Encode a single clip log-mel `[64, T_mel]` (row-major `f32`) -> `[T_patches, embed_dim]`.
+    pub fn forward_single(&self, mel_64_x_t: &[f32], t_mel: usize) -> Result<Tensor> {
+        let (splits, padding_start) = self.prepare_clip_chunks(mel_64_x_t, t_mel)?;
+        if splits.len() == 1 {
+            let feats = self.forward_features(&splits[0])?;
+            return Ok(feats.squeeze(0)?); // [T_patches, embed_dim]
+        }
+
         let stacked = Tensor::cat(&splits, 0)?; // [S, n_mels, target_length]
         let feats = self.forward_features(&stacked)?; // [S, target_length/4, embed_dim]
         let (s_cnt, chunk_toks, d) = feats.dims3()?;
@@ -272,6 +366,108 @@ impl DashengAudioEncoder {
         } else {
             Ok(flat)
         }
+    }
+
+    /// Encode a batch of variable-length audio log-mels.
+    /// Uses packed varlen FlashAttention-2 on CUDA BF16/F16, or length-grouped batching otherwise.
+    pub fn forward_batch(&self, audios: &[(&[f32], usize)]) -> Result<Vec<Tensor>> {
+        if audios.is_empty() {
+            return Ok(Vec::new());
+        }
+        if audios.len() == 1 {
+            return Ok(vec![self.forward_single(audios[0].0, audios[0].1)?]);
+        }
+
+        let mut all_chunks: Vec<Tensor> = Vec::new();
+        let mut clip_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(audios.len()); // (start_chunk, n_chunks, padding_start)
+        for &(mel, t_mel) in audios {
+            let (splits, padding_start) = self.prepare_clip_chunks(mel, t_mel)?;
+            let start = all_chunks.len();
+            let count = splits.len();
+            all_chunks.extend(splits);
+            clip_ranges.push((start, count, padding_start));
+        }
+
+        let chunk_outputs: Vec<Tensor> = {
+            #[cfg(feature = "flash-attn")]
+            let fa2_out: Option<Vec<Tensor>> =
+                if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
+                    let mut tok_parts = Vec::with_capacity(all_chunks.len());
+                    let mut chunk_lens = Vec::with_capacity(all_chunks.len());
+                    let mut cu_seqlens_vec = Vec::with_capacity(all_chunks.len() + 1);
+                    cu_seqlens_vec.push(0u32);
+                    let mut max_seqlen = 0usize;
+                    let mut running = 0usize;
+                    for ch in &all_chunks {
+                        let emb = self.embed_single_chunk(ch)?;
+                        let n_tok = emb.dim(0)?;
+                        tok_parts.push(emb);
+                        chunk_lens.push(n_tok);
+                        max_seqlen = max_seqlen.max(n_tok);
+                        running += n_tok;
+                        cu_seqlens_vec.push(running as u32);
+                    }
+                    let mut h = Tensor::cat(&tok_parts, 0)?; // [total_tok, embed_dim]
+                    let cu_seqlens =
+                        Tensor::from_vec(cu_seqlens_vec, all_chunks.len() + 1, &self.device)?;
+                    for blk in &self.blocks {
+                        h = blk.forward_varlen(&h, &cu_seqlens, max_seqlen)?;
+                    }
+                    let h = self.norm.forward(&h)?;
+                    let mut outs = Vec::with_capacity(all_chunks.len());
+                    let mut off = 0usize;
+                    for n_tok in chunk_lens {
+                        outs.push(h.narrow(0, off, n_tok)?);
+                        off += n_tok;
+                    }
+                    Some(outs)
+                } else {
+                    None
+                };
+            #[cfg(not(feature = "flash-attn"))]
+            let fa2_out: Option<Vec<Tensor>> = None;
+
+            if let Some(outs) = fa2_out {
+                outs
+            } else {
+                // Group chunks by exact quantized token length (n_tok * patch_t) for batched forward
+                let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+                for (ci, ch) in all_chunks.iter().enumerate() {
+                    let t_len = ch.dim(2)?;
+                    let eff_t = (t_len / self.patch_t) * self.patch_t;
+                    groups.entry(eff_t).or_default().push(ci);
+                }
+                let mut slots: Vec<Option<Tensor>> = vec![None; all_chunks.len()];
+                for (eff_t, idxs) in groups {
+                    let mut parts = Vec::with_capacity(idxs.len());
+                    for &ci in &idxs {
+                        parts.push(all_chunks[ci].narrow(2, 0, eff_t)?);
+                    }
+                    let stacked = Tensor::cat(&parts, 0)?; // [G, n_mels, eff_t]
+                    let feats = self.forward_features(&stacked)?; // [G, n_tok, embed_dim]
+                    for (local_i, &ci) in idxs.iter().enumerate() {
+                        slots[ci] = Some(feats.i(local_i)?);
+                    }
+                }
+                slots.into_iter().map(|s| s.unwrap()).collect()
+            }
+        };
+
+        let mut results = Vec::with_capacity(audios.len());
+        for (start, count, padding_start) in clip_ranges {
+            let flat = if count == 1 {
+                chunk_outputs[start].clone()
+            } else {
+                Tensor::cat(&chunk_outputs[start..(start + count)], 0)?
+            };
+            let total_tok = flat.dim(0)?;
+            if padding_start > 0 && padding_start < total_tok {
+                results.push(flat.narrow(0, 0, padding_start)?);
+            } else {
+                results.push(flat);
+            }
+        }
+        Ok(results)
     }
 }
 

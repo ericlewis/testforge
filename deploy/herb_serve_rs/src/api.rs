@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::assets::{
     extract_assets_from_payload, extract_backtick_paths, find_referenced_asset_keys,
@@ -675,12 +676,35 @@ fn format_box_answer(pred: &BoxPrediction, strict: bool) -> Value {
     }
 }
 
+#[derive(Default)]
+struct RequestTimings {
+    parse_ms: f64,
+    decode_ms: f64,
+    media_pre_ms: f64,
+    media_enc_ms: f64,
+    infer_ms: f64,
+}
+
+fn attach_server_timing(mut resp: Response, req_start: Instant, t: &RequestTimings) -> Response {
+    let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+    let val = format!(
+        "parse;dur={:.2}, decode;dur={:.2}, media_pre;dur={:.2}, media_enc;dur={:.2}, infer;dur={:.2}, total;dur={:.2}",
+        t.parse_ms, t.decode_ms, t.media_pre_ms, t.media_enc_ms, t.infer_ms, total_ms
+    );
+    if let Ok(hv) = HeaderValue::from_str(&val) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("server-timing"), hv);
+    }
+    resp
+}
+
 async fn preprocess_and_encode_media(
     state: &Arc<AppState>,
     images: Vec<Vec<u8>>,
     audios: Vec<DecodedAudio>,
     high_res: bool,
     max_patches: Option<usize>,
+    timings: &mut RequestTimings,
 ) -> Result<Option<Arc<MediaContext>>, Response> {
     if images.is_empty() && audios.is_empty() {
         return Ok(None);
@@ -688,6 +712,7 @@ async fn preprocess_and_encode_media(
     let patch_size = state.engine.vision_patch_size();
     let patch_cap = state.engine.resolve_max_patches(high_res, max_patches);
 
+    let t_pre = Instant::now();
     let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut pre_imgs = Vec::with_capacity(images.len());
         for bytes in &images {
@@ -706,13 +731,15 @@ async fn preprocess_and_encode_media(
             serde_json::json!({ "detail": format!("Media preprocessing join error: {e}") }),
         )
     })?;
+    timings.media_pre_ms += t_pre.elapsed().as_secs_f64() * 1000.0;
 
     let (pre_imgs, pre_auds) = match pre_res {
         Ok(v) => v,
         Err(e) => return Err(bad_request(format!("Invalid media payload: {e}"))),
     };
 
-    state
+    let t_enc = Instant::now();
+    let res = state
         .batcher
         .encode_media(pre_imgs, pre_auds)
         .await
@@ -721,7 +748,9 @@ async fn preprocess_and_encode_media(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "detail": format!("Media encoding error: {e}") }),
             )
-        })
+        });
+    timings.media_enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
+    res
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -846,6 +875,8 @@ async fn handle_keyed_eval_parsed(
     parsed_json: Value,
     multipart_files: HashMap<String, Vec<u8>>,
     strict: bool,
+    req_start: Instant,
+    mut timings: RequestTimings,
 ) -> Response {
     // Validate TypeSafe danger-zone headers on /v1/systemone
     let mut long_context = false;
@@ -897,11 +928,13 @@ async fn handle_keyed_eval_parsed(
 
     let caps = state.engine.capabilities;
     let payload_obj = parsed_json.as_object().unwrap();
+    let t_dec = Instant::now();
     let extracted: ExtractedAssets =
         match extract_assets_from_payload(payload_obj, caps, &multipart_files) {
             Ok(a) => a,
             Err(e) => return bad_request(e.to_string()),
         };
+    timings.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
 
     let mut box_qids: Vec<String> = Vec::new();
     let mut other_qids: Vec<String> = Vec::new();
@@ -1058,6 +1091,7 @@ async fn handle_keyed_eval_parsed(
                 group_auds,
                 high_res,
                 max_patches,
+                &mut timings,
             )
             .await
             {
@@ -1158,6 +1192,7 @@ async fn handle_keyed_eval_parsed(
             }
         }
 
+        let t_inf = Instant::now();
         let all_logits = match state.batcher.submit_many(all_passes, calibrate).await {
             Ok(l) => l,
             Err(e) => {
@@ -1167,6 +1202,7 @@ async fn handle_keyed_eval_parsed(
                 );
             }
         };
+        timings.infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
 
         for (qid, meta, start, end) in prepared {
             total_input_tokens += meta.input_tokens();
@@ -1235,6 +1271,7 @@ async fn handle_keyed_eval_parsed(
             };
 
             let cleaned_instr = replace_asset_placeholders(&raw_instr, &replacements);
+            let t_bpre = Instant::now();
             let pre_img = match tokio::task::spawn_blocking(move || {
                 preprocess_siglip2_naflex_image(&target_bytes, patch_size, patch_cap)
             })
@@ -1249,7 +1286,9 @@ async fn handle_keyed_eval_parsed(
                     )
                 }
             };
+            timings.media_pre_ms += t_bpre.elapsed().as_secs_f64() * 1000.0;
 
+            let t_binf = Instant::now();
             let pred = match state
                 .batcher
                 .submit_box(cleaned_state.clone(), cleaned_instr, pre_img, true)
@@ -1263,6 +1302,7 @@ async fn handle_keyed_eval_parsed(
                     )
                 }
             };
+            timings.infer_ms += t_binf.elapsed().as_secs_f64() * 1000.0;
             total_input_tokens += pred.input_tokens;
             answers_by_qid.insert(qid, format_box_answer(&pred, strict));
         }
@@ -1275,7 +1315,7 @@ async fn handle_keyed_eval_parsed(
         }
     }
 
-    Json(serde_json::json!({
+    let resp = Json(serde_json::json!({
         "model": state.engine.catalog.model_name,
         "answers": Value::Object(answers_map),
         "usage": {
@@ -1283,23 +1323,34 @@ async fn handle_keyed_eval_parsed(
             "output_tokens": 0,
         }
     }))
-    .into_response()
+    .into_response();
+    attach_server_timing(resp, req_start, &timings)
 }
 
 async fn v1_systemone(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let req_start = Instant::now();
     let (headers, parsed_json, files) = match parse_json_or_multipart(&state, req, true).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    handle_keyed_eval_parsed(state, headers, parsed_json, files, true).await
+    let timings = RequestTimings {
+        parse_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+        ..Default::default()
+    };
+    handle_keyed_eval_parsed(state, headers, parsed_json, files, true, req_start, timings).await
 }
 
 async fn v1_predict(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let req_start = Instant::now();
     let (headers, parsed_json, files) = match parse_json_or_multipart(&state, req, false).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    handle_keyed_eval_parsed(state, headers, parsed_json, files, false).await
+    let timings = RequestTimings {
+        parse_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+        ..Default::default()
+    };
+    handle_keyed_eval_parsed(state, headers, parsed_json, files, false, req_start, timings).await
 }
 
 fn normalize_legacy_kind(raw: Option<&str>) -> Option<String> {
@@ -1524,6 +1575,7 @@ async fn handle_legacy_eval(
     body: Bytes,
     default_kind: Option<&'static str>,
 ) -> Response {
+    let req_start = Instant::now();
     if !check_bearer_auth(&headers, &state.api_keys) {
         return unauthorized();
     }
@@ -1531,6 +1583,10 @@ async fn handle_legacy_eval(
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("Invalid JSON payload: {e}")),
+    };
+    let mut timings = RequestTimings {
+        parse_ms: req_start.elapsed().as_secs_f64() * 1000.0,
+        ..Default::default()
     };
     let Some(data_map) = parsed.as_object() else {
         return bad_request(
@@ -1612,8 +1668,15 @@ async fn handle_legacy_eval(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .or(max_patches);
-            let media_ctx = match preprocess_and_encode_media(&state, imgs, auds, item_hr, item_mp)
-                .await
+            let media_ctx = match preprocess_and_encode_media(
+                &state,
+                imgs,
+                auds,
+                item_hr,
+                item_mp,
+                &mut timings,
+            )
+            .await
             {
                 Ok(m) => m,
                 Err(resp) => return resp,
@@ -1645,10 +1708,12 @@ async fn handle_legacy_eval(
             all_passes.extend(passes);
             metas.push((meta, start, all_passes.len()));
         }
+        let t_inf = Instant::now();
         let all_logits = match state.batcher.submit_many(all_passes, calibrate).await {
             Ok(l) => l,
             Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"detail": e.to_string()})),
         };
+        timings.infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
         let mut out = Vec::with_capacity(metas.len());
         for (meta, s, e) in metas {
             match format_legacy_answer(&meta, &all_logits[s..e]) {
@@ -1656,7 +1721,7 @@ async fn handle_legacy_eval(
                 Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"detail": err.to_string()})),
             }
         }
-        return Json(Value::Array(out)).into_response();
+        return attach_server_timing(Json(Value::Array(out)).into_response(), req_start, &timings);
     }
 
     // 2. Shared-state multi-question batch: dict (keyed) or list
@@ -1668,6 +1733,8 @@ async fn handle_legacy_eval(
                 Value::Object(payload),
                 empty_files,
                 false,
+                req_start,
+                timings,
             )
             .await;
         }
@@ -1675,6 +1742,7 @@ async fn handle_legacy_eval(
             if q_list.is_empty() {
                 return Json(Value::Array(Vec::new())).into_response();
             }
+            let t_dec = Instant::now();
             let assets = match extract_assets_from_payload(
                 &payload,
                 state.engine.capabilities,
@@ -1683,15 +1751,24 @@ async fn handle_legacy_eval(
                 Ok(a) => a,
                 Err(e) => return bad_request(e.to_string()),
             };
+            timings.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
             let mut imgs: Vec<Vec<u8>> = assets.named_images.into_values().collect();
             imgs.extend(assets.extra_images);
             let mut auds: Vec<DecodedAudio> = assets.named_audios.into_values().collect();
             auds.extend(assets.extra_audios);
-            let media_ctx =
-                match preprocess_and_encode_media(&state, imgs, auds, high_res, max_patches).await {
-                    Ok(m) => m,
-                    Err(resp) => return resp,
-                };
+            let media_ctx = match preprocess_and_encode_media(
+                &state,
+                imgs,
+                auds,
+                high_res,
+                max_patches,
+                &mut timings,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(resp) => return resp,
+            };
 
             let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
             let state_ids = match state.engine.tokenizer.encode_state(&req_state, parse_json_state) {
@@ -1718,10 +1795,12 @@ async fn handle_legacy_eval(
                 all_passes.extend(passes);
                 metas.push((meta, start, all_passes.len()));
             }
+            let t_inf = Instant::now();
             let all_logits = match state.batcher.submit_many(all_passes, calibrate).await {
                 Ok(l) => l,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"detail": e.to_string()})),
             };
+            timings.infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
             let mut out = Vec::with_capacity(metas.len());
             for (meta, s, e) in metas {
                 match format_legacy_answer(&meta, &all_logits[s..e]) {
@@ -1729,7 +1808,7 @@ async fn handle_legacy_eval(
                     Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"detail": err.to_string()})),
                 }
             }
-            return Json(Value::Array(out)).into_response();
+            return attach_server_timing(Json(Value::Array(out)).into_response(), req_start, &timings);
         }
         return bad_request("`questions` must be a dict `{qid: spec}` or a list of question strings/objects.");
     }
@@ -1740,11 +1819,13 @@ async fn handle_legacy_eval(
             "Invalid payload: provide `question` (single decision), `questions` (ask_many / predict), or `requests` (decide_batch).",
         );
     }
+    let t_dec = Instant::now();
     let assets =
         match extract_assets_from_payload(&payload, state.engine.capabilities, &empty_files) {
             Ok(a) => a,
             Err(e) => return bad_request(e.to_string()),
         };
+    timings.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
     let mut imgs: Vec<Vec<u8>> = assets.named_images.into_values().collect();
     imgs.extend(assets.extra_images);
     let mut auds: Vec<DecodedAudio> = assets.named_audios.into_values().collect();
@@ -1772,6 +1853,7 @@ async fn handle_legacy_eval(
             .unwrap_or(max_patches.is_none());
         let p_sz = state.engine.vision_patch_size();
         let p_cap = state.engine.resolve_max_patches(box_hr, max_patches);
+        let t_bpre = Instant::now();
         let pre_img = match tokio::task::spawn_blocking(move || {
             preprocess_siglip2_naflex_image(&first_img, p_sz, p_cap)
         })
@@ -1786,12 +1868,14 @@ async fn handle_legacy_eval(
                 )
             }
         };
+        timings.media_pre_ms += t_bpre.elapsed().as_secs_f64() * 1000.0;
         let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
         let q_val = payload
             .get("question")
             .or_else(|| payload.get("instructions"))
             .cloned()
             .unwrap_or_else(|| Value::String(String::new()));
+        let t_binf = Instant::now();
         let pred = match state
             .batcher
             .submit_box(req_state, q_val, pre_img, parse_json_state)
@@ -1805,14 +1889,23 @@ async fn handle_legacy_eval(
                 )
             }
         };
-        return Json(format_box_answer(&pred, false)).into_response();
+        timings.infer_ms += t_binf.elapsed().as_secs_f64() * 1000.0;
+        return attach_server_timing(Json(format_box_answer(&pred, false)).into_response(), req_start, &timings);
     }
 
-    let media_ctx =
-        match preprocess_and_encode_media(&state, imgs, auds, high_res, max_patches).await {
-            Ok(m) => m,
-            Err(resp) => return resp,
-        };
+    let media_ctx = match preprocess_and_encode_media(
+        &state,
+        imgs,
+        auds,
+        high_res,
+        max_patches,
+        &mut timings,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
     let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
     let state_ids = match state.engine.tokenizer.encode_state(&req_state, parse_json_state) {
         Ok(ids) => ids,
@@ -1832,12 +1925,14 @@ async fn handle_legacy_eval(
         Ok(p) => p,
         Err(msg) => return bad_request(msg),
     };
+    let t_inf = Instant::now();
     let all_logits = match state.batcher.submit_many(passes, calibrate).await {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"detail": e.to_string()})),
     };
+    timings.infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
     match format_legacy_answer(&meta, &all_logits) {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => attach_server_timing(Json(v).into_response(), req_start, &timings),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({"detail": err.to_string()})),
     }
 }
@@ -2999,7 +3094,60 @@ mod tests {
         assert_eq!(mp_res["answers"]["diff"]["type"], "noul");
         assert_eq!(mp_res["answers"]["box_after"]["type"], "box");
 
-        // 4. Corrupt zstd returns HTTP 400
+        // 4. Server-Timing header & concurrent media batching parity check
+        let resp_st = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_st.status(), StatusCode::OK);
+        let st_hdr = resp_st
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .expect("missing Server-Timing header");
+        for metric in ["parse;dur=", "decode;dur=", "media_pre;dur=", "media_enc;dur=", "infer;dur=", "total;dur="] {
+            assert!(st_hdr.contains(metric), "Server-Timing missing {metric}: {st_hdr}");
+        }
+        let seq_bytes = resp_st.into_body().collect().await.unwrap().to_bytes();
+        let seq_val: Value = serde_json::from_slice(&seq_bytes).unwrap();
+        let seq_p_red = seq_val["answers"]["av_choice"]["probabilities"]["red"].as_f64().unwrap();
+
+        let mut media_handles = Vec::new();
+        for _ in 0..6 {
+            let app_c = app.clone();
+            let body_s = json_payload.to_string();
+            media_handles.push(tokio::spawn(async move {
+                call_json(
+                    &app_c,
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/systemone")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body_s))
+                        .unwrap(),
+                )
+                .await
+            }));
+        }
+        for h in media_handles {
+            let (st, res) = h.await.unwrap();
+            assert_eq!(st, StatusCode::OK);
+            let p_red = res["answers"]["av_choice"]["probabilities"]["red"].as_f64().unwrap();
+            assert!(
+                (p_red - seq_p_red).abs() < 1e-4,
+                "batched media output drifted: batched={p_red} vs seq={seq_p_red}"
+            );
+        }
+
+        // 5. Corrupt zstd returns HTTP 400
         let (st, err_body) = call_json(
             &app,
             Request::builder()

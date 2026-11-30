@@ -1,10 +1,10 @@
 //! Pure-Rust media preprocessors matching `media_preprocessors.py` (SigLIP2-NaFlex + Dasheng HTK log-mel).
 
 use anyhow::{bail, Context, Result};
-use rustfft::{num_complex::Complex, FftPlanner};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::f64::consts::PI;
 use std::io::Cursor;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -341,8 +341,12 @@ pub fn decode_audio_bytes_to_16k_mono(bytes: &[u8], fallback_sr: u32) -> Result<
 struct DashengMelConstants {
     /// Periodic Hann window of length 512.
     hann_512: [f32; 512],
-    /// HTK mel filterbank `[257][64]`.
-    mel_bank: Vec<[f32; 64]>,
+    /// Sparse non-zero HTK mel filterbank weights per FFT bin (`0..257`): `(mel_idx, weight)`.
+    mel_sparse: Vec<Vec<(usize, f32)>>,
+    /// Cached 512-point forward FFT plan (reused across calls).
+    fft_512: Arc<dyn Fft<f32>>,
+    /// Required scratch buffer length for `fft_512.process_with_scratch`.
+    fft_scratch_len: usize,
 }
 
 fn dasheng_constants() -> &'static DashengMelConstants {
@@ -376,18 +380,30 @@ fn dasheng_constants() -> &'static DashengMelConstants {
             .collect();
         let f_diff: Vec<f64> = (0..(n_mels + 1)).map(|i| f_pts[i + 1] - f_pts[i]).collect();
 
-        let mut mel_bank = vec![[0.0_f32; 64]; n_freqs];
+        let mut mel_sparse = vec![Vec::with_capacity(2); n_freqs];
         for (fi, &freq) in all_freqs.iter().enumerate() {
             for m in 0..n_mels {
                 let slope_down = f_pts[m] - freq;
                 let slope_up = f_pts[m + 2] - freq;
                 let down = -slope_down / f_diff[m];
                 let up = slope_up / f_diff[m + 1];
-                mel_bank[fi][m] = down.min(up).max(0.0) as f32;
+                let w = down.min(up).max(0.0) as f32;
+                if w > 0.0 {
+                    mel_sparse[fi].push((m, w));
+                }
             }
         }
 
-        DashengMelConstants { hann_512, mel_bank }
+        let mut planner = FftPlanner::<f32>::new();
+        let fft_512 = planner.plan_fft_forward(512);
+        let fft_scratch_len = fft_512.get_inplace_scratch_len();
+
+        DashengMelConstants {
+            hann_512,
+            mel_sparse,
+            fft_512,
+            fft_scratch_len,
+        }
     })
 }
 
@@ -420,9 +436,8 @@ pub fn dasheng_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize
     }
 
     let t_mel = (padded.len() - N_FFT) / HOP + 1;
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(N_FFT);
     let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); N_FFT];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); consts.fft_scratch_len];
 
     // Output layout: [64, t_mel]
     let mut mel_db = vec![0.0_f32; 64 * t_mel];
@@ -433,7 +448,7 @@ pub fn dasheng_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize
         for n in 0..N_FFT {
             buf[n] = Complex::new(padded[start + n] * consts.hann_512[n], 0.0);
         }
-        fft.process(&mut buf);
+        consts.fft_512.process_with_scratch(&mut buf, &mut scratch);
 
         let mut mel_col = [0.0_f32; 64];
         for (fi, cpx) in buf[..257].iter().enumerate() {
@@ -441,9 +456,8 @@ pub fn dasheng_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize
             if pwr == 0.0 {
                 continue;
             }
-            let row = &consts.mel_bank[fi];
-            for m in 0..64 {
-                mel_col[m] += pwr * row[m];
+            for &(m, w) in &consts.mel_sparse[fi] {
+                mel_col[m] += pwr * w;
             }
         }
 

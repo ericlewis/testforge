@@ -13,13 +13,20 @@ pub struct LayerNorm {
 
 impl LayerNorm {
     pub fn load(dim: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
-        let weight = vb.get(dim, "weight")?;
-        let bias = vb.get(dim, "bias")?;
+        let weight = vb.get(dim, "weight")?.contiguous()?;
+        let bias = vb.get(dim, "bias")?.contiguous()?;
         Ok(Self { weight, bias, eps })
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let orig_dtype = x.dtype();
+        // Fast path: single fused kernel on CUDA, Metal, and rayon CPU (all accumulate stats in FP32).
+        if orig_dtype == self.weight.dtype()
+            && orig_dtype == self.bias.dtype()
+            && matches!(orig_dtype, DType::F32 | DType::F16 | DType::BF16)
+        {
+            return ops::layer_norm(&x.contiguous()?, &self.weight, &self.bias, self.eps as f32);
+        }
         let x32 = x.to_dtype(DType::F32)?;
         let mean = x32.mean_keepdim(D::Minus1)?;
         let diff = x32.broadcast_sub(&mean)?;

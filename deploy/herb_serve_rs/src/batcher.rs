@@ -197,9 +197,96 @@ fn worker_loop(
         };
 
         let first = match first_msg {
-            WorkerMsg::EncodeMedia(job) => {
-                let res = engine.encode_preprocessed_media(&job.images, &job.audios);
-                let _ = job.reply.send(res);
+            WorkerMsg::EncodeMedia(first_job) => {
+                const MAX_MEDIA_ITEMS: usize = 16;
+                let mut jobs = Vec::with_capacity(max_b.min(MAX_MEDIA_ITEMS));
+                let mut cur_imgs = first_job.images.len();
+                let mut cur_auds = first_job.audios.len();
+                jobs.push(first_job);
+
+                // Drain immediately queued EncodeMedia jobs without waiting
+                while jobs.len() < max_b && cur_imgs < MAX_MEDIA_ITEMS && cur_auds < MAX_MEDIA_ITEMS {
+                    match rx.try_recv() {
+                        Ok(WorkerMsg::EncodeMedia(job)) => {
+                            if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
+                                && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
+                            {
+                                cur_imgs += job.images.len();
+                                cur_auds += job.audios.len();
+                                jobs.push(job);
+                            } else {
+                                pending = Some(WorkerMsg::EncodeMedia(job));
+                                break;
+                            }
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                // Brief coalescing window (<=250us) to batch concurrent media bursts
+                let media_wait = wait_dur.min(Duration::from_micros(250));
+                if pending.is_none()
+                    && jobs.len() < max_b
+                    && cur_imgs < MAX_MEDIA_ITEMS
+                    && cur_auds < MAX_MEDIA_ITEMS
+                    && !media_wait.is_zero()
+                {
+                    let deadline = Instant::now() + media_wait;
+                    while jobs.len() < max_b
+                        && cur_imgs < MAX_MEDIA_ITEMS
+                        && cur_auds < MAX_MEDIA_ITEMS
+                        && Instant::now() < deadline
+                    {
+                        match rx.try_recv() {
+                            Ok(WorkerMsg::EncodeMedia(job)) => {
+                                if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
+                                    && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
+                                {
+                                    cur_imgs += job.images.len();
+                                    cur_auds += job.audios.len();
+                                    jobs.push(job);
+                                } else {
+                                    pending = Some(WorkerMsg::EncodeMedia(job));
+                                    break;
+                                }
+                            }
+                            Ok(other) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                std::thread::sleep(rem.min(Duration::from_micros(50)));
+                            }
+                            Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                }
+
+                let refs: Vec<(&[PreprocessedImage], &[(Vec<f32>, usize, usize)])> = jobs
+                    .iter()
+                    .map(|j| (j.images.as_slice(), j.audios.as_slice()))
+                    .collect();
+                match engine.encode_preprocessed_media_batch(&refs) {
+                    Ok(ctxs) => {
+                        for (job, ctx) in jobs.into_iter().zip(ctxs.into_iter()) {
+                            let _ = job.reply.send(Ok(ctx));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        for job in jobs {
+                            let _ = job.reply.send(Err(anyhow!("{msg}")));
+                        }
+                    }
+                }
                 continue;
             }
             WorkerMsg::Box(job) => {

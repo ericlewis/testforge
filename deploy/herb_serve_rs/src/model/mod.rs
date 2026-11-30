@@ -432,69 +432,126 @@ impl HerbEngine {
         if images.is_empty() && audios.is_empty() {
             return Ok(None);
         }
+        let mut res = self.encode_preprocessed_media_batch(&[(images, audios)])?;
+        Ok(res.pop().flatten())
+    }
 
-        let mut prefix_parts: Vec<Tensor> = Vec::new();
-        let mut vis_grids: Option<Vec<(Tensor, usize, usize)>> = None;
-        let mut aud_seq: Option<Tensor> = None;
+    /// Encode a batch of media jobs together so SigLIP2 and Dasheng run a single
+    /// packed varlen FlashAttention-2 (CUDA) or shape-grouped batch pass across jobs.
+    pub fn encode_preprocessed_media_batch(
+        &self,
+        jobs: &[(&[PreprocessedImage], &[(Vec<f32>, usize, usize)])],
+    ) -> Result<Vec<Option<Arc<MediaContext>>>> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let use_vision = !images.is_empty();
-        let use_audio = !audios.is_empty();
+        let mut flat_imgs: Vec<&PreprocessedImage> = Vec::new();
+        let mut img_ranges: Vec<(usize, usize)> = Vec::with_capacity(jobs.len());
+        let mut flat_auds: Vec<(&[f32], usize)> = Vec::new();
+        let mut aud_ranges: Vec<(usize, usize)> = Vec::with_capacity(jobs.len());
 
-        if use_vision {
+        for &(imgs, auds) in jobs {
+            let is = flat_imgs.len();
+            for im in imgs {
+                flat_imgs.push(im);
+            }
+            img_ranges.push((is, imgs.len()));
+
+            let as_ = flat_auds.len();
+            for (mel, t_mel, _) in auds {
+                flat_auds.push((mel.as_slice(), *t_mel));
+            }
+            aud_ranges.push((as_, auds.len()));
+        }
+
+        let vis_outs: Vec<Tensor> = if !flat_imgs.is_empty() {
             let v_enc = self
                 .vision_encoder
                 .as_ref()
                 .context("vision_encoder is not configured on this model")?;
-            let v_proj = self
-                .vision_projector
-                .as_ref()
-                .context("vision_projector is not configured on this model")?;
+            v_enc.forward_batch(&flat_imgs)?
+        } else {
+            Vec::new()
+        };
 
-            let mut v_chunks = Vec::with_capacity(images.len());
-            let mut grids = Vec::with_capacity(images.len());
-            for img in images {
-                let vis_out = v_enc.forward_single(&img.patches, img.hp, img.wp)?;
-                let (proj, _hg, _wg) = v_proj.project_single(&vis_out, img.hp, img.wp)?;
-                let wrapped = v_proj.wrap_with_boundaries(&proj)?.to_dtype(self.backbone.dtype)?;
-                v_chunks.push(wrapped);
-                grids.push((vis_out, img.hp, img.wp));
-            }
-            prefix_parts.push(Tensor::cat(&v_chunks, 0)?);
-            vis_grids = Some(grids);
-        }
-
-        if use_audio {
+        let aud_outs: Vec<Tensor> = if !flat_auds.is_empty() {
             let a_enc = self
                 .audio_encoder
                 .as_ref()
                 .context("audio_encoder is not configured on this model")?;
-            let a_proj = self
-                .audio_projector
-                .as_ref()
-                .context("audio_projector is not configured on this model")?;
+            a_enc.forward_batch(&flat_auds)?
+        } else {
+            Vec::new()
+        };
 
-            let mut a_chunks = Vec::with_capacity(audios.len());
-            let mut raw_seqs = Vec::with_capacity(audios.len());
-            for (mel, t_mel, actual_frames) in audios {
-                let enc_h = a_enc.forward_single(mel, *t_mel)?;
-                let (wrapped, raw_seq) = a_proj.project_single(&enc_h, *actual_frames)?;
-                a_chunks.push(wrapped.to_dtype(self.backbone.dtype)?);
-                raw_seqs.push(raw_seq);
+        let mut results = Vec::with_capacity(jobs.len());
+        for (job_idx, &(imgs, auds)) in jobs.iter().enumerate() {
+            let use_vision = !imgs.is_empty();
+            let use_audio = !auds.is_empty();
+            if !use_vision && !use_audio {
+                results.push(None);
+                continue;
             }
-            prefix_parts.push(Tensor::cat(&a_chunks, 0)?);
-            aud_seq = Some(Tensor::cat(&raw_seqs, 0)?);
+
+            let mut prefix_parts: Vec<Tensor> = Vec::new();
+            let mut vis_grids: Option<Vec<(Tensor, usize, usize)>> = None;
+            let mut aud_seq: Option<Tensor> = None;
+
+            if use_vision {
+                let v_proj = self
+                    .vision_projector
+                    .as_ref()
+                    .context("vision_projector is not configured on this model")?;
+                let (start, count) = img_ranges[job_idx];
+                let mut v_chunks = Vec::with_capacity(count);
+                let mut grids = Vec::with_capacity(count);
+                for offset in 0..count {
+                    let img = &imgs[offset];
+                    let vis_out = vis_outs[start + offset].clone();
+                    let (proj, _hg, _wg) = v_proj.project_single(&vis_out, img.hp, img.wp)?;
+                    let wrapped = v_proj
+                        .wrap_with_boundaries(&proj)?
+                        .to_dtype(self.backbone.dtype)?;
+                    v_chunks.push(wrapped);
+                    grids.push((vis_out, img.hp, img.wp));
+                }
+                prefix_parts.push(Tensor::cat(&v_chunks, 0)?);
+                vis_grids = Some(grids);
+            }
+
+            if use_audio {
+                let a_proj = self
+                    .audio_projector
+                    .as_ref()
+                    .context("audio_projector is not configured on this model")?;
+                let (start, count) = aud_ranges[job_idx];
+                let mut a_chunks = Vec::with_capacity(count);
+                let mut raw_seqs = Vec::with_capacity(count);
+                for offset in 0..count {
+                    let (_, _, actual_frames) = auds[offset];
+                    let enc_h = &aud_outs[start + offset];
+                    let (wrapped, raw_seq) = a_proj.project_single(enc_h, actual_frames)?;
+                    a_chunks.push(wrapped.to_dtype(self.backbone.dtype)?);
+                    raw_seqs.push(raw_seq);
+                }
+                prefix_parts.push(Tensor::cat(&a_chunks, 0)?);
+                aud_seq = Some(Tensor::cat(&raw_seqs, 0)?);
+            }
+
+            let prefix = Tensor::cat(&prefix_parts, 0)?;
+            let prefix_len = prefix.dim(0)?;
+            results.push(Some(Arc::new(MediaContext {
+                prefix: Some(prefix),
+                prefix_len,
+                vis_grids,
+                aud_seq,
+                use_vision,
+                use_audio,
+            })));
         }
 
-        let prefix = Tensor::cat(&prefix_parts, 0)?;
-        let prefix_len = prefix.dim(0)?;
-        Ok(Some(Arc::new(MediaContext {
-            prefix: Some(prefix),
-            prefix_len,
-            vis_grids,
-            aud_seq,
-            use_vision,
-            use_audio,
-        })))
+        Ok(results)
     }
 
     /// Convenience helper: preprocess raw image bytes & decoded audio clips, then encode into `MediaContext`.
