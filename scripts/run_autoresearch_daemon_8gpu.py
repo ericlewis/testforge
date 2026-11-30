@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import gc
 import gzip
+import hashlib
 import json
 import os
 import random
@@ -57,6 +58,7 @@ if _SEC_PATH.is_file():
 import torch
 
 from testforge.data.firewall import SixGramFirewall
+from testforge.eval.representative_subset import stage_proxy_eval_dir
 from testforge.flywheel.active_mining import (
     ActiveMiningConfig,
     build_deficit_proposer_briefs,
@@ -487,6 +489,19 @@ def _run_daemon(args: argparse.Namespace) -> None:
     suite_dir = Path(args.suite_dir)
     kit_dir = Path(args.kit_dir)
     stage2_pq = Path(args.stage2_pq)
+
+    proxy_jsonl_arg = str(getattr(args, "proxy_eval_jsonl", "") or "").strip()
+    if proxy_jsonl_arg:
+        proxy_path = Path(proxy_jsonl_arg).expanduser().resolve()
+        if not proxy_path.is_file():
+            raise FileNotFoundError(f"Proxy eval JSONL.gz not found: {proxy_path}")
+        stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in proxy_path.name.removesuffix(".jsonl.gz"))
+        sha8 = hashlib.sha256(str(proxy_path).encode("utf-8")).hexdigest()[:8]
+        stage2_eval_dir = stage_proxy_eval_dir(eval_dir, proxy_path, scratch_root / f"proxy_eval_{stem}_{sha8}")
+        proxy_eval_label = str(proxy_path)
+    else:
+        stage2_eval_dir = eval_dir
+        proxy_eval_label = ""
     replay_12k = base_work / "data/replay_12000.parquet"
     accepted_slices_path = persist_dir / "accepted_jev_slices.jsonl"
     ledger_path = persist_dir / "waves_ledger.jsonl"
@@ -516,7 +531,12 @@ def _run_daemon(args: argparse.Namespace) -> None:
     t_fw = time.perf_counter()
     firewall: SixGramFirewall = build_eval_firewall(split)
     fw_extra = 0
-    for gz_path in (eval_dir / "fixed-1k.jsonl.gz", suite_dir / "selected-rows.jsonl.gz"):
+    seen_fw_paths: set[Path] = set()
+    for gz_path in (eval_dir / "fixed-1k.jsonl.gz", stage2_eval_dir / "fixed-1k.jsonl.gz", suite_dir / "selected-rows.jsonl.gz"):
+        rp = gz_path.resolve() if gz_path.exists() else gz_path
+        if rp in seen_fw_paths:
+            continue
+        seen_fw_paths.add(rp)
         if gz_path.is_file():
             with gzip.open(gz_path, "rt", encoding="utf-8") as fin:
                 for line in fin:
@@ -549,18 +569,23 @@ def _run_daemon(args: argparse.Namespace) -> None:
     prior_fixed = Path("/dev/shm/autoresearch_1k_20261129/out/di03_fixed1k_baseline_herb150m.json")
     prior_full = Path("/dev/shm/autoresearch_1k_20261129/out/di03_full_baseline_herb150m.json")
 
-    fixed_base_json = baseline_dir / "fixed1k_baseline.json"
-    if not fixed_base_json.is_file():
-        if baseline_fixed1k_arg is not None and baseline_fixed1k_arg.is_file():
+    if proxy_eval_label:
+        fixed_base_json = baseline_dir / f"proxy_baseline_{stem}_{sha8}.json"
+        if not fixed_base_json.is_file() and baseline_fixed1k_arg is not None and baseline_fixed1k_arg.is_file():
             shutil.copy2(baseline_fixed1k_arg, fixed_base_json)
-        elif (not explicit_base_model) and prior_fixed.is_file():
-            shutil.copy2(prior_fixed, fixed_base_json)
+    else:
+        fixed_base_json = baseline_dir / "fixed1k_baseline.json"
+        if not fixed_base_json.is_file():
+            if baseline_fixed1k_arg is not None and baseline_fixed1k_arg.is_file():
+                shutil.copy2(baseline_fixed1k_arg, fixed_base_json)
+            elif (not explicit_base_model) and prior_fixed.is_file():
+                shutil.copy2(prior_fixed, fixed_base_json)
     if fixed_base_json.is_file():
         cur_fixed = _parse_di03_index(fixed_base_json, "herb150m_baseline", "fixed1k")
     else:
         cur_fixed = _run_di03_eval_clean(
             best_ckpt, "herb150m_baseline", scratch_root / "base_fixed1k", fixed_base_json,
-            mode="fixed1k", eval_dir=eval_dir, suite_dir=suite_dir, kit_dir=kit_dir, gpus=8,
+            mode="fixed1k", eval_dir=stage2_eval_dir, suite_dir=suite_dir, kit_dir=kit_dir, gpus=8,
         )
 
     full_base_json = baseline_dir / "full_baseline.json"
@@ -598,12 +623,13 @@ def _run_daemon(args: argparse.Namespace) -> None:
             start_wave = int(last.get("wave", 0)) + 1
             promotions_total = sum(1 for r in lines if r.get("promoted"))
             full_evals_done = sum(1 for r in lines if r.get("full_audit") is not None)
-            if isinstance(last.get("cur_fixed"), dict):
-                cur_fixed = last["cur_fixed"]
+            if str(last.get("proxy_eval_jsonl", "")) == proxy_eval_label:
+                if isinstance(last.get("cur_fixed"), dict):
+                    cur_fixed = last["cur_fixed"]
+                if isinstance(last.get("best_full_fixed"), dict):
+                    best_full_fixed = last["best_full_fixed"]
             if isinstance(last.get("best_full"), dict):
                 best_full = last["best_full"]
-            if isinstance(last.get("best_full_fixed"), dict):
-                best_full_fixed = last["best_full_fixed"]
             if len(lines) >= 2 and isinstance((lines[-2].get("cur_fixed") or {}).get("areas"), dict):
                 prev_fixed_areas = dict(lines[-2]["cur_fixed"]["areas"])
             print(
@@ -631,6 +657,7 @@ def _run_daemon(args: argparse.Namespace) -> None:
             "consecutive_rejects": consecutive_rejects,
             "cur_fixed": cur_fixed,
             "best_full": best_full,
+            "proxy_eval_jsonl": proxy_eval_label,
             "best_checkpoint": str(best_ckpt),
             "best_full_checkpoint": str(best_full_ckpt),
             "updated_utc": _utc_now(),
@@ -1033,7 +1060,7 @@ def _run_daemon(args: argparse.Namespace) -> None:
                         fx_dir,
                         fx_json,
                         mode="fixed1k",
-                        eval_dir=eval_dir,
+                        eval_dir=stage2_eval_dir,
                         suite_dir=suite_dir,
                         kit_dir=kit_dir,
                         gpus=8,
@@ -1228,6 +1255,7 @@ def _run_daemon(args: argparse.Namespace) -> None:
                 "promo_msg": promo_msg,
                 "rolled_back": rolled_back,
                 "full_audit": full_audit,
+                "proxy_eval_jsonl": proxy_eval_label,
                 "cur_fixed": cur_fixed,
                 "best_full": best_full,
                 "best_full_fixed": best_full_fixed,
@@ -1264,6 +1292,12 @@ def main() -> int:
     parser.add_argument("--repo-root", type=str, default="")
     parser.add_argument("--eval-cal-dir", type=str, default="")
     parser.add_argument("--eval-dir", type=str, default="/dev/shm/work/eval")
+    parser.add_argument(
+        "--proxy-eval-jsonl",
+        type=str,
+        default="",
+        help="Optional custom .jsonl.gz representative DI 0.3 proxy subset for Stage-2 gate",
+    )
     parser.add_argument("--suite-dir", type=str, default="/dev/shm/work/suite-0.3")
     parser.add_argument("--kit-dir", type=str, default="/dev/shm/work/eval/kit")
     parser.add_argument(
