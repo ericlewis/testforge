@@ -57,6 +57,46 @@ SPARK_NODES: list[tuple[str, str]] = [
     ("blossom", "DGX Spark standby"),
 ]
 
+_VAST_DISCOVERY_LOCK = threading.Lock()
+_VAST_DISCOVERY_CACHE: list[dict[str, Any]] | None = None
+_VAST_DISCOVERY_TS: float = 0.0
+_VAST_DISCOVERY_TTL_SEC = 60.0
+
+
+def resolve_rtx_clusters(*, force_discovery: bool = False) -> list[dict[str, Any]]:
+    """Resolves GPU clusters from `TESTFORGE_CLUSTERS_JSON`, live Vast.ai discovery, or `RTX_CLUSTERS`."""
+    global _VAST_DISCOVERY_CACHE, _VAST_DISCOVERY_TS
+
+    override = os.environ.get("TESTFORGE_CLUSTERS_JSON", "").strip()
+    if override:
+        raw_text = Path(override).expanduser().read_text(encoding="utf-8") if Path(override).expanduser().is_file() else override
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            return [dict(item) for item in parsed if isinstance(item, dict)]
+
+    discovery_flag = os.environ.get("TESTFORGE_VAST_DISCOVERY", "1").strip().lower()
+    if discovery_flag not in ("0", "false", "no", "off"):
+        try:
+            from testforge.box import vast_fleet
+
+            if vast_fleet.resolve_vast_api_key():
+                now = time.monotonic()
+                with _VAST_DISCOVERY_LOCK:
+                    if not force_discovery and _VAST_DISCOVERY_CACHE is not None and (now - _VAST_DISCOVERY_TS) < _VAST_DISCOVERY_TTL_SEC:
+                        return [dict(c) for c in _VAST_DISCOVERY_CACHE]
+                discovered = vast_fleet.instances_to_telemetry_clusters(
+                    vast_fleet.list_instances(running_only=True)
+                )
+                if discovered:
+                    with _VAST_DISCOVERY_LOCK:
+                        _VAST_DISCOVERY_CACHE = [dict(c) for c in discovered]
+                        _VAST_DISCOVERY_TS = time.monotonic()
+                    return discovered
+        except Exception:
+            pass
+
+    return [dict(c) for c in RTX_CLUSTERS]
+
 _WAVE_RE = re.compile(r"rtx6000_(v\d+(?:_\d+)?|pilot|ablations|migration)")
 
 
@@ -1504,9 +1544,11 @@ class LiveClusterPoller:
                 if bg_alive or (now - self._cache_ts) < self.ttl_seconds:
                     return self._cache
 
+        active_rtx_clusters = resolve_rtx_clusters()
+        disable_sparks = os.environ.get("TESTFORGE_DISABLE_SPARKS", "").strip().lower() in ("1", "true", "yes")
         with ThreadPoolExecutor(max_workers=14) as pool:
-            rtx_futs = [pool.submit(_probe_one_rtx, cl) for cl in RTX_CLUSTERS] + [pool.submit(_probe_runpod_h100, RUNPOD_NODE)]
-            spark_futs = [pool.submit(_probe_one_spark, h, r) for h, r in SPARK_NODES]
+            rtx_futs = [pool.submit(_probe_one_rtx, cl) for cl in active_rtx_clusters] + [pool.submit(_probe_runpod_h100, RUNPOD_NODE)]
+            spark_futs = [] if disable_sparks else [pool.submit(_probe_one_spark, h, r) for h, r in SPARK_NODES]
             raw_clusters = [f.result() for f in rtx_futs]
             sparks = [f.result() for f in spark_futs]
 
@@ -1545,7 +1587,7 @@ class LiveClusterPoller:
 
         lb = scan_official_di03_leaderboard(self.runs_dir) if self.runs_dir else None
         mission_brief = _build_mission_brief(rtx_clusters, sparks, leaderboard=lb)
-        rtx1 = rtx_clusters[0]
+        rtx1 = rtx_clusters[0] if rtx_clusters else None
         payload = {
             "fetched_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "active_stage": mission_brief["flight_phase"],
