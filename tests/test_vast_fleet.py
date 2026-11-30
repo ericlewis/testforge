@@ -192,7 +192,7 @@ def test_launch_and_destroy_dry_run_and_execute(monkeypatch) -> None:
     assert d_dry["executed"] is False
     assert len(d_dry["sync_commands"]) == 1
     assert "hf://buckets/ericlewis/tern-forge/v114" in d_dry["sync_commands"][0][-1]
-    assert d_dry["destroy_command"] == ["vastai", "destroy", "instance", "77", "--raw"]
+    assert d_dry["destroy_command"] == ["vastai", "destroy", "instance", "77", "--yes", "--raw"]
 
 
 def test_live_telemetry_resolve_rtx_clusters(tmp_path: Path, monkeypatch) -> None:

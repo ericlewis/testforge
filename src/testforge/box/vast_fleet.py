@@ -180,6 +180,7 @@ def run_vastai_json(
     try:
         proc = exec_fn(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -577,7 +578,7 @@ def destroy_instance(
         "executed": execute,
         "instance_id": int(instance_id),
         "sync_commands": sync_commands,
-        "destroy_command": ["vastai", "destroy", "instance", str(int(instance_id)), "--raw"],
+        "destroy_command": ["vastai", "destroy", "instance", str(int(instance_id)), "--yes", "--raw"],
     }
     if not execute:
         return plan
@@ -588,5 +589,5 @@ def destroy_instance(
         if proc.returncode != 0:
             raise VastCLIError(f"Pre-destroy HF bucket sync failed: {(proc.stderr or proc.stdout).strip()}")
 
-    plan["result"] = run_vastai_json(["destroy", "instance", str(int(instance_id))], api_key=api_key, runner=runner)
+    plan["result"] = run_vastai_json(["destroy", "instance", str(int(instance_id)), "--yes"], api_key=api_key, runner=runner)
     return plan
