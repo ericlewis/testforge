@@ -213,6 +213,242 @@ pub struct TokenizerConfig {
     pub pad_token: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub vision: bool,
+    pub audio: bool,
+    #[serde(rename = "box")]
+    pub box_head: bool,
+}
+
+fn default_siglip_hidden() -> usize {
+    768
+}
+fn default_siglip_inter() -> usize {
+    3072
+}
+fn default_siglip_layers() -> usize {
+    12
+}
+fn default_siglip_heads() -> usize {
+    12
+}
+fn default_siglip_channels() -> usize {
+    3
+}
+fn default_siglip_patch() -> usize {
+    16
+}
+fn default_siglip_num_patches() -> usize {
+    256
+}
+fn default_siglip_ln_eps() -> f64 {
+    1e-6
+}
+fn default_siglip_act() -> String {
+    "gelu_pytorch_tanh".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Siglip2VisionConfig {
+    #[serde(default = "default_siglip_hidden")]
+    pub hidden_size: usize,
+    #[serde(default = "default_siglip_inter")]
+    pub intermediate_size: usize,
+    #[serde(default = "default_siglip_layers")]
+    pub num_hidden_layers: usize,
+    #[serde(default = "default_siglip_heads")]
+    pub num_attention_heads: usize,
+    #[serde(default = "default_siglip_channels")]
+    pub num_channels: usize,
+    #[serde(default = "default_siglip_patch")]
+    pub patch_size: usize,
+    #[serde(default = "default_siglip_num_patches")]
+    pub num_patches: usize,
+    #[serde(default = "default_siglip_ln_eps")]
+    pub layer_norm_eps: f64,
+    #[serde(default = "default_siglip_act")]
+    pub hidden_act: String,
+}
+
+impl Default for Siglip2VisionConfig {
+    fn default() -> Self {
+        Self {
+            hidden_size: default_siglip_hidden(),
+            intermediate_size: default_siglip_inter(),
+            num_hidden_layers: default_siglip_layers(),
+            num_attention_heads: default_siglip_heads(),
+            num_channels: default_siglip_channels(),
+            patch_size: default_siglip_patch(),
+            num_patches: default_siglip_num_patches(),
+            layer_norm_eps: default_siglip_ln_eps(),
+            hidden_act: default_siglip_act(),
+        }
+    }
+}
+
+fn default_dasheng_depth() -> usize {
+    12
+}
+fn default_dasheng_embed_dim() -> usize {
+    768
+}
+fn default_dasheng_mels() -> usize {
+    64
+}
+fn default_dasheng_heads() -> usize {
+    12
+}
+fn default_dasheng_patch() -> [usize; 2] {
+    [64, 4]
+}
+fn default_dasheng_target_len() -> usize {
+    1008
+}
+fn default_mlp_ratio() -> f64 {
+    4.0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DashengAudioConfig {
+    #[serde(default = "default_dasheng_depth")]
+    pub depth: usize,
+    #[serde(default = "default_dasheng_embed_dim")]
+    pub embed_dim: usize,
+    #[serde(default = "default_dasheng_mels")]
+    pub n_mels: usize,
+    #[serde(default = "default_dasheng_heads")]
+    pub num_heads: usize,
+    #[serde(default = "default_dasheng_patch")]
+    pub patch_size: [usize; 2],
+    #[serde(default = "default_dasheng_patch")]
+    pub patch_stride: [usize; 2],
+    #[serde(default = "default_dasheng_target_len")]
+    pub target_length: usize,
+    #[serde(default = "default_mlp_ratio")]
+    pub mlp_ratio: f64,
+}
+
+impl Default for DashengAudioConfig {
+    fn default() -> Self {
+        Self {
+            depth: default_dasheng_depth(),
+            embed_dim: default_dasheng_embed_dim(),
+            n_mels: default_dasheng_mels(),
+            num_heads: default_dasheng_heads(),
+            patch_size: default_dasheng_patch(),
+            patch_stride: default_dasheng_patch(),
+            target_length: default_dasheng_target_len(),
+            mlp_ratio: default_mlp_ratio(),
+        }
+    }
+}
+
+fn default_vision_max_patches() -> usize {
+    256
+}
+fn default_pixel_shuffle() -> usize {
+    2
+}
+fn default_proj_hidden() -> usize {
+    768
+}
+fn default_audio_pool_stride() -> usize {
+    4
+}
+fn default_vis_fusion_dim() -> usize {
+    384
+}
+fn default_vis_fusion_heads() -> usize {
+    6
+}
+fn default_fusion_basis() -> usize {
+    64
+}
+fn default_aud_fusion_dim() -> usize {
+    320
+}
+fn default_aud_fusion_heads() -> usize {
+    8
+}
+fn default_aud_fusion_layers() -> usize {
+    2
+}
+fn default_box_head_dim() -> usize {
+    320
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HerbMultimodalConfig {
+    pub text_config: UltrabertConfig,
+    #[serde(default)]
+    pub vision_config: Siglip2VisionConfig,
+    #[serde(default)]
+    pub audio_config: Option<DashengAudioConfig>,
+    pub head_config: JointHeadConfig,
+    #[serde(default)]
+    pub decision_config: DecisionConfig,
+
+    #[serde(default)]
+    pub has_audio: bool,
+    #[serde(default)]
+    pub has_vision_fusion: bool,
+    #[serde(default)]
+    pub has_audio_fusion: bool,
+    #[serde(default)]
+    pub has_box_head: bool,
+
+    #[serde(default = "default_vision_max_patches")]
+    pub vision_max_num_patches: usize,
+    #[serde(default = "default_pixel_shuffle")]
+    pub vision_pixel_shuffle_factor: usize,
+    #[serde(default = "default_proj_hidden")]
+    pub vision_projector_hidden_size: usize,
+    #[serde(default)]
+    pub vision_global_prefix: bool,
+
+    #[serde(default = "default_vis_fusion_dim")]
+    pub vision_fusion_dim: usize,
+    #[serde(default = "default_vis_fusion_heads")]
+    pub vision_fusion_heads: usize,
+    #[serde(default = "default_fusion_basis")]
+    pub vision_fusion_basis: usize,
+    #[serde(default = "default_true")]
+    pub vision_fusion_pyr80: bool,
+    #[serde(default)]
+    pub vision_fusion_tok_attn: bool,
+
+    #[serde(default = "default_audio_pool_stride")]
+    pub audio_pool_stride: usize,
+    #[serde(default = "default_proj_hidden")]
+    pub audio_projector_hidden_size: usize,
+
+    #[serde(default = "default_aud_fusion_dim")]
+    pub audio_fusion_dim: usize,
+    #[serde(default = "default_aud_fusion_heads")]
+    pub audio_fusion_heads: usize,
+    #[serde(default = "default_fusion_basis")]
+    pub audio_fusion_basis: usize,
+    #[serde(default = "default_aud_fusion_layers")]
+    pub audio_fusion_layers: usize,
+
+    #[serde(default = "default_box_head_dim")]
+    pub box_head_dim: usize,
+
+    #[serde(default = "default_cal")]
+    pub vision_cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub vision_cal_b: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub audio_cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub audio_cal_b: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub omni_cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub omni_cal_b: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMetadata {
     pub name: String,
@@ -238,39 +474,80 @@ impl ModelCatalog {
         cli_model_release_date: Option<&str>,
         allow_any_model: bool,
     ) -> Self {
+        Self::from_config_and_env_with_caps(
+            model_ref,
+            decision_cfg,
+            ModelCapabilities::default(),
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config_and_env_with_caps(
+        model_ref: &str,
+        decision_cfg: &DecisionConfig,
+        caps: ModelCapabilities,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+    ) -> Self {
+        let repo_id = if model_ref.contains('/') && !model_ref.starts_with('/') {
+            Some(model_ref.to_string())
+        } else {
+            None
+        };
         let backbone_id = decision_cfg
             .backbone_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| {
-                if model_ref.contains('/') && !model_ref.starts_with('/') {
-                    Some(model_ref.to_string())
-                } else {
-                    None
-                }
-            });
+            .or_else(|| repo_id.clone());
 
         let model_name = cli_model_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                backbone_id
-                    .as_deref()
-                    .and_then(|b| b.rsplit('/').next())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                if caps.vision {
+                    Some(if caps.audio {
+                        "herb-omni".to_string()
+                    } else {
+                        "herb-240m-vl".to_string()
+                    })
+                } else {
+                    backbone_id
+                        .as_deref()
+                        .and_then(|b| b.rsplit('/').next())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                }
             })
             .unwrap_or_else(|| "herb-150m".to_string());
 
+        let q_types_desc = if caps.box_head {
+            "noul, choice, score, box"
+        } else {
+            "noul, choice, score"
+        };
         let description = cli_model_description
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                format!("{model_name} typed decision model (noul, choice, score).")
+                if caps.audio {
+                    format!("{model_name} multimodal decision model (text, vision, audio; {q_types_desc}).")
+                } else if caps.vision {
+                    format!("{model_name} vision-language decision model (text, vision; {q_types_desc}).")
+                } else {
+                    format!("{model_name} typed decision model ({q_types_desc}).")
+                }
             });
 
         let release_date = cli_model_release_date
@@ -296,10 +573,22 @@ impl ModelCatalog {
         seen.insert(model_name.clone());
 
         let mut alias_candidates: Vec<String> = Vec::new();
-        if let Some(ref b) = backbone_id {
-            alias_candidates.push(b.clone());
+        if let Some(ref r) = repo_id {
+            alias_candidates.push(r.clone());
         }
-        alias_candidates.push("herb-latest".to_string());
+        if let Some(ref b) = backbone_id {
+            if !caps.vision || b.rsplit('/').next() == Some(model_name.as_str()) {
+                alias_candidates.push(b.clone());
+            }
+        }
+        if caps.audio {
+            alias_candidates.push("herb-omni-340m".to_string());
+            alias_candidates.push("herb-omni-latest".to_string());
+        } else if caps.vision {
+            alias_candidates.push("herb-vl-latest".to_string());
+        } else {
+            alias_candidates.push("herb-latest".to_string());
+        }
         if let Some(raw) = cli_model_aliases {
             for part in raw.split(',') {
                 let trimmed = part.trim();
@@ -340,13 +629,21 @@ impl ModelCatalog {
 
 #[derive(Debug, Clone)]
 pub struct ModelFiles {
+    pub is_multimodal: bool,
     pub config_path: PathBuf,
     pub backbone_safetensors: Vec<PathBuf>,
-    pub joint_head_config_path: PathBuf,
-    pub joint_head_safetensors: PathBuf,
+    pub joint_head_config_path: Option<PathBuf>,
+    pub joint_head_safetensors: Option<PathBuf>,
     pub tokenizer_path: PathBuf,
     pub decision_config_path: Option<PathBuf>,
     pub tokenizer_config_path: Option<PathBuf>,
+}
+
+fn detect_multimodal_config(config_path: &Path) -> Result<bool> {
+    let raw = std::fs::read_to_string(config_path)
+        .with_context(|| format!("reading {}", config_path.display()))?;
+    let val: Value = serde_json::from_str(&raw).context("parsing config.json")?;
+    Ok(val.get("model_type").and_then(|v| v.as_str()) == Some("herb_multimodal"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,20 +662,29 @@ impl ModelFiles {
 
     fn from_local_dir(dir: &Path) -> Result<Self> {
         let config_path = dir.join("config.json");
-        let joint_head_config_path = dir.join("joint_head_config.json");
-        let joint_head_safetensors = dir.join("joint_head.safetensors");
         let tokenizer_path = dir.join("tokenizer.json");
-
-        for (label, p) in [
-            ("config.json", &config_path),
-            ("joint_head_config.json", &joint_head_config_path),
-            ("joint_head.safetensors", &joint_head_safetensors),
-            ("tokenizer.json", &tokenizer_path),
-        ] {
+        for (label, p) in [("config.json", &config_path), ("tokenizer.json", &tokenizer_path)] {
             if !p.is_file() {
                 bail!("Missing required file {label} in {}", dir.display());
             }
         }
+
+        let is_multimodal = detect_multimodal_config(&config_path)?;
+        let (joint_head_config_path, joint_head_safetensors) = if is_multimodal {
+            (None, None)
+        } else {
+            let jhc = dir.join("joint_head_config.json");
+            let jhs = dir.join("joint_head.safetensors");
+            for (label, p) in [
+                ("joint_head_config.json", &jhc),
+                ("joint_head.safetensors", &jhs),
+            ] {
+                if !p.is_file() {
+                    bail!("Missing required file {label} in {}", dir.display());
+                }
+            }
+            (Some(jhc), Some(jhs))
+        };
 
         let single_weights = dir.join("model.safetensors");
         let index_file = dir.join("model.safetensors.index.json");
@@ -404,6 +710,7 @@ impl ModelFiles {
         let tc = dir.join("tokenizer_config.json");
 
         Ok(Self {
+            is_multimodal,
             config_path,
             backbone_safetensors,
             joint_head_config_path,
@@ -419,15 +726,22 @@ impl ModelFiles {
         let repo = api.model(repo_id.to_string());
 
         let config_path = repo.get("config.json").context("downloading config.json")?;
-        let joint_head_config_path = repo
-            .get("joint_head_config.json")
-            .context("downloading joint_head_config.json")?;
-        let joint_head_safetensors = repo
-            .get("joint_head.safetensors")
-            .context("downloading joint_head.safetensors")?;
+        let is_multimodal = detect_multimodal_config(&config_path)?;
         let tokenizer_path = repo
             .get("tokenizer.json")
             .context("downloading tokenizer.json")?;
+
+        let (joint_head_config_path, joint_head_safetensors) = if is_multimodal {
+            (None, None)
+        } else {
+            let jhc = repo
+                .get("joint_head_config.json")
+                .context("downloading joint_head_config.json")?;
+            let jhs = repo
+                .get("joint_head.safetensors")
+                .context("downloading joint_head.safetensors")?;
+            (Some(jhc), Some(jhs))
+        };
 
         let backbone_safetensors = match repo.get("model.safetensors") {
             Ok(p) => vec![p],
@@ -455,6 +769,7 @@ impl ModelFiles {
         let tokenizer_config_path = repo.get("tokenizer_config.json").ok();
 
         Ok(Self {
+            is_multimodal,
             config_path,
             backbone_safetensors,
             joint_head_config_path,

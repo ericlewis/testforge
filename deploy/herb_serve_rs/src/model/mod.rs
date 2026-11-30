@@ -1,25 +1,74 @@
+pub mod audio;
+pub mod audio_fusion;
+pub mod box_head;
 pub mod head;
+pub mod nn_ops;
 pub mod ultrabert;
+pub mod vision;
+pub mod vision_fusion;
 
-use anyhow::{Context, Result};
-use candle_core::{DType, Device};
+use anyhow::{bail, Context, Result};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::config::{
-    DecisionConfig, JointHeadConfig, ModelCatalog, ModelFiles, TokenizerConfig, UltrabertConfig,
+    DecisionConfig, HerbMultimodalConfig, JointHeadConfig, ModelCapabilities, ModelCatalog,
+    ModelFiles, TokenizerConfig, UltrabertConfig,
 };
+use crate::media::{
+    dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio, PreprocessedImage,
+};
+use crate::model::audio::{DashengAudioEncoder, DashengAudioProjector};
+use crate::model::audio_fusion::AudioCrossAttnBridge;
+use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::ultrabert::UltrabertBackbone;
-use crate::render::{SequencePass, TokenizerAdapter};
+use crate::model::vision::{NaFlexPixelShuffleProjector, Siglip2VisionEncoder};
+use crate::model::vision_fusion::VisionCrossAttnBridge;
+use crate::render::{render_value, MediaContext, SequencePass, TokenizerAdapter};
+
+fn vec_to_cal3(v: &[f32]) -> [f32; 3] {
+    [
+        v.first().copied().unwrap_or(0.0),
+        v.get(1).copied().unwrap_or(0.0),
+        v.get(2).copied().unwrap_or(0.0),
+    ]
+}
+
+fn cal_is_nonzero(a: &[f32; 3], b: &[f32; 3]) -> bool {
+    a.iter().chain(b.iter()).any(|&v| v.abs() > 1e-9)
+}
 
 pub struct HerbEngine {
     pub backbone: UltrabertBackbone,
     pub head: HybridSetAttentionHead,
+    pub vision_encoder: Option<Siglip2VisionEncoder>,
+    pub vision_projector: Option<NaFlexPixelShuffleProjector>,
+    pub vision_fusion: Option<VisionCrossAttnBridge>,
+    pub audio_encoder: Option<DashengAudioEncoder>,
+    pub audio_projector: Option<DashengAudioProjector>,
+    pub audio_fusion: Option<AudioCrossAttnBridge>,
+    pub box_head: Option<SpatialBoxHead>,
+
+    pub vision_max_num_patches: usize,
+    pub vision_global_prefix: bool,
+    pub vision_fusion_tok_attn: bool,
+    pub capabilities: ModelCapabilities,
+
     pub tokenizer: TokenizerAdapter,
     pub catalog: ModelCatalog,
     pub decision_config: DecisionConfig,
     pub cal_a: [f32; 3],
     pub cal_b: [f32; 3],
+    pub vision_cal_a: [f32; 3],
+    pub vision_cal_b: [f32; 3],
+    pub audio_cal_a: [f32; 3],
+    pub audio_cal_b: [f32; 3],
+    pub omni_cal_a: [f32; 3],
+    pub omni_cal_b: [f32; 3],
     pub device: Device,
     pub dtype: DType,
 }
@@ -38,6 +87,20 @@ impl HerbEngine {
         allow_any_model: bool,
     ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
+        if files.is_multimodal {
+            return Self::load_multimodal(
+                model_ref,
+                &files,
+                device,
+                dtype,
+                max_pos_override,
+                cli_model_name,
+                cli_model_aliases,
+                cli_model_description,
+                cli_model_release_date,
+                allow_any_model,
+            );
+        }
 
         let ub_cfg: UltrabertConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
@@ -45,9 +108,13 @@ impl HerbEngine {
         )
         .context("parsing config.json")?;
 
+        let jh_cfg_path = files
+            .joint_head_config_path
+            .as_ref()
+            .context("missing joint_head_config.json")?;
         let jh_cfg: JointHeadConfig = serde_json::from_str(
-            &std::fs::read_to_string(&files.joint_head_config_path)
-                .with_context(|| format!("reading {}", files.joint_head_config_path.display()))?,
+            &std::fs::read_to_string(jh_cfg_path)
+                .with_context(|| format!("reading {}", jh_cfg_path.display()))?,
         )
         .context("parsing joint_head_config.json")?;
 
@@ -61,15 +128,16 @@ impl HerbEngine {
         };
 
         let tok_cfg: TokenizerConfig = match &files.tokenizer_config_path {
-            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)
-                .unwrap_or_default(),
+            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default(),
             None => TokenizerConfig::default(),
         };
 
         let tokenizer = TokenizerAdapter::from_file(&files.tokenizer_path, &ub_cfg, &tok_cfg)?;
-        let catalog = ModelCatalog::from_config_and_env(
+        let capabilities = ModelCapabilities::default();
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
             model_ref,
             &decision_config,
+            capabilities,
             cli_model_name,
             cli_model_aliases,
             cli_model_description,
@@ -90,9 +158,13 @@ impl HerbEngine {
         };
         let backbone = UltrabertBackbone::load(&ub_cfg, backbone_vb, max_pos, dtype, &device)?;
 
+        let jh_weights_path = files
+            .joint_head_safetensors
+            .as_ref()
+            .context("missing joint_head.safetensors")?;
         let head_vb = unsafe {
             VarBuilder::from_mmaped_safetensors(
-                std::slice::from_ref(&files.joint_head_safetensors),
+                std::slice::from_ref(jh_weights_path),
                 DType::F32,
                 &device,
             )
@@ -100,29 +172,370 @@ impl HerbEngine {
         };
         let head = HybridSetAttentionHead::load(&jh_cfg, head_vb, &device)?;
 
-        let mut cal_a = [0.0f32; 3];
-        let mut cal_b = [0.0f32; 3];
-        for i in 0..3 {
-            cal_a[i] = decision_config.cal_a.get(i).copied().unwrap_or(0.0);
-            cal_b[i] = decision_config.cal_b.get(i).copied().unwrap_or(0.0);
-        }
+        let cal_a = vec_to_cal3(&decision_config.cal_a);
+        let cal_b = vec_to_cal3(&decision_config.cal_b);
 
         Ok(Self {
             backbone,
             head,
+            vision_encoder: None,
+            vision_projector: None,
+            vision_fusion: None,
+            audio_encoder: None,
+            audio_projector: None,
+            audio_fusion: None,
+            box_head: None,
+            vision_max_num_patches: 256,
+            vision_global_prefix: false,
+            vision_fusion_tok_attn: false,
+            capabilities,
             tokenizer,
             catalog,
             decision_config,
             cal_a,
             cal_b,
+            vision_cal_a: [0.0; 3],
+            vision_cal_b: [0.0; 3],
+            audio_cal_a: [0.0; 3],
+            audio_cal_b: [0.0; 3],
+            omni_cal_a: [0.0; 3],
+            omni_cal_b: [0.0; 3],
             device,
             dtype,
         })
     }
 
-    fn apply_calibrator(&self, logits: &mut [f32], q_type_id: usize) {
-        let a = self.cal_a[q_type_id];
-        let b = self.cal_b[q_type_id];
+    #[allow(clippy::too_many_arguments)]
+    fn load_multimodal(
+        model_ref: &str,
+        files: &ModelFiles,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+    ) -> Result<Self> {
+        let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
+            &std::fs::read_to_string(&files.config_path)
+                .with_context(|| format!("reading {}", files.config_path.display()))?,
+        )
+        .context("parsing HerbMultimodalConfig from config.json")?;
+
+        let tok_cfg: TokenizerConfig = match &files.tokenizer_config_path {
+            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default(),
+            None => TokenizerConfig::default(),
+        };
+        let tokenizer =
+            TokenizerAdapter::from_file(&files.tokenizer_path, &mm_cfg.text_config, &tok_cfg)?;
+
+        let has_audio = mm_cfg.has_audio && mm_cfg.audio_config.is_some();
+        let capabilities = ModelCapabilities {
+            vision: true,
+            audio: has_audio,
+            box_head: mm_cfg.has_box_head,
+        };
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            model_ref,
+            &mm_cfg.decision_config,
+            capabilities,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        );
+
+        let max_pos = max_pos_override
+            .or(mm_cfg.decision_config.max_position_window)
+            .or(mm_cfg.decision_config.max_seq_len)
+            .unwrap_or(32768)
+            .max(1024);
+
+        // SAFETY: weight files are read-only mmaped safetensors owned by the model directory.
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(&files.backbone_safetensors, dtype, &device)
+                .context("mmaping multimodal model.safetensors (compute dtype)")?
+        };
+        let vb_f32 = unsafe {
+            VarBuilder::from_mmaped_safetensors(&files.backbone_safetensors, DType::F32, &device)
+                .context("mmaping multimodal model.safetensors (FP32)")?
+        };
+
+        let backbone = UltrabertBackbone::load(
+            &mm_cfg.text_config,
+            vb.pp("backbone"),
+            max_pos,
+            dtype,
+            &device,
+        )
+        .context("loading multimodal backbone")?;
+
+        let head = HybridSetAttentionHead::load(&mm_cfg.head_config, vb_f32.pp("head"), &device)
+            .context("loading multimodal head")?;
+
+        let vision_encoder = Siglip2VisionEncoder::load(
+            &mm_cfg.vision_config,
+            vb.pp("vision_encoder"),
+            dtype,
+            &device,
+        )
+        .context("loading Siglip2VisionEncoder")?;
+
+        let vision_projector = NaFlexPixelShuffleProjector::load(
+            mm_cfg.vision_config.hidden_size,
+            mm_cfg.vision_projector_hidden_size,
+            mm_cfg.text_config.hidden_size,
+            mm_cfg.vision_pixel_shuffle_factor,
+            vb.pp("vision_projector"),
+            vb.clone(),
+        )
+        .context("loading NaFlexPixelShuffleProjector")?;
+
+        let vision_fusion = if mm_cfg.has_vision_fusion {
+            Some(
+                VisionCrossAttnBridge::load(
+                    mm_cfg.vision_config.hidden_size,
+                    mm_cfg.text_config.hidden_size,
+                    mm_cfg.vision_fusion_dim,
+                    mm_cfg.vision_fusion_heads,
+                    mm_cfg.vision_fusion_basis,
+                    mm_cfg.vision_fusion_pyr80,
+                    mm_cfg.vision_fusion_tok_attn,
+                    vb_f32.pp("vision_fusion"),
+                    &device,
+                )
+                .context("loading VisionCrossAttnBridge")?,
+            )
+        } else {
+            None
+        };
+
+        let (audio_encoder, audio_projector) = if has_audio {
+            let acfg = mm_cfg.audio_config.as_ref().unwrap();
+            let a_enc = DashengAudioEncoder::load(
+                acfg,
+                vb.pp("audio_encoder"),
+                vb_f32.pp("audio_encoder"),
+                dtype,
+                &device,
+            )
+            .context("loading DashengAudioEncoder")?;
+            let a_proj = DashengAudioProjector::load(
+                acfg.embed_dim,
+                mm_cfg.audio_projector_hidden_size,
+                mm_cfg.text_config.hidden_size,
+                mm_cfg.audio_pool_stride,
+                vb.pp("audio_projector"),
+                vb.clone(),
+            )
+            .context("loading DashengAudioProjector")?;
+            (Some(a_enc), Some(a_proj))
+        } else {
+            (None, None)
+        };
+
+        let audio_fusion = if mm_cfg.has_audio_fusion && has_audio {
+            let acfg = mm_cfg.audio_config.as_ref().unwrap();
+            Some(
+                AudioCrossAttnBridge::load(
+                    acfg.embed_dim,
+                    mm_cfg.vision_config.hidden_size,
+                    mm_cfg.text_config.hidden_size,
+                    mm_cfg.audio_fusion_dim,
+                    mm_cfg.audio_fusion_heads,
+                    mm_cfg.audio_fusion_basis,
+                    mm_cfg.audio_fusion_layers,
+                    vb_f32.pp("audio_fusion"),
+                    &device,
+                )
+                .context("loading AudioCrossAttnBridge")?,
+            )
+        } else {
+            None
+        };
+
+        let box_head = if mm_cfg.has_box_head {
+            Some(
+                SpatialBoxHead::load(
+                    mm_cfg.vision_config.hidden_size,
+                    mm_cfg.text_config.hidden_size,
+                    mm_cfg.box_head_dim,
+                    8,
+                    vb_f32.pp("box_head"),
+                    &device,
+                )
+                .context("loading SpatialBoxHead")?,
+            )
+        } else {
+            None
+        };
+
+        let cal_a = vec_to_cal3(&mm_cfg.decision_config.cal_a);
+        let cal_b = vec_to_cal3(&mm_cfg.decision_config.cal_b);
+
+        Ok(Self {
+            backbone,
+            head,
+            vision_encoder: Some(vision_encoder),
+            vision_projector: Some(vision_projector),
+            vision_fusion,
+            audio_encoder,
+            audio_projector,
+            audio_fusion,
+            box_head,
+            vision_max_num_patches: mm_cfg.vision_max_num_patches,
+            vision_global_prefix: mm_cfg.vision_global_prefix,
+            vision_fusion_tok_attn: mm_cfg.vision_fusion_tok_attn,
+            capabilities,
+            tokenizer,
+            catalog,
+            decision_config: mm_cfg.decision_config,
+            cal_a,
+            cal_b,
+            vision_cal_a: vec_to_cal3(&mm_cfg.vision_cal_a),
+            vision_cal_b: vec_to_cal3(&mm_cfg.vision_cal_b),
+            audio_cal_a: vec_to_cal3(&mm_cfg.audio_cal_a),
+            audio_cal_b: vec_to_cal3(&mm_cfg.audio_cal_b),
+            omni_cal_a: vec_to_cal3(&mm_cfg.omni_cal_a),
+            omni_cal_b: vec_to_cal3(&mm_cfg.omni_cal_b),
+            device,
+            dtype,
+        })
+    }
+
+    pub fn vision_patch_size(&self) -> usize {
+        self.vision_encoder
+            .as_ref()
+            .map(|v| v.patch_size)
+            .unwrap_or(16)
+    }
+
+    pub fn resolve_max_patches(&self, high_res: bool, max_patches: Option<usize>) -> usize {
+        max_patches.unwrap_or_else(|| {
+            if high_res {
+                512
+            } else {
+                self.vision_max_num_patches
+            }
+        })
+    }
+
+    /// Encode already-preprocessed images & audio spectrograms into a shared `MediaContext`.
+    pub fn encode_preprocessed_media(
+        &self,
+        images: &[PreprocessedImage],
+        audios: &[(Vec<f32>, usize, usize)], // (mel_64_x_t, t_mel, actual_mel_frames)
+    ) -> Result<Option<Arc<MediaContext>>> {
+        if images.is_empty() && audios.is_empty() {
+            return Ok(None);
+        }
+
+        let mut prefix_parts: Vec<Tensor> = Vec::new();
+        let mut vis_grids: Option<Vec<(Tensor, usize, usize)>> = None;
+        let mut aud_seq: Option<Tensor> = None;
+
+        let use_vision = !images.is_empty();
+        let use_audio = !audios.is_empty();
+
+        if use_vision {
+            let v_enc = self
+                .vision_encoder
+                .as_ref()
+                .context("vision_encoder is not configured on this model")?;
+            let v_proj = self
+                .vision_projector
+                .as_ref()
+                .context("vision_projector is not configured on this model")?;
+
+            let mut v_chunks = Vec::with_capacity(images.len());
+            let mut grids = Vec::with_capacity(images.len());
+            for img in images {
+                let vis_out = v_enc.forward_single(&img.patches, img.hp, img.wp)?;
+                let (proj, _hg, _wg) = v_proj.project_single(&vis_out, img.hp, img.wp)?;
+                let wrapped = v_proj.wrap_with_boundaries(&proj)?.to_dtype(self.backbone.dtype)?;
+                v_chunks.push(wrapped);
+                grids.push((vis_out, img.hp, img.wp));
+            }
+            prefix_parts.push(Tensor::cat(&v_chunks, 0)?);
+            vis_grids = Some(grids);
+        }
+
+        if use_audio {
+            let a_enc = self
+                .audio_encoder
+                .as_ref()
+                .context("audio_encoder is not configured on this model")?;
+            let a_proj = self
+                .audio_projector
+                .as_ref()
+                .context("audio_projector is not configured on this model")?;
+
+            let mut a_chunks = Vec::with_capacity(audios.len());
+            let mut raw_seqs = Vec::with_capacity(audios.len());
+            for (mel, t_mel, actual_frames) in audios {
+                let enc_h = a_enc.forward_single(mel, *t_mel)?;
+                let (wrapped, raw_seq) = a_proj.project_single(&enc_h, *actual_frames)?;
+                a_chunks.push(wrapped.to_dtype(self.backbone.dtype)?);
+                raw_seqs.push(raw_seq);
+            }
+            prefix_parts.push(Tensor::cat(&a_chunks, 0)?);
+            aud_seq = Some(Tensor::cat(&raw_seqs, 0)?);
+        }
+
+        let prefix = Tensor::cat(&prefix_parts, 0)?;
+        let prefix_len = prefix.dim(0)?;
+        Ok(Some(Arc::new(MediaContext {
+            prefix: Some(prefix),
+            prefix_len,
+            vis_grids,
+            aud_seq,
+            use_vision,
+            use_audio,
+        })))
+    }
+
+    /// Convenience helper: preprocess raw image bytes & decoded audio clips, then encode into `MediaContext`.
+    pub fn encode_raw_media(
+        &self,
+        images_bytes: &[&[u8]],
+        audios: &[DecodedAudio],
+        high_res: bool,
+        max_patches: Option<usize>,
+    ) -> Result<Option<Arc<MediaContext>>> {
+        let p_sz = self.vision_patch_size();
+        let p_cap = self.resolve_max_patches(high_res, max_patches);
+        let mut pre_imgs = Vec::with_capacity(images_bytes.len());
+        for bytes in images_bytes {
+            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, p_sz, p_cap)?);
+        }
+        let mut pre_auds = Vec::with_capacity(audios.len());
+        for clip in audios {
+            pre_auds.push(dasheng_log_mel_single(&clip.samples_16k)?);
+        }
+        self.encode_preprocessed_media(&pre_imgs, &pre_auds)
+    }
+
+    fn apply_calibrator(
+        &self,
+        logits: &mut [f32],
+        q_type_id: usize,
+        use_vision: bool,
+        use_audio: bool,
+    ) {
+        let (ca, cb) = if use_vision && use_audio && cal_is_nonzero(&self.omni_cal_a, &self.omni_cal_b) {
+            (&self.omni_cal_a, &self.omni_cal_b)
+        } else if use_audio && !use_vision && cal_is_nonzero(&self.audio_cal_a, &self.audio_cal_b) {
+            (&self.audio_cal_a, &self.audio_cal_b)
+        } else if use_vision && !use_audio && cal_is_nonzero(&self.vision_cal_a, &self.vision_cal_b) {
+            (&self.vision_cal_a, &self.vision_cal_b)
+        } else {
+            (&self.cal_a, &self.cal_b)
+        };
+        let a = ca[q_type_id];
+        let b = cb[q_type_id];
         if a.abs() <= 1e-9 && b.abs() <= 1e-9 {
             return;
         }
@@ -139,23 +552,356 @@ impl HerbEngine {
         if passes.is_empty() {
             return Ok(Vec::new());
         }
+
+        let first_vis = passes[0].use_vision();
+        let first_aud = passes[0].use_audio();
+        if passes
+            .iter()
+            .any(|p| p.use_vision() != first_vis || p.use_audio() != first_aud)
+        {
+            let mut groups: HashMap<(bool, bool), Vec<(usize, SequencePass)>> = HashMap::new();
+            for (idx, p) in passes.iter().enumerate() {
+                groups
+                    .entry((p.use_vision(), p.use_audio()))
+                    .or_default()
+                    .push((idx, p.clone()));
+            }
+            let mut out = vec![Vec::new(); passes.len()];
+            for grp in groups.into_values() {
+                let sub_passes: Vec<SequencePass> = grp.iter().map(|(_, p)| p.clone()).collect();
+                let sub_res = self.score_batch(&sub_passes, calibrate)?;
+                for ((orig_i, _), r) in grp.into_iter().zip(sub_res.into_iter()) {
+                    out[orig_i] = r;
+                }
+            }
+            return Ok(out);
+        }
+
         let item_taps = self.backbone.forward_tapped_spans(
             passes,
             &self.head.selected_indices,
             self.tokenizer.pad_id,
         )?;
-        let q_spans: Vec<(usize, usize)> = passes.iter().map(|p| p.q_span).collect();
-        let o_spans: Vec<Vec<(usize, usize)>> = passes.iter().map(|p| p.o_spans.clone()).collect();
+        let q_spans: Vec<(usize, usize)> = passes.iter().map(|p| p.shifted_q_span()).collect();
+        let o_spans: Vec<Vec<(usize, usize)>> =
+            passes.iter().map(|p| p.shifted_o_spans()).collect();
         let q_types: Vec<usize> = passes.iter().map(|p| p.q_type_id).collect();
 
-        let mut logits = self
-            .head
-            .score_tapped_batch(&item_taps, &q_spans, &o_spans, &q_types)?;
-        if calibrate {
-            for (row, &qt) in logits.iter_mut().zip(q_types.iter()) {
-                self.apply_calibrator(row, qt);
+        let head_out =
+            self.head
+                .score_tapped_batch_with_vecs(&item_taps, &q_spans, &o_spans, &q_types)?;
+        let mut logits_2d = head_out.logits_2d;
+
+        let vis_grids_batch: Vec<Option<&[(Tensor, usize, usize)]>> = passes
+            .iter()
+            .map(|p| {
+                p.media
+                    .as_ref()
+                    .and_then(|m| m.vis_grids.as_deref())
+            })
+            .collect();
+        let aud_seqs_batch: Vec<Option<&Tensor>> = passes
+            .iter()
+            .map(|p| p.media.as_ref().and_then(|m| m.aud_seq.as_ref()))
+            .collect();
+
+        let need_vis_fusion = self.vision_fusion.is_some()
+            && first_vis
+            && vis_grids_batch.iter().any(|g| g.is_some());
+        let need_aud_fusion = self.audio_fusion.is_some()
+            && first_aud
+            && aud_seqs_batch.iter().any(|a| a.is_some());
+
+        if need_vis_fusion || need_aud_fusion {
+            let bsz = passes.len();
+            let max_k = head_out.k_list.iter().copied().max().unwrap_or(1).max(1);
+            let hidden_dim = self.backbone.hidden_size;
+            let use_tok_attn = self
+                .vision_fusion
+                .as_ref()
+                .map(|vf| vf.tok_attn)
+                .unwrap_or(false)
+                || need_aud_fusion;
+            let max_q_tok = if use_tok_attn { 160 } else { 48 };
+
+            // 1. Pure question-only UltraBERT pass (zero state/option/prefix contamination)
+            let mut q_only_seqs: Vec<Vec<u32>> = Vec::with_capacity(bsz);
+            for p in passes {
+                let mut seq = if let Some(ref rq) = p.raw_q_ids {
+                    rq.iter().copied().take(max_q_tok).collect::<Vec<u32>>()
+                } else {
+                    let (qs, qe) = p.q_span;
+                    if qe > qs {
+                        p.input_ids[qs..qe].iter().copied().take(max_q_tok).collect()
+                    } else {
+                        vec![1]
+                    }
+                };
+                if seq.is_empty() {
+                    seq.push(1);
+                }
+                q_only_seqs.push(seq);
+            }
+            let q_refs: Vec<&[u32]> = q_only_seqs.iter().map(|s| s.as_slice()).collect();
+            let q_lh_list =
+                self.backbone
+                    .forward_last_hidden(&q_refs, None, self.tokenizer.pad_id)?;
+
+            let mlq = q_only_seqs.iter().map(|s| s.len()).max().unwrap_or(1).max(1);
+            let mut q_only_vecs_list = Vec::with_capacity(bsz);
+            let mut q_seq_h_rows = Vec::with_capacity(bsz);
+            let mut q_seq_mask: Vec<Vec<bool>> = Vec::with_capacity(bsz);
+
+            for lh_b in q_lh_list {
+                let lq = lh_b.dim(0)?;
+                q_only_vecs_list.push(lh_b.mean(0)?); // [H]
+                let mut m_row = vec![false; mlq];
+                for m in m_row.iter_mut().take(lq) {
+                    *m = true;
+                }
+                q_seq_mask.push(m_row);
+                if lq < mlq {
+                    let pad = Tensor::zeros((mlq - lq, hidden_dim), DType::F32, &self.device)?;
+                    q_seq_h_rows.push(Tensor::cat(&[lh_b, pad], 0)?);
+                } else {
+                    q_seq_h_rows.push(lh_b);
+                }
+            }
+            let q_only_vecs = Tensor::stack(&q_only_vecs_list, 0)?; // [B, H]
+            let q_seq_h = Tensor::stack(&q_seq_h_rows, 0)?; // [B, mlq, H]
+
+            // 2. Crisp raw option token embeddings (single embed_ids lookup)
+            let mut flat_ids: Vec<u32> = Vec::new();
+            let mut flat_slices: Vec<(usize, usize, usize, usize)> = Vec::new();
+            let mut max_lo = 1usize;
+
+            for (b_idx, p) in passes.iter().enumerate() {
+                let k_i = head_out.k_list[b_idx];
+                if let Some(ref raw_o) = p.raw_o_ids {
+                    if raw_o.len() == k_i {
+                        for (j_opt, tok_seq) in raw_o.iter().enumerate() {
+                            let s_off = flat_ids.len();
+                            if tok_seq.is_empty() {
+                                flat_ids.push(1);
+                            } else {
+                                flat_ids.extend_from_slice(tok_seq);
+                            }
+                            let ln = flat_ids.len() - s_off;
+                            max_lo = max_lo.max(ln);
+                            flat_slices.push((b_idx, j_opt, s_off, flat_ids.len()));
+                        }
+                        continue;
+                    }
+                }
+                for (j_opt, &(os, oe)) in p.o_spans.iter().enumerate() {
+                    let s_off = flat_ids.len();
+                    if oe > os {
+                        flat_ids.extend_from_slice(&p.input_ids[os..oe]);
+                    } else {
+                        flat_ids.push(1);
+                    }
+                    let ln = flat_ids.len() - s_off;
+                    max_lo = max_lo.max(ln);
+                    flat_slices.push((b_idx, j_opt, s_off, flat_ids.len()));
+                }
+            }
+
+            let flat_emb = if !flat_ids.is_empty() {
+                Some(self.backbone.embed_ids(&flat_ids)?.to_dtype(DType::F32)?)
+            } else {
+                None
+            };
+
+            let zero_h = Tensor::zeros(hidden_dim, DType::F32, &self.device)?;
+            let mut o_raw_grid: Vec<Vec<Tensor>> = vec![vec![zero_h.clone(); max_k]; bsz];
+            let mut o_seq_grid: Option<Vec<Vec<Tensor>>> = if use_tok_attn {
+                let zero_lo = Tensor::zeros((max_lo, hidden_dim), DType::F32, &self.device)?;
+                Some(vec![vec![zero_lo; max_k]; bsz])
+            } else {
+                None
+            };
+            let mut o_seq_mask: Option<Vec<Vec<Vec<bool>>>> = if use_tok_attn {
+                Some(vec![vec![vec![false; max_lo]; max_k]; bsz])
+            } else {
+                None
+            };
+
+            if let Some(ref fe) = flat_emb {
+                for (b_idx, j_opt, s_off, e_off) in flat_slices {
+                    let ln = e_off - s_off;
+                    let seg = fe.narrow(0, s_off, ln)?;
+                    o_raw_grid[b_idx][j_opt] = seg.mean(0)?;
+                    if let (Some(ref mut sg), Some(ref mut sm)) = (&mut o_seq_grid, &mut o_seq_mask)
+                    {
+                        sg[b_idx][j_opt] = if ln < max_lo {
+                            let pad =
+                                Tensor::zeros((max_lo - ln, hidden_dim), DType::F32, &self.device)?;
+                            Tensor::cat(&[seg, pad], 0)?
+                        } else {
+                            seg
+                        };
+                        for m in sm[b_idx][j_opt].iter_mut().take(ln) {
+                            *m = true;
+                        }
+                    }
+                }
+            }
+
+            let mut o_raw_rows = Vec::with_capacity(bsz);
+            for row in o_raw_grid {
+                o_raw_rows.push(Tensor::stack(&row, 0)?);
+            }
+            let o_raws = Tensor::stack(&o_raw_rows, 0)?; // [B, max_k, H]
+
+            let o_seq_emb = if let Some(grid) = o_seq_grid {
+                let mut rows = Vec::with_capacity(bsz);
+                for row in grid {
+                    rows.push(Tensor::stack(&row, 0)?);
+                }
+                Some(Tensor::stack(&rows, 0)?) // [B, max_k, max_lo, H]
+            } else {
+                None
+            };
+
+            if need_vis_fusion {
+                if let Some(ref vf) = self.vision_fusion {
+                    let vis_delta = vf.forward(
+                        &vis_grids_batch,
+                        &q_only_vecs,
+                        &o_raws,
+                        &head_out.opt_mask,
+                        &q_types,
+                        if vf.tok_attn { Some(&q_seq_h) } else { None },
+                        if vf.tok_attn { Some(&q_seq_mask) } else { None },
+                        if vf.tok_attn { o_seq_emb.as_ref() } else { None },
+                        if vf.tok_attn {
+                            o_seq_mask.as_deref()
+                        } else {
+                            None
+                        },
+                    )?;
+                    logits_2d = (logits_2d + vis_delta)?;
+                }
+            }
+
+            if need_aud_fusion {
+                if let Some(ref af) = self.audio_fusion {
+                    let aud_delta = af.forward(
+                        &aud_seqs_batch,
+                        &q_only_vecs,
+                        &o_raws,
+                        &head_out.opt_mask,
+                        &q_types,
+                        &head_out.o_vecs,
+                        Some(&head_out.q_vecs),
+                        Some(&q_seq_h),
+                        Some(&q_seq_mask),
+                        o_seq_emb.as_ref(),
+                        o_seq_mask.as_deref(),
+                        if first_vis {
+                            Some(&vis_grids_batch)
+                        } else {
+                            None
+                        },
+                    )?;
+                    logits_2d = (logits_2d + aud_delta)?;
+                }
             }
         }
-        Ok(logits)
+
+        let logits_rows: Vec<Vec<f32>> = logits_2d.to_vec2()?;
+        let mut out = Vec::with_capacity(passes.len());
+        for (b, row) in logits_rows.into_iter().enumerate() {
+            let mut slice = row[..head_out.k_list[b]].to_vec();
+            if calibrate {
+                self.apply_calibrator(&mut slice, q_types[b], first_vis, first_aud);
+            }
+            out.push(slice);
+        }
+        Ok(out)
+    }
+
+    /// Run bounding-box grounding on an already-preprocessed image (`modeling_herb_mm.py:box`).
+    pub fn predict_box_preprocessed(
+        &self,
+        state: &Value,
+        question: &Value,
+        image: &PreprocessedImage,
+        parse_json_state: bool,
+    ) -> Result<BoxPrediction> {
+        let Some(ref box_head) = self.box_head else {
+            bail!("This model does not have a box localization head configured.");
+        };
+        let v_enc = self
+            .vision_encoder
+            .as_ref()
+            .context("vision_encoder missing")?;
+        let v_proj = self
+            .vision_projector
+            .as_ref()
+            .context("vision_projector missing")?;
+
+        let vis_out = v_enc.forward_single(&image.patches, image.hp, image.wp)?;
+        let (vis_pref, hg, wg) = v_proj.project_single(&vis_out, image.hp, image.wp)?;
+        let prefix = v_proj
+            .wrap_with_boundaries(&vis_pref)?
+            .to_dtype(self.backbone.dtype)?;
+        let m_len = prefix.dim(0)?;
+
+        let sep_id = self.tokenizer.sep_id;
+        let st_ids = if state.is_null() || state.as_str() == Some("") {
+            Vec::new()
+        } else {
+            self.tokenizer.encode_state(state, parse_json_state)?
+        };
+        let q_text = render_value(question);
+        let mut q_ids = self.tokenizer.encode_text(&q_text)?;
+        if q_ids.is_empty() {
+            q_ids.push(sep_id.unwrap_or(1));
+        }
+
+        let mut txt_ids: Vec<u32> = Vec::new();
+        if !st_ids.is_empty() {
+            txt_ids.extend(st_ids.iter().copied().take(512));
+            if let Some(sep) = sep_id {
+                txt_ids.push(sep);
+            }
+        }
+        let q_s = txt_ids.len();
+        txt_ids.extend(q_ids.iter().copied().take(128));
+        let q_e = txt_ids.len();
+        if let Some(sep) = sep_id {
+            txt_ids.push(sep);
+        }
+
+        let seq_len = m_len + txt_ids.len();
+        let q_raw_toks = self
+            .backbone
+            .embed_ids(&txt_ids[q_s..q_e])?
+            .to_dtype(DType::F32)?;
+
+        let last_h_vec = self.backbone.forward_last_hidden(
+            &[txt_ids.as_slice()],
+            Some(&[Some(&prefix)]),
+            self.tokenizer.pad_id,
+        )?;
+        let last_h = &last_h_vec[0];
+
+        let has_glob = self.vision_global_prefix && vis_pref.dim(0)? == hg * wg + 1;
+        let vis_off = if has_glob { 2 } else { 1 };
+        let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
+        let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
+
+        box_head.forward_single(
+            &vis_out,
+            image.hp,
+            image.wp,
+            &ctx_vis,
+            hg,
+            wg,
+            &q_toks,
+            Some(&q_raw_toks),
+            seq_len,
+        )
     }
 }

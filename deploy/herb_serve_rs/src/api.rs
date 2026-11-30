@@ -1,7 +1,8 @@
 use axum::{
-    body::Bytes,
-    extract::State,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -9,13 +10,22 @@ use axum::{
 use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::assets::{
+    extract_assets_from_payload, extract_backtick_paths, find_referenced_asset_keys,
+    inflate_zstd_limited, map_state_paths_to_asset_keys, replace_asset_placeholders,
+    ExtractedAssets, ZstdError, MAX_BODY_BYTES,
+};
 use crate::batcher::DynamicBatcher;
+use crate::media::{dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio};
+use crate::model::box_head::BoxPrediction;
 use crate::model::HerbEngine;
 use crate::render::{
-    format_legacy_answer, format_systemone_answer, prepare_choice_passes, prepare_noul_passes,
-    prepare_score_passes, prepare_score_passes_from_map, OverflowPolicy, PreparedQuestionMeta,
+    format_legacy_answer, format_systemone_answer, prepare_choice_passes_with_media,
+    prepare_noul_passes_with_media, prepare_score_passes_from_map_with_media,
+    prepare_score_passes_with_media, MediaContext, OverflowPolicy, PreparedQuestionMeta,
     SequencePass,
 };
 
@@ -125,13 +135,26 @@ enum ParsedQuestion {
         instructions: Option<Value>,
         criteria: Vec<Value>,
     },
-    Box,
+    Box {
+        instructions: Option<Value>,
+    },
+}
+
+struct ValidatedSystemOne {
+    model: Option<String>,
+    state: Value,
+    questions: IndexMap<String, ParsedQuestion>,
+    raw_questions: IndexMap<String, Value>,
+    orders_override: Option<usize>,
+    calibrate_override: Option<bool>,
+    high_res_override: Option<bool>,
+    max_patches_override: Option<usize>,
 }
 
 fn validate_systemone_request(
     root: &Value,
     strict: bool,
-) -> Result<(Option<String>, Value, IndexMap<String, ParsedQuestion>, bool, Option<usize>, Option<bool>), Vec<ValidationErrorItem>> {
+) -> Result<ValidatedSystemOne, Vec<ValidationErrorItem>> {
     let mut errs = Vec::new();
     let Some(obj) = root.as_object() else {
         errs.push(ValidationErrorItem {
@@ -194,8 +217,7 @@ fn validate_systemone_request(
         }
     };
 
-    // assets
-    let mut has_assets = false;
+    // assets (image or audio)
     if let Some(assets_val) = obj.get("assets") {
         if !assets_val.is_null() {
             match assets_val.as_object() {
@@ -210,7 +232,6 @@ fn validate_systemone_request(
                     err_type: "too_short".into(),
                 }),
                 Some(amap) => {
-                    has_assets = true;
                     for (ak, av) in amap {
                         let Some(aobj) = av.as_object() else {
                             errs.push(ValidationErrorItem {
@@ -224,28 +245,39 @@ fn validate_systemone_request(
                             });
                             continue;
                         };
-                        if aobj.get("type").and_then(|t| t.as_str()) != Some("image") {
-                            errs.push(ValidationErrorItem {
-                                loc: vec![
-                                    Value::String("body".into()),
-                                    Value::String("assets".into()),
-                                    Value::String(ak.clone()),
-                                    Value::String("type".into()),
-                                ],
-                                msg: "Input should be 'image'".into(),
-                                err_type: "literal_error".into(),
-                            });
-                        }
-                        if let Some(fmt) = aobj.get("format").filter(|v| !v.is_null()) {
-                            if !matches!(fmt.as_str(), Some("png" | "jpg" | "jpeg")) {
+                        let atype = aobj.get("type").and_then(|t| t.as_str());
+                        match atype {
+                            Some("image") => {
+                                if let Some(fmt) = aobj.get("format").filter(|v| !v.is_null()) {
+                                    if !matches!(
+                                        fmt.as_str(),
+                                        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+                                    ) {
+                                        errs.push(ValidationErrorItem {
+                                            loc: vec![
+                                                Value::String("body".into()),
+                                                Value::String("assets".into()),
+                                                Value::String(ak.clone()),
+                                                Value::String("format".into()),
+                                            ],
+                                            msg: "Input should be 'png', 'jpg', 'jpeg', 'webp', 'gif', or 'bmp'".into(),
+                                            err_type: "literal_error".into(),
+                                        });
+                                    }
+                                }
+                            }
+                            Some("audio") => {
+                                // Audio assets accept data_base64, part, or array + optional format/sampling_rate
+                            }
+                            _ => {
                                 errs.push(ValidationErrorItem {
                                     loc: vec![
                                         Value::String("body".into()),
                                         Value::String("assets".into()),
                                         Value::String(ak.clone()),
-                                        Value::String("format".into()),
+                                        Value::String("type".into()),
                                     ],
-                                    msg: "Input should be 'png', 'jpg' or 'jpeg'".into(),
+                                    msg: "Input should be 'image' or 'audio'".into(),
                                     err_type: "literal_error".into(),
                                 });
                             }
@@ -258,6 +290,7 @@ fn validate_systemone_request(
 
     // questions
     let mut parsed_questions: IndexMap<String, ParsedQuestion> = IndexMap::new();
+    let mut raw_questions: IndexMap<String, Value> = IndexMap::new();
     match obj.get("questions") {
         None => errs.push(ValidationErrorItem {
             loc: loc_strs(&["body", "questions"]),
@@ -271,6 +304,7 @@ fn validate_systemone_request(
         }),
         Some(Value::Object(qmap)) => {
             for (qid, qv) in qmap {
+                raw_questions.insert(qid.clone(), qv.clone());
                 let Some(qobj) = qv.as_object() else {
                     errs.push(ValidationErrorItem {
                         loc: vec![
@@ -558,7 +592,7 @@ fn validate_systemone_request(
                         }
                     }
                     Some("box") => {
-                        parsed_questions.insert(qid.clone(), ParsedQuestion::Box);
+                        parsed_questions.insert(qid.clone(), ParsedQuestion::Box { instructions });
                     }
                     _ => {
                         errs.push(ValidationErrorItem {
@@ -596,15 +630,98 @@ fn validate_systemone_request(
     } else {
         None
     };
+    let high_res_override = obj.get("high_res").and_then(|v| v.as_bool());
+    let max_patches_override = obj
+        .get("max_patches")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
 
-    Ok((
+    Ok(ValidatedSystemOne {
         model,
         state,
-        parsed_questions,
-        has_assets,
+        questions: parsed_questions,
+        raw_questions,
         orders_override,
         calibrate_override,
-    ))
+        high_res_override,
+        max_patches_override,
+    })
+}
+
+fn format_box_answer(pred: &BoxPrediction, strict: bool) -> Value {
+    let box_coords = serde_json::json!({
+        "top": pred.top,
+        "bottom": pred.bottom,
+        "left": pred.left,
+        "right": pred.right,
+    });
+    if strict {
+        serde_json::json!({
+            "type": "box",
+            "box": box_coords,
+            "confidence": pred.confidence,
+        })
+    } else {
+        serde_json::json!({
+            "type": "box",
+            "box": box_coords,
+            "top": pred.top,
+            "left": pred.left,
+            "bottom": pred.bottom,
+            "right": pred.right,
+            "confidence": pred.confidence,
+            "input_tokens": pred.input_tokens,
+        })
+    }
+}
+
+async fn preprocess_and_encode_media(
+    state: &Arc<AppState>,
+    images: Vec<Vec<u8>>,
+    audios: Vec<DecodedAudio>,
+    high_res: bool,
+    max_patches: Option<usize>,
+) -> Result<Option<Arc<MediaContext>>, Response> {
+    if images.is_empty() && audios.is_empty() {
+        return Ok(None);
+    }
+    let patch_size = state.engine.vision_patch_size();
+    let patch_cap = state.engine.resolve_max_patches(high_res, max_patches);
+
+    let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut pre_imgs = Vec::with_capacity(images.len());
+        for bytes in &images {
+            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, patch_size, patch_cap)?);
+        }
+        let mut pre_auds = Vec::with_capacity(audios.len());
+        for clip in &audios {
+            pre_auds.push(dasheng_log_mel_single(&clip.samples_16k)?);
+        }
+        Ok((pre_imgs, pre_auds))
+    })
+    .await
+    .map_err(|e| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "detail": format!("Media preprocessing join error: {e}") }),
+        )
+    })?;
+
+    let (pre_imgs, pre_auds) = match pre_res {
+        Ok(v) => v,
+        Err(e) => return Err(bad_request(format!("Invalid media payload: {e}"))),
+    };
+
+    state
+        .batcher
+        .encode_media(pre_imgs, pre_auds)
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "detail": format!("Media encoding error: {e}") }),
+            )
+        })
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -612,6 +729,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "status": "ok",
         "device": state.device_label,
         "backend": "rust-candle",
+        "model": state.engine.catalog.model_name,
+        "capabilities": state.engine.capabilities,
     }))
 }
 
@@ -625,14 +744,14 @@ async fn v1_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     .into_response()
 }
 
-async fn handle_keyed_eval(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+async fn parse_json_or_multipart(
+    state: &Arc<AppState>,
+    req: Request,
     strict: bool,
-) -> Response {
+) -> Result<(HeaderMap, Value, HashMap<String, Vec<u8>>), Response> {
+    let headers = req.headers().clone();
     if !check_bearer_auth(&headers, &state.api_keys) {
-        return unauthorized();
+        return Err(unauthorized());
     }
 
     let content_type = headers
@@ -640,12 +759,94 @@ async fn handle_keyed_eval(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if strict && content_type.starts_with("multipart/form-data") {
-        return bad_request(
-            "Image assets and multipart/form-data requests require a vision-language model and are not supported by this text-only model.",
-        );
+
+    if content_type.starts_with("multipart/form-data") {
+        if !state.engine.capabilities.vision && !state.engine.capabilities.audio {
+            return Err(bad_request(
+                "Image assets and multipart/form-data requests require a vision-language model and are not supported by this text-only model.",
+            ));
+        }
+        let mut mp = match Multipart::from_request(req, state).await {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(bad_request(format!(
+                    "Invalid multipart/form-data body: {e}"
+                )))
+            }
+        };
+        let mut request_json_bytes: Option<Vec<u8>> = None;
+        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+        while let Some(field) = match mp.next_field().await {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(bad_request(format!(
+                    "Failed reading multipart/form-data field: {e}"
+                )))
+            }
+        } {
+            let name = field.name().unwrap_or("").to_string();
+            let bytes = match field.bytes().await {
+                Ok(b) => b.to_vec(),
+                Err(e) => {
+                    return Err(bad_request(format!(
+                        "Failed reading bytes for multipart field {name:?}: {e}"
+                    )))
+                }
+            };
+            if name == "request" {
+                request_json_bytes = Some(bytes);
+            } else if !name.is_empty() {
+                files.insert(name, bytes);
+            }
+        }
+        let Some(req_bytes) = request_json_bytes else {
+            return Err(bad_request(
+                "Multipart request must include a 'request' JSON field.",
+            ));
+        };
+        let parsed: Value = match serde_json::from_slice(&req_bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(validation_error(vec![ValidationErrorItem {
+                    loc: loc_strs(&["body", "request"]),
+                    msg: format!("JSON decode error: {e}"),
+                    err_type: "json_invalid".into(),
+                }]))
+            }
+        };
+        return Ok((headers, parsed, files));
     }
 
+    let body = match Bytes::from_request(req, state).await {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(bad_request(format!("Failed reading request body: {e}")));
+        }
+    };
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            if strict {
+                return Err(validation_error(vec![ValidationErrorItem {
+                    loc: loc_strs(&["body"]),
+                    msg: format!("JSON decode error: {e}"),
+                    err_type: "json_invalid".into(),
+                }]));
+            } else {
+                return Err(bad_request(format!("Invalid JSON payload: {e}")));
+            }
+        }
+    };
+    Ok((headers, parsed, HashMap::new()))
+}
+
+async fn handle_keyed_eval_parsed(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    parsed_json: Value,
+    multipart_files: HashMap<String, Vec<u8>>,
+    strict: bool,
+) -> Response {
     // Validate TypeSafe danger-zone headers on /v1/systemone
     let mut long_context = false;
     if strict {
@@ -653,6 +854,15 @@ async fn handle_keyed_eval(
             if hdr.to_str().ok() != Some("true") {
                 return validation_error(vec![ValidationErrorItem {
                     loc: loc_strs(&["header", "TypeSafe-Danger-Zone-Images"]),
+                    msg: "Input should be 'true'".into(),
+                    err_type: "literal_error".into(),
+                }]);
+            }
+        }
+        if let Some(hdr) = headers.get("typesafe-danger-zone-audio") {
+            if hdr.to_str().ok() != Some("true") {
+                return validation_error(vec![ValidationErrorItem {
+                    loc: loc_strs(&["header", "TypeSafe-Danger-Zone-Audio"]),
                     msg: "Input should be 'true'".into(),
                     err_type: "literal_error".into(),
                 }]);
@@ -670,25 +880,13 @@ async fn handle_keyed_eval(
         }
     }
 
-    let parsed_json: Value = match serde_json::from_slice(&body) {
+    let validated = match validate_systemone_request(&parsed_json, strict) {
         Ok(v) => v,
-        Err(e) => {
-            return validation_error(vec![ValidationErrorItem {
-                loc: loc_strs(&["body"]),
-                msg: format!("JSON decode error: {e}"),
-                err_type: "json_invalid".into(),
-            }]);
-        }
+        Err(errs) => return validation_error(errs),
     };
 
-    let (req_model, req_state, questions, has_assets, orders_override, calibrate_override) =
-        match validate_systemone_request(&parsed_json, strict) {
-            Ok(v) => v,
-            Err(errs) => return validation_error(errs),
-        };
-
     if strict {
-        let model_str = req_model.as_deref().unwrap_or("");
+        let model_str = validated.model.as_deref().unwrap_or("");
         if !state.engine.catalog.is_accepted(model_str) {
             return bad_request(format!(
                 "Unknown model {model_str:?}. Available models: {:?}",
@@ -697,18 +895,31 @@ async fn handle_keyed_eval(
         }
     }
 
-    if has_assets {
-        return bad_request(
-            "Image assets require a vision-language model and are not supported by this text-only model.",
-        );
+    let caps = state.engine.capabilities;
+    let payload_obj = parsed_json.as_object().unwrap();
+    let extracted: ExtractedAssets =
+        match extract_assets_from_payload(payload_obj, caps, &multipart_files) {
+            Ok(a) => a,
+            Err(e) => return bad_request(e.to_string()),
+        };
+
+    let mut box_qids: Vec<String> = Vec::new();
+    let mut other_qids: Vec<String> = Vec::new();
+    for (qid, q) in &validated.questions {
+        if matches!(q, ParsedQuestion::Box { .. }) {
+            if !caps.box_head {
+                return bad_request(
+                    "Box questions require a vision-language model and are not supported by this text-only model.",
+                );
+            }
+            box_qids.push(qid.clone());
+        } else {
+            other_qids.push(qid.clone());
+        }
     }
 
-    for q in questions.values() {
-        if matches!(q, ParsedQuestion::Box) {
-            return bad_request(
-                "Box questions require a vision-language model and are not supported by this text-only model.",
-            );
-        }
+    if !box_qids.is_empty() && !extracted.has_any_images() {
+        return bad_request("Box questions require at least one image asset.");
     }
 
     let seq_limit = if long_context {
@@ -716,91 +927,351 @@ async fn handle_keyed_eval(
     } else {
         state.standard_max_seq_len.unwrap_or(state.max_seq_len)
     };
-    let orders = orders_override.unwrap_or(state.default_orders).clamp(1, 4);
-    let calibrate = calibrate_override.unwrap_or(true);
+    let orders = validated
+        .orders_override
+        .unwrap_or(state.default_orders)
+        .clamp(1, 4);
+    let calibrate = validated.calibrate_override.unwrap_or(true);
+    let high_res = validated.high_res_override.unwrap_or(false);
+    let max_patches = validated.max_patches_override;
 
-    let raw_state_ids = match state.engine.tokenizer.encode_state(&req_state, true) {
+    // Asset placeholder routing & cleanup (exact parity with deploy/hf_endpoint/handler.py)
+    let img_keys: Vec<String> = extracted.named_images.keys().cloned().collect();
+    let aud_keys: Vec<String> = extracted.named_audios.keys().cloned().collect();
+
+    let state_img_keys = find_referenced_asset_keys(&validated.state, &img_keys);
+    let state_aud_keys = find_referenced_asset_keys(&validated.state, &aud_keys);
+    let state_path_to_img_keys = map_state_paths_to_asset_keys(&validated.state, &img_keys);
+    let mut leaf_to_img_paths: HashMap<String, Vec<String>> = HashMap::new();
+    for path in state_path_to_img_keys.keys() {
+        let leaf = path.rsplit('.').next().unwrap_or(path).to_string();
+        leaf_to_img_paths.entry(leaf).or_default().push(path.clone());
+    }
+
+    let mut q_ref_imgs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut q_ref_auds: HashMap<String, Vec<String>> = HashMap::new();
+    let mut any_ref_imgs: HashSet<String> = state_img_keys.iter().cloned().collect();
+    let mut any_ref_auds: HashSet<String> = state_aud_keys.iter().cloned().collect();
+    for (qid, raw_q) in &validated.raw_questions {
+        let ri = find_referenced_asset_keys(raw_q, &img_keys);
+        let ra = find_referenced_asset_keys(raw_q, &aud_keys);
+        for k in &ri {
+            any_ref_imgs.insert(k.clone());
+        }
+        for k in &ra {
+            any_ref_auds.insert(k.clone());
+        }
+        q_ref_imgs.insert(qid.clone(), ri);
+        q_ref_auds.insert(qid.clone(), ra);
+    }
+
+    let mut shared_img_keys = state_img_keys.clone();
+    for k in &img_keys {
+        if !any_ref_imgs.contains(k) {
+            shared_img_keys.push(k.clone());
+        }
+    }
+    let mut shared_aud_keys = state_aud_keys.clone();
+    for k in &aud_keys {
+        if !any_ref_auds.contains(k) {
+            shared_aud_keys.push(k.clone());
+        }
+    }
+
+    let mut replacements: HashMap<String, String> = HashMap::new();
+    for (idx, k) in img_keys.iter().enumerate() {
+        let rep = if img_keys.len() == 1 {
+            "[image]".to_string()
+        } else {
+            format!("[image {}]", idx + 1)
+        };
+        replacements.insert(k.clone(), rep);
+    }
+    for (idx, k) in aud_keys.iter().enumerate() {
+        let rep = if aud_keys.len() == 1 {
+            "[audio]".to_string()
+        } else {
+            format!("[audio {}]", idx + 1)
+        };
+        replacements.insert(k.clone(), rep);
+    }
+
+    let cleaned_state = replace_asset_placeholders(&validated.state, &replacements);
+    let raw_state_ids = match state.engine.tokenizer.encode_state(&cleaned_state, true) {
         Ok(ids) => ids,
         Err(e) => return bad_request(e.to_string()),
     };
 
-    let mut all_passes: Vec<SequencePass> = Vec::new();
-    let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize)> =
-        Vec::with_capacity(questions.len());
-
-    for (qid, q) in &questions {
-        let prep = match q {
-            ParsedQuestion::Noul {
-                instructions,
-                criteria_true,
-                criteria_false,
-            } => prepare_noul_passes(
-                &state.engine.tokenizer,
-                &raw_state_ids,
-                instructions.as_ref(),
-                criteria_true.as_ref(),
-                criteria_false.as_ref(),
-                seq_limit,
-                state.on_overflow,
-            ),
-            ParsedQuestion::Choice {
-                instructions,
-                criteria,
-            } => prepare_choice_passes(
-                &state.engine.tokenizer,
-                &raw_state_ids,
-                instructions.as_ref(),
-                criteria,
-                orders,
-                seq_limit,
-                state.on_overflow,
-            ),
-            ParsedQuestion::Score {
-                instructions,
-                criteria,
-            } => prepare_score_passes(
-                &state.engine.tokenizer,
-                &raw_state_ids,
-                instructions.as_ref(),
-                criteria,
-                seq_limit,
-                state.on_overflow,
-            ),
-            ParsedQuestion::Box => unreachable!(),
-        };
-        let (meta, q_passes) = match prep {
-            Ok(p) => p,
-            Err(e) => return bad_request(e.to_string()),
-        };
-        let start = all_passes.len();
-        all_passes.extend(q_passes);
-        prepared.push((qid.clone(), meta, start, all_passes.len()));
-    }
-
-    let all_logits = match state.batcher.submit_many(all_passes, calibrate).await {
-        Ok(l) => l,
-        Err(e) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                serde_json::json!({ "detail": format!("Inference error: {e}") }),
-            );
-        }
-    };
-
-    let mut answers_map = Map::new();
+    let mut answers_by_qid: HashMap<String, Value> = HashMap::new();
     let mut total_input_tokens: usize = 0;
-    for (qid, meta, start, end) in prepared {
-        total_input_tokens += meta.input_tokens();
-        match format_systemone_answer(&meta, &all_logits[start..end], strict) {
-            Ok(ans) => {
-                answers_map.insert(qid, ans);
+
+    // 1. Non-box questions grouped by effective (img_keys, aud_keys) so media encodes ONCE per group
+    if !other_qids.is_empty() {
+        let mut grouped: IndexMap<(Vec<String>, Vec<String>), Vec<String>> = IndexMap::new();
+        for qid in &other_qids {
+            let mut eff_imgs = Vec::new();
+            let mut seen_i = HashSet::new();
+            for k in shared_img_keys
+                .iter()
+                .chain(q_ref_imgs.get(qid).into_iter().flatten())
+            {
+                if seen_i.insert(k.clone()) {
+                    eff_imgs.push(k.clone());
+                }
             }
+            let mut eff_auds = Vec::new();
+            let mut seen_a = HashSet::new();
+            for k in shared_aud_keys
+                .iter()
+                .chain(q_ref_auds.get(qid).into_iter().flatten())
+            {
+                if seen_a.insert(k.clone()) {
+                    eff_auds.push(k.clone());
+                }
+            }
+            grouped
+                .entry((eff_imgs, eff_auds))
+                .or_default()
+                .push(qid.clone());
+        }
+
+        let mut all_passes: Vec<SequencePass> = Vec::new();
+        let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize)> =
+            Vec::with_capacity(other_qids.len());
+
+        for ((eff_img_keys, eff_aud_keys), group_qids) in grouped {
+            let mut group_imgs: Vec<Vec<u8>> = eff_img_keys
+                .iter()
+                .filter_map(|k| extracted.named_images.get(k).cloned())
+                .collect();
+            group_imgs.extend(extracted.extra_images.iter().cloned());
+
+            let mut group_auds: Vec<DecodedAudio> = eff_aud_keys
+                .iter()
+                .filter_map(|k| extracted.named_audios.get(k).cloned())
+                .collect();
+            group_auds.extend(extracted.extra_audios.iter().cloned());
+
+            let media_ctx = match preprocess_and_encode_media(
+                &state,
+                group_imgs,
+                group_auds,
+                high_res,
+                max_patches,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(resp) => return resp,
+            };
+
+            let tok_attn = state.engine.vision_fusion_tok_attn;
+            for qid in group_qids {
+                let q = &validated.questions[&qid];
+                let prep = match q {
+                    ParsedQuestion::Noul {
+                        instructions,
+                        criteria_true,
+                        criteria_false,
+                    } => {
+                        let ci = instructions
+                            .as_ref()
+                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        let ct = criteria_true
+                            .as_ref()
+                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        let cf = criteria_false
+                            .as_ref()
+                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        prepare_noul_passes_with_media(
+                            &state.engine.tokenizer,
+                            &raw_state_ids,
+                            ci.as_ref(),
+                            ct.as_ref(),
+                            cf.as_ref(),
+                            seq_limit,
+                            state.on_overflow,
+                            media_ctx.clone(),
+                            tok_attn,
+                        )
+                    }
+                    ParsedQuestion::Choice {
+                        instructions,
+                        criteria,
+                    } => {
+                        let ci = instructions
+                            .as_ref()
+                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        let cleaned_crit: IndexMap<String, Option<Value>> = criteria
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.clone(),
+                                    v.as_ref()
+                                        .map(|val| replace_asset_placeholders(val, &replacements)),
+                                )
+                            })
+                            .collect();
+                        prepare_choice_passes_with_media(
+                            &state.engine.tokenizer,
+                            &raw_state_ids,
+                            ci.as_ref(),
+                            &cleaned_crit,
+                            orders,
+                            seq_limit,
+                            state.on_overflow,
+                            media_ctx.clone(),
+                            tok_attn,
+                        )
+                    }
+                    ParsedQuestion::Score {
+                        instructions,
+                        criteria,
+                    } => {
+                        let ci = instructions
+                            .as_ref()
+                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        let cleaned_crit: Vec<Value> = criteria
+                            .iter()
+                            .map(|v| replace_asset_placeholders(v, &replacements))
+                            .collect();
+                        prepare_score_passes_with_media(
+                            &state.engine.tokenizer,
+                            &raw_state_ids,
+                            ci.as_ref(),
+                            &cleaned_crit,
+                            seq_limit,
+                            state.on_overflow,
+                            media_ctx.clone(),
+                            tok_attn,
+                        )
+                    }
+                    ParsedQuestion::Box { .. } => unreachable!(),
+                };
+                let (meta, q_passes) = match prep {
+                    Ok(p) => p,
+                    Err(e) => return bad_request(e.to_string()),
+                };
+                let start = all_passes.len();
+                all_passes.extend(q_passes);
+                prepared.push((qid, meta, start, all_passes.len()));
+            }
+        }
+
+        let all_logits = match state.batcher.submit_many(all_passes, calibrate).await {
+            Ok(l) => l,
             Err(e) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "detail": format!("Formatting error: {e}") }),
+                    serde_json::json!({ "detail": format!("Inference error: {e}") }),
                 );
             }
+        };
+
+        for (qid, meta, start, end) in prepared {
+            total_input_tokens += meta.input_tokens();
+            match format_systemone_answer(&meta, &all_logits[start..end], strict) {
+                Ok(ans) => {
+                    answers_by_qid.insert(qid, ans);
+                }
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": format!("Formatting error: {e}") }),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Box questions (default high_res=true unless caller passed high_res or max_patches)
+    if !box_qids.is_empty() {
+        let box_high_res = validated
+            .high_res_override
+            .unwrap_or(max_patches.is_none());
+        let patch_size = state.engine.vision_patch_size();
+        let patch_cap = state.engine.resolve_max_patches(box_high_res, max_patches);
+
+        for qid in box_qids {
+            let raw_instr = match &validated.questions[&qid] {
+                ParsedQuestion::Box { instructions } => {
+                    instructions.clone().unwrap_or_else(|| Value::String(String::new()))
+                }
+                _ => unreachable!(),
+            };
+
+            let target_bytes: Vec<u8> = if !extracted.named_images.is_empty() {
+                let mut target_key: Option<String> = None;
+                let direct_hits = find_referenced_asset_keys(&raw_instr, &img_keys);
+                if let Some(first) = direct_hits.first() {
+                    target_key = Some(first.clone());
+                } else {
+                    for b_ref in extract_backtick_paths(&raw_instr) {
+                        if let Some(hits) = state_path_to_img_keys.get(&b_ref) {
+                            if let Some(first) = hits.first() {
+                                target_key = Some(first.clone());
+                                break;
+                            }
+                        }
+                        if let Some(matches) = leaf_to_img_paths.get(&b_ref) {
+                            if matches.len() == 1 {
+                                if let Some(first) =
+                                    state_path_to_img_keys.get(&matches[0]).and_then(|v| v.first())
+                                {
+                                    target_key = Some(first.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let chosen_key = target_key
+                    .or_else(|| shared_img_keys.first().cloned())
+                    .or_else(|| img_keys.first().cloned())
+                    .unwrap();
+                extracted.named_images[&chosen_key].clone()
+            } else {
+                extracted.extra_images[0].clone()
+            };
+
+            let cleaned_instr = replace_asset_placeholders(&raw_instr, &replacements);
+            let pre_img = match tokio::task::spawn_blocking(move || {
+                preprocess_siglip2_naflex_image(&target_bytes, patch_size, patch_cap)
+            })
+            .await
+            {
+                Ok(Ok(img)) => img,
+                Ok(Err(e)) => return bad_request(format!("Invalid media payload: {e}")),
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": format!("Image preprocessing join error: {e}") }),
+                    )
+                }
+            };
+
+            let pred = match state
+                .batcher
+                .submit_box(cleaned_state.clone(), cleaned_instr, pre_img, true)
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": format!("Box inference error: {e}") }),
+                    )
+                }
+            };
+            total_input_tokens += pred.input_tokens;
+            answers_by_qid.insert(qid, format_box_answer(&pred, strict));
+        }
+    }
+
+    let mut answers_map = Map::new();
+    for qid in validated.questions.keys() {
+        if let Some(ans) = answers_by_qid.remove(qid) {
+            answers_map.insert(qid.clone(), ans);
         }
     }
 
@@ -815,20 +1286,20 @@ async fn handle_keyed_eval(
     .into_response()
 }
 
-async fn v1_systemone(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_keyed_eval(state, headers, body, true).await
+async fn v1_systemone(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (headers, parsed_json, files) = match parse_json_or_multipart(&state, req, true).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    handle_keyed_eval_parsed(state, headers, parsed_json, files, true).await
 }
 
-async fn v1_predict(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    handle_keyed_eval(state, headers, body, false).await
+async fn v1_predict(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (headers, parsed_json, files) = match parse_json_or_multipart(&state, req, false).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    handle_keyed_eval_parsed(state, headers, parsed_json, files, false).await
 }
 
 fn normalize_legacy_kind(raw: Option<&str>) -> Option<String> {
@@ -901,6 +1372,7 @@ fn options_value_to_map(val: &Value) -> Result<IndexMap<String, Option<Value>>, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_legacy_item(
     state: &AppState,
     raw_state_ids: &[u32],
@@ -909,9 +1381,11 @@ fn prepare_legacy_item(
     default_orders: usize,
     default_max_seq_len: usize,
     default_overflow: OverflowPolicy,
+    media: Option<Arc<MediaContext>>,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>), String> {
+    let tok_attn = state.engine.vision_fusion_tok_attn;
     if let Value::String(s) = spec {
-        return prepare_noul_passes(
+        return prepare_noul_passes_with_media(
             &state.engine.tokenizer,
             raw_state_ids,
             Some(&Value::String(s.clone())),
@@ -919,6 +1393,8 @@ fn prepare_legacy_item(
             None,
             default_max_seq_len,
             default_overflow,
+            media,
+            tok_attn,
         )
         .map_err(|e| e.to_string());
     }
@@ -969,7 +1445,7 @@ fn prepare_legacy_item(
                 ),
                 None => (None, None),
             };
-            prepare_noul_passes(
+            prepare_noul_passes_with_media(
                 &state.engine.tokenizer,
                 raw_state_ids,
                 q_val,
@@ -977,6 +1453,8 @@ fn prepare_legacy_item(
                 c_false,
                 max_seq_len,
                 overflow,
+                media,
+                tok_attn,
             )
             .map_err(|e| e.to_string())
         }
@@ -985,7 +1463,7 @@ fn prepare_legacy_item(
                 return Err("`options` (or `criteria`) is required when kind='choice'.".to_string());
             };
             let opt_map = options_value_to_map(opts)?;
-            prepare_choice_passes(
+            prepare_choice_passes_with_media(
                 &state.engine.tokenizer,
                 raw_state_ids,
                 q_val,
@@ -993,6 +1471,8 @@ fn prepare_legacy_item(
                 orders,
                 max_seq_len,
                 overflow,
+                media,
+                tok_attn,
             )
             .map_err(|e| e.to_string())
         }
@@ -1001,13 +1481,15 @@ fn prepare_legacy_item(
                 return Err("`levels` (or `criteria`) is required when kind='score'.".to_string());
             };
             match src {
-                Value::Array(arr) => prepare_score_passes(
+                Value::Array(arr) => prepare_score_passes_with_media(
                     &state.engine.tokenizer,
                     raw_state_ids,
                     q_val,
                     arr,
                     max_seq_len,
                     overflow,
+                    media,
+                    tok_attn,
                 )
                 .map_err(|e| e.to_string()),
                 Value::Object(map) => {
@@ -1015,13 +1497,15 @@ fn prepare_legacy_item(
                     for (k, v) in map {
                         imap.insert(k.clone(), if v.is_null() { None } else { Some(v.clone()) });
                     }
-                    prepare_score_passes_from_map(
+                    prepare_score_passes_from_map_with_media(
                         &state.engine.tokenizer,
                         raw_state_ids,
                         q_val,
                         &imap,
                         max_seq_len,
                         overflow,
+                        media,
+                        tok_attn,
                     )
                     .map_err(|e| e.to_string())
                 }
@@ -1081,6 +1565,15 @@ async fn handle_legacy_eval(
         .get("calibrate")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let high_res = payload
+        .get("high_res")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let max_patches = payload
+        .get("max_patches")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let empty_files: HashMap<String, Vec<u8>> = HashMap::new();
 
     // 1. Heterogeneous batch: {"requests": [...]} or {"inputs": [{...}, ...]}
     let is_list_inputs = matches!(&raw_inputs, Some(Value::Array(arr)) if arr.iter().all(|x| x.is_object()));
@@ -1098,6 +1591,34 @@ async fn handle_legacy_eval(
             let Some(item_obj) = item.as_object() else {
                 return bad_request("Each entry in `requests` must be a JSON object.");
             };
+            let item_assets = match extract_assets_from_payload(
+                item_obj,
+                state.engine.capabilities,
+                &empty_files,
+            ) {
+                Ok(a) => a,
+                Err(e) => return bad_request(e.to_string()),
+            };
+            let mut imgs: Vec<Vec<u8>> = item_assets.named_images.into_values().collect();
+            imgs.extend(item_assets.extra_images);
+            let mut auds: Vec<DecodedAudio> = item_assets.named_audios.into_values().collect();
+            auds.extend(item_assets.extra_audios);
+            let item_hr = item_obj
+                .get("high_res")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(high_res);
+            let item_mp = item_obj
+                .get("max_patches")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .or(max_patches);
+            let media_ctx = match preprocess_and_encode_media(&state, imgs, auds, item_hr, item_mp)
+                .await
+            {
+                Ok(m) => m,
+                Err(resp) => return resp,
+            };
+
             let req_state = item_obj.get("state").cloned().unwrap_or(Value::Null);
             let req_parse = item_obj
                 .get("parse_json_state")
@@ -1115,6 +1636,7 @@ async fn handle_legacy_eval(
                 orders,
                 max_seq_len,
                 overflow,
+                media_ctx,
             ) {
                 Ok(p) => p,
                 Err(msg) => return bad_request(msg),
@@ -1140,16 +1662,37 @@ async fn handle_legacy_eval(
     // 2. Shared-state multi-question batch: dict (keyed) or list
     if let Some(q_val) = payload.get("questions") {
         if q_val.is_object() {
-            let unwrapped_bytes = match serde_json::to_vec(&Value::Object(payload)) {
-                Ok(b) => Bytes::from(b),
-                Err(e) => return bad_request(e.to_string()),
-            };
-            return handle_keyed_eval(state, headers, unwrapped_bytes, false).await;
+            return handle_keyed_eval_parsed(
+                state,
+                headers,
+                Value::Object(payload),
+                empty_files,
+                false,
+            )
+            .await;
         }
         if let Value::Array(q_list) = q_val {
             if q_list.is_empty() {
                 return Json(Value::Array(Vec::new())).into_response();
             }
+            let assets = match extract_assets_from_payload(
+                &payload,
+                state.engine.capabilities,
+                &empty_files,
+            ) {
+                Ok(a) => a,
+                Err(e) => return bad_request(e.to_string()),
+            };
+            let mut imgs: Vec<Vec<u8>> = assets.named_images.into_values().collect();
+            imgs.extend(assets.extra_images);
+            let mut auds: Vec<DecodedAudio> = assets.named_audios.into_values().collect();
+            auds.extend(assets.extra_audios);
+            let media_ctx =
+                match preprocess_and_encode_media(&state, imgs, auds, high_res, max_patches).await {
+                    Ok(m) => m,
+                    Err(resp) => return resp,
+                };
+
             let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
             let state_ids = match state.engine.tokenizer.encode_state(&req_state, parse_json_state) {
                 Ok(ids) => ids,
@@ -1166,6 +1709,7 @@ async fn handle_legacy_eval(
                     orders,
                     max_seq_len,
                     overflow,
+                    media_ctx.clone(),
                 ) {
                     Ok(p) => p,
                     Err(msg) => return bad_request(msg),
@@ -1190,12 +1734,85 @@ async fn handle_legacy_eval(
         return bad_request("`questions` must be a dict `{qid: spec}` or a list of question strings/objects.");
     }
 
-    // 3. Single decision: choose / verify (noul) / score
+    // 3. Single decision: choose / verify (noul) / score / box
     if payload.get("question").is_none() && payload.get("instructions").is_none() {
         return bad_request(
             "Invalid payload: provide `question` (single decision), `questions` (ask_many / predict), or `requests` (decide_batch).",
         );
     }
+    let assets =
+        match extract_assets_from_payload(&payload, state.engine.capabilities, &empty_files) {
+            Ok(a) => a,
+            Err(e) => return bad_request(e.to_string()),
+        };
+    let mut imgs: Vec<Vec<u8>> = assets.named_images.into_values().collect();
+    imgs.extend(assets.extra_images);
+    let mut auds: Vec<DecodedAudio> = assets.named_audios.into_values().collect();
+    auds.extend(assets.extra_audios);
+
+    let single_kind = normalize_legacy_kind(
+        payload
+            .get("kind")
+            .or_else(|| payload.get("type"))
+            .and_then(|v| v.as_str())
+            .or(default_kind),
+    );
+    if single_kind.as_deref() == Some("box") {
+        if !state.engine.capabilities.box_head {
+            return bad_request(
+                "Box questions require a vision-language model with a box head and are not supported by this model.",
+            );
+        }
+        let Some(first_img) = imgs.into_iter().next() else {
+            return bad_request("Box questions require at least one image asset.");
+        };
+        let box_hr = payload
+            .get("high_res")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(max_patches.is_none());
+        let p_sz = state.engine.vision_patch_size();
+        let p_cap = state.engine.resolve_max_patches(box_hr, max_patches);
+        let pre_img = match tokio::task::spawn_blocking(move || {
+            preprocess_siglip2_naflex_image(&first_img, p_sz, p_cap)
+        })
+        .await
+        {
+            Ok(Ok(im)) => im,
+            Ok(Err(e)) => return bad_request(format!("Invalid media payload: {e}")),
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"detail": e.to_string()}),
+                )
+            }
+        };
+        let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
+        let q_val = payload
+            .get("question")
+            .or_else(|| payload.get("instructions"))
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        let pred = match state
+            .batcher
+            .submit_box(req_state, q_val, pre_img, parse_json_state)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({"detail": e.to_string()}),
+                )
+            }
+        };
+        return Json(format_box_answer(&pred, false)).into_response();
+    }
+
+    let media_ctx =
+        match preprocess_and_encode_media(&state, imgs, auds, high_res, max_patches).await {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        };
     let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
     let state_ids = match state.engine.tokenizer.encode_state(&req_state, parse_json_state) {
         Ok(ids) => ids,
@@ -1210,6 +1827,7 @@ async fn handle_legacy_eval(
         orders,
         max_seq_len,
         overflow,
+        media_ctx,
     ) {
         Ok(p) => p,
         Err(msg) => return bad_request(msg),
@@ -1240,6 +1858,54 @@ async fn v1_score(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     handle_legacy_eval(state, headers, body, Some("score")).await
 }
 
+async fn zstd_decompress_middleware(req: Request, next: Next) -> Response {
+    let is_zstd = req
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let low = s.trim().to_ascii_lowercase();
+            low == "zstd" || low == "x-zstd"
+        })
+        .unwrap_or(false);
+
+    if !is_zstd {
+        return next.run(req).await;
+    }
+
+    let (mut parts, body) = req.into_parts();
+    let compressed = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "detail": "Compressed request body exceeds 50 MiB limit." }),
+            );
+        }
+    };
+
+    let inflated = match inflate_zstd_limited(&compressed, MAX_BODY_BYTES) {
+        Ok(v) => v,
+        Err(ZstdError::TooLarge) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "detail": "Decompressed zstd request body exceeds 50 MiB limit." }),
+            );
+        }
+        Err(ZstdError::InvalidStream) => {
+            return bad_request("Invalid zstd-compressed request body.");
+        }
+    };
+
+    parts.headers.remove(header::CONTENT_ENCODING);
+    if let Ok(len_val) = HeaderValue::from_str(&inflated.len().to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+
+    let new_req = Request::from_parts(parts, Body::from(inflated));
+    next.run(new_req).await
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -1254,6 +1920,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/ask_many", post(root_predict))
         .route("/v1/decide_batch", post(root_predict))
         .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(zstd_decompress_middleware))
 }
 
 #[cfg(test)]
@@ -1779,5 +2447,570 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{body}");
         assert_eq!(body.as_array().unwrap().len(), 2);
+    }
+
+    fn make_synthetic_omni_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+
+        // Tiny full Herb-Omni architecture:
+        // UltraBERT: H=32, 4L, 4h, inter=48, vocab=64
+        // SigLIP2: H=32, 2L, 4h, inter=64, patch_size=4, num_patches=16 (4x4 grid)
+        // Dasheng: H=32, 2L, 4h, n_mels=64, patch=(64,4), target_len=16 (grid_t=4)
+        // VisionFusion: d_model=16, 4h, n_basis=8, tok_attn=true
+        // AudioFusion: d_model=16, 4h, n_basis=8, 1L
+        // BoxHead: hidden_dim=16, 8h (GroupNorm(8,16) & GroupNorm(8,8))
+        let vocab = 64usize;
+        let h = 32usize;
+        let inter = 48usize;
+        let bb_layers = 4usize;
+        let width = 16usize;
+        let sab_ffn = 32usize;
+
+        let vis_h = 32usize;
+        let vis_inter = 64usize;
+        let vis_layers = 2usize;
+        let patch_sz = 4usize;
+        let pdim = 3 * patch_sz * patch_sz; // 48
+        let vis_num_patches = 16usize;
+
+        let aud_h = 32usize;
+        let aud_layers = 2usize;
+        let n_mels = 64usize;
+        let aud_target_len = 16usize;
+        let aud_grid_t = aud_target_len / 4; // 4
+
+        let vf_d = 16usize;
+        let af_d = 16usize;
+        let n_basis = 8usize;
+        let box_d = 16usize;
+
+        std::fs::write(
+            p.join("config.json"),
+            serde_json::json!({
+                "model_type": "herb_multimodal",
+                "has_audio": true,
+                "has_vision_fusion": true,
+                "has_audio_fusion": true,
+                "has_box_head": true,
+                "vision_max_num_patches": 16,
+                "vision_pixel_shuffle_factor": 2,
+                "vision_projector_hidden_size": 32,
+                "vision_global_prefix": false,
+                "vision_fusion_dim": vf_d,
+                "vision_fusion_heads": 4,
+                "vision_fusion_basis": n_basis,
+                "vision_fusion_pyr80": true,
+                "vision_fusion_tok_attn": true,
+                "audio_pool_stride": 4,
+                "audio_projector_hidden_size": 32,
+                "audio_fusion_dim": af_d,
+                "audio_fusion_heads": 4,
+                "audio_fusion_basis": n_basis,
+                "audio_fusion_layers": 1,
+                "box_head_dim": box_d,
+                "text_config": {
+                    "vocab_size": vocab,
+                    "hidden_size": h,
+                    "intermediate_size": inter,
+                    "num_hidden_layers": bb_layers,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "head_dim": 8,
+                    "rms_norm_eps": 1e-6,
+                    "attention_windows": [4, 4, null, 4],
+                    "rope_theta": [10000.0, 10000.0, 2560000.0, 10000.0],
+                    "bos_token_id": 0,
+                    "pad_token_id": 0
+                },
+                "vision_config": {
+                    "hidden_size": vis_h,
+                    "intermediate_size": vis_inter,
+                    "num_hidden_layers": vis_layers,
+                    "num_attention_heads": 4,
+                    "num_channels": 3,
+                    "patch_size": patch_sz,
+                    "num_patches": vis_num_patches,
+                    "layer_norm_eps": 1e-6,
+                    "hidden_act": "gelu_pytorch_tanh"
+                },
+                "audio_config": {
+                    "depth": aud_layers,
+                    "embed_dim": aud_h,
+                    "n_mels": n_mels,
+                    "num_heads": 4,
+                    "patch_size": [n_mels, 4],
+                    "patch_stride": [n_mels, 4],
+                    "target_length": aud_target_len,
+                    "mlp_ratio": 2.0
+                },
+                "head_config": {
+                    "kind": "hybrid_sab",
+                    "hidden_size": h,
+                    "num_layers": bb_layers,
+                    "width": width,
+                    "sab_heads": 4,
+                    "sab_ffn": sab_ffn,
+                    "scalar_mix_stride": 2,
+                    "use_scalar_mix": true,
+                    "per_type_scalar_mix": true
+                },
+                "decision_config": {
+                    "backbone_id": "ericlewis/herb-150m",
+                    "max_seq_len": 256,
+                    "max_position_window": 512,
+                    "cal_a": [0.0, 0.0, 0.0],
+                    "cal_b": [0.0, 0.0, 0.0]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            p.join("tokenizer_config.json"),
+            serde_json::json!({
+                "bos_token": "<|bos|>",
+                "pad_token": "<|bos|>",
+                "sep_token": "<|sep|>"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut vocab_map = serde_json::Map::new();
+        vocab_map.insert("<|bos|>".into(), Value::from(0));
+        vocab_map.insert("<|sep|>".into(), Value::from(1));
+        vocab_map.insert("<|unk|>".into(), Value::from(2));
+        for i in 3..vocab {
+            vocab_map.insert(format!("tok{i}"), Value::from(i));
+        }
+        std::fs::write(
+            p.join("tokenizer.json"),
+            serde_json::json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [
+                    {"id": 0, "content": "<|bos|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 1, "content": "<|sep|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                    {"id": 2, "content": "<|unk|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+                ],
+                "normalizer": null,
+                "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null,
+                "decoder": null,
+                "model": { "type": "WordLevel", "vocab": vocab_map, "unk_token": "<|unk|>" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut bufs: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
+        let fill = |n: usize, seed: f32| -> Vec<u8> {
+            let v: Vec<f32> = (0..n).map(|i| (((i as f32 + seed) * 0.17).sin()) * 0.05).collect();
+            bytes_of_f32(&v)
+        };
+        let ones = |n: usize| -> Vec<u8> { bytes_of_f32(&vec![1.0f32; n]) };
+        let zeros = |n: usize| -> Vec<u8> { bytes_of_f32(&vec![0.0f32; n]) };
+        let add_lin = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, k: &str, out_d: usize, in_d: usize, seed: f32| {
+            m.insert(format!("{k}.weight"), (vec![out_d, in_d], fill(out_d * in_d, seed)));
+            m.insert(format!("{k}.bias"), (vec![out_d], zeros(out_d)));
+        };
+        let add_ln = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, k: &str, d: usize| {
+            m.insert(format!("{k}.weight"), (vec![d], ones(d)));
+            m.insert(format!("{k}.bias"), (vec![d], zeros(d)));
+        };
+
+        // 1. backbone.*
+        bufs.insert("backbone.embed_tokens.weight".into(), (vec![vocab, h], fill(vocab * h, 1.0)));
+        bufs.insert("backbone.norm.weight".into(), (vec![h], ones(h)));
+        for i in 0..bb_layers {
+            let s = (i + 1) as f32;
+            bufs.insert(format!("backbone.layers.{i}.input_layernorm.weight"), (vec![h], ones(h)));
+            bufs.insert(format!("backbone.layers.{i}.post_attention_layernorm.weight"), (vec![h], ones(h)));
+            for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                bufs.insert(format!("backbone.layers.{i}.self_attn.{proj}.weight"), (vec![h, h], fill(h * h, s)));
+            }
+            bufs.insert(format!("backbone.layers.{i}.mlp.gate_proj.weight"), (vec![inter, h], fill(inter * h, s + 2.0)));
+            bufs.insert(format!("backbone.layers.{i}.mlp.up_proj.weight"), (vec![inter, h], fill(inter * h, s + 3.0)));
+            bufs.insert(format!("backbone.layers.{i}.mlp.down_proj.weight"), (vec![h, inter], fill(h * inter, s + 4.0)));
+        }
+
+        // 2. head.*
+        bufs.insert("head.scalar_mix.layer_logits".into(), (vec![3, 2], zeros(6)));
+        bufs.insert("head.scalar_mix.gamma".into(), (vec![3], ones(3)));
+        for i in 0..2 {
+            bufs.insert(format!("head.scalar_mix.norms.{i}.weight"), (vec![h], ones(h)));
+        }
+        bufs.insert("head.span_pool.q_query".into(), (vec![h], fill(h, 5.0)));
+        bufs.insert("head.span_pool.o_query".into(), (vec![h], fill(h, 6.0)));
+        bufs.insert("head.q_proj.weight".into(), (vec![width, h], fill(width * h, 7.0)));
+        bufs.insert("head.o_proj.weight".into(), (vec![width, h], fill(width * h, 8.0)));
+        add_lin(&mut bufs, "head.rank_mlp.0", width / 2, 2, 9.0);
+        add_lin(&mut bufs, "head.rank_mlp.2", width, width / 2, 10.0);
+        bufs.insert("head.rank_gate".into(), (vec![], bytes_of_f32(&[0.25])));
+        bufs.insert("head.sab.norm1.weight".into(), (vec![width], ones(width)));
+        bufs.insert("head.sab.norm2.weight".into(), (vec![width], ones(width)));
+        bufs.insert("head.sab.qkv.weight".into(), (vec![3 * width, width], fill(3 * width * width, 11.0)));
+        bufs.insert("head.sab.out_proj.weight".into(), (vec![width, width], fill(width * width, 12.0)));
+        bufs.insert("head.sab.ffn_in.weight".into(), (vec![sab_ffn, width], fill(sab_ffn * width, 13.0)));
+        bufs.insert("head.sab.ffn_out.weight".into(), (vec![width, sab_ffn], fill(width * sab_ffn, 14.0)));
+        bufs.insert("head.lin_norm.weight".into(), (vec![width], ones(width)));
+        bufs.insert("head.lin_readout.weight".into(), (vec![1, width], fill(width, 15.0)));
+        bufs.insert("head.log_scale".into(), (vec![3], bytes_of_f32(&[2.4, 2.4, 2.4])));
+        bufs.insert("head.card_slope".into(), (vec![3], zeros(3)));
+        bufs.insert("head.lin_gate".into(), (vec![3], bytes_of_f32(&[0.25, 0.25, 0.25])));
+
+        // 3. vision_encoder.* & vision_projector.* & img_start/end_embed
+        add_lin(&mut bufs, "vision_encoder.embeddings.patch_embedding", vis_h, pdim, 20.0);
+        bufs.insert("vision_encoder.embeddings.position_embedding.weight".into(), (vec![vis_num_patches, vis_h], fill(vis_num_patches * vis_h, 21.0)));
+        for i in 0..vis_layers {
+            let pref = format!("vision_encoder.encoder.layers.{i}");
+            add_ln(&mut bufs, &format!("{pref}.layer_norm1"), vis_h);
+            add_ln(&mut bufs, &format!("{pref}.layer_norm2"), vis_h);
+            for p_name in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                add_lin(&mut bufs, &format!("{pref}.self_attn.{p_name}"), vis_h, vis_h, 22.0 + i as f32);
+            }
+            add_lin(&mut bufs, &format!("{pref}.mlp.fc1"), vis_inter, vis_h, 23.0 + i as f32);
+            add_lin(&mut bufs, &format!("{pref}.mlp.fc2"), vis_h, vis_inter, 24.0 + i as f32);
+        }
+        add_ln(&mut bufs, "vision_encoder.post_layernorm", vis_h);
+        add_ln(&mut bufs, "vision_projector.norm", vis_h * 4);
+        add_lin(&mut bufs, "vision_projector.fc1", 32, vis_h * 4, 25.0);
+        add_lin(&mut bufs, "vision_projector.fc2", h, 32, 26.0);
+        bufs.insert("vision_projector.out_scale".into(), (vec![], bytes_of_f32(&[0.05])));
+        bufs.insert("img_start_embed".into(), (vec![1, 1, h], fill(h, 27.0)));
+        bufs.insert("img_end_embed".into(), (vec![1, 1, h], fill(h, 28.0)));
+
+        // 4. vision_fusion.*
+        add_lin(&mut bufs, "vision_fusion.Wq_o", vf_d, h, 30.0);
+        add_lin(&mut bufs, "vision_fusion.Wk_o", vf_d, vis_h, 31.0);
+        add_lin(&mut bufs, "vision_fusion.Wv_o", vf_d, vis_h, 32.0);
+        add_ln(&mut bufs, "vision_fusion.Wq_q.0", h);
+        add_lin(&mut bufs, "vision_fusion.Wq_q.1", vf_d, h, 33.0);
+        add_lin(&mut bufs, "vision_fusion.Wk_q", vf_d, vis_h, 34.0);
+        add_lin(&mut bufs, "vision_fusion.Wv_q", vf_d, vis_h, 35.0);
+        bufs.insert("vision_fusion.img_idx_k.weight".into(), (vec![8, vf_d], fill(8 * vf_d, 36.0)));
+        add_lin(&mut bufs, "vision_fusion.Wout.0", 512, vf_d * 2 + h, 37.0);
+        add_lin(&mut bufs, "vision_fusion.Wout.2", n_basis, 512, 38.0);
+        add_ln(&mut bufs, "vision_fusion.q_router.0", h);
+        add_lin(&mut bufs, "vision_fusion.q_router.1", vf_d, h, 39.0);
+        add_lin(&mut bufs, "vision_fusion.q_router.3", n_basis, vf_d, 40.0);
+        bufs.insert("vision_fusion.qt_embed.weight".into(), (vec![3, n_basis], fill(3 * n_basis, 41.0)));
+        add_lin(&mut bufs, "vision_fusion.o_tok_gate", 1, vf_d + h, 42.0);
+        add_lin(&mut bufs, "vision_fusion.q_tok_gate", 1, vf_d + h, 43.0);
+        add_lin(&mut bufs, "vision_fusion.q_tok_match.0", vf_d, vf_d + h, 44.0);
+        add_lin(&mut bufs, "vision_fusion.q_tok_match.2", vf_d, vf_d, 45.0);
+
+        // 5. audio_encoder.* & audio_projector.* & aud_start/end_embed
+        bufs.insert("audio_encoder.init_bn.1.weight".into(), (vec![n_mels], ones(n_mels)));
+        bufs.insert("audio_encoder.init_bn.1.bias".into(), (vec![n_mels], zeros(n_mels)));
+        bufs.insert("audio_encoder.init_bn.1.running_mean".into(), (vec![n_mels], zeros(n_mels)));
+        bufs.insert("audio_encoder.init_bn.1.running_var".into(), (vec![n_mels], ones(n_mels)));
+        bufs.insert("audio_encoder.patch_embed.proj.weight".into(), (vec![aud_h, 1, n_mels, 4], fill(aud_h * n_mels * 4, 50.0)));
+        bufs.insert("audio_encoder.patch_embed.proj.bias".into(), (vec![aud_h], zeros(aud_h)));
+        bufs.insert("audio_encoder.time_pos_embed".into(), (vec![1, aud_h, 1, aud_grid_t], fill(aud_h * aud_grid_t, 51.0)));
+        bufs.insert("audio_encoder.freq_pos_embed".into(), (vec![1, aud_h, 1, 1], fill(aud_h, 52.0)));
+        for i in 0..aud_layers {
+            let pref = format!("audio_encoder.blocks.{i}");
+            add_ln(&mut bufs, &format!("{pref}.norm1"), aud_h);
+            add_ln(&mut bufs, &format!("{pref}.norm2"), aud_h);
+            add_lin(&mut bufs, &format!("{pref}.attn.qkv"), 3 * aud_h, aud_h, 53.0 + i as f32);
+            add_lin(&mut bufs, &format!("{pref}.attn.proj"), aud_h, aud_h, 54.0 + i as f32);
+            add_lin(&mut bufs, &format!("{pref}.mlp.fc1"), aud_h * 2, aud_h, 55.0 + i as f32);
+            add_lin(&mut bufs, &format!("{pref}.mlp.fc2"), aud_h, aud_h * 2, 56.0 + i as f32);
+        }
+        add_ln(&mut bufs, "audio_encoder.norm", aud_h);
+        add_ln(&mut bufs, "audio_projector.norm", aud_h);
+        add_lin(&mut bufs, "audio_projector.fc1", 32, aud_h, 57.0);
+        add_lin(&mut bufs, "audio_projector.fc2", h, 32, 58.0);
+        bufs.insert("audio_projector.out_scale".into(), (vec![], bytes_of_f32(&[0.05])));
+        bufs.insert("aud_start_embed".into(), (vec![1, 1, h], fill(h, 59.0)));
+        bufs.insert("aud_end_embed".into(), (vec![1, 1, h], fill(h, 60.0)));
+
+        // 6. audio_fusion.*
+        add_ln(&mut bufs, "audio_fusion.aud_ln", aud_h);
+        add_lin(&mut bufs, "audio_fusion.aud_in", af_d, aud_h, 61.0);
+        add_ln(&mut bufs, "audio_fusion.blocks.0.ln1", af_d);
+        add_lin(&mut bufs, "audio_fusion.blocks.0.qkv", 3 * af_d, af_d, 62.0);
+        add_lin(&mut bufs, "audio_fusion.blocks.0.proj", af_d, af_d, 63.0);
+        add_ln(&mut bufs, "audio_fusion.blocks.0.ln2", af_d);
+        add_lin(&mut bufs, "audio_fusion.blocks.0.ffn.0", af_d * 2, af_d, 64.0);
+        add_lin(&mut bufs, "audio_fusion.blocks.0.ffn.2", af_d, af_d * 2, 65.0);
+        add_ln(&mut bufs, "audio_fusion.aud_out_ln", af_d);
+        add_lin(&mut bufs, "audio_fusion.Wq_o_raw", af_d, h, 66.0);
+        add_ln(&mut bufs, "audio_fusion.Wq_o_ctx.0", h);
+        add_lin(&mut bufs, "audio_fusion.Wq_o_ctx.1", af_d, h, 67.0);
+        add_lin(&mut bufs, "audio_fusion.Wk_o", af_d, af_d, 68.0);
+        add_lin(&mut bufs, "audio_fusion.Wv_o", af_d, af_d, 69.0);
+        add_lin(&mut bufs, "audio_fusion.o_tok_gate", 1, af_d + h, 70.0);
+        add_ln(&mut bufs, "audio_fusion.Wq_q.0", h);
+        add_lin(&mut bufs, "audio_fusion.Wq_q.1", af_d, h, 71.0);
+        add_lin(&mut bufs, "audio_fusion.Wk_q", af_d, af_d, 72.0);
+        add_lin(&mut bufs, "audio_fusion.Wv_q", af_d, af_d, 73.0);
+        add_lin(&mut bufs, "audio_fusion.q_tok_gate", 1, af_d + h, 74.0);
+        add_lin(&mut bufs, "audio_fusion.av_vis_k", af_d, vis_h, 75.0);
+        add_lin(&mut bufs, "audio_fusion.av_vis_v", af_d, vis_h, 76.0);
+        add_lin(&mut bufs, "audio_fusion.av_a2v_q", af_d, af_d, 77.0);
+        add_lin(&mut bufs, "audio_fusion.av_o_proj", af_d, af_d * 2, 78.0);
+        bufs.insert("audio_fusion.av_gate".into(), (vec![], bytes_of_f32(&[0.25])));
+        add_lin(&mut bufs, "audio_fusion.Wout.0", 512, af_d * 4 + h, 79.0);
+        add_lin(&mut bufs, "audio_fusion.Wout.2", n_basis, 512, 80.0);
+        add_ln(&mut bufs, "audio_fusion.q_router.0", h);
+        add_lin(&mut bufs, "audio_fusion.q_router.1", af_d, h, 81.0);
+        add_lin(&mut bufs, "audio_fusion.q_router.3", n_basis, af_d, 82.0);
+        bufs.insert("audio_fusion.qt_embed.weight".into(), (vec![3, n_basis], fill(3 * n_basis, 83.0)));
+
+        // 7. box_head.*
+        add_ln(&mut bufs, "box_head.vis_proj.0", vis_h);
+        add_lin(&mut bufs, "box_head.vis_proj.1", box_d, vis_h, 90.0);
+        bufs.insert("box_head.vis_raw_proj.weight".into(), (vec![box_d, vis_h], fill(box_d * vis_h, 91.0)));
+        add_lin(&mut bufs, "box_head.mag_proj", box_d, 1, 92.0);
+        add_ln(&mut bufs, "box_head.ctx_proj.0", h);
+        add_lin(&mut bufs, "box_head.ctx_proj.1", box_d, h, 93.0);
+        add_ln(&mut bufs, "box_head.q_proj.0", h);
+        add_lin(&mut bufs, "box_head.q_proj.1", box_d, h, 94.0);
+        add_ln(&mut bufs, "box_head.q_raw_proj.0", h);
+        add_lin(&mut bufs, "box_head.q_raw_proj.1", box_d, h, 95.0);
+        add_lin(&mut bufs, "box_head.coord_proj.0", box_d, 4, 96.0);
+        add_lin(&mut bufs, "box_head.coord_proj.2", box_d, box_d, 97.0);
+        add_lin(&mut bufs, "box_head.align_v", box_d, box_d, 98.0);
+        add_lin(&mut bufs, "box_head.align_q", box_d, box_d, 99.0);
+        bufs.insert("box_head.align_bias".into(), (vec![], bytes_of_f32(&[-2.0])));
+        for (attn_k, norm_k, ffn_k, sd) in [
+            ("box_head.xattn1", "box_head.xnorm1", "box_head.xffn1", 100.0),
+            ("box_head.v_sattn", "box_head.v_snorm", "box_head.v_sffn", 105.0),
+            ("box_head.xattn2", "box_head.xnorm2", "box_head.xffn2", 110.0),
+        ] {
+            bufs.insert(format!("{attn_k}.in_proj_weight"), (vec![3 * box_d, box_d], fill(3 * box_d * box_d, sd)));
+            bufs.insert(format!("{attn_k}.in_proj_bias"), (vec![3 * box_d], zeros(3 * box_d)));
+            add_lin(&mut bufs, &format!("{attn_k}.out_proj"), box_d, box_d, sd + 1.0);
+            add_ln(&mut bufs, norm_k, box_d);
+            add_ln(&mut bufs, &format!("{ffn_k}.0"), box_d);
+            add_lin(&mut bufs, &format!("{ffn_k}.1"), box_d * 2, box_d, sd + 2.0);
+            add_lin(&mut bufs, &format!("{ffn_k}.3"), box_d, box_d * 2, sd + 3.0);
+        }
+        add_lin(&mut bufs, "box_head.q_film", box_d * 2, box_d, 115.0);
+        for (ck, sd) in [("box_head.conv1", 116.0), ("box_head.conv2", 120.0)] {
+            bufs.insert(format!("{ck}.dw.weight"), (vec![box_d, 1, 3, 3], fill(box_d * 9, sd)));
+            bufs.insert(format!("{ck}.dw.bias"), (vec![box_d], zeros(box_d)));
+            add_ln(&mut bufs, &format!("{ck}.gn"), box_d);
+            bufs.insert(format!("{ck}.pw1.weight"), (vec![box_d * 2, box_d, 1, 1], fill(box_d * box_d * 2, sd + 1.0)));
+            bufs.insert(format!("{ck}.pw1.bias"), (vec![box_d * 2], zeros(box_d * 2)));
+            bufs.insert(format!("{ck}.pw2.weight"), (vec![box_d, box_d * 2, 1, 1], fill(box_d * box_d * 2, sd + 2.0)));
+            bufs.insert(format!("{ck}.pw2.bias"), (vec![box_d], zeros(box_d)));
+        }
+        bufs.insert("box_head.mask_head.0.weight".into(), (vec![box_d / 2, box_d + 1, 3, 3], fill((box_d / 2) * (box_d + 1) * 9, 125.0)));
+        bufs.insert("box_head.mask_head.0.bias".into(), (vec![box_d / 2], zeros(box_d / 2)));
+        add_ln(&mut bufs, "box_head.mask_head.1", box_d / 2);
+        bufs.insert("box_head.mask_head.3.weight".into(), (vec![1, box_d / 2, 1, 1], fill(box_d / 2, 126.0)));
+        bufs.insert("box_head.mask_head.3.bias".into(), (vec![1], zeros(1)));
+        let edge_in = box_d * 3 + 2;
+        for (ek, sd) in [("box_head.y_head", 130.0), ("box_head.x_head", 135.0)] {
+            add_ln(&mut bufs, &format!("{ek}.0"), edge_in);
+            add_lin(&mut bufs, &format!("{ek}.1"), box_d, edge_in, sd);
+            add_lin(&mut bufs, &format!("{ek}.3"), 4, box_d, sd + 1.0);
+        }
+        let conf_in = box_d * 2 + 10;
+        add_ln(&mut bufs, "box_head.conf_head.0", conf_in);
+        add_lin(&mut bufs, "box_head.conf_head.1", box_d, conf_in, 140.0);
+        add_lin(&mut bufs, "box_head.conf_head.3", 1, box_d, 141.0);
+
+        let views: HashMap<&str, TensorView<'_>> = bufs
+            .iter()
+            .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(&views, None, &p.join("model.safetensors")).unwrap();
+        dir
+    }
+
+    fn make_tiny_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+        let mut img = image::RgbImage::new(16, 16);
+        for p in img.pixels_mut() {
+            *p = image::Rgb([r, g, b]);
+        }
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn make_tiny_wav() -> Vec<u8> {
+        let n_samples = 1600u32;
+        let data_bytes = n_samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&(16000u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..n_samples {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 16000.0).sin() * 14000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
+
+    #[tokio::test]
+    async fn test_omni_multimodal_zstd_multipart_av_and_box() {
+        use base64::Engine as _;
+
+        let dir = make_synthetic_omni_dir();
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+        });
+        let app = build_router(state);
+
+        // 1. /health reports full multimodal capabilities
+        let (st, h) = call_json(
+            &app,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h["model"], "herb-omni");
+        assert_eq!(h["capabilities"]["vision"], true);
+        assert_eq!(h["capabilities"]["audio"], true);
+        assert_eq!(h["capabilities"]["box"], true);
+
+        // 2. JSON + Content-Encoding: zstd with base64 PNG + WAV + Choice + Noul + Box
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(220, 40, 40));
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_wav());
+        let json_payload = serde_json::json!({
+            "model": "herb-omni",
+            "state": {"img": "image_0", "clip": "audio_0", "note": "tok3"},
+            "assets": {
+                "image_0": {"type": "image", "format": "png", "data_base64": png_b64},
+                "audio_0": {"type": "audio", "format": "wav", "data_base64": wav_b64}
+            },
+            "questions": {
+                "av_choice": {"type": "choice", "instructions": "tok4", "criteria": {"red": "tok5", "blue": "tok6"}},
+                "av_noul": {"type": "noul", "instructions": "tok7"},
+                "locate": {"type": "box", "instructions": "tok8 `img`"}
+            }
+        });
+        let compressed = zstd::stream::encode_all(
+            std::io::Cursor::new(json_payload.to_string().as_bytes()),
+            3,
+        )
+        .unwrap();
+        let (st, body) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("content-encoding", "zstd")
+                .header("TypeSafe-Danger-Zone-Images", "true")
+                .body(Body::from(compressed))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "unexpected zstd AV+Box response: {body}");
+        assert_eq!(body["model"], "herb-omni");
+        let ans = body["answers"].as_object().unwrap();
+        assert_eq!(ans["av_choice"]["type"], "choice");
+        assert_eq!(ans["av_noul"]["type"], "noul");
+        assert_eq!(ans["locate"]["type"], "box");
+        assert!(ans["locate"]["box"]["top"].is_f64());
+        assert!(ans["locate"]["box"]["bottom"].is_f64());
+        assert!(ans["locate"]["box"]["left"].is_f64());
+        assert!(ans["locate"]["box"]["right"].is_f64());
+        assert!(ans["locate"]["confidence"].is_f64());
+        // Strict OpenAPI 3.1.0 BoxAnswer has ONLY {type, box, confidence}
+        assert_eq!(ans["locate"].as_object().unwrap().len(), 3);
+
+        // 3. Multipart/form-data + Content-Encoding: zstd with 2 images & backtick routing
+        let boundary = "----TestForgeOmniBoundary";
+        let req_meta = serde_json::json!({
+            "model": "herb-omni-latest",
+            "state": {"before": "img_a", "after": "img_b"},
+            "assets": {
+                "img_a": {"type": "image", "format": "png", "part": "file_a"},
+                "img_b": {"type": "image", "format": "png", "part": "file_b"}
+            },
+            "questions": {
+                "diff": {"type": "noul", "instructions": "tok9"},
+                "box_after": {"type": "box", "instructions": "tok10 `after`"}
+            }
+        });
+        let mut mp_raw = Vec::new();
+        mp_raw.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{}\r\n", req_meta).as_bytes());
+        mp_raw.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file_a\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        mp_raw.extend_from_slice(&make_tiny_png(10, 200, 10));
+        mp_raw.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file_b\"; filename=\"b.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        mp_raw.extend_from_slice(&make_tiny_png(10, 10, 220));
+        mp_raw.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mp_zstd = zstd::stream::encode_all(std::io::Cursor::new(&mp_raw), 3).unwrap();
+        let (st, mp_res) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                .header("content-encoding", "zstd")
+                .body(Body::from(mp_zstd))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "unexpected multipart+zstd response: {mp_res}");
+        assert_eq!(mp_res["answers"]["diff"]["type"], "noul");
+        assert_eq!(mp_res["answers"]["box_after"]["type"], "box");
+
+        // 4. Corrupt zstd returns HTTP 400
+        let (st, err_body) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("content-encoding", "zstd")
+                .body(Body::from("not-valid-zstd"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {err_body}");
     }
 }

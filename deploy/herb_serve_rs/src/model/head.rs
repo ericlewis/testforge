@@ -223,6 +223,14 @@ pub struct HybridSetAttentionHead {
     pub device: Device,
 }
 
+pub struct HeadBatchOutputs {
+    pub logits_2d: Tensor, // [Q, max_k] F32
+    pub q_vecs: Tensor,    // [Q, H] F32
+    pub o_vecs: Tensor,    // [Q, max_k, H] F32
+    pub opt_mask: Tensor,  // [Q, max_k] F32 (1.0 valid, 0.0 padded)
+    pub k_list: Vec<usize>,
+}
+
 impl HybridSetAttentionHead {
     pub fn load(cfg: &JointHeadConfig, vb: VarBuilder, device: &Device) -> Result<Self> {
         if cfg.kind != "hybrid_sab" {
@@ -286,11 +294,26 @@ impl HybridSetAttentionHead {
         o_spans_list: &[Vec<(usize, usize)>],
         q_types: &[usize],
     ) -> Result<Vec<Vec<f32>>> {
-        let q_cnt = item_taps.len();
-        if q_cnt == 0 {
+        if item_taps.is_empty() {
             return Ok(Vec::new());
         }
+        let out_batch = self.score_tapped_batch_with_vecs(item_taps, q_spans, o_spans_list, q_types)?;
+        let logits_2d: Vec<Vec<f32>> = out_batch.logits_2d.to_vec2()?;
+        let mut out = Vec::with_capacity(out_batch.k_list.len());
+        for (b, row) in logits_2d.into_iter().enumerate() {
+            out.push(row[..out_batch.k_list[b]].to_vec());
+        }
+        Ok(out)
+    }
 
+    pub fn score_tapped_batch_with_vecs(
+        &self,
+        item_taps: &[(usize, Vec<Tensor>)],
+        q_spans: &[(usize, usize)],
+        o_spans_list: &[Vec<(usize, usize)>],
+        q_types: &[usize],
+    ) -> Result<HeadBatchOutputs> {
+        let q_cnt = item_taps.len();
         let mut q_vecs_list: Vec<Tensor> = Vec::with_capacity(q_cnt);
         let mut o_vecs_list: Vec<Tensor> = Vec::with_capacity(q_cnt);
         let mut k_list: Vec<usize> = Vec::with_capacity(q_cnt);
@@ -334,7 +357,7 @@ impl HybridSetAttentionHead {
             }
         }
         let o_vecs = Tensor::stack(&padded_o, 0)?; // [Q, max_k, H]
-        let opt_mask = Tensor::from_vec(opt_mask_vals.clone(), (q_cnt, max_k), &self.device)?;
+        let opt_mask = Tensor::from_vec(opt_mask_vals, (q_cnt, max_k), &self.device)?;
 
         let qf = self.q_proj.forward(&q_vecs)?; // [Q, W]
         let mut of = self.o_proj.forward(&o_vecs)?; // [Q, max_k, W]
@@ -394,13 +417,13 @@ impl HybridSetAttentionHead {
             .forward(&rms_norm_fp32(&o_tilde, &self.lin_norm, 1e-6)?)?
             .squeeze(D::Minus1)?; // [Q, max_k]
 
-        let logits = (cos_sim.broadcast_mul(&scale_t)? + lin_term.broadcast_mul(&gate_t)?)?;
-        let logits_2d: Vec<Vec<f32>> = logits.to_vec2()?;
-
-        let mut out = Vec::with_capacity(q_cnt);
-        for (b, row) in logits_2d.into_iter().enumerate() {
-            out.push(row[..k_list[b]].to_vec());
-        }
-        Ok(out)
+        let logits_2d = (cos_sim.broadcast_mul(&scale_t)? + lin_term.broadcast_mul(&gate_t)?)?;
+        Ok(HeadBatchOutputs {
+            logits_2d,
+            q_vecs,
+            o_vecs,
+            opt_mask,
+            k_list,
+        })
     }
 }

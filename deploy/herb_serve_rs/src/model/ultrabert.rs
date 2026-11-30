@@ -361,6 +361,8 @@ impl UltrabertBackbone {
     ) -> Result<Self> {
         let root_vb = if vb.contains_tensor("embed_tokens.weight") {
             vb
+        } else if vb.contains_tensor("backbone.embed_tokens.weight") {
+            vb.pp("backbone")
         } else if vb.contains_tensor("ultrabert.embed_tokens.weight") {
             vb.pp("ultrabert")
         } else {
@@ -403,8 +405,14 @@ impl UltrabertBackbone {
         })
     }
 
-    /// Runs the backbone for a micro-batch of `SequencePass` items and returns ONLY each item's
-    /// `[q_start..last_o_end]` sliced FP32 hidden states across `selected_indices`.
+    /// Look up raw `embed_tokens` for a 1D slice of token IDs (`[L, H]` in backbone dtype).
+    pub fn embed_ids(&self, ids: &[u32]) -> Result<Tensor> {
+        let t = Tensor::from_slice(ids, ids.len(), &self.device)?;
+        Ok(self.embed_tokens.forward(&t)?)
+    }
+
+    /// Runs the backbone for a micro-batch of `SequencePass` items (with optional media prefixes)
+    /// and returns ONLY each item's `[w_start..w_end]` sliced FP32 hidden states across `selected_indices`.
     /// This is mathematically identical to mixing the full sequence because `LayerScalarMix`
     /// is strictly token-wise and `AttentiveSpanPool` only reads tokens inside `q_span`/`o_spans`.
     pub fn forward_tapped_spans(
@@ -425,6 +433,203 @@ impl UltrabertBackbone {
         self.forward_batched_tapped_spans(passes, selected_indices, pad_id)
     }
 
+    /// Runs the backbone and returns each sequence's unpadded final RMSNormed `last_hidden_state` (`[seq_len, H]` FP32).
+    /// Used by `q_only` fusion passes and `SpatialBoxHead` grounding.
+    pub fn forward_last_hidden(
+        &self,
+        token_ids_batch: &[&[u32]],
+        prefixes: Option<&[Option<&Tensor>]>,
+        pad_id: u32,
+    ) -> Result<Vec<Tensor>> {
+        if token_ids_batch.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        #[cfg(feature = "flash-attn")]
+        if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
+            return self.forward_varlen_last_hidden(token_ids_batch, prefixes);
+        }
+
+        let b_sz = token_ids_batch.len();
+        let has_media = prefixes
+            .map(|ps| ps.iter().any(|p| p.is_some()))
+            .unwrap_or(false);
+        let mut valid_lens = Vec::with_capacity(b_sz);
+        let mut max_len = 1usize;
+        for (b, ids) in token_ids_batch.iter().enumerate() {
+            let m_len = prefixes
+                .and_then(|ps| ps.get(b).and_then(|opt| opt.as_ref()))
+                .map(|t| t.dim(0).unwrap_or(0))
+                .unwrap_or(0);
+            let total = m_len + ids.len();
+            valid_lens.push(total);
+            max_len = max_len.max(total);
+        }
+        if max_len > self.max_pos {
+            anyhow::bail!(
+                "Sequence length {max_len} exceeds precomputed RoPE cache max_pos={}",
+                self.max_pos
+            );
+        }
+        let has_padding = valid_lens.iter().any(|&l| l < max_len);
+
+        let mut hidden = if !has_media {
+            let mut flat_ids = Vec::with_capacity(b_sz * max_len);
+            for ids in token_ids_batch {
+                flat_ids.extend_from_slice(ids);
+                if ids.len() < max_len {
+                    flat_ids.resize(flat_ids.len() + (max_len - ids.len()), pad_id);
+                }
+            }
+            let input_ids = Tensor::from_vec(flat_ids, (b_sz, max_len), &self.device)?;
+            self.embed_tokens.forward(&input_ids)?
+        } else {
+            let pad_emb = self
+                .embed_tokens
+                .forward(&Tensor::from_vec(vec![pad_id], 1, &self.device)?)?; // [1, H]
+            let mut rows = Vec::with_capacity(b_sz);
+            for (b, ids) in token_ids_batch.iter().enumerate() {
+                let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+                if let Some(pref) = prefixes.and_then(|ps| ps.get(b).copied().flatten()) {
+                    if pref.dim(0)? > 0 {
+                        parts.push(pref.to_dtype(self.dtype)?);
+                    }
+                }
+                if !ids.is_empty() {
+                    parts.push(self.embed_ids(ids)?);
+                }
+                let rem = max_len.saturating_sub(valid_lens[b]);
+                if rem > 0 {
+                    parts.push(pad_emb.broadcast_as((rem, self.hidden_size))?.contiguous()?);
+                }
+                rows.push(Tensor::cat(&parts, 0)?);
+            }
+            Tensor::stack(&rows, 0)?
+        };
+
+        let global_mask =
+            build_additive_mask(&valid_lens, max_len, None, has_padding, &self.device)?;
+        let mut local_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
+        if max_len <= 512 {
+            for layer in &self.layers {
+                if let Some(w) = layer.local_window {
+                    if let std::collections::hash_map::Entry::Vacant(e) = local_masks.entry(w) {
+                        e.insert(build_additive_mask(
+                            &valid_lens,
+                            max_len,
+                            Some(w),
+                            has_padding,
+                            &self.device,
+                        )?);
+                    }
+                }
+            }
+        }
+
+        let mut rope_slices: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
+        for (&key, cache) in &self.rope_caches {
+            let cos = cache.cos.narrow(0, 0, max_len)?.contiguous()?;
+            let sin = cache.sin.narrow(0, 0, max_len)?.contiguous()?;
+            rope_slices.insert(key, (cos, sin));
+        }
+
+        for layer in &self.layers {
+            let (cos, sin) = &rope_slices[&layer.rope_key];
+            let l_mask = layer
+                .local_window
+                .and_then(|w| local_masks.get(&w).and_then(|opt| opt.as_ref()));
+            hidden = layer.forward_batched(
+                &hidden,
+                cos,
+                sin,
+                global_mask.as_ref(),
+                l_mask,
+                &valid_lens,
+                has_padding,
+            )?;
+        }
+
+        let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
+        let mut out = Vec::with_capacity(b_sz);
+        for (b, &vlen) in valid_lens.iter().enumerate() {
+            out.push(
+                last_hidden
+                    .i(b)?
+                    .narrow(0, 0, vlen)?
+                    .to_dtype(DType::F32)?,
+            );
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    fn forward_varlen_last_hidden(
+        &self,
+        token_ids_batch: &[&[u32]],
+        prefixes: Option<&[Option<&Tensor>]>,
+    ) -> Result<Vec<Tensor>> {
+        let b_sz = token_ids_batch.len();
+        let mut emb_parts: Vec<Tensor> = Vec::with_capacity(b_sz * 2);
+        let mut flat_pos: Vec<u32> = Vec::new();
+        let mut cu_seqlens_vec: Vec<u32> = Vec::with_capacity(b_sz + 1);
+        cu_seqlens_vec.push(0);
+        let mut max_seqlen = 0usize;
+        let mut total_tokens = 0usize;
+
+        for (b, ids) in token_ids_batch.iter().enumerate() {
+            let m_len = if let Some(pref) = prefixes.and_then(|ps| ps.get(b).copied().flatten()) {
+                let ml = pref.dim(0)?;
+                if ml > 0 {
+                    emb_parts.push(pref.to_dtype(self.dtype)?);
+                }
+                ml
+            } else {
+                0
+            };
+            if !ids.is_empty() {
+                emb_parts.push(self.embed_ids(ids)?);
+            }
+            let len = m_len + ids.len();
+            if len > self.max_pos {
+                anyhow::bail!(
+                    "Sequence length {len} exceeds precomputed RoPE cache max_pos={}",
+                    self.max_pos
+                );
+            }
+            max_seqlen = max_seqlen.max(len);
+            for pos in 0..len {
+                flat_pos.push(pos as u32);
+            }
+            total_tokens += len;
+            cu_seqlens_vec.push(total_tokens as u32);
+        }
+
+        let pos_ids = Tensor::from_vec(flat_pos, total_tokens, &self.device)?;
+        let cu_seqlens = Tensor::from_vec(cu_seqlens_vec.clone(), b_sz + 1, &self.device)?;
+        let mut hidden = Tensor::cat(&emb_parts, 0)?;
+
+        let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
+        for (&key, cache) in &self.rope_caches {
+            let cos_t = cache.cos.index_select(&pos_ids, 0)?.contiguous()?;
+            let sin_t = cache.sin.index_select(&pos_ids, 0)?.contiguous()?;
+            rope_tok.insert(key, (cos_t, sin_t));
+        }
+
+        for layer in &self.layers {
+            let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
+            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen)?;
+        }
+
+        let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
+        let mut out = Vec::with_capacity(b_sz);
+        for b in 0..b_sz {
+            let s = cu_seqlens_vec[b] as usize;
+            let e = cu_seqlens_vec[b + 1] as usize;
+            out.push(last_hidden.narrow(0, s, e - s)?.to_dtype(DType::F32)?);
+        }
+        Ok(out)
+    }
+
     fn forward_batched_tapped_spans(
         &self,
         passes: &[SequencePass],
@@ -432,9 +637,12 @@ impl UltrabertBackbone {
         pad_id: u32,
     ) -> Result<Vec<(usize, Vec<Tensor>)>> {
         let b_sz = passes.len();
+        let has_media = passes
+            .iter()
+            .any(|p| p.media.as_ref().and_then(|m| m.prefix.as_ref()).is_some());
         let max_len = passes
             .iter()
-            .map(|p| p.input_ids.len())
+            .map(|p| p.prefix_len() + p.input_ids.len())
             .max()
             .unwrap_or(1)
             .max(1);
@@ -445,23 +653,52 @@ impl UltrabertBackbone {
             );
         }
 
-        let mut flat_ids = Vec::with_capacity(b_sz * max_len);
         let mut valid_lens = Vec::with_capacity(b_sz);
         let mut has_padding = false;
-        for p in passes {
-            let ulen = p.unpadded_len.min(max_len);
-            if ulen < max_len {
-                has_padding = true;
+        let mut hidden = if !has_media {
+            let mut flat_ids = Vec::with_capacity(b_sz * max_len);
+            for p in passes {
+                let ulen = p.unpadded_len.min(max_len);
+                if ulen < max_len {
+                    has_padding = true;
+                }
+                valid_lens.push(ulen);
+                flat_ids.extend_from_slice(&p.input_ids);
+                if p.input_ids.len() < max_len {
+                    flat_ids.resize(flat_ids.len() + (max_len - p.input_ids.len()), pad_id);
+                }
             }
-            valid_lens.push(ulen);
-            flat_ids.extend_from_slice(&p.input_ids);
-            if p.input_ids.len() < max_len {
-                flat_ids.resize(flat_ids.len() + (max_len - p.input_ids.len()), pad_id);
+            let input_ids = Tensor::from_vec(flat_ids, (b_sz, max_len), &self.device)?;
+            self.embed_tokens.forward(&input_ids)?
+        } else {
+            let pad_emb = self
+                .embed_tokens
+                .forward(&Tensor::from_vec(vec![pad_id], 1, &self.device)?)?; // [1, H]
+            let mut rows = Vec::with_capacity(b_sz);
+            for p in passes {
+                let m_len = p.prefix_len();
+                let total_u = (m_len + p.unpadded_len).min(max_len);
+                if total_u < max_len {
+                    has_padding = true;
+                }
+                valid_lens.push(total_u);
+                let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+                if let Some(pref) = p.media.as_ref().and_then(|m| m.prefix.as_ref()) {
+                    if m_len > 0 {
+                        parts.push(pref.to_dtype(self.dtype)?);
+                    }
+                }
+                if !p.input_ids.is_empty() {
+                    parts.push(self.embed_ids(&p.input_ids)?);
+                }
+                let rem = max_len.saturating_sub(m_len + p.input_ids.len());
+                if rem > 0 {
+                    parts.push(pad_emb.broadcast_as((rem, self.hidden_size))?.contiguous()?);
+                }
+                rows.push(Tensor::cat(&parts, 0)?);
             }
-        }
-
-        let input_ids = Tensor::from_vec(flat_ids, (b_sz, max_len), &self.device)?;
-        let mut hidden = self.embed_tokens.forward(&input_ids)?;
+            Tensor::stack(&rows, 0)?
+        };
 
         let global_mask = build_additive_mask(&valid_lens, max_len, None, has_padding, &self.device)?;
         let mut local_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
@@ -542,34 +779,67 @@ impl UltrabertBackbone {
         selected_indices: &[usize],
     ) -> Result<Vec<(usize, Vec<Tensor>)>> {
         let b_sz = passes.len();
-        let mut flat_ids: Vec<u32> = Vec::new();
+        let has_media = passes
+            .iter()
+            .any(|p| p.media.as_ref().and_then(|m| m.prefix.as_ref()).is_some());
         let mut flat_pos: Vec<u32> = Vec::new();
         let mut cu_seqlens_vec: Vec<u32> = Vec::with_capacity(b_sz + 1);
         cu_seqlens_vec.push(0);
         let mut max_seqlen = 0usize;
 
-        for p in passes {
-            let len = p.unpadded_len;
-            if len > self.max_pos {
-                anyhow::bail!(
-                    "Sequence length {len} exceeds precomputed RoPE cache max_pos={}",
-                    self.max_pos
-                );
+        let mut hidden = if !has_media {
+            let mut flat_ids: Vec<u32> = Vec::new();
+            for p in passes {
+                let len = p.unpadded_len;
+                if len > self.max_pos {
+                    anyhow::bail!(
+                        "Sequence length {len} exceeds precomputed RoPE cache max_pos={}",
+                        self.max_pos
+                    );
+                }
+                max_seqlen = max_seqlen.max(len);
+                flat_ids.extend_from_slice(&p.input_ids[..len]);
+                for pos in 0..len {
+                    flat_pos.push(pos as u32);
+                }
+                cu_seqlens_vec.push(flat_ids.len() as u32);
             }
-            max_seqlen = max_seqlen.max(len);
-            flat_ids.extend_from_slice(&p.input_ids[..len]);
-            for pos in 0..len {
-                flat_pos.push(pos as u32);
+            let total_tokens = flat_ids.len();
+            let input_ids = Tensor::from_vec(flat_ids, total_tokens, &self.device)?;
+            self.embed_tokens.forward(&input_ids)?
+        } else {
+            let mut emb_parts: Vec<Tensor> = Vec::with_capacity(b_sz * 2);
+            let mut total_tokens = 0usize;
+            for p in passes {
+                let m_len = p.prefix_len();
+                let len = m_len + p.unpadded_len;
+                if len > self.max_pos {
+                    anyhow::bail!(
+                        "Sequence length {len} exceeds precomputed RoPE cache max_pos={}",
+                        self.max_pos
+                    );
+                }
+                max_seqlen = max_seqlen.max(len);
+                if let Some(pref) = p.media.as_ref().and_then(|m| m.prefix.as_ref()) {
+                    if m_len > 0 {
+                        emb_parts.push(pref.to_dtype(self.dtype)?);
+                    }
+                }
+                if p.unpadded_len > 0 {
+                    emb_parts.push(self.embed_ids(&p.input_ids[..p.unpadded_len])?);
+                }
+                for pos in 0..len {
+                    flat_pos.push(pos as u32);
+                }
+                total_tokens += len;
+                cu_seqlens_vec.push(total_tokens as u32);
             }
-            cu_seqlens_vec.push(flat_ids.len() as u32);
-        }
+            Tensor::cat(&emb_parts, 0)?
+        };
 
-        let total_tokens = flat_ids.len();
-        let input_ids = Tensor::from_vec(flat_ids, total_tokens, &self.device)?;
+        let total_tokens = flat_pos.len();
         let pos_ids = Tensor::from_vec(flat_pos, total_tokens, &self.device)?;
         let cu_seqlens = Tensor::from_vec(cu_seqlens_vec.clone(), b_sz + 1, &self.device)?;
-
-        let mut hidden = self.embed_tokens.forward(&input_ids)?;
 
         let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
         for (&key, cache) in &self.rope_caches {

@@ -1,0 +1,532 @@
+//! Pure-Rust media preprocessors matching `media_preprocessors.py` (SigLIP2-NaFlex + Dasheng HTK log-mel).
+
+use anyhow::{bail, Context, Result};
+use rustfft::{num_complex::Complex, FftPlanner};
+use std::f64::consts::PI;
+use std::io::Cursor;
+use std::sync::OnceLock;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+#[derive(Debug, Clone)]
+pub struct PreprocessedImage {
+    /// Patchified RGB pixels in `[hp * wp, patch_size * patch_size * 3]` row-major order, normalized to `[-1, 1]`.
+    pub patches: Vec<f32>,
+    pub hp: usize,
+    pub wp: usize,
+    pub orig_w: usize,
+    pub orig_h: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedAudio {
+    /// Mono 16 kHz float32 waveform.
+    pub samples_16k: Vec<f32>,
+}
+
+/// Exact match to `media_preprocessors.py:get_image_size_for_max_num_patches`.
+pub fn get_image_size_for_max_num_patches(
+    image_height: usize,
+    image_width: usize,
+    patch_size: usize,
+    max_num_patches: usize,
+) -> (usize, usize) {
+    let eps = 1e-5_f64;
+    let ps = patch_size.max(1) as f64;
+    let ih = image_height.max(1) as f64;
+    let iw = image_width.max(1) as f64;
+
+    let scaled = |scale: f64, size: f64| -> usize {
+        let s = ((size * scale) / ps).ceil() * ps;
+        (s as usize).max(patch_size)
+    };
+
+    let mut lo = eps / 10.0;
+    let mut hi = 100.0_f64;
+    while (hi - lo) >= eps {
+        let mid = 0.5 * (lo + hi);
+        let th = scaled(mid, ih);
+        let tw = scaled(mid, iw);
+        if (th / patch_size) * (tw / patch_size) <= max_num_patches {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (scaled(lo, ih), scaled(lo, iw))
+}
+
+fn compute_pil_bilinear_coeffs(src_size: usize, dst_size: usize) -> Vec<(usize, Vec<f64>)> {
+    let scale = (src_size as f64) / (dst_size as f64);
+    let filterscale = scale.max(1.0);
+    let support = filterscale;
+    let mut table = Vec::with_capacity(dst_size);
+
+    for out_idx in 0..dst_size {
+        let center = (out_idx as f64 + 0.5) * scale;
+        let xmin = ((center - support + 0.5).floor() as isize).max(0) as usize;
+        let xmax = ((center + support + 0.5).floor() as isize).min(src_size as isize) as usize;
+        let count = xmax.saturating_sub(xmin);
+        if count == 0 {
+            let clamped = (center.floor() as isize).clamp(0, (src_size - 1) as isize) as usize;
+            table.push((clamped, vec![1.0]));
+            continue;
+        }
+        let mut weights = Vec::with_capacity(count);
+        let mut sum = 0.0_f64;
+        for src_i in xmin..xmax {
+            let d = ((src_i as f64 + 0.5 - center) / filterscale).abs();
+            let w = (1.0 - d).max(0.0);
+            weights.push(w);
+            sum += w;
+        }
+        if sum > 0.0 {
+            for w in &mut weights {
+                *w /= sum;
+            }
+        } else {
+            weights.fill(1.0 / (count as f64));
+        }
+        table.push((xmin, weights));
+    }
+    table
+}
+
+/// Exact 2-pass separable antialiased triangle resize matching Pillow `Image.Resampling.BILINEAR`.
+pub fn resize_rgb_pil_bilinear(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return rgb.to_vec();
+    }
+
+    // Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3]
+    let h_coeffs = compute_pil_bilinear_coeffs(src_w, dst_w);
+    let mut tmp = vec![0u8; src_h * dst_w * 3];
+    for y in 0..src_h {
+        let src_row = y * src_w * 3;
+        let dst_row = y * dst_w * 3;
+        for (x, (xmin, weights)) in h_coeffs.iter().enumerate() {
+            let mut r = 0.0_f64;
+            let mut g = 0.0_f64;
+            let mut b = 0.0_f64;
+            for (k, &w) in weights.iter().enumerate() {
+                let off = src_row + (*xmin + k) * 3;
+                r += (rgb[off] as f64) * w;
+                g += (rgb[off + 1] as f64) * w;
+                b += (rgb[off + 2] as f64) * w;
+            }
+            let out_off = dst_row + x * 3;
+            tmp[out_off] = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
+            tmp[out_off + 1] = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
+            tmp[out_off + 2] = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    // Vertical pass: [src_h, dst_w, 3] -> [dst_h, dst_w, 3]
+    let v_coeffs = compute_pil_bilinear_coeffs(src_h, dst_h);
+    let mut out = vec![0u8; dst_h * dst_w * 3];
+    for (y, (ymin, weights)) in v_coeffs.iter().enumerate() {
+        let dst_row = y * dst_w * 3;
+        for x in 0..dst_w {
+            let mut r = 0.0_f64;
+            let mut g = 0.0_f64;
+            let mut b = 0.0_f64;
+            for (k, &w) in weights.iter().enumerate() {
+                let off = (*ymin + k) * dst_w * 3 + x * 3;
+                r += (tmp[off] as f64) * w;
+                g += (tmp[off + 1] as f64) * w;
+                b += (tmp[off + 2] as f64) * w;
+            }
+            let out_off = dst_row + x * 3;
+            out[out_off] = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
+            out[out_off + 1] = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
+            out[out_off + 2] = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+/// Decode an image (PNG/JPEG/WebP/GIF/BMP) and preprocess into SigLIP2-NaFlex normalized patches.
+pub fn preprocess_siglip2_naflex_image(
+    bytes: &[u8],
+    patch_size: usize,
+    max_num_patches: usize,
+) -> Result<PreprocessedImage> {
+    if bytes.is_empty() {
+        bail!("Empty image payload");
+    }
+    let dyn_img = image::load_from_memory(bytes).context("decoding image bytes")?;
+    let rgb = dyn_img.to_rgb8();
+    let orig_w = rgb.width() as usize;
+    let orig_h = rgb.height() as usize;
+    if orig_w == 0 || orig_h == 0 {
+        bail!("Image has zero dimensions ({orig_w}x{orig_h})");
+    }
+
+    let (th, tw) = get_image_size_for_max_num_patches(orig_h, orig_w, patch_size, max_num_patches);
+    let hp = th / patch_size;
+    let wp = tw / patch_size;
+    let resized = resize_rgb_pil_bilinear(rgb.as_raw(), orig_w, orig_h, tw, th);
+
+    // Patchify in [hp, wp, patch_size, patch_size, 3] order with (x / 255.0 - 0.5) / 0.5
+    let pdim = patch_size * patch_size * 3;
+    let mut patches = Vec::with_capacity(hp * wp * pdim);
+    for py in 0..hp {
+        for px in 0..wp {
+            for dy in 0..patch_size {
+                let y = py * patch_size + dy;
+                let row_off = y * tw * 3;
+                for dx in 0..patch_size {
+                    let x = px * patch_size + dx;
+                    let off = row_off + x * 3;
+                    for c in 0..3 {
+                        let v = ((resized[off + c] as f32) / 255.0 - 0.5) / 0.5;
+                        patches.push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PreprocessedImage {
+        patches,
+        hp,
+        wp,
+        orig_w,
+        orig_h,
+    })
+}
+
+/// Exact linear resampling to 16 kHz matching `media_preprocessors.py:load_waveform_16k` (`np.interp`).
+pub fn resample_to_16k(wav: &[f32], src_sr: u32) -> Vec<f32> {
+    if wav.is_empty() || src_sr == 16000 || src_sr == 0 {
+        return wav.to_vec();
+    }
+    let n_in = wav.len();
+    let n_out = (((n_in as f64) * 16000.0 / (src_sr as f64)).round() as usize).max(1);
+    if n_in == 1 {
+        return vec![wav[0]; n_out];
+    }
+    let inv_in = 1.0 / (n_in as f64);
+    let inv_out = 1.0 / (n_out as f64);
+    let max_xp = ((n_in - 1) as f64) * inv_in;
+    let mut out = Vec::with_capacity(n_out);
+    for j in 0..n_out {
+        let x = (j as f64) * inv_out;
+        if x <= 0.0 {
+            out.push(wav[0]);
+        } else if x >= max_xp {
+            out.push(wav[n_in - 1]);
+        } else {
+            let pos = x * (n_in as f64);
+            let idx = (pos.floor() as usize).min(n_in - 2);
+            let frac = (pos - (idx as f64)) as f32;
+            out.push(wav[idx] * (1.0 - frac) + wav[idx + 1] * frac);
+        }
+    }
+    out
+}
+
+/// Decode encoded audio bytes (WAV, FLAC, MP3, OGG/Vorbis, M4A/AAC, AIFF) to 16 kHz mono f32.
+pub fn decode_audio_bytes_to_16k_mono(bytes: &[u8], fallback_sr: u32) -> Result<DecodedAudio> {
+    if bytes.is_empty() {
+        bail!("Invalid or unsupported audio payload: empty audio bytes");
+    }
+
+    let cursor = Cursor::new(bytes.to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .context("probing audio container/format")?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .or_else(|| format.tracks().first())
+        .context("no audio tracks found in stream")?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let mut sample_rate = codec_params.sample_rate.unwrap_or(fallback_sr);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .context("initializing audio codec decoder")?;
+
+    let mut mono_samples: Vec<f32> = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => {
+                if !mono_samples.is_empty() {
+                    break;
+                }
+                return Err(err).context("reading audio packet");
+            }
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(err) => return Err(err).context("decoding audio packet"),
+        };
+
+        let spec = *decoded.spec();
+        if spec.rate > 0 {
+            sample_rate = spec.rate;
+        }
+        let n_ch = spec.channels.count().max(1);
+        let duration = decoded.capacity() as u64;
+
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(duration, spec));
+        if buf.capacity() < decoded.frames() * n_ch {
+            *buf = SampleBuffer::<f32>::new(duration, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+
+        let interleaved = buf.samples();
+        if n_ch == 1 {
+            mono_samples.extend_from_slice(interleaved);
+        } else {
+            let inv_ch = 1.0_f32 / (n_ch as f32);
+            for frame in interleaved.chunks_exact(n_ch) {
+                let sum: f32 = frame.iter().copied().sum();
+                mono_samples.push(sum * inv_ch);
+            }
+        }
+    }
+
+    if mono_samples.is_empty() {
+        bail!("Invalid or unsupported audio payload: decoded empty audio stream");
+    }
+
+    let samples_16k = resample_to_16k(&mono_samples, sample_rate);
+    Ok(DecodedAudio { samples_16k })
+}
+
+struct DashengMelConstants {
+    /// Periodic Hann window of length 512.
+    hann_512: [f32; 512],
+    /// HTK mel filterbank `[257][64]`.
+    mel_bank: Vec<[f32; 64]>,
+}
+
+fn dasheng_constants() -> &'static DashengMelConstants {
+    static CACHE: OnceLock<DashengMelConstants> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut hann_512 = [0.0_f32; 512];
+        for (n, slot) in hann_512.iter_mut().enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * PI * (n as f64) / 512.0).cos();
+            *slot = w as f32;
+        }
+
+        let hz_to_mel = |hz: f64| 2595.0 * (1.0 + hz / 700.0).log10();
+        let mel_to_hz = |mel: f64| 700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0);
+
+        let n_freqs = 257usize;
+        let n_mels = 64usize;
+        let sr = 16000.0_f64;
+        let f_min = 0.0_f64;
+        let f_max = 8000.0_f64;
+
+        let all_freqs: Vec<f64> = (0..n_freqs)
+            .map(|i| (sr / 2.0) * (i as f64) / ((n_freqs - 1) as f64))
+            .collect();
+        let m_min = hz_to_mel(f_min);
+        let m_max = hz_to_mel(f_max);
+        let f_pts: Vec<f64> = (0..(n_mels + 2))
+            .map(|i| {
+                let m = m_min + (m_max - m_min) * (i as f64) / ((n_mels + 1) as f64);
+                mel_to_hz(m)
+            })
+            .collect();
+        let f_diff: Vec<f64> = (0..(n_mels + 1)).map(|i| f_pts[i + 1] - f_pts[i]).collect();
+
+        let mut mel_bank = vec![[0.0_f32; 64]; n_freqs];
+        for (fi, &freq) in all_freqs.iter().enumerate() {
+            for m in 0..n_mels {
+                let slope_down = f_pts[m] - freq;
+                let slope_up = f_pts[m + 2] - freq;
+                let down = -slope_down / f_diff[m];
+                let up = slope_up / f_diff[m + 1];
+                mel_bank[fi][m] = down.min(up).max(0.0) as f32;
+            }
+        }
+
+        DashengMelConstants { hann_512, mel_bank }
+    })
+}
+
+/// Compute exact Dasheng 64-bin HTK power-dB log-mel spectrogram for a single 16 kHz mono clip.
+/// Returns `(mel_64_x_t_row_major, t_mel, actual_mel_frames)`.
+pub fn dasheng_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
+    const N_FFT: usize = 512;
+    const HOP: usize = 160;
+    const PAD: usize = N_FFT / 2; // 256
+    const TOP_DB: f32 = 120.0;
+
+    let consts = dasheng_constants();
+    let orig_len = wav_16k.len();
+    let actual_mel_frames = ((orig_len / HOP) + 1).max(4);
+    let eff_len = orig_len.max(N_FFT);
+
+    let mut base = vec![0.0_f32; eff_len];
+    if orig_len > 0 {
+        base[..orig_len].copy_from_slice(wav_16k);
+    }
+
+    // Center=True reflect padding matching torch.stft(..., center=True, pad_mode="reflect")
+    let mut padded = vec![0.0_f32; eff_len + 2 * PAD];
+    for i in 0..PAD {
+        padded[i] = base[PAD - i];
+    }
+    padded[PAD..(PAD + eff_len)].copy_from_slice(&base);
+    for i in 0..PAD {
+        padded[PAD + eff_len + i] = base[eff_len - 2 - i];
+    }
+
+    let t_mel = (padded.len() - N_FFT) / HOP + 1;
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(N_FFT);
+    let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); N_FFT];
+
+    // Output layout: [64, t_mel]
+    let mut mel_db = vec![0.0_f32; 64 * t_mel];
+    let mut max_db = f32::NEG_INFINITY;
+
+    for t in 0..t_mel {
+        let start = t * HOP;
+        for n in 0..N_FFT {
+            buf[n] = Complex::new(padded[start + n] * consts.hann_512[n], 0.0);
+        }
+        fft.process(&mut buf);
+
+        let mut mel_col = [0.0_f32; 64];
+        for (fi, cpx) in buf[..257].iter().enumerate() {
+            let pwr = cpx.re * cpx.re + cpx.im * cpx.im;
+            if pwr == 0.0 {
+                continue;
+            }
+            let row = &consts.mel_bank[fi];
+            for m in 0..64 {
+                mel_col[m] += pwr * row[m];
+            }
+        }
+
+        for m in 0..64 {
+            let db = 10.0 * mel_col[m].max(1e-10_f32).log10();
+            if db > max_db {
+                max_db = db;
+            }
+            mel_db[m * t_mel + t] = db;
+        }
+    }
+
+    let floor_db = max_db - TOP_DB;
+    for v in &mut mel_db {
+        if *v < floor_db {
+            *v = floor_db;
+        }
+    }
+
+    Ok((mel_db, t_mel, actual_mel_frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_naflex_sizing_matches_python() {
+        assert_eq!(get_image_size_for_max_num_patches(600, 800, 16, 256), (224, 288));
+        assert_eq!(get_image_size_for_max_num_patches(600, 800, 16, 512), (304, 416));
+        assert_eq!(get_image_size_for_max_num_patches(256, 256, 16, 256), (256, 256));
+        assert_eq!(get_image_size_for_max_num_patches(100, 1000, 16, 256), (80, 800));
+    }
+
+    #[test]
+    fn test_dasheng_mel_sine_wave_shape_and_peak() {
+        // 1 second 1000 Hz sine wave at 16 kHz
+        let sr = 16000usize;
+        let wav: Vec<f32> = (0..sr)
+            .map(|i| (2.0 * PI * 1000.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let (mel, t_mel, actual_frames) = dasheng_log_mel_single(&wav).unwrap();
+        assert_eq!(t_mel, 101);
+        assert_eq!(actual_frames, 101);
+        assert_eq!(mel.len(), 64 * 101);
+        // Peak mel bin at center frame should be around 1000 Hz (bin ~22 in 64-bin HTK 0..8kHz)
+        let mut best_m = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for m in 0..64 {
+            let v = mel[m * t_mel + 50];
+            if v > best_v {
+                best_v = v;
+                best_m = m;
+            }
+        }
+        assert!((18..=26).contains(&best_m), "unexpected 1kHz peak bin: {best_m}");
+    }
+
+    #[test]
+    fn test_wav_decode_roundtrip() {
+        // Minimal 16-bit PCM mono WAV header + 1600 samples at 16 kHz
+        let n_samples = 1600u32;
+        let data_bytes = n_samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16000u32.to_le_bytes()); // sr
+        wav.extend_from_slice(&(16000u32 * 2).to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..n_samples {
+            let s = ((2.0 * PI * 440.0 * (i as f64) / 16000.0).sin() * 16000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let dec = decode_audio_bytes_to_16k_mono(&wav, 16000).unwrap();
+        assert_eq!(dec.samples_16k.len(), 1600);
+        assert!(dec.samples_16k[10].abs() > 0.1);
+    }
+}

@@ -1,10 +1,14 @@
 use anyhow::{anyhow, Result};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::media::PreprocessedImage;
+use crate::model::box_head::BoxPrediction;
 use crate::model::HerbEngine;
-use crate::render::SequencePass;
+use crate::render::{MediaContext, SequencePass};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BatcherConfig {
@@ -31,15 +35,35 @@ struct BatchItem {
     reply: oneshot::Sender<Result<Vec<f32>>>,
 }
 
+struct MediaEncodeJob {
+    images: Vec<PreprocessedImage>,
+    audios: Vec<(Vec<f32>, usize, usize)>,
+    reply: oneshot::Sender<Result<Option<Arc<MediaContext>>>>,
+}
+
+struct BoxJob {
+    state: Value,
+    question: Value,
+    image: PreprocessedImage,
+    parse_json_state: bool,
+    reply: oneshot::Sender<Result<BoxPrediction>>,
+}
+
+enum WorkerMsg {
+    Score(BatchItem),
+    EncodeMedia(MediaEncodeJob),
+    Box(BoxJob),
+}
+
 #[derive(Clone)]
 pub struct DynamicBatcher {
-    tx: mpsc::Sender<BatchItem>,
+    tx: mpsc::Sender<WorkerMsg>,
 }
 
 impl DynamicBatcher {
     pub fn spawn(engine: Arc<HerbEngine>, cfg: BatcherConfig) -> Self {
         let cap = cfg.queue_capacity.max(64);
-        let (tx, rx) = mpsc::channel::<BatchItem>(cap);
+        let (tx, rx) = mpsc::channel::<WorkerMsg>(cap);
         let is_varlen = cfg!(feature = "flash-attn")
             && engine.device.is_cuda()
             && matches!(
@@ -55,6 +79,51 @@ impl DynamicBatcher {
         Self { tx }
     }
 
+    pub async fn encode_media(
+        &self,
+        images: Vec<PreprocessedImage>,
+        audios: Vec<(Vec<f32>, usize, usize)>,
+    ) -> Result<Option<Arc<MediaContext>>> {
+        if images.is_empty() && audios.is_empty() {
+            return Ok(None);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMsg::EncodeMedia(MediaEncodeJob {
+                images,
+                audios,
+                reply: reply_tx,
+            }))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("inference batcher dropped response channel"))?
+    }
+
+    pub async fn submit_box(
+        &self,
+        state: Value,
+        question: Value,
+        image: PreprocessedImage,
+        parse_json_state: bool,
+    ) -> Result<BoxPrediction> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMsg::Box(BoxJob {
+                state,
+                question,
+                image,
+                parse_json_state,
+                reply: reply_tx,
+            }))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("inference batcher dropped response channel"))?
+    }
+
     pub async fn submit_many(
         &self,
         passes: Vec<SequencePass>,
@@ -67,11 +136,11 @@ impl DynamicBatcher {
         for pass in passes {
             let (reply_tx, reply_rx) = oneshot::channel();
             self.tx
-                .send(BatchItem {
+                .send(WorkerMsg::Score(BatchItem {
                     pass,
                     calibrate,
                     reply: reply_tx,
-                })
+                }))
                 .await
                 .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
             receivers.push(reply_rx);
@@ -109,35 +178,54 @@ fn fits_token_budget(
 
 fn worker_loop(
     engine: Arc<HerbEngine>,
-    mut rx: mpsc::Receiver<BatchItem>,
+    mut rx: mpsc::Receiver<WorkerMsg>,
     cfg: BatcherConfig,
     is_varlen: bool,
 ) {
     let max_b = cfg.max_batch_size.max(1);
     let max_toks = cfg.max_batch_tokens.max(1);
     let wait_dur = Duration::from_micros(cfg.batch_wait_us);
-    let mut pending: Option<BatchItem> = None;
+    let mut pending: Option<WorkerMsg> = None;
 
     loop {
-        let first = match pending.take() {
-            Some(item) => item,
+        let first_msg = match pending.take() {
+            Some(msg) => msg,
             None => match rx.blocking_recv() {
-                Some(item) => item,
+                Some(msg) => msg,
                 None => break,
             },
         };
 
-        let first_len = first.pass.input_ids.len();
+        let first = match first_msg {
+            WorkerMsg::EncodeMedia(job) => {
+                let res = engine.encode_preprocessed_media(&job.images, &job.audios);
+                let _ = job.reply.send(res);
+                continue;
+            }
+            WorkerMsg::Box(job) => {
+                let res = engine.predict_box_preprocessed(
+                    &job.state,
+                    &job.question,
+                    &job.image,
+                    job.parse_json_state,
+                );
+                let _ = job.reply.send(res);
+                continue;
+            }
+            WorkerMsg::Score(item) => item,
+        };
+
+        let first_len = first.pass.total_len();
         let mut batch = Vec::with_capacity(max_b);
         batch.push(first);
         let mut cur_max_len = first_len;
         let mut cur_sum_len = first_len;
 
-        // First drain any immediately queued items without sleeping
+        // First drain any immediately queued Score items without sleeping
         while batch.len() < max_b {
             match rx.try_recv() {
-                Ok(item) => {
-                    let cand_len = item.pass.input_ids.len();
+                Ok(WorkerMsg::Score(item)) => {
+                    let cand_len = item.pass.total_len();
                     if fits_token_budget(
                         batch.len(),
                         cur_max_len,
@@ -150,9 +238,13 @@ fn worker_loop(
                         cur_sum_len += cand_len;
                         batch.push(item);
                     } else {
-                        pending = Some(item);
+                        pending = Some(WorkerMsg::Score(item));
                         break;
                     }
+                }
+                Ok(other) => {
+                    pending = Some(other);
+                    break;
                 }
                 Err(_) => break,
             }
@@ -163,8 +255,8 @@ fn worker_loop(
             let deadline = Instant::now() + wait_dur;
             while batch.len() < max_b && Instant::now() < deadline {
                 match rx.try_recv() {
-                    Ok(item) => {
-                        let cand_len = item.pass.input_ids.len();
+                    Ok(WorkerMsg::Score(item)) => {
+                        let cand_len = item.pass.total_len();
                         if fits_token_budget(
                             batch.len(),
                             cur_max_len,
@@ -177,9 +269,13 @@ fn worker_loop(
                             cur_sum_len += cand_len;
                             batch.push(item);
                         } else {
-                            pending = Some(item);
+                            pending = Some(WorkerMsg::Score(item));
                             break;
                         }
+                    }
+                    Ok(other) => {
+                        pending = Some(other);
+                        break;
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {
                         let rem = deadline.saturating_duration_since(Instant::now());
@@ -193,22 +289,20 @@ fn worker_loop(
             }
         }
 
-        // Group by `calibrate` flag (in practice almost always uniform `true`)
-        let mut cal_true = Vec::new();
-        let mut cal_false = Vec::new();
+        // Group by (calibrate, use_vision, use_audio) so homogeneous batches run in a single GPU pass
+        let mut groups: HashMap<(bool, bool, bool), Vec<BatchItem>> = HashMap::new();
         for item in batch {
-            if item.calibrate {
-                cal_true.push(item);
-            } else {
-                cal_false.push(item);
-            }
+            groups
+                .entry((item.calibrate, item.pass.use_vision(), item.pass.use_audio()))
+                .or_default()
+                .push(item);
         }
 
-        for (mut group, calibrate) in [(cal_true, true), (cal_false, false)] {
+        for ((calibrate, _, _), mut group) in groups {
             if group.is_empty() {
                 continue;
             }
-            group.sort_by_key(|it| it.pass.input_ids.len());
+            group.sort_by_key(|it| it.pass.total_len());
             let passes: Vec<SequencePass> = group.iter().map(|it| it.pass.clone()).collect();
             match engine.score_batch(&passes, calibrate) {
                 Ok(all_logits) => {

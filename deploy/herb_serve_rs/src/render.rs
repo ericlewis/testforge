@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
+use candle_core::Tensor;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 use crate::config::{TokenizerConfig, UltrabertConfig};
@@ -147,6 +149,14 @@ impl TokenizerAdapter {
         Ok(enc.get_ids().to_vec())
     }
 
+    pub fn encode_text_with_special(&self, text: &str) -> Result<Vec<u32>> {
+        let enc = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|e| anyhow::anyhow!("tokenization error: {e}"))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
     pub fn encode_state(&self, state: &Value, parse_json_state: bool) -> Result<Vec<u32>> {
         let parsed = parsed_state(state, parse_json_state);
         self.encode_text(&render_value(&parsed))
@@ -167,6 +177,49 @@ impl TokenizerAdapter {
         }
         Ok(out)
     }
+
+    /// Match `modeling_herb_mm.py:_tokenize_raw_options`: crisp option text without JSON key boilerplate.
+    pub fn encode_raw_option_pairs(
+        &self,
+        pairs: &[(String, Option<Value>)],
+        max_o_tok: usize,
+    ) -> Result<Vec<Vec<u32>>> {
+        let mut out = Vec::with_capacity(pairs.len());
+        for (opt_id, desc) in pairs {
+            let raw_txt = match desc {
+                Some(d) if !d.is_null() => {
+                    let rendered = render_value(d);
+                    let trimmed = rendered.trim();
+                    if trimmed.is_empty() {
+                        opt_id.clone()
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
+                _ => opt_id.clone(),
+            };
+            let mut ids = self.encode_text(&raw_txt)?;
+            ids.truncate(max_o_tok);
+            if ids.is_empty() {
+                let mut fb = self.encode_text(opt_id)?;
+                fb.truncate(16);
+                ids = if fb.is_empty() { vec![1] } else { fb };
+            }
+            out.push(ids);
+        }
+        Ok(out)
+    }
+}
+
+/// Shared encoded multimodal prefix + raw encoder grids/sequences attached to one or more `SequencePass`es.
+#[derive(Debug, Clone)]
+pub struct MediaContext {
+    pub prefix: Option<Tensor>,
+    pub prefix_len: usize,
+    pub vis_grids: Option<Vec<(Tensor, usize, usize)>>,
+    pub aud_seq: Option<Tensor>,
+    pub use_vision: bool,
+    pub use_audio: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -178,21 +231,52 @@ pub struct SequencePass {
     pub unpadded_len: usize,
     pub truncated: bool,
     pub dropped_state_tokens: usize,
+    pub media: Option<Arc<MediaContext>>,
+    pub raw_q_ids: Option<Vec<u32>>,
+    pub raw_o_ids: Option<Vec<Vec<u32>>>,
 }
 
 impl SequencePass {
-    /// Returns the minimal `[start, end)` token range covering `q_span` and all `o_spans`.
+    pub fn prefix_len(&self) -> usize {
+        self.media.as_ref().map(|m| m.prefix_len).unwrap_or(0)
+    }
+
+    pub fn total_len(&self) -> usize {
+        self.prefix_len() + self.unpadded_len
+    }
+
+    pub fn use_vision(&self) -> bool {
+        self.media.as_ref().map(|m| m.use_vision).unwrap_or(false)
+    }
+
+    pub fn use_audio(&self) -> bool {
+        self.media.as_ref().map(|m| m.use_audio).unwrap_or(false)
+    }
+
+    pub fn shifted_q_span(&self) -> (usize, usize) {
+        let m = self.prefix_len();
+        (self.q_span.0 + m, self.q_span.1 + m)
+    }
+
+    pub fn shifted_o_spans(&self) -> Vec<(usize, usize)> {
+        let m = self.prefix_len();
+        self.o_spans.iter().map(|&(s, e)| (s + m, e + m)).collect()
+    }
+
+    /// Returns the minimal `[start, end)` token range (in prefix-shifted coordinates) covering `q_span` and all `o_spans`.
     pub fn qo_window(&self) -> (usize, usize) {
-        let mut start = self.q_span.0;
-        let mut end = self.q_span.1;
+        let m = self.prefix_len();
+        let mut start = self.q_span.0 + m;
+        let mut end = self.q_span.1 + m;
         for &(s, e) in &self.o_spans {
-            start = start.min(s);
-            end = end.max(e);
+            start = start.min(s + m);
+            end = end.max(e + m);
         }
         (start, end)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_sequence(
     raw_state_ids: &[u32],
     q_ids: &[u32],
@@ -203,23 +287,53 @@ pub fn assemble_sequence(
     max_seq_len: usize,
     on_overflow: OverflowPolicy,
 ) -> Result<SequencePass> {
+    assemble_sequence_with_media(
+        raw_state_ids,
+        q_ids,
+        o_ids,
+        q_type_id,
+        bos_id,
+        sep_id,
+        max_seq_len,
+        on_overflow,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_sequence_with_media(
+    raw_state_ids: &[u32],
+    q_ids: &[u32],
+    o_ids: &[Vec<u32>],
+    q_type_id: usize,
+    bos_id: Option<u32>,
+    sep_id: Option<u32>,
+    max_seq_len: usize,
+    on_overflow: OverflowPolicy,
+    media: Option<Arc<MediaContext>>,
+    raw_q_ids: Option<Vec<u32>>,
+    raw_o_ids: Option<Vec<Vec<u32>>>,
+) -> Result<SequencePass> {
+    let media_prefix_len = media.as_ref().map(|m| m.prefix_len).unwrap_or(0);
     let bos_len = usize::from(bos_id.is_some());
     let sep_len = usize::from(sep_id.is_some());
     let qo_len = sep_len + q_ids.len() + o_ids.iter().map(|oi| sep_len + oi.len()).sum::<usize>();
-    if bos_len + qo_len > max_seq_len {
+    if media_prefix_len + bos_len + qo_len > max_seq_len {
         bail!(
-            "Question + options ({} tokens) exceed max_seq_len={max_seq_len}.",
+            "Media prefix ({media_prefix_len}) + question/options ({}) exceed max_seq_len={max_seq_len}.",
             bos_len + qo_len
         );
     }
-    let room = max_seq_len - bos_len - qo_len;
+    let room = max_seq_len - media_prefix_len - bos_len - qo_len;
     let n_state = raw_state_ids.len();
     let truncated = n_state > room;
     let dropped_state_tokens = n_state.saturating_sub(room);
     if truncated && on_overflow == OverflowPolicy::Error {
         bail!(
             "Input ({} tokens) exceeds max_seq_len={max_seq_len} with on_overflow='error'.",
-            bos_len + n_state + qo_len
+            media_prefix_len + bos_len + n_state + qo_len
         );
     }
     let trimmed_state = if truncated {
@@ -261,6 +375,9 @@ pub fn assemble_sequence(
         unpadded_len,
         truncated,
         dropped_state_tokens,
+        media,
+        raw_q_ids,
+        raw_o_ids,
     })
 }
 
@@ -314,6 +431,7 @@ impl PreparedQuestionMeta {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_noul_passes(
     tok: &TokenizerAdapter,
     raw_state_ids: &[u32],
@@ -322,6 +440,31 @@ pub fn prepare_noul_passes(
     criteria_false: Option<&Value>,
     max_seq_len: usize,
     on_overflow: OverflowPolicy,
+) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
+    prepare_noul_passes_with_media(
+        tok,
+        raw_state_ids,
+        instructions,
+        criteria_true,
+        criteria_false,
+        max_seq_len,
+        on_overflow,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_noul_passes_with_media(
+    tok: &TokenizerAdapter,
+    raw_state_ids: &[u32],
+    instructions: Option<&Value>,
+    criteria_true: Option<&Value>,
+    criteria_false: Option<&Value>,
+    max_seq_len: usize,
+    on_overflow: OverflowPolicy,
+    media: Option<Arc<MediaContext>>,
+    vision_tok_attn: bool,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
     let q_text = instructions.map(render_value).unwrap_or_default();
     let q_ids = tok.encode_text(&q_text)?;
@@ -340,7 +483,31 @@ pub fn prepare_noul_passes(
         ("false".to_string(), Some(f_val)),
     ];
     let o_ids = tok.encode_option_pairs(&pairs)?;
-    let pass = assemble_sequence(
+
+    let need_raw = media
+        .as_ref()
+        .map(|m| m.vis_grids.is_some() || m.aud_seq.is_some())
+        .unwrap_or(false);
+    let has_aud = media.as_ref().map(|m| m.aud_seq.is_some()).unwrap_or(false);
+    let raw_q_ids = if need_raw {
+        let max_q = if vision_tok_attn || has_aud { 160 } else { 48 };
+        let mut ids = tok.encode_text_with_special(&q_text)?;
+        ids.truncate(max_q);
+        if ids.is_empty() {
+            ids.push(1);
+        }
+        Some(ids)
+    } else {
+        None
+    };
+    let raw_o_ids = if need_raw {
+        let max_o = if vision_tok_attn { 96 } else { 32 };
+        Some(tok.encode_raw_option_pairs(&pairs, max_o)?)
+    } else {
+        None
+    };
+
+    let pass = assemble_sequence_with_media(
         raw_state_ids,
         &q_ids,
         &o_ids,
@@ -349,15 +516,19 @@ pub fn prepare_noul_passes(
         tok.sep_id,
         max_seq_len,
         on_overflow,
+        media,
+        raw_q_ids,
+        raw_o_ids,
     )?;
     let meta = PreparedQuestionMeta::Noul {
-        input_tokens: pass.unpadded_len,
+        input_tokens: pass.total_len(),
         truncated: pass.truncated,
         dropped_state_tokens: pass.dropped_state_tokens,
     };
     Ok((meta, vec![pass]))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_choice_passes(
     tok: &TokenizerAdapter,
     raw_state_ids: &[u32],
@@ -366,6 +537,31 @@ pub fn prepare_choice_passes(
     orders: usize,
     max_seq_len: usize,
     on_overflow: OverflowPolicy,
+) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
+    prepare_choice_passes_with_media(
+        tok,
+        raw_state_ids,
+        instructions,
+        criteria,
+        orders,
+        max_seq_len,
+        on_overflow,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_choice_passes_with_media(
+    tok: &TokenizerAdapter,
+    raw_state_ids: &[u32],
+    instructions: Option<&Value>,
+    criteria: &IndexMap<String, Option<Value>>,
+    orders: usize,
+    max_seq_len: usize,
+    on_overflow: OverflowPolicy,
+    media: Option<Arc<MediaContext>>,
+    vision_tok_attn: bool,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
     if criteria.is_empty() {
         bail!("choice criteria must be non-empty");
@@ -381,6 +577,29 @@ pub fn prepare_choice_passes(
     let q_ids = tok.encode_text(&q_text)?;
     let base_o_ids = tok.encode_option_pairs(&sorted_pairs)?;
 
+    let need_raw = media
+        .as_ref()
+        .map(|m| m.vis_grids.is_some() || m.aud_seq.is_some())
+        .unwrap_or(false);
+    let has_aud = media.as_ref().map(|m| m.aud_seq.is_some()).unwrap_or(false);
+    let raw_q_ids = if need_raw {
+        let max_q = if vision_tok_attn || has_aud { 160 } else { 48 };
+        let mut ids = tok.encode_text_with_special(&q_text)?;
+        ids.truncate(max_q);
+        if ids.is_empty() {
+            ids.push(1);
+        }
+        Some(ids)
+    } else {
+        None
+    };
+    let base_raw_o = if need_raw {
+        let max_o = if vision_tok_attn { 96 } else { 32 };
+        Some(tok.encode_raw_option_pairs(&sorted_pairs, max_o)?)
+    } else {
+        None
+    };
+
     let perms = option_orders(sorted_pairs.len(), orders);
     let mut passes = Vec::with_capacity(perms.len());
     let mut perm_key_lists = Vec::with_capacity(perms.len());
@@ -390,8 +609,11 @@ pub fn prepare_choice_passes(
 
     for perm in perms {
         let p_o_ids: Vec<Vec<u32>> = perm.iter().map(|&j| base_o_ids[j].clone()).collect();
+        let p_raw_o = base_raw_o
+            .as_ref()
+            .map(|bro| perm.iter().map(|&j| bro[j].clone()).collect());
         let p_keys: Vec<String> = perm.iter().map(|&j| sorted_pairs[j].0.clone()).collect();
-        let pass = assemble_sequence(
+        let pass = assemble_sequence_with_media(
             raw_state_ids,
             &q_ids,
             &p_o_ids,
@@ -400,8 +622,11 @@ pub fn prepare_choice_passes(
             tok.sep_id,
             max_seq_len,
             on_overflow,
+            media.clone(),
+            raw_q_ids.clone(),
+            p_raw_o,
         )?;
-        max_u_len = max_u_len.max(pass.unpadded_len);
+        max_u_len = max_u_len.max(pass.total_len());
         any_trunc |= pass.truncated;
         max_dropped = max_dropped.max(pass.dropped_state_tokens);
         perm_key_lists.push(p_keys);
@@ -418,6 +643,7 @@ pub fn prepare_choice_passes(
     Ok((meta, passes))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_score_passes(
     tok: &TokenizerAdapter,
     raw_state_ids: &[u32],
@@ -425,6 +651,29 @@ pub fn prepare_score_passes(
     criteria: &[Value],
     max_seq_len: usize,
     on_overflow: OverflowPolicy,
+) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
+    prepare_score_passes_with_media(
+        tok,
+        raw_state_ids,
+        instructions,
+        criteria,
+        max_seq_len,
+        on_overflow,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_score_passes_with_media(
+    tok: &TokenizerAdapter,
+    raw_state_ids: &[u32],
+    instructions: Option<&Value>,
+    criteria: &[Value],
+    max_seq_len: usize,
+    on_overflow: OverflowPolicy,
+    media: Option<Arc<MediaContext>>,
+    vision_tok_attn: bool,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
     if criteria.is_empty() {
         bail!("score criteria must be non-empty");
@@ -442,7 +691,31 @@ pub fn prepare_score_passes(
     let q_text = instructions.map(render_value).unwrap_or_default();
     let q_ids = tok.encode_text(&q_text)?;
     let o_ids = tok.encode_option_pairs(&pairs)?;
-    let pass = assemble_sequence(
+
+    let need_raw = media
+        .as_ref()
+        .map(|m| m.vis_grids.is_some() || m.aud_seq.is_some())
+        .unwrap_or(false);
+    let has_aud = media.as_ref().map(|m| m.aud_seq.is_some()).unwrap_or(false);
+    let raw_q_ids = if need_raw {
+        let max_q = if vision_tok_attn || has_aud { 160 } else { 48 };
+        let mut ids = tok.encode_text_with_special(&q_text)?;
+        ids.truncate(max_q);
+        if ids.is_empty() {
+            ids.push(1);
+        }
+        Some(ids)
+    } else {
+        None
+    };
+    let raw_o_ids = if need_raw {
+        let max_o = if vision_tok_attn { 96 } else { 32 };
+        Some(tok.encode_raw_option_pairs(&pairs, max_o)?)
+    } else {
+        None
+    };
+
+    let pass = assemble_sequence_with_media(
         raw_state_ids,
         &q_ids,
         &o_ids,
@@ -451,18 +724,22 @@ pub fn prepare_score_passes(
         tok.sep_id,
         max_seq_len,
         on_overflow,
+        media,
+        raw_q_ids,
+        raw_o_ids,
     )?;
 
     let meta = PreparedQuestionMeta::Score {
         keys,
         legend,
-        input_tokens: pass.unpadded_len,
+        input_tokens: pass.total_len(),
         truncated: pass.truncated,
         dropped_state_tokens: pass.dropped_state_tokens,
     };
     Ok((meta, vec![pass]))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_score_passes_from_map(
     tok: &TokenizerAdapter,
     raw_state_ids: &[u32],
@@ -470,6 +747,29 @@ pub fn prepare_score_passes_from_map(
     criteria: &IndexMap<String, Option<Value>>,
     max_seq_len: usize,
     on_overflow: OverflowPolicy,
+) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
+    prepare_score_passes_from_map_with_media(
+        tok,
+        raw_state_ids,
+        instructions,
+        criteria,
+        max_seq_len,
+        on_overflow,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_score_passes_from_map_with_media(
+    tok: &TokenizerAdapter,
+    raw_state_ids: &[u32],
+    instructions: Option<&Value>,
+    criteria: &IndexMap<String, Option<Value>>,
+    max_seq_len: usize,
+    on_overflow: OverflowPolicy,
+    media: Option<Arc<MediaContext>>,
+    vision_tok_attn: bool,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>)> {
     if criteria.is_empty() {
         bail!("score levels must be non-empty");
@@ -486,7 +786,31 @@ pub fn prepare_score_passes_from_map(
     let q_text = instructions.map(render_value).unwrap_or_default();
     let q_ids = tok.encode_text(&q_text)?;
     let o_ids = tok.encode_option_pairs(&pairs)?;
-    let pass = assemble_sequence(
+
+    let need_raw = media
+        .as_ref()
+        .map(|m| m.vis_grids.is_some() || m.aud_seq.is_some())
+        .unwrap_or(false);
+    let has_aud = media.as_ref().map(|m| m.aud_seq.is_some()).unwrap_or(false);
+    let raw_q_ids = if need_raw {
+        let max_q = if vision_tok_attn || has_aud { 160 } else { 48 };
+        let mut ids = tok.encode_text_with_special(&q_text)?;
+        ids.truncate(max_q);
+        if ids.is_empty() {
+            ids.push(1);
+        }
+        Some(ids)
+    } else {
+        None
+    };
+    let raw_o_ids = if need_raw {
+        let max_o = if vision_tok_attn { 96 } else { 32 };
+        Some(tok.encode_raw_option_pairs(&pairs, max_o)?)
+    } else {
+        None
+    };
+
+    let pass = assemble_sequence_with_media(
         raw_state_ids,
         &q_ids,
         &o_ids,
@@ -495,12 +819,15 @@ pub fn prepare_score_passes_from_map(
         tok.sep_id,
         max_seq_len,
         on_overflow,
+        media,
+        raw_q_ids,
+        raw_o_ids,
     )?;
 
     let meta = PreparedQuestionMeta::Score {
         keys,
         legend,
-        input_tokens: pass.unpadded_len,
+        input_tokens: pass.total_len(),
         truncated: pass.truncated,
         dropped_state_tokens: pass.dropped_state_tokens,
     };
