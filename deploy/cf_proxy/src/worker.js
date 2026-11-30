@@ -1,4 +1,5 @@
 const MAX_CACHE_BODY_BYTES = 524288; // 512 KiB
+const MAX_ROUTING_BODY_BYTES = 20 * 1024 * 1024; // 20 MiB
 const DEFAULT_CACHE_TTL_SECONDS = 86400;
 const MODELS_CACHE_TTL_SECONDS = 300;
 const CORS_ALLOW_HEADERS = [
@@ -8,9 +9,10 @@ const CORS_ALLOW_HEADERS = [
   "Pragma",
   "TypeSafe-Danger-Zone-Images",
   "TypeSafe-Danger-Zone-Long-Context",
+  "X-Herb-Model",
   "X-Scale-Up-Timeout",
 ].join(", ");
-const CORS_EXPOSE_HEADERS = "X-Herb-Cache, X-Herb-Upstream-Ms, X-Herb-Cache-Key";
+const CORS_EXPOSE_HEADERS = "X-Herb-Cache, X-Herb-Upstream, X-Herb-Upstream-Ms, X-Herb-Cache-Key";
 const FORWARDED_HEADER_NAMES = [
   "content-type",
   "accept",
@@ -18,6 +20,100 @@ const FORWARDED_HEADER_NAMES = [
   "typesafe-danger-zone-long-context",
   "x-scale-up-timeout",
 ];
+
+const OMNI_MODEL_NAMES = new Set(["herb-omni", "ericlewis/herb-omni", "herb-omni-latest"]);
+const VL_MODEL_NAMES = new Set(["herb-240m-vl", "ericlewis/herb-240m-vl", "herb-vl-latest"]);
+
+const DIRECT_POST_PATHS = new Set([
+  "/",
+  "/v1/predict",
+  "/v1/decide",
+  "/v1/choose",
+  "/v1/verify",
+  "/v1/score",
+  "/v1/ask_many",
+  "/v1/decide_batch",
+]);
+
+function cleanBaseUrl(raw) {
+  return typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "";
+}
+
+/**
+ * Selects the upstream HF Dedicated Endpoint base URL and label for a model name.
+ * @param {string | null | undefined} modelName
+ * @param {Record<string, string | undefined>} env
+ * @returns {{ base: string, target: string }}
+ */
+export function resolveUpstream(modelName, env) {
+  const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
+  const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
+  const vlBase = cleanBaseUrl(env.VL_UPSTREAM_URL);
+  const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
+
+  if (OMNI_MODEL_NAMES.has(norm) && omniBase) {
+    return { base: omniBase, target: "herb-omni" };
+  }
+  if (VL_MODEL_NAMES.has(norm) && vlBase) {
+    return { base: vlBase, target: "herb-240m-vl" };
+  }
+  return { base: primaryBase, target: "herb-150m" };
+}
+
+function buildStaticModelEntries(env) {
+  const entries = [];
+  if (cleanBaseUrl(env.OMNI_UPSTREAM_URL)) {
+    entries.push(
+      {
+        name: "herb-omni",
+        description: "herb-omni multimodal decision model (text, vision, audio; noul, choice, score).",
+        release_date: "2026-11-29",
+      },
+      {
+        name: "ericlewis/herb-omni",
+        description: "Alias for herb-omni.",
+        release_date: "2026-11-29",
+      },
+      {
+        name: "herb-omni-latest",
+        description: "Alias for herb-omni.",
+        release_date: "2026-11-29",
+      }
+    );
+  }
+  if (cleanBaseUrl(env.VL_UPSTREAM_URL)) {
+    entries.push(
+      {
+        name: "herb-240m-vl",
+        description: "herb-240m-vl vision-language decision model (text, vision; noul, choice, score).",
+        release_date: "2026-11-29",
+      },
+      {
+        name: "ericlewis/herb-240m-vl",
+        description: "Alias for herb-240m-vl.",
+        release_date: "2026-11-29",
+      },
+      {
+        name: "herb-vl-latest",
+        description: "Alias for herb-240m-vl.",
+        release_date: "2026-11-29",
+      }
+    );
+  }
+  return entries;
+}
+
+function mergeModelsList(baseModels, env) {
+  const list = Array.isArray(baseModels) ? baseModels.map((m) => ({ ...m })) : [];
+  const seen = new Set(list.map((m) => m && m.name).filter(Boolean));
+  for (const entry of buildStaticModelEntries(env)) {
+    if (!seen.has(entry.name)) {
+      seen.add(entry.name);
+      list.push(entry);
+    }
+  }
+  return list;
+}
 
 /**
  * Recursively sorts object keys for deterministic JSON serialization while preserving arrays and primitives.
@@ -122,10 +218,11 @@ function logRequest(fields) {
  * @param {RequestInit} init
  * @param {string} method
  * @param {string} path
+ * @param {string} upstreamTarget
  * @param {number} startMs
  * @returns {Promise<{ ok: true, response: Response, upstreamMs: number } | { ok: false, response: Response }>}
  */
-async function fetchUpstream(targetUrl, init, method, path, startMs) {
+async function fetchUpstream(targetUrl, init, method, path, upstreamTarget, startMs) {
   const upStart = Date.now();
   try {
     const response = await fetch(targetUrl, init);
@@ -138,11 +235,15 @@ async function fetchUpstream(targetUrl, init, method, path, startMs) {
         event: "herb_proxy_error",
         method,
         path,
+        upstream: upstreamTarget,
         error: err instanceof Error ? err.message : String(err),
         total_ms: totalMs,
       })
     );
-    const headers = new Headers({ "Content-Type": "application/json" });
+    const headers = new Headers({
+      "Content-Type": "application/json",
+      "X-Herb-Upstream": upstreamTarget,
+    });
     applyCorsHeaders(headers);
     return {
       ok: false,
@@ -163,6 +264,7 @@ async function handleCachedRequest({
   ctx,
   url,
   upstreamBase,
+  upstreamTarget,
   cacheReq,
   cacheKeyShort,
   ttlSeconds,
@@ -171,13 +273,14 @@ async function handleCachedRequest({
   noStore,
   startMs,
 }) {
-  const cache = caches.default;
+  const cache = typeof caches !== "undefined" && caches.default ? caches.default : null;
 
-  if (!bypassRead) {
+  if (cache && !bypassRead) {
     const cached = await cache.match(cacheReq);
     if (cached) {
       const headers = new Headers(cached.headers);
       headers.set("X-Herb-Cache", "HIT");
+      headers.set("X-Herb-Upstream", upstreamTarget);
       if (cacheKeyShort) {
         headers.set("X-Herb-Cache-Key", cacheKeyShort);
       }
@@ -186,6 +289,7 @@ async function handleCachedRequest({
       logRequest({
         method: request.method,
         path: url.pathname,
+        upstream: upstreamTarget,
         cache: "HIT",
         status: cached.status,
         total_ms: totalMs,
@@ -205,6 +309,7 @@ async function handleCachedRequest({
     },
     request.method,
     url.pathname,
+    upstreamTarget,
     startMs
   );
   if (!up.ok) {
@@ -214,7 +319,7 @@ async function handleCachedRequest({
   const upstreamResp = up.response;
   const contentType = (upstreamResp.headers.get("content-type") || "").toLowerCase();
   const isCacheableResponse =
-    upstreamResp.status === 200 && contentType.includes("application/json") && !noStore;
+    cache !== null && upstreamResp.status === 200 && contentType.includes("application/json") && !noStore;
 
   if (isCacheableResponse) {
     const cacheHeaders = new Headers(upstreamResp.headers);
@@ -233,6 +338,7 @@ async function handleCachedRequest({
   const cacheStatus = bypassRead ? "BYPASS" : upstreamResp.status === 200 ? "MISS" : "SKIP";
   const headers = new Headers(upstreamResp.headers);
   headers.set("X-Herb-Cache", cacheStatus);
+  headers.set("X-Herb-Upstream", upstreamTarget);
   headers.set("X-Herb-Upstream-Ms", String(up.upstreamMs));
   if (cacheKeyShort) {
     headers.set("X-Herb-Cache-Key", cacheKeyShort);
@@ -242,6 +348,7 @@ async function handleCachedRequest({
   logRequest({
     method: request.method,
     path: url.pathname,
+    upstream: upstreamTarget,
     cache: cacheStatus,
     status: upstreamResp.status,
     upstream_ms: up.upstreamMs,
@@ -258,7 +365,17 @@ async function handleCachedRequest({
 /**
  * Streams a request directly to upstream without touching the edge cache.
  */
-async function passthrough({ request, env, url, upstreamBase, body, cacheLabel, forceNoStore, startMs }) {
+async function passthrough({
+  request,
+  env,
+  url,
+  upstreamBase,
+  upstreamTarget,
+  body,
+  cacheLabel,
+  forceNoStore,
+  startMs,
+}) {
   const targetUrl = `${upstreamBase}${url.pathname}${url.search}`;
   const up = await fetchUpstream(
     targetUrl,
@@ -269,6 +386,7 @@ async function passthrough({ request, env, url, upstreamBase, body, cacheLabel, 
     },
     request.method,
     url.pathname,
+    upstreamTarget,
     startMs
   );
   if (!up.ok) {
@@ -278,6 +396,7 @@ async function passthrough({ request, env, url, upstreamBase, body, cacheLabel, 
   const upstreamResp = up.response;
   const headers = new Headers(upstreamResp.headers);
   headers.set("X-Herb-Cache", cacheLabel);
+  headers.set("X-Herb-Upstream", upstreamTarget);
   headers.set("X-Herb-Upstream-Ms", String(up.upstreamMs));
   if (forceNoStore) {
     headers.set("Cache-Control", "no-store");
@@ -287,6 +406,7 @@ async function passthrough({ request, env, url, upstreamBase, body, cacheLabel, 
   logRequest({
     method: request.method,
     path: url.pathname,
+    upstream: upstreamTarget,
     cache: cacheLabel,
     status: upstreamResp.status,
     upstream_ms: up.upstreamMs,
@@ -297,6 +417,116 @@ async function passthrough({ request, env, url, upstreamBase, body, cacheLabel, 
     status: upstreamResp.status,
     headers,
   });
+}
+
+async function handleModelsRequest({ request, env, ctx, url, cacheVersion, bypassRead, noStore, startMs }) {
+  const cache = typeof caches !== "undefined" && caches.default ? caches.default : null;
+  const cacheReq = new Request(`https://${url.hostname}/__herb_cache/models/${cacheVersion}`, {
+    method: "GET",
+  });
+
+  if (cache && !bypassRead) {
+    const cached = await cache.match(cacheReq);
+    if (cached) {
+      const headers = new Headers(cached.headers);
+      headers.set("X-Herb-Cache", "HIT");
+      headers.set("X-Herb-Upstream", "herb-150m");
+      applyCorsHeaders(headers);
+      logRequest({
+        method: request.method,
+        path: url.pathname,
+        upstream: "herb-150m",
+        cache: "HIT",
+        status: cached.status,
+        total_ms: Date.now() - startMs,
+      });
+      return new Response(cached.body, { status: cached.status, headers });
+    }
+  }
+
+  const primary = resolveUpstream(null, env);
+  const targetUrl = `${primary.base}${url.pathname}${url.search}`;
+  const up = await fetchUpstream(
+    targetUrl,
+    {
+      method: "GET",
+      headers: buildUpstreamHeaders(request.headers, env),
+    },
+    request.method,
+    url.pathname,
+    primary.target,
+    startMs
+  );
+
+  let baseModels = null;
+  let upstreamMs = 0;
+  let fromPrimary = false;
+  if (up.ok && up.response.status === 200) {
+    upstreamMs = up.upstreamMs;
+    try {
+      const parsed = await up.response.json();
+      if (parsed && Array.isArray(parsed.models)) {
+        baseModels = parsed.models;
+        fromPrimary = true;
+      }
+    } catch {
+      fromPrimary = false;
+    }
+  } else if (up.ok) {
+    upstreamMs = up.upstreamMs;
+    await up.response.body?.cancel();
+  }
+
+  if (!fromPrimary) {
+    baseModels = [
+      {
+        name: "herb-150m",
+        description: "herb-150m typed decision model (noul, choice, score).",
+        release_date: "2026-11-29",
+      },
+      {
+        name: "ericlewis/herb-150m",
+        description: "Alias for herb-150m.",
+        release_date: "2026-11-29",
+      },
+      {
+        name: "herb-latest",
+        description: "Alias for herb-150m.",
+        release_date: "2026-11-29",
+      },
+    ];
+  }
+
+  const aggregated = JSON.stringify({ models: mergeModelsList(baseModels, env) });
+  const cacheHeaders = new Headers({
+    "Content-Type": "application/json",
+    "Cache-Control": `public, max-age=${MODELS_CACHE_TTL_SECONDS}`,
+  });
+
+  if (cache && fromPrimary && !noStore) {
+    ctx.waitUntil(cache.put(cacheReq, new Response(aggregated, { status: 200, headers: cacheHeaders })));
+  }
+
+  const cacheStatus = !fromPrimary ? "SKIP" : bypassRead ? "BYPASS" : "MISS";
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    "X-Herb-Cache": cacheStatus,
+    "X-Herb-Upstream": primary.target,
+    "X-Herb-Upstream-Ms": String(upstreamMs),
+  });
+  applyCorsHeaders(headers);
+
+  logRequest({
+    method: request.method,
+    path: url.pathname,
+    upstream: primary.target,
+    cache: cacheStatus,
+    status: 200,
+    upstream_ms: upstreamMs,
+    total_ms: Date.now() - startMs,
+  });
+
+  return new Response(aggregated, { status: 200, headers });
 }
 
 export default {
@@ -322,8 +552,8 @@ export default {
       });
     }
 
-    const upstreamBase = (env.UPSTREAM_URL || "").replace(/\/+$/, "");
-    if (!upstreamBase) {
+    const primaryUpstream = cleanBaseUrl(env.UPSTREAM_URL);
+    if (!primaryUpstream) {
       const headers = new Headers({ "Content-Type": "application/json" });
       applyCorsHeaders(headers);
       return new Response(JSON.stringify({ detail: "UPSTREAM_URL is not configured." }), {
@@ -335,13 +565,17 @@ export default {
     const url = new URL(request.url);
     const cacheVersion = env.CACHE_VERSION || "v1";
     const { noStore, bypassRead } = parseCacheDirectives(request.headers);
+    const headerModel = request.headers.get("x-herb-model");
 
     if (request.method === "GET" && url.pathname === "/health") {
+      const healthModel = url.searchParams.get("model") || headerModel;
+      const selected = resolveUpstream(healthModel, env);
       return passthrough({
         request,
         env,
         url,
-        upstreamBase,
+        upstreamBase: selected.base,
+        upstreamTarget: selected.target,
         body: undefined,
         cacheLabel: "BYPASS",
         forceNoStore: true,
@@ -350,19 +584,12 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/v1/models") {
-      const cacheReq = new Request(`https://${url.hostname}/__herb_cache/models/${cacheVersion}`, {
-        method: "GET",
-      });
-      return handleCachedRequest({
+      return handleModelsRequest({
         request,
         env,
         ctx,
         url,
-        upstreamBase,
-        cacheReq,
-        cacheKeyShort: null,
-        ttlSeconds: MODELS_CACHE_TTL_SECONDS,
-        forwardBody: undefined,
+        cacheVersion,
         bypassRead,
         noStore,
         startMs,
@@ -370,18 +597,21 @@ export default {
     }
 
     const reqContentType = (request.headers.get("content-type") || "").toLowerCase();
+    const rawLength = Number.parseInt(request.headers.get("content-length") || "", 10);
+
     if (
       request.method === "POST" &&
       url.pathname === "/v1/systemone" &&
       reqContentType.startsWith("application/json")
     ) {
-      const rawLength = Number.parseInt(request.headers.get("content-length") || "", 10);
-      if (Number.isFinite(rawLength) && rawLength > MAX_CACHE_BODY_BYTES) {
+      if (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES) {
+        const selected = resolveUpstream(headerModel, env);
         return passthrough({
           request,
           env,
           url,
-          upstreamBase,
+          upstreamBase: selected.base,
+          upstreamTarget: selected.target,
           body: request.body,
           cacheLabel: "PASS",
           forceNoStore: false,
@@ -390,28 +620,28 @@ export default {
       }
 
       const bodyBytes = new Uint8Array(await request.arrayBuffer());
-      if (bodyBytes.byteLength > MAX_CACHE_BODY_BYTES) {
-        return passthrough({
-          request,
-          env,
-          url,
-          upstreamBase,
-          body: bodyBytes,
-          cacheLabel: "PASS",
-          forceNoStore: false,
-          startMs,
-        });
-      }
-
-      let parsed;
+      let parsed = null;
+      let validJson = false;
       try {
         parsed = JSON.parse(new TextDecoder().decode(bodyBytes));
+        validJson = true;
       } catch {
+        validJson = false;
+      }
+
+      const modelHint =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string"
+          ? parsed.model
+          : headerModel;
+      const selected = resolveUpstream(modelHint, env);
+
+      if (!validJson) {
         return passthrough({
           request,
           env,
           url,
-          upstreamBase,
+          upstreamBase: selected.base,
+          upstreamTarget: selected.target,
           body: bodyBytes,
           cacheLabel: "SKIP",
           forceNoStore: false,
@@ -419,8 +649,23 @@ export default {
         });
       }
 
+      if (bodyBytes.byteLength > MAX_CACHE_BODY_BYTES) {
+        return passthrough({
+          request,
+          env,
+          url,
+          upstreamBase: selected.base,
+          upstreamTarget: selected.target,
+          body: bodyBytes,
+          cacheLabel: "PASS",
+          forceNoStore: false,
+          startMs,
+        });
+      }
+
       const keyPayload = {
         v: cacheVersion,
+        u: selected.target,
         p: url.pathname,
         q: url.search,
         lc: (request.headers.get("typesafe-danger-zone-long-context") || "").trim().toLowerCase(),
@@ -438,7 +683,8 @@ export default {
         env,
         ctx,
         url,
-        upstreamBase,
+        upstreamBase: selected.base,
+        upstreamTarget: selected.target,
         cacheReq,
         cacheKeyShort: hash.slice(0, 16),
         ttlSeconds,
@@ -449,13 +695,128 @@ export default {
       });
     }
 
+    if (
+      request.method === "POST" &&
+      url.pathname === "/v1/systemone" &&
+      reqContentType.startsWith("multipart/form-data")
+    ) {
+      if (headerModel) {
+        const selected = resolveUpstream(headerModel, env);
+        return passthrough({
+          request,
+          env,
+          url,
+          upstreamBase: selected.base,
+          upstreamTarget: selected.target,
+          body: request.body,
+          cacheLabel: "PASS",
+          forceNoStore: false,
+          startMs,
+        });
+      }
+
+      if (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES) {
+        const selected = resolveUpstream(null, env);
+        return passthrough({
+          request,
+          env,
+          url,
+          upstreamBase: selected.base,
+          upstreamTarget: selected.target,
+          body: request.body,
+          cacheLabel: "PASS",
+          forceNoStore: false,
+          startMs,
+        });
+      }
+
+      const buf = await request.arrayBuffer();
+      let modelHint = null;
+      try {
+        const form = await new Response(buf, { headers: request.headers }).formData();
+        const reqPart = form.get("request");
+        if (typeof reqPart === "string") {
+          const parsedReq = JSON.parse(reqPart);
+          if (parsedReq && typeof parsedReq.model === "string") {
+            modelHint = parsedReq.model;
+          }
+        } else if (reqPart && typeof reqPart.text === "function") {
+          const parsedReq = JSON.parse(await reqPart.text());
+          if (parsedReq && typeof parsedReq.model === "string") {
+            modelHint = parsedReq.model;
+          }
+        }
+      } catch {
+        modelHint = null;
+      }
+
+      const selected = resolveUpstream(modelHint, env);
+      return passthrough({
+        request,
+        env,
+        url,
+        upstreamBase: selected.base,
+        upstreamTarget: selected.target,
+        body: buf,
+        cacheLabel: "PASS",
+        forceNoStore: false,
+        startMs,
+      });
+    }
+
+    if (
+      request.method === "POST" &&
+      DIRECT_POST_PATHS.has(url.pathname) &&
+      reqContentType.includes("application/json")
+    ) {
+      if (headerModel || (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)) {
+        const selected = resolveUpstream(headerModel, env);
+        return passthrough({
+          request,
+          env,
+          url,
+          upstreamBase: selected.base,
+          upstreamTarget: selected.target,
+          body: request.body,
+          cacheLabel: "PASS",
+          forceNoStore: false,
+          startMs,
+        });
+      }
+
+      const buf = await request.arrayBuffer();
+      let modelHint = null;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(buf));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string") {
+          modelHint = parsed.model;
+        }
+      } catch {
+        modelHint = null;
+      }
+      const selected = resolveUpstream(modelHint, env);
+      return passthrough({
+        request,
+        env,
+        url,
+        upstreamBase: selected.base,
+        upstreamTarget: selected.target,
+        body: buf,
+        cacheLabel: "PASS",
+        forceNoStore: false,
+        startMs,
+      });
+    }
+
+    const selected = resolveUpstream(headerModel, env);
     const forwardBody =
       request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
     return passthrough({
       request,
       env,
       url,
-      upstreamBase,
+      upstreamBase: selected.base,
+      upstreamTarget: selected.target,
       body: forwardBody,
       cacheLabel: "PASS",
       forceNoStore: false,

@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import worker, { resolveUpstream } from "./src/worker.js";
+
+const ENV = {
+  UPSTREAM_URL: "https://primary.example",
+  OMNI_UPSTREAM_URL: "https://omni.example",
+  VL_UPSTREAM_URL: "https://vl.example",
+  CACHE_VERSION: "test-v1",
+  CACHE_TTL_SECONDS: "60",
+};
+
+const CTX = {
+  waitUntil() {},
+};
+
+function installMockCaches() {
+  const store = new Map();
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const hit = store.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, res) {
+        store.set(req.url, res.clone());
+      },
+    },
+  };
+  return store;
+}
+
+test("resolveUpstream routes herb-omni and herb-240m-vl aliases and defaults to herb-150m", () => {
+  assert.deepEqual(resolveUpstream("herb-omni", ENV), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+  assert.deepEqual(resolveUpstream("ericlewis/herb-omni", ENV), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+  assert.deepEqual(resolveUpstream("herb-omni-latest", ENV), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+  assert.deepEqual(resolveUpstream("herb-240m-vl", ENV), {
+    base: "https://vl.example",
+    target: "herb-240m-vl",
+  });
+  assert.deepEqual(resolveUpstream("herb-vl-latest", ENV), {
+    base: "https://vl.example",
+    target: "herb-240m-vl",
+  });
+  assert.deepEqual(resolveUpstream("herb-latest", ENV), {
+    base: "https://primary.example",
+    target: "herb-150m",
+  });
+});
+
+test("GET /health routes by ?model= query or X-Herb-Model header", async () => {
+  installMockCaches();
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    seen.push(url);
+    return new Response(JSON.stringify({ status: "ok" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    const r1 = await worker.fetch(new Request("https://herb.ericlewis.ai/health"), ENV, CTX);
+    assert.equal(r1.headers.get("X-Herb-Upstream"), "herb-150m");
+    const r2 = await worker.fetch(new Request("https://herb.ericlewis.ai/health?model=herb-omni"), ENV, CTX);
+    assert.equal(r2.headers.get("X-Herb-Upstream"), "herb-omni");
+    const r3 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/health", { headers: { "X-Herb-Model": "herb-240m-vl" } }),
+      ENV,
+      CTX,
+    );
+    assert.equal(r3.headers.get("X-Herb-Upstream"), "herb-240m-vl");
+    assert.deepEqual(seen, [
+      "https://primary.example/health",
+      "https://omni.example/health?model=herb-omni",
+      "https://vl.example/health",
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("GET /v1/models aggregates multimodal models without waking multimodal origins", async () => {
+  installMockCaches();
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    seen.push(url);
+    return new Response(
+      JSON.stringify({
+        models: [{ name: "herb-150m", description: "base", release_date: "2026-11-29" }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  try {
+    const resp = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), ENV, CTX);
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    const names = data.models.map((m) => m.name);
+    assert.ok(names.includes("herb-150m"));
+    assert.ok(names.includes("herb-omni"));
+    assert.ok(names.includes("herb-240m-vl"));
+    assert.deepEqual(seen, ["https://primary.example/v1/models"]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("POST /v1/systemone routes small JSON, large JSON (>512 KiB), and multipart form-data", async () => {
+  installMockCaches();
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, headers: new Headers(init.headers) });
+    return new Response(JSON.stringify({ model: "ok", answers: {}, usage: { input_tokens: 1, output_tokens: 0 } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    // 1. Small JSON for herb-240m-vl
+    const rVl = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "herb-240m-vl", state: "s", questions: { q: { type: "noul" } } }),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(rVl.headers.get("X-Herb-Upstream"), "herb-240m-vl");
+    assert.equal(rVl.headers.get("X-Herb-Cache"), "MISS");
+
+    // 2. Large JSON (>512 KiB) for herb-omni -> still routes to omni, bypasses cache (PASS)
+    const big = "x".repeat(600_000);
+    const rBig = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "herb-omni", state: big, questions: { q: { type: "noul" } } }),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(rBig.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(rBig.headers.get("X-Herb-Cache"), "PASS");
+
+    // 3. Multipart upload for herb-omni (no X-Herb-Model header)
+    const fd = new FormData();
+    fd.append(
+      "request",
+      JSON.stringify({ model: "herb-omni", state: "mp", questions: { q: { type: "noul" } } }),
+    );
+    fd.append("img", new Blob(["fake-png"], { type: "image/png" }), "sample.png");
+    const rMp = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        body: fd,
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(rMp.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(rMp.headers.get("X-Herb-Cache"), "PASS");
+
+    assert.deepEqual(
+      seen.map((s) => s.url),
+      [
+        "https://vl.example/v1/systemone",
+        "https://omni.example/v1/systemone",
+        "https://omni.example/v1/systemone",
+      ],
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
