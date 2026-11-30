@@ -65,11 +65,21 @@ RUN --mount=type=cache,id=herb-cargo-reg,target=/root/.cargo/registry \
     test "$(stat -c%s /build/herb-serve)" -gt 5000000; \
     grep -aq "Zero-Python Rust inference server" /build/herb-serve
 
-FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
+RUN strip --strip-debug /build/herb-serve \
+    && mkdir -p /build/cuda_libs \
+    && for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do \
+         cp -L "/usr/local/cuda/lib64/${lib}" "/build/cuda_libs/${lib}"; \
+       done
+
+# Ultra-slim runtime (~325 MB vs 1.55 GB cuda:runtime): exact Ubuntu 24.04 glibc 2.39 ABI + only the 4 CUDA libs candle uses
+FROM ubuntu:24.04
 
 LABEL org.opencontainers.image.source="https://github.com/ericlewis/testforge"
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
     HF_MODEL_DIR=/repository \
     HOST=0.0.0.0 \
     PORT=8000 \
@@ -79,14 +89,23 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
+      libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/cuda_libs/ /usr/local/cuda/lib64/
+RUN ln -s libcudart.so.12 /usr/local/cuda/lib64/libcudart.so \
+    && ln -s libcublas.so.12 /usr/local/cuda/lib64/libcublas.so \
+    && ln -s libcublasLt.so.12 /usr/local/cuda/lib64/libcublasLt.so \
+    && ln -s libcurand.so.10 /usr/local/cuda/lib64/libcurand.so \
+    && echo "/usr/local/cuda/lib64" > /etc/ld.so.conf.d/cuda.conf \
+    && ldconfig
 
 COPY --from=builder /build/herb-serve /usr/local/bin/herb-serve
 
 # Fail at build time if any non-driver shared library is missing or the binary is a stub
-RUN ls -lh /usr/local/bin/herb-serve \
+RUN ls -lh /usr/local/bin/herb-serve /usr/local/cuda/lib64/ \
     && ldd /usr/local/bin/herb-serve \
-    && ! (ldd /usr/local/bin/herb-serve | grep -v "libcuda.so.1" | grep "not found") \
+    && ! (ldd /usr/local/bin/herb-serve /usr/local/cuda/lib64/*.so.* | grep -v "libcuda.so.1" | grep "not found") \
     && test "$(stat -c%s /usr/local/bin/herb-serve)" -gt 5000000 \
     && grep -aq "Zero-Python Rust inference server" /usr/local/bin/herb-serve \
     && grep -aq "run_mha" /usr/local/bin/herb-serve
