@@ -159,5 +159,8 @@
   ],
   "rollback_target": "tern-150m-v0.1",
   "installed": false,
-  "created_ts": 1795145827.0456462
+  "created_ts": 1795145827.0456462,
+  "is_simulation": true,
+  "engine_backend": "local_demo_rule",
+  "production_gates_passed": false
 }

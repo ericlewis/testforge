@@ -65,13 +65,18 @@ def render_state_field_lines(raw_state: Any) -> str:
     obj = raw_state
     if isinstance(obj, str):
         stripped = obj.strip()
-        if stripped.startswith(("{", "[")):
+        if stripped.startswith(("{", "[", '"')):
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:
                 return obj
         else:
             return obj
+
+    if isinstance(obj, str):
+        return obj
+    if obj is None:
+        return ""
 
     if isinstance(obj, Mapping):
         if list(obj.keys()) == ["input"] and isinstance(obj["input"], str):
@@ -126,7 +131,50 @@ def render_option_compact(
 
 
 def render_question_compact(q: DecisionQuestion) -> str:
-    return f"[{q.kind}] {q.prompt.strip()}"
+    body = q.prompt.strip() or str(q.qid).strip()
+    return f"[{q.kind}] {body}"
+
+
+def render_state_plain(raw_state: Any) -> str:
+    """Renders structured state as clean plain-text `key: value` lines (zero JSON syntax)."""
+    return render_state_field_lines(raw_state)
+
+
+def render_question_plain(q: DecisionQuestion) -> str:
+    """Renders natural question prompt without artificial bracket-type prefixes."""
+    return q.prompt.strip() or str(q.qid).strip()
+
+
+def render_option_plain(
+    opt: OptionSpec,
+    kind: PrimitiveKind,
+    index: int,
+    *,
+    drop_label_name: bool = False,
+    bare_code: str | None = None,
+) -> str:
+    """Renders a single option as concise plain text (`label: description`), zero JSON wrapper."""
+    label = opt.label.strip()
+    desc = opt.description.strip()
+
+    if bare_code is not None:
+        return bare_code.strip()
+    if drop_label_name and desc:
+        return desc
+
+    if kind == "noul":
+        low = label.lower()
+        if not desc:
+            if low in ("true", "yes", "1"):
+                desc = "The proposition is true or the answer is yes."
+            elif low in ("false", "no", "0"):
+                desc = "The proposition is false or the answer is no."
+        lbl = label or ("false" if index == 0 else "true")
+        return f"{lbl}: {desc}" if (desc and desc.lower() != lbl.lower()) else lbl
+
+    if desc and desc.lower() != label.lower():
+        return f"{label}: {desc}" if label else desc
+    return label or desc or f"Option {index}"
 
 
 def render_state_lean_start(raw_state: Any) -> str:
@@ -150,7 +198,7 @@ def render_state_lean_start(raw_state: Any) -> str:
 
 
 def render_question_lean_start(q: DecisionQuestion) -> str:
-    return q.prompt.strip()
+    return q.prompt.strip() or str(q.qid).strip()
 
 
 def render_option_lean_start(opt: OptionSpec) -> str:

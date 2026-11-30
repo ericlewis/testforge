@@ -17,7 +17,8 @@
   "cost": {
     "reviewer_hours": 1.5,
     "teacher_calls": 420,
-    "gpu_hours": 2.1
+    "gpu_hours": 2.1,
+    "simulated_rehearsal": true
   },
   "verdict_note": "PROMOTED: fixed INC-repair-001, preserved requested_remedy, transferred cleanly to invoice_matching; remaining multi-hop re-swap failure documented honestly.",
   "created_ts": 1795145827.034752

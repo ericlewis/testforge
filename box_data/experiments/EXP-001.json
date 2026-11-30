@@ -15,7 +15,8 @@
   "cost": {
     "reviewer_hours": 0.5,
     "teacher_calls": 0,
-    "gpu_hours": 1.2
+    "gpu_hours": 1.2,
+    "simulated_rehearsal": true
   },
   "verdict_note": "FAILED control: broad-only updates did not fix serial binding (0/60 both-sides-correct).",
   "created_ts": 1795145827.03475

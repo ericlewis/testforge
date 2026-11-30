@@ -1,0 +1,71 @@
+\begin{table*}[t]
+\centering
+\small
+\renewcommand{\arraystretch}{0.85}
+\setlength{\tabcolsep}{4.5pt}
+\caption{Controlled architectural, asymmetric cross-basin, teacher-scaling, permutation-KL, encoder--head localization, allowlisted trust-region, and Wave 54--55 Depth-Stratified Basin Merging (DSBM) ablations on Decision Index 0.3.}
+\label{tab:ablations}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Experiment / Configuration} & \textbf{DI} & \textbf{Raw} & \textbf{Breadth} & \textbf{Know.} & \textbf{Tools} & \textbf{Key Latency / Signal} \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Architecture \& Backbone Family}} \\
+Pure \texttt{CosineSpanHead} (Wave 6a control) & 27.75 & 45.72 & 23.71 & 7.89 & 41.83 & 845K head baseline \\
+\texttt{HybridSetAttentionHead} (Wave 6a) & 28.36 & 46.16 & 24.29 & 7.73 & 43.01 & +0.61 DI, +2.66 Arts \\
+KLM-1.6 99M recurrent control (Wave 15) & 18.91 & 38.80 & 17.27 & 4.95 & 18.15 & 133.4 ms med.; 18.91 DI \\
+UltraBERT-150M bidirectional (Wave 14) & 38.62 & 53.61 & 34.94 & 12.50 & 52.54 & 27.9 ms med.; 38.62 DI \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Cross-Basin \& Asymmetric Encoder/Head Souping (Waves 17--38)}} \\
+Herb-150M-EmbedDonor (\texttt{UltraBERT-Embed} Karpo) & 37.66 & 52.84 & 34.21 & 13.91 & 51.61 & 44.04\% CRUXEval; 89.5 Phish \\
+Herb-150M-W36 (0\% Embed anchor) & 42.33 & 56.80 & 38.04 & 13.94 & 60.46 & 13.94 Know / 34.04 CRUX \\
+Herb-150M-CrossBasin-8\% (92\% W36 + 8\% Embed) & 42.54 & 56.94 & 38.32 & 14.46 & 60.91 & +0.21 DI over W36; 14.46 Know \\
+Herb-150M-GrandSoup (45\% W37b + 45\% W37c + 10\% Emb) & 42.66 & 57.01 & 38.33 & 14.27 & 61.13 & 2.3 ms med.; 65.56 Retr / 85.7 Phish \\
+\textbf{Herb-150M-AsymCB} (12\% Emb enc + 6\% Emb head) & 42.69 & 57.03 & 38.38 & 14.37 & 61.10 & 2.3 ms med.; 38.38 Br / 65.38 Retr \\
+\textbf{Herb-150M-AsymMeta} (AsymCB enc + GrandSoup head) & 42.69 & 57.03 & 38.34 & 14.25 & 61.14 & 2.9 ms med.; 45.33 Lang / 65.45 Retr \\
+Wave 38 Arts arm (\texttt{v38b\_step900}, 3.5$\times$ \texttt{v26} KD) & 42.44 & 56.86 & 38.07 & 13.78 & 61.00 & 31.65 Arts / 44.79 Lang (3.1 ms) \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Inference-Time Option-Order Ensembling}} \\
+Herb-150M-W36 (\texttt{--orders 1} / \texttt{m=0.35} / \texttt{o4}) & 42.21 & 56.68 & 37.94 & 13.95 & 60.05 & m=0.35 cuts p95 2.3$\times$ (o4: 42.53) \\
+Herb-150M-AsymCB (\texttt{--orders 4}) & 42.80 & 57.06 & 38.59 & 14.78 & 60.72 & 4.5 / 74.7 ms (65.60 Retr / 45.44 Lang) \\
+Herb-150M-GrandSoup (\texttt{--orders 4}) & 42.83 & 57.12 & 38.61 & 14.82 & 61.34 & 5.1 / 84.2 ms (38.61 Br; 65.51 Retr) \\
+Herb-150M-AsymMeta (\texttt{--orders 4}) & 42.84 & 57.10 & 38.65 & 14.85 & 60.94 & 5.2 / 84.1 ms (38.65 Br; 45.39 Lang) \\
+Herb-150M-W38-A (\texttt{--orders 4}) & 42.87 & 57.18 & 38.65 & 14.77 & 61.34 & 7.8 / 116.5 ms (38.65 Br; 34.74 CRUX) \\
+\textbf{Herb-150M-W38 (\texttt{--orders 4})} & 42.95 & 57.26 & 38.65 & 14.49 & 62.06 & 6.0 / 77.9 ms (prior W38 o4 peak; 31.29 Arts) \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Wave 39 Permutation-Consistency KL Regularization}} \\
+Herb-150M-W38 baseline (no PermKL, \texttt{o1} / \texttt{o4}) & 42.58 & 56.96 & 38.18 & 13.86 & 61.14 & o4=42.95 (o4 - o1 gap = +0.37) \\
+W39-PermKL ($\lambda_{\mathrm{perm}}=0.35$, step 300, \texttt{o1}) & 42.50 & 56.86 & 38.18 & 14.02 & 60.45 & 2.3 ms; o4=42.74 (gap = +0.24) \\
+\textbf{W39-PermKL ($\lambda_{\mathrm{perm}}=0.35$, step 600, \texttt{o1})} & 42.60 & 56.91 & 38.30 & 14.09 & 60.45 & 2.3 ms; 31.60 Arts; o4=42.77 (gap = +0.17) \\
+\textbf{W39-PermKL ($\lambda_{\mathrm{perm}}=0.35$, step 600, \texttt{o4})} & 42.77 & 57.06 & 38.63 & 14.80 & 60.56 & 4.5 / 74.7 ms (standalone unsouped) \\
+W39-PermKL-50 ($\lambda_{\mathrm{perm}}=0.50$, step 300, \texttt{o1}) & 42.42 & 56.78 & 38.11 & 14.04 & 59.98 & 2.9 ms; o4=42.68 (gap = +0.26) \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Wave 40--42 Encoder vs.\ Head Localization \& Mode Connectivity}} \\
+W41a-HeadFocus ($\eta_{\mathrm{enc}}=2.5\times 10^{-7}$, step 300, \texttt{o1}) & 42.46 & 56.83 & 38.22 & 14.31 & 60.02 & 30.46 Arts; souped z41i: 42.69 o1 / 42.79 o4 \\
+\textbf{W41c-Frozen ($\eta_{\mathrm{enc}}=0$, step 300, \texttt{o1} / \texttt{o4})} & 42.89 & 57.19 & 38.68 & 14.85 & 61.37 & 38.68 Br (W41 record); 35.79 CRUX; o1=42.60 \\
+W41b-FullEnc ($\eta_{\mathrm{enc}}=1.6\times 10^{-6}$, EMA, \texttt{o1}) & 42.41 & 56.86 & 37.97 & 13.40 & 61.42 & 32.23 Arts (+2.09); 17.05 Home (+3.41); 61.42 Tools \\
+\textbf{W41-HeadSoup (AsymMeta enc + 3-head soup, \texttt{o1})} & 42.70 & 57.03 & 38.39 & 14.37 & 61.10 & 2.3 / 21.7 ms; 38.39 Br (prior HF main; o4=42.80) \\
+\textbf{W42-HeadSoup (AsymMeta enc + 4-head soup, \texttt{o1})} & 42.70 & 57.02 & 38.39 & 14.36 & 61.08 & 2.3 / 21.7 ms; 38.39 Br; o4=42.77 \\
+W42-CrossBasin (15\% W41b enc + W42-HS head, \texttt{o1}) & 42.62 & 57.01 & 38.26 & 14.10 & 61.29 & Encoder basin barrier (-0.08 vs W42-HS) \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Wave 51--53 Allowlisted Multi-Scale Teacher Trust-Region \& Gen-2 Self-Distillation}} \\
+W51b-Allow380 (380M + W38 \texttt{o4} TR-KD, EMA, \texttt{o1}) & 42.87 & 57.15 & 38.51 & 14.23 & 61.59 & 3.1 / 28.1 ms (o4=43.07) \\
+W53a-Gen2 (Perm-Inv + Allow380 soup, \texttt{o1} / \texttt{o4}) & 42.92 & 57.20 & 38.54 & 14.24 & 62.00 & 2.9 / 25.0 ms (o4=43.10) \\
+W53c-Enc (3-way lower-enc anchor soup, \texttt{o1}) & 42.93 & 57.22 & 38.52 & 14.12 & 62.04 & 2.3 / 21.8 ms (Gen-2 anchor for DSBM) \\
+W53c-LW (DSBM split-12, 3-way, \texttt{o1} / \texttt{o4}) & 42.99 & 57.24 & 38.58 & 14.16 & 61.89 & 2.3 / 21.8 ms (o4=43.14, 38.83 Br) \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Wave 54--55 Depth-Stratified Basin Merging (DSBM) \& Steep-LLRD Scaling}} \\
+DSBM $s=0$ (Uniform 3-way soup, layers 0--23 + head, \texttt{o1}) & 42.80 & 57.04 & 38.40 & 14.03 & 61.23 & 12.50 Home; un-anchored early layers \\
+DSBM $s=8$ (Anchor layers 0--7, merge 8--23 + head, \texttt{o1}) & 42.93 & 57.18 & 38.52 & 14.13 & 61.68 & 14.77 Home (+2.27 vs uniform) \\
+DSBM $s=12$ (Anchor layers 0--11, merge 12--23 + head, \texttt{o1}) & 42.98 & 57.23 & 38.59 & 14.20 & 61.93 & 15.91 Home (+3.41) \\
+\textbf{DSBM $s=14$ / W54b-Tri (Anchor 0--13, 3-way, \texttt{o1})} & 43.00 & 57.25 & 38.56 & 14.07 & 62.10 & 2.3 / 21.8 ms; 17.05 Home (o4=43.12) \\
+DSBM $s=16$ (Anchor layers 0--15, merge 16--23 + head, \texttt{o1}) & 42.96 & 57.23 & 38.54 & 14.14 & 62.14 & 17.05 Home (narrower upper band) \\
+DSBM $s=24$ (Head-only merge, frozen 0--23, \texttt{o1}) & 42.94 & 57.21 & 38.55 & 14.22 & 62.08 & 17.05 Home (misses mid-high sem. merge) \\
+W54b / W55b Steep-LLRD Gen-3 / Gen-4 (single model, \texttt{o1}) & 42.91 & 57.14 & 38.52 & 14.14 & 61.62 & 2.3 / 21.7 ms; Gen-4 W55b=42.89 \\
+W54c-TriCD (DSBM $s=12$ w/ W54c Gen-3 arm, \texttt{o1}) & 43.00 & 57.23 & 38.62 & 14.24 & 61.86 & 3.1 / 28.4 ms (38.62 Br) \\
+\textbf{Herb-150M-Quad-DSBM (\texttt{z54c\_quad\_s12}, \texttt{o1})} & 43.01 & 57.25 & 38.60 & 14.17 & 61.92 & 3.1 / 28.2 ms (150M o1 SOTA; +0.26 vs Amber) \\
+\textbf{Herb-150M-Quad-DSBM (\texttt{z54c\_quad\_s12}, \texttt{o4})} & 43.14 & 57.35 & 38.81 & 14.61 & 62.15 & 4.5 / 74.6 ms (38.81 Br; 62.15 Tools) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}

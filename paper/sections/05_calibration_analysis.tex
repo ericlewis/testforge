@@ -1,0 +1,26 @@
+\section{Calibration, Policy Control, and Capability Boundaries}
+\label{sec:calibration_analysis}
+
+\subsection{Log-Cardinality Temperature Scaling}
+Because Decision Index 0.3 and production routing workflows span candidate sets from $K=2$ binary \texttt{noul} queries to $K>150$ API catalogs, a single scalar temperature cannot align probability sharpness across option counts. Although Eq.~\eqref{eq:hybrid_readout} learns $c_\tau \log(K/2)$ end to end, post-hoc \texttt{LogCardinalityTemperatureCalibrator} further lowers expected calibration error (ECE) on held-out out-of-distribution (\texttt{v11\_ood\_cal}) data without changing argmax ranking by fitting six FP64 parameters $(a_\tau, b_\tau)_{\tau=0}^2$ via bounded L-BFGS-B minimizing sample-weighted $\mathrm{NLL} + 0.25\,\mathrm{Brier} + 10^{-4}\|\theta\|_2^2$ (updated to $0.10\,\mathrm{Brier}$ in Waves 57--58):
+\begin{equation}
+  T(\tau, K) = \exp\!\Big(\mathrm{clip}\big(a_\tau + b_\tau \log(K / 2),\, -2.5,\, 2.5\big)\Big), \qquad
+  \hat{p}(y \mid x, q) = \mathrm{softmax}(z / T(\tau, K)).
+\end{equation}
+Strict positivity $T(\tau, K) > 0$ preserves top-1 predictions while aligning confidence across small and large menus. In Wave 58 calibration sweeps across ten Wave 41 checkpoints, \textbf{Herb-150M-W41c-Frozen} achieves the lowest post-hoc macro-NLL ($0.6424$) and ECE ($0.0685$) alongside \textbf{W41-HeadSoup} ($0.6530$ NLL, $0.7377$ macro-accuracy).
+
+\subsection{Separation of Calibrated Beliefs from Application Policy}
+Consistent with Figure~\ref{fig:architecture}, calibrated probabilities represent epistemic \emph{beliefs}, never hard-coded operational actions \citep{simon1955behavioral}. Downstream software turns $\hat{p}(y \mid x, q)$ into minimum-risk actions under asymmetric cost matrices $C(a,y)$:
+\[
+  a^{\star}(x, q) = \arg\min_{a \in \mathcal{A}} \sum_{y \in \mathcal{C}_q} \hat{p}(y \mid x, q)\, C(a, y),
+\]
+guarded by deterministic pre-checks (regex/schema validation, incomplete-visibility rejection) and finite-sample Clopper--Pearson upper error bounds \citep{clopper1934use} when qualifying automation gates on customer workflows. Throughout, public Decision Index 0.3 metrics report strictly zero-shot benchmark evidence rather than domain-qualified deployment guarantees.
+
+\subsection{Honest Scope Boundaries and Failure Analysis}
+Inspecting all 43 benchmarks (Table~\ref{tab:per_benchmark} in Appendix~\ref{app:benchmarks}) highlights two structural limits of a 150M non-CoT encoder:
+
+\paragraph{1.\ Single-Pass Code Execution (\texttt{CRUXEval}).}
+Earlier 150M checkpoints such as \textbf{Herb-150M-EmbedDonor} ($44.04\%$ raw / $11.21$ skill) and Wave 7 checkpoints ($44.39\%$ raw) exceeded random chance ($36.97\%$) on \texttt{CRUXEval} (570 requests), whereas Wave 20--36 domain specialization pulled \textbf{Herb-150M-W36} down to $34.04\%$ ($0.00$ skill; $34.56\%$ on \textbf{W38}). Moreover, injecting 24k synthetic Python rows in Wave 36 failed to recover \texttt{CRUXEval}---drifting down from $34.04\%$ (step 600) to $32.11\%$ (EMA). Auditing the generator uncovered three structural causes: (i) 8 rigid synthetic templates over a small string pool, (ii) 4--5 options per item mismatched against DI 0.3's $\approx 37\%$ baseline, and (iii) hard one-hot labels lacking uncertainty over near-miss bug distractors. Completing the $32{,}000$-row execution-verified stdlib Python corpus (\texttt{v38\_pyexec\_32k}) and distilling it in Wave 41 lifts \textbf{W41c-Frozen} to \textbf{\HerbWFourOneCOFourCrux{}\%} raw (plus $35.44\%$ on \textbf{W41a} and $35.26\%$ on \textbf{W40b}), recovering $+1.75$\,pp over Wave 36 while confirming that clearing the $36.97\%$ chance floor without scratchpads remains constrained by multi-step execution state at 150M.
+
+\paragraph{2.\ Multi-Hop Arithmetic and Subjective Arts.}
+Non-CoT symbolic chaining without scratchpads (\texttt{HLE}: $14.77$--$16.37\%$ vs.\ $16.41\%$ chance; \texttt{GSM8K}: $17.82$--$18.84\%$ vs.\ $25.00\%$ chance) and aesthetic judgment (\texttt{Arts}: \HerbWFourOneBArts{} on \textbf{W41b-FullEnc} and \HerbBestOOneArts{} on \textbf{Quad-DSBM} compared to $37.53$ for the prior 150M baseline; \texttt{Home\_Appliance}: lifted to \HerbTriDSBMHome{} under DSBM anchoring; \texttt{POP909-CL} $8.57$--$14.50$, \texttt{cfcolor} $16.05$--$16.53$) define the primary remaining boundaries at 150M. Wave 39 symmetric permutation-consistency KL compresses the single-pass vs.\ 4-order gap from \HerbWThreeEightOrderGap{} to \HerbPermKLGapSixHundred{}, complemented by \texttt{v39\_arts\_math\_60k}, \texttt{v40\_home\_habermas\_humor\_60k}, and Wave 55 \texttt{v47\_60k} real-prompt allowlisted distillation under Shared-RoPE \texttt{flat} equivariance (Proposition~\ref{prop:shared_rope}).

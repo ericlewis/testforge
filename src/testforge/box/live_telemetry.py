@@ -2,36 +2,52 @@
 
 from __future__ import annotations
 
+import ast
+import base64
 import json
+import os
+import pty
 import re
+import select
 import subprocess
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-RTX_SSH_TARGET = "root@93.91.156.110"
-RTX_SSH_PORT = "41362"
+RTX_SSH_TARGET = "root@195.146.103.55"
+RTX_SSH_PORT = "40921"
 AMBER_150M_SCORE = 42.75
+SSH_KEY_PATH = "/Users/ericlewis/.ssh/id_ed25519"
 
-RTX_CLUSTERS: list[dict[str, str]] = [
-    {"id": "rtx1", "label": "RTX-1", "tier": "Max-Q", "target": "root@93.91.156.110", "port": "41362"},
-    {"id": "rtx2", "label": "RTX-2", "tier": "Server", "target": "root@69.7.162.133", "port": "14131"},
-    {"id": "rtx3", "label": "RTX-3", "tier": "WS", "target": "root@ssh7.vast.ai", "port": "18474"},
-    {"id": "rtx4", "label": "RTX-4", "tier": "WS", "target": "root@ssh7.vast.ai", "port": "11518"},
+RTX_CLUSTERS: list[dict[str, Any]] = [
+    {"id": "rtx1", "label": "R1 · VL", "tier": "8×PRO6K", "target": "root@195.146.103.55", "port": "40921", "gpus_expected": 8},
+    {"id": "rtx3", "label": "R3 · Omni", "tier": "8×PRO6K", "target": "root@8.17.147.163", "port": "42202", "gpus_expected": 8},
+    {"id": "rtx2", "label": "R2 · Stby", "tier": "8×PRO6K", "target": "root@69.7.162.133", "port": "16826", "gpus_expected": 8},
+    {"id": "rtx5", "label": "R5 · Stby", "tier": "8×PRO6K", "target": "root@69.7.162.133", "port": "18420", "gpus_expected": 8},
 ]
+
+RUNPOD_NODE: dict[str, Any] = {
+    "id": "runpod_h100",
+    "label": "RunPod · H100",
+    "tier": "1×H100 80G",
+    "target": "hqo9pwhliknhpc-6441223e@ssh.runpod.io",
+    "key": SSH_KEY_PATH,
+    "gpus_expected": 1,
+}
 
 SPARK_NODES: list[tuple[str, str]] = [
     ("bolt", "Reserved teammate node"),
-    ("breeze", "Karpo-31B v21_v10_s2 scorer"),
-    ("bliss", "Karpo-31B v21_v10_s2 scorer"),
-    ("bubbles", "Karpo-31B v21_v10_s2 scorer"),
-    ("banana", "Karpo-31B v21_v10_s2 scorer"),
-    ("buttercup", "Karpo-31B v21_v10_s2 scorer"),
-    ("bunny", "Hard-example miner (203k TSJ)"),
-    ("blossom", "Cross-cluster soup sweeper"),
+    ("breeze", "DGX Spark standby"),
+    ("bliss", "DGX Spark standby"),
+    ("bubbles", "GB10 verify + ONNX CPU"),
+    ("banana", "DGX Spark standby"),
+    ("buttercup", "DGX Spark standby"),
+    ("bunny", "DGX Spark standby"),
+    ("blossom", "DGX Spark standby"),
 ]
 
 _WAVE_RE = re.compile(r"rtx6000_(v\d+(?:_\d+)?|pilot|ablations|migration)")
@@ -179,13 +195,13 @@ def _fmt_eta_short(eta_s: Any) -> str:
 
 
 def _classify_rtx_cluster(c: dict[str, Any]) -> None:
-    """Compute display `kind`, `phase`, `headline`, `pct`, `eta_s`, and throughput for one RTX cluster."""
+    """Compute display `kind`, `phase`, `headline`, `pct`, `eta_s`, and throughput for one compute cluster."""
     gpus = c.get("gpus") or []
     busy_gpus = sum(1 for g in gpus if float(g.get("util_pct") or 0) > 8.0 or float(g.get("mem_used_mb") or 0) > 1000.0)
     avg_util = round(sum(float(g.get("util_pct") or 0.0) for g in gpus) / max(1, len(gpus)))
     tot_power = round(sum(float(g.get("power_w") or 0.0) for g in gpus))
     c["gpus_busy"] = busy_gpus
-    c["gpus_total"] = len(gpus) or 8
+    c["gpus_total"] = len(gpus) or int(c.get("gpus_expected") or 8)
     c["avg_util"] = avg_util
     c["total_power_w"] = tot_power
 
@@ -196,6 +212,142 @@ def _classify_rtx_cluster(c: dict[str, Any]) -> None:
     procs = "\n".join(c.get("active_procs") or [])
     active_runs = c.get("active_runs") or []
     di03_live = c.get("di03_live")
+    mm = c.get("mm_status") or {}
+
+    if "verify_and_publish_mm" in procs:
+        mode = "OMNI VERIFY" if "--mode omni" in procs else "VL VERIFY"
+        c.update({
+            "kind": "eval",
+            "phase": mode,
+            "headline": "Verifying + Publishing HF",
+            "pct": 85.0,
+            "eta_s": None,
+            "eta_human": "--",
+            "tok_per_sec": 0.0,
+            "best_val_str": "Parity + FP8 gates",
+        })
+        return
+
+    if "eval_nanowhale" in procs:
+        c.update({
+            "kind": "eval",
+            "phase": "NANO EVAL",
+            "headline": "Evaluating JevBench + 4-Set",
+            "pct": 90.0,
+            "eta_s": None,
+            "eta_human": "--",
+            "tok_per_sec": 0.0,
+            "best_val_str": "Running benchmarks",
+        })
+        return
+
+    if "train_vl_mm" in procs:
+        vl = mm.get("vl") or {}
+        st = vl.get("stage") or "stage1"
+        step = int(vl.get("step") or 0)
+        tot = max(1, int(vl.get("total_steps") or (400 if st == "stage1" else 2000)))
+        elapsed = vl.get("elapsed_s")
+        # Stage 1 (400) + Stage 2 (2000) overall pipeline progress
+        pct = round(min(99.5, (17.0 * step / tot) if st == "stage1" else (17.0 + 83.0 * step / tot)), 1)
+        eta_s = None
+        if elapsed and step > 0 and step < tot:
+            rate = float(elapsed) / step
+            rem_cur = (tot - step) * rate
+            eta_s = round(rem_cur + (820.0 if st == "stage1" else 0.0))
+        ev = vl.get("eval") or {}
+        if ev.get("overall") is not None:
+            val_str = f"overall {float(ev['overall']):.2f}%"
+        elif vl.get("loss") is not None:
+            val_str = f"loss {float(vl['loss']):.4f}"
+        else:
+            val_str = "starting"
+        short_st = "S1" if st == "stage1" else "S2"
+        c.update({
+            "kind": "train",
+            "phase": f"VL {short_st}",
+            "headline": f"Herb-240M-VL · {short_st} {step}/{tot}",
+            "pct": pct,
+            "eta_s": eta_s,
+            "eta_human": _fmt_eta_short(eta_s),
+            "tok_per_sec": 0.0,
+            "best_val_str": val_str,
+        })
+        return
+
+    if "build_vl_corpus" in procs:
+        vl = mm.get("vl") or {}
+        k = int(vl.get("corpus_step") or 0)
+        cn = vl.get("corpus_name") or "datasets"
+        pct = round(100.0 * k / 7.0, 1) if k > 0 else 5.0
+        c.update({
+            "kind": "karpo",
+            "phase": "VL DATA",
+            "headline": f"VL corpus ({k}/7 {cn})",
+            "pct": pct,
+            "eta_s": None,
+            "eta_human": "--",
+            "tok_per_sec": 0.0,
+            "best_val_str": f"{k}/7 datasets",
+        })
+        return
+
+    if "train_omni_mm" in procs:
+        om = mm.get("omni") or {}
+        st = om.get("stage") or "stage1"
+        step = int(om.get("step") or 0)
+        tot = max(1, int(om.get("total_steps") or (400 if st == "stage1" else 1400)))
+        elapsed = om.get("elapsed_s")
+        pct = round(min(99.5, (22.0 * step / tot) if st == "stage1" else (22.0 + 78.0 * step / tot)), 1)
+        eta_s = None
+        if elapsed and step > 0 and step < tot:
+            rate = float(elapsed) / step
+            rem_cur = (tot - step) * rate
+            eta_s = round(rem_cur + (500.0 if st == "stage1" else 0.0))
+        ev = om.get("eval") or {}
+        bits = []
+        if ev.get("overall") is not None:
+            bits.append(f"{float(ev['overall']):.1f}%")
+        if ev.get("MInDS-14") is not None:
+            bits.append(f"M14 {float(ev['MInDS-14']):.1f}%")
+        if om.get("loss") is not None:
+            bits.append(f"loss {float(om['loss']):.4f}")
+        short_st = "S1" if st == "stage1" else "S2"
+        tag_v = "v2" if om.get("is_v2") else "v1"
+        c.update({
+            "kind": "train",
+            "phase": f"OMNI {short_st}",
+            "headline": f"Herb-Omni {tag_v} · {short_st} {step}/{tot}",
+            "pct": pct,
+            "eta_s": eta_s,
+            "eta_human": _fmt_eta_short(eta_s),
+            "tok_per_sec": 0.0,
+            "best_val_str": " · ".join(bits) if bits else "starting",
+        })
+        return
+
+    if "train_nanowhale" in procs:
+        nw = mm.get("nanowhale") or {}
+        step = int(nw.get("step") or 0)
+        tot = max(1, int(nw.get("total_steps") or 2000))
+        elapsed = nw.get("elapsed_s")
+        pct = round(min(99.5, 100.0 * step / tot), 1)
+        eta_s = round((tot - step) * (float(elapsed) / step)) if (elapsed and step > 0 and step < tot) else None
+        bits = []
+        if nw.get("val_acc_pct") is not None:
+            bits.append(f"val {float(nw['val_acc_pct']):.2f}%")
+        if nw.get("loss") is not None:
+            bits.append(f"loss {float(nw['loss']):.4f}")
+        c.update({
+            "kind": "train",
+            "phase": "NANOWHALE",
+            "headline": f"nanowhale-100m · {step}/{tot}",
+            "pct": pct,
+            "eta_s": eta_s,
+            "eta_human": _fmt_eta_short(eta_s),
+            "tok_per_sec": 0.0,
+            "best_val_str": " · ".join(bits) if bits else "starting",
+        })
+        return
 
     if di03_live or ("native_di03_8gpu" in procs and "--mode full" in procs):
         d_pct = float((di03_live or {}).get("pct") or 5.0)
@@ -272,7 +424,7 @@ def _classify_rtx_cluster(c: dict[str, Any]) -> None:
         c.update({
             "kind": "eval" if "native_di03" in procs else "train",
             "phase": "SCREEN" if "native_di03" in procs else "ACTIVE",
-            "headline": "Screening fixed-1k" if "native_di03" in procs else "Initializing / Souping",
+            "headline": "Screening fixed-1k" if "native_di03" in procs else "Active job",
             "pct": 50.0,
             "eta_s": None,
             "eta_human": "--",
@@ -281,10 +433,27 @@ def _classify_rtx_cluster(c: dict[str, Any]) -> None:
         })
         return
 
+    # Check if nanowhale finished cleanly on RunPod
+    nw_done = (mm.get("nanowhale") or {}).get("eval_results") or (mm.get("nanowhale") or {}).get("saved")
+    if c.get("id") == "runpod_h100" and nw_done:
+        nw = mm["nanowhale"]
+        val_s = f"val {float(nw['val_acc_pct']):.2f}%" if nw.get("val_acc_pct") is not None else "SAVED"
+        c.update({
+            "kind": "eval",
+            "phase": "DONE",
+            "headline": "nanowhale-100m finished",
+            "pct": 100.0,
+            "eta_s": 0,
+            "eta_human": "--",
+            "tok_per_sec": 0.0,
+            "best_val_str": val_s,
+        })
+        return
+
     c.update({
         "kind": "idle",
-        "phase": "IDLE",
-        "headline": "No active GPU process",
+        "phase": "STANDBY",
+        "headline": "Standby / Ready",
         "pct": 0.0,
         "eta_s": None,
         "eta_human": "--",
@@ -293,10 +462,10 @@ def _classify_rtx_cluster(c: dict[str, Any]) -> None:
     })
 
 
-def _probe_one_rtx(cluster: dict[str, str]) -> dict[str, Any]:
+def _probe_one_rtx(cluster: dict[str, Any]) -> dict[str, Any]:
     """Probe a single 8-GPU RTX PRO 6000 cluster over SSH."""
     remote_py = r"""
-import glob, json, re, shutil, subprocess, time
+import ast, glob, json, re, shutil, subprocess, time
 from pathlib import Path
 
 now = time.time()
@@ -311,6 +480,7 @@ out = {
     "di03_completed": [],
     "latest_fixed1k": None,
     "v21_longctx_chunks": 0,
+    "mm_status": {},
 }
 
 try:
@@ -343,22 +513,102 @@ except Exception as exc:
 
 try:
     ps_out = subprocess.check_output(["ps", "-eo", "pid,etime,args"], text=True, timeout=2)
-    keys = ("train_from_scratch", "native_di03_8gpu", "prepare_v17_pack", "run_v21_", "run_w205", "run_v20l", "run_v20r", "run_v20p", "run_w3", "run_rtx4_", "build_v3", "chain_post_", "chain_after_", "watchdog_resume")
+    keys = (
+        "train_from_scratch", "native_di03_8gpu", "prepare_v17_pack",
+        "train_vl_mm", "build_vl_corpus", "train_omni_mm", "verify_and_publish_mm",
+        "eval_nanowhale", "export_and_bench_onnx", "screen_v2_candidates", "torchrun",
+    )
     full_lines = []
     for ln in ps_out.splitlines():
-        if any(k in ln for k in keys) and "grep" not in ln and "bash -c" not in ln:
+        if any(k in ln for k in keys) and "grep" not in ln and "bash -c" not in ln and "ssh " not in ln:
             full_lines.append(ln.strip())
             out["active_procs"].append(ln.strip()[:260])
 except Exception:
     full_lines = []
 
 procs_joined = "\n".join(full_lines)
-active_out_dirs = set(re.findall(r"--out-dir\s+(\S+)", procs_joined))
 
+# Parse VL status if present
+vl_log = Path("/workspace/mm/r1_vl.log")
+vl_ver = Path("/workspace/vl_verify.json")
+if vl_log.is_file() or vl_ver.is_file():
+    vl_info = {"verified": False}
+    if vl_log.is_file():
+        txt = vl_log.read_text(encoding="utf-8", errors="ignore")
+        cm = re.findall(r"\[(\d+)/7\]\s+Loading\s+([^\r\n]+)", txt)
+        if cm:
+            vl_info["corpus_step"] = int(cm[-1][0])
+            vl_info["corpus_name"] = cm[-1][1].strip()[:40]
+        sm = re.findall(r"\[(stage1|stage2)\]\s+step\s+(\d+)/(\d+)\s+loss=([0-9.]+)\s+elapsed=([0-9.]+)s", txt)
+        if sm:
+            st, stp, tot, ls, el = sm[-1]
+            vl_info.update({"stage": st, "step": int(stp), "total_steps": int(tot), "loss": float(ls), "elapsed_s": float(el)})
+        em = re.findall(r"\[(stage1|stage2)\]\s+EVAL:\s*(\{[^\r\n]+\})", txt)
+        if em:
+            try:
+                vl_info["eval"] = ast.literal_eval(em[-1][1])
+                vl_info["eval_stage"] = em[-1][0]
+            except Exception:
+                pass
+        if "SAVED Herb-240M-VL" in txt:
+            vl_info["saved"] = True
+    if vl_ver.is_file():
+        try:
+            vd = json.loads(vl_ver.read_text(encoding="utf-8"))
+            vl_info.update({"verified": True, "verify": vd})
+        except Exception:
+            pass
+    out["mm_status"]["vl"] = vl_info
+
+# Parse Omni status if present (prefer v2 log)
+omni_v2 = Path("/workspace/mm/omni_train_v2.log")
+omni_v1 = Path("/workspace/mm/omni_train.log")
+omni_log = omni_v2 if omni_v2.is_file() else (omni_v1 if omni_v1.is_file() else None)
+omni_ver = Path("/workspace/omni_verify.json")
+if omni_log is not None or omni_ver.is_file():
+    om_info = {"verified": False, "is_v2": bool(omni_log is not None and omni_log.name.endswith("v2.log"))}
+    # Always capture v1 baseline if v2 is running
+    if omni_v1.is_file():
+        t1 = omni_v1.read_text(encoding="utf-8", errors="ignore")
+        e1 = re.findall(r"\[stage2\]\s+EVAL:\s*(\{[^\r\n]+\})", t1)
+        if e1:
+            try:
+                om_info["v1_eval"] = ast.literal_eval(e1[-1])
+            except Exception:
+                pass
+    if omni_log is not None:
+        txt = omni_log.read_text(encoding="utf-8", errors="ignore")
+        sm = re.findall(r"\[(stage1|stage2)\]\s+step\s+(\d+)/(\d+)\s+loss=([0-9.]+)\s+elapsed=([0-9.]+)s", txt)
+        if sm:
+            st, stp, tot, ls, el = sm[-1]
+            om_info.update({"stage": st, "step": int(stp), "total_steps": int(tot), "loss": float(ls), "elapsed_s": float(el)})
+        em = re.findall(r"(?:EVAL|MID_EVAL):\s*(\{[^\r\n]+\})", txt)
+        if em:
+            try:
+                om_info["eval"] = ast.literal_eval(em[-1])
+            except Exception:
+                pass
+        am = re.findall(r"\[AudioDecisionBench-v0 ZERO-SHOT\]\s*(\{[^\r\n]+\})", txt)
+        if am:
+            try:
+                adb_d = ast.literal_eval(am[-1])
+                om_info["adb_overall"] = adb_d.get("overall")
+            except Exception:
+                pass
+        if "SAVED Herb-Omni" in txt:
+            om_info["saved"] = True
+    if omni_ver.is_file():
+        try:
+            od = json.loads(omni_ver.read_text(encoding="utf-8"))
+            om_info.update({"verified": True, "verify": od})
+        except Exception:
+            pass
+    out["mm_status"]["omni"] = om_info
+
+active_out_dirs = set(re.findall(r"--out-dir\s+(\S+)", procs_joined))
 STEP_RE = re.compile(r"\[step\s+(\d+)/(\d+)\]\s+loss=([0-9.]+).*?tok/s=([0-9.]+)\s+eta=([0-9.]+)s")
 VAL_RE = re.compile(r"\[epoch\s+([0-9.]+)\s+step\s+(\d+)\s+VAL\].*?ema\([^)]*\)\s+acc=([0-9.]+)\s+kl=([0-9.]+)\s+ece=([0-9.]+)")
 
-seen_tags = set()
 if "train_from_scratch" in procs_joined:
     log_cands = []
     for base in glob.glob("/dev/shm/v*_karpo"):
@@ -372,7 +622,6 @@ if "train_from_scratch" in procs_joined:
     for od in sorted(active_out_dirs):
         p = Path(od)
         tag = p.name
-        seen_tags.add(tag)
         rec = {"tag": tag, "step": 0, "total_steps": 0, "pct": 0.0, "loss": None, "tok_per_sec": 0.0, "eta_s": None, "latest_eval": None, "best_eval": None}
         tp = p / "telemetry.jsonl"
         if tp.is_file():
@@ -389,8 +638,7 @@ if "train_from_scratch" in procs_joined:
                     st = int(obj.get("step") or 0)
                     tot = max(1, int(obj.get("total_steps") or 1))
                     rec.update({
-                        "step": st,
-                        "total_steps": tot,
+                        "step": st, "total_steps": tot,
                         "pct": round(min(99.9, 100.0 * st / tot), 1),
                         "loss": obj.get("loss"),
                         "tok_per_sec": float(obj.get("tok_per_sec") or 0.0),
@@ -440,9 +688,7 @@ for d in di03_dirs:
     elif (dp / "shards").is_dir() and "native_di03_8gpu" in procs_joined:
         shard_files = sorted((dp / "shards").glob("out_*.jsonl"))
         if shard_files:
-            done_lines = 0
-            newest_m = 0.0
-            oldest_m = now
+            done_lines, newest_m, oldest_m = 0, 0.0, now
             for sf in shard_files:
                 try:
                     stt = sf.stat()
@@ -456,27 +702,8 @@ for d in di03_dirs:
             el = max(5.0, newest_m - oldest_m) if newest_m > oldest_m else None
             rate = (done_lines / el) if el else None
             eta_s = round((140620 - done_lines) / rate) if (rate and rate > 10 and done_lines < 140620) else None
-            out["di03_live"] = {
-                "model_id": dp.name,
-                "completed": done_lines,
-                "total": 140620,
-                "pct": pct,
-                "req_per_sec": round(rate, 1) if rate else None,
-                "eta_s": eta_s,
-                "active_shards": len(shard_files),
-            }
+            out["di03_live"] = {"model_id": dp.name, "completed": done_lines, "total": 140620, "pct": pct, "req_per_sec": round(rate, 1) if rate else None, "eta_s": eta_s, "active_shards": len(shard_files)}
 
-best_fk = None
-for fp in glob.glob("/dev/shm/v*_karpo/screen/*/summary.json"):
-    try:
-        fd = json.loads(Path(fp).read_text(encoding="utf-8"))
-        sc = float(fd.get("balanced_skill") or 0.0)
-        if best_fk is None or sc > best_fk["balanced_skill"]:
-            best_fk = {"name": fd.get("name") or Path(fp).parent.name, "balanced_skill": sc}
-    except Exception:
-        pass
-out["latest_fixed1k"] = best_fk
-out["v21_longctx_chunks"] = len(glob.glob("/dev/shm/v21_karpo/tmp/chunks/v21_longctx/*.parquet"))
 print(json.dumps(out))
 """
     cmd = [
@@ -484,11 +711,21 @@ print(json.dumps(out))
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=3",
         "-o", "StrictHostKeyChecking=no",
-        "-p", cluster["port"],
-        cluster["target"],
+        "-o", "IdentitiesOnly=yes",
+        "-i", SSH_KEY_PATH,
+        "-p", str(cluster["port"]),
+        str(cluster["target"]),
         "python3 -",
     ]
-    base = {"id": cluster["id"], "label": cluster["label"], "tier": cluster["tier"], "online": False, "gpus": [], "active_runs": []}
+    base = {
+        "id": cluster["id"],
+        "label": cluster["label"],
+        "tier": cluster["tier"],
+        "gpus_expected": cluster.get("gpus_expected", 8),
+        "online": False,
+        "gpus": [],
+        "active_runs": [],
+    }
     try:
         res = subprocess.run(cmd, input=remote_py, text=True, capture_output=True, timeout=10, check=False)
         if res.returncode != 0:
@@ -501,7 +738,12 @@ print(json.dumps(out))
             _classify_rtx_cluster(base)
             return base
         parsed = json.loads(lines[-1])
-        parsed.update({"id": cluster["id"], "label": cluster["label"], "tier": cluster["tier"]})
+        parsed.update({
+            "id": cluster["id"],
+            "label": cluster["label"],
+            "tier": cluster["tier"],
+            "gpus_expected": cluster.get("gpus_expected", 8),
+        })
         _classify_rtx_cluster(parsed)
         return parsed
     except Exception as exc:
@@ -510,13 +752,178 @@ print(json.dumps(out))
         return base
 
 
+def _probe_runpod_h100(node: dict[str, Any]) -> dict[str, Any]:
+    """Probe the RunPod 1x H100 pod over PTY SSH (read-only)."""
+    remote_script = r"""
+import ast, json, re, shutil, subprocess
+from pathlib import Path
+out = {"online": True, "gpus": [], "active_procs": [], "active_runs": [], "mm_status": {}, "shm": None, "root_disk": None}
+try:
+    rdu = shutil.disk_usage("/workspace")
+    out["root_disk"] = {"total_gb": round(rdu.total / (1024 ** 3), 1), "free_gb": round(rdu.free / (1024 ** 3), 1)}
+except Exception:
+    pass
+try:
+    nv = subprocess.check_output(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw", "--format=csv,noheader,nounits"], text=True, timeout=3)
+    for ln in nv.strip().splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 7:
+            out["gpus"].append({"index": int(parts[0]), "name": parts[1], "util_pct": float(parts[2]) if parts[2] not in ("N/A", "[N/A]", "") else 0.0, "mem_used_mb": float(parts[3]), "mem_total_mb": float(parts[4]), "temp_c": float(parts[5]) if parts[5] not in ("N/A", "[N/A]", "") else 0.0, "power_w": float(parts[6]) if parts[6] not in ("N/A", "[N/A]", "") else 0.0})
+except Exception as exc:
+    out["gpu_error"] = str(exc)
+try:
+    ps_out = subprocess.check_output(["ps", "-eo", "pid,etime,args"], text=True, timeout=2)
+    for ln in ps_out.splitlines():
+        if ("train_nanowhale" in ln or "eval_nanowhale" in ln) and "grep" not in ln and "bash -c" not in ln:
+            out["active_procs"].append(ln.strip()[:260])
+except Exception:
+    pass
+nw = {}
+lp = Path("/workspace/nanowhale/train_h100.log")
+if lp.is_file():
+    txt = lp.read_text(encoding="utf-8", errors="ignore")
+    sm = re.findall(r"\[nanowhale\]\s+step\s+(\d+)/(\d+)\s+loss=([0-9.]+)\s+elapsed=([0-9.]+)s", txt)
+    if sm:
+        stp, tot, ls, el = sm[-1]
+        nw.update({"step": int(stp), "total_steps": int(tot), "loss": float(ls), "elapsed_s": float(el)})
+    vm = re.findall(r"\[step\s+(\d+)\]\s+v11_val_balanced:\s*(\{[^}]+\})", txt)
+    if vm:
+        try:
+            vd = ast.literal_eval(vm[-1][1])
+            nw["val_step"] = int(vm[-1][0])
+            nw["val_acc_pct"] = vd.get("acc_pct")
+        except Exception:
+            m_acc = re.search(r"acc_pct['\"]?\s*:\s*([0-9.]+)", vm[-1][1])
+            if m_acc:
+                nw["val_step"] = int(vm[-1][0])
+                nw["val_acc_pct"] = float(m_acc.group(1))
+    if "SAVED ->" in txt:
+        nw["saved"] = True
+ep = Path("/workspace/nanowhale/out_h100/eval_results.json")
+if ep.is_file():
+    try:
+        nw["eval_results"] = json.loads(ep.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+out["mm_status"]["nanowhale"] = nw
+print("__RP_JSON__" + json.dumps(out))
+"""
+    b64 = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+    marker = f"__RP_END_{uuid.uuid4().hex[:8]}__"
+    base = {
+        "id": node["id"],
+        "label": node["label"],
+        "tier": node["tier"],
+        "gpus_expected": int(node.get("gpus_expected") or 1),
+        "online": False,
+        "gpus": [],
+        "active_runs": [],
+    }
+    master = -1
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            ["ssh", "-tt", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=no", "-i", str(node["key"]), str(node["target"])],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+        )
+        os.close(slave)
+        buf = b""
+        t0 = time.monotonic()
+        sent = False
+        cmd_line = f"python3 -c \"import base64;exec(base64.b64decode('{b64}'))\"\necho {marker}\n".encode("utf-8")
+        while time.monotonic() - t0 < 10.0:
+            r, _, _ = select.select([master], [], [], 0.25)
+            if r:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if not sent and (b"root@" in buf or b":/#" in buf or b"# " in buf or time.monotonic() - t0 > 3.0):
+                    sent = True
+                    os.write(master, cmd_line)
+                if marker.encode("utf-8") in buf and b"__RP_JSON__" in buf:
+                    time.sleep(0.1)
+                    while select.select([master], [], [], 0.05)[0]:
+                        try:
+                            more = os.read(master, 8192)
+                        except OSError:
+                            break
+                        if not more:
+                            break
+                        buf += more
+                    break
+            elif not sent and time.monotonic() - t0 > 3.5:
+                sent = True
+                os.write(master, cmd_line)
+
+        text = buf.decode("utf-8", errors="ignore")
+        json_line = None
+        for ln in text.splitlines():
+            if "__RP_JSON__" in ln:
+                raw_j = ln.split("__RP_JSON__", 1)[1].strip()
+                if raw_j.startswith("{"):
+                    json_line = raw_j
+        if not json_line:
+            base["error"] = "no JSON from RunPod probe"
+            _classify_rtx_cluster(base)
+            return base
+        parsed = json.loads(json_line)
+        parsed.update({
+            "id": node["id"],
+            "label": node["label"],
+            "tier": node["tier"],
+            "gpus_expected": int(node.get("gpus_expected") or 1),
+        })
+        _classify_rtx_cluster(parsed)
+        return parsed
+    except Exception as exc:
+        base["error"] = str(exc)
+        _classify_rtx_cluster(base)
+        return base
+    finally:
+        if master >= 0:
+            try:
+                os.write(master, b"exit\n")
+            except OSError:
+                pass
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+
+
 def _probe_rtx_cluster() -> dict[str, Any]:
     """Compatibility wrapper probing RTX-1."""
     return _probe_one_rtx(RTX_CLUSTERS[0])
 
 
 def _probe_one_spark(host: str, role: str) -> dict[str, Any]:
-    """Probe one DGX Spark node (Karpo scorer, bunny miner, blossom sweeper, or bolt reserved)."""
+    """Probe one DGX Spark node (read-only; bolt is strictly never contacted)."""
+    if host == "bolt":
+        return {
+            "host": "bolt",
+            "role": role,
+            "online": True,
+            "activity": "Reserved",
+            "activity_kind": "reserved",
+            "ram_used_gb": None,
+            "ram_total_gb": 128,
+            "gpu_util": 0.0,
+            "gpu_power_w": 0.0,
+        }
     script = r"""
 df -h --output=size,used,avail,pcent / | tail -n 1
 cat /proc/loadavg | awk '{print $1}'
@@ -669,12 +1076,136 @@ ps -eo args | grep -v 'bash -c' | grep -v 'earlyoom' | grep -v grep | grep -E 's
         return {"host": host, "role": role, "online": False, "activity": "Offline", "activity_kind": "idle", "error": str(exc)}
 
 
+def _build_herb_suite(
+    rtx_clusters: list[dict[str, Any]],
+    best_150: float,
+) -> list[dict[str, Any]]:
+    """Build concise live + published summary cards for the full Herb suite & experiments."""
+    vl = None
+    omni = None
+    nw = None
+    for c in rtx_clusters:
+        mm = c.get("mm_status") or {}
+        if mm.get("vl") and vl is None:
+            vl = (c, mm["vl"])
+        if mm.get("omni") and omni is None:
+            omni = (c, mm["omni"])
+        if mm.get("nanowhale") and nw is None:
+            nw = (c, mm["nanowhale"])
+
+    suite: list[dict[str, Any]] = [
+        {
+            "id": "herb_150m",
+            "name": "Herb-150M v1.1.1",
+            "status": "published",
+            "metric": f"{best_150:.2f} DI · 148/231 JB · 73.27% 4-Set",
+            "detail": "HF BF16/FP8/INT8 · TRT 0.92ms · ONNX INT8/INT4",
+        }
+    ]
+
+    # Herb-240M-VL
+    if vl is not None:
+        c_vl, d_vl = vl
+        if d_vl.get("verified") and isinstance(d_vl.get("verify"), dict):
+            vv = d_vl["verify"]
+            bf_ov = (vv.get("bf16_eval") or {}).get("overall")
+            fp_ov = (vv.get("fp8_eval") or {}).get("overall")
+            vr = vv.get("fp8_peak_vram_gib")
+            suite.append({
+                "id": "herb_240m_vl",
+                "name": "Herb-240M-VL",
+                "status": "published",
+                "metric": f"{bf_ov:.2f}% BF16 · {fp_ov:.2f}% FP8" if bf_ov is not None and fp_ov is not None else "Verified",
+                "detail": f"{vv.get('total_params', 245286397)/1e6:.1f}M params · {vr:.2f} GiB FP8" if vr is not None else "HF BF16/FP8",
+            })
+        elif d_vl.get("step"):
+            st = "S1" if d_vl.get("stage") == "stage1" else "S2"
+            ev_ov = (d_vl.get("eval") or {}).get("overall")
+            m = f"{st} {d_vl['step']}/{d_vl.get('total_steps', '?')} · loss {float(d_vl.get('loss', 0)):.3f}"
+            det = f"overall {float(ev_ov):.2f}%" if ev_ov is not None else (c_vl.get("eta_human") or "training")
+            suite.append({"id": "herb_240m_vl", "name": "Herb-240M-VL", "status": c_vl.get("kind", "train"), "metric": m, "detail": f"R1 · ETA {det}" if ev_ov is None else f"R1 · {det}"})
+        elif d_vl.get("corpus_step"):
+            suite.append({"id": "herb_240m_vl", "name": "Herb-240M-VL", "status": "karpo", "metric": f"Corpus {d_vl['corpus_step']}/7 ({d_vl.get('corpus_name', '')})", "detail": "R1 · staging VL data"})
+        else:
+            suite.append({"id": "herb_240m_vl", "name": "Herb-240M-VL", "status": c_vl.get("kind", "train"), "metric": c_vl.get("phase", "ACTIVE"), "detail": "R1 · " + str(c_vl.get("headline", ""))})
+    else:
+        suite.append({"id": "herb_240m_vl", "name": "Herb-240M-VL", "status": "idle", "metric": "Pending", "detail": "R1"})
+
+    # Herb-Omni
+    if omni is not None:
+        c_om, d_om = omni
+        if d_om.get("verified") and isinstance(d_om.get("verify"), dict):
+            ov = d_om["verify"]
+            bf = ov.get("bf16_eval") or {}
+            adb_ov = (ov.get("adb_eval") or {}).get("overall")
+            suite.append({
+                "id": "herb_omni",
+                "name": "Herb-Omni",
+                "status": "published",
+                "metric": f"{bf.get('overall', 0):.1f}% overall · M14 {bf.get('MInDS-14', 0):.1f}% · ESC {bf.get('ESC-50-4way', 0):.1f}%",
+                "detail": f"ADB-v0 {adb_ov:.1f}% · {ov.get('fp8_peak_vram_gib', 0):.2f} GiB FP8" if adb_ov is not None else "HF BF16/FP8",
+            })
+        else:
+            ev = d_om.get("eval") or {}
+            v1 = d_om.get("v1_eval") or {}
+            if d_om.get("step"):
+                st = "S1" if d_om.get("stage") == "stage1" else "S2"
+                vtag = "v2" if d_om.get("is_v2") else "v1"
+                m = f"{vtag} {st} {d_om['step']}/{d_om.get('total_steps', '?')} · loss {float(d_om.get('loss', 0)):.3f}"
+                if ev.get("MInDS-14") is not None:
+                    det = f"ov {float(ev.get('overall', 0)):.1f}% · M14 {float(ev['MInDS-14']):.1f}% · ESC {float(ev.get('ESC-50-4way', 0)):.1f}%"
+                elif v1:
+                    det = f"v1: {float(v1.get('overall', 0)):.1f}% (ESC {float(v1.get('ESC-50-4way', 0)):.1f}%, SC {float(v1.get('SpeechCommands-v0.02', 0)):.1f}%)"
+                else:
+                    det = f"R3 · ETA {c_om.get('eta_human', '--')}"
+                suite.append({"id": "herb_omni", "name": "Herb-Omni", "status": "train" if not d_om.get("saved") else "eval", "metric": m, "detail": det})
+            else:
+                suite.append({"id": "herb_omni", "name": "Herb-Omni", "status": c_om.get("kind", "train"), "metric": c_om.get("phase", "ACTIVE"), "detail": "R3"})
+    else:
+        suite.append({"id": "herb_omni", "name": "Herb-Omni", "status": "idle", "metric": "Pending", "detail": "R3"})
+
+    # nanowhale-100m
+    if nw is not None:
+        c_nw, d_nw = nw
+        if isinstance(d_nw.get("eval_results"), dict):
+            er = d_nw["eval_results"]
+            vbal = (er.get("v11_val_balanced") or {}).get("acc")
+            jb1 = (er.get("jevbench_231") or {}).get("o1", {}).get("correct")
+            p4 = (er.get("public_4set") or {}).get("o1", {}).get("mean_acc_pct")
+            suite.append({
+                "id": "nanowhale_100m",
+                "name": "nanowhale-100m",
+                "status": "published",
+                "metric": f"JB {jb1}/231 · 4-Set {p4:.2f}%" if jb1 is not None and p4 is not None else "Eval Done",
+                "detail": f"val {float(vbal)*100:.2f}% · RunPod 1×H100 (70.08M)" if vbal is not None else "RunPod 1×H100",
+            })
+        elif d_nw.get("step"):
+            m = f"{d_nw['step']}/{d_nw.get('total_steps', 2000)} · loss {float(d_nw.get('loss', 0)):.3f}"
+            v_acc = d_nw.get("val_acc_pct")
+            det = f"val {float(v_acc):.2f}% (@{d_nw.get('val_step', 0)}) · ETA {c_nw.get('eta_human', '--')}" if v_acc is not None else f"H100 · ETA {c_nw.get('eta_human', '--')}"
+            suite.append({"id": "nanowhale_100m", "name": "nanowhale-100m", "status": "eval" if d_nw.get("saved") else "train", "metric": m, "detail": det})
+        else:
+            suite.append({"id": "nanowhale_100m", "name": "nanowhale-100m", "status": c_nw.get("kind", "idle"), "metric": c_nw.get("phase", "OFFLINE"), "detail": "RunPod 1×H100"})
+    else:
+        suite.append({"id": "nanowhale_100m", "name": "nanowhale-100m", "status": "idle", "metric": "Connecting", "detail": "RunPod 1×H100"})
+
+    # Blackwell NVFP4 Go/No-Go
+    suite.append({
+        "id": "nvfp4_probe",
+        "name": "Blackwell NVFP4",
+        "status": "nogo",
+        "metric": "NO-GO (-24% to -48% vs FP8)",
+        "detail": "PRO 6000 & B200 probed · 0-break · using FP8",
+    })
+    return suite
+
+
 def _build_mission_brief(
     rtx_clusters: list[dict[str, Any]],
     sparks: list[dict[str, Any]],
     leaderboard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the 40-GPU Mission Brief across 4x RTX clusters + 8x DGX Sparks."""
+    """Assemble the live Mission Brief across active Vast + RunPod GPUs and 8x DGX Sparks."""
     alloc_counts = {"eval": 0, "karpo": 0, "rollouts": 0, "train": 0, "reserved": 0, "idle": 0}
     units: list[dict[str, Any]] = []
 
@@ -682,8 +1213,9 @@ def _build_mission_brief(
         ckind = str(c.get("kind") or "idle")
         cphase = str(c.get("phase") or "Standby")
         gpus = c.get("gpus") or []
+        n_exp = int(c.get("gpus_expected") or 8)
         if not gpus and not c.get("online"):
-            for i in range(8):
+            for i in range(n_exp):
                 alloc_counts["idle"] += 1
                 units.append({"id": f"{c['id']}-{i}", "group": "rtx", "cluster": c["id"], "name": f"{c['label']} G{i}", "spec": "0G", "util_pct": 0, "power_w": 0, "activity": "Offline", "kind": "idle"})
             continue
@@ -721,13 +1253,17 @@ def _build_mission_brief(
             "kind": skind,
         })
 
+    cloud_units = [u for u in units if u["group"] == "rtx"]
+    cloud_gpus_idle = sum(1 for u in cloud_units if u["kind"] == "idle")
+    cloud_gpus_total = len(cloud_units)
+    cloud_gpus_active = cloud_gpus_total - cloud_gpus_idle
+
     free_units = [u for u in units if u["kind"] != "reserved"]
     idle_free_gpus = sum(1 for u in free_units if u["kind"] == "idle")
 
     alerts: list[str] = []
-    if idle_free_gpus > 0:
-        idle_names = [u["name"] for u in free_units if u["kind"] == "idle"]
-        alerts.append(f"{idle_free_gpus} FREE GPU(S) IDLE ({', '.join(idle_names[:4])})")
+    if cloud_gpus_active == 0 and cloud_gpus_total > 0:
+        alerts.append(f"ALL {cloud_gpus_total} CLOUD GPUS IDLE")
     for c in rtx_clusters:
         if not c.get("online"):
             alerts.append(f"{c['label']} unreachable")
@@ -738,36 +1274,36 @@ def _build_mission_brief(
         if rd.get("free_gb") is not None and rd["free_gb"] < 5.0:
             alerts.append(f"{c['label']} low / disk: {rd['free_gb']} GB free")
     for s in sparks:
+        if s.get("host") == "bolt":
+            continue
         if not s.get("online"):
             alerts.append(f"Spark {s['host']} offline")
         elif s.get("ram_avail_gb") is not None and s["ram_avail_gb"] < 6:
             alerts.append(f"{s['host']} low RAM: {s['ram_avail_gb']} GiB avail")
 
-    # Spark Karpo chunk rollup (dynamically tracks active dataset e.g. v25 120k or v21 36)
+    # Spark Karpo chunk rollup (kept for compatibility when Karpo runs)
     karpo_sparks = [s for s in sparks if s.get("activity_kind") == "karpo"]
     active_ds = next((s.get("karpo_dataset") for s in karpo_sparks if s.get("karpo_dataset")), None)
-    if not active_ds:
-        active_ds = next((s.get("karpo_dataset") for s in sparks if s.get("karpo_dataset")), "v21_v10_s2")
-    spark_ds_short = active_ds.split("_", 1)[0]
-    spark_chunks_total = 120 if "120k" in active_ds else 36
+    spark_ds_short = active_ds.split("_", 1)[0] if active_ds else "standby"
+    spark_chunks_total = 120 if (active_ds and "120k" in active_ds) else 36
     v21_chunk_set: set[str] = set()
     for s in sparks:
-        if not active_ds or s.get("karpo_dataset") == active_ds:
+        if active_ds and s.get("karpo_dataset") == active_ds:
             v21_chunk_set.update(s.get("karpo_v21_names") or [])
-    v21_chunks_done = min(spark_chunks_total, len(v21_chunk_set))
+    v21_chunks_done = min(spark_chunks_total, len(v21_chunk_set)) if active_ds else 0
     bunny_node = next((s for s in sparks if s.get("host") == "bunny"), None)
     blossom_node = next((s for s in sparks if s.get("host") == "blossom"), None)
 
-    # Pick primary RTX driver for central dial sweep & ETA (prefer DI 0.3 eval -> soonest finishing training cluster)
+    # Pick primary active driver for central dial sweep & ETA (prefer eval -> train -> corpus -> standby)
     eval_clusters = [c for c in rtx_clusters if c.get("kind") == "eval"]
     train_clusters = [c for c in rtx_clusters if c.get("kind") == "train"]
     karpo_clusters = [c for c in rtx_clusters if c.get("kind") == "karpo"]
-    if eval_clusters:
-        primary_c = eval_clusters[0]
-        flight_phase = "DI 0.3 EVAL"
-    elif train_clusters:
+    if train_clusters:
         with_eta = [c for c in train_clusters if c.get("eta_s") is not None]
         primary_c = min(with_eta, key=lambda x: x["eta_s"]) if with_eta else train_clusters[0]
+        flight_phase = primary_c["phase"]
+    elif eval_clusters:
+        primary_c = eval_clusters[0]
         flight_phase = primary_c["phase"]
     elif karpo_clusters:
         primary_c = karpo_clusters[0]
@@ -788,16 +1324,16 @@ def _build_mission_brief(
             "title": f"{primary_c['label']} · {primary_c['headline']}",
             "pct": rtx_pct,
             "progress_text": primary_c.get("best_val_str") or primary_c["headline"],
-            "meta": f"{total_tok_per_sec:,} tok/s fleet · ETA {eta_human}",
+            "meta": f"{cloud_gpus_active}/{cloud_gpus_total} GPUs · ETA {eta_human}",
             "color": "cyan",
             "active_count": sum(int(c.get("gpus_busy") or 0) for c in rtx_clusters),
         },
         {
             "id": "spark_v21",
-            "title": f"{len(karpo_sparks)}× Spark · Karpo-31B {active_ds}",
-            "pct": round(100.0 * v21_chunks_done / max(1, spark_chunks_total), 1),
-            "progress_text": f"{v21_chunks_done} / {spark_chunks_total} chunks",
-            "meta": "Synced to HF bucket",
+            "title": f"{len(karpo_sparks)}× Spark · {active_ds or 'verified standby'}",
+            "pct": round(100.0 * v21_chunks_done / max(1, spark_chunks_total), 1) if active_ds else 0.0,
+            "progress_text": f"{v21_chunks_done} / {spark_chunks_total} chunks" if active_ds else "bubbles verified",
+            "meta": "GB10 + ONNX ARM64" if not active_ds else "Synced to HF bucket",
             "color": "violet",
             "active_count": len(karpo_sparks),
         },
@@ -806,16 +1342,16 @@ def _build_mission_brief(
     lb = leaderboard or {}
     entries = lb.get("entries") or []
     best_150_entry = lb.get("best_150m") or {}
-    best_150 = float(best_150_entry.get("decision_index") or 40.86)
+    best_150 = float(best_150_entry.get("decision_index") or 43.14)
     latest_150_entry = next(
         (e for e in sorted(entries, key=lambda x: str(x.get("generated_utc") or ""), reverse=True) if e.get("size_class") == "150M"),
         best_150_entry,
     )
 
     sparks_busy = sum(1 for s in sparks if s.get("online") and s.get("activity_kind") not in ("idle", "reserved", None))
-    sparks_on = sum(1 for s in sparks if s.get("online"))
-    summary_sentence = f"{rtx_active_clusters}/4 RTX clusters ({total_tok_per_sec/1000.0:.0f}k tok/s) · {sparks_busy}/{sparks_on} Sparks · {spark_ds_short} {v21_chunks_done}/{spark_chunks_total}"
-    summary_description = f"Herb-150M ({best_150:.2f}) → Amber (42.75) · Karpo-31B (75.05)"
+    sparks_on = sum(1 for s in sparks if s.get("online") and s.get("host") != "bolt")
+    summary_sentence = f"{rtx_active_clusters}/{len(rtx_clusters)} cloud rigs ({cloud_gpus_active}/{cloud_gpus_total} GPUs, {total_power_w/1000.0:.1f} kW) · {sparks_busy}/{sparks_on} Sparks active"
+    summary_description = f"Herb-150M v1.1.1 ({best_150:.2f} past 42.75) · VL + Omni + Nanowhale"
 
     clusters_brief = [
         {
@@ -824,7 +1360,7 @@ def _build_mission_brief(
             "tier": c["tier"],
             "online": bool(c.get("online")),
             "gpus_busy": c.get("gpus_busy", 0),
-            "gpus_total": c.get("gpus_total", 8),
+            "gpus_total": c.get("gpus_total", c.get("gpus_expected", 8)),
             "avg_util": c.get("avg_util", 0),
             "total_power_w": c.get("total_power_w", 0),
             "kind": c.get("kind", "idle"),
@@ -853,6 +1389,8 @@ def _build_mission_brief(
         "blossom": (blossom_node or {}).get("sweeper_progress"),
     }
 
+    herb_suite = _build_herb_suite(rtx_clusters, best_150)
+
     return {
         "overall_pct": round(rtx_pct),
         "flight_phase": flight_phase,
@@ -861,8 +1399,12 @@ def _build_mission_brief(
         "summary_description": summary_description,
         "resource_allocation": {"counts": alloc_counts, "total": len(units), "units": units},
         "clusters": clusters_brief,
+        "herb_suite": herb_suite,
         "spark_aux": spark_aux,
         "state_of_affairs": {
+            "cloud_gpus_active": cloud_gpus_active,
+            "cloud_gpus_idle": cloud_gpus_idle,
+            "cloud_gpus_total": cloud_gpus_total,
             "idle_free_gpus": idle_free_gpus,
             "free_gpus_active": len(free_units) - idle_free_gpus,
             "free_gpus_total": len(free_units),
@@ -870,7 +1412,7 @@ def _build_mission_brief(
             "total_power_kw": round(total_power_w / 1000.0, 2),
             "runway": {
                 "best_150m": round(best_150, 2),
-                "best_150m_id": best_150_entry.get("model_id") or "v19_emb_aux_v18_7525_q1_o1",
+                "best_150m_id": best_150_entry.get("model_id") or "z54c_dsbm_quad_s12_hi30_20c_15b_20d_15a_orders4_di03_v2",
                 "latest_150m": round(float(latest_150_entry["decision_index"]), 2) if latest_150_entry else None,
                 "latest_150m_id": (latest_150_entry or {}).get("model_id"),
                 "amber_goal": AMBER_150M_SCORE,
@@ -884,7 +1426,7 @@ def _build_mission_brief(
 
 
 class LiveClusterPoller:
-    """Thread-safe 12-node telemetry collector + Official DI 0.3 auto-ingestor."""
+    """Thread-safe 13-node telemetry collector + Official DI 0.3 auto-ingestor."""
 
     def __init__(self, ttl_seconds: float = 15.0, runs_dir: str | Path | None = None) -> None:
         self.ttl_seconds = float(ttl_seconds)
@@ -953,8 +1495,8 @@ class LiveClusterPoller:
                 if bg_alive or (now - self._cache_ts) < self.ttl_seconds:
                     return self._cache
 
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            rtx_futs = [pool.submit(_probe_one_rtx, cl) for cl in RTX_CLUSTERS]
+        with ThreadPoolExecutor(max_workers=14) as pool:
+            rtx_futs = [pool.submit(_probe_one_rtx, cl) for cl in RTX_CLUSTERS] + [pool.submit(_probe_runpod_h100, RUNPOD_NODE)]
             spark_futs = [pool.submit(_probe_one_spark, h, r) for h, r in SPARK_NODES]
             raw_clusters = [f.result() for f in rtx_futs]
             sparks = [f.result() for f in spark_futs]

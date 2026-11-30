@@ -213,6 +213,31 @@ _REGISTRY: dict[str, BackboneSpec] = {
         layer_name_hint="encoder.layer",
         notes="Alibaba GTE-multilingual / GTE-large-en-v1.5 RoPE encoder (`model_type='new'`).",
     ),
+    "nandi_encoder": BackboneSpec(
+        model_type="nandi_encoder",
+        family=BackboneFamily.GLOBAL_ROPE_ENCODER,
+        is_causal=False,
+        position_encoding="rope",
+        default_sequence_mode="tree",
+        default_head_type="hybrid_sab",
+        attention_backend="sdpa_4d",
+        local_window_radius=None,
+        global_layer_every=1,
+        native_max_context=16384,
+        require_fp32_master_weights=True,
+        supports_kv_state_cache=False,
+        supports_mlm_scoring=True,
+        recommended_enc_lr=2.0e-5,
+        recommended_head_lr=1.5e-4,
+        recommended_llrd=0.95,
+        recommended_enc_wd=0.05,
+        recommended_scalar_mix_stride=2,
+        layer_name_hint="layers",
+        notes=(
+            "FrontiersMind NandiBERT / EmbeddingNandi bidirectional RoPE GQA encoder "
+            "(28L x 768, 6Q/2KV, QK-norm, SwiGLU, rank-192 factorized 100K vocab, 16K ctx; SDPA only)."
+        ),
+    ),
     # 3. Relative-Bias / Absolute-Position Encoders
     "deberta-v2": BackboneSpec(
         model_type="deberta-v2",
@@ -371,6 +396,28 @@ _REGISTRY: dict[str, BackboneSpec] = {
         recommended_scalar_mix_stride=2,
         layer_name_hint="model.layers",
         notes="Qwen3 / Qwen3.5 / Qwen3-Reranker/Embed: use tree_causal at <=4B or lm_head at >=4B.",
+    ),
+    "qwen3_bidirectional": BackboneSpec(
+        model_type="qwen3_bidirectional",
+        family=BackboneFamily.GLOBAL_ROPE_ENCODER,
+        is_causal=False,
+        position_encoding="rope",
+        default_sequence_mode="tree",
+        default_head_type="hybrid_sab",
+        attention_backend="sdpa_4d",
+        local_window_radius=None,
+        global_layer_every=1,
+        native_max_context=40960,
+        require_fp32_master_weights=True,
+        supports_kv_state_cache=False,
+        supports_mlm_scoring=False,
+        recommended_enc_lr=2.0e-5,
+        recommended_head_lr=1.5e-4,
+        recommended_llrd=0.95,
+        recommended_enc_wd=0.05,
+        recommended_scalar_mix_stride=1,
+        layer_name_hint="model.layers",
+        notes="Bidirectional Qwen3 encoder (e.g. MongoDB/voyage-4-nano Qwen3BidirectionalModel).",
     ),
     "qwen3_moe": BackboneSpec(
         model_type="qwen3_moe",
@@ -592,6 +639,9 @@ _ALIASES: dict[str, str] = {
     "gemma3_text": "gemma3",
     "ministral": "mistral",
     "gte": "new",
+    "nandi": "nandi_encoder",
+    "embeddingnandi": "nandi_encoder",
+    "nandibert": "nandi_encoder",
 }
 
 
@@ -618,6 +668,11 @@ def inspect_hf_model_config(config_or_dict: Any) -> BackboneSpec:
         cfg = config_or_dict.to_dict() if hasattr(config_or_dict, "to_dict") else vars(config_or_dict)
 
     raw_type = str(cfg.get("model_type") or "").strip().lower()
+    if raw_type == "qwen3" and (
+        bool(cfg.get("use_bidirectional_attention", False))
+        or "bidirectional" in str(cfg.get("auto_map", "")).lower()
+    ):
+        raw_type = "qwen3_bidirectional"
     if not raw_type:
         archs = [str(a).lower() for a in (cfg.get("architectures") or [])]
         joined = " ".join(archs)
@@ -641,7 +696,7 @@ def inspect_hf_model_config(config_or_dict: Any) -> BackboneSpec:
             attention_backend="sdpa_4d",
             local_window_radius=cfg.get("sliding_window"),
             global_layer_every=1,
-            native_max_context=int(cfg.get("max_position_embeddings", 4096)),
+            native_max_context=int(cfg.get("max_position_embeddings") or 4096),
             require_fp32_master_weights=not is_causal,
             supports_kv_state_cache=is_causal,
             supports_mlm_scoring=not is_causal,
@@ -655,13 +710,14 @@ def inspect_hf_model_config(config_or_dict: Any) -> BackboneSpec:
         )
 
     base = resolve_backbone_spec(raw_type)
-    max_pos = int(cfg.get("max_position_embeddings", base.native_max_context))
+    max_pos = int(cfg.get("max_position_embeddings") or base.native_max_context)
     num_layers = int(cfg.get("num_hidden_layers", 24))
     hidden_size = int(cfg.get("hidden_size", 768))
-    sliding_window = cfg.get("sliding_window") or cfg.get("local_attention")
     local_rad = base.local_window_radius
-    if isinstance(sliding_window, int) and sliding_window > 0:
-        local_rad = sliding_window if base.is_causal else sliding_window // 2
+    if isinstance(cfg.get("sliding_window"), int) and int(cfg["sliding_window"]) > 0:
+        local_rad = int(cfg["sliding_window"])
+    elif isinstance(cfg.get("local_attention"), int) and int(cfg["local_attention"]) > 0:
+        local_rad = int(cfg["local_attention"]) // 2
 
     # For large causal decoders (>= ~7B, hidden_size >= 3584), prefer lm_head readout by default
     seq_mode = base.default_sequence_mode

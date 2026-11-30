@@ -228,6 +228,66 @@ def main(argv: list[str] | None = None) -> None:
     p_fw_tre.add_argument("--batch-size", type=int, default=4)
     p_fw_tre.add_argument("--cpu", action="store_true")
 
+    p_fw_ar = p_fw_sub.add_parser(
+        "autoresearch",
+        help="Run Herb-150M autoresearch data-discovery & Jev distillation flywheel",
+    )
+    p_fw_ar.add_argument(
+        "--eval-packs",
+        nargs="+",
+        default=[
+            "data_packs/negation_noul_v1/eval_sealed.jsonl",
+            "data_packs/evidence_conflict_v1/train.jsonl",
+        ],
+    )
+    p_fw_ar.add_argument("--read-pack", default=None)
+    p_fw_ar.add_argument("--check-pack", default=None)
+    p_fw_ar.add_argument("--test-pack", default=None)
+    p_fw_ar.add_argument("--scores-json", default=None)
+    p_fw_ar.add_argument("--backbone", default="ericlewis/herb-150m")
+    p_fw_ar.add_argument("--herb-backend", choices=["local", "endpoint", "offline-demo"], default="local")
+    p_fw_ar.add_argument("--herb-endpoint", default=None)
+    p_fw_ar.add_argument("--herb-orders", type=int, default=1)
+    p_fw_ar.add_argument("--proposer", default="gpt-6.2-sol")
+    p_fw_ar.add_argument("--proposer-base-url", default=None)
+    p_fw_ar.add_argument(
+        "--proposer-transport",
+        choices=["auto", "responses-ws", "openai_parallel", "responses-http", "chat-compat"],
+        default="auto",
+    )
+    p_fw_ar.add_argument("--service-tier", default="ultrafast")
+    p_fw_ar.add_argument("--reasoning-effort", default=None)
+    p_fw_ar.add_argument("--text-verbosity", default="low")
+    p_fw_ar.add_argument("--jev-model", default="jev-latest")
+    p_fw_ar.add_argument("--use-jev-triage", action="store_true")
+    p_fw_ar.add_argument("--use-jev-quality-gate", action="store_true")
+    p_fw_ar.add_argument("--use-jev-strategy", action="store_true")
+    p_fw_ar.add_argument("--herb-prefilter-min-kl", type=float, default=None)
+    p_fw_ar.add_argument("--warm-gpu-trainer", action="store_true")
+    p_fw_ar.add_argument("--replay-parquet", nargs="*", default=[])
+    p_fw_ar.add_argument("--cal-parquet", default=None)
+    p_fw_ar.add_argument("--out-dir", default="runs/autoresearch_flywheel")
+    p_fw_ar.add_argument("--max-steps", type=int, default=5)
+    p_fw_ar.add_argument("--tries", type=int, default=3)
+    p_fw_ar.add_argument("--max-proposals", type=int, default=12)
+    p_fw_ar.add_argument("--examples", type=int, default=12)
+    p_fw_ar.add_argument("--min-gain", type=float, default=0.005)
+    p_fw_ar.add_argument(
+        "--metric",
+        choices=["soft_nll", "brier", "ece", "accuracy", "mean_p_gold"],
+        default="soft_nll",
+    )
+    p_fw_ar.add_argument("--candidate-eval-mode", choices=["per_action", "batch"], default="per_action")
+    p_fw_ar.add_argument("--ledger-path", default=None)
+    p_fw_ar.add_argument("--train-max-steps", type=int, default=400)
+    p_fw_ar.add_argument("--encoder-lr", type=float, default=2e-5)
+    p_fw_ar.add_argument("--head-lr", type=float, default=1.5e-4)
+    p_fw_ar.add_argument("--llrd", type=float, default=0.68)
+    p_fw_ar.add_argument("--slice-upsample-ratio", type=float, default=0.45)
+    p_fw_ar.add_argument("--proposer-max-cost", type=float, default=50.0)
+    p_fw_ar.add_argument("--seed", type=int, default=0)
+    p_fw_ar.add_argument("--run-sealed-test", action="store_true")
+
     p_mtv = sub.add_parser("merge-task-vectors", help="FP64 227-tensor task-vector merge from shared parent")
     p_mtv.add_argument("--parent", required=True, help="Parent HF checkpoint directory")
     p_mtv.add_argument("--arms", nargs="+", required=True, help="Two or more specialist checkpoint directories")
@@ -549,6 +609,204 @@ def main(argv: list[str] | None = None) -> None:
             )
             out.pop("_cache", None)
             print(json.dumps(out, indent=2))
+            return
+
+        if args.fw_cmd == "autoresearch":
+            from testforge.flywheel.autoresearch_data import (
+                AnthropicSliceProposer,
+                AutoresearchConfig,
+                GateConfig,
+                HerbEndpointScorer,
+                JevFailureTriager,
+                JevSliceAnswerer,
+                JevStrategySelector,
+                JsonDiskCache,
+                LocalHerbCheckpointScorer,
+                LocalTrainFromScratchTrainer,
+                OpenAICompatibleChatProposer,
+                OpenAIRealtimeResponsesProposer,
+                OpenAISliceProposer,
+                ParallelOpenAISliceProposer,
+                WarmInProcessHerbBackend,
+                build_family_stratified_split,
+                build_offline_demo_backends,
+                build_presplit_eval,
+                evaluate_sealed_test,
+                load_eval_items,
+                load_weak_topic_deficits,
+                run_autoresearch_loop,
+            )
+
+            if args.read_pack and args.check_pack and args.test_pack:
+                r_items, r_q = load_eval_items(args.read_pack, seed=args.seed)
+                c_items, c_q = load_eval_items(args.check_pack, seed=args.seed)
+                t_items, t_q = load_eval_items(args.test_pack, seed=args.seed)
+                split = build_presplit_eval(r_items, c_items, t_items)
+                quarantined_eval = r_q + c_q + t_q
+            else:
+                all_items, quarantined_eval = load_eval_items(args.eval_packs, seed=args.seed)
+                split = build_family_stratified_split(all_items, seed=args.seed)
+
+            weak_deficits = load_weak_topic_deficits(args.scores_json) if args.scores_json else None
+            out_dir = Path(args.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            cache = JsonDiskCache(out_dir / "cache")
+
+            cfg = AutoresearchConfig(
+                max_steps=args.max_steps,
+                tries=args.tries,
+                max_proposals=args.max_proposals,
+                examples=args.examples,
+                candidate_eval_mode=args.candidate_eval_mode,
+                gate=GateConfig(primary_metric=args.metric, min_gain=args.min_gain),
+                ledger_path=args.ledger_path,
+                out_dir=out_dir,
+                seed=args.seed,
+                herb_prefilter_min_kl=args.herb_prefilter_min_kl,
+            )
+
+            triager = None
+            strategy_selector = None
+            warm_backend = None
+            if args.herb_backend == "offline-demo":
+                proposer, answerer, trainer, scorer = build_offline_demo_backends(split, seed=args.seed)
+                baseline_ref = "offline_demo_baseline"
+            else:
+                transport = str(args.proposer_transport)
+                is_luna = "luna" in str(args.proposer).lower()
+                eff_tier = None if (is_luna or not args.service_tier or args.service_tier == "none") else args.service_tier
+                eff_reason = args.reasoning_effort if args.reasoning_effort is not None else ("none" if is_luna else "low")
+                if transport == "chat-compat" or (transport == "auto" and args.proposer_base_url):
+                    if not args.proposer_base_url:
+                        raise ValueError("--proposer-base-url is required for --proposer-transport=chat-compat")
+                    proposer = OpenAICompatibleChatProposer(
+                        model=args.proposer,
+                        base_url=args.proposer_base_url,
+                        cache=cache,
+                    )
+                elif transport == "openai_parallel":
+                    proposer = ParallelOpenAISliceProposer(
+                        model=args.proposer,
+                        service_tier=eff_tier,
+                        reasoning_effort=eff_reason,
+                        text_verbosity=args.text_verbosity,
+                        cache=cache,
+                    )
+                elif str(args.proposer).lower().startswith("claude"):
+                    proposer = AnthropicSliceProposer(model=args.proposer, cache=cache)
+                elif transport == "responses-ws" or (
+                    transport == "auto" and str(args.proposer).lower().startswith("gpt-6")
+                ):
+                    proposer = OpenAIRealtimeResponsesProposer(
+                        model=args.proposer,
+                        service_tier=eff_tier,
+                        reasoning_effort=eff_reason,
+                        text_verbosity=args.text_verbosity,
+                        cache=cache,
+                    )
+                else:
+                    proposer = OpenAISliceProposer(
+                        model=args.proposer,
+                        max_cost_usd=args.proposer_max_cost,
+                        cache=cache,
+                    )
+                answerer = JevSliceAnswerer(
+                    model=args.jev_model,
+                    cache=cache,
+                    enable_quality_gate=bool(args.use_jev_quality_gate),
+                )
+                if args.use_jev_triage:
+                    triager = JevFailureTriager(model=args.jev_model, cache=cache)
+                if args.use_jev_strategy:
+                    strategy_selector = JevStrategySelector(model=args.jev_model, cache=cache)
+                if args.warm_gpu_trainer and args.herb_backend == "local":
+                    warm_backend = WarmInProcessHerbBackend(
+                        base_backbone=args.backbone,
+                        replay_parquets=args.replay_parquet,
+                        max_steps=args.train_max_steps,
+                        encoder_lr=args.encoder_lr,
+                        head_lr=args.head_lr,
+                        llrd=args.llrd,
+                        slice_upsample_ratio=args.slice_upsample_ratio,
+                        seed=args.seed,
+                    )
+                    trainer = warm_backend
+                    scorer = warm_backend
+                else:
+                    trainer = LocalTrainFromScratchTrainer(
+                        base_backbone=args.backbone,
+                        work_dir=out_dir / "train_runs",
+                        val_items=split.check,
+                        replay_parquets=args.replay_parquet,
+                        cal_parquet=args.cal_parquet,
+                        max_steps=args.train_max_steps,
+                        encoder_lr=args.encoder_lr,
+                        head_lr=args.head_lr,
+                        llrd=args.llrd,
+                        slice_upsample_ratio=args.slice_upsample_ratio,
+                    )
+                    if args.herb_backend == "endpoint":
+                        if not args.herb_endpoint:
+                            raise ValueError("--herb-endpoint is required when --herb-backend=endpoint")
+                        scorer = HerbEndpointScorer(
+                            args.herb_endpoint,
+                            orders=args.herb_orders,
+                            cache=cache,
+                        )
+                    else:
+                        scorer = LocalHerbCheckpointScorer(
+                            args.backbone,
+                            orders=args.herb_orders,
+                            cache=cache,
+                        )
+                baseline_ref = args.backbone
+
+            try:
+                with proposer, answerer:
+                    run = run_autoresearch_loop(
+                        split,
+                        proposer=proposer,
+                        answerer=answerer,
+                        trainer=trainer,
+                        scorer=scorer,
+                        config=cfg,
+                        baseline_model_ref=baseline_ref,
+                        weak_topic_deficits=weak_deficits,
+                        triager=triager,
+                        strategy_selector=strategy_selector,
+                    )
+                    sealed = (
+                        evaluate_sealed_test(run, split, scorer, seed=args.seed)
+                        if args.run_sealed_test
+                        else None
+                    )
+            finally:
+                if triager is not None:
+                    triager.close()
+                if strategy_selector is not None:
+                    strategy_selector.close()
+                if warm_backend is not None:
+                    warm_backend.close()
+
+            payload = {
+                "backend": args.herb_backend,
+                "split_counts": {
+                    "read": len(split.read),
+                    "check": len(split.check),
+                    "test": len(split.test),
+                    "quarantined_eval": quarantined_eval,
+                },
+                "stop_reason": run.stop_reason,
+                "proposal_calls": run.proposal_calls,
+                "kept_steps": len(run.snapshots) - 1,
+                "accepted_slices": [s.name for s in run.accepted_slices],
+                "firewall_stats": run.firewall_stats,
+                "baseline_check": run.snapshots[0].check_metrics["overall"],
+                "final_check": run.snapshots[-1].check_metrics["overall"],
+                "sealed_test": sealed,
+                "out_dir": str(out_dir),
+            }
+            print(json.dumps(payload, indent=2))
             return
 
     if args.cmd == "merge-task-vectors":

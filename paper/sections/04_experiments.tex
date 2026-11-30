@@ -1,0 +1,112 @@
+\section{Experimental Setup and Empirical Results}
+\label{sec:experiments}
+
+\subsection{Evaluation Protocol: Official Decision Index 0.3}
+We evaluate all checkpoints on the complete public \textbf{Official Decision Index 0.3} suite \citep{decisionindex2026}, totaling $140{,}620$ requests across 43 datasets ($37$ official index datasets partitioned into five balanced areas---\textbf{Knowledge \& Reasoning}, \textbf{Language Understanding}, \textbf{Retrieval \& Classification}, \textbf{Tools \& Automation}, and \textbf{Arts \& Human Taste}---plus 6 excluded auxiliary diagnostic datasets). Every run executes locally via multi-GPU batched inference using exact Clef-parity \texttt{lean\_start} rendering without truncation shortcuts ($442$ suite-excluded; \HerbScoredRequests{} scoreable requests, \texttt{140,178 ok / 0 unsupported}). Each dataset reports chance-normalized skill,
+\[
+  \mathrm{Skill}_b = \frac{\mathrm{Raw}_b - c_b}{1 - c_b},
+\]
+aggregated uniformly across areas into overall \textbf{Decision Index (DI)}, \textbf{Raw Index}, and \textbf{Breadth Skill}, alongside median and p95 per-request latency. Exact internal run IDs for all clean checkpoint names appear in Table~\ref{tab:provenance}.
+
+\subsection{Main Results on Official Decision Index 0.3}
+Table~\ref{tab:main_results} summarizes Herb-150M alongside prior 150M SOTA and larger-scale reference baselines, and Figure~\ref{fig:progression} tracks progression across Waves 4--55.
+
+\input{generated/tab_main_results}
+
+In single-pass evaluation (\texttt{--orders 1}), Wave 54 \textbf{Herb-150M Quad-DSBM} (\texttt{z54c\_\allowbreak{}dsbm\_\allowbreak{}quad\_\allowbreak{}s12\_\allowbreak{}hi30\_\allowbreak{}20c\_\allowbreak{}15b\_\allowbreak{}20d\_\allowbreak{}15a}, published on \texttt{ericlewis/herb-150m} \texttt{main}) achieves \textbf{\HerbBestOOne{} DI} (\HerbBestOOneRaw{}\% raw, \HerbBestOOneBreadth{} breadth) at just \HerbBestOOneMedMs{}\,ms median latency (\HerbBestOOnePNineFiveMs{}\,ms p95), up \HerbTotalGainOOne{} points from Wave 4 (\HerbStartDI{}), while its lower-latency companion \textbf{Tri-DSBM} (\texttt{z54b\_dsbm\_tri\_s14}) achieves \textbf{\HerbTriDSBMOOne{} DI} at \HerbTriDSBMMedMs{}\,ms median (\HerbTriDSBMPNineFiveMs{}\,ms p95, \HerbTriDSBMTools{} Tools, \HerbTriDSBMHome{} \texttt{Home\_Appliance}). Adding 4-way option averaging (\texttt{--orders 4}) advances \textbf{Quad-DSBM} to \textbf{\HerbBestOFour{} DI} (\HerbBestOFourRaw{}\% raw, \HerbBestOFourBreadth{} breadth, \HerbBestOFourMedMs{}\,ms median / \HerbBestOFourPNineFiveMs{}\,ms p95; matched at \HerbWFiveThreeCLWOFour{} / $38.83$ breadth by \textbf{W53c-LW}, and \HerbTriDSBMOFour{} by \textbf{Tri-DSBM})---\textbf{establishing a new 150M state of the art in both single-pass (\HerbGainOverPriorSOTAOOne{}) and 4-order (\HerbGainOverPriorSOTA{}) evaluation} above Amber 150M (\PriorOneFiftySOTADI{}). Critically, allowlisted trust-region teacher distillation (\textbf{W51b-Allow380}) already hits \HerbWFiveOneBOOne{} \texttt{o1} / \HerbWFiveOneBOFour{} \texttt{o4} as an unsouped single checkpoint, and Gen-2/Gen-3/Gen-4 micro-waves systematically populate the $42.85$--$43.01$ single-pass band.
+
+Figure~\ref{fig:areas} breaks down the five Decision Index areas: \textbf{Quad-DSBM} (\texttt{o4}) and \textbf{Tri-DSBM} (\texttt{o4}) deliver strong 150M scores in \textbf{Knowledge} (\HerbBestOFourKnow{}), \textbf{Language} (\HerbBestOOneLang{} \texttt{o1} / \HerbBestOFourLang{} \texttt{o4}), \textbf{Retrieval} (\HerbBestOFourRetr{}), and \textbf{Tools} (\HerbBestOFourTools{}, with \textbf{Tri-DSBM} \texttt{o4} at $62.37$). Meanwhile, Wave 41 full-encoder Arts adaptation (\textbf{W41b-FullEnc}) reaches \HerbWFourOneBArts{} \textbf{Arts}, and DSBM lower-layer anchoring preserves \texttt{Home\_Appliance} at \HerbTriDSBMHome{} while retaining broad reasoning gains; subjectively grounded \textbf{Arts} ($37.53$) remains Amber 150M's primary lead.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.86\textwidth]{figures/fig_progression.pdf}
+  \caption{End-to-end Official Decision Index 0.3 progression of Herb-150M across Waves 4--55 (\texttt{--orders 1}, peaking at \HerbBestOOne{} via \textbf{Quad-DSBM}), with \texttt{--orders 4} results (\textbf{W38}: \HerbWThreeEightOFour{}; \textbf{W53c-LW}: \HerbWFiveThreeCLWOFour{}; \textbf{Quad-DSBM}: \HerbBestOFour{}) establishing a new 150M state of the art above the prior published 150M baseline (Amber 150M, \PriorOneFiftySOTADI{}).}
+  \label{fig:progression}
+\end{figure*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.85\textwidth]{figures/fig_area_profile.pdf}
+  \caption{Decision Index 0.3 five-area skill profile for \textbf{Herb-150M Quad-DSBM} (\texttt{o1}: \HerbBestOOne{}, \texttt{o4}: \HerbBestOFour{}) alongside the prior 150M baseline (Amber 150M, \PriorOneFiftySOTADI{}) and the 380M scale reference (\textbf{Herb-380M}, \HerbThreeEightyDI{}).}
+  \label{fig:areas}
+\end{figure*}
+
+\subsection{Early-Peak Horizon Dynamics}
+Table~\ref{tab:early_peak} and Figure~\ref{fig:early_peak} isolate optimization horizon on the identical Wave 36 mixture initialized from \textbf{Herb-150M-FullSoup} (\HerbZThirtyCOOne{}). Inside a 1,200-step micro-wave, performance peaks sharply at \texttt{step 600} (\HerbVSixEarlyOOne{} DI, $+0.21$ over initialization), whereas running a full epoch (\texttt{4,456} steps, \textbf{Herb-150M-W36-FullEpoch}) drops to \HerbFullEpochDI{} DI---a \textbf{\HerbEarlyGainVsFull{} point swing}. Per-benchmark traces clarify why: while Arts nudges upward late in the horizon, \texttt{PhishNChips} peaks at step 300 ($85.1\%$) before eroding to $81.4\%$ at step 1,200, and \texttt{Home\_Appliance} peaks at $12.50\%$ (steps 600--1,200) before dropping under un-gated full-epoch updates. The same early-peak signature repeats across Wave 37: \textbf{Herb-150M-W37b} peaks at step 600 (\HerbVSevenBOOne{} \texttt{o1} / \HerbWThreeSevenBOFour{} \texttt{o4}) and \textbf{Herb-150M-W37c} peaks at step 900 (\HerbVSevenCOOne{} \texttt{o1} / \HerbWThreeSevenCOFour{} \texttt{o4}).
+
+\input{generated/tab_early_peak}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.94\textwidth]{figures/fig_early_peak.pdf}
+  \caption{Controlled training-horizon ablation on the Wave 36 mixture: (a) aggregate DI and Breadth peak at \texttt{step 600} before decaying through \texttt{4,456} steps; (b) sensitive boundary tasks show non-monotonic early optima.}
+  \label{fig:early_peak}
+\end{figure*}
+
+\subsection{Mechanism of Divergent Cross-Basin Souping}
+\label{sec:donor_mechanism}
+Why does blending $5\%$--$8\%$ weights from a weaker \texttt{UltraBERT-Embed} basin (\textbf{EmbedDonor}, $37.66$ DI) raise \textbf{Herb-150M-W36} by $+0.21$ DI (\textbf{CrossBasin-8\%}: \HerbZSevenDOOne{}) at zero extra training cost---and, when decoupled asymmetrically with $12\%$ Embed weights in the encoder and $0\%$--$10\%$ in the readout head (\textbf{AsymCB} / \textbf{AsymMeta}), push single-pass DI to \HerbAsymMetaOOne{} and 4-order DI to \HerbAsymMetaOFour{} (before Wave 38 \textbf{Herb-150M-W38} hits \textbf{\HerbWThreeEightOFour{}})? Figure~\ref{fig:donor_transfer} correlates donor advantage $(\mathrm{EmbedDonor} - \mathrm{W36})$ against realized gain $(\mathrm{CrossBasin\text{-}8\%} - \mathrm{W36})$ across all 37 index tasks:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Predictable Orthogonal Skill Transfer ($r = \HerbDonorPearsonR{}$):} Strong donor strengths transfer reliably into the anchor, lifting \texttt{RAGTruth} (\HerbDonorRagtruthGain{}), \texttt{ToolRet} ($+1.23$), \texttt{BRIGHT} ($+0.89$), and \texttt{CRUXEval} ($+0.87$\,pp raw).
+  \item \textbf{Basin-Flattening Regularization:} Benchmarks in the upper-left quadrant---\texttt{MuSR} (\HerbDonorMusrGain{}), \texttt{GPQA Diamond} (\HerbDonorGpqaGain{}), \texttt{BBH} ($+1.10$), and \texttt{API-Bank} ($+0.80$)---improve markedly even though the donor itself scores below the anchor, consistent with flat-basin noise smoothing along weight-space rays \citep{wortsman2022model}.
+  \item \textbf{Honest Domain Tradeoffs:} Gains are offset modestly on donor weaknesses such as \texttt{POP909-CL} (\HerbDonorPopLoss{}), \texttt{FinEntity} ($-1.61$), and \texttt{New Yorker} ($-1.43$), explaining why $5\%$--$8\%$ weights maximize aggregate DI.
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig_donor_transfer.pdf}
+  \caption{Cross-basin interpolation mechanism across all 37 Decision Index datasets: (a) realized 8\% gain correlates positively with donor advantage ($r=\HerbDonorPearsonR{}$) while exhibiting upper-left basin-regularization gains on reasoning tasks; (b) largest per-benchmark gains versus tradeoffs.}
+  \label{fig:donor_transfer}
+\end{figure*}
+
+\subsection{Capacity vs.\ Distillation Across Candidate Cardinalities}
+\label{sec:capacity_cardinality}
+Comparing \textbf{Herb-150M Quad-DSBM} (\texttt{o4}: \HerbBestOFour{}) against \textbf{Herb-380M} (\HerbThreeEightyDI{}) across all 37 index datasets shows why compact encoders outperform on software workflows (Figure~\ref{fig:scaling}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Binary Tasks Remain Capacity-Bound:} On two-way tasks ($c_b \ge 0.45$, $n=9$), Herb-150M trails Herb-380M (\textbf{150M vs.\ 380M:} \HerbBinaryDeltaVsThreeEighty{} mean skill), reflecting raw world-knowledge capacity in $2.5\times$ wider layers. On intermediate MCQ ($0.15 \le c_b < 0.45$, $n=17$), the gap narrows to \HerbMedKDeltaVsThreeEighty{}.
+  \item \textbf{Distilled 150M Wins High-Cardinality Menus:} On catalogs with $K \ge 10$ ($c_b < 0.15$, $n=11$), \textbf{Herb-150M Quad-DSBM} outperforms Herb-380M by \textbf{\HerbHighKDeltaVsThreeEighty{} mean skill} (winning \HerbHighKWinsVsThreeEighty{} datasets). Once candidate selection shifts from broad factual recall to structural matching across large explicit menus, set-attention readouts, cleaner multi-teacher targets, and log-cardinality calibration matter more than raw parameter count.
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig_150m_vs_380m.pdf}
+  \caption{(a) Parameter-capacity crossover across menu cardinalities: Herb-150M Quad-DSBM trails Herb-380M on binary knowledge (\HerbBinaryDeltaVsThreeEighty{}) yet beats it by \HerbHighKDeltaVsThreeEighty{} on $K\ge 10$ software/retrieval catalogs. (b) Area-level skill difference between Herb-150M Quad-DSBM (\texttt{o4}) and Herb-380M across the five DI areas.}
+  \label{fig:scaling}
+\end{figure*}
+
+\subsection{Ablations, Depth-Stratified Basin Merging (DSBM), and Pareto Frontier}
+Table~\ref{tab:ablations} and Figure~\ref{fig:latency} synthesize architectural, asymmetric cross-basin, Wave 38--39, encoder--head localization, allowlisted trust-region (\textbf{W51b}), and Wave 54--55 DSBM ablations. Holding a $12\%$ EmbedDonor encoder fixed while specializing the head (\textbf{AsymCB} $\to$ \textbf{W41-HeadSoup}) reaches $42.70$ \texttt{o1}; adding allowlisted multi-scale trust-region distillation (\textbf{W51b-Allow380}) lifts standalone \texttt{o1}/\texttt{o4} to \HerbWFiveOneBOOne{}/\HerbWFiveOneBOFour{}; and \textbf{Quad-DSBM} (\texttt{s=12}) pushes single-pass DI to \textbf{\HerbBestOOne{}} at \HerbBestOOneMedMs{}\,ms and \texttt{o4} DI to \textbf{\HerbBestOFour{}} at \HerbBestOFourMedMs{}\,ms.
+
+\paragraph{Controlled 6-Point DSBM Depth Curve and Steep-LLRD Refinement.}
+Figure~\ref{fig:dsbm_depth} isolates depth split $s \in \{0, 8, 12, 14, 16, 24\}$ under identical 3-way basins (\textbf{Tri-DSBM}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Uniform Averaging Damages Structural Layers ($s=0$):} Averaging all 24 layers yields only \HerbDSBMZeroDI{} DI (\HerbDSBMZeroHome{} \texttt{Home\_Appliance}, \HerbDSBMZeroTools{} Tools).
+  \item \textbf{Inverted-$U$ Depth Optimum ($s \in \{12, 14\}$):} Anchoring layers $0..s{-}1$ recovers \texttt{Home\_Appliance} monotonically to \HerbTriDSBMHome{} while monotonic Tools/semantic gains lift DI across $s=8$ (\HerbDSBMEightDI{}) $\to$ $s=12$ (\HerbDSBMTwelveDI{}) $\to$ $s=14$ (\textbf{\HerbDSBMFourteenDI{}}, \HerbDSBMGainOverUnif{} over uniform; $2.3$\,ms \texttt{o1}, \HerbTriDSBMOFour{} \texttt{o4}), before narrowing the upper merge band ($s=16$: \HerbDSBMSixteenDI{}; head-only $s=24$: \HerbDSBMTwentyFourDI{}) leaves semantic improvements untapped.
+  \item \textbf{Multi-Generation Extension:} Composing 5 Gen-2/Gen-3 basins trained with steep LLRD ($0.60$--$0.72$, e.g.\ \textbf{W54b} \HerbWFiveFourBLLRD{}, \textbf{W55b} \HerbWFiveFiveBLLRD{}) at split $s=12$ produces \textbf{Quad-DSBM} (\textbf{\HerbBestOOne{} \texttt{o1} / \HerbBestOFour{} \texttt{o4}}).
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.90\textwidth]{figures/fig_dsbm_depth.pdf}
+  \caption{(a) Controlled 6-point DSBM split curve ($s \in \{0, 8, 12, 14, 16, 24\}$) tracing an inverted-$U$ optimum at $s=14$ (\HerbDSBMFourteenDI{} \texttt{o1}, \HerbDSBMGainOverUnif{} vs.\ uniform $s=0$), alongside 5-basin \textbf{Quad-DSBM} at $s=12$ (\HerbBestOOne{} \texttt{o1}). (b) Lower-layer anchoring preserves \texttt{Home\_Appliance} and Tools stability across $s \ge 12$.}
+  \label{fig:dsbm_depth}
+\end{figure*}
+
+Crucially, the Wave 39 block of Table~\ref{tab:ablations} validates Proposition~\ref{prop:shared_rope}'s diagnosis: enabling symmetric permutation-consistency KL regularization ($\lambda_{\mathrm{perm}}=0.35$) compresses the \texttt{o4}\,$-$\,\texttt{o1} order gap monotonically from \HerbWThreeEightOrderGap{} (\textbf{W38} without PermKL) to \HerbPermKLGapThreeHundred{} at step 300 ($42.50 \to 42.74$) and \textbf{\HerbPermKLGapSixHundred{}} at step 600 (\HerbPermKLOOne{} $\to$ \HerbPermKLOFour{}), while over-weighting ($\lambda_{\mathrm{perm}}=0.50$) dampens raw accuracy ($42.42$ \texttt{o1} / $42.68$ \texttt{o4}). Even as an isolated single-wave checkpoint without souping, \textbf{W39-PermKL} reaches \HerbPermKLOOneArts{} single-pass Arts at \HerbPermKLOOneMedMs{}\,ms and achieves \HerbPermKLOFour{} DI under 4-order evaluation.
+
+\paragraph{Wave 40--42 Encoder--Head Localization and Cross-Basin Mode Connectivity.}
+The bottom block of Table~\ref{tab:ablations} isolates \emph{where} specialized skills reside across the 24-layer encoder vs.\ 1.8M-parameter readout head under identical Wave 39--40 Spark mixtures (\texttt{v39\_arts\_math\_60k} + \texttt{v38\_pyexec\_32k}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Frozen-Backbone Head Adaptation Achieves \HerbWFourOneCOFour{} DI and Wave 41 Breadth:} Locking all 24 encoder layers ($\eta_{\mathrm{enc}}=0$) and training only the readout head for 300 steps (\textbf{W41c-Frozen}) reaches \HerbWFourOneCOOne{} \texttt{o1} and \textbf{\HerbWFourOneCOFour{} \texttt{o4}} (\HerbWFourOneCOFourRaw{}\% raw, Wave 41 \textbf{\HerbWFourOneCOFourBreadth{}} breadth record, $4.5$\,ms) while improving \texttt{CRUXEval} to \HerbWFourOneCOFourCrux{}\% raw, yet leaves \texttt{Arts} ($30.15$) and \texttt{Home\_Appliance} ($13.64$) largely unchanged---showing that global reasoning/calibration shifts live in the head while domain visual/aesthetic and state-control features require encoder plasticity.
+  \item \textbf{Full-Encoder Adaptation Unlocks Arts and Smart-Home Control:} With gentle head-only updates ($\eta_{\mathrm{enc}}=2.5\times 10^{-7}$, \textbf{W41a}), Arts moves to $30.46$ (souping to \texttt{42.69 o1} / \texttt{42.79 o4}). In contrast, full-encoder training from an independent \texttt{z37f} basin ($\eta_{\mathrm{enc}}=1.6\times 10^{-6}$, \textbf{W41b-FullEnc}) lifts \textbf{Arts} by $+2.09$ to \textbf{\HerbWFourOneBArts{}}, \texttt{Home\_Appliance} by $+3.41$ to \textbf{\HerbWFourOneBHome{}}, and \textbf{Tools} to \HerbWFourOneBTools{} (\HerbWFourOneKToolsOFour{} in soup \textbf{W41k}).
+  \item \textbf{Fixed-Encoder Multi-Head Souping vs.\ Encoder-Basin Barriers:} Holding the \textbf{AsymMeta} encoder fixed while interpolating specialized readout heads across \textbf{AsymMeta}, \textbf{W38}, \textbf{W40b}, and \textbf{W41b} preserves zero-barrier connectivity, reaching \HerbWFourOneHSOOne{} \texttt{o1} in both \textbf{W41-HeadSoup} and \textbf{W42-HeadSoup}. Conversely, blending even $15\%$ of the divergent \textbf{W41b-FullEnc} encoder weights into the \textbf{AsymMeta} encoder (\textbf{W42-CrossBasin}) drops single-pass DI to \HerbWFourTwoBOOne{} ($-0.08$), confirming that multi-basin souping succeeds at high $\alpha$ in heads and low $\alpha$ across encoders only when basin geometry is preserved.
+\end{itemize}
+
+\input{generated/tab_ablations}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.70\textwidth]{figures/fig_latency_pareto.pdf}
+  \caption{Latency--accuracy Pareto frontier across single-pass (\texttt{--orders 1}), margin-gated (\texttt{m=0.35}), and full 4-order (\texttt{--orders 4}) regimes under 8$\times$GPU BF16 batched evaluation.}
+  \label{fig:latency}
+\end{figure*}

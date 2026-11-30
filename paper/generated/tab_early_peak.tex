@@ -1,0 +1,21 @@
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4.8pt}
+\caption{Controlled optimization-horizon ablation on the identical Wave 36 state-machine + causal-logic mixture (\texttt{--orders 1}). Training through a full epoch (\texttt{4,456} steps) drops \HerbEarlyGainVsFull{} DI points below \texttt{step 600}, eroding calibration on PhishNChips (\texttt{56}) and Knowledge.}
+\label{tab:early_peak}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}rlccccccccc@{}}
+\toprule
+\textbf{Step} & \textbf{Checkpoint Horizon} & \textbf{DI} & \textbf{Raw} & \textbf{Breadth} & \textbf{Know.} & \textbf{Tools} & \textbf{Arts} & \textbf{Phish} & \textbf{Home} & \textbf{CRUX (raw)} \\
+\midrule
+300 & Herb-150M-W36 (step 300) & 42.12 & 56.58 & 37.81 & 13.79 & 59.33 & 30.92 & 85.1 & 7.95 & 33.33 \\
+600 & \textbf{Herb-150M-W36 (step 600)} & \textbf{42.33} & 56.80 & 38.04 & 13.94 & 60.46 & 31.50 & 83.2 & 12.50 & 34.04 \\
+900 & Herb-150M-W36 (step 900) & 42.29 & 56.79 & 38.00 & 13.90 & 60.43 & 31.75 & 82.4 & 12.50 & 32.98 \\
+1,200 & Herb-150M-W36 (final EMA) & 42.23 & 56.75 & 37.89 & 13.66 & 60.53 & 31.99 & 81.4 & 12.50 & 32.11 \\
+\midrule
+4,456 & Herb-150M-W36-FullEpoch (1-epoch control) & 41.88 & 56.45 & 37.62 & 13.67 & 59.55 & 30.91 & 79.7 & 7.95 & 34.04 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}

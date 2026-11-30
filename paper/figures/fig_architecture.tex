@@ -1,0 +1,94 @@
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=4.5mm and 4.5mm,
+  box/.style={draw=black!55, rounded corners=2pt, fill=white, font=\footnotesize, align=center, inner sep=4.5pt, minimum height=10mm},
+  neural/.style={box, fill=blue!5, draw=blue!45!black},
+  policy/.style={box, fill=orange!6, draw=orange!55!black},
+  arrow/.style={-{Stealth[length=2.2mm,width=1.6mm]}, semithick, draw=black!75},
+  groupbox/.style={draw=black!35, dashed, rounded corners=3pt, inner sep=5.5pt}
+]
+
+\node[box, fill=gray!8, minimum width=25mm] (inp) {
+  \textbf{\texttt{lean\_start} Input}\\
+  $[\text{CLS}]\,S\,[\text{SEP}]\,Q\,[\text{SEP}]\,o_{1..K}$
+};
+
+\node[neural, right=of inp, minimum width=27mm] (enc) {
+  \textbf{24-Layer UltraBERT}\\
+  $d{=}768$, Global+Local RoPE\\
+  (\texttt{flat} / \texttt{tree} / \texttt{shared})
+};
+
+\node[neural, right=of enc, minimum width=25mm] (mix) {
+  \textbf{LayerScalarMix}\\
+  Stride-2 RMSNorm\\
+  per type $\tau\in\{\text{c,n,s}\}$
+};
+
+\node[neural, right=of mix, minimum width=27mm] (sab) {
+  \textbf{AttentivePool + SAB}\\
+  $W{=}384$, 1-layer Set Attn\\
+  \texttt{score}-gated Rank MLP
+};
+
+\node[neural, right=of sab, minimum width=25mm] (read) {
+  \textbf{Cosine+Lin.\ Readout}\\
+  $\log(K/2)$ scaling\\
+  $+\,1.8\text{M}$ head ($7.1\,$MiB)
+};
+
+\node[neural, right=of read, minimum width=24mm] (cal) {
+  \textbf{Calibrator $T(\tau,K)$}\\
+  6 FP64 params\\
+  Posterior $\hat{p}(y\mid x,q)$
+};
+
+% Generous separation before policy column so the dashed boundary stays cleanly in whitespace
+\node[policy, right=15mm of cal, minimum width=34mm, yshift=6.5mm] (cost) {
+  \textbf{Bayes Cost Matrix}\\
+  $a^\star = \arg\min_a \sum_y \hat{p}_y C(a,y)$
+};
+
+\node[policy, below=3.5mm of cost, minimum width=34mm] (rules) {
+  \textbf{Guards \& Escalation}\\
+  Regex/visibility checks +\\
+  Clopper--Pearson gate
+};
+
+\node[box, fill=green!7, draw=green!45!black, right=5mm of cost, yshift=-6.5mm, minimum width=20mm] (act) {
+  \textbf{Action /}\\
+  \textbf{Escalate}
+};
+
+\draw[arrow] (inp) -- (enc);
+\draw[arrow] (enc) -- (mix);
+\draw[arrow] (mix) -- (sab);
+\draw[arrow] (sab) -- (read);
+\draw[arrow] (read) -- (cal);
+\draw[arrow] (cal.east) -- ++(9.5mm,0) |- (cost.west);
+\draw[arrow] (cal.east) -- ++(9.5mm,0) |- (rules.west);
+\draw[arrow] (cost.east) -| (act.north);
+\draw[arrow] (rules.east) -| (act.south);
+
+\begin{scope}[on background layer]
+  \node[groupbox, draw=blue!45!black, fill=blue!2, fit=(inp)(enc)(mix)(sab)(read)(cal),
+        label={[font=\footnotesize\bfseries, text=blue!45!black]above:Neural Belief Estimator ($2.3$--$3.1$\,ms single pass, BF16/FP32 head)}] (nbbox) {};
+  \node[groupbox, draw=orange!60!black, fill=orange!2, fit=(cost)(rules)(act),
+        label={[font=\footnotesize\bfseries, text=orange!60!black]above:Deterministic Policy ($0$\,ms)}] (dpbox) {};
+\end{scope}
+
+% Centered vertical policy boundary in dedicated gap between nbbox and dpbox
+\path (nbbox.east) -- (dpbox.west) coordinate[midway] (bmid);
+\draw[dashed, thick, black!65]
+  (bmid |- nbbox.north) ++(0, 6mm) --
+  ([yshift=-7mm] bmid |- dpbox.south)
+  node[below=1.5mm, font=\footnotesize\itshape, text=black!80, align=center]
+  {Bounded-Rationality\\Policy Boundary};
+
+\end{tikzpicture}%
+}
+\caption{End-to-end bounded-rationality decision architecture of \textbf{Herb-150M}. Left: the compact bidirectional encoder and 1.8M-parameter \texttt{HybridSetAttentionHead} map a state, typed question, and $K$ candidate options to calibrated belief probabilities $\hat{p}(y\mid x,q)$ in $2.3$--$3.1$\,ms. Right: surrounding application software converts calibrated beliefs into actions via explicit cost matrices $C(a,y)$, deterministic invariant checks, and finite-sample Clopper--Pearson qualification.}
+\label{fig:architecture}
+\end{figure*}

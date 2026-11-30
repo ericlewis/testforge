@@ -15,7 +15,8 @@
   "cost": {
     "reviewer_hours": 0.0,
     "teacher_calls": 0.0,
-    "gpu_hours": 0.8
+    "gpu_hours": 0.8,
+    "simulated_rehearsal": true
   },
   "verdict_note": "FALSIFIED RIVAL #2: matched ordinary continuation left multi-hop reassignment unresolved.",
   "created_ts": 1795506030.783103

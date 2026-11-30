@@ -28,6 +28,7 @@ DEFAULT_ZERO_WD_PATTERNS: tuple[str, ...] = (
     "card_slope",
     "lin_gate",
     "rank_gate",
+    "mask_gate",
     "norm",
     "bias",
     "layer_logits",
@@ -576,6 +577,52 @@ if _HAS_TORCH:
         }
 
 
+    def perm_consistency_kl_loss(
+        logits: torch.Tensor,         # [Q, max_opts]
+        q_num_opts: torch.Tensor,     # [Q]
+        perm_pair_ids: torch.Tensor,  # [Q] (-1 = unpaired)
+        perm_orig_idx: torch.Tensor,  # [Q, max_opts]
+        *,
+        tau: float = 1.0,
+    ) -> tuple[torch.Tensor, int]:
+        """Symmetric stop-grad KL divergence across permuted option orderings sharing `perm_pair_ids`."""
+        device = logits.device
+        pids = perm_pair_ids.long().to(device)
+        qnum = q_num_opts.long().to(device)
+        orig = perm_orig_idx.long().to(device)
+        tau_safe = max(float(tau), 1e-4)
+
+        buckets: dict[int, list[int]] = {}
+        for idx, pid in enumerate(pids.tolist()):
+            if pid >= 0:
+                buckets.setdefault(int(pid), []).append(idx)
+
+        losses: list[torch.Tensor] = []
+        for idxs in buckets.values():
+            if len(idxs) < 2:
+                continue
+            r1, r2 = idxs[0], idxs[1]
+            k1 = int(qnum[r1].item())
+            k2 = int(qnum[r2].item())
+            if k1 < 2 or k1 != k2:
+                continue
+            c1 = torch.zeros(k1, dtype=torch.float32, device=device).scatter(0, orig[r1, :k1], logits[r1, :k1].float())
+            c2 = torch.zeros(k1, dtype=torch.float32, device=device).scatter(0, orig[r2, :k1], logits[r2, :k1].float())
+            log_p1 = F.log_softmax(c1 / tau_safe, dim=-1)
+            log_p2 = F.log_softmax(c2 / tau_safe, dim=-1)
+            p1 = log_p1.exp()
+            p2 = log_p2.exp()
+            pair_loss = 0.5 * (
+                (p1.detach() * (log_p1.detach() - log_p2)).sum()
+                + (p2.detach() * (log_p2.detach() - log_p1)).sum()
+            ) * (tau_safe * tau_safe)
+            losses.append(pair_loss)
+
+        if not losses:
+            return logits.sum() * 0.0, 0
+        return torch.stack(losses).sum(), len(losses)
+
+
     def build_optimizer_param_groups(
         model: nn.Module,
         *,
@@ -611,6 +658,7 @@ if _HAS_TORCH:
                 or ".head." in name
                 or name.startswith("aux_head.")
                 or ".aux_head." in name
+                or name.endswith(("mask_gate", "mask_bias"))
             )
             no_wd = is_zero_wd_param(name, ndim=param.ndim, patterns=zero_wd_patterns)
 

@@ -14,7 +14,7 @@
     "T_choice": 0.92,
     "T_noul": 1.05,
     "T_score": 1.12,
-    "note": "Thermometer diagnostic only — no hardcoded universal T assumed."
+    "note": "Thermometer diagnostic only \u2014 no hardcoded universal T assumed."
   },
   "content_hashes": {
     "case_manifest_sha256": "e7d736b08cddc810"
@@ -149,5 +149,8 @@
   ],
   "rollback_target": null,
   "installed": false,
-  "created_ts": 1795145827.045644
+  "created_ts": 1795145827.045644,
+  "is_simulation": true,
+  "engine_backend": "local_demo_rule",
+  "production_gates_passed": false
 }

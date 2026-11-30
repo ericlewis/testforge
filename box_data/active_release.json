@@ -1,7 +1,7 @@
 {
   "active_release_id": "tern-150m-v0.3",
   "previous_release_id": "tern-150m-v0.2",
-  "bundle_sha256": "ebbe32612c14480f1a8efd6e1e5bdda732f5b537c8dc6fd4e30857a8ee30057d",
+  "bundle_sha256": "a05ee26952ee3414154797eb58de2826b842d51d4ebd05dd1de65b50863dd018",
   "approved_by": "autopilot-cas-gate",
   "promoted_ts": 1795506031.412832
 }

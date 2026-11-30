@@ -754,3 +754,231 @@ if _HAS_TORCH:
             log_k_ratio = torch.log(q_num_opts.float().clamp_min(2.0) / 2.0)
             temp = torch.exp(self.log_temp[q_types] + self.card_slope[q_types] * log_k_ratio).unsqueeze(1)
             return (gathered / temp.clamp_min(1e-3)).masked_fill(~opt_mask, -1e4)
+
+
+    class UltrabertMLMPredictionHead(nn.Module):
+        """
+        Matches UltraBERT's pretrained 5%-masking 1.3B-teacher-distilled MLM prediction head
+        (`head.linear1` -> `gelu_pytorch_tanh` -> `head.linear2` -> `gelu_pytorch_tanh`,
+        plus optional frozen untied `cls.weight` vocab projection).
+        Used for training-only auxiliary state MLM (zero inference cost) and/or optional
+        residual `<|mask|>` verbalizer readout on `noul` questions.
+
+        Note: `cls_weight` is intentionally stored as a plain attribute rather than an
+        `nn.Module` buffer so PyTorch DDP never broadcasts the immutable `[V, H]` matrix
+        on every synchronized forward pass.
+        """
+
+        def __init__(self, hidden_size: int, prediction_head_size: int | None = None):
+            super().__init__()
+            self.hidden_size = int(hidden_size)
+            self.prediction_head_size = int(prediction_head_size or hidden_size)
+            self.linear1 = nn.Linear(self.hidden_size, self.prediction_head_size, bias=False)
+            self.linear2 = nn.Linear(self.prediction_head_size, self.hidden_size, bias=False)
+            self._cls_weight: torch.Tensor | None = None
+            self.uses_untied_cls: bool = False
+
+        @property
+        def cls_weight(self) -> torch.Tensor | None:
+            return self._cls_weight
+
+        @cls_weight.setter
+        def cls_weight(self, value: torch.Tensor | None) -> None:
+            if value is None:
+                self._cls_weight = None
+                return
+            if value.ndim != 2 or int(value.shape[1]) != self.hidden_size:
+                raise ValueError(
+                    f"cls_weight must have shape [V, {self.hidden_size}], got {tuple(value.shape)}"
+                )
+            self._cls_weight = value.detach().to(device=self.linear1.weight.device, dtype=torch.float32)
+            self.uses_untied_cls = True
+
+        def _apply(self, fn: Any, recurse: bool = True) -> "UltrabertMLMPredictionHead":
+            res = super()._apply(fn, recurse=recurse)
+            if self._cls_weight is not None:
+                self._cls_weight = self._cls_weight.detach().to(
+                    device=self.linear1.weight.device,
+                    dtype=torch.float32,
+                )
+            return res
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                xf = x.float()
+                h = F.gelu(_project_to_fp32(self.linear1, xf), approximate="tanh")
+                return F.gelu(_project_to_fp32(self.linear2, h), approximate="tanh")
+
+
+    def resolve_noul_verbalizer_token_ids(tokenizer: Any) -> tuple[list[int], list[int]]:
+        """Collects single-token IDs for True/Yes and False/No verbalizer variants."""
+        true_words = ("True", "true", " True", "Yes", "yes", " Yes")
+        false_words = ("False", "false", " False", "No", "no", " No")
+        true_ids: list[int] = []
+        false_ids: list[int] = []
+        for w in true_words:
+            ids = tokenizer.encode(w, add_special_tokens=False)
+            if len(ids) == 1 and int(ids[0]) not in true_ids:
+                true_ids.append(int(ids[0]))
+        for w in false_words:
+            ids = tokenizer.encode(w, add_special_tokens=False)
+            if len(ids) == 1 and int(ids[0]) not in false_ids:
+                false_ids.append(int(ids[0]))
+        if not true_ids or not false_ids:
+            raise ValueError(f"Could not resolve single-token noul verbalizers: true={true_ids}, false={false_ids}")
+        return true_ids, false_ids
+
+
+    def _resolve_model_safetensor_files(model_id_or_path: str | Any) -> list[Any]:
+        from pathlib import Path
+
+        raw = str(model_id_or_path or "").strip()
+        if not raw:
+            return []
+        path = Path(raw)
+        if path.is_dir():
+            single = path / "model.safetensors"
+            if single.is_file():
+                return [single]
+            return sorted(path.glob("model-*.safetensors"))
+        if path.is_file() and path.suffix == ".safetensors":
+            return [path]
+        try:
+            from huggingface_hub import hf_hub_download
+
+            return [Path(hf_hub_download(raw, "model.safetensors"))]
+        except Exception:
+            return []
+
+
+    def load_pretrained_ultrabert_cls_weight(
+        model_id_or_path: str | Any,
+        hidden_size: int,
+    ) -> torch.Tensor | None:
+        """Loads untied pretrained `cls.weight` `[V, hidden_size]` from a checkpoint or HF model if present."""
+        st_files = _resolve_model_safetensor_files(model_id_or_path)
+        if not st_files:
+            return None
+        from safetensors import safe_open
+
+        for sf in st_files:
+            with safe_open(str(sf), framework="pt", device="cpu") as f:
+                if "cls.weight" in set(f.keys()):
+                    tensor = f.get_tensor("cls.weight").float()
+                    if tensor.ndim == 2 and int(tensor.shape[1]) == int(hidden_size):
+                        return tensor
+        return None
+
+
+    def load_pretrained_ultrabert_mlm_weights(
+        model_id_or_path: str | Any,
+        mlm_head: UltrabertMLMPredictionHead,
+        *,
+        load_cls_weight: bool = True,
+    ) -> bool:
+        """
+        Loads UltraBERT's pretrained `head.linear1.weight`, `head.linear2.weight`, and
+        (when present and `load_cls_weight=True`) its untied `cls.weight` vocab projection matrix.
+        """
+        st_files = _resolve_model_safetensor_files(model_id_or_path)
+        found: dict[str, torch.Tensor] = {}
+        found_cls: torch.Tensor | None = None
+        if st_files:
+            from safetensors import safe_open
+
+            for sf in st_files:
+                with safe_open(str(sf), framework="pt", device="cpu") as f:
+                    keys = set(f.keys())
+                    for k_src, k_dst in (("head.linear1.weight", "linear1.weight"), ("head.linear2.weight", "linear2.weight")):
+                        if k_src in keys and k_dst not in found:
+                            found[k_dst] = f.get_tensor(k_src).float()
+                    if load_cls_weight and "cls.weight" in keys and found_cls is None:
+                        found_cls = f.get_tensor("cls.weight").float()
+
+        if "linear1.weight" in found and "linear2.weight" in found:
+            if (
+                tuple(found["linear1.weight"].shape) == tuple(mlm_head.linear1.weight.shape)
+                and tuple(found["linear2.weight"].shape) == tuple(mlm_head.linear2.weight.shape)
+            ):
+                mlm_head.load_state_dict(found, strict=True)
+                if found_cls is not None and found_cls.ndim == 2 and int(found_cls.shape[1]) == mlm_head.hidden_size:
+                    mlm_head.cls_weight = found_cls
+                return True
+        return False
+
+
+    class NoulMaskVerbalizerReadout(nn.Module):
+        """
+        Zero-overhead residual `<|mask|>` verbalizer readout strictly for `noul` questions.
+        Projects final-layer hidden state at the `<|mask|>` position through UltraBERT's pretrained
+        `UltrabertMLMPredictionHead` into pretrained `cls.weight` rows (falling back to tied
+        input embeddings when `cls.weight` is absent) for True/Yes vs False/No tokens, and fuses
+        via a zero-WD learned gate and bias.
+        """
+
+        def __init__(
+            self,
+            true_token_ids: Sequence[int],
+            false_token_ids: Sequence[int],
+            *,
+            hidden_size: int = 768,
+            init_gate: float = 0.20,
+        ):
+            super().__init__()
+            if not true_token_ids or not false_token_ids:
+                raise ValueError("true_token_ids and false_token_ids must be non-empty")
+            self.hidden_size = int(hidden_size)
+            self.register_buffer("true_token_ids", torch.tensor(list(true_token_ids), dtype=torch.long))
+            self.register_buffer("false_token_ids", torch.tensor(list(false_token_ids), dtype=torch.long))
+            self.register_buffer(
+                "true_cls_weights",
+                torch.zeros((len(true_token_ids), self.hidden_size), dtype=torch.float32),
+            )
+            self.register_buffer(
+                "false_cls_weights",
+                torch.zeros((len(false_token_ids), self.hidden_size), dtype=torch.float32),
+            )
+            self.register_buffer("has_cls_weights", torch.zeros((1,), dtype=torch.bool))
+            self.mask_gate = nn.Parameter(torch.tensor(float(init_gate), dtype=torch.float32))
+            self.mask_bias = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+
+        def set_cls_weights(self, cls_weight: torch.Tensor) -> None:
+            """Populates the compact `[Nt, H]` / `[Nf, H]` verbalizer buffers from pretrained `cls.weight`."""
+            with torch.no_grad():
+                dev = self.true_cls_weights.device
+                cw = cls_weight.detach().to(device=dev, dtype=torch.float32)
+                self.true_cls_weights.copy_(cw.index_select(0, self.true_token_ids))
+                self.false_cls_weights.copy_(cw.index_select(0, self.false_token_ids))
+                self.has_cls_weights.fill_(True)
+
+        def compute_residual(
+            self,
+            mlm_head: UltrabertMLMPredictionHead,
+            embed_weight: torch.Tensor,       # [V, H]
+            h_mask: torch.Tensor,             # [Q, H]
+            active_mask: torch.Tensor,        # [Q] bool (q_type == TYPE_NOUL & mask_pos >= 0)
+            noul_true_idx: torch.Tensor,      # [Q] long (0 or 1: which option slot is "true")
+            max_k: int,
+        ) -> torch.Tensor:
+            """Returns `[Q, max_k]` FP32 residual logits (strictly 0 on non-noul rows)."""
+            with torch.autocast(device_type=h_mask.device.type, enabled=False):
+                pred_h = mlm_head(h_mask.float())  # [Q, H]
+                if bool(self.has_cls_weights.item()):
+                    w_t = self.true_cls_weights.detach().float()
+                    w_f = self.false_cls_weights.detach().float()
+                else:
+                    w_emb = embed_weight.detach().float()
+                    w_t = w_emb.index_select(0, self.true_token_ids)   # [Nt, H]
+                    w_f = w_emb.index_select(0, self.false_token_ids)  # [Nf, H]
+                s_true = torch.logsumexp(torch.matmul(pred_h, w_t.t()), dim=-1)   # [Q]
+                s_false = torch.logsumexp(torch.matmul(pred_h, w_f.t()), dim=-1)  # [Q]
+                delta = 0.5 * (s_true - s_false) + self.mask_bias.float()
+                scaled = self.mask_gate.float() * delta * active_mask.float()     # [Q]
+
+                res = h_mask.new_zeros((h_mask.size(0), int(max_k)), dtype=torch.float32)
+                if max_k >= 2:
+                    t_idx = noul_true_idx.long().clamp(0, 1)
+                    f_idx = 1 - t_idx
+                    res = res.scatter_add(1, t_idx.unsqueeze(1), scaled.unsqueeze(1))
+                    res = res.scatter_add(1, f_idx.unsqueeze(1), (-scaled).unsqueeze(1))
+                return res

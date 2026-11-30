@@ -254,13 +254,15 @@ class Wave3ReasoningSynthTests(unittest.TestCase):
         from testforge.training.train_from_scratch import load_tern_parquet_examples
 
         # 2. Full pack build with agreement gate + disagreement/refusal quarantine + parquet round-trip
+        import threading
+
+        gen_lock = threading.Lock()
         gen_idx = {"i": 0}
+        sata_refusal_variant: list[int] = []
 
         def fake_gen_post(url, headers, payload, timeout):
             # Pick task deterministically from schema name
             sname = payload["text"]["format"]["name"]
-            v = gen_idx["i"]
-            gen_idx["i"] += 1
             map_name = {
                 "wave3_toolret": "toolret_retrieval",
                 "wave3_bright": "bright_reasoning",
@@ -269,6 +271,11 @@ class Wave3ReasoningSynthTests(unittest.TestCase):
                 "wave3_phish_pairs": "phishnchips_pairs",
                 "wave3_nli4ct": "nli4ct_clinical",
             }[sname]
+            with gen_lock:
+                v = gen_idx["i"]
+                gen_idx["i"] += 1
+                if map_name == "sata_multilabel" and not sata_refusal_variant:
+                    sata_refusal_variant.append(v + 1)
             obj = _mock_wave3_raw_for_task(map_name, variant=v + 1)
             if map_name == "phishnchips_pairs":
                 o2 = _mock_wave3_raw_for_task(map_name, variant=v + 100)
@@ -302,7 +309,8 @@ class Wave3ReasoningSynthTests(unittest.TestCase):
                             }
                         )
                         continue
-                    if qname == "option_2" and "Lab A (v3)" in s_txt:
+                    ref_v = sata_refusal_variant[0] if sata_refusal_variant else 3
+                    if qname == "option_2" and f"Lab A (v{ref_v})" in s_txt:
                         answers.append({"type": "refusal", "name": qname})
                         continue
                     choices = [c["value"] for c in q["choices"]]

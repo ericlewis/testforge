@@ -151,7 +151,7 @@ class DecisionConfig:
 
     backbone_id: str = "ericlewis/ultrabert-150m-reranker"
     model_type: str = "ultrabert"
-    sequence: Literal["tree", "tree_causal", "lm_head", "sequential"] = "tree"
+    sequence: Literal["tree", "tree_causal", "lm_head", "sequential", "shared_flat"] = "tree"
     layout: Literal["state_first", "qo_first", "q_state_o"] = "state_first"
     head_type: Literal["hybrid_sab", "cosine", "native_cosine", "amber_mlp", "lm_head"] = "hybrid_sab"
     head_width: int = 384
@@ -166,6 +166,14 @@ class DecisionConfig:
     use_listwise_centering: bool = False
     allow_state_to_single_q: bool = False
     compact_option_render: bool = True
+    render_format: Literal["lean_start", "compact", "plain"] = "lean_start"
+    noul_mask_verbalizer: bool = False
+    noul_mask_probe: str = " Answer: <|mask|>"
+    noul_true_token_ids: list[int] = field(default_factory=list)
+    noul_false_token_ids: list[int] = field(default_factory=list)
+    mlm_prediction_head_size: int | None = None
+    mlm_cls_source: str | None = None
+    mlm_uses_untied_cls: bool = False
     max_seq_len: int = 4096
     pad_multiple: int = 128
     flex_block_size: int = 64

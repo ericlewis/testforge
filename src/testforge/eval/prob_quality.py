@@ -23,10 +23,21 @@ def option_count_bucket(num_options: int) -> str:
 
 
 def _normalize_dist(vals: Sequence[float]) -> list[float]:
-    arr = [max(0.0, float(v)) for v in vals]
-    tot = sum(arr)
-    if tot <= 0.0:
-        raise ValueError("Probability vector must have positive sum.")
+    if not vals:
+        raise ValueError("Probability vector must be non-empty.")
+    arr: list[float] = []
+    for v in vals:
+        if v is None or isinstance(v, bool):
+            raise ValueError(f"Probability vector contains invalid entry: {v!r}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"Probability vector contains non-finite value: {v!r}")
+        if fv < 0.0:
+            raise ValueError(f"Probability vector contains negative value: {fv}")
+        arr.append(fv)
+    tot = math.fsum(arr)
+    if not math.isfinite(tot) or tot <= 0.0:
+        raise ValueError("Probability vector must have positive finite sum.")
     return [v / tot for v in arr]
 
 
@@ -85,16 +96,19 @@ def _summarize_group(items: Sequence[tuple[list[float], list[float]]], ece_bins:
         b = min(ece_bins - 1, max(0, int(conf * ece_bins)))
         bin_counts[b] += 1
         bin_confs[b] += conf
-        bin_accs[b] += float(is_ok)
+        # Soft-target ECE: accumulate gold probability of the predicted class (reduces to 0/1 on one-hot gold).
+        bin_accs[b] += float(gold[pred_top])
 
     ece = 0.0
     for c, sc, sa in zip(bin_counts, bin_confs, bin_accs):
         if c > 0:
             ece += abs((sa / c) - (sc / c)) * (c / n)
 
+    modal_acc = round(correct / n, 6)
     return {
         "n": n,
-        "accuracy": round(correct / n, 6),
+        "accuracy": modal_acc,
+        "modal_accuracy": modal_acc,
         "mean_p_gold": round(sum_p_gold / n, 6),
         "mean_conf": round(sum_conf / n, 6),
         "soft_nll": round(sum_nll / n, 6),
@@ -107,22 +121,36 @@ def summarize_probability_quality(
     records: Iterable[Mapping[str, Any]],
     *,
     ece_bins: int = 10,
+    on_invalid: str = "raise",
 ) -> dict[str, Any]:
     """
     Summarizes decision accuracy and probability quality overall, by question kind,
     and by (kind, option_count_bucket) (`2`, `3-5`, `6-10`, `11+`).
+
+    `on_invalid`:
+      - `"raise"` (default): fail immediately on NaN, inf, negative, empty, or zero-sum distributions.
+      - `"count"`: exclude invalid records from metrics and report `invalid_records` count.
     """
     if ece_bins <= 0:
         raise ValueError("ece_bins must be > 0")
+    if on_invalid not in ("raise", "count"):
+        raise ValueError(f"on_invalid must be 'raise' or 'count', got {on_invalid!r}")
 
     all_pairs: list[tuple[list[float], list[float]]] = []
     by_kind: dict[str, list[tuple[list[float], list[float]]]] = {}
     by_slice: dict[tuple[str, str], list[tuple[list[float], list[float]]]] = {}
+    invalid_records = 0
 
     for rec in records:
-        kind = str(rec["kind"]).strip().lower()
-        pred = _normalize_dist(rec["probs"])
-        gold = _resolve_gold_probs(rec, len(pred))
+        try:
+            kind = str(rec["kind"]).strip().lower()
+            pred = _normalize_dist(rec["probs"])
+            gold = _resolve_gold_probs(rec, len(pred))
+        except (KeyError, TypeError, ValueError):
+            if on_invalid == "raise":
+                raise
+            invalid_records += 1
+            continue
         bucket = option_count_bucket(len(pred))
         pair = (pred, gold)
         all_pairs.append(pair)
@@ -150,13 +178,14 @@ def summarize_probability_quality(
             f"{k}:{b}": _summarize_group(by_slice[(k, b)], ece_bins)
             for k, b in slice_keys
         },
+        "invalid_records": invalid_records,
     }
 
 
 def format_prob_quality_markdown(report: Mapping[str, Any]) -> str:
     """Formats a probability-quality summary report as a compact Markdown table."""
     lines = [
-        "| Slice | n | Acc | Mean P(gold) | Soft NLL | Brier | ECE |",
+        "| Slice | n | Modal Acc | Mean P(gold) | Soft NLL | Brier | ECE |",
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
 

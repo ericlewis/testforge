@@ -604,19 +604,45 @@ class TestTorchModules(unittest.TestCase):
             attention_windows = [8, None]
             rope_theta = [10000.0, 10000.0]
 
-        seen_masks: list[torch.Tensor] = []
+        seen_effective_vis: list[torch.Tensor] = []
 
         class _MaskCheckBackbone(nn.Module):
+            """Attention-consuming mock backbone verifying 2D vs 4D mask visibility and pad isolation."""
+
             def __init__(self) -> None:
                 super().__init__()
                 self.config = _MaskCheckCfg()
                 self.emb = nn.Embedding(100, 16)
-                self.proj = nn.Linear(16, 16)
+                self.q_proj = nn.Linear(16, 16, bias=False)
+                self.k_proj = nn.Linear(16, 16, bias=False)
+                self.v_proj = nn.Linear(16, 16, bias=False)
+                self.out_proj = nn.Linear(16, 16, bias=False)
 
             def forward(self, input_ids, position_ids=None, attention_mask=None, output_hidden_states=False, return_dict=True):
                 _ = (position_ids, output_hidden_states, return_dict)
-                seen_masks.append(attention_mask.detach().clone())
-                h = torch.tanh(self.proj(self.emb(input_ids)))
+                x = self.emb(input_ids)  # [B, L, H]
+                bsz, seq_len, hdim = x.shape
+                assert attention_mask is not None
+                if attention_mask.ndim == 2:
+                    # Standard HF 2D valid-token mask [B, L] -> key visibility [B, L, L]
+                    valid = attention_mask.bool()
+                    vis = valid.unsqueeze(2) & valid.unsqueeze(1)
+                    eye = torch.eye(seq_len, dtype=torch.bool, device=x.device).unsqueeze(0)
+                    vis = vis | ((~vis.any(dim=-1, keepdim=True)) & eye)
+                elif attention_mask.ndim == 4:
+                    m = attention_mask[:, 0]
+                    vis = m.bool() if m.dtype == torch.bool else (m > -1e4)
+                else:
+                    raise AssertionError(f"Unexpected mask ndim={attention_mask.ndim}")
+                seen_effective_vis.append(vis.detach().clone())
+
+                q = self.q_proj(x)
+                k = self.k_proj(x)
+                v = self.v_proj(x)
+                scores = torch.matmul(q, k.transpose(-2, -1)) / (hdim ** 0.5)
+                scores = scores.masked_fill(~vis, -1e9)
+                attn = torch.softmax(scores, dim=-1)
+                h = torch.tanh(self.out_proj(torch.matmul(attn, v)))
 
                 class _Out:
                     last_hidden_state = h
@@ -632,12 +658,32 @@ class TestTorchModules(unittest.TestCase):
             head_type="native_cosine",
             head_width=12,
         )
+        torch.manual_seed(17)
         dm = TypedDecisionModel(_MaskCheckBackbone(), cfg).eval()
         with torch.no_grad():
             z_dense = dm.forward_tree_batch(b_dense, use_bf16_autocast=False)
             z_2d = dm(b_2d, use_bf16_autocast=False)
-        self.assertTrue(torch.equal(seen_masks[0], seen_masks[1]))
+
+            # Mutate padding token IDs so any padding leak changes valid-token outputs immediately
+            b_dense_alt = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_dense.items()}
+            b_2d_alt = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in b_2d.items()}
+            for b_i, it in enumerate(items):
+                ul = it.seq.unpadded_len
+                if ul < b_dense_alt["input_ids"].size(1):
+                    b_dense_alt["input_ids"][b_i, ul:] = 91
+                    b_2d_alt["input_ids"][b_i, ul:] = 91
+            z_dense_alt = dm.forward_tree_batch(b_dense_alt, use_bf16_autocast=False)
+            z_2d_alt = dm(b_2d_alt, use_bf16_autocast=False)
+
+        self.assertTrue(torch.equal(seen_effective_vis[0], seen_effective_vis[1]))
+        for b_i, it in enumerate(items):
+            ul = it.seq.unpadded_len
+            if ul < seen_effective_vis[0].size(1):
+                self.assertFalse(bool(seen_effective_vis[0][b_i, :ul, ul:].any()))
+                self.assertFalse(bool(seen_effective_vis[1][b_i, :ul, ul:].any()))
         self.assertTrue(torch.allclose(z_dense, z_2d, atol=1e-5))
+        self.assertTrue(torch.allclose(z_dense, z_dense_alt, atol=1e-6))
+        self.assertTrue(torch.allclose(z_2d, z_2d_alt, atol=1e-6))
 
     def test_prefetch_collated_batches_order_early_break_and_error(self) -> None:
         from unittest.mock import patch

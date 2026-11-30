@@ -26,6 +26,7 @@ import math
 import os
 import queue
 import random
+import shutil
 import threading
 import time
 from collections import Counter
@@ -41,10 +42,13 @@ from testforge.calibration.metrics import evaluate_predictions
 from testforge.core.rendering import (
     render_option_compact,
     render_option_lean_start,
+    render_option_plain,
     render_question_compact,
     render_question_lean_start,
+    render_question_plain,
     render_state_field_lines,
     render_state_lean_start,
+    render_state_plain,
 )
 from testforge.core.types import (
     KIND_TO_TYPE_ID,
@@ -60,6 +64,7 @@ from testforge.modeling.registry import inspect_hf_model_config
 from testforge.modeling.sequence import (
     BLOCK_OPTION,
     BLOCK_QUESTION,
+    BLOCK_STATE,
     PackedTreeSequence,
     build_dense_tree_mask_np,
     build_prefix_tree_sequence,
@@ -81,6 +86,7 @@ try:
     from testforge.training.losses import (
         build_optimizer_param_groups,
         logit_distillation_loss,
+        perm_consistency_kl_loss,
         typed_proper_scoring_loss,
         within_triplet_margin_loss,
     )
@@ -127,23 +133,38 @@ def build_bucketed_batches(
     idxs = list(range(len(items)))
 
     def _pack_sorted(sorted_idxs: list[int]) -> list[list[Any]]:
+        def _item_group(it: Any) -> list[Any]:
+            tw = getattr(it, "perm_twin", None)
+            return [it, tw] if tw is not None else [it]
+
         if max_tokens_per_batch <= 0:
-            return [[items[i] for i in sorted_idxs[s : s + bs]] for s in range(0, len(sorted_idxs), bs)]
+            packed_fixed: list[list[Any]] = []
+            cur_fixed: list[Any] = []
+            for idx in sorted_idxs:
+                grp = _item_group(items[idx])
+                if cur_fixed and len(cur_fixed) + len(grp) > bs:
+                    packed_fixed.append(cur_fixed)
+                    cur_fixed = list(grp)
+                else:
+                    cur_fixed.extend(grp)
+            if cur_fixed:
+                packed_fixed.append(cur_fixed)
+            return packed_fixed
         row_cap = max_rows_per_batch if max_rows_per_batch > 0 else max(bs * 4, bs)
         packed: list[list[Any]] = []
         cur: list[Any] = []
         cur_max_a = 0
         for idx in sorted_idxs:
-            it = items[idx]
-            u_len = int(it.seq.unpadded_len)
+            grp = _item_group(items[idx])
+            u_len = max(int(g.seq.unpadded_len) for g in grp)
             a_len = ((u_len + pad_align - 1) // pad_align) * pad_align
             cand_max = max(cur_max_a, a_len)
-            if cur and (cand_max * (len(cur) + 1) > max_tokens_per_batch or len(cur) >= row_cap):
+            if cur and (cand_max * (len(cur) + len(grp)) > max_tokens_per_batch or len(cur) + len(grp) > row_cap):
                 packed.append(cur)
-                cur = [it]
+                cur = list(grp)
                 cur_max_a = a_len
             else:
-                cur.append(it)
+                cur.extend(grp)
                 cur_max_a = cand_max
         if cur:
             packed.append(cur)
@@ -184,42 +205,142 @@ def render_tern_state(raw_state: Any) -> str:
     return render_state_field_lines(raw_state)
 
 
+def resolve_sep_token_id(tokenizer: Any, model_type: str = "") -> int | None:
+    """Resolves separator token ID identically across training and evaluation (None if unavailable)."""
+    sep = getattr(tokenizer, "sep_token_id", None)
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if str(model_type).lower() == "klm" and sep is None:
+        nl_ids = tokenizer.encode("\n", add_special_tokens=False)
+        if nl_ids:
+            return int(nl_ids[0])
+        return int(eos) if eos is not None else None
+    raw = sep if sep is not None else eos
+    return int(raw) if raw is not None else None
+
+
+def resolve_prepend_bos(model_type: str, render_format: str) -> bool:
+    """Whether BOS should be prepended for `(model_type, render_format)` across train/val/cal/eval."""
+    return str(render_format) == "lean_start" or str(model_type).lower() in ("ultrabert", "klm")
+
+
+def _resolve_mapping_for_options(
+    spec: Mapping[Any, Any],
+    options: Sequence[OptionSpec],
+    *,
+    allow_negative: bool = False,
+    allow_sparse_unit_sum: bool = False,
+) -> list[float] | None:
+    """
+    Resolves a mapping onto `options` using whole-menu priority:
+      1. Exact `opt.id` across the entire option menu
+      2. Exact `opt.label` (only if not claimed by any option's `id`)
+      3. Positional `str(idx)` (only if not claimed by any option's `id` or `label`)
+    Returns `None` if any value is non-numeric/non-finite/invalid, or if any option is missing
+    — unless `allow_sparse_unit_sum=True`, every key in `spec` matched a valid option, and the
+    matched non-negative values already sum to 1.0 (constraining omitted options to exact 0.0).
+    """
+    str_map: dict[str, Any] = {str(k): v for k, v in spec.items()}
+    if not str_map:
+        return None
+    all_ids = {opt.id for opt in options}
+    all_labels = {opt.label for opt in options}
+    vals: list[float | None] = []
+    used_keys: set[str] = set()
+    missing = 0
+    for idx, opt in enumerate(options):
+        key: str | None = None
+        if opt.id in str_map:
+            key = opt.id
+        elif opt.label in str_map and opt.label not in all_ids:
+            key = opt.label
+        elif str(idx) in str_map and str(idx) not in all_ids and str(idx) not in all_labels:
+            key = str(idx)
+        if key is None:
+            vals.append(None)
+            missing += 1
+            continue
+        raw_v = str_map[key]
+        if raw_v is None or isinstance(raw_v, bool):
+            return None
+        try:
+            fv = float(raw_v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fv) or (not allow_negative and fv < 0.0):
+            return None
+        used_keys.add(key)
+        vals.append(fv)
+
+    if missing == 0:
+        return [float(v) for v in vals if v is not None]
+    if allow_sparse_unit_sum and not allow_negative and used_keys == set(str_map.keys()):
+        observed_sum = math.fsum(float(v) for v in vals if v is not None)
+        if abs(observed_sum - 1.0) <= 1e-4:
+            return [0.0 if v is None else float(v) for v in vals]
+    return None
+
+
+def _resolve_label_index(s_lbl: str, options: Sequence[OptionSpec]) -> int | None:
+    """Resolves a scalar gold label across the whole menu: exact id -> exact label -> positional index."""
+    for idx, opt in enumerate(options):
+        if opt.id == s_lbl:
+            return idx
+    for idx, opt in enumerate(options):
+        if opt.label == s_lbl:
+            return idx
+    for idx, _ in enumerate(options):
+        if str(idx) == s_lbl:
+            return idx
+    return None
+
+
 def _extract_gold_probs(
     g_spec: Mapping[str, Any],
     kind: str,
     options: Sequence[OptionSpec],
 ) -> list[float]:
+    if g_spec.get("score_complete") is False or g_spec.get("quarantined") is True:
+        return []
     probs_raw = g_spec.get("probabilities")
     if isinstance(probs_raw, Mapping):
-        out: list[float] = []
-        for idx, opt in enumerate(options):
-            if opt.id in probs_raw:
-                out.append(float(probs_raw[opt.id]))
-            elif str(idx) in probs_raw:
-                out.append(float(probs_raw[str(idx)]))
-            elif opt.label in probs_raw:
-                out.append(float(probs_raw[opt.label]))
-            else:
-                out.append(0.0)
-        return out
+        resolved = _resolve_mapping_for_options(
+            probs_raw, options, allow_negative=False, allow_sparse_unit_sum=True
+        )
+        return resolved if resolved is not None else []
     if isinstance(probs_raw, Sequence) and not isinstance(probs_raw, (str, bytes)):
         if len(probs_raw) == len(options):
-            return [float(x) for x in probs_raw]
+            out: list[float] = []
+            for x in probs_raw:
+                if x is None or isinstance(x, bool):
+                    return []
+                try:
+                    fv = float(x)
+                except (TypeError, ValueError):
+                    return []
+                if not math.isfinite(fv) or fv < 0.0:
+                    return []
+                out.append(fv)
+            return out
+        return []
     if kind == "noul" and g_spec.get("noul") is not None:
+        raw_noul = g_spec["noul"]
+        if isinstance(raw_noul, bool):
+            v = 1.0 if raw_noul else 0.0
+            return [1.0 - v, v]
         try:
-            v = float(g_spec["noul"])
+            v = float(raw_noul)
             if math.isfinite(v) and 0.0 <= v <= 1.0:
                 return [1.0 - v, v]
         except (TypeError, ValueError):
             return []
+        return []
     lbl = g_spec.get("label")
     if lbl is not None:
-        s_lbl = str(lbl)
-        vec = [0.0] * len(options)
-        for idx, opt in enumerate(options):
-            if opt.id == s_lbl or str(idx) == s_lbl or opt.label == s_lbl:
-                vec[idx] = 1.0
-                return vec
+        hit = _resolve_label_index(str(lbl), options)
+        if hit is not None:
+            vec = [0.0] * len(options)
+            vec[hit] = 1.0
+            return vec
     return []
 
 
@@ -232,6 +353,8 @@ def _extract_option_vector(
     """Extracts an ordered float vector (`teacher_probs` or `teacher_logits`) aligned to `options`."""
     spec = raw_spec
     if isinstance(spec, Mapping):
+        if spec.get("score_complete") is False or spec.get("quarantined") is True:
+            return None
         if not is_logits and isinstance(spec.get("probabilities"), Mapping):
             spec = spec["probabilities"]
         elif is_logits and isinstance(spec.get("logits"), Mapping):
@@ -239,19 +362,20 @@ def _extract_option_vector(
 
     vals: list[float] = []
     if isinstance(spec, Mapping):
-        for idx, opt in enumerate(options):
-            if opt.id in spec:
-                vals.append(float(spec[opt.id]))
-            elif str(idx) in spec:
-                vals.append(float(spec[str(idx)]))
-            elif opt.label in spec:
-                vals.append(float(spec[opt.label]))
-            else:
-                return None
+        resolved = _resolve_mapping_for_options(spec, options, allow_negative=is_logits)
+        if resolved is None:
+            return None
+        vals = resolved
     elif isinstance(spec, Sequence) and not isinstance(spec, (str, bytes)):
         if len(spec) != len(options):
             return None
-        vals = [float(x) for x in spec]
+        for x in spec:
+            if x is None or isinstance(x, bool):
+                return None
+            try:
+                vals.append(float(x))
+            except (TypeError, ValueError):
+                return None
     else:
         return None
 
@@ -283,7 +407,7 @@ def parse_tern_parquet_row(
     state_text = (
         render_state_lean_start(row.get("state"))
         if render_format == "lean_start"
-        else render_tern_state(row.get("state"))
+        else (render_state_plain(row.get("state")) if render_format == "plain" else render_tern_state(row.get("state")))
     )
     q_dict = _maybe_json(row.get("questions"))
     g_dict = _maybe_json(row.get("gold"))
@@ -313,6 +437,8 @@ def parse_tern_parquet_row(
             prompt = json.dumps(raw_instr, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         else:
             prompt = str(raw_instr or "").strip()
+        if not prompt:
+            prompt = str(qid)
         criteria = raw_q.get("criteria")
 
         options: list[OptionSpec] = []
@@ -509,6 +635,25 @@ class TokenizedTreeItem:
     group_ids_list: list[str | None] | None = None
     source_index: int | None = None
     source_indices_list: list[int] | None = None
+    perm_orig_idx: list[int] | None = None
+    perm_pair_key: int | None = None
+    perm_twin: TokenizedTreeItem | None = None
+    noul_mask_pos: int = -1
+    noul_mask_pos_list: list[int] | None = None
+    noul_true_idx: int = 1
+    noul_true_idx_list: list[int] | None = None
+
+    @property
+    def resolved_noul_mask_pos(self) -> list[int]:
+        if self.noul_mask_pos_list is not None:
+            return list(self.noul_mask_pos_list)
+        return [int(self.noul_mask_pos)]
+
+    @property
+    def resolved_noul_true_idx(self) -> list[int]:
+        if self.noul_true_idx_list is not None:
+            return list(self.noul_true_idx_list)
+        return [int(self.noul_true_idx)]
 
     @property
     def resolved_q_types(self) -> list[int]:
@@ -559,6 +704,10 @@ def pretokenize_examples(
     max_questions_per_seq: int = 8,
     state_to_instructions_prob: float = 0.0,
     prepend_bos: bool = False,
+    perm_consistency_frac: float = 0.0,
+    noul_mask_verbalizer: bool = False,
+    noul_mask_probe: str = " Answer: <|mask|>",
+    mask_token_id: int | None = None,
 ) -> tuple[list[TokenizedTreeItem], dict[str, Any]]:
     """
     Tokenizes examples ONCE upfront with exact Q+O budgeting first (options NEVER truncated)
@@ -583,6 +732,9 @@ def pretokenize_examples(
         if render_format == "lean_start":
             q_str = render_question_lean_start(q)
             opt_strs = [render_option_lean_start(o) for o in q.options]
+        elif render_format == "plain":
+            q_str = render_question_plain(q)
+            opt_strs = [render_option_plain(o, q.kind, i) for i, o in enumerate(q.options)]
         else:
             q_str = render_question_compact(q)
             opt_strs = [render_option_compact(o, q.kind, i) for i, o in enumerate(q.options)]
@@ -600,24 +752,75 @@ def pretokenize_examples(
             q_str = f"{q_str}\n\n{moved}" if q_str else moved
             ex_state_text = "{}" if render_format == "lean_start" else ""
 
+        noul_rel_mask_pos = -1
+        noul_true_idx = 1
+        if q.kind == "noul":
+            for oi, opt in enumerate(q.options[:2]):
+                if str(opt.id).strip().lower() in ("true", "yes", "1") or str(opt.label).strip().lower() in ("true", "yes", "1"):
+                    noul_true_idx = oi
+                    break
+            if noul_mask_verbalizer and mask_token_id is not None:
+                q_str = f"{q_str}{noul_mask_probe}"
+
         s_ids = tokenizer.encode(ex_state_text, add_special_tokens=False)
         if layout == "state_first" and (render_format == "lean_start" or prepend_bos) and bos_token_id is not None:
             s_ids = [int(bos_token_id)] + list(s_ids)
         q_ids = tokenizer.encode(q_str, add_special_tokens=False)
+        if noul_mask_verbalizer and q.kind == "noul" and mask_token_id is not None:
+            m_tid = int(mask_token_id)
+            if m_tid not in q_ids:
+                q_ids = list(q_ids) + [m_tid]
+            for pos_i in range(len(q_ids) - 1, -1, -1):
+                if int(q_ids[pos_i]) == m_tid:
+                    noul_rel_mask_pos = pos_i
+                    break
         o_ids = [tokenizer.encode(s, add_special_tokens=False) for s in opt_strs]
         tgt_probs = list(q.target_probs)
         tp = list(ex["teacher_probs"]) if ex.get("teacher_probs") is not None else None
         tl = list(ex["teacher_logits"]) if ex.get("teacher_logits") is not None else None
 
+        orig_o_ids = list(o_ids)
+        orig_tgt = list(tgt_probs)
+        orig_tp = list(tp) if tp is not None else None
+        orig_tl = list(tl) if tl is not None else None
+        perm1 = list(range(len(o_ids)))
         if permute_choice_options and q.kind == "choice" and len(o_ids) >= 2:
-            perm = list(range(len(o_ids)))
-            random.Random(int(seed) + ex_idx * 131).shuffle(perm)
-            o_ids = [o_ids[j] for j in perm]
-            tgt_probs = [tgt_probs[j] for j in perm]
-            if tp is not None and len(tp) == len(perm):
-                tp = [tp[j] for j in perm]
-            if tl is not None and len(tl) == len(perm):
-                tl = [tl[j] for j in perm]
+            perm1 = list(range(len(o_ids)))
+            random.Random(int(seed) + ex_idx * 131).shuffle(perm1)
+            o_ids = [o_ids[j] for j in perm1]
+            tgt_probs = [tgt_probs[j] for j in perm1]
+            if tp is not None and len(tp) == len(perm1):
+                tp = [tp[j] for j in perm1]
+            if tl is not None and len(tl) == len(perm1):
+                tl = [tl[j] for j in perm1]
+
+        twin_spec: dict[str, Any] | None = None
+        if (
+            perm_consistency_frac > 0.0
+            and not pack_shared_state
+            and q.kind == "choice"
+            and len(orig_o_ids) >= 2
+            and random.Random(int(seed) + ex_idx * 257).random() < perm_consistency_frac
+        ):
+            perm2 = list(perm1)
+            rng_twin = random.Random(int(seed) + ex_idx * 263)
+            for _ in range(8):
+                rng_twin.shuffle(perm2)
+                if perm2 != perm1:
+                    break
+            if perm2 == perm1:
+                perm2 = list(reversed(perm1))
+            twin_spec = {
+                "o_ids": [orig_o_ids[j] for j in perm2],
+                "target_probs": [orig_tgt[j] for j in perm2],
+                "teacher_probs": (
+                    [orig_tp[j] for j in perm2] if orig_tp is not None and len(orig_tp) == len(perm2) else orig_tp
+                ),
+                "teacher_logits": (
+                    [orig_tl[j] for j in perm2] if orig_tl is not None and len(orig_tl) == len(perm2) else orig_tl
+                ),
+                "perm_orig_idx": perm2,
+            }
 
         qo_len = len(q_ids) + sum(len(o) for o in o_ids) + sep_unit * (1 + len(o_ids))
         if qo_len + bos_unit >= max_seq_len:
@@ -638,6 +841,10 @@ def pretokenize_examples(
                 "teacher_probs": tp,
                 "teacher_logits": tl,
                 "group_id": gid,
+                "perm_orig_idx": (perm1 if twin_spec is not None else None),
+                "twin_spec": twin_spec,
+                "noul_rel_mask_pos": noul_rel_mask_pos,
+                "noul_true_idx": noul_true_idx,
             }
         )
 
@@ -670,7 +877,46 @@ def pretokenize_examples(
         tlogits = [list(g["teacher_logits"]) if g["teacher_logits"] is not None else None for g in group]
         gids = [g["group_id"] for g in group]
         sidxs = [int(g["source_index"]) for g in group]
+        m_positions = [
+            (seq.question_spans[gi][0] + int(g["noul_rel_mask_pos"]))
+            if int(g["noul_rel_mask_pos"]) >= 0
+            else -1
+            for gi, g in enumerate(group)
+        ]
+        n_true_idxs = [int(g["noul_true_idx"]) for g in group]
         multi = len(group) > 1
+        perm_twin: TokenizedTreeItem | None = None
+        perm_orig: list[int] | None = None
+        perm_key: int | None = None
+        if not multi and group[0].get("twin_spec") is not None:
+            ts = group[0]["twin_spec"]
+            seq2 = build_prefix_tree_sequence(
+                state_ids=s_ids,
+                question_ids_list=[group[0]["q_ids"]],
+                option_ids_nested=[ts["o_ids"]],
+                max_seq_len=max_seq_len,
+                pad_token_id=pad_token_id,
+                pad_multiple=1,
+                bos_token_id=seq_bos_id,
+                sep_token_id=sep_token_id,
+                layout=layout,  # type: ignore[arg-type]
+            )
+            perm_key = sidxs[0]
+            perm_orig = list(group[0]["perm_orig_idx"])
+            perm_twin = TokenizedTreeItem(
+                seq=seq2,
+                q_type=qtypes[0],
+                target_probs=list(ts["target_probs"]),
+                state_truncated=was_trunc,
+                teacher_probs=ts["teacher_probs"],
+                teacher_logits=ts["teacher_logits"],
+                group_id=None,  # Keep twin out of triplet-sibling comparisons (option slots are permuted)
+                source_index=sidxs[0],
+                perm_orig_idx=list(ts["perm_orig_idx"]),
+                perm_pair_key=perm_key,
+                noul_mask_pos=m_positions[0],
+                noul_true_idx=n_true_idxs[0],
+            )
         items.append(
             TokenizedTreeItem(
                 seq=seq,
@@ -687,6 +933,13 @@ def pretokenize_examples(
                 group_ids_list=gids if multi else None,
                 source_index=sidxs[0],
                 source_indices_list=sidxs if multi else None,
+                perm_orig_idx=perm_orig,
+                perm_pair_key=perm_key,
+                perm_twin=perm_twin,
+                noul_mask_pos=m_positions[0],
+                noul_mask_pos_list=m_positions if multi else None,
+                noul_true_idx=n_true_idxs[0],
+                noul_true_idx_list=n_true_idxs if multi else None,
             )
         )
         token_lens.append(seq.unpadded_len)
@@ -760,14 +1013,16 @@ def iter_triplet_collocated_batches(
     *,
     shuffle: bool = True,
     seed: int = 42,
+    max_tokens_per_batch: int = 0,
+    pad_align: int = 64,
 ) -> Iterator[list[TokenizedTreeItem]]:
     """
     Yields length-bucketed batches while keeping all items sharing the same `group_id`
-    (e.g. a 3-doc NLI triplet) intact inside a single microbatch.
+    (e.g. a 3-doc NLI triplet) AND each item's `perm_twin` (if present) intact inside a
+    single microbatch so triplet-margin and permutation-consistency objectives both receive pairs.
     """
     grouped: dict[str, list[int]] = {}
     units: list[list[int]] = []
-    unit_refs: dict[str, int] = {}
 
     for idx, it in enumerate(items):
         gids = [g for g in it.resolved_group_ids if g]
@@ -775,12 +1030,31 @@ def iter_triplet_collocated_batches(
             gid = gids[0]
             if gid not in grouped:
                 grouped[gid] = [idx]
-                unit_refs[gid] = len(units)
                 units.append(grouped[gid])
             else:
                 grouped[gid].append(idx)
         else:
             units.append([idx])
+
+    def _expand_unit(u: Sequence[int]) -> list[TokenizedTreeItem]:
+        out: list[TokenizedTreeItem] = []
+        for i in u:
+            it = items[i]
+            out.append(it)
+            tw = getattr(it, "perm_twin", None)
+            if tw is not None:
+                out.append(tw)
+        return out
+
+    def _unit_max_len(u: Sequence[int]) -> int:
+        best = 0
+        for i in u:
+            it = items[i]
+            best = max(best, int(it.seq.unpadded_len))
+            tw = getattr(it, "perm_twin", None)
+            if tw is not None:
+                best = max(best, int(tw.seq.unpadded_len))
+        return best
 
     b_cap = max(1, int(batch_size))
     if shuffle:
@@ -790,26 +1064,38 @@ def iter_triplet_collocated_batches(
         ordered_units: list[list[int]] = []
         for s in range(0, len(units), mega):
             chunk = units[s : s + mega]
-            chunk.sort(key=lambda u: max(items[i].seq.unpadded_len for i in u), reverse=True)
+            chunk.sort(key=_unit_max_len, reverse=True)
             ordered_units.extend(chunk)
     else:
-        ordered_units = sorted(
-            units,
-            key=lambda u: max(items[i].seq.unpadded_len for i in u),
-            reverse=True,
-        )
+        ordered_units = sorted(units, key=_unit_max_len, reverse=True)
 
     batches: list[list[TokenizedTreeItem]] = []
     cur: list[TokenizedTreeItem] = []
+    cur_max_a = 0
     for u in ordered_units:
-        u_items = [items[i] for i in u]
-        if cur and len(cur) + len(u_items) > b_cap:
-            batches.append(cur)
-            cur = []
-        if len(u_items) >= b_cap:
-            batches.append(u_items)
+        u_items = _expand_unit(u)
+        u_len = max(int(x.seq.unpadded_len) for x in u_items)
+        a_len = ((u_len + pad_align - 1) // pad_align) * pad_align
+        if max_tokens_per_batch > 0:
+            row_cap = max(b_cap * 4, b_cap)
+            cand_max = max(cur_max_a, a_len)
+            if cur and (cand_max * (len(cur) + len(u_items)) > max_tokens_per_batch or len(cur) + len(u_items) > row_cap):
+                batches.append(cur)
+                cur = []
+                cur_max_a = 0
+            if len(u_items) >= row_cap or a_len * len(u_items) >= max_tokens_per_batch:
+                batches.append(u_items)
+            else:
+                cur.extend(u_items)
+                cur_max_a = max(cur_max_a, a_len)
         else:
-            cur.extend(u_items)
+            if cur and len(cur) + len(u_items) > b_cap:
+                batches.append(cur)
+                cur = []
+            if len(u_items) >= b_cap:
+                batches.append(u_items)
+            else:
+                cur.extend(u_items)
     if cur:
         batches.append(cur)
 
@@ -818,6 +1104,123 @@ def iter_triplet_collocated_batches(
         rng.shuffle(batches)
     for b in batches:
         yield b
+
+
+def plan_epoch_batches(
+    items: Sequence[TokenizedTreeItem],
+    batch_size: int,
+    *,
+    group_triplets: bool = False,
+    max_tokens_per_batch: int = 0,
+    shuffle: bool = True,
+    seed: int = 42,
+    epoch: int = 0,
+    rank: int = 0,
+    is_ddp: bool = False,
+    device: Any = None,
+    world_size: int = 1,
+) -> list[list[TokenizedTreeItem]]:
+    """
+    Constructs the exact ordered list of microbatches for one epoch after permutation twins,
+    triplet collocation, dynamic token budgets, and DDP rank-count alignment.
+    Shared by both optimizer step planning and the training loop so schedules match execution.
+    """
+    ep_seed = int(seed) + int(epoch) * 997
+    rank_seed = ep_seed + (int(rank) if is_ddp else 0)
+    if group_triplets:
+        raw_batches = list(
+            iter_triplet_collocated_batches(
+                items,
+                batch_size,
+                shuffle=shuffle,
+                seed=rank_seed,
+                max_tokens_per_batch=max_tokens_per_batch,
+            )
+        )
+    else:
+        raw_batches = build_bucketed_batches(
+            items,
+            batch_size,
+            shuffle=shuffle,
+            seed=rank_seed,
+            sync_seed=(None if is_ddp else ep_seed),
+            max_tokens_per_batch=max_tokens_per_batch,
+        )
+    if not is_ddp:
+        return raw_batches
+
+    ep_mb_t = torch.tensor([len(raw_batches)], dtype=torch.long, device=device)
+    dist.all_reduce(ep_mb_t, op=dist.ReduceOp.MIN)
+    usable_batches = int(ep_mb_t.item())
+    if usable_batches == 0:
+        raise RuntimeError(
+            f"Not enough microbatches ({len(raw_batches)}) on rank {rank} for DDP world_size={world_size}"
+        )
+    if group_triplets:
+        return raw_batches[:usable_batches]
+
+    raw_batches.sort(
+        key=lambda b: (
+            max(int(it.seq.unpadded_len) for it in b) * len(b),
+            max(int(it.seq.unpadded_len) for it in b),
+        ),
+        reverse=True,
+    )
+    if len(raw_batches) > usable_batches:
+        rank_batches = [
+            raw_batches[(i * len(raw_batches)) // usable_batches]
+            for i in range(usable_batches)
+        ]
+    else:
+        rank_batches = raw_batches
+    random.Random(ep_seed).shuffle(rank_batches)
+    return rank_batches
+
+
+def compute_training_step_plan(
+    items: Sequence[TokenizedTreeItem],
+    *,
+    batch_size: int,
+    grad_accum: int,
+    epochs: int,
+    max_steps: int = 0,
+    group_triplets: bool = False,
+    max_tokens_per_batch: int = 0,
+    seed: int = 42,
+    rank: int = 0,
+    is_ddp: bool = False,
+    device: Any = None,
+    world_size: int = 1,
+) -> tuple[list[list[list[TokenizedTreeItem]]], int, int]:
+    """
+    Plans actual microbatches per epoch and derives exact `(epoch_plans, steps_per_epoch_ep0, total_steps)`
+    after twins, token budgets, rank alignment, and gradient accumulation.
+    """
+    ga = max(1, int(grad_accum))
+    epoch_plans: list[list[list[TokenizedTreeItem]]] = []
+    raw_total_steps = 0
+    for ep in range(max(0, int(epochs))):
+        ep_batches = plan_epoch_batches(
+            items,
+            batch_size,
+            group_triplets=group_triplets,
+            max_tokens_per_batch=max_tokens_per_batch,
+            shuffle=True,
+            seed=seed,
+            epoch=ep,
+            rank=rank,
+            is_ddp=is_ddp,
+            device=device,
+            world_size=world_size,
+        )
+        epoch_plans.append(ep_batches)
+        ep_steps = math.ceil(len(ep_batches) / ga) if ep_batches else 0
+        raw_total_steps += ep_steps
+        if max_steps > 0 and raw_total_steps >= max_steps:
+            break
+    steps_per_epoch = max(1, math.ceil(len(epoch_plans[0]) / ga)) if (epoch_plans and epoch_plans[0]) else 1
+    total_steps = min(raw_total_steps, int(max_steps)) if max_steps > 0 else max(1, raw_total_steps)
+    return epoch_plans, steps_per_epoch, total_steps
 
 
 if _HAS_TORCH:
@@ -842,6 +1245,14 @@ if _HAS_TORCH:
         attention_mode: str = "tree",
         skip_dense_masks: bool = False,
         device: torch.device,
+        include_noul_mask: bool = False,
+        aux_mlm_prob: float = 0.0,
+        aux_mlm_max_state_tokens: int = 512,
+        mask_token_id: int | None = None,
+        mlm_bos_token_id: int | None = None,
+        vocab_size: int = 49152,
+        special_token_ids: Sequence[int] = (),
+        mlm_rng: np.random.RandomState | None = None,
     ) -> dict[str, torch.Tensor]:
         B = len(items)
         raw_max_l = max(it.seq.unpadded_len for it in items)
@@ -851,16 +1262,18 @@ if _HAS_TORCH:
         all_tp_lists = [it.resolved_teacher_probs for it in items]
         all_tl_lists = [it.resolved_teacher_logits for it in items]
         all_gid_lists = [it.resolved_group_ids for it in items]
+        all_mpos_lists = [it.resolved_noul_mask_pos for it in items]
+        all_ntrue_lists = [it.resolved_noul_true_idx for it in items]
 
         Q_total = sum(len(t) for t in all_t_lists)
         raw_max_k = max(len(t) for ts in all_t_lists for t in ts)
         opt_m = max(1, int(option_pad_multiple))
         max_k = ((raw_max_k + opt_m - 1) // opt_m) * opt_m if opt_m > 1 else raw_max_k
 
-        drop_dense = attention_mode == "flat" and bool(skip_dense_masks)
+        drop_dense = attention_mode in ("flat", "shared_flat") and bool(skip_dense_masks)
         in_ids = np.full((B, L), pad_token_id, dtype=np.int64)
         pos_ids = np.zeros((B, L), dtype=np.int64)
-        attn_mask_2d = np.zeros((B, L), dtype=np.int64) if attention_mode == "flat" else None
+        attn_mask_2d = np.zeros((B, L), dtype=np.int64) if attention_mode in ("flat", "shared_flat") else None
         g_mask = None if drop_dense else np.zeros((B, L, L), dtype=bool)
         l_mask = None if (drop_dense or local_window_radius is None) else np.zeros((B, L, L), dtype=bool)
         q_seq_idx = np.zeros((Q_total,), dtype=np.int64)
@@ -877,6 +1290,12 @@ if _HAS_TORCH:
         has_tp = np.zeros((Q_total,), dtype=bool)
         t_logits = np.zeros((Q_total, max_k), dtype=np.float32)
         has_tl = np.zeros((Q_total,), dtype=bool)
+        emit_noul_mask = bool(include_noul_mask) or any(mp >= 0 for mps in all_mpos_lists for mp in mps)
+        noul_mask_pos_arr = np.full((Q_total,), -1, dtype=np.int64) if emit_noul_mask else None
+        noul_true_idx_arr = np.ones((Q_total,), dtype=np.int64) if emit_noul_mask else None
+        has_perm_pairs = any(getattr(it, "perm_pair_key", None) is not None for it in items)
+        perm_pair_ids = np.full((Q_total,), -1, dtype=np.int64) if has_perm_pairs else None
+        perm_orig_idx = np.zeros((Q_total, max_k), dtype=np.int64) if has_perm_pairs else None
         gid_map: dict[str, int] = {}
 
         q_row = 0
@@ -894,6 +1313,15 @@ if _HAS_TORCH:
                     g_mask[b, :ul, :ul] = True
                 if l_mask is not None and local_window_radius is not None:
                     l_mask[b, :ul, :ul] = np.abs(idx[:, None] - idx[None, :]) <= int(local_window_radius)
+            elif attention_mode == "shared_flat":
+                lpos = seq.logical_pos[:ul]
+                pos_ids[b, :ul] = lpos
+                if attn_mask_2d is not None:
+                    attn_mask_2d[b, :ul] = 1
+                if g_mask is not None:
+                    g_mask[b, :ul, :ul] = True
+                if l_mask is not None and local_window_radius is not None:
+                    l_mask[b, :ul, :ul] = np.abs(lpos[:, None] - lpos[None, :]) <= int(local_window_radius)
             else:
                 assert g_mask is not None
                 pos_ids[b, :ul] = seq.logical_pos[:ul]
@@ -925,7 +1353,7 @@ if _HAS_TORCH:
                     q_spans[q_row, 0] = qs
                     q_spans[q_row, 1] = qe
                 else:
-                    q_tok[q_row, (seq.block_kind[:ul] == BLOCK_QUESTION) & (seq.qix[:ul] == qi)] = True
+                    q_tok[q_row, :ul][(seq.block_kind[:ul] == BLOCK_QUESTION) & (seq.qix[:ul] == qi)] = True
                     all_contiguous_spans = False
 
                 k = len(tgt)
@@ -937,6 +1365,12 @@ if _HAS_TORCH:
                     if gid not in gid_map:
                         gid_map[gid] = len(gid_map)
                     group_ids[q_row] = gid_map[gid]
+                if perm_pair_ids is not None and perm_orig_idx is not None and len(all_q_lists[b]) == 1:
+                    pkey = getattr(it, "perm_pair_key", None)
+                    poidx = getattr(it, "perm_orig_idx", None)
+                    if pkey is not None and poidx is not None and len(poidx) == k:
+                        perm_pair_ids[q_row] = int(pkey)
+                        perm_orig_idx[q_row, :k] = np.asarray(poidx, dtype=np.int64)
                 if tp is not None and len(tp) == k:
                     t_probs[q_row, :k] = np.asarray(tp, dtype=np.float32)
                     has_tp[q_row] = True
@@ -949,12 +1383,13 @@ if _HAS_TORCH:
                         opt_spans[q_row, oi, 0] = os_
                         opt_spans[q_row, oi, 1] = oe_
                     else:
-                        o_tok[
-                            q_row,
-                            oi,
-                            (seq.block_kind[:ul] == BLOCK_OPTION) & (seq.qix[:ul] == qi) & (seq.oix[:ul] == oi),
+                        o_tok[q_row, oi, :ul][
+                            (seq.block_kind[:ul] == BLOCK_OPTION) & (seq.qix[:ul] == qi) & (seq.oix[:ul] == oi)
                         ] = True
                         all_contiguous_spans = False
+                if noul_mask_pos_arr is not None and noul_true_idx_arr is not None:
+                    noul_mask_pos_arr[q_row] = int(all_mpos_lists[b][qi])
+                    noul_true_idx_arr[q_row] = int(all_ntrue_lists[b][qi])
                 q_row += 1
 
         batch: dict[str, torch.Tensor] = {
@@ -973,6 +1408,57 @@ if _HAS_TORCH:
             "teacher_logits": _to_device(t_logits, device),
             "has_teacher_logits": _to_device(has_tl, device, torch.bool),
         }
+        if noul_mask_pos_arr is not None and noul_true_idx_arr is not None:
+            batch["noul_mask_pos"] = _to_device(noul_mask_pos_arr, device, torch.long)
+            batch["noul_true_idx"] = _to_device(noul_true_idx_arr, device, torch.long)
+        if aux_mlm_prob > 0.0 and mask_token_id is not None:
+            s_cap = max(32, int(aux_mlm_max_state_tokens))
+            state_seqs: list[np.ndarray] = []
+            for it in items:
+                seq = it.seq
+                ul = seq.unpadded_len
+                st_toks = seq.input_ids[:ul][seq.block_kind[:ul] == BLOCK_STATE]
+                if mlm_bos_token_id is not None and len(st_toks) > 0 and int(st_toks[0]) != int(mlm_bos_token_id):
+                    st_toks = np.concatenate([np.array([int(mlm_bos_token_id)], dtype=np.int64), st_toks])
+                if len(st_toks) > s_cap:
+                    st_toks = st_toks[:s_cap]
+                state_seqs.append(st_toks)
+            max_sl = max((len(s) for s in state_seqs), default=1)
+            mlm_l = max(64, ((max_sl + pad_multiple - 1) // pad_multiple) * pad_multiple)
+            mlm_in = np.full((B, mlm_l), pad_token_id, dtype=np.int64)
+            mlm_attn = np.zeros((B, mlm_l), dtype=np.int64)
+            mlm_lbl = np.full((B, mlm_l), -100, dtype=np.int64)
+            rng_m = mlm_rng if mlm_rng is not None else np.random.RandomState(42)
+            spec_set = {int(pad_token_id), int(mask_token_id), *(int(x) for x in special_token_ids)}
+            for b, st_toks in enumerate(state_seqs):
+                sl = len(st_toks)
+                if sl == 0:
+                    mlm_attn[b, 0] = 1
+                    continue
+                mlm_in[b, :sl] = st_toks
+                mlm_attn[b, :sl] = 1
+                eligible = np.array([int(t) not in spec_set for t in st_toks], dtype=bool)
+                if not eligible.any():
+                    continue
+                draw = rng_m.rand(sl) < float(aux_mlm_prob)
+                chosen = eligible & draw
+                if not chosen.any():
+                    continue
+                mlm_lbl[b, :sl][chosen] = st_toks[chosen]
+                sub_draw = rng_m.rand(int(chosen.sum()))
+                c_idxs = np.where(chosen)[0]
+                m_mask = sub_draw < 0.80
+                m_rand = (sub_draw >= 0.80) & (sub_draw < 0.90)
+                if m_mask.any():
+                    mlm_in[b, c_idxs[m_mask]] = int(mask_token_id)
+                if m_rand.any():
+                    mlm_in[b, c_idxs[m_rand]] = rng_m.randint(0, max(1, int(vocab_size)), size=int(m_rand.sum()))
+            batch["mlm_input_ids"] = _to_device(mlm_in, device, torch.long)
+            batch["mlm_attention_mask"] = _to_device(mlm_attn, device, torch.long)
+            batch["mlm_labels"] = _to_device(mlm_lbl, device, torch.long)
+        if perm_pair_ids is not None and perm_orig_idx is not None:
+            batch["perm_pair_ids"] = _to_device(perm_pair_ids, device, torch.long)
+            batch["perm_orig_idx"] = _to_device(perm_orig_idx, device, torch.long)
         if g_mask is not None:
             batch["global_mask"] = _to_device(g_mask, device)
         if attn_mask_2d is not None:
@@ -1105,9 +1591,10 @@ if _HAS_TORCH:
 
         loc_rad = model.backbone_spec.local_window_radius
         attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", ""))
-        use_flat_2d = attention_mode == "flat" and (
-            attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type == "klm"
-        )
+        use_flat_2d = (
+            attention_mode == "flat"
+            and (attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type != "ultrabert")
+        ) or (attention_mode == "shared_flat" and attn_impl == "flex_attention")
         s2q = (
             model.decision_config.allow_state_to_single_q
             if allow_state_to_single_q is None
@@ -1130,6 +1617,7 @@ if _HAS_TORCH:
                     attention_mode=attention_mode,
                     skip_dense_masks=use_flat_2d,
                     device=device,
+                    include_noul_mask=bool(model.decision_config.noul_mask_verbalizer),
                 )
                 logits = model.forward_tree_batch(batch).cpu().float().numpy()
                 q_row = 0
@@ -1228,9 +1716,10 @@ if _HAS_TORCH:
         )
         loc_rad = model.backbone_spec.local_window_radius
         attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", ""))
-        use_flat_2d = attention_mode == "flat" and (
-            attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type == "klm"
-        )
+        use_flat_2d = (
+            attention_mode == "flat"
+            and (attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type != "ultrabert")
+        ) or (attention_mode == "shared_flat" and attn_impl == "flex_attention")
         s2q = model.decision_config.allow_state_to_single_q
         ba = collate_tree_batch(
             [item_a],
@@ -1331,22 +1820,30 @@ if _HAS_TORCH:
         from transformers import AutoConfig
         import testforge.modeling.klm  # noqa: F401 - register native KLM backbone
 
+        # Serialize dynamic transformers_modules creation on rank 0 before sibling DDP ranks import it.
+        if is_ddp and not is_main:
+            dist.barrier()
         tokenizer = AutoTokenizer.from_pretrained(args.backbone, trust_remote_code=True, local_files_only=True)
         hf_cfg = AutoConfig.from_pretrained(args.backbone, trust_remote_code=True, local_files_only=True)
+        if is_ddp and is_main:
+            dist.barrier()
         spec = inspect_hf_model_config(hf_cfg)
         pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
-        if spec.model_type == "klm" and tokenizer.sep_token_id is None:
-            nl_ids = tokenizer("\n", add_special_tokens=False).input_ids
-            sep_id = int(nl_ids[0]) if nl_ids else int(tokenizer.eos_token_id)
-        else:
-            sep_id = tokenizer.sep_token_id if tokenizer.sep_token_id is not None else tokenizer.eos_token_id
-        bos_id = tokenizer.bos_token_id
+        sep_id = resolve_sep_token_id(tokenizer, spec.model_type)
+        bos_id = tokenizer.bos_token_id if tokenizer.bos_token_id is not None else tokenizer.cls_token_id
 
         # Inspect backbone defaults & configure fresh head from scratch
         head_width = int(args.head_width)
         jh_cfg_file = Path(args.backbone) / "joint_head_config.json"
         if args.head == "native_cosine" and head_width == 384 and jh_cfg_file.exists():
             head_width = int(json.loads(jh_cfg_file.read_text(encoding="utf-8")).get("width", 512))
+        src_dc_file = Path(args.backbone) / "decision_config.json"
+        src_dc_meta: dict[str, Any] = {}
+        if src_dc_file.is_file():
+            try:
+                src_dc_meta = json.loads(src_dc_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                src_dc_meta = {}
         seq_layout = str(getattr(args, "layout", "state_first"))
         permute_choice_options = bool(getattr(args, "permute_choice_options", False))
         freeze_backbone = bool(getattr(args, "freeze_backbone", False))
@@ -1358,11 +1855,26 @@ if _HAS_TORCH:
             raise ValueError(f"--aux-gold-weight > 0 is only supported with --head hybrid_sab, got {args.head!r}")
         raw_mix_layers = str(getattr(args, "scalar_mix_layers", "") or "").strip()
         mix_layers = [int(x.strip()) for x in raw_mix_layers.split(",") if x.strip()] if raw_mix_layers else None
+        aux_mlm_weight = float(getattr(args, "aux_mlm_weight", 0.0) or 0.0)
+        aux_mlm_prob = float(getattr(args, "aux_mlm_prob", 0.10) or 0.10)
+        aux_mlm_max_state_tokens = int(getattr(args, "aux_mlm_max_state_tokens", 512) or 512)
+        noul_mask_verbalizer = bool(getattr(args, "noul_mask_verbalizer", False))
+        noul_mask_probe = str(getattr(args, "noul_mask_probe", " Answer: <|mask|>"))
+        noul_mask_init_gate = float(getattr(args, "noul_mask_init_gate", 0.20) or 0.20)
+        mask_token_id = getattr(tokenizer, "mask_token_id", None)
+        if (aux_mlm_weight > 0.0 or noul_mask_verbalizer) and mask_token_id is None:
+            raise ValueError("Tokenizer does not define mask_token_id, required for aux MLM / noul mask verbalizer.")
+        noul_true_ids: list[int] = []
+        noul_false_ids: list[int] = []
+        if noul_mask_verbalizer:
+            from testforge.modeling.heads import resolve_noul_verbalizer_token_ids
+
+            noul_true_ids, noul_false_ids = resolve_noul_verbalizer_token_ids(tokenizer)
 
         dec_cfg = DecisionConfig(
             backbone_id=str(args.backbone),
             model_type=spec.model_type,
-            sequence="sequential" if args.attention_mode == "flat" else "tree",
+            sequence="shared_flat" if args.attention_mode == "shared_flat" else ("sequential" if args.attention_mode == "flat" else "tree"),
             layout=seq_layout,  # type: ignore[arg-type]
             head_type=args.head,
             head_width=head_width,
@@ -1374,6 +1886,19 @@ if _HAS_TORCH:
             use_input_norm=args.pre_head_norm,
             use_listwise_centering=bool(getattr(args, "listwise_centering", False)),
             allow_state_to_single_q=bool(args.allow_state_to_single_q),
+            compact_option_render=(args.render_format != "lean_start"),
+            render_format=args.render_format,  # type: ignore[arg-type]
+            noul_mask_verbalizer=noul_mask_verbalizer,
+            noul_mask_probe=noul_mask_probe,
+            noul_true_token_ids=noul_true_ids,
+            noul_false_token_ids=noul_false_ids,
+            mlm_prediction_head_size=(
+                int(getattr(hf_cfg, "prediction_head_size", 0) or getattr(hf_cfg, "hidden_size", 768))
+                if (aux_mlm_weight > 0.0 or noul_mask_verbalizer)
+                else None
+            ),
+            mlm_cls_source=(str(src_dc_meta["mlm_cls_source"]) if src_dc_meta.get("mlm_cls_source") else None),
+            mlm_uses_untied_cls=bool(src_dc_meta.get("mlm_uses_untied_cls", False)),
             max_seq_len=args.max_seq_len,
             pad_multiple=64,
         )
@@ -1381,6 +1906,8 @@ if _HAS_TORCH:
         attn_override = str(getattr(args, "attn_implementation", "auto") or "auto")
         if attn_override != "auto":
             load_kw["attn_implementation"] = attn_override
+        if is_ddp and not is_main:
+            dist.barrier()
         model = TypedDecisionModel.from_hf_pretrained(
             args.backbone,
             decision_config=dec_cfg,
@@ -1388,6 +1915,24 @@ if _HAS_TORCH:
             local_files_only=True,
             **load_kw,
         ).to(device)
+        if aux_mlm_weight > 0.0 or noul_mask_verbalizer:
+            loaded_pretrained_mlm = model.attach_mlm_head(
+                args.backbone,
+                keep_full_cls_weight=(aux_mlm_weight > 0.0),
+                require_cls_weight=(aux_mlm_weight > 0.0),
+            )
+            if model.noul_mask_readout is not None and not (Path(args.backbone) / "noul_mlm_head.safetensors").is_file():
+                with torch.no_grad():
+                    model.noul_mask_readout.mask_gate.fill_(noul_mask_init_gate)
+            if is_main:
+                print(
+                    f"MLM_HEAD_ATTACHED pretrained_loaded={loaded_pretrained_mlm} "
+                    f"aux_mlm_weight={aux_mlm_weight} aux_mlm_prob={aux_mlm_prob} "
+                    f"noul_mask_verbalizer={noul_mask_verbalizer} true_ids={noul_true_ids} false_ids={noul_false_ids}",
+                    flush=True,
+                )
+        if is_ddp and is_main:
+            dist.barrier()
         if bool(getattr(args, "compile", False)):
             layers = getattr(model.backbone, "layers", None)
             if layers is not None:
@@ -1398,6 +1943,32 @@ if _HAS_TORCH:
         if freeze_backbone:
             for p in model.backbone.parameters():
                 p.requires_grad_(False)
+        if bool(getattr(args, "fp8_qat", False)):
+            import torch.nn.functional as _F_qat
+            import types as _types_qat
+
+            class _FakeFP8STE(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, w: torch.Tensor) -> torch.Tensor:
+                    scale = w.abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-12) * (1.0 / 448.0)
+                    q = (w.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    return (q.float() * scale).to(dtype=w.dtype)
+
+                @staticmethod
+                def backward(ctx, grad_out: torch.Tensor) -> torch.Tensor:
+                    return grad_out
+
+            def _fp8_qat_lin_fwd(lin_self, x):
+                return _F_qat.linear(x, _FakeFP8STE.apply(lin_self.weight), lin_self.bias)
+
+            qat_count = 0
+            for layer in getattr(model.backbone, "layers", []):
+                for _, mod in layer.named_modules():
+                    if isinstance(mod, nn.Linear):
+                        mod.forward = _types_qat.MethodType(_fp8_qat_lin_fwd, mod)
+                        qat_count += 1
+            if is_main:
+                print(f"FP8_QAT enabled across {qat_count} encoder linear layers", flush=True)
 
         t_probs_col = str(getattr(args, "teacher_probs_col", "teacher_probs"))
         t_logits_col = str(getattr(args, "teacher_logits_col", "teacher_logits"))
@@ -1446,51 +2017,41 @@ if _HAS_TORCH:
         triplet_margin = float(getattr(args, "triplet_margin", 2.0))
         w_teacher_margin = float(getattr(args, "w_teacher_margin", 0.0))
         group_triplets = bool(getattr(args, "group_triplets", False) or w_triplet_margin > 0.0 or w_teacher_margin > 0.0)
+        perm_consistency_weight = float(getattr(args, "perm_consistency_weight", 0.0))
+        perm_consistency_frac = float(getattr(args, "perm_consistency_frac", 0.25))
+        perm_consistency_temp = float(getattr(args, "perm_consistency_temp", 1.0))
 
         pack_shared_state = bool(getattr(args, "pack_shared_state", False))
         max_q_per_seq = int(getattr(args, "max_questions_per_seq", 8))
-        is_klm_backbone = spec.model_type == "klm"
+        need_bos_prefix = resolve_prepend_bos(spec.model_type, args.render_format)
+        shared_pretok_kwargs: dict[str, Any] = {
+            "max_seq_len": args.max_seq_len,
+            "pad_token_id": pad_id,
+            "sep_token_id": sep_id,
+            "bos_token_id": bos_id,
+            "render_format": args.render_format,
+            "layout": seq_layout,
+            "prepend_bos": need_bos_prefix,
+            "noul_mask_verbalizer": noul_mask_verbalizer,
+            "noul_mask_probe": noul_mask_probe,
+            "mask_token_id": mask_token_id,
+        }
         train_items, train_vis = pretokenize_examples(
             train_ex,
             tokenizer,
-            max_seq_len=args.max_seq_len,
-            pad_token_id=pad_id,
-            sep_token_id=sep_id,
-            bos_token_id=bos_id,
-            render_format=args.render_format,
-            layout=seq_layout,
             permute_choice_options=permute_choice_options,
             seed=args.seed + rank,
             pack_shared_state=pack_shared_state,
             max_questions_per_seq=max_q_per_seq,
             state_to_instructions_prob=float(getattr(args, "state_to_instructions_prob", 0.0)),
-            prepend_bos=is_klm_backbone,
+            perm_consistency_frac=(perm_consistency_frac if perm_consistency_weight > 0.0 else 0.0),
+            **shared_pretok_kwargs,
         )
         if is_main:
-            val_items, val_vis = pretokenize_examples(
-                val_ex,
-                tokenizer,
-                max_seq_len=args.max_seq_len,
-                pad_token_id=pad_id,
-                sep_token_id=sep_id,
-                bos_token_id=bos_id,
-                render_format=args.render_format,
-                layout=seq_layout,
-                prepend_bos=is_klm_backbone,
-            )
+            val_items, val_vis = pretokenize_examples(val_ex, tokenizer, **shared_pretok_kwargs)
             cal_items: list[TokenizedTreeItem] = []
             if cal_ex:
-                cal_items, _ = pretokenize_examples(
-                    cal_ex,
-                    tokenizer,
-                    max_seq_len=args.max_seq_len,
-                    pad_token_id=pad_id,
-                    sep_token_id=sep_id,
-                    bos_token_id=bos_id,
-                    render_format=args.render_format,
-                    layout=seq_layout,
-                    prepend_bos=is_klm_backbone,
-                )
+                cal_items, _ = pretokenize_examples(cal_ex, tokenizer, **shared_pretok_kwargs)
         else:
             val_items, val_vis = [], {}
             cal_items = []
@@ -1517,7 +2078,7 @@ if _HAS_TORCH:
                 device=device,
                 attention_mode=args.attention_mode,
                 layout=seq_layout,
-                bos_token_id=bos_id if (seq_layout != "state_first" and args.render_format == "lean_start") else None,
+                bos_token_id=bos_id if (seq_layout != "state_first" and (args.render_format == "lean_start" or need_bos_prefix)) else None,
             )
             print(f"PERMUTATION_INVARIANCE_OK: {perm_check}", flush=True)
         else:
@@ -1539,7 +2100,11 @@ if _HAS_TORCH:
         base_lrs = [float(g["lr"]) for g in param_groups]
         is_head_group = [
             any(
-                n.startswith("head.") or ".head." in n or n.startswith("aux_head.") or ".aux_head." in n
+                n.startswith("head.")
+                or ".head." in n
+                or n.startswith("aux_head.")
+                or ".aux_head." in n
+                or n.endswith(("mask_gate", "mask_bias"))
                 for n in g["param_names"]
             )
             for g in param_groups
@@ -1552,40 +2117,30 @@ if _HAS_TORCH:
         )
 
         max_tok_mb = int(getattr(args, "max_tokens_per_batch", 0) or 0)
-        batch_iter_fn = iter_triplet_collocated_batches if group_triplets else iter_bucketed_batches
-        if group_triplets:
-            local_mb_per_epoch = sum(1 for _ in batch_iter_fn(train_items, args.batch_size, shuffle=True, seed=args.seed + rank))
-        elif max_tok_mb > 0:
-            local_mb_per_epoch = len(
-                build_bucketed_batches(
-                    train_items,
-                    args.batch_size,
-                    shuffle=True,
-                    seed=args.seed + rank,
-                    sync_seed=args.seed,
-                    max_tokens_per_batch=max_tok_mb,
-                )
-            )
-        else:
-            local_mb_per_epoch = math.ceil(len(train_items) / args.batch_size)
-        if is_ddp:
-            mb_t = torch.tensor([local_mb_per_epoch], dtype=torch.long, device=device)
-            dist.all_reduce(mb_t, op=dist.ReduceOp.MIN)
-            micro_batches_per_epoch = int(mb_t.item())
-            if micro_batches_per_epoch == 0:
-                raise RuntimeError(f"Not enough microbatches (min={micro_batches_per_epoch}) for DDP world_size={world_size}")
-        else:
-            micro_batches_per_epoch = local_mb_per_epoch
-        steps_per_epoch = max(1, math.ceil(micro_batches_per_epoch / args.grad_accum))
-        raw_total_steps = args.epochs * steps_per_epoch
-        total_steps = min(raw_total_steps, max_steps) if max_steps > 0 else raw_total_steps
+        epoch_plans, steps_per_epoch, total_steps = compute_training_step_plan(
+            train_items,
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            epochs=args.epochs,
+            max_steps=max_steps,
+            group_triplets=group_triplets,
+            max_tokens_per_batch=max_tok_mb,
+            seed=args.seed,
+            rank=rank,
+            is_ddp=is_ddp,
+            device=device,
+            world_size=world_size,
+        )
         frozen_steps = 0 if freeze_backbone else min(args.frozen_warmup_steps, max(0, total_steps // 3))
 
-        # Freeze backbone initially if requested, pause EDM2 EMA during warmup
+        # Freeze backbone (and pretrained MLM head) initially if requested, pause EDM2 EMA during warmup
         backbone_frozen_now = frozen_steps > 0
         if backbone_frozen_now:
             for p in model.backbone.parameters():
                 p.requires_grad_(False)
+            if model.mlm_head is not None:
+                for p in model.mlm_head.parameters():
+                    p.requires_grad_(False)
         ema = DualEDM2PowerEMA(model, gammas=(16.97, 6.94)) if is_main else None
         if ema is not None and backbone_frozen_now:
             ema.pause()
@@ -1623,13 +2178,19 @@ if _HAS_TORCH:
 
         loc_rad = model.backbone_spec.local_window_radius
         actual_attn_impl = str(getattr(getattr(model.backbone, "config", None), "_attn_implementation", "sdpa"))
-        use_flat_2d = args.attention_mode == "flat" and (
-            actual_attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type == "klm"
-        )
+        use_flat_2d = (
+            args.attention_mode == "flat"
+            and (actual_attn_impl in ("flash_attention_2", "flex_attention") or model.backbone_spec.model_type != "ultrabert")
+        ) or (args.attention_mode == "shared_flat" and actual_attn_impl == "flex_attention")
         use_tf32 = bool(getattr(args, "tf32", True)) and device.type == "cuda"
         best_val_nll = float("inf")
         best_ema_idx = 0
         best_shadow: dict[str, torch.Tensor] | None = None
+        snapshot_steps_set = {
+            int(x.strip()) for x in str(getattr(args, "snapshot_steps", "") or "").split(",") if x.strip()
+        }
+        deferred_snapshots: dict[int, dict[str, torch.Tensor]] = {}
+        need_final_val = False
         global_step = 0
         t0 = time.perf_counter()
         tokens_seen = 0
@@ -1638,9 +2199,64 @@ if _HAS_TORCH:
         running_grad_norm = 0.0
         running_opt_steps = 0
         running_triplet_pairs = 0
+        running_perm_kl_pairs = 0
         running_wclip_frac = 0.0
+        running_mlm_loss = 0.0
+        running_mlm_count = 0
 
         _emit({"event": "start", "device": str(device), "world_size": world_size, "tf32": use_tf32, "attn_implementation": actual_attn_impl, "total_steps": total_steps, "frozen_steps": frozen_steps, "train_items": total_train_items, "rank0_train_items": len(train_items), "val_items": len(val_items)})
+
+        from testforge.tracking import TrackerSession
+
+        tracker = TrackerSession(
+            enabled=bool(is_main and not getattr(args, "no_wandb", False)),
+            project=(getattr(args, "wandb_project", "") or None),
+            name=(getattr(args, "wandb_name", "") or out_dir.name),
+            group=(getattr(args, "wandb_group", "") or "train"),
+            job_type="train",
+            tags=[args.head, actual_attn_impl, f"steps_{total_steps}"],
+            config={
+                "backbone": str(args.backbone),
+                "head": args.head,
+                "head_width": head_width,
+                "attn_implementation": actual_attn_impl,
+                "total_steps": total_steps,
+                "max_steps": max_steps,
+                "epochs": args.epochs,
+                "batch_size": args.batch_size,
+                "max_tokens_per_batch": int(getattr(args, "max_tokens_per_batch", 0) or 0),
+                "grad_accum": args.grad_accum,
+                "world_size": world_size,
+                "encoder_lr": args.encoder_lr,
+                "head_lr": args.head_lr,
+                "distill_mode": distill_mode,
+                "distill_alpha": distill_alpha,
+                "distill_temp": distill_temp,
+                "aux_gold_weight": aux_gold_weight,
+                "train_items": total_train_items,
+            },
+        )
+
+        def _copy_backbone_custom_code(backbone_arg: str, dst_dir: Path) -> None:
+            src_dir = Path(backbone_arg)
+            if not src_dir.is_dir():
+                return
+            for py_file in src_dir.glob("*.py"):
+                if not py_file.is_file():
+                    continue
+                dst_file = dst_dir / py_file.name
+                if dst_file.exists():
+                    try:
+                        if dst_file.read_bytes() == py_file.read_bytes():
+                            continue
+                    except OSError:
+                        pass
+                shutil.copy2(py_file, dst_file)
+
+        tok_cache_dir = out_dir / "_tokenizer_cache"
+        if is_main:
+            tok_cache_dir.mkdir(parents=True, exist_ok=True)
+            tokenizer.save_pretrained(tok_cache_dir)
 
         def _atomic_save_shadow(dst_dir: Path, shadow: dict[str, torch.Tensor]) -> None:
             tmp_dir = dst_dir.parent / f".{dst_dir.name}.tmp_{os.getpid()}"
@@ -1649,7 +2265,13 @@ if _HAS_TORCH:
             tmp_dir.mkdir(parents=True, exist_ok=True)
             with _temporary_shadow(model, shadow):
                 model.save_pretrained(tmp_dir)
-                tokenizer.save_pretrained(tmp_dir)
+                if tok_cache_dir.is_dir():
+                    for item in tok_cache_dir.iterdir():
+                        if item.is_file():
+                            shutil.copy2(item, tmp_dir / item.name)
+                else:
+                    tokenizer.save_pretrained(tmp_dir)
+                _copy_backbone_custom_code(str(args.backbone), tmp_dir)
             if dst_dir.exists():
                 shutil.rmtree(dst_dir, ignore_errors=True)
             tmp_dir.rename(dst_dir)
@@ -1708,6 +2330,21 @@ if _HAS_TORCH:
                 _atomic_save_shadow(out_dir / step_tag, ema.shadows[step_best_idx])
                 ep_ev["saved_step_dir"] = step_tag
             _emit(ep_ev)
+            tracker.log(
+                {
+                    "val/epoch": round(ep_label, 4),
+                    "val/raw_acc": val_raw["overall"]["accuracy"],
+                    "val/raw_kl": val_raw["overall"]["kl"],
+                    "val/ema0_acc": ep_emas[0][1]["overall"]["accuracy"],
+                    "val/ema0_kl": ep_emas[0][1]["overall"]["kl"],
+                    "val/ema0_ece": ep_emas[0][1]["overall"]["debiased_ece"],
+                    "val/ema0_soft_nll": ep_emas[0][1]["overall"]["soft_nll"],
+                    "val/ema1_acc": ep_emas[1][1]["overall"]["accuracy"],
+                    "val/ema1_kl": ep_emas[1][1]["overall"]["kl"],
+                    "val/best_nll": best_val_nll,
+                },
+                step=global_step,
+            )
             print(
                 f"[epoch {ep_label:.2f} step {global_step} VAL] raw_acc={val_raw['overall']['accuracy']:.4f} kl={val_raw['overall']['kl']:.4f} | "
                 f"ema({ep_emas[0][0]}) acc={ep_emas[0][1]['overall']['accuracy']:.4f} kl={ep_emas[0][1]['overall']['kl']:.4f} ece={ep_emas[0][1]['overall']['debiased_ece']:.4f}",
@@ -1717,6 +2354,11 @@ if _HAS_TORCH:
 
         opt_pad_mult = int(getattr(args, "option_pad_multiple", 4))
         prefetch_depth = int(getattr(args, "prefetch", 3))
+        mlm_rng = np.random.RandomState(args.seed + 7777 + rank)
+        special_ids_for_mlm = tuple(
+            int(x) for x in (pad_id, sep_id, bos_id, getattr(tokenizer, "eos_token_id", None)) if x is not None
+        )
+        vocab_sz = int(getattr(hf_cfg, "vocab_size", 49152))
         collate_train = lambda chunk: collate_tree_batch(
             chunk,
             local_window_radius=loc_rad,
@@ -1726,61 +2368,20 @@ if _HAS_TORCH:
             attention_mode=args.attention_mode,
             skip_dense_masks=use_flat_2d,
             device=device,
+            include_noul_mask=noul_mask_verbalizer,
+            aux_mlm_prob=(aux_mlm_prob if aux_mlm_weight > 0.0 else 0.0),
+            aux_mlm_max_state_tokens=aux_mlm_max_state_tokens,
+            mask_token_id=mask_token_id,
+            mlm_bos_token_id=(bos_id if need_bos_prefix else None),
+            vocab_size=vocab_sz,
+            special_token_ids=special_ids_for_mlm,
+            mlm_rng=mlm_rng,
         )
 
-        for epoch in range(args.epochs):
+        for epoch, rank_batches in enumerate(epoch_plans):
             train_model.train()
             optimizer.zero_grad(set_to_none=True)
             accum_count = 0
-
-            raw_batches = (
-                list(
-                    iter_triplet_collocated_batches(
-                        train_items,
-                        args.batch_size,
-                        shuffle=True,
-                        seed=args.seed + epoch * 997 + (rank if is_ddp else 0),
-                    )
-                )
-                if group_triplets
-                else build_bucketed_batches(
-                    train_items,
-                    args.batch_size,
-                    shuffle=True,
-                    seed=args.seed + epoch * 997 + (rank if is_ddp else 0),
-                    sync_seed=(None if is_ddp else args.seed + epoch * 997),
-                    max_tokens_per_batch=max_tok_mb,
-                )
-            )
-            if is_ddp:
-                ep_mb_t = torch.tensor([len(raw_batches)], dtype=torch.long, device=device)
-                dist.all_reduce(ep_mb_t, op=dist.ReduceOp.MIN)
-                usable_batches = int(ep_mb_t.item())
-                if usable_batches == 0:
-                    raise RuntimeError(
-                        f"Not enough microbatches ({len(raw_batches)}) on rank {rank} for DDP world_size={world_size}"
-                    )
-                if group_triplets:
-                    rank_batches = raw_batches[:usable_batches]
-                else:
-                    # Sort globally by padded token cost, downsample uniformly to min rank count, then apply shared permutation so all ranks execute matched lengths per step.
-                    raw_batches.sort(
-                        key=lambda b: (
-                            max(int(it.seq.unpadded_len) for it in b) * len(b),
-                            max(int(it.seq.unpadded_len) for it in b),
-                        ),
-                        reverse=True,
-                    )
-                    if len(raw_batches) > usable_batches:
-                        rank_batches = [
-                            raw_batches[(i * len(raw_batches)) // usable_batches]
-                            for i in range(usable_batches)
-                        ]
-                    else:
-                        rank_batches = raw_batches
-                    random.Random(args.seed + epoch * 997).shuffle(rank_batches)
-            else:
-                rank_batches = raw_batches
 
             for b_idx, batch in enumerate(
                 _prefetch_collated_batches(
@@ -1793,6 +2394,9 @@ if _HAS_TORCH:
                 if backbone_frozen_now and global_step >= frozen_steps:
                     for p in model.backbone.parameters():
                         p.requires_grad_(True)
+                    if model.mlm_head is not None:
+                        for p in model.mlm_head.parameters():
+                            p.requires_grad_(True)
                     backbone_frozen_now = False
                     if is_ddp:
                         dist.barrier()
@@ -1812,7 +2416,15 @@ if _HAS_TORCH:
                     else contextlib.nullcontext()
                 )
                 with sync_ctx:
-                    model_out = train_model(batch)
+                    want_step_mlm = (
+                        aux_mlm_weight > 0.0
+                        and (not backbone_frozen_now)
+                        and ("mlm_input_ids" in batch)
+                    )
+                    if want_step_mlm:
+                        model_out, mlm_loss = train_model(batch, return_mlm_loss=True)
+                    else:
+                        model_out, mlm_loss = train_model(batch), None
                     if isinstance(model_out, tuple):
                         logits, aux_logits = model_out
                     else:
@@ -1889,6 +2501,21 @@ if _HAS_TORCH:
                         if n_pairs > 0:
                             loss_mean = loss_mean + (t_loss_sum / float(n_pairs))
                             running_triplet_pairs += n_pairs
+                    if perm_consistency_weight > 0.0 and "perm_pair_ids" in batch:
+                        p_loss_sum, n_perm_pairs = perm_consistency_kl_loss(
+                            logits,
+                            batch["q_num_opts"],
+                            batch["perm_pair_ids"],
+                            batch["perm_orig_idx"],
+                            tau=perm_consistency_temp,
+                        )
+                        if n_perm_pairs > 0:
+                            loss_mean = loss_mean + perm_consistency_weight * (p_loss_sum / float(n_perm_pairs))
+                            running_perm_kl_pairs += n_perm_pairs
+                    if mlm_loss is not None and aux_mlm_weight > 0.0:
+                        loss_mean = loss_mean + aux_mlm_weight * mlm_loss
+                        running_mlm_loss += float(mlm_loss.detach().item())
+                        running_mlm_count += 1
                     (loss_mean / args.grad_accum).backward()
                 running_loss += float(loss_mean.detach().item())
                 running_micro += 1
@@ -1905,6 +2532,14 @@ if _HAS_TORCH:
                         ema.update(model)
                     global_step += 1
                     accum_count = 0
+                    if is_main and ema is not None and (not ema.paused) and global_step in snapshot_steps_set:
+                        deferred_snapshots[global_step] = {
+                            k: v.detach().cpu().clone() for k, v in ema.shadows[0].items()
+                        }
+                        print(
+                            f"[step {global_step}/{total_steps}] SNAPSHOT_RAM_CAPTURED tensors={len(deferred_snapshots[global_step])}",
+                            flush=True,
+                        )
 
                     if global_step % args.log_every == 0 or global_step == 1 or global_step == total_steps:
                         elapsed = max(1e-6, time.perf_counter() - t0)
@@ -1912,13 +2547,18 @@ if _HAS_TORCH:
                         avg_loss = running_loss / max(1, running_micro)
                         avg_grad_norm = running_grad_norm / max(1, running_opt_steps)
                         avg_wclip_frac = running_wclip_frac / max(1, running_micro)
+                        avg_mlm_loss = running_mlm_loss / max(1, running_mlm_count)
                         logged_triplet_pairs = running_triplet_pairs
+                        logged_perm_kl_pairs = running_perm_kl_pairs
                         running_loss = 0.0
                         running_micro = 0
                         running_grad_norm = 0.0
                         running_opt_steps = 0
                         running_triplet_pairs = 0
+                        running_perm_kl_pairs = 0
                         running_wclip_frac = 0.0
+                        running_mlm_loss = 0.0
+                        running_mlm_count = 0
                         if hasattr(model.head, "log_scale"):
                             scales = [round(float(x), 3) for x in torch.exp(model.head.log_scale.detach()).cpu().tolist()]
                         elif hasattr(model.head, "logit_scale"):
@@ -1941,14 +2581,36 @@ if _HAS_TORCH:
                             "ema_active": (not ema.paused) if ema is not None else False,
                             "gpu_mem_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3) if device.type == "cuda" else 0.0,
                         }
+                        if aux_mlm_weight > 0.0:
+                            ev["mlm_loss"] = round(avg_mlm_loss, 5)
+                        if model.noul_mask_readout is not None:
+                            ev["noul_mask_gate"] = round(float(model.noul_mask_readout.mask_gate.detach().item()), 4)
+                            ev["noul_mask_bias"] = round(float(model.noul_mask_readout.mask_bias.detach().item()), 4)
                         if distill_mode != "none":
                             ev["wclip_frac"] = round(avg_wclip_frac, 4)
                         if group_triplets or w_triplet_margin > 0.0 or w_teacher_margin > 0.0:
                             ev["triplet_pairs"] = logged_triplet_pairs
+                        if perm_consistency_weight > 0.0:
+                            ev["perm_kl_pairs"] = logged_perm_kl_pairs
                         _emit(ev)
                         if is_main:
+                            tracker.log(
+                                {
+                                    "train/loss": ev["loss"],
+                                    "train/grad_norm": ev["grad_norm"],
+                                    "train/enc_lr": ev["enc_lr"],
+                                    "train/head_lr": ev["head_lr"],
+                                    "train/tok_per_sec": ev["tok_per_sec"],
+                                    "train/gpu_mem_gb": ev["gpu_mem_gb"],
+                                    **({"train/wclip_frac": ev["wclip_frac"]} if "wclip_frac" in ev else {}),
+                                    **({"train/mlm_loss": ev["mlm_loss"]} if "mlm_loss" in ev else {}),
+                                },
+                                step=global_step,
+                            )
+                            mlm_msg = f" mlm={ev['mlm_loss']:.4f}" if "mlm_loss" in ev else ""
+                            gate_msg = f" ngate={ev['noul_mask_gate']:.3f}" if "noul_mask_gate" in ev else ""
                             print(
-                                f"[step {global_step}/{total_steps}] loss={ev['loss']:.4f} gnorm={ev['grad_norm']:.2f} scales={scales} "
+                                f"[step {global_step}/{total_steps}] loss={ev['loss']:.4f}{mlm_msg}{gate_msg} gnorm={ev['grad_norm']:.2f} scales={scales} "
                                 f"tok/s={ev['tok_per_sec']} eta={ev['eta_s']:.1f}s mem={ev['gpu_mem_gb']}GB",
                                 flush=True,
                             )
@@ -1976,25 +2638,33 @@ if _HAS_TORCH:
                     ema.update(model)
                 global_step += 1
 
-            # End-of-epoch validation on Raw & both EDM2 EMA widths
-            if is_ddp:
-                dist.barrier()
-            if is_main:
-                _run_validation(float(epoch + 1))
-            if is_ddp:
-                dist.barrier()
-            if max_steps > 0 and global_step >= total_steps:
+            # End-of-epoch validation on Raw & both EDM2 EMA widths (deferred past DDP teardown at end of run)
+            reached_end = (epoch + 1 >= args.epochs) or (max_steps > 0 and global_step >= total_steps)
+            if reached_end:
+                need_final_val = True
                 break
+            if args.eval_every > 0:
+                if is_ddp:
+                    dist.barrier()
+                if is_main:
+                    _run_validation(float(epoch + 1))
+                if is_ddp:
+                    dist.barrier()
 
         if is_ddp and dist.is_initialized():
             dist.barrier()
             dist.destroy_process_group()
         if not is_main:
             return {}
+        if need_final_val:
+            _run_validation(float(args.epochs))
+        for snap_step, snap_shadow in sorted(deferred_snapshots.items()):
+            _atomic_save_shadow(out_dir / f"step_{snap_step:06d}", snap_shadow)
 
-        # Finalize: fit 6-param FP64 calibrator on best EMA checkpoint using cal_items (or val fallback)
+        # Finalize: fit 6-param FP64 calibrator on best EMA checkpoint using cal_items (or leave unfitted identity)
         calibrator = LogCardinalityTemperatureCalibrator()
-        fit_source_name = "calibration_split" if cal_items else "validation_half_split"
+        calibrator_fitted = False
+        fit_source_name = "unfitted_identity"
         if cal_items:
             cal_res = evaluate_items(
                 model,
@@ -2006,7 +2676,10 @@ if _HAS_TORCH:
                 attention_mode=args.attention_mode,
             )
             c = cal_res["_cache"]
-            calibrator.fit(c["logits"], c["targets"], c["q_types"], max_iter=150)
+            if c.get("logits"):
+                calibrator.fit(c["logits"], c["targets"], c["q_types"], max_iter=150)
+                calibrator_fitted = True
+                fit_source_name = "calibration_split"
 
         final_val_ema = evaluate_items(
             model,
@@ -2015,29 +2688,21 @@ if _HAS_TORCH:
             pad_token_id=pad_id,
             device=device,
             shadow=best_shadow,
-            calibrator=calibrator if cal_items else None,
+            calibrator=calibrator if calibrator_fitted else None,
             attention_mode=args.attention_mode,
         )
         final_val_ema.pop("_cache", None)
 
         extra_val_ema: dict[str, Any] = {}
         for spec_str in args.extra_val_parquet:
-            if "=" not in spec_str:
-                raise ValueError(f"--extra-val-parquet entries must be formatted as name=path_or_glob, got: {spec_str!r}")
-            ex_name, ex_pat = spec_str.split("=", 1)
+            if "=" in spec_str:
+                ex_name, ex_pat = spec_str.split("=", 1)
+            else:
+                ex_name, ex_pat = Path(spec_str).stem, spec_str
             ex_examples, ex_stats = load_tern_parquet_examples(
                 [ex_pat], max_rows=args.extra_val_max_rows, seed=args.seed, render_format=args.render_format
             )
-            ex_items, ex_vis = pretokenize_examples(
-                ex_examples,
-                tokenizer,
-                max_seq_len=args.max_seq_len,
-                pad_token_id=pad_id,
-                sep_token_id=sep_id,
-                bos_token_id=bos_id,
-                render_format=args.render_format,
-                layout=seq_layout,
-            )
+            ex_items, ex_vis = pretokenize_examples(ex_examples, tokenizer, **shared_pretok_kwargs)
             if not ex_items:
                 continue
             ex_res = evaluate_items(
@@ -2047,12 +2712,21 @@ if _HAS_TORCH:
                 pad_token_id=pad_id,
                 device=device,
                 shadow=best_shadow,
-                calibrator=calibrator if cal_items else None,
+                calibrator=calibrator if calibrator_fitted else None,
                 attention_mode=args.attention_mode,
             )
             ex_res.pop("_cache", None)
             extra_val_ema[ex_name] = {"data": ex_stats, "visibility": ex_vis, **ex_res}
             _emit({"event": "extra_eval", "name": ex_name, "overall": ex_res["overall"]})
+            tracker.log(
+                {
+                    f"extra_val/{ex_name}/acc": ex_res["overall"].get("accuracy"),
+                    f"extra_val/{ex_name}/kl": ex_res["overall"].get("kl"),
+                    f"extra_val/{ex_name}/ece": ex_res["overall"].get("debiased_ece"),
+                    f"extra_val/{ex_name}/soft_nll": ex_res["overall"].get("soft_nll"),
+                },
+                step=global_step,
+            )
 
         # Save best EMA weights via TypedDecisionModel.save_pretrained
         save_dir = out_dir / "best_ema"
@@ -2061,6 +2735,7 @@ if _HAS_TORCH:
             dec_cfg.cal_b = calibrator.b.tolist()
             model.save_pretrained(save_dir)
             tokenizer.save_pretrained(save_dir)
+            _copy_backbone_custom_code(str(args.backbone), save_dir)
         final_ema_dir: Path | None = None
         if bool(getattr(args, "save_eval_checkpoints", False)) and ema is not None and not ema.paused:
             final_ema_dir = out_dir / "final_ema"
@@ -2069,6 +2744,7 @@ if _HAS_TORCH:
                 dec_cfg.cal_b = calibrator.b.tolist()
                 model.save_pretrained(final_ema_dir)
                 tokenizer.save_pretrained(final_ema_dir)
+                _copy_backbone_custom_code(str(args.backbone), final_ema_dir)
 
         peak_gpu_mem_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3) if device.type == "cuda" else 0.0
         summary = {
@@ -2112,7 +2788,7 @@ if _HAS_TORCH:
             "attn_implementation": actual_attn_impl,
             "compile": bool(getattr(args, "compile", False)),
             "prefetch": prefetch_depth,
-            "sequence": "sequential" if args.attention_mode == "flat" else "tree",
+            "sequence": "shared_flat" if args.attention_mode == "shared_flat" else ("sequential" if args.attention_mode == "flat" else "tree"),
             "grad_checkpoint": bool(getattr(args, "grad_checkpoint", False)),
             "local_window_radius": loc_rad,
             "device": str(device),
@@ -2128,6 +2804,7 @@ if _HAS_TORCH:
             "val_visibility": val_vis,
             "best_ema_gamma": ema.gammas[best_ema_idx],
             "calibration_fit_source": fit_source_name,
+            "calibration_fitted": calibrator_fitted,
             "calibration_thermometer": calibrator.to_dict(),
             "final_val_ema": final_val_ema,
             "extra_val_ema": extra_val_ema,
@@ -2137,6 +2814,19 @@ if _HAS_TORCH:
             summary["final_ema_dir"] = str(final_ema_dir)
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         _emit({"event": "complete", "summary_path": str(out_dir / "summary.json"), "best_val_nll": round(best_val_nll, 5)})
+        fv = final_val_ema.get("overall") or {}
+        tracker.log(
+            {
+                "final_val/acc": fv.get("accuracy"),
+                "final_val/kl": fv.get("kl"),
+                "final_val/ece": fv.get("debiased_ece"),
+                "final_val/soft_nll": fv.get("soft_nll"),
+                "final_val/best_val_nll": best_val_nll,
+                "final_val/elapsed_sec": summary["elapsed_sec"],
+            },
+            step=global_step,
+        )
+        tracker.finish()
         return summary
 
 
@@ -2167,14 +2857,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Weight on training-only auxiliary HybridSetAttentionHead pure-gold loss (dropped at inference).",
     )
     parser.add_argument("--allow-state-to-single-q", action="store_true")
-    parser.add_argument("--render-format", default="compact", choices=["compact", "lean_start"])
+    parser.add_argument("--render-format", default="compact", choices=["compact", "lean_start", "plain"])
+    parser.add_argument("--aux-mlm-weight", type=float, default=0.0, help="Weight on training-only state MLM auxiliary loss using UltraBERT pretrained MLM head (zero inference cost)")
+    parser.add_argument("--aux-mlm-prob", type=float, default=0.10, help="Masking probability on BLOCK_STATE tokens for auxiliary state MLM")
+    parser.add_argument("--aux-mlm-max-state-tokens", type=int, default=512, help="Max state tokens per example for auxiliary state MLM")
+    parser.add_argument("--noul-mask-verbalizer", action="store_true", help="Enable residual <|mask|> verbalizer readout on noul questions using UltraBERT pretrained MLM head")
+    parser.add_argument("--noul-mask-probe", default=" Answer: <|mask|>", help="Cloze suffix appended to noul questions when --noul-mask-verbalizer is enabled")
+    parser.add_argument("--noul-mask-init-gate", type=float, default=0.20, help="Initial gate for residual noul <|mask|> verbalizer")
     parser.add_argument("--layout", default="state_first", choices=["state_first", "qo_first", "q_state_o"])
     parser.add_argument("--permute-choice-options", action="store_true")
     parser.add_argument("--state-to-instructions-prob", type=float, default=0.0)
     parser.add_argument("--freeze-backbone", action="store_true")
+    parser.add_argument("--fp8-qat", action="store_true", help="Enable per-output-channel Float8 STE QAT on encoder linear layers")
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument("--max-steps", type=int, default=0)
-    parser.add_argument("--attention-mode", default="tree", choices=["tree", "flat"])
+    parser.add_argument("--attention-mode", default="tree", choices=["tree", "flat", "shared_flat"])
     parser.add_argument("--attn-implementation", default="auto", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--prefetch", type=int, default=3)
@@ -2211,6 +2908,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Atomically flush out_dir/best_ema to disk on every --eval-every improvement.",
     )
+    parser.add_argument(
+        "--snapshot-steps",
+        default="",
+        help="Optional comma-separated steps to snapshot EMA-0 weights in CPU RAM and flush post-DDP as out_dir/step_{step:06d}.",
+    )
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--pack-shared-state", action="store_true")
@@ -2231,6 +2933,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--w-triplet-margin", type=float, default=0.0)
     parser.add_argument("--triplet-margin", type=float, default=2.0)
     parser.add_argument("--w-teacher-margin", type=float, default=0.0)
+    parser.add_argument("--perm-consistency-weight", type=float, default=0.0)
+    parser.add_argument("--perm-consistency-frac", type=float, default=0.25)
+    parser.add_argument("--perm-consistency-temp", type=float, default=1.0)
     parser.add_argument("--teacher-probs-col", default="teacher_probs")
     parser.add_argument("--teacher-logits-col", default="teacher_logits")
     parser.add_argument(
@@ -2239,6 +2944,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable DDP find_unused_parameters (only needed for backbones with unused submodules like a pooler).",
     )
     parser.add_argument("--cpu", action="store_true")
+    parser.add_argument("--wandb-project", default="", help="Optional W&B / Trackio project override (default: herb-150m)")
+    parser.add_argument("--wandb-name", default="", help="Optional W&B / Trackio run name (default: out_dir basename)")
+    parser.add_argument("--wandb-group", default="train", help="W&B / Trackio run group")
+    parser.add_argument("--no-wandb", action="store_true", help="Disable W&B / Trackio logging")
     return parser
 
 

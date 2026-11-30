@@ -1,0 +1,70 @@
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T1]{fontenc}
+  \usepackage{lmodern}
+\fi
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{placeins}
+\usepackage{hyperref}
+
+\newtheorem{proposition}{Proposition}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=blue!55!black,
+  urlcolor=blue!55!black
+}
+
+\input{generated/metrics_macros}
+
+\title{\textbf{Good Judgment on a Small Budget: Bounded-Rationality Typed Decision Encoders at 3 Milliseconds}}
+
+\author{
+  Eric Lewis \\
+  \texttt{ericlewis/herb-150m}
+}
+
+\date{November 26, 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Software systems routinely make structured discrete, binary, and ordinal judgment calls under tight latency, memory, and reliability budgets---an engineering regime formalized by Herbert A.\ Simon's \emph{bounded rationality} \citep{simon1955behavioral}. Rather than decoding unconstrained autoregressive text and parsing labels post hoc, we present \textbf{Herb-150M}, a 150M-parameter bidirectional encoder (\texttt{UltraBERT-150M}) paired with a 1.8M-parameter permutation-equivariant readout that maps an application state, a typed question (\texttt{choice}, \texttt{noul}, or \texttt{score}), and an explicit candidate menu directly to calibrated posterior probabilities in $2.3$--$3.1$\,ms while leaving action costs and deterministic guards in application code. Evaluated across the complete \HerbScoredRequests{}-request Official Decision Index 0.3 suite (43 datasets), Herb-150M advances from \HerbStartDI{} to \textbf{\HerbBestOOne{}} Decision Index in a single forward pass (\texttt{--orders 1}, \HerbBestOOneMedMs{}\,ms median via Wave 54 \textbf{Herb-150M Quad-DSBM}, published on \texttt{ericlewis/herb-150m} \texttt{main}; alongside $2.3$\,ms \textbf{Tri-DSBM} at \HerbTriDSBMOOne{}) and achieves \textbf{\HerbBestOFour{}} DI under 4-way option averaging (\texttt{--orders 4}, \HerbBestOFourMedMs{}\,ms median; matched by \textbf{W53c-LW} at \HerbWFiveThreeCLWOFour{} DI / $38.83$ breadth), \textbf{establishing a new 150M-parameter state of the art in both single-pass and multi-order regimes} (\HerbGainOverPriorSOTAOOne{} single-pass and \HerbGainOverPriorSOTA{} 4-order over the prior published 150M baseline Amber 150M at \PriorOneFiftySOTADI{} DI), alongside standalone unsouped \textbf{W51b-Allow380} (\HerbWFiveOneBOOne{} \texttt{o1} / \HerbWFiveOneBOFour{} \texttt{o4}), frozen-backbone \textbf{W41c-Frozen} (\HerbWFourOneCOFour{} DI, \HerbWFourOneCOFourBreadth{} breadth), and \textbf{W39-PermKL} (\HerbPermKLOFour{} DI). Herb-150M exhibits broad cross-domain strength across Knowledge (\HerbBestOFourKnow{}), Language (\HerbBestOOneLang{} / \HerbBestOFourLang{}), Retrieval (\HerbBestOFourRetr{}), and Tools (\HerbBestOFourTools{}; \textbf{Tri-DSBM} $62.37$ \texttt{o4}), while full-encoder domain adaptation lifts Arts to \HerbWFourOneBArts{} and \texttt{Home\_Appliance} stays at \HerbTriDSBMHome{} under DSBM anchoring. Beyond establishing a new 150M state of the art, we report four generalizable findings: (1) allowlisted multi-scale teacher trust-region distillation (\textbf{W51b}) and permutation-invariant Gen-2/3/4 corpora compound cleanly with compact optimization horizons (\HerbEarlyGainVsFull{} DI over full-epoch continuation) and Wave 39 symmetric permutation-consistency KL (shrinking the \texttt{o4}\,$-$\,\texttt{o1} gap from \HerbWThreeEightOrderGap{} to \HerbPermKLGapSixHundred{}); (2) \textbf{Depth-Stratified Basin Merging (DSBM)} solves encoder-basin interference across divergent fine-tunes by anchoring brittle structural layers $0..s{-}1$ while merging specialized upper semantic blocks $s..23$ and readout heads, tracing an inverted-$U$ depth curve (\HerbDSBMZeroDI{} uniform $s=0$ $\to$ \HerbDSBMFourteenDI{} 3-way peak at $s=14$, and \HerbBestOOne{} \texttt{o1} / \HerbBestOFour{} \texttt{o4} at $s=12$ across five basins) paired with steep layer-wise LR decay (LLRD); (3) asymmetric cross-basin mixing with \texttt{UltraBERT-Embed} ($r=\HerbDonorPearsonR{}$) acts as flat-basin regularization; and (4) distilled 150M capacity overtakes a $2.5\times$ larger 380M teacher on high-cardinality catalogs ($K \ge 10$: \HerbHighKDeltaVsThreeEighty{} average skill, winning \HerbHighKWinsVsThreeEighty{} datasets) while remaining parameter-bound on binary knowledge (\HerbBinaryDeltaVsThreeEighty{}).
+\end{abstract}
+
+\input{sections/01_intro}
+\input{sections/02_architecture}
+\input{sections/03_training}
+\input{sections/04_experiments}
+\input{sections/05_calibration_analysis}
+\input{sections/06_related_conclusion}
+
+\FloatBarrier
+{\footnotesize
+\setlength{\bibsep}{0.0pt}
+\bibliographystyle{plainnat}
+\bibliography{refs}
+}
+
+\clearpage
+\appendix
+\input{sections/99_appendix}
+
+\end{document}

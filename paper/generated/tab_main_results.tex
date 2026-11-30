@@ -1,0 +1,37 @@
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.6pt}
+\caption{Official Decision Index 0.3 main results (\HerbScoredRequests{} scoreable requests across 37 index benchmarks and 6 diagnostic benchmarks; \texttt{140,178 ok / 0 unsupported}; 442 suite-excluded). \textbf{Herb-150M-W54c-QuadDSBM} (\texttt{main}) establishes a new 150M single-pass state of the art at \textbf{\HerbBestOOne{}} DI (\texttt{--orders 1}, \HerbGainOverPriorSOTAOOne{} over Amber 150M at \PriorOneFiftySOTADI{}, \HerbBestOOneMedMs{}\,ms median) and reaches \textbf{\HerbBestOFour{}} DI under 4-order option averaging (\texttt{--orders 4}, \HerbBestOFourMedMs{}\,ms median, \HerbGainOverPriorSOTA{} over Amber 150M), while \textbf{Herb-150M-W54b-TriDSBM} reaches \HerbTriDSBMOOne{} \texttt{o1} at \HerbTriDSBMMedMs{}\,ms median.}
+\label{tab:main_results}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+\textbf{Model Variant} & \textbf{Mode} & \textbf{DI} & \textbf{Raw} & \textbf{Br.} & \textbf{Know.} & \textbf{Lang.} & \textbf{Retr.} & \textbf{Tools} & \textbf{Arts} & \textbf{Med/p95 (ms)} \\
+\midrule
+\textbf{Herb-150M-W54c-QuadDSBM} (HF \texttt{main}) & \texttt{--orders 1} & \textbf{43.01} & 57.25 & 38.60 & 14.17 & 45.58 & 65.60 & 61.92 & 31.15 & 3.1/28.2 \\
+\textbf{Herb-150M-W54b-TriDSBM} (2.3\,ms s14) & \texttt{--orders 1} & \textbf{43.00} & 57.25 & 38.56 & 14.07 & 45.50 & 65.57 & 62.10 & 31.19 & 2.3/21.8 \\
+\textbf{Herb-150M-W54c-TriCD} (38.62 Br.) & \texttt{--orders 1} & \textbf{43.00} & 57.23 & 38.62 & 14.24 & 45.50 & 65.56 & 61.86 & 31.20 & 3.1/28.4 \\
+\textbf{Herb-150M-W53c-LW} (3-way s12) & \texttt{--orders 1} & \textbf{42.99} & 57.24 & 38.58 & 14.16 & 45.56 & 65.58 & 61.89 & 31.09 & 2.3/21.8 \\
+Herb-150M-W53c (3-way uniform) & \texttt{--orders 1} & 42.93 & 57.22 & 38.52 & 14.12 & 45.37 & 65.48 & 62.04 & 31.05 & 2.3/21.8 \\
+Herb-150M-W53a (Gen-2 Allow380) & \texttt{--orders 1} & 42.92 & 57.20 & 38.54 & 14.24 & 45.28 & 65.48 & 62.00 & 30.96 & 2.9/25.0 \\
+Herb-150M-W51b (Allow380 + o4 KD) & \texttt{--orders 1} & 42.87 & 57.15 & 38.51 & 14.23 & 45.28 & 65.51 & 61.59 & 31.12 & 3.1/28.1 \\
+Herb-150M-W41-HeadSoup (prior \texttt{main}) & \texttt{--orders 1} & 42.70 & 57.03 & 38.39 & 14.37 & 45.31 & 65.37 & 61.10 & 30.14 & 2.3/21.7 \\
+Herb-150M-W41c-Frozen (standalone) & \texttt{--orders 1} & 42.60 & 56.98 & 38.24 & 14.10 & 45.34 & 65.16 & 61.12 & 30.15 & 2.3/21.8 \\
+Herb-150M-W39-PermKL (standalone) & \texttt{--orders 1} & 42.60 & 56.91 & 38.30 & 14.09 & 45.15 & 65.31 & 60.45 & 31.60 & 2.3/21.2 \\
+\midrule
+\textbf{Herb-150M-W54c-QuadDSBM} (HF \texttt{main}) & \texttt{--orders 4} & \textbf{43.14} & 57.35 & 38.81 & 14.61 & 45.50 & 65.79 & 62.15 & 30.71 & 4.5/74.6 \\
+\textbf{Herb-150M-W53c-LW} (all-time Br.) & \texttt{--orders 4} & \textbf{43.14} & 57.36 & 38.83 & 14.70 & 45.44 & 65.77 & 62.13 & 30.68 & 4.6/74.7 \\
+\textbf{Herb-150M-W54b-TriDSBM} (s14) & \texttt{--orders 4} & \textbf{43.12} & 57.34 & 38.75 & 14.50 & 45.42 & 65.69 & 62.37 & 30.72 & 5.1/84.1 \\
+\textbf{Herb-150M-W53a} (Gen-2) & \texttt{--orders 4} & \textbf{43.10} & 57.34 & 38.76 & 14.57 & 45.28 & 65.67 & 62.39 & 30.79 & 5.1/84.1 \\
+\textbf{Herb-150M-W51b} (Allow380 + o4 KD) & \texttt{--orders 4} & \textbf{43.07} & 57.34 & 38.75 & 14.60 & 45.34 & 65.54 & 62.32 & 30.60 & 6.1/78.1 \\
+Herb-150M-W38 (branch) & \texttt{--orders 4} & 42.95 & 57.26 & 38.65 & 14.49 & 45.10 & 65.28 & 62.06 & 31.29 & 6.0/77.9 \\
+Herb-150M-W41c-Frozen (standalone) & \texttt{--orders 4} & 42.89 & 57.19 & 38.68 & 14.85 & 45.37 & 65.38 & 61.37 & 30.13 & 4.5/74.7 \\
+Herb-150M-W39-PermKL (standalone) & \texttt{--orders 4} & 42.77 & 57.06 & 38.63 & 14.80 & 45.23 & 65.23 & 60.56 & 31.22 & 4.5/74.7 \\
+\midrule
+Herb-380M (scale ref.) & \texttt{--orders 1} & 44.83 & 57.84 & 41.61 & 18.58 & 53.58 & 62.53 & 56.27 & 33.69 & 28.2/50.4 \\
+\textit{Amber 150M (prior 150M SOTA)} & --- & 42.75 & --- & --- & 13.75 & 43.47 & 64.96 & 61.29 & 37.53 & --- \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}

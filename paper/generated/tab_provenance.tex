@@ -1,0 +1,53 @@
+\begin{table*}[h!]
+\centering
+\small
+\setlength{\tabcolsep}{4.0pt}
+\caption{Exact 1-to-1 provenance mapping between clean manuscript names and internal run/checkpoint identifiers in \texttt{runs/} and \texttt{ericlewis/herb-150m}.}
+\label{tab:provenance}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllrrl@{}}
+\toprule
+\textbf{Manuscript Name} & \textbf{Internal Checkpoint / Run Tag} & \textbf{Hub / Artifact Ref.} & \textbf{DI (o1)} & \textbf{DI (o4)} & \textbf{Role / Recipe} \\
+\midrule
+Herb-150M (Quad-DSBM) & \texttt{z54c\_dsbm\_quad\_s12\_hi30\_20c\_15b\_20d\_15a} & HF \texttt{main} (\texttt{9d0e4262}) & 43.01 & 43.14 & Split-12 DSBM across 5 Gen-2/Gen-3 basins \\
+Herb-150M-Tri-DSBM & \texttt{z54b\_dsbm\_tri\_s14\_hi35\_30c\_35b\_h25\_35c\_40b} & \texttt{runs/} receipt & 43.00 & 43.12 & Split-14 3-way DSBM (2.3 ms \texttt{o1} optimum) \\
+Herb-150M-W54c-TriCD & \texttt{z54c\_dsbm\_tri\_cd\_s12\_hi35\_30c\_35d\_h25\_35c\_40d} & \texttt{runs/} receipt & 43.00 & --- & Split-12 3-way DSBM w/ W54c Gen-3 arm \\
+Herb-150M-W53c-LW & \texttt{z53c\_lw\_lo12start\_hi12\_50\_50\_h40\_60} & \texttt{runs/} receipt & 42.99 & 43.14 & 2-way Split-12 DSBM (38.83 Br \texttt{o4}) \\
+Herb-150M-W53c-Enc & \texttt{z53c\_enc50\_50\_h30\_55\_15} & \texttt{runs/} receipt & 42.93 & --- & 3-way Gen-2 lower-layer DSBM anchor \\
+Herb-150M-W53a & \texttt{z53a\_50v51b\_50w53a} & \texttt{runs/} receipt & 42.92 & 43.10 & 50\% W51b + 50\% Gen-2 Perm-Inv \\
+Herb-150M-W51b & \texttt{v51b\_z38c\_tr\_o4\_440k\_800s\_best\_ema} & \texttt{runs/} receipt & 42.87 & 43.07 & Allowlisted 380M + W38 \texttt{o4} trust-region KD \\
+Herb-150M-W54b-LLRD & \texttt{v54b\_steep\_llrd\_gen3\_460k\_800s\_step\_000600} & \texttt{runs/} receipt & 42.91 & --- & Steep-LLRD Gen-3 specialist (2.3 ms) \\
+Herb-150M-W54c-LLRD & \texttt{v54c\_llrd65\_gen3\_460k\_800s\_step\_000400} & \texttt{runs/} receipt & 42.90 & --- & Steep-LLRD Gen-3 specialist (LLRD 0.65) \\
+Herb-150M-W55b-Gen4 & \texttt{v55b\_gen4\_v47\_llrd60\_800s\_step\_000600} & \texttt{runs/} receipt & 42.89 & --- & Gen-4 on v47 60k real allowlisted corpus \\
+Herb-150M-W41-HeadSoup & \texttt{z41b\_z37af\_enc\_h40m\_30z38c\_30w40b} & prior \texttt{main} (\texttt{7e528bff}) & 42.70 & 42.80 & AsymMeta enc + 40m/30W38/30W40b head \\
+Herb-150M-W42-HeadSoup & \texttt{z42e\_z37af\_enc\_h35m\_20z38c\_20w40b\_25v41b} & \texttt{runs/} receipt & 42.70 & 42.77 & AsymMeta enc + 4-head meta-soup \\
+Herb-150M-W41c-Frozen & \texttt{v41c\_z41b\_frozen\_v39am4x\_py25x\_step\_000300} & \texttt{runs/} receipt & 42.60 & 42.89 & Frozen W41-HS enc; head-only (300s) \\
+Herb-150M-W41p-HeadSoup & \texttt{z41p\_z41b\_enc\_h50z41b\_50w41c} & \texttt{runs/} receipt & 42.65 & 42.84 & W41-HS enc + 50/50 W41c head \\
+Herb-150M-W41i & \texttt{z41i\_asym\_z41b\_enc\_h50z41b\_50w41a} & \texttt{runs/} receipt & 42.69 & 42.79 & W41-HS enc + 50/50 W41a head \\
+Herb-150M-W41k & \texttt{z41k\_w41b50\_z41b50} & \texttt{runs/} receipt & 42.65 & 42.76 & 50\% W41b-FullEnc + 50\% W41-HS \\
+Herb-150M-W41b-FullEnc & \texttt{v41b\_z37f\_v39am35x\_py2x\_best\_ema} & \texttt{runs/} receipt & 42.41 & 42.72 & Full-enc Arts/Home arm (z37f basin) \\
+Herb-150M-W40g & \texttt{z40g\_asym\_z37af\_enc\_w40b\_head} & \texttt{runs/} receipt & 42.69 & 42.81 & AsymMeta enc + W40b v26-3.5x head \\
+Herb-150M-W38 & \texttt{z38c\_w38b50\_z37m50} & \texttt{z38c-w38b50-z37m50} & 42.58 & 42.95 & 50\% W38-B (v26) + 50\% GrandSoup \\
+Herb-150M-W38-A & \texttt{z38e\_w38a35\_z37af65} & \texttt{runs/} receipt & 42.58 & 42.87 & 35\% W38-A + 65\% AsymMeta \\
+Herb-150M-AsymMeta & \texttt{z37af\_asym\_r\_enc\_m\_head} & prior \texttt{main} & 42.69 & 42.84 & AsymCB enc + GrandSoup head \\
+Herb-150M-W38-Emb & \texttt{z38d\_w38b92\_v17emb08} & \texttt{runs/} receipt & 42.47 & 42.83 & 92\% W38-B + 8\% EmbedDonor \\
+Herb-150M-W38-Meta & \texttt{z38g\_z38c50\_z37af50} & \texttt{runs/} receipt & 42.65 & --- & 50\% W38 + 50\% AsymMeta \\
+Herb-150M-W39-PermKL & \texttt{v39a\_permkl\_step\_000600\_rescued} & \texttt{runs/} receipt & 42.60 & 42.77 & $\lambda_{\mathrm{perm}}=0.35$ PermKL from GrandSoup \\
+Herb-150M-W39-PermKL-50 & \texttt{v39b\_permkl50\_step\_000300\_rescued} & \texttt{runs/} receipt & 42.42 & 42.68 & $\lambda_{\mathrm{perm}}=0.50$ PermKL from AsymMeta \\
+Herb-150M-GrandSoup & \texttt{z37m\_v37bc\_45\_45\_v17\_10} & \texttt{runs/} receipt & 42.66 & 42.83 & 45\% W37b + 45\% W37c + 10\% Emb \\
+Herb-150M-GrandSoup-Arts & \texttt{z37s\_z37m70\_z37f30} & \texttt{runs/} receipt & 42.64 & 42.82 & 70\% GrandSoup + 30\% W37-D Arts \\
+Herb-150M-AsymCB & \texttt{z37r\_asym\_v37bcd12\_enc\_v37bc06\_head} & \texttt{runs/} receipt & 42.69 & 42.80 & 12\% Emb enc / 6\% Emb head \\
+Herb-150M-CrossBasin-8\% & \texttt{z37d\_anchor92\_v17emb08} & prior \texttt{main} (\texttt{147fb866}) & 42.54 & 42.68 & 92\% W36 + 8\% EmbedDonor \\
+Herb-150M-CrossBasin-5\% & \texttt{z37c\_anchor95\_v17emb05} & \texttt{runs/} receipt & 42.52 & 42.75 & 95\% W36 + 5\% EmbedDonor \\
+Herb-150M-W37c & \texttt{v37c\_early1200\_bb4233\_step\_000900} & \texttt{runs/} receipt & 42.44 & 42.67 & Track 1 + Track 2 (step 900) \\
+Herb-150M-W37b & \texttt{v37b\_early1200\_prog80k\_step\_000600} & \texttt{v37b-early600} & 42.47 & 42.66 & 80k prog + 64k logic + v25 \\
+Herb-150M-W36 & \texttt{v36\_early1200\_sm96k\_ccl96k\_step\_000600} & \texttt{v36-early600-sm96k-ccl96k} & 42.33 & 42.53 & 96k SM + 96k CCL (step 600) \\
+Herb-150M-W36-FullEpoch & \texttt{v36b\_z30c\_v36sm\_ccl96k\_sgd} & \texttt{runs/} receipt & 41.88 & --- & 1-epoch control (4,456 steps) \\
+Herb-150M-FullSoup & \texttt{z30c\_v35a\_45\_v34d\_30\_v34c\_25} & \texttt{runs/} receipt & 42.12 & 42.26 & 3-way converged soup init \\
+Herb-150M-AsymSoup & \texttt{z23a\_asym\_z22aenc\_z18ahead} & \texttt{runs/} receipt & 42.02 & 42.34 & Asymmetric enc/head soup \\
+Herb-150M-EmbedDonor & \texttt{v17\_emb\_s2\_q1\_o1} & \texttt{runs/} receipt & 37.66 & --- & \texttt{UltraBERT-Embed} Karpo donor \\
+Herb-380M & \texttt{v11\_1\_380m\_anchor\_5050\_q1\_o1} & \texttt{runs/} receipt & 44.83 & --- & 380M scale reference \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}

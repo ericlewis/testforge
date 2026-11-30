@@ -18,7 +18,8 @@
   "cost": {
     "reviewer_hours": 0.0,
     "teacher_calls": 180.0,
-    "gpu_hours": 1.1
+    "gpu_hours": 1.1,
+    "simulated_rehearsal": true
   },
   "verdict_note": "PROMOTED VIA AUTOPILOT: fixed INC-auto-reswap-002 (RMA-20991-MULTIHOP), preserved 100% permanent regressions, and transferred to superseded-PO AP cases.",
   "created_ts": 1795506031.410593

@@ -1,14 +1,14 @@
 # TestForge — TypeSafe-in-a-Box & Universal Hugging Face Decision Forge
 
 **TestForge** presents three separate claims (kept strictly distinct):
-1. **Model Research (`Herb-150M` Step One — `OPEN`):** `Herb-150M` (`42.12` `--orders 1` on `z30c`, `42.34` `--orders 4` on `z23a`) vs **Amber 150M (`42.75`)** on the complete `140,178`-request Decision Index 0.3 suite. A separate 380M checkpoint (`v11_1_380m_anchor_5050_q1_o1`) scored `44.83` (`380M` milestone only, not `150M` Step One).
+1. **Model Research (`Herb-150M` Step One — `PASSED`):** `Herb-150M` `v1.1.1` Quad-DSBM (`43.01` `--orders 1`, `43.14` `--orders 4`) beats **Amber 150M (`42.75`)** by `+0.26` (`o1`) / `+0.39` (`o4`) on the complete `140,178`-request Decision Index 0.3 suite. A separate 380M checkpoint (`v11_1_380m_anchor_5050_q1_o1`) scored `44.83` (`380M` milestone only, not `150M` Step One).
 2. **Offline Simulated Company Rehearsal (`TypeSafe-in-a-box`):** Demonstrates case capture, intervention probes, sealed receipts, lineage, and CAS swap/rollback using the local rule-based `EntityBindingDemoEngine` (explicitly flagged `is_simulation=True`, underpowered for production risk bounds, not a deployed trained checkpoint).
 3. **Future External Customer Workflow Pilot (`PENDING`):** End-to-end measurement on fresh external cases against deterministic code and a cheap baseline remains future work.
 
 > **Herb-150M: Good judgment on a small budget.** **Herb** is named for Herbert A. Simon and bounded rationality.
 
 ### Milestone Status
-- **Step One (`Herb-150M`, `OPEN`):** Frozen general-purpose **Herb-150M** (`42.12` `--orders 1` / `42.34` `--orders 4`) trails **Amber 150M (`42.75/100`)** by `-0.41` on the complete `140,178`-request public **Decision Index 0.3** (historical Tern 50:50 was `10.73/100`).
+- **Step One (`Herb-150M`, `PASSED`):** Frozen general-purpose **Herb-150M** (`v1.1.1` Quad-DSBM: `43.01` `--orders 1` / `43.14` `--orders 4`) beats **Amber 150M (`42.75/100`)** by `+0.26` (`o1`) / `+0.39` (`o4`) on the complete `140,178`-request public **Decision Index 0.3** (historical Tern 50:50 was `10.73/100`).
 - **Offline Rehearsal (`PASSED` — local simulation):** Local repair + invoice workflow demo, lineage, prediction-first sealed evaluation, and atomic rollback verified offline with `EntityBindingDemoEngine` (`is_simulation=True`, production Behavior/Use gates enforced separately via `check_promotion_gates`).
 
 ---
@@ -17,7 +17,7 @@
 
 | Directory | Purpose |
 | :--- | :--- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) | Architecture spec, operating specification (Step One Amber 150M `42.75` benchmark gate, proposed routing, Behavior + Use receipts), and 5-package delivery plan & pilot release gates. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) · [docs/MISSION.md](docs/MISSION.md) | Architecture spec, operating specification (Step One Amber 150M `42.75` benchmark gate, proposed routing, Behavior + Use receipts), 5-package delivery plan & pilot release gates, and project mission audit. |
 | [knowledge/](knowledge/README.md) | 6-part engineering knowledge base grounded in verified empirical audits (Nov 2026 RLCD analysis, Sev truncation study, Small Heads v3, Finance rotations, bare DMIS vs. reranker, AnyJev geometric pooling, and repair counterfactuals). |
 | [workflows/](workflows/) | Versioned workflow directories (`workflow.json` + pure deterministic `policy.py`): `repair_triage` (`v1.1.0`, proposed routing only + separately counted Cheaper Rival #1 literal-serial shortcut) and independently authored `invoice_matching` transfer workflow. |
 | [box_data/](box_data/) | Git-tracked canonical JSON records (`incidents/`, `case_families/`, `experiments/`, `releases/`, `shadow_receipts/`, atomic CAS `active_release.json` pointer) backed by a rebuildable local SQLite lineage index. |

@@ -1,0 +1,13 @@
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Efficient Bidirectional Encoders.}
+Long-context encoders such as ModernBERT \citep{warner2024modernbert} and UltraBERT \citep{dmis2026ultrabert} combine rotary position embeddings \citep{su2024roformer}, RMSNorm \citep{zhang2019rmsnorm}, alternating local/global windows, and FlashAttention-2 \citep{dao2024flashattention2} to encode $16$k--$32$k tokens in milliseconds. Herb builds upon \texttt{UltraBERT-150M} and \texttt{UltraBERT-Embed-150M} while replacing sequence heads with a typed set-equivariant readout.
+
+\paragraph{Set-Equivariant Readouts, Distillation, and Weight-Space Souping.}
+Our candidate interaction block draws directly from the Set Transformer \citep{lee2019set}, while depth aggregation adapts learned scalar layer mixes \citep{peters2018deep}. Optimization combines response-based temperature-scaled distillation \citep{hinton2015distilling} with post-hoc temperature calibration \citep{guo2017calibration} generalized across log-cardinality menus $K$. For post-training combination, we extend model soups \citep{wortsman2022model} to both asymmetric encoder/head recombination and low-weight cross-basin interpolation across distinct pretrained encoder families.
+
+\section{Conclusion and Future Directions}
+\label{sec:conclusion}
+
+We presented \textbf{Herb-150M}, a bounded-rationality typed decision encoder pairing bidirectional context encoding with a 1.8M-parameter set-attention readout and post-hoc log-cardinality calibration. On the complete \HerbScoredRequests{}-request Official Decision Index 0.3 benchmark, Herb-150M advances by \HerbTotalGainOFour{} DI points from \HerbStartDI{} to \textbf{\HerbBestOOne{}} in a single \HerbBestOOneMedMs{}\,ms forward pass (\textbf{Quad-DSBM}, \texttt{main}; alongside $2.3$\,ms \textbf{Tri-DSBM} at \HerbTriDSBMOOne{}) and \textbf{\HerbBestOFour{}} under 4-way option averaging (\HerbBestOFourMedMs{}\,ms median; matched by \textbf{W53c-LW}), \textbf{establishing a new 150M-parameter state of the art on Official Decision Index 0.3 in both single-pass (\HerbGainOverPriorSOTAOOne{}) and 4-order (\HerbGainOverPriorSOTA{}) evaluation} while outperforming a $2.5\times$ larger 380M teacher across high-cardinality software menus ($c_b < 0.15$: \HerbHighKDeltaVsThreeEighty{} mean skill). Together with our proof of Shared-RoPE single-pass equivariance, allowlisted multi-scale teacher trust-region distillation (\textbf{W51b}), Steep-LLRD micro-waves, and Depth-Stratified Basin Merging (\textbf{DSBM}) across five specialist basins, these results establish compact bidirectional encoders as a rigorous foundation for fast, auditable software judgment.

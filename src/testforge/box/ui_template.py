@@ -72,6 +72,9 @@ WORKBENCH_HTML = r"""<!doctype html>
   .dot.eval { background: var(--sky); }
   .dot.karpo { background: var(--violet); }
   .dot.train { background: var(--ok); }
+  .dot.published { background: var(--ok); }
+  .dot.nogo { background: var(--warn); }
+  .dot.standby { background: rgba(235, 235, 245, 0.35); }
   @keyframes pulse-bad {
     0% { box-shadow: 0 0 0 0 rgba(255, 69, 58, 0.7); }
     70% { box-shadow: 0 0 0 7px rgba(255, 69, 58, 0); }
@@ -83,13 +86,13 @@ WORKBENCH_HTML = r"""<!doctype html>
     width: 100%; height: 100vh;
     display: flex; flex-direction: column;
     align-items: center; justify-content: center;
-    gap: 14px;
-    padding: 44px 20px 18px;
+    gap: 10px;
+    padding: 36px 20px 14px;
   }
 
   /* ---- Monumental Chronograph Dial ---- */
   .dial-wrap {
-    width: min(460px, 84vw, 56vh);
+    width: min(440px, 82vw, 50vh);
     aspect-ratio: 488 / 412;
   }
 
@@ -100,24 +103,26 @@ WORKBENCH_HTML = r"""<!doctype html>
   .seg-idle { animation: pulse-bar 1.5s infinite; }
   @keyframes pulse-bar { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 
-  /* ---- 4-Cluster Live Telemetry Strip ---- */
+  /* ---- Live Telemetry & Suite Strips ---- */
   .cluster-strip {
-    display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
-    max-width: 820px; width: 100%;
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 7px;
+    max-width: 980px; width: 100%;
   }
   .cluster-pill {
-    display: flex; align-items: center; gap: 8px;
-    padding: 6px 11px;
-    border-radius: 12px;
+    display: flex; align-items: center; gap: 7px;
+    padding: 5px 10px;
+    border-radius: 11px;
     background: rgba(28, 28, 30, 0.56);
     backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
     border: 1px solid rgba(255, 255, 255, 0.08);
-    font-size: 11.5px;
+    font-size: 11.2px;
     color: var(--muted);
   }
   .cluster-pill strong { color: #ffffff; font-weight: 600; }
   .cluster-pill .cp-phase { color: var(--sky); font-weight: 600; }
+  .suite-pill { background: rgba(20, 20, 24, 0.72); border-color: rgba(255, 255, 255, 0.10); }
+  .suite-pill .sp-det { color: rgba(235, 235, 245, 0.46); font-size: 10.5px; }
 
   /* ---- Minimalist Observational Update Blurb ---- */
   .update-blurb {
@@ -210,8 +215,11 @@ WORKBENCH_HTML = r"""<!doctype html>
       </svg>
     </div>
 
-    <!-- 4-CLUSTER LIVE STRIP -->
+    <!-- CLOUD + SPARK LIVE STRIP -->
     <div id="cluster-strip" class="cluster-strip"></div>
+
+    <!-- HERB SUITE & EXPERIMENT STRIP -->
+    <div id="suite-strip" class="cluster-strip"></div>
 
     <!-- OBSERVATIONAL UPDATE BLURB -->
     <div id="update-blurb" class="update-blurb"></div>
@@ -315,8 +323,9 @@ let ETA_SYNC_MS = 0;
 function tickTimer() {
   const etaEl = document.getElementById('pulse-eta');
   if (!etaEl) return;
-  const idleFree = Number(LIVE?.mission_brief?.state_of_affairs?.idle_free_gpus ?? 0);
-  if (idleFree > 0) {
+  const soa = LIVE?.mission_brief?.state_of_affairs || {};
+  const cloudActive = Number(soa.cloud_gpus_active ?? soa.free_gpus_active ?? 0);
+  if (LIVE && cloudActive === 0) {
     etaEl.textContent = '';
     return;
   }
@@ -334,7 +343,7 @@ function tickTimer() {
 function renderDial(lb, st, live, offline) {
   const brief = live?.mission_brief || {};
   const soa = brief.state_of_affairs || {};
-  const s150 = Number(lb?.best_150m?.decision_index ?? soa?.runway?.best_150m ?? 40.86);
+  const s150 = Number(lb?.best_150m?.decision_index ?? soa?.runway?.best_150m ?? 43.14);
   const goal = 42.75;
   const gap = s150 - goal;
 
@@ -360,7 +369,7 @@ function renderDial(lb, st, live, offline) {
   albl.setAttribute('text-anchor', 'start');
 
   const wss = soa.workstreams || [];
-  const idleFree = Number(soa.idle_free_gpus ?? 0);
+  const cloudActive = Number(soa.cloud_gpus_active ?? soa.free_gpus_active ?? 0);
   const rtxWs = wss.find(w => w.id === 'rtx_work');
   const spWs = wss.find(w => w.id === 'spark_v21');
 
@@ -373,8 +382,8 @@ function renderDial(lb, st, live, offline) {
   document.getElementById('hero-sub').textContent = (gap >= 0 ? '+' + gap.toFixed(2) + ' past ' : gap.toFixed(2) + ' to ') + goal.toFixed(2);
 
   const phaseEl = document.getElementById('pulse-phase');
-  if (idleFree > 0) {
-    phaseEl.textContent = idleFree + ' IDLE ALERT';
+  if (live && cloudActive === 0) {
+    phaseEl.textContent = 'ALL CLOUD IDLE';
     phaseEl.setAttribute('fill', '#FF453A');
     ETA_BASE_SEC = null; LAST_ETA_STR = '';
   } else if (live) {
@@ -444,13 +453,13 @@ function renderSubDials(live) {
   const soa = brief.state_of_affairs || {};
   const alloc = brief.resource_allocation || {};
   const units = alloc.units || [];
-  const freeTotal = Number(soa.free_gpus_total ?? 39);
-  const idleFree = Number(soa.idle_free_gpus ?? 0);
-  const freeActive = Number(soa.free_gpus_active ?? (freeTotal - idleFree));
+  const cloudTotal = Number(soa.cloud_gpus_total ?? 33);
+  const cloudActive = Number(soa.cloud_gpus_active ?? 0);
+  const cloudIdle = Number(soa.cloud_gpus_idle ?? cloudTotal);
 
   const dot = document.getElementById('hdr-dot');
-  dot.className = idleFree > 0 ? 'dot alert' : 'dot';
-  document.getElementById('hdr-gpu-ratio').textContent = live ? (freeActive + '/' + freeTotal) : '--/--';
+  dot.className = cloudActive === 0 ? 'dot alert' : (cloudIdle > 0 ? 'dot nogo' : 'dot');
+  document.getElementById('hdr-gpu-ratio').textContent = live ? (cloudActive + '/' + cloudTotal) : '--/--';
 
   const rtxUnits = units.filter(u => u.group === 'rtx');
   const sparkUnits = units.filter(u => u.group === 'spark');
@@ -459,7 +468,7 @@ function renderSubDials(live) {
   const rtxActive = rtxUnits.filter(u => u.kind !== 'idle' && u.kind !== 'reserved').length;
   const spActive = sparkUnits.filter(u => u.kind !== 'idle' && u.kind !== 'reserved').length;
 
-  renderSubDial('sub-rtx', 162, 266, rtxUnits.length ? rtxUnits : Array.from({length: 32}, () => ({kind:'reserved'})), avgRtx + '%', (rtxUnits.length || 32) + '× RTX', rtxActive === 0 && rtxUnits.length > 0);
+  renderSubDial('sub-rtx', 162, 266, rtxUnits.length ? rtxUnits : Array.from({length: 33}, () => ({kind:'reserved'})), avgRtx + '%', (rtxUnits.length || 33) + '× GPU', rtxActive === 0 && rtxUnits.length > 0);
   renderSubDial('sub-spark', 278, 266, sparkUnits.length ? sparkUnits : Array.from({length: 8}, () => ({kind:'reserved'})), spActive + '/' + (sparkUnits.length || 8), 'SPARK', false);
 }
 
@@ -468,32 +477,67 @@ function renderClusterStrip(live) {
   if (!el) return;
   const clusters = live?.mission_brief?.clusters || [];
   const aux = live?.mission_brief?.spark_aux || {};
+  const sparks = live?.sparks || [];
   if (!clusters.length) {
     el.innerHTML = '';
     return;
   }
   let html = '';
   for (const c of clusters) {
-    const dotCls = c.kind === 'idle' ? 'dot alert' : ('dot ' + esc(c.kind));
-    const metric = c.tok_per_sec > 0
-      ? (Math.round(c.tok_per_sec / 1000) + 'k tok/s')
-      : (c.eta_human && c.eta_human !== '--' ? 'ETA ' + c.eta_human : Math.round(Number(c.pct || 0)) + '%');
+    let dotCls = 'dot ' + esc(c.kind);
+    if (!c.online) {
+      dotCls = 'dot alert';
+    } else if (c.kind === 'idle') {
+      dotCls = 'dot standby';
+    }
+    let detailTxt = '';
+    if (c.kind === 'idle') {
+      detailTxt = c.online ? (c.gpus_total + '× free') : 'offline';
+    } else {
+      const parts = [Math.round(Number(c.pct || 0)) + '%'];
+      if (c.best_val_str) parts.push(c.best_val_str);
+      if (c.eta_human && c.eta_human !== '--') parts.push('ETA ' + c.eta_human);
+      detailTxt = parts.join(' · ');
+    }
     html += '<div class="cluster-pill">'
       + '<span class="' + dotCls + '"></span>'
       + '<strong>' + esc(c.label) + '</strong>'
       + '<span class="cp-phase">' + esc(c.phase) + '</span>'
-      + '<span class="mono">' + esc(Math.round(Number(c.pct || 0)) + '% · ' + metric) + '</span>'
+      + '<span class="mono">' + esc(detailTxt) + '</span>'
       + '</div>';
   }
-  const spLabel = (aux.spark_chunks_done ?? aux.v21_chunks_done ?? 0) + '/' + (aux.spark_chunks_total ?? aux.v21_chunks_total ?? 36) + ' ' + (aux.spark_dataset || 'v21');
-  const spBits = [esc(spLabel)];
-  if (aux.bunny?.pass_tag) spBits.push(esc('bunny ' + (aux.bunny.pct != null ? Math.round(Number(aux.bunny.pct)) + '%' : aux.bunny.pass_tag)));
-  if (aux.blossom?.round) spBits.push(esc('blossom ' + aux.blossom.round + (aux.blossom.best_di1k ? ' ' + Number(aux.blossom.best_di1k).toFixed(2) : '')));
+  const spOn = sparks.filter(s => s.online && s.host !== 'bolt').length;
+  const spTot = Math.max(1, sparks.filter(s => s.host !== 'bolt').length || 7);
+  const spTxt = aux.karpo_active > 0
+    ? ((aux.spark_chunks_done ?? 0) + '/' + (aux.spark_chunks_total ?? 36) + ' ' + (aux.spark_dataset || 'karpo'))
+    : (spOn + '/' + spTot + ' online · bubbles GB10');
   html += '<div class="cluster-pill">'
-    + '<span class="dot karpo"></span>'
+    + '<span class="dot ' + (aux.karpo_active > 0 ? 'karpo' : 'published') + '"></span>'
     + '<strong>Sparks</strong>'
-    + '<span class="mono">' + spBits.join(' · ') + '</span>'
+    + '<span class="mono">' + esc(spTxt) + '</span>'
     + '</div>';
+  el.innerHTML = html;
+}
+
+function renderSuiteStrip(live) {
+  const el = document.getElementById('suite-strip');
+  if (!el) return;
+  const suite = live?.mission_brief?.herb_suite || [];
+  if (!suite.length) {
+    el.innerHTML = '';
+    return;
+  }
+  let html = '';
+  for (const s of suite) {
+    const st = String(s.status || 'idle');
+    const dotCls = st === 'idle' ? 'dot standby' : ('dot ' + esc(st));
+    html += '<div class="cluster-pill suite-pill">'
+      + '<span class="' + dotCls + '"></span>'
+      + '<strong>' + esc(s.name) + '</strong>'
+      + '<span class="mono">' + esc(s.metric) + '</span>'
+      + '<span class="sp-det">' + esc(s.detail) + '</span>'
+      + '</div>';
+  }
   el.innerHTML = html;
 }
 
@@ -504,49 +548,28 @@ function renderBlurb(lb, st, live) {
   const brief = live?.mission_brief || {};
   const soa = brief.state_of_affairs || {};
   const clusters = brief.clusters || [];
-  const aux = brief.spark_aux || {};
-  const freeActive = Number(soa.free_gpus_active ?? 0);
-  const freeTotal = Number(soa.free_gpus_total ?? 39);
-  const tokK = Math.round(Number(soa.total_tok_per_sec || 0) / 1000);
+  const cloudActive = Number(soa.cloud_gpus_active ?? 0);
+  const cloudTotal = Number(soa.cloud_gpus_total ?? 33);
   const pwrKw = Number(soa.total_power_kw || 0).toFixed(1);
 
   let s1Html = '';
   if (!live) {
-    s1Html = 'Connecting to <strong>32× RTX 6000</strong> across 4 clusters and <strong>8× DGX Spark</strong>.';
+    s1Html = 'Connecting to <strong>4× RTX PRO 6000</strong> (32 GPUs), <strong>RunPod 1× H100</strong>, and <strong>DGX Sparks</strong>.';
   } else {
     const activeCls = clusters.filter(c => c.kind !== 'idle');
-    const phases = activeCls.map(c => '<strong>' + esc(c.label) + '</strong> ' + esc(c.phase)).join(', ');
-    const tokBit = tokK > 0 ? ' at <strong>' + esc(tokK) + 'k tok/s</strong>' : '';
-    const spBit = '<strong>' + esc(aux.spark_chunks_done ?? aux.v21_chunks_done ?? 0) + '/' + esc(aux.spark_chunks_total ?? aux.v21_chunks_total ?? 36) + '</strong> ' + esc(aux.spark_dataset || 'v21') + ' chunks';
-    s1Html = '<strong>' + esc(freeActive) + '/' + esc(freeTotal) + '</strong> free GPUs active (' + esc(pwrKw) + ' kW' + tokBit + '): '
-      + (phases || '<span class="blurb-alert">clusters idle</span>') + ' · Sparks ' + spBit + '.';
+    const standbyCls = clusters.filter(c => c.kind === 'idle' && c.online);
+    const phases = activeCls.map(c => '<strong>' + esc(c.label) + '</strong> ' + esc(c.phase) + (c.eta_human && c.eta_human !== '--' ? ' (' + esc(c.eta_human) + ')' : '')).join(', ');
+    const stbyTxt = standbyCls.length ? (' · ' + esc(standbyCls.map(c => c.label.split(' ')[0]).join('/')) + ' standby') : '';
+    s1Html = '<strong>' + esc(cloudActive) + '/' + esc(cloudTotal) + '</strong> cloud GPUs active (' + esc(pwrKw) + ' kW): '
+      + (phases || '<span class="blurb-alert">all cloud clusters idle</span>') + stbyTxt + '.';
   }
 
-  const entries = (lb?.entries || []).slice();
-  const s150List = entries
-    .filter(e => e.size_class === '150M')
-    .sort((a, b) => String(b.generated_utc || '').localeCompare(String(a.generated_utc || '')));
-  const latest150 = s150List[0] || lb?.best_150m || null;
-  const best150Score = Number(lb?.best_150m?.decision_index ?? 40.86);
-  const best150Name = String(lb?.best_150m?.model_id || 'v19_emb_aux_v18_7525').replace(/_q1_o1$/i, '');
-  const totalRuns = Number(lb?.total_official_runs ?? entries.length ?? 68);
+  const best150Score = Number(lb?.best_150m?.decision_index ?? 43.14);
   const goal = 42.75;
-  const remGap = goal - best150Score;
-  const goalPart = remGap > 0
-    ? '<strong>' + best150Score.toFixed(2) + '</strong> (' + esc(best150Name) + ') trails 42.75 by <strong>' + remGap.toFixed(2) + '</strong>'
-    : '<strong>' + best150Score.toFixed(2) + '</strong> (' + esc(best150Name) + ') passed 42.75 (+' + Math.abs(remGap).toFixed(2) + ')';
-
-  let s2Html = '';
-  if (latest150) {
-    const cleanLatest = String(latest150.model_id || 'Herb-150M').replace(/_q1_o1$/i, '').replace(/_di03$/i, '');
-    const latestScore = Number(latest150.decision_index);
-    const sameAsBest = Math.abs(latestScore - best150Score) < 0.005 && latest150.model_id === lb?.best_150m?.model_id;
-    s2Html = sameAsBest
-      ? 'Frontier: ' + goalPart + ' across ' + esc(totalRuns) + ' official DI 0.3 runs.'
-      : 'Latest DI 0.3 <strong>' + esc(cleanLatest) + '</strong> scored <strong>' + latestScore.toFixed(2) + '</strong>; ' + goalPart + ' (' + esc(totalRuns) + ' runs).';
-  } else {
-    s2Html = 'Frontier: ' + goalPart + '.';
-  }
+  const gap = best150Score - goal;
+  const totalRuns = Number(lb?.total_official_runs ?? (lb?.entries || []).length ?? 0);
+  const s2Html = 'Published <strong>Herb-150M v1.1.1</strong> holds <strong>' + best150Score.toFixed(2)
+    + '</strong> DI 0.3 (+' + gap.toFixed(2) + ' past ' + goal.toFixed(2) + (totalRuns > 0 ? ', ' + esc(totalRuns) + ' runs' : '') + ').';
 
   el.innerHTML = s1Html + ' ' + s2Html;
 }
@@ -562,6 +585,7 @@ function redraw() {
   renderDial(LB, ST, LIVE, LIVE_ERR);
   renderSubDials(LIVE);
   renderClusterStrip(LIVE);
+  renderSuiteStrip(LIVE);
   renderBlurb(LB, ST, LIVE);
 }
 

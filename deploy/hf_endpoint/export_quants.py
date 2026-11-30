@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import shutil
 import sys
 from pathlib import Path
@@ -239,31 +240,48 @@ def verify_quant_bundle(bundle_dir: Path, *, kind: str) -> dict[str, Any]:
         "choice_p_ach": round(float(c_res["probabilities"]["ach"]), 6),
     }
 
+    pipe_dev = 0 if torch.cuda.is_available() else -1
+    pipe = None
     try:
-        pipe_dev = 0 if torch.cuda.is_available() else -1
         pipe = pipeline("decision", model=str(bundle_dir), trust_remote_code=True, dtype=dtype, device=pipe_dev)
-        p_res = pipe(
-            {
-                "state": state,
-                "questions": {
-                    "unpaid": {"type": "noul", "instructions": "Is the invoice unpaid?"},
-                    "method": {
-                        "type": "choice",
-                        "instructions": "How was it paid?",
-                        "criteria": {"ach": "ACH bank transfer", "card": "Credit card"},
-                    },
+    except KeyError as exc:
+        if "decision" in str(exc).lower():
+            out["pipeline_noul"] = None
+            return out
+        raise
+
+    p_res = pipe(
+        {
+            "state": state,
+            "questions": {
+                "unpaid": {"type": "noul", "instructions": "Is the invoice unpaid?"},
+                "method": {
+                    "type": "choice",
+                    "instructions": "How was it paid?",
+                    "criteria": {"ach": "ACH bank transfer", "card": "Credit card"},
                 },
-            }
-        )
-        del pipe
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        assert float(p_res["unpaid"]["noul"]) < 0.25, f"{kind} pipeline unpaid failed: {p_res}"
-        assert p_res["method"]["choice"] == "ach", f"{kind} pipeline method failed: {p_res}"
-        out["pipeline_noul"] = round(float(p_res["unpaid"]["noul"]), 6)
-        out["pipeline_choice"] = p_res["method"]["choice"]
-    except KeyError:
-        out["pipeline_noul"] = None
+            },
+        }
+    )
+    del pipe
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if not isinstance(p_res, Mapping) or "unpaid" not in p_res or "method" not in p_res:
+        raise ValueError(f"{kind} pipeline returned malformed response (missing required question keys): {p_res!r}")
+    unpaid_res = p_res["unpaid"]
+    method_res = p_res["method"]
+    if not isinstance(unpaid_res, Mapping) or "noul" not in unpaid_res:
+        raise ValueError(f"{kind} pipeline returned malformed 'unpaid' entry: {unpaid_res!r}")
+    if not isinstance(method_res, Mapping) or "choice" not in method_res:
+        raise ValueError(f"{kind} pipeline returned malformed 'method' entry: {method_res!r}")
+    p_unpaid = float(unpaid_res["noul"])
+    if not math.isfinite(p_unpaid) or not (0.0 <= p_unpaid < 0.25):
+        raise AssertionError(f"{kind} pipeline unpaid failed: {p_res}")
+    if method_res["choice"] != "ach":
+        raise AssertionError(f"{kind} pipeline method failed: {p_res}")
+    out["pipeline_noul"] = round(p_unpaid, 6)
+    out["pipeline_choice"] = method_res["choice"]
 
     return out
 

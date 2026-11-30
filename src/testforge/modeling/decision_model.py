@@ -18,7 +18,7 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
-from testforge.core.types import DecisionConfig
+from testforge.core.types import TYPE_NOUL, DecisionConfig
 from testforge.modeling.registry import BackboneSpec, inspect_hf_model_config
 from testforge.modeling.sequence import (
     PackedTreeSequence,
@@ -38,7 +38,11 @@ try:
         HybridSetAttentionHead,
         LMHeadLogprobReadout,
         NativeJointCosineHead,
+        NoulMaskVerbalizerReadout,
+        UltrabertMLMPredictionHead,
         _pool_spans,
+        load_pretrained_ultrabert_cls_weight,
+        load_pretrained_ultrabert_mlm_weights,
     )
 
     _HAS_TORCH = True
@@ -94,6 +98,15 @@ def _make_flex_local_mod(_v: torch.Tensor, _rad: int):
     def _mod(b, _h, q_idx, kv_idx):
         return (
             _v[b, q_idx] & _v[b, kv_idx] & ((q_idx - kv_idx).abs() <= _rad)
+        ) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
+
+    return _mod
+
+
+def _make_flex_logical_local_mod(_v: torch.Tensor, _pos: torch.Tensor, _rad: int):
+    def _mod(b, _h, q_idx, kv_idx):
+        return (
+            _v[b, q_idx] & _v[b, kv_idx] & ((_pos[b, q_idx] - _pos[b, kv_idx]).abs() <= _rad)
         ) | ((~_v[b, q_idx]) & (q_idx == kv_idx))
 
     return _mod
@@ -168,6 +181,172 @@ if _HAS_TORCH:
                 self.head = LMHeadLogprobReadout()
             else:
                 raise ValueError(f"Unknown head_type: {decision_config.head_type}")
+
+            self.mlm_head: UltrabertMLMPredictionHead | None = None
+            self.noul_mask_readout: NoulMaskVerbalizerReadout | None = None
+            if decision_config.noul_mask_verbalizer:
+                pred_dim = int(
+                    decision_config.mlm_prediction_head_size
+                    or getattr(hf_cfg, "prediction_head_size", None)
+                    or hidden_size
+                )
+                decision_config.mlm_prediction_head_size = pred_dim
+                self.mlm_head = UltrabertMLMPredictionHead(
+                    hidden_size=hidden_size,
+                    prediction_head_size=pred_dim,
+                )
+                if decision_config.mlm_uses_untied_cls:
+                    self.mlm_head.uses_untied_cls = True
+                self.noul_mask_readout = NoulMaskVerbalizerReadout(
+                    decision_config.noul_true_token_ids,
+                    decision_config.noul_false_token_ids,
+                    hidden_size=hidden_size,
+                )
+
+        @staticmethod
+        def _normalize_cls_source(model_id_or_path: str | Path | None) -> str | None:
+            raw = str(model_id_or_path or "").strip()
+            if not raw:
+                return None
+            p = Path(raw)
+            if p.exists():
+                return str(p.resolve())
+            return raw
+
+        def _requires_untied_mlm_cls(self) -> bool:
+            hf_cfg = getattr(self.backbone, "config", None)
+            if bool(self.decision_config.mlm_uses_untied_cls):
+                return True
+            if self.mlm_head is not None and bool(self.mlm_head.uses_untied_cls):
+                return True
+            if self.noul_mask_readout is not None and bool(self.noul_mask_readout.has_cls_weights.item()):
+                return True
+            if getattr(hf_cfg, "tie_word_embeddings", None) is False:
+                return True
+            return False
+
+        def _restore_mlm_cls_weight(
+            self,
+            candidate_sources: Sequence[str | Path | None],
+            *,
+            device: torch.device | None = None,
+        ) -> bool:
+            if self.mlm_head is None:
+                return False
+            if self.mlm_head.cls_weight is not None:
+                return True
+            seen: set[str] = set()
+            for cand in candidate_sources:
+                raw = str(cand or "").strip()
+                if not raw or raw in seen:
+                    continue
+                seen.add(raw)
+                cls_w = load_pretrained_ultrabert_cls_weight(raw, self.mlm_head.hidden_size)
+                if cls_w is not None:
+                    self.mlm_head.cls_weight = cls_w
+                    if device is not None:
+                        self.mlm_head.cls_weight = self.mlm_head.cls_weight.to(device=device)
+                    self.decision_config.mlm_cls_source = self._normalize_cls_source(raw)
+                    self.decision_config.mlm_uses_untied_cls = True
+                    return True
+            return False
+
+        def attach_mlm_head(
+            self,
+            model_id_or_path: str | Path | None = None,
+            *,
+            keep_full_cls_weight: bool = True,
+            require_cls_weight: bool = False,
+        ) -> bool:
+            """
+            Attaches an UltraBERT-compatible MLM prediction head and loads weights from a pretrained
+            backbone or saved checkpoint. When `keep_full_cls_weight=False` (verify-readout-only mode),
+            extracts the compact verbalizer rows and releases the full `[V, H]` vocabulary matrix.
+            """
+            hf_cfg = getattr(self.backbone, "config", None)
+            hidden_size = int(getattr(hf_cfg, "hidden_size", 768))
+            pred_dim = int(
+                self.decision_config.mlm_prediction_head_size
+                or getattr(hf_cfg, "prediction_head_size", None)
+                or hidden_size
+            )
+            if self.mlm_head is None:
+                dev = next(self.backbone.parameters()).device
+                self.mlm_head = UltrabertMLMPredictionHead(
+                    hidden_size=hidden_size,
+                    prediction_head_size=pred_dim,
+                ).to(device=dev, dtype=torch.float32)
+                if self.decision_config.mlm_uses_untied_cls:
+                    self.mlm_head.uses_untied_cls = True
+
+            src = model_id_or_path if model_id_or_path is not None else self.decision_config.backbone_id
+            src_path = Path(str(src)) if src is not None else None
+            loaded = False
+            extra_cls_sources: list[str | Path | None] = [src]
+
+            if src_path is not None and src_path.is_dir():
+                dc_file = src_path / "decision_config.json"
+                if dc_file.is_file():
+                    try:
+                        src_dc = json.loads(dc_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        src_dc = {}
+                    if src_dc.get("mlm_cls_source"):
+                        extra_cls_sources.append(str(src_dc["mlm_cls_source"]))
+                        if not self.decision_config.mlm_cls_source:
+                            self.decision_config.mlm_cls_source = str(src_dc["mlm_cls_source"])
+                    if src_dc.get("mlm_uses_untied_cls"):
+                        self.decision_config.mlm_uses_untied_cls = True
+                        self.mlm_head.uses_untied_cls = True
+                noul_mlm_path = src_path / "noul_mlm_head.safetensors"
+                if noul_mlm_path.is_file():
+                    from safetensors.torch import load_file
+
+                    nm_sd = load_file(str(noul_mlm_path))
+                    mlm_sub = {k[len("mlm_head.") :]: v.float() for k, v in nm_sd.items() if k.startswith("mlm_head.")}
+                    read_sub = {
+                        k[len("noul_mask_readout.") :]: v
+                        for k, v in nm_sd.items()
+                        if k.startswith("noul_mask_readout.")
+                    }
+                    if mlm_sub:
+                        self.mlm_head.load_state_dict(mlm_sub, strict=True)
+                        loaded = True
+                    if read_sub and self.noul_mask_readout is not None:
+                        self.noul_mask_readout.load_state_dict(read_sub, strict=False)
+                        if bool(self.noul_mask_readout.has_cls_weights.item()):
+                            self.decision_config.mlm_uses_untied_cls = True
+                            self.mlm_head.uses_untied_cls = True
+
+            if not loaded:
+                loaded = load_pretrained_ultrabert_mlm_weights(src, self.mlm_head, load_cls_weight=True)
+                if loaded and self.mlm_head.cls_weight is not None:
+                    self.decision_config.mlm_cls_source = self._normalize_cls_source(src)
+                    self.decision_config.mlm_uses_untied_cls = True
+
+            extra_cls_sources.extend([self.decision_config.mlm_cls_source, self.decision_config.backbone_id])
+            need_cls_now = keep_full_cls_weight or (
+                self.noul_mask_readout is not None and not bool(self.noul_mask_readout.has_cls_weights.item())
+            )
+            if need_cls_now and self.mlm_head.cls_weight is None:
+                self._restore_mlm_cls_weight(extra_cls_sources, device=self.mlm_head.linear1.weight.device)
+
+            if (
+                self.noul_mask_readout is not None
+                and self.mlm_head.cls_weight is not None
+                and not bool(self.noul_mask_readout.has_cls_weights.item())
+            ):
+                self.noul_mask_readout.set_cls_weights(self.mlm_head.cls_weight)
+
+            if not keep_full_cls_weight:
+                self.mlm_head.cls_weight = None
+
+            if require_cls_weight and self._requires_untied_mlm_cls() and self.mlm_head.cls_weight is None:
+                raise RuntimeError(
+                    "Auxiliary state MLM requires the untied pretrained cls.weight projection, "
+                    f"which could not be restored from {extra_cls_sources!r}."
+                )
+            return loaded
 
         @classmethod
         def from_hf_pretrained(
@@ -247,7 +426,9 @@ if _HAS_TORCH:
                 hf_kwargs.setdefault("torch_dtype", torch.float32)
             # Use FlashAttention-2 (or FlexAttention) for flat sequential UltraBERT when available; keep 4D SDPA for tree isolation
             if spec.model_type == "ultrabert":
-                if decision_config.sequence == "sequential" and _has_flash_attn():
+                if decision_config.sequence == "shared_flat":
+                    default_impl = "flex_attention" if _has_flex_attn() else "sdpa"
+                elif decision_config.sequence == "sequential" and _has_flash_attn():
                     default_impl = "flash_attention_2"
                 elif decision_config.sequence == "sequential" and _has_flex_attn():
                     default_impl = "flex_attention"
@@ -266,6 +447,11 @@ if _HAS_TORCH:
                     "attn_implementation",
                     "flash_attention_2" if _has_flash_attn() else "sdpa",
                 )
+            elif spec.model_type == "qwen3_bidirectional":
+                hf_cfg.use_cache = False
+                hf_kwargs.setdefault("attn_implementation", "sdpa")
+            elif spec.attention_backend == "sdpa_4d":
+                hf_kwargs.setdefault("attn_implementation", "sdpa")
 
             backbone = AutoModel.from_pretrained(
                 model_id_or_path, config=hf_cfg, trust_remote_code=trust_remote_code, **hf_kwargs
@@ -296,12 +482,38 @@ if _HAS_TORCH:
                     model.head.load_state_dict(jh_sd, strict=True)
                     if model.aux_head is not None:
                         model.aux_head.load_state_dict({k: v.clone() for k, v in jh_sd.items()}, strict=True)
+
+            if model.decision_config.noul_mask_verbalizer and model.mlm_head is not None and model.noul_mask_readout is not None:
+                noul_mlm_path = path / "noul_mlm_head.safetensors"
+                if noul_mlm_path.exists():
+                    from safetensors.torch import load_file
+
+                    nm_sd = load_file(str(noul_mlm_path))
+                    mlm_sub = {k[len("mlm_head.") :]: v.float() for k, v in nm_sd.items() if k.startswith("mlm_head.")}
+                    read_sub = {
+                        k[len("noul_mask_readout.") :]: v
+                        for k, v in nm_sd.items()
+                        if k.startswith("noul_mask_readout.")
+                    }
+                    if mlm_sub:
+                        model.mlm_head.load_state_dict(mlm_sub, strict=True)
+                    if read_sub:
+                        model.noul_mask_readout.load_state_dict(read_sub, strict=False)
+                        if bool(model.noul_mask_readout.has_cls_weights.item()):
+                            model.mlm_head.uses_untied_cls = True
+                            model.decision_config.mlm_uses_untied_cls = True
+                else:
+                    if load_pretrained_ultrabert_mlm_weights(model_id_or_path, model.mlm_head):
+                        if model.mlm_head.cls_weight is not None:
+                            model.noul_mask_readout.set_cls_weights(model.mlm_head.cls_weight)
+                            model.decision_config.mlm_cls_source = model._normalize_cls_source(model_id_or_path)
+                            model.decision_config.mlm_uses_untied_cls = True
             return model
 
         def enable_gradient_checkpointing(self, enabled: bool = True) -> None:
             """Enables or disables activation checkpointing across backbone layers during training."""
             self.gradient_checkpointing = bool(enabled)
-            if getattr(getattr(self.backbone, "config", None), "model_type", "") == "klm":
+            if getattr(getattr(self.backbone, "config", None), "model_type", "") != "ultrabert":
                 if self.gradient_checkpointing and hasattr(self.backbone, "gradient_checkpointing_enable"):
                     self.backbone.gradient_checkpointing_enable(
                         gradient_checkpointing_kwargs={"use_reentrant": False}
@@ -368,8 +580,29 @@ if _HAS_TORCH:
                     "per_type_scalar_mix": bool(self.head.per_type_scalar_mix),
                 }
                 (out / "joint_head_config.json").write_text(json.dumps(jh_cfg, indent=2), encoding="utf-8")
+            if (
+                self.decision_config.noul_mask_verbalizer
+                and self.mlm_head is not None
+                and self.noul_mask_readout is not None
+            ):
+                from safetensors.torch import save_file
+
+                nm_sd: dict[str, torch.Tensor] = {}
+                for k, v in self.mlm_head.state_dict().items():
+                    nm_sd[f"mlm_head.{k}"] = v.detach().cpu().to(torch.float32).contiguous()
+                for k, v in self.noul_mask_readout.state_dict().items():
+                    nm_sd[f"noul_mask_readout.{k}"] = (
+                        v.detach().cpu().to(torch.float32).contiguous()
+                        if v.is_floating_point()
+                        else v.detach().cpu().contiguous()
+                    )
+                save_file(nm_sd, str(out / "noul_mlm_head.safetensors"))
             saved_cfg = self.decision_config.to_dict()
             saved_cfg["aux_gold_head"] = False
+            uses_untied = bool(self._requires_untied_mlm_cls())
+            self.decision_config.mlm_uses_untied_cls = uses_untied
+            saved_cfg["mlm_uses_untied_cls"] = uses_untied
+            saved_cfg["mlm_cls_source"] = self.decision_config.mlm_cls_source
             (out / "decision_config.json").write_text(
                 json.dumps(saved_cfg, indent=2), encoding="utf-8"
             )
@@ -408,28 +641,40 @@ if _HAS_TORCH:
             )
             is_native_klm = getattr(b_cfg, "model_type", "") == "klm"
             attn_impl_name = str(getattr(b_cfg, "_attn_implementation", ""))
+            use_logical_local = self.decision_config.sequence == "shared_flat"
             use_fa2_flat = (
                 is_native_ultrabert
                 and flat_attention_mask is not None
                 and attn_impl_name == "flash_attention_2"
+                and not use_logical_local
             )
             use_flex_flat = (
                 is_native_ultrabert
                 and flat_attention_mask is not None
                 and attn_impl_name == "flex_attention"
             )
+            use_generic_2d_flat = (
+                (not is_native_ultrabert)
+                and (not is_native_klm)
+                and (global_bool_mask is None)
+                and (flat_attention_mask is not None)
+                and (not use_logical_local)
+            )
 
             g_safe: torch.Tensor | None = None
             l_safe: torch.Tensor | None = None
-            if not use_fa2_flat and not use_flex_flat and not is_native_klm:
+            if not use_fa2_flat and not use_flex_flat and not is_native_klm and not use_generic_2d_flat:
                 if global_bool_mask is None:
                     assert flat_attention_mask is not None, "Expected either global_bool_mask or flat_attention_mask"
                     valid = flat_attention_mask.bool()
                     global_bool_mask = valid.unsqueeze(2) & valid.unsqueeze(1)
                     if local_bool_mask is None and self.backbone_spec.local_window_radius is not None:
                         r = int(self.backbone_spec.local_window_radius)
-                        idx = torch.arange(L, device=device)
-                        local_bool_mask = global_bool_mask & ((idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= r).unsqueeze(0)
+                        if use_logical_local:
+                            local_bool_mask = global_bool_mask & ((pos_ids.unsqueeze(2) - pos_ids.unsqueeze(1)).abs() <= r)
+                        else:
+                            idx = torch.arange(L, device=device)
+                            local_bool_mask = global_bool_mask & ((idx.unsqueeze(1) - idx.unsqueeze(0)).abs() <= r).unsqueeze(0)
                 # Guarantee every PAD row has at least a self-loop so SDPA softmax never sees all -inf
                 eye = torch.eye(L, dtype=torch.bool, device=device).unsqueeze(0)
                 g_safe = global_bool_mask | ((~global_bool_mask.any(dim=-1, keepdim=True)) & eye)
@@ -447,18 +692,31 @@ if _HAS_TORCH:
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=autocast_enabled):
                     if use_fa2_flat or use_flex_flat:
                         hidden_states = self.backbone.embed_tokens(input_ids)
-                        windows = list(getattr(b_cfg, "attention_windows", []))
-                        rope_thetas = list(getattr(b_cfg, "rope_theta", []))
-                        pos_embs = {}
-                        for base in set(rope_thetas):
-                            key = str(base).replace(".", "_")
-                            if key not in self.backbone.rotary_emb:
-                                key = str(float(base)).replace(".", "_")
-                            cos, sin = self.backbone.rotary_emb[key](hidden_states, pos_ids)
-                            if autocast_enabled:
-                                cos = cos.to(torch.bfloat16)
-                                sin = sin.to(torch.bfloat16)
-                            pos_embs[base] = (cos, sin)
+                        is_moduledict_rope = isinstance(self.backbone.rotary_emb, nn.ModuleDict)
+                        if is_moduledict_rope:
+                            windows = list(getattr(b_cfg, "attention_windows", []))
+                            rope_thetas = list(getattr(b_cfg, "rope_theta", []))
+                            pos_embs = {}
+                            for base in set(rope_thetas):
+                                key = str(base).replace(".", "_")
+                                if key not in self.backbone.rotary_emb:
+                                    key = str(float(base)).replace(".", "_")
+                                cos, sin = self.backbone.rotary_emb[key](hidden_states, pos_ids)
+                                if autocast_enabled:
+                                    cos = cos.to(torch.bfloat16)
+                                    sin = sin.to(torch.bfloat16)
+                                pos_embs[base] = (cos, sin)
+                        else:
+                            layer_types = list(getattr(b_cfg, "layer_types", []))
+                            sliding_w = int(getattr(b_cfg, "sliding_window", 128) or 128)
+                            windows = [sliding_w if lt == "sliding_attention" else None for lt in layer_types]
+                            pos_embs_lt = {}
+                            for lt in set(layer_types):
+                                cos, sin = self.backbone.rotary_emb(hidden_states, pos_ids, lt)
+                                if autocast_enabled:
+                                    cos = cos.to(torch.bfloat16)
+                                    sin = sin.to(torch.bfloat16)
+                                pos_embs_lt[lt] = (cos, sin)
 
                         flex_masks: dict[int | None, Any] = {}
                         if use_flex_flat:
@@ -480,8 +738,13 @@ if _HAS_TORCH:
                                         device=device,
                                     )
                                 else:
+                                    mask_mod_fn = (
+                                        _make_flex_logical_local_mod(valid, pos_ids, int(w))
+                                        if use_logical_local
+                                        else _make_flex_local_mod(valid, int(w))
+                                    )
                                     flex_masks[w] = create_block_mask(
-                                        _make_flex_local_mod(valid, int(w)),
+                                        mask_mod_fn,
                                         B=B,
                                         H=None,
                                         Q_LEN=L,
@@ -497,9 +760,12 @@ if _HAS_TORCH:
                                 "attention_mask": flex_masks[win] if use_flex_flat else flat_attention_mask,
                                 "position_ids": pos_ids,
                             }
-                            if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
-                                layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
-                            if win is not None:
+                            if is_moduledict_rope:
+                                if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
+                                    layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
+                            elif i < len(layer_types):
+                                layer_kwargs["position_embeddings"] = pos_embs_lt[layer_types[i]]
+                            if is_moduledict_rope and win is not None:
                                 layer_kwargs["sliding_window"] = (int(win) + 1) if use_fa2_flat else win
                             if self.training and self.gradient_checkpointing and not backbone_frozen:
                                 from torch.utils.checkpoint import checkpoint as _ckpt
@@ -531,18 +797,27 @@ if _HAS_TORCH:
                         g_add = torch.where(g_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
                         l_add = torch.where(l_safe, 0.0, min_val).to(hidden_states.dtype).unsqueeze(1)
                         mask_by_win = {None: g_add}
-                        windows = list(getattr(b_cfg, "attention_windows", []))
+                        is_moduledict_rope = isinstance(self.backbone.rotary_emb, nn.ModuleDict)
+                        if is_moduledict_rope:
+                            windows = list(getattr(b_cfg, "attention_windows", []))
+                            rope_thetas = list(getattr(b_cfg, "rope_theta", []))
+                            pos_embs = {}
+                            for base in set(rope_thetas):
+                                key = str(base).replace(".", "_")
+                                if key not in self.backbone.rotary_emb:
+                                    key = str(float(base)).replace(".", "_")
+                                pos_embs[base] = self.backbone.rotary_emb[key](hidden_states, pos_ids)
+                        else:
+                            layer_types = list(getattr(b_cfg, "layer_types", []))
+                            sliding_w = int(getattr(b_cfg, "sliding_window", 128) or 128)
+                            windows = [sliding_w if lt == "sliding_attention" else None for lt in layer_types]
+                            pos_embs_lt = {
+                                lt: self.backbone.rotary_emb(hidden_states, pos_ids, lt)
+                                for lt in set(layer_types)
+                            }
                         for w in set(windows):
                             if w is not None:
                                 mask_by_win[w] = l_add
-
-                        rope_thetas = list(getattr(b_cfg, "rope_theta", []))
-                        pos_embs = {}
-                        for base in set(rope_thetas):
-                            key = str(base).replace(".", "_")
-                            if key not in self.backbone.rotary_emb:
-                                key = str(float(base)).replace(".", "_")
-                            pos_embs[base] = self.backbone.rotary_emb[key](hidden_states, pos_ids)
 
                         selected_hidden = {}
                         n_layers = int(getattr(b_cfg, "num_hidden_layers", len(self.backbone.layers)))
@@ -553,9 +828,12 @@ if _HAS_TORCH:
                                 "attention_mask": layer_mask,
                                 "position_ids": pos_ids,
                             }
-                            if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
-                                layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
-                            if win is not None:
+                            if is_moduledict_rope:
+                                if i < len(rope_thetas) and rope_thetas[i] in pos_embs:
+                                    layer_kwargs["position_embeddings"] = pos_embs[rope_thetas[i]]
+                            elif i < len(layer_types):
+                                layer_kwargs["position_embeddings"] = pos_embs_lt[layer_types[i]]
+                            if is_moduledict_rope and win is not None:
                                 layer_kwargs["sliding_window"] = win
                             if self.training and self.gradient_checkpointing and not backbone_frozen:
                                 from torch.utils.checkpoint import checkpoint as _ckpt
@@ -596,20 +874,37 @@ if _HAS_TORCH:
                         raw_hidden_last = hs.detach() if backbone_frozen else hs
                     else:
                         # Generic HF AutoModel fallback
-                        assert g_safe is not None
+                        if use_generic_2d_flat:
+                            assert flat_attention_mask is not None
+                            generic_mask: torch.Tensor = flat_attention_mask.long()
+                        else:
+                            assert g_safe is not None
+                            if attn_impl_name == "eager":
+                                generic_mask = torch.where(
+                                    g_safe, 0.0, torch.finfo(torch.float32).min
+                                ).unsqueeze(1)
+                            else:
+                                generic_mask = g_safe.unsqueeze(1)
+                        is_qwen3_bidir = self.backbone_spec.model_type == "qwen3_bidirectional"
+                        extra_kw: dict[str, Any] = {"use_cache": False} if is_qwen3_bidir else {}
                         outputs = self.backbone(
                             input_ids=input_ids,
                             position_ids=pos_ids,
-                            attention_mask=g_safe.unsqueeze(1),
-                            output_hidden_states=need_all_layers,
+                            attention_mask=generic_mask,
+                            output_hidden_states=(need_all_layers or is_qwen3_bidir),
                             return_dict=True,
+                            **extra_kw,
                         )
                         if need_all_layers and outputs.hidden_states is not None:
                             raw_hidden_map = tuple(
                                 h.detach() if backbone_frozen else h for h in outputs.hidden_states
                             )
                         else:
-                            hs = outputs.last_hidden_state
+                            hs = (
+                                outputs.hidden_states[-1]
+                                if (is_qwen3_bidir and outputs.hidden_states is not None)
+                                else outputs.last_hidden_state
+                            )
                             raw_hidden_last = hs.detach() if backbone_frozen else hs
 
             if return_raw_map:
@@ -627,13 +922,90 @@ if _HAS_TORCH:
             *,
             use_bf16_autocast: bool = True,
             span_pool_mode: str = "auto",
-        ) -> torch.Tensor:
+            return_mlm_loss: bool = False,
+        ) -> torch.Tensor | tuple[Any, torch.Tensor]:
             """Standard nn.Module forward entry point (required for DistributedDataParallel)."""
-            return self.forward_tree_batch(
+            out = self.forward_tree_batch(
                 batch,
                 use_bf16_autocast=use_bf16_autocast,
                 span_pool_mode=span_pool_mode,
             )
+            if return_mlm_loss:
+                mlm_loss = self.compute_state_mlm_loss(
+                    batch["mlm_input_ids"],
+                    batch["mlm_attention_mask"],
+                    batch["mlm_labels"],
+                    use_bf16_autocast=use_bf16_autocast,
+                )
+                return out, mlm_loss
+            return out
+
+        def compute_state_mlm_loss(
+            self,
+            mlm_input_ids: torch.Tensor,       # [B, L_s] long
+            mlm_attention_mask: torch.Tensor,  # [B, L_s] long
+            mlm_labels: torch.Tensor,          # [B, L_s] long (-100 = ignored)
+            *,
+            use_bf16_autocast: bool = True,
+        ) -> torch.Tensor:
+            """
+            Training-only state MLM auxiliary loss using UltraBERT's pretrained
+            `head.linear1/linear2` + untied `cls.weight` (or tied `embed_tokens.weight`
+            strictly for tied-embedding backbones). Never silently falls back to input
+            embeddings when an untied `cls.weight` projection is required but unavailable.
+            """
+            assert self.mlm_head is not None, "mlm_head must be attached to compute state MLM loss"
+            device = mlm_input_ids.device
+            if self.mlm_head.cls_weight is None and self._requires_untied_mlm_cls():
+                restored = self._restore_mlm_cls_weight(
+                    [self.decision_config.mlm_cls_source, self.decision_config.backbone_id],
+                    device=device,
+                )
+                if not restored or self.mlm_head.cls_weight is None:
+                    raise RuntimeError(
+                        "Auxiliary state MLM requires the untied pretrained cls.weight projection, "
+                        "which is omitted from saved checkpoints and could not be restored from "
+                        f"mlm_cls_source={self.decision_config.mlm_cls_source!r} or "
+                        f"backbone_id={self.decision_config.backbone_id!r}. "
+                        "Call attach_mlm_head(<pretrained_source>) with the original pretrained "
+                        "backbone before resuming auxiliary MLM training."
+                    )
+            seq_len = int(mlm_input_ids.size(1))
+            pos_ids = torch.arange(seq_len, dtype=torch.long, device=device).unsqueeze(0).expand(mlm_input_ids.size(0), -1)
+            raw_map, raw_last = self._forward_backbone_tree(
+                mlm_input_ids,
+                pos_ids,
+                flat_attention_mask=mlm_attention_mask,
+                use_bf16_autocast=use_bf16_autocast,
+                return_raw_map=True,
+            )
+            last_h = self._extract_last_hidden(raw_map, raw_last)  # [B, L_s, H]
+            mask_bool = mlm_labels != -100
+            if not bool(mask_bool.any().item()):
+                dummy = self.mlm_head(last_h[:, :1, :].float())
+                return dummy.sum() * 0.0
+            masked_h = last_h[mask_bool].float()                   # [N_m, H]
+            masked_y = mlm_labels[mask_bool].long()                # [N_m]
+            pred_h = self.mlm_head(masked_h)                       # [N_m, H]
+            proj_w = (
+                self.mlm_head.cls_weight.detach().to(device=pred_h.device, dtype=torch.float32)
+                if self.mlm_head.cls_weight is not None
+                else self.backbone.get_input_embeddings().weight.detach().to(device=pred_h.device, dtype=torch.float32)
+            )
+            vocab_logits = F.linear(pred_h, proj_w)                # [N_m, V]
+            return F.cross_entropy(vocab_logits, masked_y, reduction="mean")
+
+        def _extract_last_hidden(
+            self,
+            raw_hidden_map: dict[int, torch.Tensor] | tuple[torch.Tensor, ...] | None,
+            raw_hidden_last: torch.Tensor | None,
+        ) -> torch.Tensor:
+            if raw_hidden_last is not None:
+                return raw_hidden_last
+            assert raw_hidden_map is not None
+            if isinstance(raw_hidden_map, dict):
+                return raw_hidden_map[max(raw_hidden_map.keys())]
+            return raw_hidden_map[-1]
 
         def _mix_hidden_for_head(
             self,
@@ -773,8 +1145,13 @@ if _HAS_TORCH:
             (or `(logits, aux_logits)` when training with `aux_head`).
             """
             want_aux = self.training and self.aux_head is not None
+            want_noul_mask = (
+                self.noul_mask_readout is not None
+                and self.mlm_head is not None
+                and "noul_mask_pos" in batch
+            )
             per_type = bool(getattr(getattr(self.head, "scalar_mix", None), "per_type", False))
-            if want_aux or per_type:
+            if want_aux or per_type or want_noul_mask:
                 raw_hidden_map, raw_hidden_last = self._forward_backbone_tree(
                     batch["input_ids"],
                     batch["pos_ids"],
@@ -790,6 +1167,27 @@ if _HAS_TORCH:
                 logits = self._score_with_head(
                     self.head, hidden, h_q, q_seq, batch, span_pool_mode=span_pool_mode
                 )
+                if want_noul_mask:
+                    assert self.noul_mask_readout is not None and self.mlm_head is not None
+                    last_h = self._extract_last_hidden(raw_hidden_map, raw_hidden_last)
+                    q_seq_res = (
+                        batch["q_seq_index"].long()
+                        if "q_seq_index" in batch
+                        else torch.arange(logits.size(0), device=logits.device, dtype=torch.long)
+                    )
+                    mask_pos = batch["noul_mask_pos"].long()
+                    noul_true_idx = batch["noul_true_idx"].long()
+                    h_mask = last_h[q_seq_res, mask_pos.clamp(0, last_h.size(1) - 1)]
+                    active_mask = (batch["q_types"].long() == TYPE_NOUL) & (mask_pos >= 0)
+                    residual = self.noul_mask_readout.compute_residual(
+                        self.mlm_head,
+                        self.backbone.get_input_embeddings().weight,
+                        h_mask,
+                        active_mask,
+                        noul_true_idx,
+                        logits.size(-1),
+                    )
+                    logits = (logits + residual).masked_fill(~batch["opt_valid"].bool(), -1e4)
                 if want_aux:
                     assert self.aux_head is not None
                     aux_hidden, aux_h_q, aux_q_seq = self._mix_hidden_for_head(

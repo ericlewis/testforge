@@ -1,0 +1,68 @@
+\section{Architecture and Permutation Equivariance}
+\label{sec:architecture}
+
+\subsection{Typed Decision Formulation and Policy Boundary}
+Herb casts every decision request as a triple $(S, q, \mathcal{C}_q)$, where $S$ is a serialized structured or unstructured application state, $q$ carries question type $\tau \in \{\texttt{choice}, \texttt{noul}, \texttt{score}\}$, and $\mathcal{C}_q = (o_1, \dots, o_K)$ is a tuple of $K \ge 2$ explicit candidates:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{\texttt{choice}}: unordered selection over $K$ named candidates;
+  \item \textbf{\texttt{noul}}: binary presence, validity, or entailment adjudication over a canonical two-way menu;
+  \item \textbf{\texttt{score}}: ordered scalar evaluation over $K$ contiguous rating levels, producing both level probabilities and an expected scalar score.
+\end{itemize}
+Requests are serialized via the compact \texttt{lean\_start} layout,
+\[
+  [\text{CLS}] \; S \; [\text{SEP}] \; Q \; [\text{SEP}] \; o_1 \; [\text{SEP}] \; \dots \; [\text{SEP}] \; o_K \; [\text{EOS}],
+\]
+supporting training contexts up to $16{,}384$ tokens and inference positions up to $32{,}768$. When multiple questions query a shared state $S$, their question and option spans can share one encoded state prefix.
+
+\input{figures/fig_architecture}
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.96\linewidth}{\small\raggedright
+\textbf{Worked Typed-Decision Example (Bounded-Rationality Dispatch)}\par\smallskip
+\textbf{State ($S$):} \texttt{user\_tier=enterprise; balance=48200c; action="refund"; amount=65000c; prior\_refunds\_30d=2; ticket="Duplicate charge after timeout; reverse extra \$650."}\par\smallskip
+\textbf{Question ($q$, $\tau{=}\texttt{choice}$):} \emph{Select policy-compliant next action.}\quad
+\textbf{Menu ($\mathcal{C}_q$, $K{=}4$):} \texttt{o1: approve\_full}, \texttt{o2: deny\_over\_limit}, \texttt{o3: escalate\_billing}, \texttt{o4: request\_receipt}.\par\smallskip
+\textbf{Herb-150M Neural Output ($\approx 2.8$\,ms):} Calibrated posterior $\hat{p} = (0.14,\; 0.21,\; \mathbf{0.58},\; 0.07)$.\par\smallskip
+\textbf{Deterministic Application Policy ($0$\,ms):} A regex guard confirms amount $>50{,}000$\,c and disables \texttt{o1}. Evaluating Bayes risk $R(a)=\sum_y \hat{p}_y C(a,y)$ under $C(\text{auto-approve},\text{ineligible})=100$ vs.\ $C(\text{escalate},\text{any})=4$ yields $R(\texttt{o2})=31.6$ and $R(\texttt{o3})=\mathbf{4.0}$, dispatching \texttt{escalate\_billing} deterministically.
+}}
+\label{fig:worked_example}
+\end{figure}
+
+\subsection{Backbone and Hybrid Set-Attention Readout}
+Herb-150M uses \texttt{dmis-lab/UltraBERT-150M} \citep{dmis2026ultrabert}, a 24-layer bidirectional Transformer \citep{vaswani2017attention,warner2024modernbert} ($d=768$) with alternating global and local sliding-window attention and rotary position embeddings (RoPE) \citep{su2024roformer}. Let $H^{(\ell)} \in \mathbb{R}^{L \times d}$ denote layer-$\ell$ activations. Our FP32 \texttt{Hybrid\allowbreak{}Set\allowbreak{}AttentionHead} first computes a typed \texttt{Layer\allowbreak{}ScalarMix} \citep{peters2018deep} over strided layers $\mathcal{I}$ (\texttt{scalar\_mix\_stride=2}):
+\begin{equation}
+  \tilde{H}_{\tau} = \gamma_{\tau} \sum_{\ell \in \mathcal{I}} \mathrm{softmax}(\alpha_{\tau})_{\ell}\, \mathrm{RMSNorm}\!\left(H^{(\ell)}\right),
+\end{equation}
+where $\alpha_{\tau} \in \mathbb{R}^{|\mathcal{I}|}$ and $\gamma_{\tau} > 0$ are exempted from weight decay and normalized via RMSNorm \citep{zhang2019rmsnorm}.
+
+An FP32 \texttt{AttentiveSpanPool} compresses token spans into question vector $h_q$ and option vectors $\{h_{o_k}\}_{k=1}^K$ projected to head width $W=384$ ($q=W_q h_q$, $u_k=W_o h_{o_k}$). Strictly for $\tau = \texttt{score}$, normalized ordinal coordinates $(\frac{k-1}{K-1}, \frac{1}{K})$ pass through a 2-layer GELU MLP scaled by $g_{\mathrm{rank}}$ and add to $u_k$, intentionally breaking symmetry on ordinal ladders while preserving symmetry on \texttt{choice} and \texttt{noul}. Options then interact through a 1-layer Set Attention Block ($\mathrm{SAB}$, 6 heads, $\mathrm{ffn\_dim}=768$, zero positional bias) \citep{lee2019set}:
+\begin{equation}
+  (\tilde{u}_1, \dots, \tilde{u}_K) = \mathrm{SAB}(u_1, \dots, u_K; \text{mask}).
+\end{equation}
+Finally, logits $z_k$ combine cardinality-scaled cosine similarity with a linear RMSNorm projection:
+\begin{equation}
+  z_k = \exp\!\Big(\mathrm{clip}\big(s_{\tau} + c_{\tau} \log(K/2),\, 0,\, \ln 100\big)\Big)
+        \frac{\langle q, \tilde{u}_k \rangle}{\|q\|_2 \|\tilde{u}_k\|_2}
+        + \beta_{\tau}\, w_{\mathrm{lin}}^{\top} \mathrm{RMSNorm}(\tilde{u}_k),
+  \label{eq:hybrid_readout}
+\end{equation}
+with learned per-type scalars $s_{\tau}, c_{\tau}, \beta_{\tau}$. At just $1.8$\,M parameters ($7.1$\,MiB), this head handles $K=2$ binary judgments up to $K>150$ tool menus identically.
+
+\subsection{Attention Topology and Single-Pass Permutation Equivariance}
+\label{sec:equivariance}
+While \texttt{HybridSetAttentionHead} is permutation-equivariant with respect to $\{h_{o_k}\}_{k=1}^K$, the encoder attention topology controls whether $\{h_{o_k}\}$ varies under candidate permutations $\pi \in \mathfrak{S}_K$:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Prefix-Tree Isolation (\texttt{tree}):} Assigning sibling spans shared logical positions \texttt{logical\_pos} and masking cross-option attention enforces exact $0.0\%$ flip rate and state-prefix caching, but blocks 24 layers of cross-option contrast inside the encoder and requires 4D/FlexAttention masks.
+  \item \textbf{Bidirectional Cross-Option (\texttt{flat}) + Multi-Order Averaging:} Enabling full bidirectional self-attention via FlashAttention-2 \citep{dao2024flashattention2} unlocks deep option comparison at $>500$k\,tok/s throughput, paired with training-time order randomization (\texttt{--permute-choice-options}). Averaging logits across $4$ random orders at test time (\texttt{--orders 4}, or margin-gated \texttt{--margin m} when $\mathrm{top}_1 - \mathrm{top}_2 < m$) consistently adds $+0.14$ to $+0.23$ DI.
+  \item \textbf{Shared-RoPE Bidirectional (\texttt{flat\_shared\_rope}):} Below we isolate the exact source of order variance inside \texttt{flat} and characterize a single-pass architecture retaining full cross-option self-attention.
+\end{itemize}
+
+\begin{proposition}[Exact Single-Pass Permutation Equivariance of Shared-RoPE \texttt{flat}]
+\label{prop:shared_rope}
+Let an input sequence $X(\pi) = (S, Q, o_{\pi(1)}, \dots, o_{\pi(K)})$ share identical per-span relative coordinates $\mathrm{lpos}(t) = \mathrm{offset}(S,Q) + r_t$ across every option token $t \in \mathrm{span}(o_k)$ (where $r_t$ is the token offset within $o_k$), and let every encoder attention layer compute rotary queries/keys using $\mathrm{position\_ids} = \mathrm{lpos}$ with full bidirectional visibility across $(S, Q, o_1, \dots, o_K)$ and logical sliding windows $|\mathrm{lpos}_i - \mathrm{lpos}_j| \le r$. Then for every $\tau \in \{\texttt{choice}, \texttt{noul}\}$ and every $\pi \in \mathfrak{S}_K$, the output logit vector satisfies $z(X(\pi)) = \pi \cdot z(X(\mathrm{id}))$ identically in a single forward pass.
+\end{proposition}
+\begin{proof}[Proof Sketch]
+Because rotary phase differences $\theta_i - \theta_j$ depend strictly on $\mathrm{lpos}_i - \mathrm{lpos}_j$, every token inside $S \cup Q$ observes identical relative RoPE distance and attention weight mask to corresponding tokens inside candidate $o_k$ regardless of $k$'s physical index in memory, and pairwise cross-option terms between token $a \in o_k$ and token $b \in o_m$ depend solely on $(r_a - r_b)$ rather than which option precedes the other. Since tokenwise MLP, RMSNorm, and pooling over each span commute with permuting disjoint span blocks, the hidden tuple $(h_{o_{\pi(1)}}, \dots, h_{o_{\pi(K)}})$ permutes strictly by $\pi$ while $h_q$ remains invariant. For $\tau \in \{\texttt{choice}, \texttt{noul}\}$, rank embeddings are disabled ($g_{\mathrm{rank}}$ is applied only when $\tau=\texttt{score}$) and the 1-layer Set Attention Block plus Eq.~\eqref{eq:hybrid_readout} omit option positional encodings, preserving exact equivariance $z(X(\pi)) = \pi \cdot z(X(\mathrm{id}))$.
+\end{proof}
+Thus, sequential \texttt{position\_ids} $(0,1,\dots,L-1)$---not cross-option self-attention---cause Wave 36--38 \texttt{flat} checkpoints to gain $+0.14$ to $\HerbWThreeEightOrderGap{}$ DI from \texttt{--orders 4}. Shared-RoPE \texttt{flat} eliminates this gap algebraically via \texttt{flex\_\allowbreak{}attention}, while Wave 39 empirically validates the complementary training-time fix: symmetric permutation-consistency KL regularization compresses the \texttt{o4}\,$-$\,\texttt{o1} order gap from $\HerbWThreeEightOrderGap{}$ down to $\HerbPermKLGapSixHundred{}$ at step 600 (Section~\ref{sec:experiments}).

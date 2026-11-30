@@ -54,6 +54,87 @@ class TestRegistryAndPrefixTree(unittest.TestCase):
         self.assertTrue(generic.is_causal)
         self.assertEqual(generic.native_max_context, 16384)
 
+    def test_nandi_and_minilm_specs(self) -> None:
+        nandi_direct = resolve_backbone_spec("nandi_encoder")
+        self.assertEqual(nandi_direct.family, BackboneFamily.GLOBAL_ROPE_ENCODER)
+        self.assertEqual(nandi_direct.native_max_context, 16384)
+        self.assertEqual(nandi_direct.attention_backend, "sdpa_4d")
+        self.assertEqual(nandi_direct.layer_name_hint, "layers")
+        self.assertEqual(resolve_backbone_spec("nandi").model_type, "nandi_encoder")
+        self.assertEqual(resolve_backbone_spec("embeddingnandi").model_type, "nandi_encoder")
+
+        nandi_cfg = inspect_hf_model_config(
+            {
+                "model_type": "nandi_encoder",
+                "hidden_size": 768,
+                "num_hidden_layers": 28,
+                "max_position_embeddings": 16384,
+            }
+        )
+        self.assertEqual(nandi_cfg.model_type, "nandi_encoder")
+        self.assertEqual(nandi_cfg.native_max_context, 16384)
+        self.assertTrue(nandi_cfg.require_fp32_master_weights)
+
+        minilm_cfg = inspect_hf_model_config(
+            {
+                "model_type": "bert",
+                "hidden_size": 384,
+                "num_hidden_layers": 6,
+                "max_position_embeddings": 512,
+            }
+        )
+        self.assertEqual(minilm_cfg.model_type, "bert")
+        self.assertEqual(minilm_cfg.native_max_context, 512)
+        self.assertEqual(minilm_cfg.position_encoding, "absolute")
+        self.assertEqual(minilm_cfg.attention_backend, "sdpa_4d")
+
+        voyage_cfg = inspect_hf_model_config(
+            {
+                "model_type": "qwen3",
+                "hidden_size": 1024,
+                "num_hidden_layers": 12,
+                "max_position_embeddings": 40960,
+                "use_bidirectional_attention": True,
+                "auto_map": {"AutoModel": "modeling_qwen3_bidirectional.Qwen3BidirectionalModel"},
+            }
+        )
+        self.assertEqual(voyage_cfg.model_type, "qwen3_bidirectional")
+        self.assertFalse(voyage_cfg.is_causal)
+        self.assertEqual(voyage_cfg.native_max_context, 40960)
+        self.assertTrue(voyage_cfg.require_fp32_master_weights)
+
+        null_ctx_cfg = inspect_hf_model_config(
+            {
+                "model_type": "ultrabert",
+                "max_position_embeddings": None,
+                "num_hidden_layers": 24,
+                "hidden_size": 768,
+            }
+        )
+        self.assertEqual(null_ctx_cfg.native_max_context, 32768)
+
+        ub_sw_cfg = inspect_hf_model_config(
+            {
+                "model_type": "ultrabert",
+                "sliding_window": 128,
+                "max_position_embeddings": 32768,
+                "num_hidden_layers": 24,
+                "hidden_size": 768,
+            }
+        )
+        self.assertEqual(ub_sw_cfg.local_window_radius, 128)
+
+        mb_la_cfg = inspect_hf_model_config(
+            {
+                "model_type": "modernbert",
+                "local_attention": 128,
+                "max_position_embeddings": 8192,
+                "num_hidden_layers": 22,
+                "hidden_size": 768,
+            }
+        )
+        self.assertEqual(mb_la_cfg.local_window_radius, 64)
+
     def test_20way_option20_reaches_question_inside_ultrabert_128_local_window(self) -> None:
         # Simulate Financial 20-way row with 360-token option list (>128 tokens past question!)
         state_ids = list(range(10, 90))       # 80 tokens

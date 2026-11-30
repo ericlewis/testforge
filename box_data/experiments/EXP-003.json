@@ -15,7 +15,8 @@
   "cost": {
     "reviewer_hours": 0.2,
     "teacher_calls": 0,
-    "gpu_hours": 2.4
+    "gpu_hours": 2.4,
+    "simulated_rehearsal": true
   },
   "verdict_note": "REJECTED: tied/trailed plain unclamped soft CE after TS; matches Stein equivalence audit.",
   "created_ts": 1795145827.034751

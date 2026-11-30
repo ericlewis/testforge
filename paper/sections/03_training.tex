@@ -1,0 +1,40 @@
+\section{Distillation, Data Hygiene, and Optimization Dynamics}
+\label{sec:training}
+
+\subsection{Clean Knowledge Distillation and Four-Stage Data Hygiene}
+Hard-label cross-entropy over-sharpens decision logits across heterogeneous candidate menus. Herb-150M trains via temperature-scaled Forward KL distillation \citep{hinton2015distilling} regularized by a gold cross-entropy anchor ($\alpha = 0.78$, distillation temperature $\tau_d = 1.6$, \texttt{--aux-gold-weight 0.20}) with $\mathrm{W\text{-}Clip}$ preventing exploding gradients on near-deterministic gold rows ($H(y_{\mathrm{gold}}) \le 10^{-4}$):
+\begin{equation}
+  \mathcal{L} = \alpha\, \tau_d^2\, \mathrm{KL}\!\Big(\mathrm{softmax}(z_T / \tau_d) \,\Big\|\, \mathrm{softmax}(z_S / \tau_d)\Big) + (1-\alpha)\, \mathrm{CE}(y_{\mathrm{gold}}, \mathrm{softmax}(z_S)) + \lambda_{\mathrm{aux}} \mathcal{L}_{\mathrm{aux}} + \mathcal{L}_{\mathrm{perm}}.
+\end{equation}
+In Wave 39, we introduce symmetric permutation-consistency regularization on $30\%$ of \texttt{choice} examples, $\mathcal{L}_{\mathrm{perm}} = \frac{\lambda_{\mathrm{perm}}}{2}[\mathrm{KL}(p_S(x) \,\|\, p_S(\pi(x))) + \mathrm{KL}(p_S(\pi(x)) \,\|\, p_S(x))]$ with $\lambda_{\mathrm{perm}}=0.35$, directly penalizing residual sequential-RoPE option sensitivity during training.
+Across $1.7\times 10^6$ teacher-scored rows spanning four teacher regimes---an in-house 380M encoder teacher (\textbf{Herb-380M}, \HerbThreeEightyDI{} DI), per-workflow gated Qwen3 ensembles, and distributed Spark clusters serving a 31B decision teacher (\textbf{Karpo-31B})---data quality consistently dominates raw dataset scale. Every training pool passes four programmatic hygiene gates:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Strict Teacher--Gold Agreement Filtering:} Samples whose teacher argmax contradicts audited ground truth are discarded rather than label-smoothed ($\approx 62$k--$65$k mislabeled or ambiguous rows pruned per pool).
+  \item \textbf{Template \& Shortcut Debiasing:} Synthetic surface shortcuts (e.g., spurious timestamp and email formatting cues) are pruned and domain base rates re-aligned (restoring conditional \texttt{API-Bank} priors to $\approx 12.8\%$).
+  \item \textbf{Zero-Mass \& Leakage Accounting:} Truncated menus and degenerate logprobs are quarantined rather than normalized to uniform targets, and synthetic capability packs enforce \texttt{FORBIDDEN\_SUBSTRINGS} lexical isolation from every evaluation suite.
+  \item \textbf{Cross-Model Twin Hard Mining:} After each cycle, distinct champion architectures jointly score the clean pool ($\approx 436$k rows) by $\mathrm{KL}(p_T \| p_S) + 1.5\cdot \mathbb{I}[\hat{y}_S \neq y]$ to refresh top-$80$k hard-example slices without overfitting single-checkpoint artifacts.
+\end{enumerate}
+
+\subsection{Targeted Programmatic Generators}
+Beyond teacher-distilled pools, late-stage progression combines deterministic generators for structured reasoning and domain calibration across three Spark-scored waves (all passing zero-leakage and strict agreement gates):
+(i) \textbf{State-Machine \& Causal-Logic Packs} ($96$k deterministic protocol transitions plus $64$k synthetic causal DAG, subset-logic, and multi-step arithmetic rows), which sharpen stateful multi-turn tracking and Tool routing;
+(ii) \textbf{Arts \& Knowledge Programmatic Packs} (Wave 37 deterministic music/color/deduction sets plus Wave 39 \texttt{v39\_arts\_math\_60k}, $60/60$ chunks with $94.78\%$ teacher--gold agreement, and all $120{,}000$ Karpo-31B Knowledge/Arts distillations across $120/120$ verified chunks); and
+(iii) \textbf{Execution-Verified Stdlib Python \& Deliberation Packs} (Wave 38 \texttt{v38\_pyexec\_32k}, $32/32$ chunks providing uniqueness-checked output/inversion tasks, and Wave 40 \texttt{v40\_home\_habermas\_humor\_60k}, $60/60$ chunks at $100.0\%$ teacher--gold agreement spanning smart-home control, multi-stakeholder consensus, and editorial humor). Section~\ref{sec:calibration_analysis} analyzes why pairing execution-verified distractors with soft teacher probabilities raises \texttt{CRUXEval} raw accuracy up to \HerbWFourOneCOFourCrux{}\% (\textbf{W41c-Frozen}), yet stays below non-CoT chance parity without scratchpads.
+
+\subsection{Early-Peak Micro-Waves, Steep-LLRD, and Depth-Stratified Basin Merging (DSBM)}
+A central empirical finding in compact decision encoders is the existence of a sharp \textbf{early-peak optimization horizon} once the model reaches high accuracy ($\mathrm{DI} > 42.0$). Under standard full-epoch schedules ($4{,}456$--$6{,}082$ optimizer steps), aggregate DI drifts downward even as training loss falls, erasing calibrated boundaries on sensitive detectors. We therefore transition late-stage refinement to \textbf{600--1,200-step micro-waves} with conservative learning rates ($\eta_{\mathrm{enc}} = 1.0$--$3.2\times 10^{-6}$, $\eta_{\mathrm{head}} = 6.5\times 10^{-6}$--$3.0\times 10^{-5}$) and dense 200--300-step evaluation checkpoints, routinely harvesting sharper optima at \texttt{step 300}--\texttt{900}.
+
+In Waves 51--55, we scale this insight along three complementary axes:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Allowlisted Multi-Scale Teacher Trust-Region KD (\textbf{W51b}):} Because \textbf{Herb-380M} leads on binary factual knowledge whereas \textbf{Herb-150M-W38 \texttt{o4}} dominates high-cardinality tools and retrieval, Wave 51 distills from a programmatic task-allowlisted blend of \textbf{Herb-380M} ($126\text{k}$/$500\text{k}$ binary/factual rows in Gen-4) and multi-order \textbf{W38 \texttt{o4}} targets inside a reverse-KL anchor trust region relative to the student initialization ($\lambda_{\mathrm{TR}}$).
+  \item \textbf{Steep Layer-Wise Learning Rate Decay (\textbf{W54b}--\textbf{W55b}):} Probing across Waves 40--42 revealed that lower transformer layers store brittle structural cues (\texttt{Home\_Appliance}, tool schemas) while upper layers and the head encode adaptable semantic distinctions. Assigning an exponential layer-wise decay factor $\gamma_{\mathrm{LLRD}} \in [0.60, 0.72]$---effectively freezing the bottom encoder layers during Gen-3/Gen-4 micro-waves over clean programmatic packs (\texttt{v46}, \texttt{v47\_60k})---prevents boundary erosion while letting top layers specialize cleanly (\HerbWFiveFourBLLRD{}--\HerbWFiveFiveBLLRD{} single-pass DI).
+  \item \textbf{Depth-Stratified Basin Merging (\textbf{DSBM}):} Standard full-encoder souping (\citealp{wortsman2022model}) fails when mixing distinct late-wave specialists uniformly across depth (\textbf{W42-CrossBasin}: \HerbWFourTwoBOOne{}; 3-way uniform \textbf{DSBM $s=0$}: \HerbDSBMZeroDI{}). \textbf{DSBM} resolves this by partitioning the 24 encoder layers at split index $s$: layers $0..s{-}1$ stay anchored on a shared calibrated backbone (\textbf{W53c-Enc}), while layers $s..23$ and \texttt{HybridSetAttentionHead} interpolate specialists via layer-wise weights $\alpha_{L \ge s}, \alpha_{\mathrm{head}}$. Merging 5 Gen-2/Gen-3 basins at $s=12$ (\textbf{Herb-150M Quad-DSBM}) lifts single-pass DI to \textbf{\HerbBestOOne{}} and \texttt{o4} DI to \textbf{\HerbBestOFour{}}.
+\end{enumerate}
+
+Finally, Waves 37--55 organize weight-space combination into four regimes:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Uniform / Weighted Full Soups} within a single basin (\textbf{Herb-150M-FullSoup}, \textbf{W53a});
+  \item \textbf{Asymmetric Encoder/Head Mixing} pairing an anchor encoder with specialized heads (\textbf{AsymCB}, \textbf{AsymMeta}, \textbf{W41-HeadSoup} at $42.70$ \texttt{o1});
+  \item \textbf{Frozen-Backbone Head Adaptation} ($\eta_{\mathrm{enc}}=0$, \textbf{W41c-Frozen}: \HerbWFourOneCOFour{} \texttt{o4}, \HerbWFourOneCOFourBreadth{} breadth); and
+  \item \textbf{Cross-Basin \& Depth-Stratified Merging:} Low-$\alpha$ \textbf{EmbedDonor} mixing (\textbf{CrossBasin-5\%/-8\%} $\to$ \textbf{GrandSoup} $\to$ \textbf{W38}) for global flatness, and \textbf{DSBM} ($s \in \{12,14\}$) for barrier-free multi-generation composition (\textbf{Tri-DSBM}, \textbf{W53c-LW}, \textbf{Quad-DSBM}).
+\end{itemize}

@@ -1,0 +1,20 @@
+\section{Complete Per-Benchmark Official Decision Index 0.3 Breakdown}
+\label{app:benchmarks}
+
+Table~\ref{tab:per_benchmark} lists verified benchmark-by-benchmark scores across all 43 Official Decision Index 0.3 datasets (37 official index tasks plus 6 excluded diagnostic datasets) from \texttt{runs/**/scores.json} receipts for \textbf{Herb-150M Quad-DSBM} (\texttt{--orders 1}: \HerbBestOOne{}; \texttt{--orders 4}: \HerbBestOFour{}), \textbf{Herb-150M-EmbedDonor}, and \textbf{Herb-380M}.
+
+\input{generated/tab_per_benchmark}
+
+\clearpage
+\section{Checkpoint Provenance and Reproducibility Manifest}
+\label{app:repro}
+
+Table~\ref{tab:provenance} gives an exact 1-to-1 mapping from the standardized manuscript checkpoint names used throughout the main text to their exact run identifiers and Hugging Face Hub revisions.
+
+\input{generated/tab_provenance}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Published Model Artifact:} \texttt{ericlewis/herb-150m} (Hugging Face public model repository; \texttt{main} ships strict \texttt{--orders 1}-gated Wave 54 \textbf{Herb-150M Quad-DSBM} (\texttt{z54c\_\allowbreak{}dsbm\_\allowbreak{}quad\_\allowbreak{}s12\_\allowbreak{}hi30\_\allowbreak{}20c\_\allowbreak{}15b\_\allowbreak{}20d\_\allowbreak{}15a}) at commit \texttt{9d0e4262} and branch \texttt{z54c-\allowbreak{}dsbm-\allowbreak{}quad-\allowbreak{}s12-\allowbreak{}hi30-\allowbreak{}20c-\allowbreak{}15b-\allowbreak{}20d-\allowbreak{}15a} (\texttt{6116ecd1}, weights identical to \texttt{27cd7120}), verified at \textbf{\HerbBestOOne{} \texttt{--orders 1}} (\HerbBestOOneMedMs{}\,ms / \HerbBestOOnePNineFiveMs{}\,ms) and \textbf{\HerbBestOFour{} \texttt{--orders 4}} (\HerbBestOFourMedMs{}\,ms / \HerbBestOFourPNineFiveMs{}\,ms), while preserving prior milestone branches including \texttt{z38c-\allowbreak{}w38b50-\allowbreak{}z37m50} (\HerbWThreeEightOFour{} \texttt{o4}), \texttt{7e528bff} (\textbf{W41-HeadSoup}), \textbf{AsymMeta}, \textbf{AsymCB}, \textbf{CrossBasin-8\%} (\texttt{147fb866}), \texttt{v37b-\allowbreak{}early600}, and \texttt{v36-\allowbreak{}early600-\allowbreak{}sm96k-\allowbreak{}ccl96k}; $586.72$\,MiB bundle carrying weights (\texttt{model}, \texttt{joint\_head}), tokenizer, and \texttt{SHA256SUMS}). Wave 38--55 companions (\textbf{Tri-DSBM} \HerbTriDSBMOOne{} \texttt{o1} / \HerbTriDSBMOFour{} \texttt{o4}, \textbf{W53c-LW} \HerbWFiveThreeCLWOOne{} \texttt{o1} / \HerbWFiveThreeCLWOFour{} \texttt{o4}, \textbf{W51b} \HerbWFiveOneBOOne{} \texttt{o1} / \HerbWFiveOneBOFour{} \texttt{o4}, \textbf{W41c-Frozen} \HerbWFourOneCOFour{} \texttt{o4}, and standalone \textbf{W39-PermKL} \HerbPermKLOOne{} \texttt{o1} / \HerbPermKLOFour{} \texttt{o4}) are verified locally under \texttt{runs/}.
+  \item \textbf{Deterministic Asset Pipeline:} Every macro, table, and PDF figure is generated directly from verified \texttt{runs/\allowbreak{}**/\allowbreak{}scores.json} files via \texttt{paper/\allowbreak{}build\_\allowbreak{}assets.py}.
+  \item \textbf{Entity Boundary:} \textbf{Herb} denotes solely the bounded-rationality typed decision model family evaluated here and is independent of any external product claims.
+\end{itemize}
