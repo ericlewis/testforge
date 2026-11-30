@@ -21,7 +21,14 @@ from typing import Any
 RTX_SSH_TARGET = "root@195.146.103.55"
 RTX_SSH_PORT = "40921"
 AMBER_150M_SCORE = 42.75
-SSH_KEY_PATH = "/Users/ericlewis/.ssh/id_ed25519"
+def resolve_ssh_key_path() -> str:
+    raw = os.environ.get("TESTFORGE_SSH_KEY", "").strip()
+    if raw:
+        return str(Path(raw).expanduser())
+    return str(Path.home() / ".ssh" / "id_ed25519")
+
+
+SSH_KEY_PATH = resolve_ssh_key_path()
 
 RTX_CLUSTERS: list[dict[str, Any]] = [
     {"id": "rtx1", "label": "R1 · VL", "tier": "8×PRO6K", "target": "root@195.146.103.55", "port": "40921", "gpus_expected": 8},
@@ -712,7 +719,7 @@ print(json.dumps(out))
         "-o", "ConnectTimeout=3",
         "-o", "StrictHostKeyChecking=no",
         "-o", "IdentitiesOnly=yes",
-        "-i", SSH_KEY_PATH,
+        "-i", str(cluster.get("key") or (resolve_ssh_key_path() if os.environ.get("TESTFORGE_SSH_KEY", "").strip() else SSH_KEY_PATH)),
         "-p", str(cluster["port"]),
         str(cluster["target"]),
         "python3 -",
@@ -824,7 +831,7 @@ print("__RP_JSON__" + json.dumps(out))
     try:
         master, slave = pty.openpty()
         proc = subprocess.Popen(
-            ["ssh", "-tt", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=no", "-i", str(node["key"]), str(node["target"])],
+            ["ssh", "-tt", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=no", "-i", str((resolve_ssh_key_path() if os.environ.get("TESTFORGE_SSH_KEY", "").strip() else node.get("key") or SSH_KEY_PATH)), str(node["target"])],
             stdin=slave,
             stdout=slave,
             stderr=slave,
