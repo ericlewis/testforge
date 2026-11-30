@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import io
 import json
 import os
 import threading
+import wave
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -44,6 +48,163 @@ def _normalize_kind(kind: Any) -> str | None:
 
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _strip_data_uri(raw: str) -> str:
+    s = raw.strip()
+    if s.lower().startswith("data:"):
+        comma = s.find(",")
+        if comma == -1 or ";base64" not in s[:comma].lower():
+            raise ValueError("Invalid data URI: expected 'data:<mime>;base64,<payload>'.")
+        return s[comma + 1 :]
+    return s
+
+
+def _b64decode_bytes(raw_str: str, *, label: str) -> bytes:
+    cleaned = "".join(_strip_data_uri(raw_str).split())
+    if not cleaned:
+        raise ValueError(f"Empty base64 payload for {label}.")
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 payload for {label}: {exc}") from exc
+    if not decoded:
+        raise ValueError(f"Decoded empty bytes for {label}.")
+    return decoded
+
+
+def _decode_image_input(
+    item: Any,
+    *,
+    multipart_files: Mapping[str, bytes] | None = None,
+    label: str = "image",
+) -> bytes:
+    if isinstance(item, (bytes, bytearray)):
+        raw = bytes(item)
+        if not raw:
+            raise ValueError(f"Empty bytes for {label}.")
+        return raw
+    if isinstance(item, str):
+        return _b64decode_bytes(item, label=label)
+    if isinstance(item, Mapping):
+        if item.get("part") is not None:
+            part_name = str(item["part"]).strip()
+            if not part_name:
+                raise ValueError(f"Empty multipart part name for {label}.")
+            if not multipart_files or part_name not in multipart_files:
+                raise ValueError(f"Missing multipart file part {part_name!r} for {label}.")
+            raw = multipart_files[part_name]
+            if not raw:
+                raise ValueError(f"Empty multipart file part {part_name!r} for {label}.")
+            return bytes(raw)
+        for key in ("data_base64", "base64", "b64"):
+            if item.get(key) is not None:
+                if not isinstance(item[key], str):
+                    raise ValueError(f"Field {key!r} for {label} must be a base64 string.")
+                return _b64decode_bytes(item[key], label=label)
+        if item.get("bytes") is not None:
+            raw_b = item["bytes"]
+            if not isinstance(raw_b, (bytes, bytearray)) or not raw_b:
+                raise ValueError(f"Field 'bytes' for {label} must be non-empty bytes.")
+            return bytes(raw_b)
+        raise ValueError(f"Image asset {label} must provide 'data_base64' or 'part'.")
+    raise ValueError(f"Unsupported image input type for {label}: {type(item).__name__}.")
+
+
+def _decode_audio_bytes(raw: bytes) -> dict[str, Any]:
+    if not raw:
+        raise ValueError("Invalid or unsupported audio payload: empty audio bytes.")
+    import numpy as np
+
+    sf_err: Exception | None = None
+    try:
+        import soundfile as sf  # type: ignore
+
+        wav, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
+        arr = np.asarray(wav, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=-1)
+        if arr.size == 0:
+            raise ValueError("decoded empty audio stream")
+        return {"array": np.ascontiguousarray(arr, dtype=np.float32), "sampling_rate": int(sr)}
+    except Exception as exc:
+        sf_err = exc
+
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as wf:
+            sr = int(wf.getframerate())
+            n_ch = int(wf.getnchannels())
+            sw = int(wf.getsampwidth())
+            frames = wf.readframes(wf.getnframes())
+        if sr <= 0 or n_ch <= 0 or not frames:
+            raise ValueError("empty or malformed WAV header")
+        if sw == 1:
+            arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sw == 2:
+            arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 4:
+            arr = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            raise ValueError(f"unsupported WAV sample width {sw}")
+        if n_ch > 1:
+            arr = arr.reshape(-1, n_ch).mean(axis=-1)
+        if arr.size == 0:
+            raise ValueError("decoded empty WAV stream")
+        return {"array": np.ascontiguousarray(arr, dtype=np.float32), "sampling_rate": sr}
+    except Exception as wav_exc:
+        detail = f"{wav_exc}" if sf_err is None else f"{sf_err}; wave fallback: {wav_exc}"
+        raise ValueError(f"Invalid or unsupported audio payload: {detail}") from wav_exc
+
+
+def _decode_audio_input(
+    item: Any,
+    *,
+    default_sr: int = 16000,
+    multipart_files: Mapping[str, bytes] | None = None,
+    label: str = "audio",
+) -> dict[str, Any]:
+    if isinstance(item, (bytes, bytearray)):
+        return _decode_audio_bytes(bytes(item))
+    if isinstance(item, str):
+        return _decode_audio_bytes(_b64decode_bytes(item, label=label))
+    if isinstance(item, Mapping):
+        if "array" in item and item["array"] is not None:
+            import numpy as np
+
+            arr = np.asarray(item["array"], dtype=np.float32)
+            if arr.ndim > 1:
+                arr = arr.mean(axis=-1)
+            if arr.size == 0:
+                raise ValueError(f"Empty audio array for {label}.")
+            sr = int(item.get("sampling_rate") or default_sr)
+            return {"array": np.ascontiguousarray(arr, dtype=np.float32), "sampling_rate": sr}
+        if item.get("part") is not None:
+            part_name = str(item["part"]).strip()
+            if not part_name:
+                raise ValueError(f"Empty multipart part name for {label}.")
+            if not multipart_files or part_name not in multipart_files:
+                raise ValueError(f"Missing multipart file part {part_name!r} for {label}.")
+            return _decode_audio_bytes(bytes(multipart_files[part_name]))
+        for key in ("data_base64", "base64", "b64"):
+            if item.get(key) is not None:
+                if not isinstance(item[key], str):
+                    raise ValueError(f"Field {key!r} for {label} must be a base64 string.")
+                return _decode_audio_bytes(_b64decode_bytes(item[key], label=label))
+        if item.get("bytes") is not None:
+            raw_b = item["bytes"]
+            if not isinstance(raw_b, (bytes, bytearray)) or not raw_b:
+                raise ValueError(f"Field 'bytes' for {label} must be non-empty bytes.")
+            return _decode_audio_bytes(bytes(raw_b))
+        raise ValueError(f"Audio asset {label} must provide 'data_base64', 'part', or 'array'.")
+    raise ValueError(f"Unsupported audio input type for {label}: {type(item).__name__}.")
+
+
+def _is_media_runtime_error(exc: Exception) -> bool:
+    if isinstance(exc, OSError):
+        return True
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return "image" in name or "soundfile" in name or "cannot identify image" in msg
 
 
 def _normalize_question_spec(spec: Any) -> Any:
@@ -213,6 +374,17 @@ def _enrich_systemone_answer(ans: Any, spec: Any, *, strict: bool = False) -> An
             }
         return out
 
+    if ans_type == "box" or ("top" in out and "left" in out and "bottom" in out and "right" in out):
+        box_ans = {
+            "type": "box",
+            "top": float(out["top"]),
+            "left": float(out["left"]),
+            "bottom": float(out["bottom"]),
+            "right": float(out["right"]),
+            "confidence": float(out.get("confidence", 1.0)),
+        }
+        return box_ans if strict else {**out, **box_ans}
+
     return out
 
 
@@ -244,7 +416,7 @@ def _merge_payload(data: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
 
 
 class EndpointHandler:
-    """HF Inference Toolkit handler wrapping `HerbForDecisions` (`choose`, `verify`, `score`, `ask_many`, `decide_batch`)."""
+    """HF Inference Toolkit handler wrapping Herb decision models (text, vision, audio, box)."""
 
     def __init__(self, path: str = "") -> None:
         import torch
@@ -276,6 +448,10 @@ class EndpointHandler:
         model_ref = path or "ericlewis/herb-150m"
         self.model = AutoModelForMultipleChoice.from_pretrained(model_ref, **load_kwargs).to(self.device).eval()
 
+        self.supports_vision: bool = getattr(self.model, "vision_encoder", None) is not None
+        self.supports_audio: bool = getattr(self.model, "audio_encoder", None) is not None
+        self.supports_box: bool = getattr(self.model, "box_head", None) is not None
+
         dc: dict[str, Any] = {}
         try:
             model_path = Path(model_ref)
@@ -298,15 +474,23 @@ class EndpointHandler:
         env_model_name = (os.environ.get("HERB_MODEL_NAME") or "").strip()
         if env_model_name:
             self.model_name = env_model_name
+        elif self.supports_vision:
+            self.model_name = "herb-omni" if self.supports_audio else "herb-240m-vl"
         elif backbone_id:
             self.model_name = backbone_id.rsplit("/", 1)[-1]
         else:
             self.model_name = "herb-150m"
 
-        self.model_description = (
-            (os.environ.get("HERB_MODEL_DESCRIPTION") or "").strip()
-            or f"{self.model_name} typed decision model (noul, choice, score)."
+        default_desc = (
+            f"{self.model_name} multimodal decision model (text, vision, audio; noul, choice, score)."
+            if self.supports_audio
+            else (
+                f"{self.model_name} vision-language decision model (text, vision; noul, choice, score)."
+                if self.supports_vision
+                else f"{self.model_name} typed decision model (noul, choice, score)."
+            )
         )
+        self.model_description = (os.environ.get("HERB_MODEL_DESCRIPTION") or "").strip() or default_desc
         self.model_release_date = (
             (os.environ.get("HERB_MODEL_RELEASE_DATE") or "").strip()
             or str(dc.get("release_date") or "").strip()
@@ -322,9 +506,14 @@ class EndpointHandler:
         ]
         seen_names: set[str] = {self.model_name}
         alias_candidates: list[str] = []
-        if backbone_id:
+        if backbone_id and (not self.supports_vision or backbone_id.rsplit("/", 1)[-1] == self.model_name):
             alias_candidates.append(backbone_id)
-        alias_candidates.append("herb-latest")
+        if self.supports_audio:
+            alias_candidates.append("herb-omni-latest")
+        elif self.supports_vision:
+            alias_candidates.append("herb-vl-latest")
+        else:
+            alias_candidates.append("herb-latest")
         raw_aliases = os.environ.get("HERB_MODEL_ALIASES") or ""
         for part in raw_aliases.split(","):
             alias = part.strip()
@@ -353,12 +542,12 @@ class EndpointHandler:
             mpw = getattr(self.model, "max_position_window", None)
             self.long_context_max_seq_len = int(mpw) if isinstance(mpw, int) and not isinstance(mpw, bool) else None
 
-        self._compile_enabled = _env_flag("HERB_COMPILE", False)
+        self._compile_enabled = _env_flag("HERB_COMPILE", False) and callable(getattr(self.model, "compile", None))
         self._compile_lock = threading.Lock()
         if self._compile_enabled:
             compile_mode = (os.environ.get("HERB_COMPILE_MODE") or "reduce-overhead").strip()
             self.model.compile(mode=compile_mode)
-            if _env_flag("HERB_COMPILE_WARMUP", True):
+            if _env_flag("HERB_COMPILE_WARMUP", True) and callable(getattr(self.model, "verify", None)):
                 with self._compile_lock:
                     self._mark_cudagraph_step()
                     self.model.verify("warmup", "warmup?", calibrate=False)
@@ -370,23 +559,135 @@ class EndpointHandler:
             mark()
 
     def _call_model(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        if self._compile_enabled:
-            with self._compile_lock:
-                self._mark_cudagraph_step()
-                return fn(*args, **kwargs)
-        return fn(*args, **kwargs)
+        try:
+            if self._compile_enabled:
+                with self._compile_lock:
+                    self._mark_cudagraph_step()
+                    return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
+        except ValueError:
+            raise
+        except Exception as exc:
+            if _is_media_runtime_error(exc):
+                raise ValueError(f"Invalid media payload: {exc}") from exc
+            raise
 
-    def _common_kwargs(self, payload: Mapping[str, Any], *, include_orders: bool = True) -> dict[str, Any]:
+    def _extract_media_kwargs(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        multipart_files: Mapping[str, bytes] | None = None,
+    ) -> dict[str, Any]:
+        decoded_images: list[bytes] = []
+        decoded_audio: list[dict[str, Any]] = []
+        default_sr = int(payload.get("sampling_rate") or 16000)
+
+        assets = payload.get("assets")
+        if assets is not None:
+            if not isinstance(assets, Mapping):
+                raise ValueError("`assets` must be a JSON object mapping asset names to asset specs.")
+            for name, spec in assets.items():
+                if not isinstance(spec, Mapping):
+                    raise ValueError(f"Asset {name!r} must be an object.")
+                atype = str(spec.get("type") or "").strip().lower()
+                if atype == "image":
+                    if not self.supports_vision:
+                        raise ValueError(
+                            "Image assets require a vision-language model and are not supported by this text-only model."
+                        )
+                    decoded_images.append(
+                        _decode_image_input(spec, multipart_files=multipart_files, label=f"assets.{name}")
+                    )
+                elif atype == "audio":
+                    if not self.supports_audio:
+                        raise ValueError(
+                            "Audio assets require an audio-capable model (e.g. herb-omni) and are not supported by this model."
+                        )
+                    asset_sr = int(spec.get("sampling_rate") or default_sr)
+                    decoded_audio.append(
+                        _decode_audio_input(
+                            spec,
+                            default_sr=asset_sr,
+                            multipart_files=multipart_files,
+                            label=f"assets.{name}",
+                        )
+                    )
+                else:
+                    raise ValueError(f"Unsupported asset type {atype!r} for asset {name!r}; expected 'image' or 'audio'.")
+
+        if payload.get("images") is not None:
+            if not self.supports_vision:
+                raise ValueError(
+                    "Image assets require a vision-language model and are not supported by this text-only model."
+                )
+            raw_imgs = payload["images"]
+            seq = raw_imgs if isinstance(raw_imgs, (list, tuple)) else [raw_imgs]
+            for idx, item in enumerate(seq):
+                decoded_images.append(
+                    _decode_image_input(item, multipart_files=multipart_files, label=f"images[{idx}]")
+                )
+        if payload.get("image") is not None:
+            if not self.supports_vision:
+                raise ValueError(
+                    "Image assets require a vision-language model and are not supported by this text-only model."
+                )
+            decoded_images.append(
+                _decode_image_input(payload["image"], multipart_files=multipart_files, label="image")
+            )
+
+        if payload.get("audio") is not None:
+            if not self.supports_audio:
+                raise ValueError(
+                    "Audio assets require an audio-capable model (e.g. herb-omni) and are not supported by this model."
+                )
+            raw_aud = payload["audio"]
+            seq = raw_aud if isinstance(raw_aud, (list, tuple)) else [raw_aud]
+            for idx, item in enumerate(seq):
+                decoded_audio.append(
+                    _decode_audio_input(
+                        item,
+                        default_sr=default_sr,
+                        multipart_files=multipart_files,
+                        label=f"audio[{idx}]",
+                    )
+                )
+
+        out: dict[str, Any] = {}
+        if decoded_images:
+            out["images"] = decoded_images
+        if decoded_audio:
+            out["audio"] = decoded_audio[0] if len(decoded_audio) == 1 else decoded_audio
+        if payload.get("sampling_rate") is not None:
+            out["sampling_rate"] = default_sr
+        if payload.get("high_res") is not None:
+            out["high_res"] = bool(payload["high_res"])
+        if payload.get("max_patches") is not None:
+            out["max_patches"] = int(payload["max_patches"])
+        return out
+
+    def _common_kwargs(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        include_orders: bool = True,
+        multipart_files: Mapping[str, bytes] | None = None,
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if include_orders:
             kwargs["orders"] = int(payload.get("orders", self.default_orders))
         for key in ("max_seq_len", "on_overflow", "warn_on_truncate", "parse_json_state", "calibrate"):
             if key in payload and payload[key] is not None:
                 kwargs[key] = payload[key]
+        kwargs.update(self._extract_media_kwargs(payload, multipart_files=multipart_files))
         return kwargs
 
-    def _batch_kwargs(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        kwargs = self._common_kwargs(payload, include_orders=True)
+    def _batch_kwargs(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        multipart_files: Mapping[str, bytes] | None = None,
+    ) -> dict[str, Any]:
+        kwargs = self._common_kwargs(payload, include_orders=True, multipart_files=multipart_files)
         for key in ("batch_size", "max_batch_tokens"):
             if key in payload and payload[key] is not None:
                 kwargs[key] = int(payload[key])
@@ -395,12 +696,25 @@ class EndpointHandler:
     def list_models(self) -> dict[str, Any]:
         return {"models": [dict(entry) for entry in self.model_entries]}
 
+    def health_info(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "device": self.device,
+            "model": self.model_name,
+            "capabilities": {
+                "vision": self.supports_vision,
+                "audio": self.supports_audio,
+                "box": self.supports_box,
+            },
+        }
+
     def systemone(
         self,
         payload: Mapping[str, Any],
         *,
         long_context: bool = False,
         danger_zone_images: bool = False,
+        multipart_files: Mapping[str, bytes] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(payload, Mapping):
             raise ValueError("System One request payload must be a JSON object.")
@@ -413,11 +727,6 @@ class EndpointHandler:
                 f"Unknown model {req_model!r}. Available models: {sorted(self.accepted_model_names)}"
             )
 
-        if payload.get("assets") is not None:
-            raise ValueError(
-                "Image assets require a vision-language model and are not supported by this text-only model."
-            )
-
         if "state" not in payload or not isinstance(payload["state"], (str, Mapping, list)):
             raise ValueError("`state` is required and must be a string, object, or array.")
 
@@ -425,30 +734,60 @@ class EndpointHandler:
         if not isinstance(questions, Mapping) or not questions:
             raise ValueError("`questions` must be a non-empty object mapping question names to specs.")
 
+        batch_kwargs = self._batch_kwargs(payload, multipart_files=multipart_files)
+
         qids = list(questions.keys())
+        box_qids: list[Any] = []
+        other_qids: list[Any] = []
         for qid in qids:
             spec = questions[qid]
             if isinstance(spec, Mapping) and _normalize_kind(spec.get("type")) == "box":
-                raise ValueError(
-                    "Box questions require a vision-language model and are not supported by this text-only model."
-                )
+                if not self.supports_box:
+                    raise ValueError(
+                        "Box questions require a vision-language model with a box head and are not supported by this model."
+                    )
+                box_qids.append(qid)
+            else:
+                other_qids.append(qid)
 
-        q_list = [_normalize_question_spec(questions[qid]) for qid in qids]
-        batch_kwargs = self._batch_kwargs(payload)
+        if box_qids and "images" not in batch_kwargs:
+            raise ValueError("Box questions require at least one image asset.")
+
         if "max_seq_len" not in batch_kwargs:
             if long_context and self.long_context_max_seq_len is not None:
                 batch_kwargs["max_seq_len"] = self.long_context_max_seq_len
             elif not long_context and self.standard_max_seq_len is not None:
                 batch_kwargs["max_seq_len"] = self.standard_max_seq_len
 
-        results = self._call_model(self.model.ask_many, payload["state"], q_list, **batch_kwargs)
+        raw_results_by_qid: dict[Any, Any] = {}
+        all_results: list[Any] = []
+
+        if other_qids:
+            q_list = [_normalize_question_spec(questions[qid]) for qid in other_qids]
+            other_results = self._call_model(self.model.ask_many, payload["state"], q_list, **batch_kwargs)
+            for qid, ans in zip(other_qids, other_results):
+                raw_results_by_qid[qid] = ans
+                all_results.append(ans)
+
+        if box_qids:
+            box_kwargs: dict[str, Any] = {"images": batch_kwargs["images"]}
+            for k in ("high_res", "max_patches"):
+                if k in batch_kwargs:
+                    box_kwargs[k] = batch_kwargs[k]
+            for qid in box_qids:
+                spec = questions[qid]
+                instr = spec.get("instructions") if isinstance(spec, Mapping) else ""
+                ans = self._call_model(self.model.box, payload["state"], instr or "", **box_kwargs)
+                raw_results_by_qid[qid] = ans
+                all_results.append(ans)
+
         return {
             "model": self.model_name,
             "answers": {
-                str(qid): _enrich_systemone_answer(ans, questions[qid], strict=True)
-                for qid, ans in zip(qids, results)
+                str(qid): _enrich_systemone_answer(raw_results_by_qid[qid], questions[qid], strict=True)
+                for qid in qids
             },
-            "usage": _compute_usage(results),
+            "usage": _compute_usage(all_results),
         }
 
     def __call__(self, data: dict[str, Any]) -> dict[str, Any] | list[dict[str, Any]]:
@@ -467,7 +806,15 @@ class EndpointHandler:
             requests = payload.get("requests", raw_inputs)
             if not isinstance(requests, list) or not all(isinstance(r, Mapping) for r in requests):
                 raise ValueError("`requests` (or list `inputs`) must be a list of decision request objects.")
-            return self._call_model(self.model.decide_batch, list(requests), **self._batch_kwargs(payload))
+            normalized_requests: list[dict[str, Any]] = []
+            for req in requests:
+                req_copy = dict(req)
+                media_kw = self._extract_media_kwargs(req_copy)
+                req_copy.pop("assets", None)
+                req_copy.pop("image", None)
+                req_copy.update(media_kw)
+                normalized_requests.append(req_copy)
+            return self._call_model(self.model.decide_batch, normalized_requests, **self._batch_kwargs(payload))
 
         # 2. Shared-state multi-question batch:
         #    a) keyed dict {"state": ..., "questions": {qid: spec}} -> {"model": ..., "answers": {qid: result}, "usage": ...}

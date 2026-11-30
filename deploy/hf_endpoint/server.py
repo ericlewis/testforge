@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal, Union
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -21,6 +21,9 @@ if str(_HERE) not in sys.path:
 from handler import EndpointHandler  # noqa: E402
 
 ContentValue = Union[str, dict[str, Any], list[Any]]
+
+_MAX_MULTIPART_FILE_BYTES = 25 * 1024 * 1024  # 25 MiB per file
+_MAX_MULTIPART_TOTAL_BYTES = 50 * 1024 * 1024  # 50 MiB total across parts
 
 
 class NoulCriteria(BaseModel):
@@ -60,10 +63,11 @@ Question = Annotated[
 
 
 class Asset(BaseModel):
-    type: Literal["image"]
-    format: Literal["png", "jpg", "jpeg"] | None = None
+    type: Literal["image", "audio"]
+    format: Literal["png", "jpg", "jpeg", "webp", "wav", "flac", "ogg", "mp3"] | None = None
     data_base64: str | None = None
     part: str | None = None
+    sampling_rate: int | None = None
 
 
 class SystemOneRequest(BaseModel):
@@ -71,6 +75,8 @@ class SystemOneRequest(BaseModel):
     state: ContentValue
     questions: dict[str, Question] = Field(..., min_length=1)
     assets: dict[str, Asset] | None = Field(default=None, min_length=1)
+    high_res: bool | None = None
+    max_patches: int | None = None
 
 
 class NoulAnswer(BaseModel):
@@ -93,8 +99,17 @@ class ScoreAnswer(BaseModel):
     probabilities: dict[str, float]
 
 
+class BoxAnswer(BaseModel):
+    type: Literal["box"]
+    top: float
+    left: float
+    bottom: float
+    right: float
+    confidence: float
+
+
 Answer = Annotated[
-    Union[NoulAnswer, ChoiceAnswer, ScoreAnswer],
+    Union[NoulAnswer, ChoiceAnswer, ScoreAnswer, BoxAnswer],
     Field(discriminator="type"),
 ]
 
@@ -198,11 +213,30 @@ async def lifespan(app_instance: FastAPI):
     yield
 
 
-app = FastAPI(title="Herb-150M Typed Decision Server", lifespan=lifespan)
+app = FastAPI(title="Herb Typed Decision Server", lifespan=lifespan)
+
+
+def _validate_danger_zone_header(request: Request, header_name: str) -> bool:
+    val = request.headers.get(header_name)
+    if val is None:
+        return False
+    if val != "true":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[
+                {
+                    "loc": ["header", header_name],
+                    "msg": "Input should be 'true'",
+                    "type": "literal_error",
+                    "input": val,
+                }
+            ],
+        )
+    return True
 
 
 @app.middleware("http")
-async def _reject_systemone_multipart(request: Request, call_next):
+async def _handle_systemone_multipart(request: Request, call_next):
     content_type = (request.headers.get("content-type") or "").lower()
     if (
         request.method == "POST"
@@ -219,15 +253,96 @@ async def _reject_systemone_multipart(request: Request, call_next):
                 content={"detail": "Invalid or missing Bearer API key."},
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        return JSONResponse(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            content={
-                "detail": (
-                    "Image assets and multipart/form-data requests require a vision-language model "
-                    "and are not supported by this text-only model."
+
+        if not getattr(app.state, "ready", False) or getattr(app.state, "handler", None) is None:
+            detail = getattr(app.state, "error", None) or "Model is still initializing"
+            return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": detail})
+
+        handler: EndpointHandler = app.state.handler
+        if not handler.supports_vision and not handler.supports_audio:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={
+                    "detail": (
+                        "Image assets and multipart/form-data requests require a vision-language model "
+                        "and are not supported by this text-only model."
+                    )
+                },
+            )
+
+        try:
+            danger_zone_images = _validate_danger_zone_header(request, "TypeSafe-Danger-Zone-Images")
+            long_context = _validate_danger_zone_header(request, "TypeSafe-Danger-Zone-Long-Context")
+        except HTTPException as exc:
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+        form = None
+        try:
+            form = await request.form()
+            req_part = form.get("request")
+            if req_part is None:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Multipart /v1/systemone request must include a 'request' JSON part."},
                 )
-            },
-        )
+            if hasattr(req_part, "read"):
+                req_bytes = await req_part.read()
+                if len(req_bytes) > _MAX_MULTIPART_FILE_BYTES:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": "Multipart 'request' part exceeds 25 MiB limit."},
+                    )
+                req_raw: str | bytes = req_bytes
+            else:
+                req_raw = str(req_part)
+
+            try:
+                parsed_req = SystemOneRequest.model_validate_json(req_raw)
+            except ValidationError as exc:
+                return JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    content={"detail": exc.errors(include_url=False)},
+                )
+
+            multipart_files: dict[str, bytes] = {}
+            total_bytes = 0
+            for key, val in form.multi_items():
+                if key == "request":
+                    continue
+                if hasattr(val, "read"):
+                    data = await val.read()
+                else:
+                    data = str(val).encode("utf-8")
+                if len(data) > _MAX_MULTIPART_FILE_BYTES:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": f"Multipart part {key!r} exceeds 25 MiB limit."},
+                    )
+                total_bytes += len(data)
+                if total_bytes > _MAX_MULTIPART_TOTAL_BYTES:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": "Multipart payload exceeds 50 MiB total limit."},
+                    )
+                multipart_files[key] = data
+
+            try:
+                result = handler.systemone(
+                    parsed_req.model_dump(exclude_none=False),
+                    long_context=long_context,
+                    danger_zone_images=danger_zone_images,
+                    multipart_files=multipart_files,
+                )
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": str(exc)},
+                )
+            return JSONResponse(content=result)
+        finally:
+            if form is not None:
+                await form.close()
+
     return await call_next(request)
 
 
@@ -255,7 +370,7 @@ def health(response: Response) -> dict[str, Any]:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         err = getattr(app.state, "error", None)
         return {"status": "error" if err else "loading", "detail": err}
-    return {"status": "ok", "device": app.state.handler.device}
+    return app.state.handler.health_info()
 
 
 @app.get(

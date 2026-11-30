@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import io
 import json
+import math
 import os
+import struct
 import sys
 import types
 import unittest
+import wave
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
 HANDLER_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "handler.py"
 SERVER_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "server.py"
 CLIENT_PATH = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "client.py"
+
+try:
+    import numpy as _numpy  # noqa: F401
+except ImportError:
+    _numpy = None  # type: ignore[assignment]
 
 try:
     import fastapi as _fastapi  # noqa: F401
@@ -55,6 +65,9 @@ class _FakeModel:
         self.moved_to: str | None = None
         self.eval_called = False
         self.calls: list[tuple[str, tuple, dict]] = []
+        self.vision_encoder = None
+        self.audio_encoder = None
+        self.box_head = None
 
     def to(self, device: str) -> "_FakeModel":
         self.moved_to = device
@@ -67,6 +80,18 @@ class _FakeModel:
     def decide(self, *args, **kwargs) -> dict:
         self.calls.append(("decide", args, kwargs))
         return {"type": kwargs.get("kind") or "choice", "ok": True, "orders": kwargs.get("orders")}
+
+    def box(self, *args, **kwargs) -> dict:
+        self.calls.append(("box", args, kwargs))
+        return {
+            "type": "box",
+            "top": 0.1,
+            "left": 0.2,
+            "bottom": 0.8,
+            "right": 0.9,
+            "confidence": 0.94,
+            "input_tokens": 19,
+        }
 
     def ask_many(self, *args, **kwargs) -> list[dict]:
         self.calls.append(("ask_many", args, kwargs))
@@ -133,7 +158,7 @@ class _FakeModel:
         return [{"type": "choice", "ok": True} for _ in args[0]]
 
 
-def _make_fake_modules(*, cuda_available: bool = True):
+def _make_fake_modules(*, cuda_available: bool = True, model_cls: type[_FakeModel] = _FakeModel):
     fake_torch = types.ModuleType("torch")
     fake_torch.bfloat16 = "bf16_sentinel"
     fake_torch.float16 = "fp16_sentinel"
@@ -145,7 +170,7 @@ def _make_fake_modules(*, cuda_available: bool = True):
     class _FakeAutoModelForMultipleChoice:
         @staticmethod
         def from_pretrained(*args, **kwargs) -> _FakeModel:
-            m = _FakeModel(args, kwargs)
+            m = model_cls(args, kwargs)
             created.append(m)
             return m
 
@@ -153,6 +178,48 @@ def _make_fake_modules(*, cuda_available: bool = True):
     fake_transformers.AutoModelForMultipleChoice = _FakeAutoModelForMultipleChoice
 
     return {"torch": fake_torch, "transformers": fake_transformers}, created
+
+
+class _FakeVLModel(_FakeModel):
+    def __init__(self, load_args: tuple, load_kwargs: dict) -> None:
+        super().__init__(load_args, load_kwargs)
+        self.vision_encoder = object()
+
+
+class _FakeOmniModel(_FakeVLModel):
+    def __init__(self, load_args: tuple, load_kwargs: dict) -> None:
+        super().__init__(load_args, load_kwargs)
+        self.audio_encoder = object()
+
+
+class _FakeBoxVLModel(_FakeVLModel):
+    def __init__(self, load_args: tuple, load_kwargs: dict) -> None:
+        super().__init__(load_args, load_kwargs)
+        self.box_head = object()
+
+
+def _make_test_png_bytes(width: int = 8, height: int = 8) -> bytes:
+    raw_rows = b"".join(b"\x00" + (b"\x10\x40\xc0" * width) for _ in range(height))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw_rows)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _make_test_wav_bytes(duration_s: float = 0.05, sample_rate: int = 16000) -> bytes:
+    n_samples = max(1, int(round(duration_s * sample_rate)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        samples = [int(8000 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate)) for i in range(n_samples)]
+        wf.writeframes(struct.pack(f"<{n_samples}h", *samples))
+    return buf.getvalue()
 
 
 class TestEndpointHandler(unittest.TestCase):
@@ -895,6 +962,231 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
                         ).status_code,
                         200,
                     )
+
+    def test_multimodal_vl_systemone_and_multipart(self) -> None:
+        mods, created = _make_fake_modules(cuda_available=True, model_cls=_FakeVLModel)
+        server_mod = _load_server_module()
+        png_bytes = _make_test_png_bytes()
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        wav_b64 = base64.b64encode(_make_test_wav_bytes()).decode("ascii")
+
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, {}, clear=True):
+            with TestClient(server_mod.app) as client:
+                m = created[0]
+
+                r_health = client.get("/health")
+                self.assertEqual(r_health.status_code, 200)
+                h_json = r_health.json()
+                self.assertEqual(h_json["model"], "herb-240m-vl")
+                self.assertEqual(h_json["capabilities"], {"vision": True, "audio": False, "box": False})
+
+                r_models = client.get("/v1/models")
+                self.assertEqual(r_models.status_code, 200)
+                self.assertEqual(
+                    [entry["name"] for entry in r_models.json()["models"]],
+                    ["herb-240m-vl", "herb-vl-latest"],
+                )
+
+                # JSON base64 image
+                r_img = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-240m-vl",
+                        "state": "Chart screenshot",
+                        "high_res": True,
+                        "max_patches": 512,
+                        "assets": {"chart": {"type": "image", "format": "png", "data_base64": f"data:image/png;base64,{png_b64}"}},
+                        "questions": {"up": {"type": "noul", "instructions": "Did revenue rise?"}},
+                    },
+                )
+                self.assertEqual(r_img.status_code, 200, r_img.text)
+                self.assertEqual(r_img.json()["model"], "herb-240m-vl")
+                _, _, kw = m.calls[-1]
+                self.assertEqual(kw["images"], [png_bytes])
+                self.assertIs(kw["high_res"], True)
+                self.assertEqual(kw["max_patches"], 512)
+
+                # Multipart image upload
+                req_json = json.dumps(
+                    {
+                        "model": "herb-vl-latest",
+                        "state": "Uploaded chart",
+                        "assets": {"chart": {"type": "image", "format": "png", "part": "chart_file"}},
+                        "questions": {"up": {"type": "noul", "instructions": "Did revenue rise?"}},
+                    }
+                )
+                r_mp = client.post(
+                    "/v1/systemone",
+                    files={
+                        "request": (None, req_json, "application/json"),
+                        "chart_file": ("chart.png", png_bytes, "image/png"),
+                    },
+                )
+                self.assertEqual(r_mp.status_code, 200, r_mp.text)
+                _, _, kw_mp = m.calls[-1]
+                self.assertEqual(kw_mp["images"], [png_bytes])
+
+                # Audio rejected on vision-only model
+                r_aud = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-240m-vl",
+                        "state": "Clip",
+                        "assets": {"clip": {"type": "audio", "format": "wav", "data_base64": wav_b64}},
+                        "questions": {"q": {"type": "noul", "instructions": "Speech?"}},
+                    },
+                )
+                self.assertEqual(r_aud.status_code, 400)
+                self.assertIn("audio-capable", r_aud.json()["detail"])
+
+                # Box rejected when box_head is None
+                r_box = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-240m-vl",
+                        "state": "Chart",
+                        "assets": {"img": {"type": "image", "format": "png", "data_base64": png_b64}},
+                        "questions": {"b": {"type": "box", "instructions": "Locate title"}},
+                    },
+                )
+                self.assertEqual(r_box.status_code, 400)
+                self.assertIn("Box questions", r_box.json()["detail"])
+
+    def test_multimodal_omni_audio_av_multipart_and_errors(self) -> None:
+        mods, created = _make_fake_modules(cuda_available=True, model_cls=_FakeOmniModel)
+        server_mod = _load_server_module()
+        png_bytes = _make_test_png_bytes()
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        wav_bytes = _make_test_wav_bytes()
+        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, {}, clear=True):
+            with TestClient(server_mod.app) as client:
+                m = created[0]
+
+                r_health = client.get("/health")
+                self.assertEqual(r_health.status_code, 200)
+                h_json = r_health.json()
+                self.assertEqual(h_json["model"], "herb-omni")
+                self.assertEqual(h_json["capabilities"], {"vision": True, "audio": True, "box": False})
+
+                # Joint image + audio via /v1/systemone JSON
+                r_av = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-omni",
+                        "state": "Cross-modal event",
+                        "assets": {
+                            "img": {"type": "image", "format": "png", "data_base64": png_b64},
+                            "clip": {"type": "audio", "format": "wav", "data_base64": wav_b64},
+                        },
+                        "questions": {"match": {"type": "noul", "instructions": "Do they match?"}},
+                    },
+                )
+                self.assertEqual(r_av.status_code, 200, r_av.text)
+                self.assertEqual(r_av.json()["model"], "herb-omni")
+                _, _, kw = m.calls[-1]
+                self.assertEqual(kw["images"], [png_bytes])
+                self.assertIsInstance(kw["audio"], dict)
+                self.assertEqual(kw["audio"]["sampling_rate"], 16000)
+                self.assertGreater(len(kw["audio"]["array"]), 100)
+
+                # Direct /v1/predict with images + audio
+                r_pred = client.post(
+                    "/v1/predict",
+                    json={
+                        "state": "Direct omni predict",
+                        "images": [png_b64],
+                        "audio": wav_b64,
+                        "questions": {"match": {"type": "noul", "instructions": "Match?"}},
+                    },
+                )
+                self.assertEqual(r_pred.status_code, 200, r_pred.text)
+                _, _, kw_pred = m.calls[-1]
+                self.assertEqual(kw_pred["images"], [png_bytes])
+                self.assertEqual(kw_pred["audio"]["sampling_rate"], 16000)
+
+                # Multipart image + audio upload
+                req_json = json.dumps(
+                    {
+                        "model": "herb-omni-latest",
+                        "state": "Multipart omni",
+                        "assets": {
+                            "img": {"type": "image", "format": "png", "part": "img_part"},
+                            "clip": {"type": "audio", "format": "wav", "part": "aud_part"},
+                        },
+                        "questions": {"match": {"type": "noul", "instructions": "Match?"}},
+                    }
+                )
+                r_mp = client.post(
+                    "/v1/systemone",
+                    files={
+                        "request": (None, req_json, "application/json"),
+                        "img_part": ("frame.png", png_bytes, "image/png"),
+                        "aud_part": ("clip.wav", wav_bytes, "audio/wav"),
+                    },
+                )
+                self.assertEqual(r_mp.status_code, 200, r_mp.text)
+
+                # Bad base64 & invalid audio -> 400
+                r_bad_b64 = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-omni",
+                        "state": "Bad",
+                        "assets": {"img": {"type": "image", "format": "png", "data_base64": "!!!not-base64!!!"}},
+                        "questions": {"q": {"type": "noul", "instructions": "Ok?"}},
+                    },
+                )
+                self.assertEqual(r_bad_b64.status_code, 400)
+
+                r_bad_aud = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-omni",
+                        "state": "Bad audio",
+                        "assets": {
+                            "clip": {
+                                "type": "audio",
+                                "format": "wav",
+                                "data_base64": base64.b64encode(b"not-a-valid-wav").decode("ascii"),
+                            }
+                        },
+                        "questions": {"q": {"type": "noul", "instructions": "Ok?"}},
+                    },
+                )
+                self.assertEqual(r_bad_aud.status_code, 400)
+
+    def test_multimodal_box_head_when_enabled(self) -> None:
+        mods, created = _make_fake_modules(cuda_available=True, model_cls=_FakeBoxVLModel)
+        server_mod = _load_server_module()
+        png_bytes = _make_test_png_bytes()
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+        with patch.dict(sys.modules, mods), patch.dict(os.environ, {}, clear=True):
+            with TestClient(server_mod.app) as client:
+                m = created[0]
+                self.assertTrue(client.get("/health").json()["capabilities"]["box"])
+
+                r = client.post(
+                    "/v1/systemone",
+                    json={
+                        "model": "herb-240m-vl",
+                        "state": "UI screen",
+                        "assets": {"img": {"type": "image", "format": "png", "data_base64": png_b64}},
+                        "questions": {
+                            "has_btn": {"type": "noul", "instructions": "Is there a submit button?"},
+                            "btn_box": {"type": "box", "instructions": "Locate submit button"},
+                        },
+                    },
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                body = r.json()
+                self.assertEqual(list(body["answers"].keys()), ["has_btn", "btn_box"])
+                self.assertEqual(body["answers"]["btn_box"]["type"], "box")
+                self.assertAlmostEqual(body["answers"]["btn_box"]["confidence"], 0.94, places=6)
+                self.assertEqual(body["usage"]["input_tokens"], 28 + 19)
+                self.assertEqual(m.calls[-1][0], "box")
 
 
 if __name__ == "__main__":

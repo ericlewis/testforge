@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import json
+import math
 import statistics
+import struct
 import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
+import wave
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -271,6 +278,79 @@ def _assert_probs_sum(probs: dict[str, float]) -> None:
         raise AssertionError(f"Expected probabilities to sum to ~1.0, got {tot} ({probs})")
 
 
+def _make_test_png_bytes(width: int = 32, height: int = 32) -> bytes:
+    """Generate a minimal valid RGB PNG in pure stdlib."""
+    raw_rows = b"".join(b"\x00" + (b"\x20\x80\xe0" * width) for _ in range(height))
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(raw_rows)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _make_test_wav_bytes(duration_s: float = 0.25, sample_rate: int = 16000) -> bytes:
+    """Generate a minimal valid mono 16-bit PCM WAV tone in pure stdlib."""
+    n_samples = max(1, int(round(duration_s * sample_rate)))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        samples = [
+            int(12000 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate))
+            for i in range(n_samples)
+        ]
+        wf.writeframes(struct.pack(f"<{n_samples}h", *samples))
+    return buf.getvalue()
+
+
+def _post_multipart(
+    url: str,
+    fields: dict[str, tuple[str | None, bytes, str]],
+    *,
+    timeout_s: int = 300,
+) -> tuple[int, Any, float]:
+    boundary = f"----HerbSmoke{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, (filename, content, content_type) in fields.items():
+        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
+        if filename is not None:
+            chunks.append(
+                f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode("utf-8")
+            )
+        else:
+            chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n'.encode("utf-8"))
+        chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"))
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(chunks)
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "X-Scale-Up-Timeout": "300",
+            "User-Agent": "testforge-hf-smoke",
+        },
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            parsed = json.loads(resp.read().decode("utf-8"))
+            return resp.status, parsed, elapsed_ms
+    except urllib.error.HTTPError as err:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        detail = err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {err.code} after {elapsed_ms:.1f}ms: {detail}") from err
+
+
 def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list[dict[str, Any]]:
     """Runs unauthenticated public /health, 6 POST checks, and a 5-call warm latency loop."""
     if not endpoint_url:
@@ -465,6 +545,102 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
 
         print(f"[PASS] {label:18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
         results.append({"case": label, "latency_ms": round(ms, 2), "response": body})
+
+    caps = h_body.get("capabilities") if isinstance(h_body.get("capabilities"), dict) else {}
+    supports_vision = bool(caps.get("vision"))
+    supports_audio = bool(caps.get("audio"))
+
+    if supports_vision:
+        png_bytes = _make_test_png_bytes()
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+        st, body, ms = _post_json(
+            f"{base}/v1/systemone",
+            {
+                "model": smoke_model,
+                "state": "Inspect the attached sample image.",
+                "assets": {"img": {"type": "image", "format": "png", "data_base64": png_b64}},
+                "questions": {
+                    "has_blue": {"type": "noul", "instructions": "Does the image contain blue tones?"},
+                },
+            },
+        )
+        assert st == 200 and "has_blue" in body.get("answers", {}), f"systemone_image failed: {body}"
+        print(f"[PASS] {'systemone_image':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+        results.append({"case": "systemone_image", "latency_ms": round(ms, 2), "response": body})
+
+        mp_req = json.dumps(
+            {
+                "model": smoke_model,
+                "state": "Inspect the uploaded multipart image.",
+                "assets": {"img": {"type": "image", "format": "png", "part": "img"}},
+                "questions": {
+                    "has_blue": {"type": "noul", "instructions": "Does the image contain blue tones?"},
+                },
+            }
+        ).encode("utf-8")
+        st, body, ms = _post_multipart(
+            f"{base}/v1/systemone",
+            {
+                "request": (None, mp_req, "application/json"),
+                "img": ("sample.png", png_bytes, "image/png"),
+            },
+        )
+        assert st == 200 and "has_blue" in body.get("answers", {}), f"systemone_multipart failed: {body}"
+        print(f"[PASS] {'systemone_multipart':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+        results.append({"case": "systemone_multipart", "latency_ms": round(ms, 2), "response": body})
+
+        st, body, ms = _post_json(
+            f"{base}/v1/predict",
+            {
+                "state": "Direct predict image check.",
+                "images": [png_b64],
+                "questions": {"has_blue": {"type": "noul", "instructions": "Is the image predominantly blue?"}},
+            },
+        )
+        assert st == 200 and "has_blue" in body.get("answers", {}), f"predict_image failed: {body}"
+        print(f"[PASS] {'predict_image':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+        results.append({"case": "predict_image", "latency_ms": round(ms, 2), "response": body})
+
+    if supports_audio:
+        wav_bytes = _make_test_wav_bytes()
+        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+
+        st, body, ms = _post_json(
+            f"{base}/v1/systemone",
+            {
+                "model": smoke_model,
+                "state": "Inspect the attached audio clip.",
+                "assets": {"clip": {"type": "audio", "format": "wav", "data_base64": wav_b64}},
+                "questions": {
+                    "has_tone": {"type": "noul", "instructions": "Does the audio contain a steady tone?"},
+                },
+            },
+        )
+        assert st == 200 and "has_tone" in body.get("answers", {}), f"systemone_audio failed: {body}"
+        print(f"[PASS] {'systemone_audio':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+        results.append({"case": "systemone_audio", "latency_ms": round(ms, 2), "response": body})
+
+        if supports_vision:
+            png_bytes = _make_test_png_bytes()
+            png_b64 = base64.b64encode(png_bytes).decode("ascii")
+            st, body, ms = _post_json(
+                f"{base}/v1/systemone",
+                {
+                    "model": smoke_model,
+                    "state": "Cross-modal image and audio check.",
+                    "assets": {
+                        "img": {"type": "image", "format": "png", "data_base64": png_b64},
+                        "clip": {"type": "audio", "format": "wav", "data_base64": wav_b64},
+                    },
+                    "questions": {
+                        "joint": {"type": "noul", "instructions": "Are both media inputs valid?"},
+                    },
+                },
+            )
+            assert st == 200 and "joint" in body.get("answers", {}), f"systemone_av failed: {body}"
+            print(f"[PASS] {'systemone_av':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+            results.append({"case": "systemone_av", "latency_ms": round(ms, 2), "response": body})
 
     warm_payload = {
         "state": "Invoice #418 ($240.00) was paid on 2026-11-26 via ACH.",
