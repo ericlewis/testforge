@@ -13,7 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_IMAGE = "ghcr.io/ericlewis/testforge-train:cu132"
 DEFAULT_ONSTART_CMD = "/usr/local/bin/testforge-onstart.sh"
-DEFAULT_HF_BUCKET = "ericlewis/tern-decisions-master-v20"
+DEFAULT_HF_BUCKET = "ericlewis/tern-decisions-master-v20-bucket"
 DEFAULT_GIT_REPO = "https://github.com/ericlewis/testforge.git"
 DEFAULT_SECRETS_PATH = Path("~/.config/testforge/secrets.env")
 DEFAULT_VAST_KEY_PATHS: tuple[Path, ...] = (

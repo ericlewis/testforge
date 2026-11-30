@@ -29,7 +29,7 @@ Optional flags:
 - **On-start Script:** `/usr/local/bin/testforge-onstart.sh`
 - **Recommended Environment Variables:**
   - `HF_TOKEN=<your_token>` (authenticates private HF Storage Buckets, datasets, and models; `HF_XET_HIGH_PERFORMANCE=1` is baked in)
-  - `HF_BUCKET=ericlewis/tern-decisions-master-v20` (private HF Storage Bucket synced into `/dev/shm/bucket` on boot, verified via `SHA256SUMS`, and symlinked to standard `/dev/shm` paths; also supports `HF_BUCKET_DEST`, `HF_BUCKET_SUBPATHS`, `HF_BUCKET_SYNC_ON_START=0`)
+  - `HF_BUCKET=ericlewis/tern-decisions-master-v20-bucket` (private HF Storage Bucket synced into `/dev/shm/bucket` on boot, verified via `SHA256SUMS`, and symlinked to standard `/dev/shm` paths; also supports `HF_BUCKET_DEST`, `HF_BUCKET_SUBPATHS`, `HF_BUCKET_SYNC_ON_START=0`)
   - `HF_DATASET_REPO=<owner/dataset>` (optional fallback if storing the pack as an HF dataset repo instead of a bucket; supports `HF_DATASET_REVISION`, `HF_DATASET_DEST`, `HF_DATASET_SYNC_ON_START=0`)
   - `HF_MODEL_REPOS=<repo1 repo2>` (optional space-separated HF model repos downloaded into `/dev/shm/models/<name>` on boot)
   - `SYNC_SSH_PUBKEY=<ssh-ed25519 ...>` (optional key appended to `/root/.ssh/authorized_keys` for peer `rsync` across clusters)

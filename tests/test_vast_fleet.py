@@ -128,6 +128,8 @@ def test_build_launch_args_and_redaction() -> None:
     assert "hf_supersecret123" in exec_env
     assert "hf_supersecret123" not in disp_env
     assert "<REDACTED>" in disp_env
+    assert "HF_BUCKET=ericlewis/tern-decisions-master-v20-bucket" in disp_env
+    assert vast_fleet.DEFAULT_HF_BUCKET == "ericlewis/tern-decisions-master-v20-bucket"
     assert "SYNC_SSH_PUBKEY='ssh-ed25519 AAAA test@hub'" in disp_env
 
 

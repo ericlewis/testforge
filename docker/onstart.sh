@@ -56,7 +56,7 @@ verify_and_link_master_tree() {
   link_if_present "stage3_pending/v21_v10_novel_s2_unscored.parquet" "/dev/shm/v21_karpo/data/v21_v10_novel_s2_unscored.parquet"
 }
 
-# Optionally pull private Hugging Face Storage Bucket artifacts (e.g. ericlewis/tern-decisions-master-v20) into /dev/shm on boot
+# Optionally pull private Hugging Face Storage Bucket artifacts (e.g. ericlewis/tern-decisions-master-v20-bucket) into /dev/shm on boot
 if [ -n "${HF_BUCKET:-}" ] && [ "${HF_BUCKET_SYNC_ON_START:-1}" != "0" ]; then
   BUCKET_URI="${HF_BUCKET}"
   case "${BUCKET_URI}" in
