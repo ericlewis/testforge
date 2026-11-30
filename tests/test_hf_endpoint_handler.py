@@ -185,6 +185,34 @@ class _FakeVLModel(_FakeModel):
         super().__init__(load_args, load_kwargs)
         self.vision_encoder = object()
 
+    def decide(self, *args, **kwargs) -> dict:
+        self.calls.append(("decide", args, kwargs))
+        kind = kwargs.get("kind") or ("choice" if kwargs.get("options") else "noul")
+        if kind == "noul":
+            return {"verdict": True, "score": 0.91, "probabilities": {"true": 0.91, "false": 0.09}, "input_tokens": 25}
+        if kind == "score":
+            return {"score": "2", "expected": 1.8, "probabilities": {"0": 0.1, "1": 0.1, "2": 0.8}, "input_tokens": 30}
+        return {"choice": "a", "probabilities": {"a": 0.85, "b": 0.15}, "input_tokens": 28}
+
+    def ask_many(self, *args, **kwargs) -> list[dict]:
+        self.calls.append(("ask_many", args, kwargs))
+        out = []
+        for q in args[1]:
+            qt = q.get("type") if isinstance(q, dict) else "noul"
+            if qt == "choice":
+                opts = q.get("options") or q.get("criteria") or {"a": "A", "b": "B"}
+                keys = list(opts.keys()) if isinstance(opts, dict) else [str(x) for x in opts]
+                probs = {k: (0.85 if idx == 0 else 0.15 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
+                out.append({"choice": keys[0], "probabilities": probs, "input_tokens": 35})
+            elif qt == "score":
+                lvls = q.get("levels") or q.get("criteria") or ["0", "1", "2"]
+                keys = list(lvls.keys()) if isinstance(lvls, dict) else [str(i) for i in range(len(lvls))]
+                probs = {k: (0.8 if idx == len(keys) - 1 else 0.2 / max(1, len(keys) - 1)) for idx, k in enumerate(keys)}
+                out.append({"score": keys[-1], "expected": 1.8, "probabilities": probs, "input_tokens": 40})
+            else:
+                out.append({"verdict": True, "score": 0.92, "probabilities": {"true": 0.92, "false": 0.08}, "input_tokens": 28})
+        return out
+
 
 class _FakeOmniModel(_FakeVLModel):
     def __init__(self, load_args: tuple, load_kwargs: dict) -> None:
@@ -1102,9 +1130,28 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
                     },
                 )
                 self.assertEqual(r_pred.status_code, 200, r_pred.text)
+                self.assertEqual(r_pred.json()["answers"]["match"]["type"], "noul")
+                self.assertAlmostEqual(r_pred.json()["answers"]["match"]["noul"], 0.92, places=6)
                 _, _, kw_pred = m.calls[-1]
                 self.assertEqual(kw_pred["images"], [png_bytes])
                 self.assertEqual(kw_pred["audio"]["sampling_rate"], 16000)
+
+                # Direct / choose + verify + score normalization for HerbMultimodalForDecisions outputs
+                r_choose = client.post(
+                    "/",
+                    json={"state": "s", "question": "q", "options": {"a": "A", "b": "B"}, "kind": "choice"},
+                )
+                self.assertEqual(r_choose.status_code, 200)
+                self.assertEqual(r_choose.json()["type"], "choice")
+
+                r_verify = client.post(
+                    "/",
+                    json={"state": "s", "question": "q?", "kind": "noul"},
+                )
+                self.assertEqual(r_verify.status_code, 200)
+                self.assertEqual(r_verify.json()["type"], "noul")
+                self.assertIs(r_verify.json()["value"], True)
+                self.assertAlmostEqual(r_verify.json()["noul"], 0.91, places=6)
 
                 # Multipart image + audio upload
                 req_json = json.dumps(

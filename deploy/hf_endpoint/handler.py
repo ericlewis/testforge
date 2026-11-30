@@ -241,6 +241,39 @@ def _compute_usage(results: Sequence[Any]) -> dict[str, int]:
     return {"input_tokens": max(0, total_input_tokens), "output_tokens": 0}
 
 
+def _normalize_model_result(ans: Any, *, inferred_type: str | None = None) -> Any:
+    """Normalizes `HerbMultimodalForDecisions` outputs (missing `type`, `verdict` vs `value`) to Herb API parity."""
+    if not isinstance(ans, Mapping):
+        return ans
+    out = dict(ans)
+    ans_type = _normalize_kind(out.get("type")) or _normalize_kind(inferred_type)
+    if ans_type is None:
+        if "choice" in out:
+            ans_type = "choice"
+        elif "expected" in out:
+            ans_type = "score"
+        elif "verdict" in out or "value" in out or "noul" in out:
+            ans_type = "noul"
+        elif "top" in out and "left" in out and "bottom" in out and "right" in out:
+            ans_type = "box"
+
+    if ans_type is not None:
+        out["type"] = ans_type
+
+    if ans_type == "noul":
+        probs = out.get("probabilities")
+        if "value" not in out and "verdict" in out:
+            out["value"] = bool(out["verdict"])
+        if "noul" not in out:
+            if isinstance(probs, Mapping) and _is_number(probs.get("true")):
+                out["noul"] = float(probs["true"])
+            elif _is_number(out.get("score")):
+                out["noul"] = float(out["score"])
+        if "value" not in out and _is_number(out.get("noul")):
+            out["value"] = float(out["noul"]) >= 0.5
+    return out
+
+
 def _enrich_systemone_answer(ans: Any, spec: Any, *, strict: bool = False) -> Any:
     if not isinstance(ans, Mapping):
         return ans
@@ -765,9 +798,11 @@ class EndpointHandler:
         if other_qids:
             q_list = [_normalize_question_spec(questions[qid]) for qid in other_qids]
             other_results = self._call_model(self.model.ask_many, payload["state"], q_list, **batch_kwargs)
-            for qid, ans in zip(other_qids, other_results):
-                raw_results_by_qid[qid] = ans
-                all_results.append(ans)
+            for qid, q_spec, ans in zip(other_qids, q_list, other_results):
+                q_t = q_spec.get("type") if isinstance(q_spec, Mapping) else "noul"
+                norm_ans = _normalize_model_result(ans, inferred_type=q_t)
+                raw_results_by_qid[qid] = norm_ans
+                all_results.append(norm_ans)
 
         if box_qids:
             box_kwargs: dict[str, Any] = {"images": batch_kwargs["images"]}
@@ -778,8 +813,9 @@ class EndpointHandler:
                 spec = questions[qid]
                 instr = spec.get("instructions") if isinstance(spec, Mapping) else ""
                 ans = self._call_model(self.model.box, payload["state"], instr or "", **box_kwargs)
-                raw_results_by_qid[qid] = ans
-                all_results.append(ans)
+                norm_ans = _normalize_model_result(ans, inferred_type="box")
+                raw_results_by_qid[qid] = norm_ans
+                all_results.append(norm_ans)
 
         return {
             "model": self.model_name,
@@ -814,7 +850,14 @@ class EndpointHandler:
                 req_copy.pop("image", None)
                 req_copy.update(media_kw)
                 normalized_requests.append(req_copy)
-            return self._call_model(self.model.decide_batch, normalized_requests, **self._batch_kwargs(payload))
+            raw_out = self._call_model(self.model.decide_batch, normalized_requests, **self._batch_kwargs(payload))
+            return [
+                _normalize_model_result(
+                    item,
+                    inferred_type=(req.get("kind", req.get("type")) if isinstance(req, Mapping) else None),
+                )
+                for item, req in zip(raw_out, normalized_requests)
+            ]
 
         # 2. Shared-state multi-question batch:
         #    a) keyed dict {"state": ..., "questions": {qid: spec}} -> {"model": ..., "answers": {qid: result}, "usage": ...}
@@ -824,9 +867,16 @@ class EndpointHandler:
             if isinstance(questions, Mapping):
                 qids = list(questions.keys())
                 q_list = [_normalize_question_spec(questions[qid]) for qid in qids]
-                results = self._call_model(
+                raw_results = self._call_model(
                     self.model.ask_many, payload.get("state"), q_list, **self._batch_kwargs(payload)
                 )
+                results = [
+                    _normalize_model_result(
+                        ans,
+                        inferred_type=(spec.get("type") if isinstance(spec, Mapping) else "noul"),
+                    )
+                    for ans, spec in zip(raw_results, q_list)
+                ]
                 return {
                     "model": self.model_name,
                     "answers": {
@@ -837,9 +887,16 @@ class EndpointHandler:
                 }
             if isinstance(questions, list):
                 q_list = [_normalize_question_spec(q) for q in questions]
-                return self._call_model(
+                raw_results = self._call_model(
                     self.model.ask_many, payload.get("state"), q_list, **self._batch_kwargs(payload)
                 )
+                return [
+                    _normalize_model_result(
+                        ans,
+                        inferred_type=(spec.get("type") if isinstance(spec, Mapping) else "noul"),
+                    )
+                    for ans, spec in zip(raw_results, q_list)
+                ]
             raise ValueError("`questions` must be a dict `{qid: spec}` or a list of question strings/objects.")
 
         # 3. Single decision: choose / verify (noul) / score
@@ -854,7 +911,7 @@ class EndpointHandler:
         levels = payload.get("levels")
         kind = _normalize_kind(payload.get("kind", payload.get("type")))
 
-        return self._call_model(
+        raw_res = self._call_model(
             self.model.decide,
             payload.get("state"),
             question,
@@ -863,3 +920,4 @@ class EndpointHandler:
             kind=kind,
             **self._common_kwargs(payload, include_orders=True),
         )
+        return _normalize_model_result(raw_res, inferred_type=kind)
