@@ -92,6 +92,11 @@ from testforge.training.dsbm_tournament import (
     passes_full_di03_gate,
     select_stage2_shortlist,
 )
+from testforge.training.lwf_lab import (
+    LwFTrainConfig,
+    ties_dsbm_merge,
+    train_lwf_arm,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_autoresearch_8gpu import (  # noqa: E402
@@ -430,28 +435,74 @@ def _run_worker_arm(args: argparse.Namespace) -> None:
     arm_slices = _filter_daemon_subset(all_slices, spec["subset"])
     check_items, _ = load_eval_items(wave_dir / "check_split.jsonl", seed=0)
 
-    # Note: `build_daemon_arm_specs` already scales enc_lr/head_lr by `lr_scale`.
-    warm = WarmInProcessHerbBackend(
-        base_backbone=meta["parent_ckpt"],
-        replay_parquets=[meta["replay_parquet"]],
-        max_steps=int(spec["steps"]),
-        batch_size=int(spec["batch_size"]),
-        grad_accum=int(spec["grad_accum"]),
-        max_seq_len=int(spec["max_seq_len"]),
-        eval_max_seq_len=8192,
-        encoder_lr=float(spec["enc_lr"]),
-        head_lr=float(spec["head_lr"]),
-        llrd=float(spec["llrd"]),
-        slice_upsample_ratio=float(spec["upsample"]),
-        anchor_soup_weight=float(spec["soup"]),
-        preserve_base_calibration=True,
-        seed=int(meta["seed"]) + int(spec["seed_off"]) * 23,
-    )
-    with warm:
-        ref = warm.train(arm_slices, step_tag=f"{meta['tag']}_arm{arm_idx}_{spec['name']}")
-        preds = warm.score(check_items, model_ref=ref)
-        metrics = evaluate_predictions(check_items, preds)
-        ckpt_dir = warm.save_checkpoint(ref, arm_dir / "ckpt")
+    if meta.get("use_lwf_lab"):
+        import pyarrow.parquet as pq
+
+        replay_rows = pq.read_table(meta["replay_parquet"]).to_pylist()
+        target_rows = [r for s in arm_slices for r in s.rows]
+        ckpt_dir = arm_dir / "ckpt"
+        lwf_cfg = LwFTrainConfig(
+            max_steps=int(spec["steps"]),
+            batch_size=int(spec["batch_size"]),
+            grad_accum=int(spec["grad_accum"]),
+            max_seq_len=int(meta.get("lwf_max_seq_len", max(16384, int(spec["max_seq_len"])))),
+            max_tokens_per_batch=int(meta.get("lwf_max_tokens_per_batch", 24576)),
+            gradient_checkpointing=False,
+            encoder_lr=float(spec["enc_lr"]),
+            head_lr=float(spec["head_lr"]),
+            llrd=float(spec["llrd"]),
+            slice_upsample_ratio=float(spec["upsample"]),
+            distill_mode="switch_dual_t",
+            alpha_kd=0.70,
+            tau=2.0,
+            beta_lwf=float(meta.get("beta_lwf", 1.5)),
+            tau_lwf=2.0,
+            replay_kd_weight=float(meta.get("replay_kd_weight", 0.0)),
+            ema_mode="polyak",
+            polyak_decay=0.992,
+            seed=int(meta["seed"]) + int(spec["seed_off"]) * 23,
+        )
+        train_lwf_arm(
+            meta["parent_ckpt"],
+            target_rows,
+            replay_rows,
+            lwf_cfg,
+            ckpt_dir,
+            attn_implementation="auto",
+        )
+        warm = WarmInProcessHerbBackend(
+            base_backbone=str(ckpt_dir),
+            batch_size=8,
+            eval_max_seq_len=32768,
+            attention_mode="flat",
+            seed=lwf_cfg.seed,
+        )
+        with warm:
+            preds = warm.score(check_items, model_ref=str(ckpt_dir))
+            metrics = evaluate_predictions(check_items, preds)
+    else:
+        # Note: `build_daemon_arm_specs` already scales enc_lr/head_lr by `lr_scale`.
+        warm = WarmInProcessHerbBackend(
+            base_backbone=meta["parent_ckpt"],
+            replay_parquets=[meta["replay_parquet"]],
+            max_steps=int(spec["steps"]),
+            batch_size=int(spec["batch_size"]),
+            grad_accum=int(spec["grad_accum"]),
+            max_seq_len=int(spec["max_seq_len"]),
+            eval_max_seq_len=8192,
+            encoder_lr=float(spec["enc_lr"]),
+            head_lr=float(spec["head_lr"]),
+            llrd=float(spec["llrd"]),
+            slice_upsample_ratio=float(spec["upsample"]),
+            anchor_soup_weight=float(spec["soup"]),
+            preserve_base_calibration=True,
+            seed=int(meta["seed"]) + int(spec["seed_off"]) * 23,
+        )
+        with warm:
+            ref = warm.train(arm_slices, step_tag=f"{meta['tag']}_arm{arm_idx}_{spec['name']}")
+            preds = warm.score(check_items, model_ref=ref)
+            metrics = evaluate_predictions(check_items, preds)
+            ckpt_dir = warm.save_checkpoint(ref, arm_dir / "ckpt")
 
     res = {
         "arm_idx": arm_idx,
@@ -532,6 +583,28 @@ def _run_daemon(args: argparse.Namespace) -> None:
     firewall: SixGramFirewall = build_eval_firewall(split)
     fw_extra = 0
     seen_fw_paths: set[Path] = set()
+    if (suite_dir / "manifest.json").is_file() and kit_dir.is_dir():
+        try:
+            if str(kit_dir) not in sys.path:
+                sys.path.insert(0, str(kit_dir))
+            from decision_index.suite.io import Suite
+
+            suite = Suite(suite_dir, "0.3")
+            seen_suite_ids: set[str] = set()
+            for row in suite.rows(apply_exclusions=True):
+                rid = str((row.get("_evaluation") or {}).get("run_id") or row.get("id") or "")
+                if rid and rid in seen_suite_ids:
+                    continue
+                if rid:
+                    seen_suite_ids.add(rid)
+                st = row.get("state")
+                if st is not None:
+                    s = st if isinstance(st, str) else json.dumps(st, ensure_ascii=False, sort_keys=True)
+                    firewall.add_protected(s)
+                    fw_extra += 1
+        except Exception as exc:
+            print(f"[daemon] WARN full Suite(0.3) firewall fallback ({exc})", flush=True)
+
     for gz_path in (eval_dir / "fixed-1k.jsonl.gz", stage2_eval_dir / "fixed-1k.jsonl.gz", suite_dir / "selected-rows.jsonl.gz"):
         rp = gz_path.resolve() if gz_path.exists() else gz_path
         if rp in seen_fw_paths:
@@ -553,7 +626,24 @@ def _run_daemon(args: argparse.Namespace) -> None:
         f"SixGramFirewall indexed +{fw_extra:,} DI 0.3 states in {time.perf_counter() - t_fw:.1f}s",
         flush=True,
     )
-    _build_firewalled_replay(stage2_pq, replay_12k, firewall, target_rows=12000, seed=args.seed)
+    replay_src_pq = Path(args.replay_src_pq) if getattr(args, "replay_src_pq", "") else None
+    if replay_src_pq is not None and replay_src_pq.is_file():
+        from run_autoresearch_lab_8gpu import _build_stratified_clean_replay
+
+        replay_12k = persist_dir / "replay_stratified_40000.parquet"
+        _build_stratified_clean_replay(
+            replay_src_pq,
+            replay_12k,
+            firewall,
+            target_rows=40000,
+            max_per_source=1400,
+            max_chars=140000,
+            longctx_min_chars=5000,
+            longctx_reserve=4000,
+            seed=args.seed,
+        )
+    else:
+        _build_firewalled_replay(stage2_pq, replay_12k, firewall, target_rows=12000, seed=args.seed)
 
     if not best_ckpt.is_dir():
         _atomic_replace_dir(base_model, best_ckpt)
@@ -920,6 +1010,11 @@ def _run_daemon(args: argparse.Namespace) -> None:
                         "seed": int(args.seed) + wave_idx * 101,
                         "lr_scale": lr_scale,
                         "steps_scale": steps_scale,
+                        "use_lwf_lab": bool(getattr(args, "use_lwf_lab", False)),
+                        "replay_kd_weight": float(getattr(args, "replay_kd_weight", 0.0)),
+                        "beta_lwf": float(getattr(args, "beta_lwf", 1.5)),
+                        "lwf_max_seq_len": int(getattr(args, "lwf_max_seq_len", 16384)),
+                        "lwf_max_tokens_per_batch": int(getattr(args, "lwf_max_tokens_per_batch", 24576)),
                         "slices": _serialize_slices(wave_slices),
                     }
                 ),
@@ -1027,6 +1122,54 @@ def _run_daemon(args: argparse.Namespace) -> None:
                         f"soft_nll={ov['soft_nll']:.4f} ({gain:+.4f}) ece={ov['ece']:.4f} ({ece_delta:+.4f})",
                         flush=True,
                     )
+                raw_top = sorted(
+                    [c for c in candidates if c["kind"] == "raw_arm"],
+                    key=lambda x: -x["check_gain"],
+                )
+                if len(raw_top) >= 3:
+                    d0, d1, d2 = Path(raw_top[0]["ckpt_dir"]), Path(raw_top[1]["ckpt_dir"]), Path(raw_top[2]["ckpt_dir"])
+                    ties_specs = [
+                        ("ties_dsbm_top3_s12_anc60", [(d0, 0.15), (d1, 0.13), (d2, 0.12)], 12, 0.80, 0.70, 0.60),
+                        ("ties_dsbm_top3_s14_anc50_d70", [(d0, 0.20), (d1, 0.16), (d2, 0.14)], 14, 0.70, 0.65, 0.50),
+                    ]
+                    for t_name, t_donors, t_split, t_trim, t_head_anc, t_anc in ties_specs:
+                        t_dir = wave_dir / t_name / "ckpt"
+                        ties_dsbm_merge(
+                            parent_snapshot,
+                            t_donors,
+                            split_layer=t_split,
+                            lo_alpha=0.0,
+                            trim_density=t_trim,
+                            sign_consensus=True,
+                            head_anchor_weight=t_head_anc,
+                            out_dir=t_dir,
+                        )
+                        m_preds = scorer.score(split.check, model_ref=str(t_dir))
+                        m_met = evaluate_predictions(split.check, m_preds)
+                        ov = m_met["overall"]
+                        gain = round(base_nll - float(ov["soft_nll"]), 6)
+                        ece_delta = round(float(ov["ece"]) - base_ece, 6)
+                        acc_delta = round(float(ov["accuracy"]) - base_acc, 6)
+                        candidates.append(
+                            {
+                                "name": t_name,
+                                "kind": "ties_dsbm",
+                                "strategy": "ties_dsbm",
+                                "anchor_weight": t_anc,
+                                "head_anchor_weight": t_head_anc,
+                                "wise_alpha": 1.0 - t_anc,
+                                "ckpt_dir": str(t_dir),
+                                "check_overall": ov,
+                                "check_gain": gain,
+                                "ece_delta": ece_delta,
+                                "acc_delta": acc_delta,
+                            }
+                        )
+                        print(
+                            f"[wave {wave_idx}] TIES {t_name:32s}: acc={ov['accuracy']:.4f} ({acc_delta:+.4f}) "
+                            f"soft_nll={ov['soft_nll']:.4f} ({gain:+.4f}) ece={ov['ece']:.4f} ({ece_delta:+.4f})",
+                            flush=True,
+                        )
             del scorer
             gc.collect()
             torch.cuda.empty_cache()
@@ -1331,6 +1474,12 @@ def main() -> int:
     parser.add_argument("--mine-pool", type=int, default=6000)
     parser.add_argument("--mine-top-k", type=int, default=600)
     parser.add_argument("--mine-gpus", type=int, default=8)
+    parser.add_argument("--use-lwf-lab", action="store_true", help="Train daemon worker arms via native flat Pure-LwF up-to-32k trainer")
+    parser.add_argument("--replay-kd-weight", type=float, default=0.0)
+    parser.add_argument("--beta-lwf", type=float, default=1.5)
+    parser.add_argument("--lwf-max-seq-len", type=int, default=16384)
+    parser.add_argument("--lwf-max-tokens-per-batch", type=int, default=24576)
+    parser.add_argument("--replay-src-pq", type=str, default="")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
