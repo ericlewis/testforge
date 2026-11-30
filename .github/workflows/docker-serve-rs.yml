@@ -9,14 +9,26 @@ on:
       - ".github/workflows/docker-serve-rs.yml"
   workflow_dispatch:
     inputs:
+      target:
+        description: "Build target preset ('default' = sm_89 + FA2 rust-cu126, 't4' = sm_75 cuda-only t4-cu126)"
+        type: choice
+        options:
+          - default
+          - t4
+        required: false
+        default: "default"
       tag:
-        description: "Primary Docker image tag"
+        description: "Primary Docker image tag (ignored when target=t4)"
         required: false
         default: "rust-cu126"
       cuda_compute_cap:
-        description: "Target CUDA compute capability (e.g. 89 for L4, 80 for A100, 90 for H100)"
+        description: "Target CUDA compute capability (e.g. 89 for L4, 80 for A100, 90 for H100, 75 for T4; ignored when target=t4)"
         required: false
         default: "89"
+      cargo_features:
+        description: "Cargo features (e.g. cuda,flash-attn or cuda; ignored when target=t4)"
+        required: false
+        default: "cuda,flash-attn"
 
 permissions:
   contents: read
@@ -59,14 +71,34 @@ jobs:
         run: |
           OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           SHORT_SHA="${GITHUB_SHA::7}"
-          TAG="${{ github.event.inputs.tag || 'rust-cu126' }}"
-          CAP="${{ github.event.inputs.cuda_compute_cap || '89' }}"
-          echo "image=ghcr.io/${OWNER_LOWER}/herb-serve" >> "$GITHUB_OUTPUT"
+          IMAGE="ghcr.io/${OWNER_LOWER}/herb-serve"
+          TARGET="${{ github.event.inputs.target || 'default' }}"
+          if [ "${TARGET}" = "t4" ]; then
+            TAG="t4-cu126"
+            CAP="75"
+            FEATURES="cuda"
+            TAGS="${IMAGE}:${TAG},${IMAGE}:t4-sha-${SHORT_SHA}"
+            CACHE_SCOPE="herb-serve-rs-sm75-cuda"
+          else
+            TAG="${{ github.event.inputs.tag || 'rust-cu126' }}"
+            CAP="${{ github.event.inputs.cuda_compute_cap || '89' }}"
+            FEATURES="${{ github.event.inputs.cargo_features || 'cuda,flash-attn' }}"
+            TAGS="${IMAGE}:rust-latest,${IMAGE}:${TAG},${IMAGE}:rust-sha-${SHORT_SHA}"
+            if [ "${FEATURES}" = "cuda,flash-attn" ]; then
+              CACHE_SCOPE="herb-serve-rs-sm${CAP}"
+            else
+              CACHE_SCOPE="herb-serve-rs-sm${CAP}-nofa2"
+            fi
+          fi
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "cuda_compute_cap=${CAP}" >> "$GITHUB_OUTPUT"
+          echo "cargo_features=${FEATURES}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "cache_scope=${CACHE_SCOPE}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push linux/amd64 Rust CUDA+FA2 image
+      - name: Build and push linux/amd64 Rust CUDA image
         uses: docker/build-push-action@v7
         with:
           context: deploy/herb_serve_rs
@@ -75,9 +107,7 @@ jobs:
           push: true
           build-args: |
             CUDA_COMPUTE_CAP=${{ steps.meta.outputs.cuda_compute_cap }}
-          tags: |
-            ${{ steps.meta.outputs.image }}:rust-latest
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.image }}:rust-sha-${{ steps.meta.outputs.short_sha }}
-          cache-from: type=gha,scope=herb-serve-rs-sm${{ steps.meta.outputs.cuda_compute_cap }}
-          cache-to: type=gha,scope=herb-serve-rs-sm${{ steps.meta.outputs.cuda_compute_cap }},mode=max
+            CARGO_FEATURES=${{ steps.meta.outputs.cargo_features }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=${{ steps.meta.outputs.cache_scope }}
+          cache-to: type=gha,scope=${{ steps.meta.outputs.cache_scope }},mode=max

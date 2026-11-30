@@ -2,9 +2,13 @@ use anyhow::{Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{embedding, linear_no_bias, ops, rotary_emb, Embedding, Linear, Module, VarBuilder};
 use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 
 use crate::config::UltrabertConfig;
+use crate::model::nn_ops::key_pad_to_additive_mask;
 use crate::render::SequencePass;
+
+const DENSE_WINDOW_SEQ_LIMIT: usize = 512;
 
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
     ops::rms_norm(x, weight, eps)
@@ -118,10 +122,8 @@ impl UltrabertLayer {
         hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
-        global_mask: Option<&Tensor>,
-        local_mask: Option<&Tensor>,
-        valid_lens: &[usize],
-        has_padding: bool,
+        pad_mask: Option<&Tensor>,
+        band_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _h) = hidden_states.dims3()?;
         let residual = hidden_states;
@@ -153,13 +155,17 @@ impl UltrabertLayer {
 
         let scale = 1.0 / (self.head_dim as f64).sqrt();
         let attn_out = if let Some(w) = self.local_window {
-            if seq_len > 512 {
-                blocked_sliding_window_attention(&q, &k, &v, w, scale, valid_lens, has_padding)?
+            if seq_len > DENSE_WINDOW_SEQ_LIMIT {
+                if let Some(canon_band) = band_mask {
+                    blocked_sliding_window_attention(&q, &k, &v, w, scale, canon_band, pad_mask)?
+                } else {
+                    dense_attention(&q, &k, &v, scale, None, pad_mask)?
+                }
             } else {
-                dense_attention(&q, &k, &v, scale, local_mask)?
+                dense_attention(&q, &k, &v, scale, band_mask, pad_mask)?
             }
         } else {
-            dense_attention(&q, &k, &v, scale, global_mask)?
+            dense_attention(&q, &k, &v, scale, None, pad_mask)?
         };
 
         let attn_out = attn_out
@@ -236,17 +242,27 @@ fn dense_attention(
     k: &Tensor,
     v: &Tensor,
     scale: f64,
-    mask: Option<&Tensor>,
+    band_mask: Option<&Tensor>,
+    pad_mask: Option<&Tensor>,
 ) -> candle_core::Result<Tensor> {
     let orig_dtype = q.dtype();
-    let q_f32 = q.to_dtype(DType::F32)?;
-    let k_t_f32 = k.transpose(2, 3)?.contiguous()?.to_dtype(DType::F32)?;
-    let mut scores = (q_f32.matmul(&k_t_f32)? * scale)?;
-    if let Some(m) = mask {
+    let mut scores = {
+        let k_t = k.transpose(2, 3)?.contiguous()?;
+        let raw = q.contiguous()?.matmul(&k_t)?;
+        (raw.to_dtype(DType::F32)? * scale)?
+    };
+    if let Some(m) = band_mask {
         scores = scores.broadcast_add(m)?;
     }
-    let probs = ops::softmax_last_dim(&scores)?.to_dtype(orig_dtype)?;
-    probs.matmul(v)
+    if let Some(m) = pad_mask {
+        scores = scores.broadcast_add(m)?;
+    }
+    let probs = {
+        let probs_f32 = ops::softmax_last_dim(&scores)?;
+        drop(scores);
+        probs_f32.to_dtype(orig_dtype)?
+    };
+    probs.matmul(&v.contiguous()?)
 }
 
 fn blocked_sliding_window_attention(
@@ -255,12 +271,11 @@ fn blocked_sliding_window_attention(
     v: &Tensor,
     window: usize,
     scale: f64,
-    valid_lens: &[usize],
-    has_padding: bool,
+    canon_band: &Tensor,
+    pad_mask: Option<&Tensor>,
 ) -> candle_core::Result<Tensor> {
-    let (b_sz, _heads, seq_len, _d) = q.dims4()?;
+    let (_b_sz, _heads, seq_len, _d) = q.dims4()?;
     let block_size = window.max(1);
-    let device = q.device();
     let orig_dtype = q.dtype();
     let mut out_blocks: Vec<Tensor> = Vec::with_capacity(seq_len.div_ceil(block_size));
 
@@ -272,33 +287,28 @@ fn blocked_sliding_window_attention(
         let k_end = (q_end + window).min(seq_len);
         let k_len = k_end - k_start;
 
-        let q_blk = q.narrow(2, q_start, q_len)?.contiguous()?.to_dtype(DType::F32)?;
-        let k_blk = k
-            .narrow(2, k_start, k_len)?
-            .transpose(2, 3)?
-            .contiguous()?
-            .to_dtype(DType::F32)?;
-        let v_blk = v.narrow(2, k_start, k_len)?.contiguous()?;
+        let mut scores = {
+            let q_blk = q.narrow(2, q_start, q_len)?.contiguous()?;
+            let k_blk = k.narrow(2, k_start, k_len)?.transpose(2, 3)?.contiguous()?;
+            (q_blk.matmul(&k_blk)?.to_dtype(DType::F32)? * scale)?
+        };
 
-        let mut mask_vals = vec![0.0f32; b_sz * q_len * k_len];
-        for b in 0..b_sz {
-            let vlen = valid_lens[b];
-            for qi in 0..q_len {
-                let abs_q = q_start + qi;
-                let row_off = (b * q_len + qi) * k_len;
-                for ki in 0..k_len {
-                    let abs_k = k_start + ki;
-                    let in_window = abs_q.abs_diff(abs_k) <= window;
-                    let valid_k = !has_padding || abs_k < vlen;
-                    if !(in_window && valid_k) {
-                        mask_vals[row_off + ki] = -1e9f32;
-                    }
-                }
-            }
+        let k_canon_start = block_size - (q_start - k_start);
+        let band_blk = canon_band
+            .narrow(2, 0, q_len)?
+            .narrow(3, k_canon_start, k_len)?;
+        scores = scores.broadcast_add(&band_blk)?;
+        if let Some(pm) = pad_mask {
+            let pad_blk = pm.narrow(3, k_start, k_len)?;
+            scores = scores.broadcast_add(&pad_blk)?;
         }
-        let mask_t = Tensor::from_vec(mask_vals, (b_sz, 1, q_len, k_len), device)?;
-        let scores = (q_blk.matmul(&k_blk)? * scale)?.broadcast_add(&mask_t)?;
-        let probs = ops::softmax_last_dim(&scores)?.to_dtype(orig_dtype)?;
+
+        let probs = {
+            let probs_f32 = ops::softmax_last_dim(&scores)?;
+            drop(scores);
+            probs_f32.to_dtype(orig_dtype)?
+        };
+        let v_blk = v.narrow(2, k_start, k_len)?.contiguous()?;
         out_blocks.push(probs.matmul(&v_blk)?);
 
         q_start = q_end;
@@ -307,35 +317,24 @@ fn blocked_sliding_window_attention(
     Tensor::cat(&out_blocks, 2)
 }
 
-fn build_additive_mask(
-    valid_lens: &[usize],
-    seq_len: usize,
-    window: Option<usize>,
-    has_padding: bool,
+fn build_band_mask_gpu(
+    q_start: usize,
+    q_len: usize,
+    k_start: usize,
+    k_len: usize,
+    window: usize,
     device: &Device,
-) -> candle_core::Result<Option<Tensor>> {
-    if window.is_none() && !has_padding {
-        return Ok(None);
-    }
-    let b_sz = valid_lens.len();
-    let mut vals = vec![0.0f32; b_sz * seq_len * seq_len];
-    for (b, &vlen) in valid_lens.iter().enumerate() {
-        for i in 0..seq_len {
-            let row_off = (b * seq_len + i) * seq_len;
-            for j in 0..seq_len {
-                let in_win = match window {
-                    Some(w) => i.abs_diff(j) <= w,
-                    None => true,
-                };
-                let valid_j = !has_padding || j < vlen;
-                if !(in_win && valid_j) {
-                    vals[row_off + j] = -1e9f32;
-                }
-            }
-        }
-    }
-    let t = Tensor::from_vec(vals, (b_sz, 1, seq_len, seq_len), device)?;
-    Ok(Some(t))
+) -> candle_core::Result<Tensor> {
+    let q_idx = Tensor::arange(q_start as f32, (q_start + q_len) as f32, device)?
+        .reshape((1, 1, q_len, 1))?;
+    let k_idx = Tensor::arange(k_start as f32, (k_start + k_len) as f32, device)?
+        .reshape((1, 1, 1, k_len))?;
+    let valid = q_idx
+        .broadcast_sub(&k_idx)?
+        .abs()?
+        .le(window as f32)?
+        .to_dtype(DType::F32)?;
+    valid.affine(1e9_f64, -1e9_f64)
 }
 
 pub struct UltrabertBackbone {
@@ -343,6 +342,8 @@ pub struct UltrabertBackbone {
     layers: Vec<UltrabertLayer>,
     norm: Tensor,
     rope_caches: HashMap<u64, RopeCache>,
+    dense_band_masks: RwLock<HashMap<usize, Tensor>>,
+    blocked_band_masks: RwLock<HashMap<usize, Tensor>>,
     rms_norm_eps: f32,
     pub hidden_size: usize,
     pub num_layers: usize,
@@ -396,6 +397,8 @@ impl UltrabertBackbone {
             layers,
             norm,
             rope_caches,
+            dense_band_masks: RwLock::new(HashMap::new()),
+            blocked_band_masks: RwLock::new(HashMap::new()),
             rms_norm_eps: cfg.rms_norm_eps as f32,
             hidden_size: cfg.hidden_size,
             num_layers: cfg.num_hidden_layers,
@@ -403,6 +406,77 @@ impl UltrabertBackbone {
             dtype,
             device: device.clone(),
         })
+    }
+
+    fn dense_band_mask(&self, window: usize, seq_len: usize) -> Result<Option<Tensor>> {
+        if window + 1 >= seq_len {
+            return Ok(None);
+        }
+        if let Ok(cache) = self.dense_band_masks.read() {
+            if let Some(full) = cache.get(&window) {
+                return Ok(Some(full.narrow(2, 0, seq_len)?.narrow(3, 0, seq_len)?));
+            }
+        }
+        let full = build_band_mask_gpu(
+            0,
+            DENSE_WINDOW_SEQ_LIMIT,
+            0,
+            DENSE_WINDOW_SEQ_LIMIT,
+            window,
+            &self.device,
+        )?;
+        if let Ok(mut cache) = self.dense_band_masks.write() {
+            cache.insert(window, full.clone());
+        }
+        Ok(Some(full.narrow(2, 0, seq_len)?.narrow(3, 0, seq_len)?))
+    }
+
+    fn blocked_band_mask(&self, window: usize) -> Result<Tensor> {
+        if let Ok(cache) = self.blocked_band_masks.read() {
+            if let Some(cached) = cache.get(&window) {
+                return Ok(cached.clone());
+            }
+        }
+        let block_size = window.max(1);
+        let canon = build_band_mask_gpu(
+            block_size,
+            block_size,
+            0,
+            3 * block_size,
+            window,
+            &self.device,
+        )?;
+        if let Ok(mut cache) = self.blocked_band_masks.write() {
+            cache.insert(window, canon.clone());
+        }
+        Ok(canon)
+    }
+
+    fn prepare_batched_context(
+        &self,
+        valid_lens: &[usize],
+        max_len: usize,
+    ) -> Result<(Option<Tensor>, HashMap<usize, Tensor>, HashMap<u64, (Tensor, Tensor)>)> {
+        let pad_mask = key_pad_to_additive_mask(valid_lens, max_len, &self.device)?;
+        let mut band_masks: HashMap<usize, Tensor> = HashMap::new();
+        for layer in &self.layers {
+            if let Some(w) = layer.local_window {
+                if let std::collections::hash_map::Entry::Vacant(e) = band_masks.entry(w) {
+                    if max_len > DENSE_WINDOW_SEQ_LIMIT {
+                        e.insert(self.blocked_band_mask(w)?);
+                    } else if let Some(m) = self.dense_band_mask(w, max_len)? {
+                        e.insert(m);
+                    }
+                }
+            }
+        }
+        let mut rope_slices: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
+        for (&key, cache) in &self.rope_caches {
+            let cos = cache.cos.narrow(0, 0, max_len)?.contiguous()?;
+            let sin = cache.sin.narrow(0, 0, max_len)?.contiguous()?;
+            rope_slices.insert(key, (cos, sin));
+        }
+        Ok((pad_mask, band_masks, rope_slices))
     }
 
     /// Look up raw `embed_tokens` for a 1D slice of token IDs (`[L, H]` in backbone dtype).
@@ -471,7 +545,6 @@ impl UltrabertBackbone {
                 self.max_pos
             );
         }
-        let has_padding = valid_lens.iter().any(|&l| l < max_len);
 
         let mut hidden = if !has_media {
             let mut flat_ids = Vec::with_capacity(b_sz * max_len);
@@ -507,46 +580,13 @@ impl UltrabertBackbone {
             Tensor::stack(&rows, 0)?
         };
 
-        let global_mask =
-            build_additive_mask(&valid_lens, max_len, None, has_padding, &self.device)?;
-        let mut local_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
-        if max_len <= 512 {
-            for layer in &self.layers {
-                if let Some(w) = layer.local_window {
-                    if let std::collections::hash_map::Entry::Vacant(e) = local_masks.entry(w) {
-                        e.insert(build_additive_mask(
-                            &valid_lens,
-                            max_len,
-                            Some(w),
-                            has_padding,
-                            &self.device,
-                        )?);
-                    }
-                }
-            }
-        }
-
-        let mut rope_slices: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
-        for (&key, cache) in &self.rope_caches {
-            let cos = cache.cos.narrow(0, 0, max_len)?.contiguous()?;
-            let sin = cache.sin.narrow(0, 0, max_len)?.contiguous()?;
-            rope_slices.insert(key, (cos, sin));
-        }
+        let (pad_mask, band_masks, rope_slices) =
+            self.prepare_batched_context(&valid_lens, max_len)?;
 
         for layer in &self.layers {
             let (cos, sin) = &rope_slices[&layer.rope_key];
-            let l_mask = layer
-                .local_window
-                .and_then(|w| local_masks.get(&w).and_then(|opt| opt.as_ref()));
-            hidden = layer.forward_batched(
-                &hidden,
-                cos,
-                sin,
-                global_mask.as_ref(),
-                l_mask,
-                &valid_lens,
-                has_padding,
-            )?;
+            let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
+            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask)?;
         }
 
         let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
@@ -654,14 +694,10 @@ impl UltrabertBackbone {
         }
 
         let mut valid_lens = Vec::with_capacity(b_sz);
-        let mut has_padding = false;
         let mut hidden = if !has_media {
             let mut flat_ids = Vec::with_capacity(b_sz * max_len);
             for p in passes {
                 let ulen = p.unpadded_len.min(max_len);
-                if ulen < max_len {
-                    has_padding = true;
-                }
                 valid_lens.push(ulen);
                 flat_ids.extend_from_slice(&p.input_ids);
                 if p.input_ids.len() < max_len {
@@ -678,9 +714,6 @@ impl UltrabertBackbone {
             for p in passes {
                 let m_len = p.prefix_len();
                 let total_u = (m_len + p.unpadded_len).min(max_len);
-                if total_u < max_len {
-                    has_padding = true;
-                }
                 valid_lens.push(total_u);
                 let mut parts: Vec<Tensor> = Vec::with_capacity(3);
                 if let Some(pref) = p.media.as_ref().and_then(|m| m.prefix.as_ref()) {
@@ -700,30 +733,8 @@ impl UltrabertBackbone {
             Tensor::stack(&rows, 0)?
         };
 
-        let global_mask = build_additive_mask(&valid_lens, max_len, None, has_padding, &self.device)?;
-        let mut local_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
-        if max_len <= 512 {
-            for layer in &self.layers {
-                if let Some(w) = layer.local_window {
-                    if let std::collections::hash_map::Entry::Vacant(e) = local_masks.entry(w) {
-                        e.insert(build_additive_mask(
-                            &valid_lens,
-                            max_len,
-                            Some(w),
-                            has_padding,
-                            &self.device,
-                        )?);
-                    }
-                }
-            }
-        }
-
-        let mut rope_slices: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
-        for (&key, cache) in &self.rope_caches {
-            let cos = cache.cos.narrow(0, 0, max_len)?.contiguous()?;
-            let sin = cache.sin.narrow(0, 0, max_len)?.contiguous()?;
-            rope_slices.insert(key, (cos, sin));
-        }
+        let (pad_mask, band_masks, rope_slices) =
+            self.prepare_batched_context(&valid_lens, max_len)?;
 
         let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
         let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
@@ -731,18 +742,8 @@ impl UltrabertBackbone {
 
         for (i, layer) in self.layers.iter().enumerate() {
             let (cos, sin) = &rope_slices[&layer.rope_key];
-            let l_mask = layer
-                .local_window
-                .and_then(|w| local_masks.get(&w).and_then(|opt| opt.as_ref()));
-            hidden = layer.forward_batched(
-                &hidden,
-                cos,
-                sin,
-                global_mask.as_ref(),
-                l_mask,
-                &valid_lens,
-                has_padding,
-            )?;
+            let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
+            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask)?;
             if i < last_idx && wanted.contains(&i) {
                 captured.insert(i, hidden.clone());
             }
@@ -884,5 +885,117 @@ impl UltrabertBackbone {
             per_item.push((w_start, taps));
         }
         Ok(per_item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_mask_gpu_matches_expected_window_entries() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        let seq = 7;
+        let win = 2;
+        let m = build_band_mask_gpu(0, seq, 0, seq, win, &dev)?;
+        let rows = m.squeeze(0)?.squeeze(0)?.to_vec2::<f32>()?;
+        for (i, row) in rows.iter().enumerate() {
+            for (j, &val) in row.iter().enumerate() {
+                let expected = if i.abs_diff(j) <= win { 0.0 } else { -1e9 };
+                assert_eq!(val, expected, "mismatch at ({i}, {j})");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_sliding_window_matches_dense_attention_with_padding() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        let (b_sz, heads, seq_len, head_dim) = (2, 2, 13, 4);
+        let window = 4;
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let valid_lens = [13usize, 9usize];
+
+        let mk = |offset: f32| -> candle_core::Result<Tensor> {
+            let n = b_sz * heads * seq_len * head_dim;
+            let data: Vec<f32> = (0..n).map(|i| (((i as f32) + offset) * 0.17).sin()).collect();
+            Tensor::from_vec(data, (b_sz, heads, seq_len, head_dim), &dev)
+        };
+        let q = mk(0.3)?;
+        let k = mk(1.1)?;
+        let v = mk(2.7)?;
+
+        let band_full = build_band_mask_gpu(0, seq_len, 0, seq_len, window, &dev)?;
+        let pad_mask = key_pad_to_additive_mask(&valid_lens, seq_len, &dev)?;
+        let ref_out = dense_attention(&q, &k, &v, scale, Some(&band_full), pad_mask.as_ref())?;
+
+        let canon_band = build_band_mask_gpu(window, window, 0, 3 * window, window, &dev)?;
+        let blk_out = blocked_sliding_window_attention(
+            &q,
+            &k,
+            &v,
+            window,
+            scale,
+            &canon_band,
+            pad_mask.as_ref(),
+        )?;
+
+        for (b, &vlen) in valid_lens.iter().enumerate() {
+            let r = ref_out.i(b)?.narrow(1, 0, vlen)?.flatten_all()?.to_vec1::<f32>()?;
+            let o = blk_out.i(b)?.narrow(1, 0, vlen)?.flatten_all()?.to_vec1::<f32>()?;
+            for (idx, (&rv, &ov)) in r.iter().zip(o.iter()).enumerate() {
+                assert!(
+                    (rv - ov).abs() < 1e-5,
+                    "batch {b} elem {idx}: ref={rv} blocked={ov}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_attention_f16_preserves_dtype_and_padding_invariance() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        let (b_sz, heads, seq_len, head_dim) = (2, 2, 6, 4);
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        let valid_lens = [6usize, 4usize];
+
+        let mk = |offset: f32| -> candle_core::Result<Tensor> {
+            let n = b_sz * heads * seq_len * head_dim;
+            let data: Vec<f32> = (0..n).map(|i| (((i as f32) + offset) * 0.23).cos()).collect();
+            Tensor::from_vec(data, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)
+        };
+        let q = mk(0.1)?;
+        let k = mk(0.9)?;
+        let v = mk(1.7)?;
+        let pad_mask = key_pad_to_additive_mask(&valid_lens, seq_len, &dev)?;
+
+        let out = dense_attention(&q, &k, &v, scale, None, pad_mask.as_ref())?;
+        assert_eq!(out.dtype(), DType::F16);
+
+        // Perturb padded key/value positions for batch item 1 (indices >= 4): valid rows must not change.
+        let mut k_mod_vals = k.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let mut v_mod_vals = v.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        for h in 0..heads {
+            for pos in 4..seq_len {
+                for d in 0..head_dim {
+                    let idx = ((1 * heads + h) * seq_len + pos) * head_dim + d;
+                    k_mod_vals[idx] += 5.0;
+                    v_mod_vals[idx] -= 10.0;
+                }
+            }
+        }
+        let k2 = Tensor::from_vec(k_mod_vals, (b_sz, heads, seq_len, head_dim), &dev)?
+            .to_dtype(DType::F16)?;
+        let v2 = Tensor::from_vec(v_mod_vals, (b_sz, heads, seq_len, head_dim), &dev)?
+            .to_dtype(DType::F16)?;
+        let out2 = dense_attention(&q, &k2, &v2, scale, None, pad_mask.as_ref())?;
+
+        let a = out.i(1)?.narrow(1, 0, 4)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let b = out2.i(1)?.narrow(1, 0, 4)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        for (idx, (&av, &bv)) in a.iter().zip(b.iter()).enumerate() {
+            assert!((av - bv).abs() < 1e-3, "pad leak at {idx}: {av} vs {bv}");
+        }
+        Ok(())
     }
 }

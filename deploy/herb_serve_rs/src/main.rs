@@ -118,11 +118,41 @@ fn select_device(spec: &str) -> Result<(Device, String)> {
     }
 }
 
-fn select_dtype(spec: &str, device: &Device) -> Result<DType> {
+fn cuda_compute_capability_major(device: &Device) -> Option<i32> {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+        let cuda_dev = device.as_cuda_device().ok()?;
+        let stream = cuda_dev.cuda_stream();
+        match stream
+            .context()
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        {
+            Ok(major) => Some(major),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to query CUDA compute capability major; falling back to BF16"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = device;
+        None
+    }
+}
+
+fn select_dtype_for_cap(spec: &str, is_cuda: bool, cuda_cc_major: Option<i32>) -> Result<DType> {
     match spec.trim().to_ascii_lowercase().as_str() {
         "auto" | "" => {
-            if device.is_cuda() {
-                Ok(DType::BF16)
+            if is_cuda {
+                match cuda_cc_major {
+                    Some(major) if major < 8 => Ok(DType::F16),
+                    _ => Ok(DType::BF16),
+                }
             } else {
                 Ok(DType::F32)
             }
@@ -132,6 +162,16 @@ fn select_dtype(spec: &str, device: &Device) -> Result<DType> {
         "fp32" | "f32" | "float32" => Ok(DType::F32),
         other => bail!("Unsupported HERB_DTYPE={other:?}; expected auto, bf16, fp16, or fp32"),
     }
+}
+
+fn select_dtype(spec: &str, device: &Device) -> Result<DType> {
+    let normalized = spec.trim().to_ascii_lowercase();
+    let cuda_cc_major = if device.is_cuda() && matches!(normalized.as_str(), "auto" | "") {
+        cuda_compute_capability_major(device)
+    } else {
+        None
+    };
+    select_dtype_for_cap(spec, device.is_cuda(), cuda_cc_major)
 }
 
 #[tokio::main]
@@ -247,4 +287,43 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("Shutdown signal received, draining...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_dtype_selects_f16_for_pre_ampere_cuda() {
+        assert_eq!(select_dtype_for_cap("auto", true, Some(7)).unwrap(), DType::F16);
+        assert_eq!(select_dtype_for_cap("", true, Some(7)).unwrap(), DType::F16);
+        assert_eq!(select_dtype_for_cap("auto", true, Some(6)).unwrap(), DType::F16);
+    }
+
+    #[test]
+    fn auto_dtype_selects_bf16_for_ampere_and_newer_cuda() {
+        assert_eq!(select_dtype_for_cap("auto", true, Some(8)).unwrap(), DType::BF16);
+        assert_eq!(select_dtype_for_cap("auto", true, Some(9)).unwrap(), DType::BF16);
+        assert_eq!(select_dtype_for_cap("auto", true, Some(12)).unwrap(), DType::BF16);
+        assert_eq!(select_dtype_for_cap("auto", true, None).unwrap(), DType::BF16);
+    }
+
+    #[test]
+    fn auto_dtype_selects_f32_for_non_cuda() {
+        assert_eq!(select_dtype_for_cap("auto", false, None).unwrap(), DType::F32);
+        assert_eq!(select_dtype("auto", &Device::Cpu).unwrap(), DType::F32);
+    }
+
+    #[test]
+    fn explicit_dtype_overrides_ignore_device_capability() {
+        assert_eq!(select_dtype_for_cap("fp16", true, Some(8)).unwrap(), DType::F16);
+        assert_eq!(select_dtype_for_cap("f16", true, Some(9)).unwrap(), DType::F16);
+        assert_eq!(select_dtype_for_cap("float16", false, None).unwrap(), DType::F16);
+        assert_eq!(select_dtype_for_cap("bf16", true, Some(7)).unwrap(), DType::BF16);
+        assert_eq!(select_dtype_for_cap("bfloat16", false, None).unwrap(), DType::BF16);
+        assert_eq!(select_dtype_for_cap("fp32", true, Some(7)).unwrap(), DType::F32);
+        assert_eq!(select_dtype_for_cap("f32", true, Some(8)).unwrap(), DType::F32);
+        assert_eq!(select_dtype_for_cap("float32", true, Some(8)).unwrap(), DType::F32);
+        assert!(select_dtype_for_cap("int8", true, Some(8)).is_err());
+    }
 }

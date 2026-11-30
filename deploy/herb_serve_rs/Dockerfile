@@ -3,6 +3,7 @@
 # Compatible with Hugging Face Dedicated Inference Endpoints (HF_MODEL_DIR=/repository, port 8000, GET /health).
 
 ARG CUDA_COMPUTE_CAP=89
+ARG CARGO_FEATURES=cuda,flash-attn
 
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS builder
 
@@ -25,6 +26,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain stable
 
 ARG CUDA_COMPUTE_CAP
+ARG CARGO_FEATURES=cuda,flash-attn
 ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
     RAYON_NUM_THREADS=2 \
     CANDLE_FLASH_ATTN_BUILD_DIR=/build/.fa_cache
@@ -32,12 +34,16 @@ ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
 WORKDIR /build
 COPY scripts/trim_fa2.py ./scripts/trim_fa2.py
 
-# Fetch candle-flash-attn 0.11.1 and trim to Herb's 4 inference-only hdim=64(bf16)+128 .cu files
-RUN mkdir -p /build/vendor \
-    && curl -sSL https://static.crates.io/crates/candle-flash-attn/candle-flash-attn-0.11.1.crate \
-       | tar -xz -C /build/vendor \
-    && mv /build/vendor/candle-flash-attn-0.11.1 /build/vendor/candle-flash-attn \
-    && python3 /build/scripts/trim_fa2.py /build/vendor/candle-flash-attn
+# Fetch candle-flash-attn 0.11.1 and trim to Herb's 4 inference-only hdim=64(bf16)+128 .cu files when flash-attn is enabled
+RUN case ",${CARGO_FEATURES}," in \
+      *,flash-attn,*) \
+        mkdir -p /build/vendor \
+        && curl -sSL https://static.crates.io/crates/candle-flash-attn/candle-flash-attn-0.11.1.crate \
+           | tar -xz -C /build/vendor \
+        && mv /build/vendor/candle-flash-attn-0.11.1 /build/vendor/candle-flash-attn \
+        && python3 /build/scripts/trim_fa2.py /build/vendor/candle-flash-attn \
+        ;; \
+    esac
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -49,18 +55,23 @@ RUN --mount=type=cache,id=herb-cargo-reg,target=/root/.cargo/registry \
     --mount=type=cache,id=herb-target-sm${CUDA_COMPUTE_CAP},target=/build/target \
     --mount=type=cache,id=herb-fa2-sm${CUDA_COMPUTE_CAP},target=/build/.fa_cache \
     set -eu; \
-    TRIM_SHA=$(sha256sum /build/scripts/trim_fa2.py | awk '{print $1}'); \
-    if [ ! -f /build/.fa_cache/.trim_sha ] || [ "$(cat /build/.fa_cache/.trim_sha)" != "$TRIM_SHA" ]; then \
-      rm -rf /build/.fa_cache/* /build/.fa_cache/.trim_sha; \
-      printf '%s\n' "$TRIM_SHA" > /build/.fa_cache/.trim_sha; \
-      rm -rf /build/target/release/build/candle-flash-attn-* /build/target/release/.fingerprint/candle-flash-attn-*; \
-    fi; \
+    set -- --release --features "${CARGO_FEATURES}"; \
+    case ",${CARGO_FEATURES}," in \
+      *,flash-attn,*) \
+        TRIM_SHA=$(sha256sum /build/scripts/trim_fa2.py | awk '{print $1}'); \
+        if [ ! -f /build/.fa_cache/.trim_sha ] || [ "$(cat /build/.fa_cache/.trim_sha)" != "$TRIM_SHA" ]; then \
+          rm -rf /build/.fa_cache/* /build/.fa_cache/.trim_sha; \
+          printf '%s\n' "$TRIM_SHA" > /build/.fa_cache/.trim_sha; \
+          rm -rf /build/target/release/build/candle-flash-attn-* /build/target/release/.fingerprint/candle-flash-attn-*; \
+        fi; \
+        set -- "$@" --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'; \
+        ;; \
+    esac; \
     rm -rf /build/target/release/.fingerprint/herb-serve-* \
            /build/target/release/herb-serve \
            /build/target/release/deps/herb_serve* \
            /build/target/release/deps/libherb_serve*; \
-    cargo build --release --features cuda,flash-attn \
-      --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'; \
+    cargo build "$@"; \
     cp /build/target/release/herb-serve /build/herb-serve; \
     test "$(stat -c%s /build/herb-serve)" -gt 5000000; \
     grep -aq "Zero-Python Rust inference server" /build/herb-serve
@@ -74,6 +85,8 @@ RUN strip --strip-debug /build/herb-serve \
 # Ultra-slim runtime (~325 MB vs 1.55 GB cuda:runtime): exact Ubuntu 24.04 glibc 2.39 ABI + only the 4 CUDA libs candle uses
 FROM ubuntu:24.04
 
+ARG CARGO_FEATURES=cuda,flash-attn
+
 LABEL org.opencontainers.image.source="https://github.com/ericlewis/testforge"
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -84,7 +97,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOST=0.0.0.0 \
     PORT=8000 \
     HERB_DEVICE=cuda \
-    HERB_DTYPE=bf16 \
+    HERB_DTYPE=auto \
     HERB_BATCH_WAIT_US=500
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -108,7 +121,9 @@ RUN ls -lh /usr/local/bin/herb-serve /usr/local/cuda/lib64/ \
     && ! (ldd /usr/local/bin/herb-serve /usr/local/cuda/lib64/*.so.* | grep -v "libcuda.so.1" | grep "not found") \
     && test "$(stat -c%s /usr/local/bin/herb-serve)" -gt 5000000 \
     && grep -aq "Zero-Python Rust inference server" /usr/local/bin/herb-serve \
-    && grep -aq "run_mha" /usr/local/bin/herb-serve
+    && case ",${CARGO_FEATURES}," in \
+         *,flash-attn,*) grep -aq "run_mha" /usr/local/bin/herb-serve ;; \
+       esac
 
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/herb-serve"]
