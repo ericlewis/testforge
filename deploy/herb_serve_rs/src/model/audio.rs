@@ -31,7 +31,10 @@ impl DashengAttention {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (b, seq, d) = x.dims3()?;
         #[cfg(feature = "flash-attn")]
-        if x.device().is_cuda() && matches!(x.dtype(), DType::BF16 | DType::F16) {
+        if x.device().is_cuda()
+            && matches!(x.dtype(), DType::BF16 | DType::F16)
+            && matches!(self.head_dim, 64 | 128)
+        {
             let qkv = self.qkv.forward(x)?; // [b, seq, 3 * d]
             let q = qkv
                 .narrow(2, 0, d)?
@@ -390,8 +393,14 @@ impl DashengAudioEncoder {
 
         let chunk_outputs: Vec<Tensor> = {
             #[cfg(feature = "flash-attn")]
-            let fa2_out: Option<Vec<Tensor>> =
-                if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
+            let fa2_out: Option<Vec<Tensor>> = if self.device.is_cuda()
+                && matches!(self.dtype, DType::BF16 | DType::F16)
+                && self
+                    .blocks
+                    .first()
+                    .map(|b| matches!(b.attn.head_dim, 64 | 128))
+                    .unwrap_or(false)
+            {
                     let mut tok_parts = Vec::with_capacity(all_chunks.len());
                     let mut chunk_lens = Vec::with_capacity(all_chunks.len());
                     let mut cu_seqlens_vec = Vec::with_capacity(all_chunks.len() + 1);

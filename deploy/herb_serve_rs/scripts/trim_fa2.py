@@ -1,8 +1,8 @@
-"""Trims `candle-flash-attn` 0.11.1 to only non-causal unpaged head_dim=128 kernels (BF16 + FP16).
+"""Trims `candle-flash-attn` 0.11.1 to only non-causal unpaged head_dim=64 & 128 kernels (BF16 + FP16).
 
-Reduces CUDA compilation from 53 `.cu` files to 3 (`flash_api.cu`, `flash_fwd_hdim128_fp16_sm80.cu`,
-`flash_fwd_hdim128_bf16_sm80.cu`), cutting cold CI builds from ~30 min to ~2-3 min and shrinking
-the release binary from ~350 MB to ~30 MB.
+Covers UltraBERT (head_dim=128) plus SigLIP2 vision and Dasheng audio encoders (head_dim=64).
+Reduces CUDA compilation from 53 `.cu` files to 5, cutting cold CI builds from ~30 min to ~4-5 min
+and shrinking the release binary from ~350 MB to ~45 MB.
 """
 
 from __future__ import annotations
@@ -11,17 +11,20 @@ import re
 import sys
 from pathlib import Path
 
-NEW_KERNEL_FILES = """const KERNEL_FILES: [&str; 3] = [
+NEW_KERNEL_FILES = """const KERNEL_FILES: [&str; 5] = [
     "kernels/flash_api.cu",
+    "kernels/flash_fwd_hdim64_fp16_sm80.cu",
+    "kernels/flash_fwd_hdim64_bf16_sm80.cu",
     "kernels/flash_fwd_hdim128_fp16_sm80.cu",
     "kernels/flash_fwd_hdim128_bf16_sm80.cu",
 ];"""
 
 NEW_RUN_MHA_FWD = """void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
-  if (params.block_table != nullptr || params.is_causal || params.d <= 96 || params.d > 128) {
+  const bool valid_d = (params.d > 32 && params.d <= 64) || (params.d > 96 && params.d <= 128);
+  if (params.block_table != nullptr || params.is_causal || !valid_d) {
     fprintf(
         stderr,
-        "herb-serve slim flash-attn only supports unpaged non-causal head_dim=128 (got d=%u, causal=%d, paged=%d)\\n",
+        "herb-serve slim flash-attn only supports unpaged non-causal head_dim=64 or 128 (got d=%u, causal=%d, paged=%d)\\n",
         params.d,
         params.is_causal ? 1 : 0,
         params.block_table != nullptr ? 1 : 0
@@ -29,7 +32,11 @@ NEW_RUN_MHA_FWD = """void run_mha_fwd(Flash_fwd_params &params, cudaStream_t str
     std::abort();
   }
   FP16_SWITCH(!params.is_bf16, [&] {
-      run_mha_fwd_<elem_type, 128, false>(params, stream);
+      if (params.d <= 64) {
+          run_mha_fwd_<elem_type, 64, false>(params, stream);
+      } else {
+          run_mha_fwd_<elem_type, 128, false>(params, stream);
+      }
   });
 }"""
 
@@ -72,7 +79,7 @@ def main() -> int:
         new_api_src = "#include <cstdio>\n#include <cstdlib>\n" + new_api_src
     flash_api.write_text(new_api_src, encoding="utf-8")
 
-    print(f"Trimmed candle-flash-attn in {root} to 3 hdim=128 non-causal .cu files.")
+    print(f"Trimmed candle-flash-attn in {root} to 5 hdim=64+128 non-causal .cu files.")
     return 0
 
 
