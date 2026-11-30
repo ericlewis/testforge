@@ -618,6 +618,31 @@ _REGISTRY: dict[str, BackboneSpec] = {
         layer_name_hint="layers",
         notes="MinimaLabs KLM-1.6 hybrid Gated DeltaNet-2 + full-attention backbone with native FLA kernels.",
     ),
+    "minimind-o": BackboneSpec(
+        model_type="minimind-o",
+        family=BackboneFamily.CAUSAL_DECODER,
+        is_causal=True,
+        position_encoding="rope",
+        default_sequence_mode="tree_causal",
+        default_head_type="hybrid_sab",
+        attention_backend="sdpa_4d",
+        local_window_radius=None,
+        global_layer_every=1,
+        native_max_context=32768,
+        require_fp32_master_weights=True,
+        supports_kv_state_cache=True,
+        supports_mlm_scoring=False,
+        recommended_enc_lr=8.0e-5,
+        recommended_head_lr=4.0e-4,
+        recommended_llrd=0.92,
+        recommended_enc_wd=0.05,
+        recommended_scalar_mix_stride=1,
+        layer_name_hint="layers",
+        notes=(
+            "MiniMind-3o Thinker backbone (8L x 768, 8Q/4KV, head_dim=96, QK-norm, SwiGLU, 32K RoPE). "
+            "Supports causal tree_causal and optional bidirectional mode via use_bidirectional_attention=True."
+        ),
+    ),
 }
 
 _ALIASES: dict[str, str] = {
@@ -642,6 +667,10 @@ _ALIASES: dict[str, str] = {
     "nandi": "nandi_encoder",
     "embeddingnandi": "nandi_encoder",
     "nandibert": "nandi_encoder",
+    "minimind_o": "minimind-o",
+    "minimind-3o": "minimind-o",
+    "minimind3o": "minimind-o",
+    "minimind": "minimind-o",
 }
 
 
@@ -710,6 +739,29 @@ def inspect_hf_model_config(config_or_dict: Any) -> BackboneSpec:
         )
 
     base = resolve_backbone_spec(raw_type)
+    if base.model_type == "minimind-o" and bool(cfg.get("use_bidirectional_attention", False)):
+        base = BackboneSpec(
+            model_type=base.model_type,
+            family=BackboneFamily.GLOBAL_ROPE_ENCODER,
+            is_causal=False,
+            position_encoding=base.position_encoding,
+            default_sequence_mode="tree",
+            default_head_type=base.default_head_type,
+            attention_backend=base.attention_backend,
+            local_window_radius=base.local_window_radius,
+            global_layer_every=base.global_layer_every,
+            native_max_context=base.native_max_context,
+            require_fp32_master_weights=base.require_fp32_master_weights,
+            supports_kv_state_cache=False,
+            supports_mlm_scoring=base.supports_mlm_scoring,
+            recommended_enc_lr=base.recommended_enc_lr,
+            recommended_head_lr=base.recommended_head_lr,
+            recommended_llrd=base.recommended_llrd,
+            recommended_enc_wd=base.recommended_enc_wd,
+            recommended_scalar_mix_stride=base.recommended_scalar_mix_stride,
+            layer_name_hint=base.layer_name_hint,
+            notes="MiniMind-3o Thinker in bidirectional RoPE encoder mode (use_bidirectional_attention=True).",
+        )
     max_pos = int(cfg.get("max_position_embeddings") or base.native_max_context)
     num_layers = int(cfg.get("num_hidden_layers", 24))
     hidden_size = int(cfg.get("hidden_size", 768))

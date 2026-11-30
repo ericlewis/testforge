@@ -135,6 +135,54 @@ class TestRegistryAndPrefixTree(unittest.TestCase):
         )
         self.assertEqual(mb_la_cfg.local_window_radius, 64)
 
+    def test_minimind_o_causal_and_bidirectional_registry_specs(self) -> None:
+        for alias in ("minimind-o", "minimind_o", "minimind-3o", "minimind3o", "minimind"):
+            spec = resolve_backbone_spec(alias)
+            self.assertEqual(spec.model_type, "minimind-o")
+            self.assertEqual(spec.family, BackboneFamily.CAUSAL_DECODER)
+            self.assertTrue(spec.is_causal)
+            self.assertEqual(spec.default_sequence_mode, "tree_causal")
+            self.assertEqual(spec.default_head_type, "hybrid_sab")
+            self.assertEqual(spec.attention_backend, "sdpa_4d")
+            self.assertEqual(spec.native_max_context, 32768)
+            self.assertTrue(spec.require_fp32_master_weights)
+            self.assertTrue(spec.supports_kv_state_cache)
+            self.assertFalse(spec.supports_mlm_scoring)
+            self.assertAlmostEqual(spec.recommended_enc_lr, 8.0e-5)
+            self.assertAlmostEqual(spec.recommended_head_lr, 4.0e-4)
+            self.assertAlmostEqual(spec.recommended_llrd, 0.92)
+            self.assertEqual(spec.layer_name_hint, "layers")
+
+        causal_cfg = inspect_hf_model_config(
+            {
+                "model_type": "minimind-o",
+                "hidden_size": 768,
+                "num_hidden_layers": 8,
+                "max_position_embeddings": 32768,
+                "use_bidirectional_attention": False,
+            }
+        )
+        self.assertEqual(causal_cfg.family, BackboneFamily.CAUSAL_DECODER)
+        self.assertTrue(causal_cfg.is_causal)
+        self.assertEqual(causal_cfg.default_sequence_mode, "tree_causal")
+        self.assertTrue(causal_cfg.supports_kv_state_cache)
+
+        bidir_cfg = inspect_hf_model_config(
+            {
+                "model_type": "minimind-o",
+                "hidden_size": 768,
+                "num_hidden_layers": 8,
+                "max_position_embeddings": 32768,
+                "use_bidirectional_attention": True,
+            }
+        )
+        self.assertEqual(bidir_cfg.model_type, "minimind-o")
+        self.assertEqual(bidir_cfg.family, BackboneFamily.GLOBAL_ROPE_ENCODER)
+        self.assertFalse(bidir_cfg.is_causal)
+        self.assertEqual(bidir_cfg.default_sequence_mode, "tree")
+        self.assertFalse(bidir_cfg.supports_kv_state_cache)
+        self.assertTrue(bidir_cfg.require_fp32_master_weights)
+
     def test_20way_option20_reaches_question_inside_ultrabert_128_local_window(self) -> None:
         # Simulate Financial 20-way row with 360-token option list (>128 tokens past question!)
         state_ids = list(range(10, 90))       # 80 tokens

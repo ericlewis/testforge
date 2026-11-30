@@ -316,6 +316,8 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
             sys.path.insert(0, entry)
 
     from decision_index import runner
+    import testforge.modeling.klm  # noqa: F401 - register native KLM backbone
+    import testforge.modeling.minimind_o  # noqa: F401 - register native MiniMind-3o Thinker
     from testforge.core.types import DecisionConfig
     from testforge.modeling.decision_model import TypedDecisionModel, _has_flash_attn, _has_flex_attn
     from testforge.modeling.registry import inspect_hf_model_config
@@ -328,8 +330,22 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     model_dir = Path(args.model_dir).resolve()
     calibrator = _load_calibrator(model_dir, getattr(args, "cal_json", ""))
-    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True, local_files_only=True)
-    hf_cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=True, local_files_only=True)
+    cfg_file = model_dir / "config.json"
+    raw_model_type = ""
+    if cfg_file.is_file():
+        try:
+            raw_model_type = str(json.loads(cfg_file.read_text(encoding="utf-8")).get("model_type") or "").strip().lower()
+        except json.JSONDecodeError:
+            raw_model_type = ""
+    use_remote_code = False if raw_model_type == "minimind-o" else True
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=use_remote_code, local_files_only=True)
+    hf_cfg = AutoConfig.from_pretrained(
+        str(model_dir),
+        trust_remote_code=use_remote_code,
+        local_files_only=True,
+    )
+    if raw_model_type == "minimind-o":
+        hf_cfg.auto_map = {}
     spec = inspect_hf_model_config(hf_cfg)
     eval_max_seq_len = min(int(getattr(args, "max_seq_len", 32768)), int(spec.native_max_context))
 
@@ -375,7 +391,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
             resolved_attn = "sdpa"
     load_kw: dict[str, Any] = {
         "decision_config": cfg,
-        "trust_remote_code": True,
+        "trust_remote_code": use_remote_code,
         "local_files_only": True,
         "attn_implementation": resolved_attn,
     }
@@ -582,7 +598,12 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
 
         def _score_batches(entries_list: list[tuple[int, int, str, dict[str, Any], dict[str, Any], Any]], check_margin: bool) -> list[tuple[int, str]]:
             uncertain: list[tuple[int, str]] = []
-            batch_attn_mode = "tree" if seq_mode == "tree" else ("shared_flat" if seq_mode == "shared_flat" else "flat")
+            if seq_mode in ("tree", "tree_causal"):
+                batch_attn_mode = seq_mode
+            elif seq_mode == "shared_flat":
+                batch_attn_mode = "shared_flat"
+            else:
+                batch_attn_mode = "flat"
             skip_dense = (
                 (batch_attn_mode == "flat" and (attn_impl in ("flash_attention_2", "flex_attention") or spec.model_type != "ultrabert"))
                 or (batch_attn_mode == "shared_flat" and attn_impl == "flex_attention")
@@ -594,6 +615,7 @@ def _run_shard_worker(args: argparse.Namespace) -> None:
                     pad_token_id=pad_id,
                     allow_state_to_single_q=eval_allow_state_to_single_q,
                     attention_mode=batch_attn_mode,
+                    is_causal=(batch_attn_mode == "tree_causal"),
                     skip_dense_masks=skip_dense,
                     device=device,
                     include_noul_mask=eval_noul_mask,
@@ -825,7 +847,40 @@ def _run_coordinator(args: argparse.Namespace) -> None:
 
     scored_dir = out_dir / "scored"
     scored_dir.mkdir(parents=True, exist_ok=True)
-    score_run(sample_obj, merged_path, args.name, scored_dir)
+    _di_report: Any = None
+    _orig_percentile: Any = None
+    _di_stats: Any = None
+    _orig_median: Any = None
+    try:
+        import decision_index.scoring.report as _di_report  # type: ignore[no-redef]
+
+        _orig_percentile = getattr(_di_report, "percentile", None)
+        _di_stats = getattr(_di_report, "statistics", None)
+        _orig_median = getattr(_di_stats, "median", None) if _di_stats is not None else None
+    except ImportError:
+        _di_report = None
+        _orig_percentile = None
+        _di_stats = None
+        _orig_median = None
+    if _di_report is not None and callable(_orig_percentile):
+        def _safe_percentile(values: Any, q: float) -> Any:
+            vals = [v for v in values if v is not None]
+            return None if not vals else _orig_percentile(vals, q)
+
+        _di_report.percentile = _safe_percentile
+    if _di_stats is not None and callable(_orig_median):
+        def _safe_median(values: Any) -> Any:
+            vals = [v for v in values if v is not None]
+            return None if not vals else _orig_median(vals)
+
+        _di_stats.median = _safe_median
+    try:
+        score_run(sample_obj, merged_path, args.name, scored_dir)
+    finally:
+        if _di_report is not None and callable(_orig_percentile):
+            _di_report.percentile = _orig_percentile
+        if _di_stats is not None and callable(_orig_median):
+            _di_stats.median = _orig_median
     idx = json.loads((scored_dir / "index.json").read_text(encoding="utf-8"))
     bms = idx.get("benchmarks", {})
     dc_path = model_dir / "decision_config.json"

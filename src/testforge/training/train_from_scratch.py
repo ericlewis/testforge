@@ -1243,6 +1243,7 @@ if _HAS_TORCH:
         option_pad_multiple: int = 1,
         allow_state_to_single_q: bool = False,
         attention_mode: str = "tree",
+        is_causal: bool = False,
         skip_dense_masks: bool = False,
         device: torch.device,
         include_noul_mask: bool = False,
@@ -1325,11 +1326,12 @@ if _HAS_TORCH:
             else:
                 assert g_mask is not None
                 pos_ids[b, :ul] = seq.logical_pos[:ul]
+                effective_causal = bool(is_causal) or (attention_mode == "tree_causal")
 
                 # Masks computed on exact unpadded length `ul`, then placed into `[ul, ul]` slice!
                 g_sub = build_dense_tree_mask_np(
                     seq,
-                    is_causal=False,
+                    is_causal=effective_causal,
                     local_window_radius=None,
                     allow_state_to_single_q=allow_state_to_single_q,
                 )
@@ -1337,7 +1339,7 @@ if _HAS_TORCH:
                 if l_mask is not None and local_window_radius is not None:
                     l_sub = build_dense_tree_mask_np(
                         seq,
-                        is_causal=False,
+                        is_causal=effective_causal,
                         local_window_radius=local_window_radius,
                         allow_state_to_single_q=allow_state_to_single_q,
                     )
@@ -1615,6 +1617,7 @@ if _HAS_TORCH:
                     pad_token_id=pad_token_id,
                     allow_state_to_single_q=s2q,
                     attention_mode=attention_mode,
+                    is_causal=(attention_mode == "tree_causal"),
                     skip_dense_masks=use_flat_2d,
                     device=device,
                     include_noul_mask=bool(model.decision_config.noul_mask_verbalizer),
@@ -1727,6 +1730,7 @@ if _HAS_TORCH:
             pad_token_id=pad_token_id,
             allow_state_to_single_q=s2q,
             attention_mode=attention_mode,
+            is_causal=(attention_mode == "tree_causal"),
             skip_dense_masks=use_flat_2d,
             device=device,
         )
@@ -1736,6 +1740,7 @@ if _HAS_TORCH:
             pad_token_id=pad_token_id,
             allow_state_to_single_q=s2q,
             attention_mode=attention_mode,
+            is_causal=(attention_mode == "tree_causal"),
             skip_dense_masks=use_flat_2d,
             device=device,
         )
@@ -1819,12 +1824,29 @@ if _HAS_TORCH:
 
         from transformers import AutoConfig
         import testforge.modeling.klm  # noqa: F401 - register native KLM backbone
+        import testforge.modeling.minimind_o  # noqa: F401 - register native MiniMind-3o Thinker
 
         # Serialize dynamic transformers_modules creation on rank 0 before sibling DDP ranks import it.
         if is_ddp and not is_main:
             dist.barrier()
-        tokenizer = AutoTokenizer.from_pretrained(args.backbone, trust_remote_code=True, local_files_only=True)
-        hf_cfg = AutoConfig.from_pretrained(args.backbone, trust_remote_code=True, local_files_only=True)
+        bb_cfg_file = Path(args.backbone) / "config.json"
+        bb_raw_type = ""
+        if bb_cfg_file.is_file():
+            try:
+                bb_raw_type = str(json.loads(bb_cfg_file.read_text(encoding="utf-8")).get("model_type") or "").strip().lower()
+            except json.JSONDecodeError:
+                bb_raw_type = ""
+        use_remote_code = False if bb_raw_type == "minimind-o" else True
+        tokenizer = AutoTokenizer.from_pretrained(args.backbone, trust_remote_code=use_remote_code, local_files_only=True)
+        hf_cfg = AutoConfig.from_pretrained(
+            args.backbone,
+            trust_remote_code=use_remote_code,
+            local_files_only=True,
+        )
+        if bb_raw_type == "minimind-o":
+            hf_cfg.auto_map = {}
+        if bool(getattr(args, "bidirectional_backbone", False)):
+            hf_cfg.use_bidirectional_attention = True
         if is_ddp and is_main:
             dist.barrier()
         spec = inspect_hf_model_config(hf_cfg)
@@ -1871,10 +1893,19 @@ if _HAS_TORCH:
 
             noul_true_ids, noul_false_ids = resolve_noul_verbalizer_token_ids(tokenizer)
 
+        seq_mode_name = (
+            "shared_flat"
+            if args.attention_mode == "shared_flat"
+            else (
+                "sequential"
+                if args.attention_mode == "flat"
+                else ("tree_causal" if args.attention_mode == "tree_causal" else "tree")
+            )
+        )
         dec_cfg = DecisionConfig(
             backbone_id=str(args.backbone),
             model_type=spec.model_type,
-            sequence="shared_flat" if args.attention_mode == "shared_flat" else ("sequential" if args.attention_mode == "flat" else "tree"),
+            sequence=seq_mode_name,
             layout=seq_layout,  # type: ignore[arg-type]
             head_type=args.head,
             head_width=head_width,
@@ -1903,6 +1934,8 @@ if _HAS_TORCH:
             pad_multiple=64,
         )
         load_kw: dict[str, Any] = {}
+        if bool(getattr(args, "bidirectional_backbone", False)):
+            load_kw["use_bidirectional_attention"] = True
         attn_override = str(getattr(args, "attn_implementation", "auto") or "auto")
         if attn_override != "auto":
             load_kw["attn_implementation"] = attn_override
@@ -1911,7 +1944,7 @@ if _HAS_TORCH:
         model = TypedDecisionModel.from_hf_pretrained(
             args.backbone,
             decision_config=dec_cfg,
-            trust_remote_code=True,
+            trust_remote_code=use_remote_code,
             local_files_only=True,
             **load_kw,
         ).to(device)
@@ -2238,6 +2271,8 @@ if _HAS_TORCH:
         )
 
         def _copy_backbone_custom_code(backbone_arg: str, dst_dir: Path) -> None:
+            if not getattr(hf_cfg, "auto_map", {}):
+                return
             src_dir = Path(backbone_arg)
             if not src_dir.is_dir():
                 return
@@ -2366,6 +2401,7 @@ if _HAS_TORCH:
             option_pad_multiple=opt_pad_mult,
             allow_state_to_single_q=args.allow_state_to_single_q,
             attention_mode=args.attention_mode,
+            is_causal=(args.attention_mode == "tree_causal"),
             skip_dense_masks=use_flat_2d,
             device=device,
             include_noul_mask=noul_mask_verbalizer,
@@ -2788,7 +2824,8 @@ if _HAS_TORCH:
             "attn_implementation": actual_attn_impl,
             "compile": bool(getattr(args, "compile", False)),
             "prefetch": prefetch_depth,
-            "sequence": "shared_flat" if args.attention_mode == "shared_flat" else ("sequential" if args.attention_mode == "flat" else "tree"),
+            "sequence": seq_mode_name,
+            "bidirectional_backbone": bool(getattr(args, "bidirectional_backbone", False)),
             "grad_checkpoint": bool(getattr(args, "grad_checkpoint", False)),
             "local_window_radius": loc_rad,
             "device": str(device),
@@ -2871,7 +2908,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fp8-qat", action="store_true", help="Enable per-output-channel Float8 STE QAT on encoder linear layers")
     parser.add_argument("--grad-checkpoint", action="store_true")
     parser.add_argument("--max-steps", type=int, default=0)
-    parser.add_argument("--attention-mode", default="tree", choices=["tree", "flat", "shared_flat"])
+    parser.add_argument("--attention-mode", default="tree", choices=["tree", "tree_causal", "flat", "shared_flat"])
+    parser.add_argument(
+        "--bidirectional-backbone",
+        action="store_true",
+        help="Set use_bidirectional_attention=True on decoder backbones that support bidirectional mode (e.g. minimind-o).",
+    )
     parser.add_argument("--attn-implementation", default="auto", choices=["auto", "sdpa", "flash_attention_2", "flex_attention"])
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--prefetch", type=int, default=3)

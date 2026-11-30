@@ -357,28 +357,51 @@ if _HAS_TORCH:
             trust_remote_code: bool = True,
             **hf_kwargs: Any,
         ) -> "TypedDecisionModel":
-            from transformers import AutoConfig, AutoModel
+            from transformers import AutoConfig, AutoModel, PretrainedConfig
 
             path = Path(model_id_or_path)
             hf_cfg_file = path / "config.json"
+            raw_model_type = ""
             if hf_cfg_file.is_file():
                 try:
-                    if json.loads(hf_cfg_file.read_text(encoding="utf-8")).get("model_type") == "klm":
-                        import testforge.modeling.klm  # noqa: F401 - register native FLA KLM AutoConfig/AutoModel
+                    raw_model_type = str(json.loads(hf_cfg_file.read_text(encoding="utf-8")).get("model_type") or "").strip().lower()
                 except json.JSONDecodeError:
-                    pass
+                    raw_model_type = ""
             else:
                 try:
-                    import testforge.modeling.klm  # noqa: F401
+                    cfg_dict, _ = PretrainedConfig.get_config_dict(
+                        model_id_or_path,
+                        local_files_only=bool(hf_kwargs.get("local_files_only", False)),
+                    )
+                    raw_model_type = str(cfg_dict.get("model_type") or "").strip().lower()
+                except Exception:
+                    raw_model_type = ""
+
+            if raw_model_type == "klm" or not hf_cfg_file.is_file():
+                try:
+                    import testforge.modeling.klm  # noqa: F401 - register native FLA KLM AutoConfig/AutoModel
                 except ImportError:
                     pass
+            if raw_model_type == "minimind-o" or not hf_cfg_file.is_file():
+                try:
+                    import testforge.modeling.minimind_o  # noqa: F401 - register native MiniMind-3o Thinker
+                except ImportError:
+                    pass
+
             cfg_file = path / "decision_config.json"
             joint_head_path = path / "joint_head.safetensors"
             joint_cfg_path = path / "joint_head_config.json"
             if decision_config is None and cfg_file.exists():
                 decision_config = DecisionConfig.from_dict(json.loads(cfg_file.read_text(encoding="utf-8")))
 
-            hf_cfg = AutoConfig.from_pretrained(model_id_or_path, trust_remote_code=trust_remote_code)
+            cfg_trust = False if raw_model_type == "minimind-o" else trust_remote_code
+            cfg_kw: dict[str, Any] = {}
+            if "local_files_only" in hf_kwargs:
+                cfg_kw["local_files_only"] = hf_kwargs["local_files_only"]
+            hf_cfg = AutoConfig.from_pretrained(model_id_or_path, trust_remote_code=cfg_trust, **cfg_kw)
+            bidir_override = hf_kwargs.pop("use_bidirectional_attention", None)
+            if bidir_override is not None:
+                hf_cfg.use_bidirectional_attention = bool(bidir_override)
             spec = inspect_hf_model_config(hf_cfg)
             if decision_config is None and joint_head_path.exists():
                 jh_cfg = json.loads(joint_cfg_path.read_text(encoding="utf-8")) if joint_cfg_path.exists() else {}
@@ -447,6 +470,11 @@ if _HAS_TORCH:
                     "attn_implementation",
                     "flash_attention_2" if _has_flash_attn() else "sdpa",
                 )
+            elif spec.model_type == "minimind-o" or getattr(hf_cfg, "model_type", "") == "minimind-o":
+                hf_cfg.auto_map = {}
+                hf_kwargs["attn_implementation"] = "sdpa"
+                hf_kwargs["torch_dtype"] = torch.float32
+                trust_remote_code = False
             elif spec.model_type == "qwen3_bidirectional":
                 hf_cfg.use_cache = False
                 hf_kwargs.setdefault("attn_implementation", "sdpa")
@@ -542,6 +570,8 @@ if _HAS_TORCH:
             out = Path(save_dir)
             out.mkdir(parents=True, exist_ok=True)
             if hasattr(self.backbone, "save_pretrained"):
+                if getattr(getattr(self.backbone, "config", None), "model_type", "") == "minimind-o":
+                    self.backbone.config.auto_map = {}
                 self.backbone.save_pretrained(out)
             torch.save(self.head.state_dict(), out / "decision_head.pt")
             if isinstance(self.head, NativeJointCosineHead):
