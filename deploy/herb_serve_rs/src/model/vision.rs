@@ -40,8 +40,8 @@ impl Siglip2Attention {
         let (b, seq, d) = x.dims3()?;
         #[cfg(feature = "flash-attn")]
         if x.device().is_cuda()
-            && matches!(x.dtype(), DType::BF16 | DType::F16)
-            && matches!(self.head_dim, 64 | 128)
+            && ((self.head_dim == 64 && x.dtype() == DType::BF16)
+                || (self.head_dim == 128 && matches!(x.dtype(), DType::BF16 | DType::F16)))
         {
             let q = self
                 .q_proj
@@ -325,11 +325,14 @@ impl Siglip2VisionEncoder {
 
         #[cfg(feature = "flash-attn")]
         if self.device.is_cuda()
-            && matches!(self.dtype, DType::BF16 | DType::F16)
             && self
                 .layers
                 .first()
-                .map(|l| matches!(l.self_attn.head_dim, 64 | 128))
+                .map(|l| {
+                    (l.self_attn.head_dim == 64 && self.dtype == DType::BF16)
+                        || (l.self_attn.head_dim == 128
+                            && matches!(self.dtype, DType::BF16 | DType::F16))
+                })
                 .unwrap_or(false)
         {
             let first = images[0];

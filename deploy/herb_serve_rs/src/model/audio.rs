@@ -32,8 +32,8 @@ impl DashengAttention {
         let (b, seq, d) = x.dims3()?;
         #[cfg(feature = "flash-attn")]
         if x.device().is_cuda()
-            && matches!(x.dtype(), DType::BF16 | DType::F16)
-            && matches!(self.head_dim, 64 | 128)
+            && ((self.head_dim == 64 && x.dtype() == DType::BF16)
+                || (self.head_dim == 128 && matches!(x.dtype(), DType::BF16 | DType::F16)))
         {
             let qkv = self.qkv.forward(x)?; // [b, seq, 3 * d]
             let q = qkv
@@ -394,11 +394,14 @@ impl DashengAudioEncoder {
         let chunk_outputs: Vec<Tensor> = {
             #[cfg(feature = "flash-attn")]
             let fa2_out: Option<Vec<Tensor>> = if self.device.is_cuda()
-                && matches!(self.dtype, DType::BF16 | DType::F16)
                 && self
                     .blocks
                     .first()
-                    .map(|b| matches!(b.attn.head_dim, 64 | 128))
+                    .map(|b| {
+                        (b.attn.head_dim == 64 && self.dtype == DType::BF16)
+                            || (b.attn.head_dim == 128
+                                && matches!(self.dtype, DType::BF16 | DType::F16))
+                    })
                     .unwrap_or(false)
             {
                     let mut tok_parts = Vec::with_capacity(all_chunks.len());

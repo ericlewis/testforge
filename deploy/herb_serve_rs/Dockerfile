@@ -1,4 +1,4 @@
-# Multi-stage CUDA 12.6 + slim hdim=64+128 FlashAttention-2 Rust serving image for Herb decision models.
+# Multi-stage CUDA 12.6 + slim hdim=64(bf16)+128 FlashAttention-2 Rust serving image for Herb decision models.
 # Compatible with Hugging Face Dedicated Inference Endpoints (HF_MODEL_DIR=/repository, port 8000, GET /health).
 
 ARG CUDA_COMPUTE_CAP=89
@@ -8,7 +8,7 @@ FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS builder
 ARG CUDA_COMPUTE_CAP
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
-    RAYON_NUM_THREADS=4 \
+    RAYON_NUM_THREADS=2 \
     CANDLE_FLASH_ATTN_BUILD_DIR=/build/.fa_cache \
     CARGO_HOME=/root/.cargo \
     RUSTUP_HOME=/root/.rustup \
@@ -30,7 +30,7 @@ WORKDIR /build
 COPY Cargo.toml ./
 COPY scripts/trim_fa2.py ./scripts/trim_fa2.py
 
-# Fetch candle-flash-attn 0.11.1 and trim to Herb's 5 hdim=64+128 non-causal .cu files (~10x faster build, ~8x smaller binary)
+# Fetch candle-flash-attn 0.11.1 and trim to Herb's 4 hdim=64(bf16)+128 non-causal .cu files (~12x faster build, ~8x smaller binary)
 RUN mkdir -p /build/vendor "${CANDLE_FLASH_ATTN_BUILD_DIR}" \
     && curl -sSL https://static.crates.io/crates/candle-flash-attn/candle-flash-attn-0.11.1.crate \
        | tar -xz -C /build/vendor \
