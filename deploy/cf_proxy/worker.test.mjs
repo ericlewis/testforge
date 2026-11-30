@@ -110,6 +110,10 @@ test("GET /v1/models aggregates multimodal models without waking multimodal orig
     assert.ok(names.includes("herb-150m"));
     assert.ok(names.includes("herb-omni"));
     assert.ok(names.includes("herb-240m-vl"));
+    const omniEntry = data.models.find((m) => m.name === "herb-omni");
+    assert.ok(omniEntry.description.includes("box"));
+    const vlEntry = data.models.find((m) => m.name === "herb-240m-vl");
+    assert.ok(vlEntry.description.includes("box"));
     assert.deepEqual(seen, ["https://primary.example/v1/models"]);
   } finally {
     globalThis.fetch = origFetch;

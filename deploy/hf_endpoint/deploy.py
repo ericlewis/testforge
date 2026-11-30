@@ -123,6 +123,7 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
             f"Updating endpoint to custom_image={args.image_url} prebuilt={args.prebuilt} "
             f"port={args.port} health_route={args.health_route} revision={target_rev} env={env_vars}..."
         )
+        update_custom_image = {("healthRoute" if k == "health_route" else k): v for k, v in custom_image.items()}
         try:
             ep = api.update_inference_endpoint(
                 name=args.name,
@@ -131,9 +132,7 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
                 revision=target_rev,
                 framework="custom",
                 task="custom",
-                custom_image=custom_image,
-                container_command=container_command,
-                container_args=container_args,
+                custom_image=update_custom_image,
                 env=env_vars,
                 min_replica=args.min_replica,
                 max_replica=args.max_replica,
@@ -149,9 +148,7 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
                     revision=target_rev,
                     framework="pytorch",
                     task="custom",
-                    custom_image=custom_image,
-                    container_command=container_command,
-                    container_args=container_args,
+                    custom_image=update_custom_image,
                     env=env_vars,
                     min_replica=args.min_replica,
                     max_replica=args.max_replica,
@@ -189,8 +186,6 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
         scale_to_zero_timeout=args.scale_to_zero_timeout,
         task="custom",
         custom_image=custom_image,
-        container_command=container_command,
-        container_args=container_args,
         env=env_vars,
         type=args.endpoint_type,
     )
@@ -203,10 +198,19 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
         raise
 
 
-def wait_until_running(ep: Any, *, namespace: str, name: str, token: str | None, timeout_s: int = 600) -> Any:
-    """Polls endpoint status until `running` or raises on `failed`/timeout."""
+def wait_until_running(
+    ep: Any,
+    *,
+    namespace: str,
+    name: str,
+    token: str | None,
+    health_route: str = "/health",
+    timeout_s: int = 600,
+) -> Any:
+    """Polls endpoint status until `running` (waking `scaledToZero` replicas) or raises on `failed`/timeout."""
     deadline = time.monotonic() + timeout_s
     last_status = None
+    last_wake_ts = 0.0
     while time.monotonic() < deadline:
         ep.fetch()
         if ep.status != last_status:
@@ -219,6 +223,16 @@ def wait_until_running(ep: Any, *, namespace: str, name: str, token: str | None,
             raise RuntimeError(
                 f"Endpoint {namespace}/{name} entered status={ep.status}.\n--- Container logs ---\n{logs}"
             )
+        if ep.status == "scaledToZero" and ep.url and (time.monotonic() - last_wake_ts) >= 30.0:
+            last_wake_ts = time.monotonic()
+            h_path = health_route if health_route.startswith("/") else f"/{health_route}"
+            wake_url = f"{ep.url.rstrip('/')}{h_path}"
+            print(f"[{time.strftime('%H:%M:%S')}] Waking scaledToZero endpoint via GET {wake_url}...")
+            try:
+                _get_json(wake_url, timeout_s=120)
+            except Exception as exc:
+                print(f"[{time.strftime('%H:%M:%S')}] Wake-up request returned ({exc}); continuing poll...")
+            continue
         time.sleep(10)
     logs = fetch_endpoint_logs(namespace, name, token)
     raise TimeoutError(
@@ -549,6 +563,7 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
     caps = h_body.get("capabilities") if isinstance(h_body.get("capabilities"), dict) else {}
     supports_vision = bool(caps.get("vision"))
     supports_audio = bool(caps.get("audio"))
+    supports_box = bool(caps.get("box"))
 
     if supports_vision:
         png_bytes = _make_test_png_bytes()
@@ -601,6 +616,42 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
         assert st == 200 and "has_blue" in body.get("answers", {}), f"predict_image failed: {body}"
         print(f"[PASS] {'predict_image':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
         results.append({"case": "predict_image", "latency_ms": round(ms, 2), "response": body})
+
+        if supports_box:
+            st, body, ms = _post_json(
+                f"{base}/v1/systemone",
+                {
+                    "model": smoke_model,
+                    "state": "Inspect the attached sample image.",
+                    "assets": {"img": {"type": "image", "format": "png", "data_base64": png_b64}},
+                    "questions": {
+                        "box_target": {"type": "box", "instructions": "Locate the blue square."},
+                    },
+                },
+            )
+            box_ans = (body.get("answers") or {}).get("box_target") if isinstance(body, dict) else None
+            box_coords = box_ans.get("box") if isinstance(box_ans, dict) else None
+            box_conf = box_ans.get("confidence") if isinstance(box_ans, dict) else None
+            assert (
+                st == 200
+                and isinstance(box_ans, dict)
+                and set(box_ans.keys()) == {"type", "box", "confidence"}
+                and box_ans.get("type") == "box"
+                and isinstance(box_coords, dict)
+                and set(box_coords.keys()) == {"top", "left", "bottom", "right"}
+                and all(
+                    isinstance(box_coords.get(k), (int, float))
+                    and not isinstance(box_coords.get(k), bool)
+                    and 0.0 <= float(box_coords[k]) <= 1.0
+                    for k in ("top", "left", "bottom", "right")
+                )
+                and (
+                    box_conf is None
+                    or (isinstance(box_conf, (int, float)) and not isinstance(box_conf, bool) and 0.0 <= float(box_conf) <= 1.0)
+                )
+            ), f"systemone_box failed: {body}"
+            print(f"[PASS] {'systemone_box':18s} ({ms:6.1f} ms) -> {json.dumps(body)[:220]}")
+            results.append({"case": "systemone_box", "latency_ms": round(ms, 2), "response": body})
 
     if supports_audio:
         wav_bytes = _make_test_wav_bytes()
@@ -664,6 +715,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--repo", default="ericlewis/herb-150m")
     p.add_argument("--name", default="herb-150m")
     p.add_argument("--namespace", default="ericlewis")
+    p.add_argument("--revision", default=None, help="HF repo revision (branch/tag/SHA); defaults to commit OID or 'main'.")
     p.add_argument("--vendor", default="aws", choices=["aws", "gcp"])
     p.add_argument("--region", default="us-east-1")
     p.add_argument("--instance-type", default="nvidia-l4")
@@ -702,13 +754,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.skip_create:
         ep = get_inference_endpoint(name=args.name, namespace=args.namespace)
     else:
-        ep = ensure_endpoint(api, args, revision=commit_oid)
+        ep = ensure_endpoint(api, args, revision=(args.revision or commit_oid))
 
     ep = wait_until_running(
         ep,
         namespace=args.namespace,
         name=args.name,
         token=token,
+        health_route=args.health_route,
         timeout_s=args.wait_timeout,
     )
     print(f"Endpoint ready: {ep.url}")

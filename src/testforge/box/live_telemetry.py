@@ -1434,6 +1434,8 @@ class LiveClusterPoller:
         self._lock = threading.Lock()
         self._cache: dict[str, Any] | None = None
         self._last_good_rtx_by_id: dict[str, dict[str, Any]] = {}
+        self._rtx_fail_streak: dict[str, int] = {}
+        self._max_stale_polls: int = 2
         self._cache_ts: float = 0.0
         self._stop_evt = threading.Event()
         self._bg_thread: threading.Thread | None = None
@@ -1506,16 +1508,21 @@ class LiveClusterPoller:
             cid = c["id"]
             if c.get("online") and (c.get("gpus") or []):
                 with self._lock:
+                    self._rtx_fail_streak[cid] = 0
                     self._last_good_rtx_by_id[cid] = c
                 rtx_clusters.append(c)
             else:
-                prev = self._last_good_rtx_by_id.get(cid)
-                if prev is not None:
-                    stale = dict(prev)
-                    stale["stale_error"] = c.get("error")
-                    rtx_clusters.append(stale)
-                else:
-                    rtx_clusters.append(c)
+                with self._lock:
+                    streak = self._rtx_fail_streak.get(cid, 0) + 1
+                    self._rtx_fail_streak[cid] = streak
+                    prev = self._last_good_rtx_by_id.get(cid)
+                    if prev is not None and streak <= self._max_stale_polls:
+                        stale = dict(prev)
+                        stale["stale_error"] = c.get("error")
+                        rtx_clusters.append(stale)
+                    else:
+                        self._last_good_rtx_by_id.pop(cid, None)
+                        rtx_clusters.append(c)
 
         self._ingest_di03_completed(rtx_clusters)
         for c in rtx_clusters:

@@ -66,18 +66,18 @@ function buildStaticModelEntries(env) {
     entries.push(
       {
         name: "herb-omni",
-        description: "herb-omni multimodal decision model (text, vision, audio; noul, choice, score).",
-        release_date: "2026-11-29",
+        description: "herb-omni multimodal decision model (text, vision, audio; noul, choice, score, box).",
+        release_date: "2026-11-30",
       },
       {
         name: "ericlewis/herb-omni",
         description: "Alias for herb-omni.",
-        release_date: "2026-11-29",
+        release_date: "2026-11-30",
       },
       {
         name: "herb-omni-latest",
         description: "Alias for herb-omni.",
-        release_date: "2026-11-29",
+        release_date: "2026-11-30",
       }
     );
   }
@@ -85,18 +85,18 @@ function buildStaticModelEntries(env) {
     entries.push(
       {
         name: "herb-240m-vl",
-        description: "herb-240m-vl vision-language decision model (text, vision; noul, choice, score).",
-        release_date: "2026-11-29",
+        description: "herb-240m-vl vision-language decision model (text, vision; noul, choice, score, box).",
+        release_date: "2026-11-30",
       },
       {
         name: "ericlewis/herb-240m-vl",
         description: "Alias for herb-240m-vl.",
-        release_date: "2026-11-29",
+        release_date: "2026-11-30",
       },
       {
         name: "herb-vl-latest",
         description: "Alias for herb-240m-vl.",
-        release_date: "2026-11-29",
+        release_date: "2026-11-30",
       }
     );
   }
