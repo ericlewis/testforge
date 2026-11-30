@@ -74,5 +74,5 @@ jobs:
             ${{ steps.meta.outputs.image }}:rust-latest
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
             ${{ steps.meta.outputs.image }}:rust-sha-${{ steps.meta.outputs.short_sha }}
-          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:rust-buildcache
-          cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:rust-buildcache,mode=max
+          cache-from: type=gha,scope=herb-serve-rs-sm${{ steps.meta.outputs.cuda_compute_cap }}
+          cache-to: type=gha,scope=herb-serve-rs-sm${{ steps.meta.outputs.cuda_compute_cap }},mode=max

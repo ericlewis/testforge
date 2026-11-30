@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Multi-stage CUDA 12.6 + slim hdim=64(bf16)+128 FlashAttention-2 Rust serving image for Herb decision models.
 # Compatible with Hugging Face Dedicated Inference Endpoints (HF_MODEL_DIR=/repository, port 8000, GET /health).
 
@@ -5,15 +6,12 @@ ARG CUDA_COMPUTE_CAP=89
 
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS builder
 
-ARG CUDA_COMPUTE_CAP
 ENV DEBIAN_FRONTEND=noninteractive \
-    CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
-    RAYON_NUM_THREADS=2 \
-    CANDLE_FLASH_ATTN_BUILD_DIR=/build/.fa_cache \
     CARGO_HOME=/root/.cargo \
     RUSTUP_HOME=/root/.rustup \
     PATH="/root/.cargo/bin:${PATH}"
 
+# Immutable OS + Rust toolchain layer (never invalidated by CUDA_COMPUTE_CAP / Cargo.toml / src edits)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
       ca-certificates \
@@ -26,35 +24,46 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain stable
 
+ARG CUDA_COMPUTE_CAP
+ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
+    RAYON_NUM_THREADS=2 \
+    CANDLE_FLASH_ATTN_BUILD_DIR=/build/.fa_cache
+
 WORKDIR /build
-COPY Cargo.toml ./
 COPY scripts/trim_fa2.py ./scripts/trim_fa2.py
 
-# Fetch candle-flash-attn 0.11.1 and trim to Herb's 4 hdim=64(bf16)+128 non-causal .cu files (~12x faster build, ~8x smaller binary)
-RUN mkdir -p /build/vendor "${CANDLE_FLASH_ATTN_BUILD_DIR}" \
+# Fetch candle-flash-attn 0.11.1 and trim to Herb's 4 inference-only hdim=64(bf16)+128 .cu files
+RUN mkdir -p /build/vendor \
     && curl -sSL https://static.crates.io/crates/candle-flash-attn/candle-flash-attn-0.11.1.crate \
        | tar -xz -C /build/vendor \
     && mv /build/vendor/candle-flash-attn-0.11.1 /build/vendor/candle-flash-attn \
     && python3 /build/scripts/trim_fa2.py /build/vendor/candle-flash-attn
 
-# Pre-build dependencies (including trimmed candle-flash-attn CUDA kernels) in a cached layer
-RUN mkdir -p src \
-    && printf 'fn main() {}\n' > src/main.rs \
-    && touch src/lib.rs \
-    && cargo build --release --features cuda,flash-attn \
-       --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"' \
-    && rm -rf src target/release/herb-serve target/release/deps/herb_serve* target/release/deps/libherb_serve*
-
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN rm -rf target/release/.fingerprint/herb-serve-* \
-           target/release/herb-serve \
-           target/release/deps/herb_serve* \
-           target/release/deps/libherb_serve* \
-    && find src -type f -exec touch {} + \
-    && cargo build --release --features cuda,flash-attn \
-       --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"' \
-    && test "$(stat -c%s /build/target/release/herb-serve)" -gt 5000000 \
-    && grep -aq "Zero-Python Rust inference server" /build/target/release/herb-serve
+
+# Persistent BuildKit caches keep downloaded crates, all ~350 compiled deps, candle-kernels,
+# and libflashattention.a hot across src/ and Cargo.toml edits.
+RUN --mount=type=cache,id=herb-cargo-reg,target=/root/.cargo/registry \
+    --mount=type=cache,id=herb-cargo-git,target=/root/.cargo/git \
+    --mount=type=cache,id=herb-target-sm${CUDA_COMPUTE_CAP},target=/build/target \
+    --mount=type=cache,id=herb-fa2-sm${CUDA_COMPUTE_CAP},target=/build/.fa_cache \
+    set -eu; \
+    TRIM_SHA=$(sha256sum /build/scripts/trim_fa2.py | awk '{print $1}'); \
+    if [ ! -f /build/.fa_cache/.trim_sha ] || [ "$(cat /build/.fa_cache/.trim_sha)" != "$TRIM_SHA" ]; then \
+      rm -rf /build/.fa_cache/* /build/.fa_cache/.trim_sha; \
+      printf '%s\n' "$TRIM_SHA" > /build/.fa_cache/.trim_sha; \
+      rm -rf /build/target/release/build/candle-flash-attn-* /build/target/release/.fingerprint/candle-flash-attn-*; \
+    fi; \
+    rm -rf /build/target/release/.fingerprint/herb-serve-* \
+           /build/target/release/herb-serve \
+           /build/target/release/deps/herb_serve* \
+           /build/target/release/deps/libherb_serve*; \
+    cargo build --release --features cuda,flash-attn \
+      --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'; \
+    cp /build/target/release/herb-serve /build/herb-serve; \
+    test "$(stat -c%s /build/herb-serve)" -gt 5000000; \
+    grep -aq "Zero-Python Rust inference server" /build/herb-serve
 
 FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
 
@@ -72,7 +81,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/target/release/herb-serve /usr/local/bin/herb-serve
+COPY --from=builder /build/herb-serve /usr/local/bin/herb-serve
 
 # Fail at build time if any non-driver shared library is missing or the binary is a stub
 RUN ls -lh /usr/local/bin/herb-serve \

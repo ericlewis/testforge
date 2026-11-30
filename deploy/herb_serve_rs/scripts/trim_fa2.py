@@ -73,7 +73,36 @@ def main() -> int:
         new_api_src = "#include <cstdio>\n#include <cstdlib>\n" + new_api_src
     flash_api.write_text(new_api_src, encoding="utf-8")
 
-    print(f"Trimmed candle-flash-attn in {root} to 4 hdim=64(bf16)+128 non-causal .cu files.")
+    # Shrink CUDA template cross-product (matching upstream hdim512 pattern) so ptxas finishes in ~1-2 min:
+    # - hdim=64 (SigLIP2 + Dasheng): inference-only, no dropout/alibi/softcap/local-window
+    # - hdim=128 (UltraBERT): inference-only, no dropout/alibi/softcap (keeps local sliding-window)
+    for fname, defs in [
+        (
+            "flash_fwd_hdim64_bf16_sm80.cu",
+            "#define FLASHATTENTION_DISABLE_DROPOUT\n"
+            "#define FLASHATTENTION_DISABLE_ALIBI\n"
+            "#define FLASHATTENTION_DISABLE_SOFTCAP\n"
+            "#define FLASHATTENTION_DISABLE_LOCAL\n",
+        ),
+        (
+            "flash_fwd_hdim128_bf16_sm80.cu",
+            "#define FLASHATTENTION_DISABLE_DROPOUT\n"
+            "#define FLASHATTENTION_DISABLE_ALIBI\n"
+            "#define FLASHATTENTION_DISABLE_SOFTCAP\n",
+        ),
+        (
+            "flash_fwd_hdim128_fp16_sm80.cu",
+            "#define FLASHATTENTION_DISABLE_DROPOUT\n"
+            "#define FLASHATTENTION_DISABLE_ALIBI\n"
+            "#define FLASHATTENTION_DISABLE_SOFTCAP\n",
+        ),
+    ]:
+        kp = root / "kernels" / fname
+        ksrc = kp.read_text(encoding="utf-8")
+        if "FLASHATTENTION_DISABLE_DROPOUT" not in ksrc:
+            kp.write_text(defs + ksrc, encoding="utf-8")
+
+    print(f"Trimmed candle-flash-attn in {root} to 4 hdim=64(bf16)+128 inference-only .cu files.")
     return 0
 
 
