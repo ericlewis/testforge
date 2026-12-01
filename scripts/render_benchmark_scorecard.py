@@ -38,7 +38,9 @@ def render_scorecard(bucket_dir: Path) -> str:
     pilot2_path = bucket_dir / "research" / "multi_image_box_pilot_20261201" / "pilot2_report.json"
     di_v114_path = bucket_dir / "decision_index_submissions" / "herb150m_v114" / "scores.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
-    router_lora_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v1.json"
+    router_lora_v2_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v2.json"
+    router_lora_v1_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v1.json"
+    router_lora_path = router_lora_v2_path if router_lora_v2_path.is_file() else router_lora_v1_path
     mm_cal_path = bucket_dir / "calibration" / "mm_v21_evals_crosscheck_20261201" / "mm_v211_ood_crossgrade.json"
     v115_pilot_path = bucket_dir / "research" / "v115_pilot_20261201" / "merge_c_dsbm6_w75_cal_receipt.json"
 
