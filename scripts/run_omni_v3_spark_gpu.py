@@ -910,8 +910,8 @@ def eval_multimodal_suites(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Live GPU No-Bridge Herb-Omni v3 Spark Pilot")
-    ap.add_argument("--arm", choices=("gated_lora", "full_unfreeze"), required=True)
+    ap = argparse.ArgumentParser(description="Live GPU No-Bridge Herb-Omni v3 Spark / 8-GPU Pilot")
+    ap.add_argument("--arm", choices=("gated_lora", "full_unfreeze", "ultravbert_warmstart"), required=True)
     ap.add_argument("--local-dir", type=Path, default=Path("/tmp/omniv3_local"))
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument(
@@ -919,6 +919,8 @@ def main() -> None:
         type=Path,
         default=Path.home() / "bucket/eval_harness/multi_image_box_sealed_v1/manifest_sealed_v1.jsonl",
     )
+    ap.add_argument("--ultravbert-dir", type=Path, default=None, help="Local dir with athrael-soju/UltraVBERT safetensors for Arm C.")
+    ap.add_argument("--ultravbert-init-scale", type=float, default=0.5)
     ap.add_argument("--stage1-steps", type=int, default=200)
     ap.add_argument("--stage2-steps", type=int, default=450)
     ap.add_argument("--grad-accum", type=int, default=4)
@@ -927,6 +929,9 @@ def main() -> None:
     ap.add_argument("--stage1-lr", type=float, default=2e-4)
     ap.add_argument("--stage2-lr", type=float, default=1e-4)
     ap.add_argument("--stage2-backbone-lr", type=float, default=1.5e-5)
+    ap.add_argument("--freeze-below-layer", type=int, default=0)
+    ap.add_argument("--box-weight", type=float, default=0.30)
+    ap.add_argument("--aok-train-max", type=int, default=2400)
     ap.add_argument("--lwf-beta", type=float, default=0.8)
     ap.add_argument("--lwf-tau", type=float, default=2.0)
     ap.add_argument("--seed", type=int, default=20261201)
@@ -962,6 +967,7 @@ def main() -> None:
         for p in anchor_m114.parameters():
             p.requires_grad_(False)
 
+    use_lora = args.arm in ("gated_lora", "ultravbert_warmstart")
     num_layers = int(getattr(m114.config, "num_hidden_layers", 24))
     hidden_size = int(getattr(m114.config, "hidden_size", 768))
     cfg_v3 = HerbOmniV3Config(
@@ -971,7 +977,7 @@ def main() -> None:
         highres_box_tokens=144,
         shared_state_dense_sdpa_max_len=1024,
         modality_lora=ModalityLoRAConfig(
-            rank=args.lora_rank if args.arm == "gated_lora" else 0,
+            rank=args.lora_rank if use_lora else 0,
             alpha=args.lora_alpha,
         ),
     )
@@ -982,8 +988,30 @@ def main() -> None:
         vision_encoder=m21.vision_encoder,
         audio_encoder=m21.audio_encoder,
         decision_head=m114.head,
-        attach_lora=(args.arm == "gated_lora"),
+        attach_lora=use_lora,
     ).to(device)
+
+    ultravbert_lora_report: dict[str, Any] | None = None
+    if args.arm == "ultravbert_warmstart" and args.ultravbert_dir is not None:
+        from safetensors.torch import load_file
+        from testforge.modeling.ultravbert_warmstart import init_modality_lora_from_backbone_delta
+
+        st_files = sorted(args.ultravbert_dir.glob("*.safetensors"))
+        uvb_state: dict[str, torch.Tensor] = {}
+        for sf_p in st_files:
+            uvb_state.update(load_file(str(sf_p), device="cpu"))
+        lrep = init_modality_lora_from_backbone_delta(
+            model, uvb_state, init_scale=float(args.ultravbert_init_scale)
+        )
+        mean_err = float(np.mean(list(lrep.rel_error.values()))) if lrep.rel_error else 0.0
+        ultravbert_lora_report = {
+            "initialized_layers": len(lrep.initialized),
+            "missing_layers": len(lrep.missing),
+            "mean_svd_rel_error": round(mean_err, 4),
+            "init_scale": float(args.ultravbert_init_scale),
+        }
+        print(f"[init] Arm C UltraVBERT SVD Modality-LoRA warm-start: {ultravbert_lora_report}", flush=True)
+        del uvb_state
 
     # Warm-start projectors from v2.1 pre-aligned weights
     v_missing, v_unexp = model.vision_projector.load_state_dict(
@@ -1003,7 +1031,7 @@ def main() -> None:
     torch.cuda.empty_cache()
 
     # Load datasets
-    aok_train, aok_val = load_aokvqa_splits(train_max=2400, val_max=200, seed=args.seed)
+    aok_train, aok_val = load_aokvqa_splits(train_max=args.aok_train_max, val_max=200, seed=args.seed)
     esc_train, esc_eval, esc_cats = load_esc50_splits(seed=args.seed)
     bg_imgs = [r["image"] for r in aok_train[:400]]
     v11_val = load_v11_val_rows(args.local_dir / "eval_cal/v11_val_balanced.parquet", max_rows=300)
@@ -1186,33 +1214,54 @@ def main() -> None:
         }
 
     # --- STAGE 1: Projector + Boundary + SpatialBoxHeadV3 warmup (frozen UltraBERT & head) ---
+    bw = min(0.65, max(0.05, float(args.box_weight)))
+    rem = 1.0 - bw
+    mm_probs = [
+        ("vision", rem * (0.30 / 0.70)),
+        ("audio", rem * (0.25 / 0.70)),
+        ("av", rem * (0.15 / 0.70)),
+        ("box", bw),
+    ]
     s1_counts = model.configure_training_stage("stage1_projector")
-    print(f"[stage1] counts={s1_counts}", flush=True)
+    print(f"[stage1] counts={s1_counts} probs={mm_probs}", flush=True)
     opt_s1 = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad], lr=args.stage1_lr, weight_decay=0.01
     )
     stage1_stats = _train_phase(
         "stage1_projector",
         args.stage1_steps,
-        [("vision", 0.30), ("audio", 0.25), ("av", 0.15), ("box", 0.30)],
+        mm_probs,
         opt_s1,
     )
 
-    # --- STAGE 2: Arm A (gated_lora) vs Arm B (full_unfreeze + 40% text replay + LwF) ---
-    if args.arm == "gated_lora":
+    # --- STAGE 2: Arm A/C (gated_lora / ultravbert_warmstart) vs Arm B (full_unfreeze + 40% text replay + LwF) ---
+    if use_lora:
         s2_counts = model.configure_training_stage("stage2_lora")
-        print(f"[stage2_lora] counts={s2_counts}", flush=True)
+        print(f"[stage2_lora] arm={args.arm} counts={s2_counts}", flush=True)
         opt_s2 = torch.optim.AdamW(
             [p for p in model.parameters() if p.requires_grad], lr=args.stage2_lr, weight_decay=0.01
         )
         stage2_stats = _train_phase(
-            "stage2_lora",
+            f"stage2_{args.arm}",
             args.stage2_steps,
-            [("vision", 0.30), ("audio", 0.25), ("av", 0.15), ("box", 0.30)],
+            mm_probs,
             opt_s2,
         )
     else:
         s2_counts = model.configure_training_stage("stage2_full")
+        if args.freeze_below_layer > 0:
+            for name, p in model.named_parameters():
+                if name.startswith("backbone.embed_tokens"):
+                    p.requires_grad_(False)
+                elif name.startswith("backbone.layers."):
+                    parts = name.split(".")
+                    if len(parts) > 2 and parts[2].isdigit() and int(parts[2]) < args.freeze_below_layer:
+                        p.requires_grad_(False)
+            s2_counts = {
+                "trainable_params": sum(p.numel() for p in model.parameters() if p.requires_grad),
+                "frozen_params": sum(p.numel() for p in model.parameters() if not p.requires_grad),
+                "freeze_below_layer": args.freeze_below_layer,
+            }
         print(f"[stage2_full] counts={s2_counts}", flush=True)
         bb_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("backbone.")]
         other_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("backbone.")]
@@ -1224,10 +1273,11 @@ def main() -> None:
             weight_decay=0.01,
         )
         # 40% stage3_ready text replay + 60% multimodal streams
+        arm_b_probs = [("text_replay", 0.40)] + [(k, 0.60 * w) for k, w in mm_probs]
         stage2_stats = _train_phase(
             "stage2_full",
             args.stage2_steps,
-            [("text_replay", 0.40), ("vision", 0.18), ("audio", 0.15), ("av", 0.09), ("box", 0.18)],
+            arm_b_probs,
             opt_s2,
         )
 
@@ -1252,7 +1302,7 @@ def main() -> None:
     # Save weights + Candle-compatible config.json
     save_sd: dict[str, torch.Tensor] = {}
     for name, p in model.named_parameters():
-        if args.arm == "gated_lora":
+        if use_lora:
             if (
                 name.startswith("vision_projector.")
                 or name.startswith("audio_projector.")
@@ -1274,6 +1324,7 @@ def main() -> None:
         "arm": args.arm,
         "triton_guard": guard_status,
         "config": model.get_config_dict(),
+        "ultravbert_lora_init": ultravbert_lora_report,
         "stage1_param_counts": s1_counts,
         "stage2_param_counts": s2_counts,
         "stage1_stats": stage1_stats,
