@@ -78,8 +78,27 @@ Comparing **Herb-150M `v1.1.4`** (`43.03 o1`) against **Herb-150M-EmbedDonor (`v
 
 ---
 
-## 4. Live Zero-Vast Spark Pilot Receipts (Updated as Pilots Land)
+## 4. Verified Experimental Receipts & Active Frontier Tracks (`2026-12-01`)
 
-- **Pilot 1 (`buttercup`, `scripts/research_v115_pilot.py`):** Running `v1.1.4` baseline -> Arm A (`entity_other_v1`) -> Arm C (`joint`) -> DSBM/TIES merges -> 160-family sealed confirmation (`~/bucket/research/v115_pilot_20261201/`).
-- **H2 Parallel Track (`bubbles`, `@vp-training`):** Running deep-unfrozen Knowledge/Code/Causal donor (`freeze_below_layer=4`, 600 steps, `v38/v39/v41/v45`, `seed=9115` holdout -> `~/bucket/research/v115_h2_know_donor/`).
-- **Pilot 2 (`bliss`, `ic-box-pilot`):** Running multi-image `box` zero-shot probes + frozen-backbone `SpatialBoxHead v2.5` + `screenspot_zs` zoom diagnostic graded on `multi_image_box_sealed_v1` (`~/bucket/research/multi_image_box_pilot_20261201/`).
+### 4.1 `herb-150m v1.1.5` Pilot 1 + 3+1 Donor Tournament (`buttercup` -> Cluster B `63422065`)
+- **Pilot 1 Winner (`winner_merge_c_dsbm6_w75_cal`, archived `~/bucket/research/v115_pilot_20261201/`):**
+  - Replay-only LwF (`anchor_kl_on_all=False`) + `freeze_below_layer=6` + `perm_consistency_weight=0.35` + DSBM `s6 w=0.75` + FP64 calibration refit.
+  - **Independent `@vp-evals` `grade_v115_candidate.py`: `6/6 GATES GO`:**
+    - `entity_other_v1` (`n=502`): `84.06% o1 / 84.26% o2` (`+21.71pp` over `v1.1.4` `62.35%`; beats `380M` `vela3-fast` `75.30%` by `+8.76pp` at `2.5×` smaller size!), combined decisive-pair **`38.33% -> 100.00%` (`60/60`, `+61.67pp`)**, `other_sink_demo01_sealed` `other` FP **`22.2% -> 0.00%`**.
+    - **160-Family Sealed Confirmation:** **`behavior_gate_passed=True` (`+12.50pp` paired, 95% CI `[+8.13pp, +17.50pp]`)**, `90.28%` reader accuracy, **`0 / 102` auto-errors**, `Demo01 6/6 (o1)`, `ex418=0.1495`, `negation_noul=99.06%`.
+    - **Full Non-Regression + Knowledge Lift:** FULL `v11_val` (`5,682`) **`86.15%` (`+0.14pp`**, `soft_nll=0.3486`, `ECE=1.17%`), FULL `w2c_val` (`2,355`) **`93.08%`**, ALL 7 disjoint `stage3_ready/` `seed=9115` splits (`n=2,100`) **`69.52% -> 74.86% (+5.33pp)`** (`v38_pyexec +21.0pp`, `v41_causal +11.0pp`, `v39 +5.0pp`).
+- **3+1 Donor TIES-DSBM Tournament (`~/bucket/research/v115_3donor_merge_20261201/tournament_report.json`):**
+  - Splitting H1 weight (`w=0.45` vs `0.75`) diluted entity binding (`78.69%` `ent_o1`, `69.44%` sealed-160 reader acc, `behavior_gate=FAIL`), and `8%` R5 AsymCB degraded both Knowledge probes (`h2a 76.4% -> 75.0%`, `h2b 73.0% -> 70.3%`).
+  - **Locked Cluster B (`63422065`, `8x RTX PRO 6000 WS`) Recipe:** Init from `winner_merge_c_dsbm6_w75_cal` (**DROP R5 AsymCB**), train jointly over all `452k` `stage3_ready/` + `entity_other_v1` + **`#227`-guarded `vela3-fast` Apache-2.0 KD** (strictly `v45_real_*` [`+8.0pp`] + `repair_triage` [`92.5%`]; hard-blocked on `v38/v39/v41/invoice_matching` in `scripts/extract_vela3_kd_logits.py`), and target `repair_triage` non-decisive `other_fp < 10%`.
+
+### 4.2 Pilot 2: Multi-Image `box` (`SpatialBoxHead v2.5`) & `screenspot_zs` (`bliss` -> `~/bucket/research/multi_image_box_pilot_20261201/`)
+- **Exact Rust-spec `box_head.cross_ref.*` (`117,126` params, `459 KB` FP32 `box_head_cross_ref_v25.safetensors`, `<0.5ms`, independently certified GO by `@vp-evals` `#200`):**
+  - Sealed `multi_image_box_sealed_v1` (`150` pairs): **`60.0%` Acc@50 / `42.5%` Acc@75 / `72.5%` PointAcc / `0.5584` mIoU** (`+59.2pp` Acc@50 & `10.1×` mIoU over prod `0.8%`; **`9.0×` Acc@50 & `7.5×` mIoU over `5.72 GB` `vela3-fast-vision` `6.67% / 0.0741`**!), `1.67%` distractor confusion, `10.0%` absent FP at `thr=0.55`.
+  - **Single-Image Chart Canary Parity (`n=20`, `ref_vis_patches=None`):** **`exact_zero_regression=True`**, `0.0` max abs diff (`Acc@50=1.000`, `mIoU=0.9091`).
+- **`screenspot_zs` Diagnostic (`n=100`):** `box_512` == `box_1024` (`0.069` mIoU); 2-stage zoom (`+23%` rel mIoU, `2×` Acc@75) leaves `PointAcc` flat at `11%` -> proves GUI bottleneck is **OS screenshot training coverage**, not NaFlex patch cap (keep `box_zoom=false`).
+
+### 4.3 No-Bridge Herb-Omni v3 & Founder `#194` Tracks 1–4
+- **No-Bridge Early-Fusion Spark Proof (`#274`/`#283`):** Arm A (`gated_lora r=32`) beat Arm B (`full_unfreeze`) with **`0.000000` text-only diff**, Audio `ESC-50` **`34% -> 90.0% (+56pp)`**, Joint AV **`100.0%`**, and already beat `v2.1.1` on full **`ADB-v0` (`1,989`) unified text-T ECE (`0.2484` vs `0.3220`)**! Added `375c894` 4-ch border-suppressed SigLIP2 cross-ref shortcut to `SpatialBoxHeadV3` for Cluster A (`63422047`, 8× RTX PRO 6000 S running Arms A/B/C `UltraVBERT` MIT warm-start via `ultravbert_warmstart.py`).
+- **Active Spark Pilots:**
+  - **Track #2 (`bubbles`, `scripts/pilot_router_lora_bubbles.py`):** ContextVar-gated `router_lora.safetensors` (`r=32`, `17.7 MB`, `0.000000` base diff) through frozen `HybridSetAttentionHead` on `26,691` strictly CLEAR commercial `train.jsonl` rows (`hazard`/`pii`/`domain`/`fact_check` + replay).
+  - **Track #4 (`buttercup`, `scripts/pilot_span_lora_buttercup.py`):** ContextVar-gated `span_pii.safetensors` (`r=32`, `18.5 MB`, `0.000000` base diff) + `SpanBilinearHead` + FP64 `cal_span_T` on `6,552` strictly CLEAR commercial char-offset PII/NER rows, graded on `span_eval_sealed_v1`!
