@@ -401,21 +401,46 @@ def iter_training_examples(
     for sh in shard_list:
         if len(examples) >= max_examples:
             break
-        pf = pq.ParquetFile(str(sh["path"]))
+        sh_path = Path(str(sh["path"]))
         adapter = sh.get("schema_adapter")
+
+        def _append_raw(raw_obj: dict[str, Any]) -> bool:
+            canon = adapt_row_to_canonical(raw_obj, schema_adapter=adapter, source_meta=sh)
+            tt = str(canon.get("task_type") or "choice").lower()
+            if tt not in ("choice", "score", "noul"):
+                return False
+            opts = canon.get("options")
+            if tt in ("choice", "score") and (not opts or (isinstance(opts, (list, dict)) and len(opts) < 2)):
+                return False
+            examples.append({"canon": canon, "raw": raw_obj})
+            return len(examples) >= max_examples
+
+        if sh_path.suffix.lower() in (".jsonl", ".ndjson"):
+            with sh_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        raw = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(raw, dict) and _append_raw(raw):
+                        break
+            continue
+
+        try:
+            pf = pq.ParquetFile(str(sh_path))
+        except Exception as exc:
+            print(f"[herb-380m] WARNING skipping unreadable parquet shard {sh_path.name}: {exc}", flush=True)
+            continue
         for batch in pf.iter_batches(batch_size=64):
+            stop = False
             for raw in batch.to_pylist():
-                canon = adapt_row_to_canonical(raw, schema_adapter=adapter, source_meta=sh)
-                tt = str(canon.get("task_type") or "choice").lower()
-                if tt not in ("choice", "score", "noul"):
-                    continue
-                opts = canon.get("options")
-                if tt in ("choice", "score") and (not opts or (isinstance(opts, (list, dict)) and len(opts) < 2)):
-                    continue
-                examples.append({"canon": canon, "raw": raw})
-                if len(examples) >= max_examples:
+                if _append_raw(raw):
+                    stop = True
                     break
-            if len(examples) >= max_examples:
+            if stop:
                 break
     if not examples:
         raise RuntimeError("Zero valid decision examples extracted from training shards.")
@@ -473,7 +498,10 @@ def _run_stage_loop(
         accum_perm = 0.0
         valid_micro = 0
 
-        for _ in range(max(1, grad_accum)):
+        attempts = 0
+        max_attempts = max(8, grad_accum * 4)
+        while valid_micro < max(1, grad_accum) and attempts < max_attempts:
+            attempts += 1
             ex = examples[ex_idx % n_ex]
             ex_idx += 1
             canon = ex["canon"]
@@ -482,21 +510,26 @@ def _run_stage_loop(
             opts = canon["options"]
 
             raw_state_ids = model._tokenize_state(canon["state"], tokenizer=model.tokenizer, parse_json_state=True)
-            _, meta, passes = model._prepare_question_spec(
-                raw_state_ids,
-                question=canon["question"],
-                options=opts if tt == "choice" else None,
-                levels=opts if tt == "score" else None,
-                kind=tt,
-                orders=2 if tt in ("choice", "score") else 1,
-                tokenizer=model.tokenizer,
-                max_seq_len=model.max_seq_len,
-                on_overflow="truncate",
-                warn_on_truncate=False,
-            )
+            try:
+                _, meta, passes = model._prepare_question_spec(
+                    raw_state_ids,
+                    question=canon["question"],
+                    options=opts if tt == "choice" else None,
+                    levels=opts if tt == "score" else None,
+                    kind=tt,
+                    orders=2 if tt in ("choice", "score") else 1,
+                    tokenizer=model.tokenizer,
+                    max_seq_len=model.max_seq_len,
+                    on_overflow="truncate",
+                    warn_on_truncate=False,
+                )
+            except ValueError:
+                continue
             perm_keys = (meta.get("perm_keys") or [[]])[0]
             gold_idx = _resolve_gold_index(tt, canon.get("gold"), perm_keys, opts)
             teacher_probs = _extract_teacher_probs(raw, perm_keys) if perm_keys else None
+            if gold_idx is None and teacher_probs is None:
+                continue
 
             logits_list = model._score_spans_batch(passes, calibrate=False)
             fwd_logits = logits_list[0]
@@ -513,12 +546,17 @@ def _run_stage_loop(
             loss = step_losses["loss"] / float(max(1, grad_accum))
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"[{stage_name} step={step}] Non-finite loss: {loss.item()}")
+            if not loss.requires_grad:
+                continue
             loss.backward()
             accum_loss += float(step_losses["loss"].item())
             accum_ce += float(step_losses["ce"].item())
             accum_kd += float(step_losses["kd"].item())
             accum_perm += float(step_losses["perm"].item())
             valid_micro += 1
+
+        if valid_micro == 0:
+            continue
 
         for p in trainable_params:
             if p.grad is not None and not torch.isfinite(p.grad).all():

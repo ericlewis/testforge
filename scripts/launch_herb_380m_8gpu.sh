@@ -17,6 +17,10 @@ mkdir -p "$DATA_DIR/herb_380m_init" "$DATA_DIR/data_packs/typed_decisions_master
 trap 'echo FAIL > "$WORK_ROOT/campaign.done"' ERR
 
 export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export NUMEXPR_NUM_THREADS=4
 export HF_HOME="${HF_HOME:-/dev/shm/work/hf_cache}"
 export HF_XET_HIGH_PERFORMANCE=1
 export TOKENIZERS_PARALLELISM=false
@@ -65,7 +69,7 @@ for sh in manifest.get("shards", []):
     if sh.get("role") == "eval_only" or sh.get("firewall_status") not in ("train_cleared", "PASS"):
         continue
     rel = str(sh.get("rel_path") or "").lstrip("/")
-    if not rel or rel in seen:
+    if not rel or rel.startswith("hf://") or "hf:/" in rel or rel in seen:
         continue
     seen.add(rel)
     dst = data_dir / rel
