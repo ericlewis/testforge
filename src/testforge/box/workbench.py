@@ -47,6 +47,7 @@ from testforge.box.interventions import InterventionBench
 from testforge.box.live_telemetry import LiveClusterPoller, scan_official_di03_leaderboard
 from testforge.box.presets import build_herb_presets
 from testforge.box.releases import ShadowModeRunner, compute_company_metrics
+from testforge.box.scorecard import build_benchmarks_scorecard
 from testforge.box.sealed_eval import check_promotion_gates
 from testforge.box.swarm_hq import SwarmHQService
 from testforge.box.ui_template import WORKBENCH_HTML
@@ -616,6 +617,9 @@ def create_workbench_server(
                 return
             if parsed.path == "/api/leaderboard":
                 self._send_json(app.get_leaderboard())
+                return
+            if parsed.path == "/api/benchmarks/scorecard":
+                self._send_json(build_benchmarks_scorecard())
                 return
             if parsed.path == "/api/live":
                 qs = parse_qs(parsed.query)
