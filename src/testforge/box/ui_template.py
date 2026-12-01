@@ -506,7 +506,19 @@ WORKBENCH_HTML = r"""<!doctype html>
         </div>
         <div id="live-herb-visual"></div>
         <div id="live-herb-presets" class="preset-bar" hidden></div>
-        <pre id="live-herb-snippet" class="out" hidden></pre>
+        <div id="live-herb-snippet-wrap" hidden style="display:grid;gap:8px">
+          <div class="row-actions" style="justify-content:space-between">
+            <span id="live-herb-preset-meta" style="font-size:12px;color:var(--muted)"></span>
+            <span class="row-actions">
+              <button type="button" class="btn sm is-active" data-snippet-lang="curl">curl</button>
+              <button type="button" class="btn sm" data-snippet-lang="python">Python</button>
+              <button type="button" class="btn sm" data-snippet-lang="javascript">JavaScript</button>
+              <button type="button" class="btn sm" data-snippet-lang="json">JSON</button>
+              <button type="button" class="btn sm primary" id="btn-copy-snippet">Copy Snippet</button>
+            </span>
+          </div>
+          <pre id="live-herb-snippet" class="out"></pre>
+        </div>
       </div>
     </div>
   </section>
@@ -1545,6 +1557,48 @@ function renderLiveHerbResult(res) {
 }
 
 let HERB_PRESETS = [];
+let ACTIVE_PRESET_IDX = -1;
+let ACTIVE_SNIPPET_LANG = 'curl';
+
+function renderActivePresetSnippet() {
+  const wrap = document.getElementById('live-herb-snippet-wrap');
+  const pre = document.getElementById('live-herb-snippet');
+  const meta = document.getElementById('live-herb-preset-meta');
+  if (!wrap || !pre || ACTIVE_PRESET_IDX < 0 || !HERB_PRESETS[ACTIVE_PRESET_IDX]) return;
+  const item = HERB_PRESETS[ACTIVE_PRESET_IDX];
+  wrap.hidden = false;
+  if (meta) {
+    meta.innerHTML = '<strong>' + esc(item.title || item.id) + '</strong> <span class="badge lime">' + esc(item.badge || item.model || '') + '</span> · ' + esc(item.description || '');
+  }
+  const snips = item.snippets || {};
+  const txt = ACTIVE_SNIPPET_LANG === 'json'
+    ? JSON.stringify(item.payload || item, null, 2)
+    : (snips[ACTIVE_SNIPPET_LANG] || snips.curl || JSON.stringify(item.payload || item, null, 2));
+  pre.textContent = txt;
+  document.querySelectorAll('button[data-action="herb-preset"]').forEach(b => {
+    b.classList.toggle('is-active', Number(b.getAttribute('data-id')) === ACTIVE_PRESET_IDX);
+  });
+  document.querySelectorAll('button[data-snippet-lang]').forEach(b => {
+    b.classList.toggle('is-active', b.getAttribute('data-snippet-lang') === ACTIVE_SNIPPET_LANG);
+  });
+}
+
+document.querySelectorAll('button[data-snippet-lang]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    ACTIVE_SNIPPET_LANG = btn.getAttribute('data-snippet-lang') || 'curl';
+    renderActivePresetSnippet();
+  });
+});
+
+document.getElementById('btn-copy-snippet')?.addEventListener('click', async () => {
+  const pre = document.getElementById('live-herb-snippet');
+  if (!pre || !pre.textContent) return;
+  try {
+    await navigator.clipboard.writeText(pre.textContent);
+    showToast('Copied ' + ACTIVE_SNIPPET_LANG + ' snippet to clipboard', 'ok');
+  } catch (e) { showToast('Clipboard unavailable in this context', 'error'); }
+});
+
 async function loadLiveHerbCatalog() {
   try {
     const data = await apiGet('/api/herb/models');
@@ -1671,12 +1725,8 @@ document.addEventListener('click', async (ev) => {
       showToast('Resolved directive ' + id, 'ok');
       await refreshSwarm();
     } else if (action === 'herb-preset') {
-      const item = HERB_PRESETS[Number(id)];
-      const pre = document.getElementById('live-herb-snippet');
-      if (item && pre) {
-        pre.hidden = false;
-        pre.textContent = item.curl || item.python || JSON.stringify(item.payload || item, null, 2);
-      }
+      ACTIVE_PRESET_IDX = Number(id);
+      renderActivePresetSnippet();
     }
   } catch (e) { showToast(e.message, 'error'); }
 });
