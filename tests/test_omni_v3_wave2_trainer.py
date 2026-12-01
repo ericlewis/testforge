@@ -105,6 +105,41 @@ def test_load_wave2_vision_pack_all_four_pillars(tmp_path: Path) -> None:
     assert buckets["defect_attribute"][0]["gold_idx"] == 2
 
 
+def test_normalize_wave2_record_omni_v2_parquet_schema() -> None:
+    rec = {
+        "uid": "w2_001",
+        "source": "vqav2_train",
+        "benchmark": "VQAv2",
+        "split": "train",
+        "question_type": "choice",
+        "image_path": "",
+        "image_bytes": b"\x89PNG\r\n\x1a\n",
+        "state": '{"image": "[image]"}',
+        "question": "What color is the car parked on the street?",
+        "options_json": json.dumps({"opt_0": "red", "opt_1": "blue", "opt_2": "white", "opt_3": "green"}),
+        "gold_key": "opt_1",
+    }
+    norm = normalize_wave2_record(rec)
+    assert norm is not None
+    assert norm["kind"] == "choice"
+    assert norm["gold_idx"] == 1
+    assert norm["image_bytes"] == b"\x89PNG\r\n\x1a\n"
+
+    rec_noul = {
+        "uid": "w2_002",
+        "source": "claim_verify_real",
+        "question_type": "noul",
+        "image_bytes": b"\x89PNG\r\n\x1a\n",
+        "question": "Does the image show a cracked phone screen?",
+        "gold_key": "true",
+    }
+    norm_n = normalize_wave2_record(rec_noul)
+    assert norm_n is not None
+    assert norm_n["kind"] == "noul"
+    assert norm_n["bucket"] == "claim_verify"
+    assert norm_n["gold_idx"] == 1
+
+
 def test_normalize_wave2_record_rejects_missing_image() -> None:
     assert normalize_wave2_record({"question": "What color?", "options": ["a", "b"], "answer": "a"}) is None
 

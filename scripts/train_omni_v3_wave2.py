@@ -157,6 +157,8 @@ def _infer_task_bucket(rec: Mapping[str, Any], kind: str) -> str:
         or rec.get("pillar")
         or rec.get("category")
         or rec.get("source_family")
+        or rec.get("source")
+        or rec.get("benchmark")
         or ""
     ).lower()
     if any(k in raw for k in ("defect", "damage", "crack", "inspect", "severity", "attribute", "highres", "device")):
@@ -179,11 +181,14 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
     # Extract image reference (path or embedded bytes)
     img_path = rec.get("image_path") or rec.get("image_file") or rec.get("img_path")
     img_bytes = None
+    raw_bytes = rec.get("image_bytes")
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        img_bytes = bytes(raw_bytes)
     raw_img = rec.get("image")
-    if isinstance(raw_img, (bytes, bytearray)):
+    if img_bytes is None and isinstance(raw_img, (bytes, bytearray)):
         img_bytes = bytes(raw_img)
     elif isinstance(raw_img, Mapping):
-        if isinstance(raw_img.get("bytes"), (bytes, bytearray)):
+        if img_bytes is None and isinstance(raw_img.get("bytes"), (bytes, bytearray)):
             img_bytes = bytes(raw_img["bytes"])
         elif raw_img.get("path") and not img_path:
             img_path = str(raw_img["path"])
@@ -200,17 +205,22 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
     if resolved_path is None and img_bytes is None:
         return None
 
-    # Determine kind & options/gold
-    raw_kind = str(rec.get("kind") or rec.get("type") or "").strip().lower()
+    # Determine kind & options/gold (supports omni_train_v2.parquet `question_type` + `options_json`)
+    raw_kind = str(rec.get("question_type") or rec.get("kind") or rec.get("type") or "").strip().lower()
     if raw_kind in ("verify", "bool", "yesno", "binary"):
         raw_kind = "noul"
 
     opts_raw = rec.get("options") or rec.get("criteria") or rec.get("choices")
-    if raw_kind == "noul" or (opts_raw is None and any(k in rec for k in ("label", "answer", "is_true", "gold"))):
+    if opts_raw is None and isinstance(rec.get("options_json"), str) and rec["options_json"].strip():
+        try:
+            opts_raw = json.loads(rec["options_json"])
+        except json.JSONDecodeError:
+            opts_raw = None
+    if raw_kind == "noul" or (opts_raw is None and any(k in rec for k in ("label", "answer", "is_true", "gold", "gold_key"))):
         # Binary vision noul
         gold_val = rec.get("is_true")
         if gold_val is None:
-            gold_val = rec.get("label", rec.get("answer", rec.get("gold")))
+            gold_val = rec.get("gold_key", rec.get("label", rec.get("answer", rec.get("gold"))))
         if isinstance(gold_val, bool):
             y = 1 if gold_val else 0
         elif isinstance(gold_val, (int, float)) and gold_val in (0, 1):
