@@ -1,39 +1,39 @@
 \section{COGS Analysis and Discussion}
 \label{sec:cogs}
 
-\subsection{T4 (\texttt{sm\_75}) vs.\ L4 (\texttt{sm\_89}) Roofline \& COGS}
-Grounded in \texttt{docs/HERB\_T4\_VS\_L4\_COGS\_ANALYSIS.md}, Table~\ref{tab:cogs} compares NVIDIA T4 (\texttt{nvidia-t4 x1}, $\$0.50/\text{hr}$) and NVIDIA L4 (\texttt{nvidia-l4 x1}, $\$0.80/\text{hr}$) on Hugging Face Inference Endpoints (\texttt{us-east-1}).
+\subsection{T4 (\texttt{sm\_75}) vs.\ L4 (\texttt{sm\_89}) Empirical Falsification \& COGS}
+Grounded in \texttt{docs/HERB\_T4\_VS\_L4\_COGS\_ANALYSIS.md} and the empirical qualification receipts in Table~\ref{tab:t4-qual}, Table~\ref{tab:cogs} compares NVIDIA T4 (\texttt{nvidia-t4 x1}, $\$0.50/\text{hr}$) and NVIDIA L4 (\texttt{nvidia-l4 x1}, $\$0.80/\text{hr}$) on Hugging Face Inference Endpoints (\texttt{us-east-1}).
 
 \begin{table}[t]
 \centering
 \small
-\caption{T4 (\texttt{sm\_75}) vs.\ L4 (\texttt{sm\_89}) hardware and COGS profile.}
+\caption{Empirical T4 (\texttt{sm\_75}) vs.\ L4 (\texttt{sm\_89}) hardware and unit-economics profile.}
 \label{tab:cogs}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
-Metric & NVIDIA T4 & NVIDIA L4 & Delta \\
+Metric & NVIDIA T4 & NVIDIA L4 & Empirical Delta \\
 \midrule
-Hourly Cost & \textbf{\$0.50 / hr} & \$0.80 / hr & \textbf{-37.5\%} \\
-Monthly $24\times 7$ (1 replica) & \textbf{\$360 / mo} & \$576 / mo & \textbf{-\$216 / mo} \\
-Monthly @ 25\% Duty & \textbf{\$90 / mo} & \$144 / mo & \textbf{-\$54 / mo} \\
-VRAM & 16 GB GDDR6 & 24 GB GDDR6 & -8 GB \\
-Memory Bandwidth & \textbf{320 GB/s} & 300 GB/s & +6.7\% \\
-FP16/BF16 Tensor Core & 65 TFLOPS & 121 TFLOPS & $0.54\times$ \\
-Varlen FA2 (\texttt{sm\_80+}) & No (dense FP16) & \textbf{Yes} & $O(L^2)$ on T4 \\
+Hourly Cost & \textbf{\$0.50 / hr} & \$0.80 / hr & -37.5\% hourly \\
+Monthly $24\times 7$ (1 replica) & \$360 / mo & \$576 / mo & -\$216 / mo (idle) \\
+VRAM / Bandwidth & 16 GB / 320 GB/s & 24 GB / 300 GB/s & -8 GB / +6.7\% BW \\
+FP16/BF16 Tensor Core & 65 TFLOPS (40 SMs) & \textbf{121 TFLOPS} (58 SMs) & $0.54\times$ compute \\
+Varlen FA2 (\texttt{sm\_80+}) & No (dense FP16) & \textbf{Yes} & $O(L^2)$ cliff on T4 \\
+\texttt{short\_1q\_noul} \texttt{gpu\_infer} & 11.98 ms & \textbf{3.58 ms} & $3.35\times$ slower \\
+\texttt{burst\_c16} Throughput & 130.67 QPS & \textbf{$\ge 593.5$ QPS} & $\ge 4.54\times$ lower \\
+Cost / 1M Req (at cap.) & \$1.06 / 1M & \textbf{$\le \$0.37$ / 1M} & \textbf{L4 $\ge 2.84\times$ cheaper} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\paragraph{Why T4 Excels on Short Text ($L \le 512$).} Reading $\sim 300\text{ MB}$ of \texttt{herb-150m} weights per forward pass yields a memory-bandwidth roofline of $\sim 0.94\text{ms}$ on T4 ($320\text{ GB/s}$) vs.\ $\sim 1.00\text{ms}$ on L4 ($300\text{ GB/s}$). Because actual short-prompt latency ($3.64$--$3.73\text{ms}$ on L4) is launch- and bandwidth-bound rather than compute-bound, T4 delivers $\sim 4.5$--$6.5\text{ms}$ GPU inference ($<15\%$ of a $\sim 46\text{ms}$ edge RTT) at \textbf{$-37.5\%$ COGS} ($\$360/\text{mo}$ vs.\ $\$576/\text{mo}$).
+\paragraph{Why the Naive Bandwidth Roofline Failed on T4.} Before qualification, a simple memory-bandwidth roofline ($\sim 300\text{ MB}$ weights at $320\text{ GB/s}$ on T4 vs.\ $300\text{ GB/s}$ on L4) predicted $\sim 4.5$--$6.5\text{ms}$ short-prompt latency on T4 and $-37.5\%$ COGS. Live staging measurements (\texttt{t4\_qual.json}) \emph{falsified} that prediction: at $B=1, L=40$, 24-layer UltraBERT is bounded by small-GEMM dispatch and SM throughput ($40$ Turing SMs at $65\text{ TFLOPS}$ vs.\ $58$ Ada Lovelace SMs at $121\text{ TFLOPS}$), causing T4 to run $3.35\times$ slower ($11.98\text{ms}$ vs.\ $3.58\text{ms}$) and saturate at $130.67\text{ QPS}$ ($2.84\times$ \emph{more} expensive per $1\text{M}$ requests than L4). Without FlashAttention-2, dense FP16 SDPA also introduces a $6$--$9\times$ cliff at $1.5\text{k}$--$4\text{k}$ tokens ($80.92$--$303.03\text{ms}$; $2.50\text{s}$ on \texttt{multi\_q\_10q\_med}) and OOMs at $32\text{k}$ ($25.6\text{ GB} > 16\text{ GB}$).
 
-\paragraph{Where L4 Remains Mandatory.} Without FlashAttention-2, T4 falls back to dense FP16 SDPA (\texttt{sdpa\_dense\_f16\_prescale}), which materializes $[B, 12, L, L]$ attention matrices ($6.4\text{ GB}$ at $L=16{,}384$; $25.6\text{ GB}$ at $L=32{,}768 \to$ \textbf{OOM} on $16\text{ GB}$ T4). L4's varlen FA2 + Wave~2's $-768\text{ MiB}$ tap gather serves $32\text{k}$ in $<4\text{ GB}$ VRAM, and L4's $1.86\times$ higher Tensor Core TFLOPS ($121$ vs.\ $65$) prevents compute bottlenecks on $C \ge 8$ bursts, \texttt{SigLIP2}, and \texttt{SpatialBoxHead}.
-
-\subsection{Production Fleet Tiering Policy}
-We recommend a two-tier serving policy:
+\subsection{Definitive Production Fleet Policy}
+Based on empirical qualification, our production fleet policy is \textbf{NO-GO for a T4 production swap}:
 \begin{itemize}
-  \item \textbf{Text Fast Tier (\texttt{herb-150m-rs}, $\le 4\text{k}$ ctx):} Route to T4 FP16 (\texttt{:t4-cu126}) after staging qualification (\texttt{infer p50 <= 8ms}, $0$ FP16 NaNs), saving $\$216/\text{mo}$ per active replica ($-37.5\%$ COGS).
-  \item \textbf{Multimodal, \texttt{box}, and Long-Context Tier (\texttt{herb-omni}, up to $32\text{k}$):} Keep on L4 (\texttt{:rust-cu126}) with \texttt{ericlewis/herb-omni-fp8} ($3.6\times$ faster cold start, \texttt{MediaContextCache}, batched \texttt{SpatialBoxHead}).
+  \item \textbf{Production Text + Multi-Adapter Tier (\texttt{herb-150m-rs}, $0..5$ scale-to-zero):} Keep on \textbf{NVIDIA L4} (\texttt{:herb-sha-*}), serving all $5$ primitives and $4$ FP32 pre-merged adapters concurrently in $7.5\%$ of VRAM at $<4\text{ms}$ live \texttt{infer p50} and $\le \$0.37 / 1\text{M}$ requests.
+  \item \textbf{Production Multimodal \& \texttt{box} Tier (\texttt{herb-omni}, up to $32\text{k}$):} Keep on \textbf{NVIDIA L4} with \texttt{ericlewis/herb-omni-fp8} ($3.6\times$ faster cold start, \texttt{MediaContextCache}, Wave~6b $5.98\text{ms}$ \texttt{box\_1q}).
+  \item \textbf{Always-On Low-Traffic Dev/Staging or Turing Self-Hosters:} Optional T4 FP16 (\texttt{:t4-cu126}) is functionally clean ($0$ NaNs, $0.0\%$ \texttt{parse} spikes) and saves $\$216/\text{mo}$ \emph{only} when idle hourly rent dominates over latency ($12$--$18\text{ms}$), throughput ($<80\text{ QPS}$), and context length ($\le 1\text{k}$).
 \end{itemize}
 
 \subsection{Conclusion}
-By diagnosing and eliminating systems cliffs across the entire serving stack---from one-shot Linux \texttt{TCP\_QUICKACK} re-arming and atomic \texttt{ScoreMany} coalescing to \texttt{PackedTappedSpans}, lazy \texttt{SimpleBackend} FP8, SHA-256 \texttt{MediaContextCache}, and batched \texttt{SpatialBoxHead}---\texttt{herb-serve} achieves sub-4ms GPU inference (\texttt{herb-150m} $3.58\text{ms}$ \texttt{gpu\_infer}), $3.36$--$4.47\times$ faster live \texttt{herb-omni} e2e latency, and a $-37.5\%$ COGS reduction path on commodity T4/L4 GPUs.
+By diagnosing and eliminating systems cliffs across the entire serving stack---from one-shot Linux \texttt{TCP\_QUICKACK} re-arming and atomic \texttt{ScoreMany} coalescing to \texttt{PackedTappedSpans}, lazy \texttt{SimpleBackend} FP8, SHA-256 \texttt{MediaContextCache}, load-time FP32 pre-merged \texttt{TaskLoRALinear}, \texttt{SpanLabelProtoCache}, and vectorized $9$-tap \texttt{SepConv2dBlock}---\texttt{herb-serve} achieves sub-4ms live L4 GPU inference across every System~One primitive (\texttt{herb-150m} $3.58\text{ms}$, \texttt{router\_1q} $3.75\text{ms}$, \texttt{span} $3.79$--$3.92\text{ms}$), sub-6ms live \texttt{box\_1q} ($5.98\text{ms}$, $3.64\times$ faster), $3.36$--$4.47\times$ faster live \texttt{herb-omni} e2e latency, and empirically proves why NVIDIA L4 outperforms T4 by $\ge 2.84\times$ on cost per million requests.
