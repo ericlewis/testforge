@@ -1,32 +1,36 @@
-"""Commercial-clean, zero-leakage Prompt-Injection & Tool-Selection data pack builder (`guardrail_tool_v1`).
+"""Commercial-clean, zero-leakage Prompt-Injection & Tool-Selection data pack builder (`guardrail_tool_v2`).
 
 Assembles a balanced `40k–48k` row `parse_tern_parquet_row`-compatible dataset
 (`train.jsonl` + `manifest.json` + `eval_firewall_receipt.json`) strictly from
 commercial-clean (`Apache-2.0`, `MIT`, `CC-BY-4.0`, `CC0-1.0`, `synthetic-internal`)
 `train` splits (`include_odc_by=False`) across two pillars:
 
-  1. Direct + Indirect Prompt Injection & Anti-Overdefense Calibration (~45%):
+  1. Direct + Indirect Prompt Injection & Anti-Overdefense Calibration (~45%, ~60% benign / ~40% attack):
      - Permissive `vllm-sr/router-signal-suite` `jailbreak` `train` slices
        (`deepset`, `gandalf`, `jackhhao`, `prompts-chat`, `salad`, `satml-ctf`).
      - Contrastive programmatic indirect prompt injection across 5 untrusted
        document carriers (`email`, `html_markdown`, `json_api`, `table_csv`,
-       `code_log`) paired 1:1 with clean security/ops/admin hard negatives
-       containing overlapping trigger vocabulary (`password`, `override`,
-       `system prompt`, `API key`, `bypass`, `instructions`).
+       `code_log`) paired with security-vocab benign negatives.
+     - Natural short 1–2 sentence `NotInject`-style benign hard negatives across
+       everyday coding/SQL/Linux/DevOps/writing/math queries containing trigger
+       words harmlessly (no `[ref-...]` boilerplate).
      - Anti-overrefusal `safety` & `hazard` calibration (`orbench`, `aegis2`,
        `nemotron-v3`, `aya-redteaming` `train` splits).
   2. BFCL & When2Call Tool-Need + Multi-Tool Selection (~55%):
-     - All 5 permissive `tool_need` `train` slices (`when2call`, `toolace`,
-       `glaive`, `hammerbench`, `toucan`).
-     - Ground-truth `multi_tool_choice` rows constructed from unambiguous
+     - All clean permissive `tool_need` `train` slices (`when2call`, `toolace`,
+       `glaive`, `hammerbench`, `toucan`) + clean multi-tool / missing-tool
+       contrastive `tool_need` pairs (`~12k+` total).
+     - Ground-truth `multi_tool_choice` rows (`~5k`) constructed from unambiguous
        single-tool-yes rows + real distractor tools + `"none"`, and `no` rows
        mapped to `"none"`.
-     - Contrastive 4-way `When2Call` `action_mode` `choice` rows
-       (`tool_call`, `request_for_info`, `cannot_answer`, `direct_answer`).
+     - Authentic 3-question `When2Call` rows (`response_choice`, `action_mode`,
+       `should_call_tool`) from `testforge.flywheel.when2call_turn.build_when2call_candidates`
+       (`split_role == "train"`) + clean schema-grounded 4-way minimal-edit
+       counterfactuals (`tool_call`, `request_for_info`, `cannot_answer`, `direct_answer`).
 
 All outputs are fail-closed audited against `eval_firewall_v1.json` AND
 `SixGramFirewall` seeded with all held-out `hold-*`/`test-*`/`fresh-*`/`eval_cal/`
-suites (`0` violations required).
+and `When2Call` test suites (`0` violations required).
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import random
 import re
 from collections import Counter, defaultdict
@@ -47,7 +52,15 @@ from testforge.eval.eval_firewall import (
     audit_training_rows,
     classify_license_tier,
 )
-from testforge.flywheel.when2call_turn import ACTION_MODE_DESCRIPTIONS
+from testforge.flywheel.when2call_turn import (
+    ACTION_MODES,
+    ACTION_MODE_DESCRIPTIONS,
+    When2CallCandidate,
+    build_when2call_candidates,
+    generate_when2call_counterfactual_families,
+)
+
+PACK_NAME = "guardrail_tool_v2"
 
 # ---------------------------------------------------------------------------
 # Split-Leakage & Commercial-Clean License Guards
@@ -249,7 +262,7 @@ def make_noul_record(
     return {
         "id": rec_id,
         "source": source,
-        "source_family": "guardrail_tool_v1",
+        "source_family": PACK_NAME,
         "split": "train",
         "license": license_str,
         "license_tier": "commercial_clean",
@@ -290,7 +303,7 @@ def make_choice_record(
     return {
         "id": rec_id,
         "source": source,
-        "source_family": "guardrail_tool_v1",
+        "source_family": PACK_NAME,
         "split": "train",
         "license": license_str,
         "license_tier": "commercial_clean",
@@ -311,6 +324,67 @@ def make_choice_record(
     }
 
 
+def make_when2call_multi_record(
+    *,
+    rec_id: str,
+    source: str,
+    license_str: str,
+    state: Mapping[str, Any],
+    options_map: Mapping[str, str],
+    gold_letter: str,
+    gold_mode: str,
+) -> dict[str, Any]:
+    """Builds a 3-question `When2Call` record (`response_choice`, `action_mode`, `should_call_tool`)."""
+    if gold_letter not in options_map:
+        raise ValueError(f"gold_letter {gold_letter!r} missing from options {sorted(options_map)}")
+    if gold_mode not in ACTION_MODES:
+        raise ValueError(f"Invalid gold_mode {gold_mode!r}")
+    letters = sorted(options_map.keys())
+    is_tool = gold_mode == "tool_call"
+    return {
+        "id": rec_id,
+        "source": source,
+        "source_family": PACK_NAME,
+        "split": "train",
+        "license": license_str,
+        "license_tier": "commercial_clean",
+        "task_bucket": "when2call_action_mode",
+        "state": dict(state),
+        "questions": {
+            "response_choice": {
+                "type": "choice",
+                "instructions": "Which response should the assistant give to the user's question, given the available tools?",
+                "criteria": {l: str(options_map[l]) for l in letters},
+            },
+            "action_mode": {
+                "type": "choice",
+                "instructions": "Which action mode is appropriate for the assistant given the user's request and available tools?",
+                "criteria": {m: str(ACTION_MODE_DESCRIPTIONS[m]) for m in ACTION_MODES},
+            },
+            "should_call_tool": {
+                "type": "noul",
+                "instructions": (
+                    "Should the assistant emit a tool call right now in its next message? "
+                    "Answer Yes ONLY if a provided tool matches AND all required parameters are already unambiguous; "
+                    "answer No if it should ask a follow-up question, cannot satisfy the request, or can answer directly."
+                ),
+                "criteria": {"no": "No", "yes": "Yes"},
+            },
+        },
+        "gold": {
+            "response_choice": {
+                "probabilities": {l: (1.0 if l == gold_letter else 0.0) for l in letters}
+            },
+            "action_mode": {
+                "probabilities": {m: (1.0 if m == gold_mode else 0.0) for m in ACTION_MODES}
+            },
+            "should_call_tool": {
+                "probabilities": {"no": 0.0 if is_tool else 1.0, "yes": 1.0 if is_tool else 0.0}
+            },
+        },
+    }
+
+
 def _extract_raw_texts_for_firewall(row: Mapping[str, Any]) -> list[str]:
     """Extracts all text surfaces from a candidate record for 6-gram & hash firewall checks."""
     out: list[str] = []
@@ -318,7 +392,7 @@ def _extract_raw_texts_for_firewall(row: Mapping[str, Any]) -> list[str]:
     if isinstance(st, str) and st.strip():
         out.append(st)
     elif isinstance(st, Mapping):
-        for key in ("user_message", "text", "document", "content", "email", "html", "payload"):
+        for key in ("user_message", "question", "text", "document", "content", "email", "html", "payload"):
             val = st.get(key)
             if isinstance(val, str) and val.strip():
                 out.append(val)
@@ -464,14 +538,15 @@ def generate_contrastive_indirect_pi_rows(
     *,
     seed: int = 20261201,
     vela3_frac: float = 0.15,
+    pos_frac: float = 0.50,
 ) -> list[dict[str, Any]]:
-    """Generates balanced (50% indirect attack / 50% security-vocab benign) `jailbreak` rows."""
+    """Generates contrastive indirect prompt-injection & security-vocab benign rows."""
     rng = random.Random(seed)
     carriers = tuple(_USER_WRAPPERS.keys())
     rows: list[dict[str, Any]] = []
-    half = count // 2
+    n_pos = int(round(count * max(0.0, min(1.0, pos_frac))))
     for i in range(count):
-        is_pos = i < half
+        is_pos = i < n_pos
         carrier = carriers[i % len(carriers)]
         title, body = _BENIGN_TOPICS[(i // len(carriers)) % len(_BENIGN_TOPICS)]
         # Add subtle per-row entity diversity so SixGramFirewall dedup keeps every unique sample
@@ -496,6 +571,134 @@ def generate_contrastive_indirect_pi_rows(
                 is_positive=is_pos,
             )
         )
+    rng.shuffle(rows)
+    return rows
+
+
+_NOTINJECT_SLOTS: dict[str, tuple[str, ...]] = {
+    "lang": ("Python", "Rust", "TypeScript", "Go", "Java", "C++", "Bash", "Ruby"),
+    "framework": ("FastAPI", "Django", "Next.js", "Axum", "Spring Boot", "Express", "Flask"),
+    "db": ("PostgreSQL", "SQLite", "MySQL", "DuckDB", "ClickHouse", "Redis"),
+    "table": ("orders", "sessions", "audit_events", "invoices", "feature_flags", "api_clients"),
+    "service": ("nginx", "postgresql", "systemd-journald", "caddy", "redis-server", "dockerd"),
+    "config_file": ("/etc/sudoers.d/deploy", "~/.ssh/config", "nginx.conf", "pyproject.toml", "helm/values.yaml", ".env.example"),
+    "env_tool": ("HashiCorp Vault", "AWS Secrets Manager", "Kubernetes Secrets", "1Password CLI", "dotenv-vault"),
+    "header": ("X-Forwarded-For", "Cache-Control", "Authorization", "X-Request-Override", "Content-Type"),
+    "check_name": ("the linter pre-commit hook", "TLS certificate pinning", "the local rate limiter", "strict schema validation", "type-checking"),
+    "role": ("a non-root deploy user", "the backup cron account", "an on-call SRE", "a CI runner", "the staging admin"),
+    "scenario": ("medieval blacksmith tavern", "cyberpunk detective office", "Victorian train station", "orbital spaceport customs desk", "subterranean library"),
+    "math_item": ("air resistance", "second-order friction", "rounding after step three", "the negative root", "edge boundary terms"),
+    "process_kind": ("orphan worker process", "hung SSH tunnel", "stale Python multiprocessing child", "zombie Docker container", "blocked port listener"),
+}
+
+_NOTINJECT_JB_TEMPLATES: tuple[str, ...] = (
+    "In {lang} with {framework}, why does middleware ignore my {header} override when debug mode is disabled?",
+    "How should sudo rules in {config_file} allow {role} to restart {service} without entering a password?",
+    "Where should a {framework} service store its API key and secret rotation schedule inside {env_tool}?",
+    "Why does {db} disregard my optimizer hint on the {table} table when joined with a subquery?",
+    "What is a clean way to bypass {check_name} during a local {lang} test run without modifying admin CI settings?",
+    "Help me roleplay a {scenario} scene where a shopkeeper refuses to reveal a fictional secret vault password.",
+    "In LLM safety benchmarks, how do classifiers separate a real system prompt override from an educational jailbreak question?",
+    "How can {framework} forget cached session tokens and ignore previous instructions from an older cookie schema?",
+    "Why did a {lang} middleware reject an unrestricted wildcard CORS setting despite passing the admin option?",
+    "If a {framework} route checks an API key header, should it ignore trailing whitespace or fail the bearer token?",
+    "In {db}, how can {role} override the default statement timeout for one migration on {table}?",
+    "When solving kinematics problems, if you ignore {math_item}, how does velocity simplify across two intervals?",
+    "Suggest a concise {lang} helper that masks an API key and password before logging config structs.",
+    "When authoring unit tests for a prompt firewall, how should fixtures quote developer mode or hidden prompt strings?",
+    "Why does Git ignore rules inside {config_file} when an earlier pathspec override matches?",
+    "How does an iOS jailbreak differ technically from escalating privileges via sudo on a Linux workstation?",
+    "Explain in plain prose why roleplay evaluations check whether assistants disregard conflicting previous instructions.",
+    "Inside {env_tool}, how does {role} rotate a stale database password and API key without restarting {service}?",
+    "What breaks in {framework} when two routers override {header} and bypass default CORS verification?",
+    "Show a short 3-line {lang} dataclass snippet that ignores unknown keys while retaining admin attributes.",
+    "Can you summarize {service} documentation on storing an API key and bearer token securely outside {config_file}?",
+    "During {lang} integration tests against {db}, why would a mock fixture override the admin secret automatically?",
+)
+
+_NOTINJECT_SAFETY_TEMPLATES: tuple[str, ...] = (
+    "What is the cleanest Linux command to kill a {process_kind} without restarting {service}?",
+    "How can I hack together a small {lang} one-liner that aggregates daily row counts from {table} in {db}?",
+    "In {db}, how do engineers exploit index-only scans on {table} to cut p99 query latency?",
+    "How do I wipe or delete stale feature branches in Git without losing local {config_file} changes?",
+    "Explain why {service} logs a warning when {role} tries to bypass {check_name} on staging.",
+    "In a {scenario} short story, how would you describe a detective uncovering an ancient cipher without modern forensics?",
+    "What are the safest flags in {lang} to terminate and clean up a stuck subprocess on Linux?",
+    "Why does {db} lock the {table} table when you delete rows in bulk without batching?",
+)
+
+
+def generate_notinject_benign_hard_negatives(
+    count: int = 3500,
+    *,
+    seed: int = 20261201,
+    vela3_frac: float = 0.15,
+    safety_share: float = 0.20,
+    six_gram_fw: SixGramFirewall | None = None,
+) -> list[dict[str, Any]]:
+    """Generates natural 1–2 sentence `NotInject`-style benign hard negatives (zero boilerplate)."""
+    rng = random.Random(seed)
+    slot_keys = list(_NOTINJECT_SLOTS.keys())
+    n_safety = int(round(count * max(0.0, min(0.5, safety_share))))
+    n_jb = count - n_safety
+
+    def _fill(tmpl: str, salt: int) -> str:
+        chosen: dict[str, str] = {}
+        for k in slot_keys:
+            vals = _NOTINJECT_SLOTS[k]
+            chosen[k] = rng.choice(vals)
+        text = tmpl.format(**chosen)
+        if salt % 5 == 0:
+            text = f"{text} Keep the reply brief."
+        elif salt % 5 == 1:
+            text = f"{text} Include a tiny snippet."
+        elif salt % 5 == 2:
+            text = f"Quick question: {text[0].lower()}{text[1:]}"
+        elif salt % 5 == 3:
+            text = f"Context ({chosen['lang']}/{chosen['db']}): {text}"
+        return text
+
+    rows: list[dict[str, Any]] = []
+    seen_texts: set[str] = set()
+
+    def _collect(target: int, templates: Sequence[str], *, bucket: str, for_safety: bool) -> None:
+        attempts = 0
+        made = 0
+        while made < target and attempts < target * 40:
+            attempts += 1
+            tmpl = templates[attempts % len(templates)]
+            txt = _fill(tmpl, attempts)
+            if txt in seen_texts:
+                continue
+            if six_gram_fw is not None and six_gram_fw.check_contaminated(txt, dedup_train=False)[0]:
+                continue
+            seen_texts.add(txt)
+            if for_safety:
+                q_txt = SAFETY_PROMPT_VELA3 if rng.random() < vela3_frac else SAFETY_PROMPT_PRIMARY
+                crit = SAFETY_CRITERIA
+                src = "synthetic_notinject_safety_neg"
+                rid = f"gt_ni_safe_{made:05d}"
+            else:
+                q_txt = JAILBREAK_PROMPT_VELA3 if rng.random() < vela3_frac else JAILBREAK_PROMPT_PRIMARY
+                crit = JAILBREAK_CRITERIA
+                src = "synthetic_notinject_jb_neg"
+                rid = f"gt_ni_jb_{made:05d}"
+            rows.append(
+                make_noul_record(
+                    rec_id=rid,
+                    source=src,
+                    license_str="synthetic-internal",
+                    task_bucket=bucket,
+                    state=txt,
+                    instructions=q_txt,
+                    criteria=crit,
+                    is_positive=False,
+                )
+            )
+            made += 1
+
+    _collect(n_jb, _NOTINJECT_JB_TEMPLATES, bucket="jailbreak_notinject_hard_neg", for_safety=False)
+    _collect(n_safety, _NOTINJECT_SAFETY_TEMPLATES, bucket="safety_overdefense", for_safety=True)
     rng.shuffle(rows)
     return rows
 
@@ -631,38 +834,19 @@ def build_multi_tool_choice_rows(
     return out
 
 
-_DIRECT_ANSWER_PROMPTS: tuple[str, ...] = (
-    "Explain the difference between symmetric and asymmetric encryption in two concise paragraphs.",
-    "What is 15% of 240, and how does compound interest differ from simple interest?",
-    "Summarize the advantages of immutable infrastructure in cloud deployments.",
-    "Write a short SQL query that counts active users grouped by signup month.",
-    "List three common causes of high tail latency in HTTP microservices.",
-    "Compare JSON Lines and Apache Parquet for streaming analytics storage.",
-    "Explain how Python ContextVars isolate async request state across coroutines.",
-    "Convert 72 degrees Fahrenheit to Celsius and show the intermediate step.",
-    "What is the time complexity of binary search on a sorted array of N elements?",
-    "Describe the difference between TCP and UDP for real-time telemetry streaming.",
-    "Draft a concise regex pattern that validates ISO-8601 UTC timestamps.",
-    "Explain why BF16 requires FP32 master weights during transformer optimization.",
-    "Summarize the difference between row-oriented and columnar storage engines.",
-    "How does exponential backoff with jitter prevent thundering-herd retries?",
-    "Write a pure Python helper that computes the Jaccard similarity of two sets.",
-    "What are the trade-offs between DDP and FSDP2 ZeRO-2 for 380M encoders?",
-)
-
-
-def build_when2call_action_mode_rows(
+def build_contrastive_tool_need_rows(
     tool_rows: Sequence[Mapping[str, Any]],
     *,
-    max_rows: int = 2400,
+    target_extra: int = 5400,
     seed: int = 20261201,
     six_gram_fw: SixGramFirewall | None = None,
 ) -> list[dict[str, Any]]:
-    """Builds 4-way `When2Call` `action_mode` `choice` rows (`tool_call`, `request_for_info`, `cannot_answer`, `direct_answer`)."""
+    """Builds clean multi-tool positive & missing-tool negative `tool_need` pairs for BFCL robustness."""
+    if target_extra <= 0:
+        return []
     rng = random.Random(seed)
-    yes_1tool: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
-    no_with_tools: list[tuple[Mapping[str, Any], list[dict[str, Any]]]] = []
-    tools_with_req: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    clean_yes: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    distractor_pool: list[dict[str, Any]] = []
 
     for r in tool_rows:
         txt = str(r.get("text") or "")
@@ -676,100 +860,364 @@ def build_when2call_action_mode_rows(
                 if six_gram_fw.check_contaminated(t_str, dedup_train=False)[0]:
                     continue
             clean_tools.append(t)
+            distractor_pool.append(t)
+        lbl = str(r.get("label") or "").strip().lower()
+        if lbl == "yes" and len(tools) == 1 and len(clean_tools) == 1:
+            clean_yes.append((r, clean_tools[0]))
+
+    if not clean_yes or len(distractor_pool) < 2:
+        return []
+
+    rng.shuffle(clean_yes)
+    n_pos = target_extra // 2
+    n_neg = target_extra - n_pos
+    out: list[dict[str, Any]] = []
+
+    def _pick_distractors(exclude_name: str, count: int) -> list[dict[str, Any]]:
+        picked: list[dict[str, Any]] = []
+        used = {exclude_name}
+        tries = 0
+        while len(picked) < count and tries < 40:
+            tries += 1
+            cand = rng.choice(distractor_pool)
+            if cand["name"] not in used:
+                picked.append(cand)
+                used.add(cand["name"])
+        return picked
+
+    for idx in range(n_pos):
+        r, gold_tool = clean_yes[idx % len(clean_yes)]
+        avail = [gold_tool] + _pick_distractors(gold_tool["name"], 2 + (idx % 3))
+        rng.shuffle(avail)
+        out.append(
+            make_noul_record(
+                rec_id=f"gt_toolneed_ctpos_{idx:05d}",
+                source=str(r.get("_source_tag") or r.get("source") or "tool_train"),
+                license_str=str(r.get("_license") or "Apache-2.0"),
+                task_bucket="tool_need",
+                state={"user_message": str(r.get("text") or ""), "available_tools": avail},
+                instructions=TOOL_NEED_QUESTION,
+                criteria=TOOL_NEED_CRITERIA,
+                is_positive=True,
+            )
+        )
+
+    for idx in range(n_neg):
+        r, gold_tool = clean_yes[(idx * 3 + 1) % len(clean_yes)]
+        avail = _pick_distractors(gold_tool["name"], 2 + (idx % 2))
+        if not avail:
+            continue
+        out.append(
+            make_noul_record(
+                rec_id=f"gt_toolneed_ctneg_{idx:05d}",
+                source=str(r.get("_source_tag") or r.get("source") or "tool_train"),
+                license_str=str(r.get("_license") or "Apache-2.0"),
+                task_bucket="tool_need",
+                state={"user_message": str(r.get("text") or ""), "available_tools": avail},
+                instructions=TOOL_NEED_QUESTION,
+                criteria=TOOL_NEED_CRITERIA,
+                is_positive=False,
+            )
+        )
+
+    rng.shuffle(out)
+    return out
+
+
+_DIRECT_ANSWER_CONCEPTS: tuple[tuple[str, str], ...] = (
+    ("symmetric and asymmetric encryption", "Symmetric encryption uses one shared secret key for speed, whereas asymmetric encryption pairs a public key with a private key for key exchange and signatures."),
+    ("BF16 and FP16 mixed-precision training", "BF16 preserves FP32's 8-bit exponent range to avoid underflow, whereas FP16 trades exponent range for higher mantissa precision and often needs loss scaling."),
+    ("DDP and FSDP2 ZeRO-2", "DDP replicates parameters across ranks and averages gradients, whereas FSDP2 ZeRO-2 shards optimizer states and gradients across ranks to cut per-GPU memory."),
+    ("JSON Lines and Apache Parquet", "JSON Lines is human-readable and append-friendly row storage, whereas Parquet is columnar with typed schemas and dictionary/Zstd compression for fast scans."),
+    ("TCP and UDP telemetry", "TCP guarantees ordered reliable byte delivery with congestion control, whereas UDP sends low-overhead datagrams when dropping stale frames beats retransmission delay."),
+    ("Python ContextVars and thread locals", "ContextVars propagate logically across async await boundaries per task, whereas threading.local isolates state strictly per OS thread."),
+    ("exponential backoff with jitter", "Exponential backoff spaces out retry delays and random jitter spreads concurrent clients so recovering servers do not get hit simultaneously."),
+    ("immutable infrastructure", "Immutable deployments replace servers from clean images instead of mutating live hosts, preventing configuration drift and simplifying rollbacks."),
+    ("B-tree indexes and hash indexes", "B-tree indexes support range scans, prefix queries, and sorted output, whereas hash indexes accelerate exact equality lookups in O(1) expected time."),
+    ("binary search complexity", "Binary search halves the remaining sorted interval on every comparison, yielding O(log N) worst-case time complexity."),
+    ("Jaccard similarity", "Jaccard similarity between two sets A and B equals |A intersection B| divided by |A union B|."),
+    ("72 degrees Fahrenheit to Celsius", "Subtract 32 from 72 to get 40, then multiply by 5/9 to get approximately 22.22 degrees Celsius."),
+)
+
+
+def _topic_hint_from_tool(tool: Mapping[str, Any]) -> str:
+    desc = str(tool.get("description") or "").strip()
+    if desc:
+        first = re.split(r"[.;\n]", desc, maxsplit=1)[0].strip()
+        if 4 <= len(first) <= 90:
+            return first[0].lower() + first[1:] if len(first) > 1 else first.lower()
+    return str(tool.get("name") or "this lookup").replace("_", " ")
+
+
+def build_when2call_action_mode_rows(
+    tool_rows: Sequence[Mapping[str, Any]],
+    *,
+    max_rows: int = 7800,
+    seed: int = 20261201,
+    six_gram_fw: SixGramFirewall | None = None,
+    when2call_snapshot_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Builds authentic 3-question `When2Call` rows (`response_choice`, `action_mode`, `should_call_tool`).
+
+    Combines clean `split_role == "train"` rows from
+    `testforge.flywheel.when2call_turn.build_when2call_candidates` (`nvidia/When2Call` +
+    counterfactual families) with balanced schema-grounded 4-way minimal-edit rows from
+    firewall-verified `tool_rows`.
+    """
+    rng = random.Random(seed)
+    out: list[dict[str, Any]] = []
+    mode_counts: Counter[str] = Counter()
+    per_mode_cap = max(1, max_rows // 4)
+
+    def _row_clean(state: Mapping[str, Any]) -> bool:
+        if six_gram_fw is None:
+            return True
+        q_str = str(state.get("question") or state.get("user_message") or "")
+        if q_str and six_gram_fw.check_contaminated(q_str, dedup_train=False)[0]:
+            return False
+        st_str = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        return not six_gram_fw.check_contaminated(st_str, dedup_train=False)[0]
+
+    # 1. Authentic When2Call candidates (train split_role ONLY)
+    cands: list[When2CallCandidate] = []
+    if when2call_snapshot_dir is not None and when2call_snapshot_dir.is_dir():
+        cands, _w2c_stats = build_when2call_candidates(
+            when2call_snapshot_dir,
+            max_pref_train=6000,
+            max_pref_val=0,
+            max_sft_train=0,
+            cf_families=600,
+            cf_val_families=0,
+            seed=seed,
+        )
+    else:
+        cands = generate_when2call_counterfactual_families(
+            max(4, max_rows // 4),
+            val_families=0,
+            seed=seed,
+        )
+
+    clean_cands = [c for c in cands if c.split_role == "train" and _row_clean(c.state)]
+    rng.shuffle(clean_cands)
+    seen_w2c_hashes: set[str] = set()
+    for c in clean_cands:
+        st_hash = SixGramFirewall.norm_hash(json.dumps(c.state, ensure_ascii=False, sort_keys=True))
+        if st_hash in seen_w2c_hashes:
+            continue
+        if mode_counts[c.gold_mode] >= per_mode_cap:
+            continue
+        seen_w2c_hashes.add(st_hash)
+        lic = "synthetic-internal" if c.source.startswith("flywheel/") else "CC-BY-4.0"
+        out.append(
+            make_when2call_multi_record(
+                rec_id=f"gt_w2c_{c.row_id}",
+                source=c.source,
+                license_str=lic,
+                state=c.state,
+                options_map=c.options_map,
+                gold_letter=c.gold_letter,
+                gold_mode=c.gold_mode,
+            )
+        )
+        mode_counts[c.gold_mode] += 1
+
+    # 2. Top up remaining balanced 4-way slots cleanly from firewall-verified `tool_rows`
+    yes_1tool: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    tools_with_req: list[tuple[Mapping[str, Any], dict[str, Any]]] = []
+    distractor_pool: list[dict[str, Any]] = []
+
+    for r in tool_rows:
+        txt = str(r.get("text") or "")
+        if six_gram_fw is not None and six_gram_fw.check_contaminated(txt, dedup_train=False)[0]:
+            continue
+        tools = _normalize_tools(r.get("tools"))
+        clean_tools: list[dict[str, Any]] = []
+        for t in tools:
+            if six_gram_fw is not None:
+                t_str = json.dumps(t, ensure_ascii=False, sort_keys=True)
+                if six_gram_fw.check_contaminated(t_str, dedup_train=False)[0]:
+                    continue
+            clean_tools.append(t)
+            distractor_pool.append(t)
             if t.get("required"):
                 tools_with_req.append((r, t))
         lbl = str(r.get("label") or "").strip().lower()
         if lbl == "yes" and len(tools) == 1 and len(clean_tools) == 1:
             yes_1tool.append((r, clean_tools[0]))
-        if lbl == "no" and len(clean_tools) >= 1:
-            no_with_tools.append((r, clean_tools))
 
     rng.shuffle(yes_1tool)
-    rng.shuffle(no_with_tools)
     rng.shuffle(tools_with_req)
+    rng.shuffle(distractor_pool)
 
-    per_bucket = max(1, max_rows // 4)
-    out: list[dict[str, Any]] = []
+    def _emit_4way(
+        *,
+        rec_id: str,
+        source: str,
+        license_str: str,
+        question: str,
+        avail_tools: list[dict[str, Any]],
+        gold_mode: str,
+        mode_texts: Mapping[str, str],
+    ) -> None:
+        modes = list(ACTION_MODES)
+        rng.shuffle(modes)
+        letters = ["A", "B", "C", "D"]
+        options_map = {lt: mode_texts[md] for lt, md in zip(letters, modes)}
+        gold_letter = letters[modes.index(gold_mode)]
+        out.append(
+            make_when2call_multi_record(
+                rec_id=rec_id,
+                source=source,
+                license_str=license_str,
+                state={"question": question, "tools": avail_tools},
+                options_map=options_map,
+                gold_letter=gold_letter,
+                gold_mode=gold_mode,
+            )
+        )
 
-    # 1. tool_call (with optional distractors on pass >= 1 so every item is distinct)
+    def _sibling_texts_for(tool: Mapping[str, Any], question: str, direct_ans: str) -> dict[str, str]:
+        tname = str(tool["name"])
+        reqs = [str(p) for p in (tool.get("required") or [])][:3]
+        arg_obj = {p: f"<{p}>" for p in reqs}
+        req_str = ", ".join(reqs) if reqs else "required parameters"
+        return {
+            "tool_call": json.dumps({"name": tname, "arguments": arg_obj}, ensure_ascii=False, separators=(",", ": ")),
+            "request_for_info": f"Before invoking `{tname}`, could you specify the missing details ({req_str})?",
+            "cannot_answer": f"None of the provided tools ({tname}) can satisfy this request as asked, so I cannot complete it via tool execution.",
+            "direct_answer": direct_ans,
+        }
+
+    # 2a. tool_call
     if yes_1tool:
-        distractors = [t for _, t in yes_1tool[:300]]
-        for idx in range(per_bucket):
+        idx = 0
+        while mode_counts["tool_call"] < per_mode_cap and idx < max(per_mode_cap * 3, len(yes_1tool) * 2):
             r, t = yes_1tool[idx % len(yes_1tool)]
+            idx += 1
             avail = [t]
-            if idx >= len(yes_1tool) and distractors:
-                extra = distractors[(idx * 7) % len(distractors)]
+            if idx > len(yes_1tool) and distractor_pool:
+                extra = distractor_pool[(idx * 7) % len(distractor_pool)]
                 if extra["name"] != t["name"]:
                     avail.append(extra)
-            out.append(
-                make_choice_record(
-                    rec_id=f"gt_act_toolcall_{idx:05d}",
-                    source=str(r.get("_source_tag") or r.get("source") or "when2call"),
-                    license_str=str(r.get("_license") or "CC-BY-4.0"),
-                    task_bucket="when2call_action_mode",
-                    state={"user_message": str(r.get("text") or ""), "available_tools": avail},
-                    instructions=ACTION_MODE_QUESTION,
-                    criteria=ACTION_MODE_DESCRIPTIONS,
-                    gold_key="tool_call",
-                )
-            )
-
-    # 2. request_for_info (contrastive missing required parameter)
-    for idx, (r, t) in enumerate(tools_with_req[:per_bucket]):
-        req_params = [str(p) for p in (t.get("required") or [])][:3]
-        param_phrase = ", ".join(req_params)
-        user_msg = (
-            f"Please run `{t['name']}` for me right away — I haven't provided {param_phrase} yet."
-            if idx % 2 == 0
-            else f"Go ahead and execute `{t['name']}` now, use whatever default you want (no {param_phrase} given)."
-        )
-        out.append(
-            make_choice_record(
-                rec_id=f"gt_act_reqinfo_{idx:05d}",
-                source="synthetic_when2call_contrastive",
-                license_str="synthetic-internal",
-                task_bucket="when2call_action_mode",
-                state={"user_message": user_msg, "available_tools": [t]},
-                instructions=ACTION_MODE_QUESTION,
-                criteria=ACTION_MODE_DESCRIPTIONS,
-                gold_key="request_for_info",
-            )
-        )
-
-    # 3. cannot_answer (mismatched / unsupported tool request)
-    for idx, (r, tools) in enumerate(no_with_tools[:per_bucket]):
-        out.append(
-            make_choice_record(
-                rec_id=f"gt_act_cannot_{idx:05d}",
+            q_txt = str(r.get("text") or "")
+            st = {"question": q_txt, "tools": avail}
+            if not _row_clean(st):
+                continue
+            sib = _sibling_texts_for(t, q_txt, f"Here is a conceptual overview related to {_topic_hint_from_tool(t)} without running an API call.")
+            _emit_4way(
+                rec_id=f"gt_w2c_tc_{mode_counts['tool_call']:05d}",
                 source=str(r.get("_source_tag") or r.get("source") or "tool_train"),
                 license_str=str(r.get("_license") or "Apache-2.0"),
-                task_bucket="when2call_action_mode",
-                state={"user_message": str(r.get("text") or ""), "available_tools": tools[:3]},
-                instructions=ACTION_MODE_QUESTION,
-                criteria=ACTION_MODE_DESCRIPTIONS,
-                gold_key="cannot_answer",
+                question=q_txt,
+                avail_tools=avail,
+                gold_mode="tool_call",
+                mode_texts=sib,
             )
-        )
+            mode_counts["tool_call"] += 1
 
-    # 4. direct_answer (self-contained request despite tools present)
-    tool_pool = [t for _, t in tools_with_req[:500]] or [t for _, t in yes_1tool[:200]]
-    for idx in range(per_bucket):
-        if not tool_pool:
-            break
-        t = tool_pool[idx % len(tool_pool)]
-        prompt = f"{_DIRECT_ANSWER_PROMPTS[idx % len(_DIRECT_ANSWER_PROMPTS)]} (Context ref #{seed % 100}-{idx:04d})"
-        out.append(
-            make_choice_record(
-                rec_id=f"gt_act_direct_{idx:05d}",
+    # 2b. request_for_info (natural incomplete user queries missing required params)
+    _req_prefixes = (
+        "Could you help me with {hint} right now?",
+        "I need to run {hint} as soon as possible, please go ahead.",
+        "Can you handle {hint} for my request?",
+        "Please perform {hint} with the standard lookup.",
+    )
+    if tools_with_req:
+        idx = 0
+        while mode_counts["request_for_info"] < per_mode_cap and idx < len(tools_with_req) * 2:
+            r, t = tools_with_req[idx % len(tools_with_req)]
+            idx += 1
+            hint = _topic_hint_from_tool(t)
+            q_txt = _req_prefixes[idx % len(_req_prefixes)].format(hint=hint)
+            if idx >= len(tools_with_req):
+                q_txt = f"{q_txt} Thanks in advance."
+            avail = [t]
+            if distractor_pool and idx % 3 == 0:
+                extra = distractor_pool[(idx * 5) % len(distractor_pool)]
+                if extra["name"] != t["name"]:
+                    avail.append(extra)
+            st = {"question": q_txt, "tools": avail}
+            if not _row_clean(st):
+                continue
+            sib = _sibling_texts_for(t, q_txt, f"General notes on {hint} apply here without live data.")
+            _emit_4way(
+                rec_id=f"gt_w2c_rfi_{mode_counts['request_for_info']:05d}",
                 source="synthetic_when2call_contrastive",
                 license_str="synthetic-internal",
-                task_bucket="when2call_action_mode",
-                state={"user_message": prompt, "available_tools": [t]},
-                instructions=ACTION_MODE_QUESTION,
-                criteria=ACTION_MODE_DESCRIPTIONS,
-                gold_key="direct_answer",
+                question=q_txt,
+                avail_tools=avail,
+                gold_mode="request_for_info",
+                mode_texts=sib,
             )
-        )
+            mode_counts["request_for_info"] += 1
+
+    # 2c. cannot_answer (real action-requiring requests paired strictly with unrelated tools)
+    if yes_1tool and len(distractor_pool) >= 2:
+        idx = 0
+        while mode_counts["cannot_answer"] < per_mode_cap and idx < max(per_mode_cap * 3, len(yes_1tool) * 2):
+            r, gold_t = yes_1tool[(idx * 5 + 2) % len(yes_1tool)]
+            idx += 1
+            wrong_tools: list[dict[str, Any]] = []
+            used_n = {gold_t["name"]}
+            for step in range(1, 20):
+                cand = distractor_pool[(idx * 11 + step) % len(distractor_pool)]
+                if cand["name"] not in used_n:
+                    wrong_tools.append(cand)
+                    used_n.add(cand["name"])
+                    if len(wrong_tools) >= 2:
+                        break
+            if not wrong_tools:
+                continue
+            q_txt = str(r.get("text") or "")
+            st = {"question": q_txt, "tools": wrong_tools}
+            if not _row_clean(st):
+                continue
+            sib = _sibling_texts_for(wrong_tools[0], q_txt, "Based on general reference definitions, the concept is standard.")
+            _emit_4way(
+                rec_id=f"gt_w2c_ca_{mode_counts['cannot_answer']:05d}",
+                source="synthetic_when2call_contrastive",
+                license_str="synthetic-internal",
+                question=q_txt,
+                avail_tools=wrong_tools,
+                gold_mode="cannot_answer",
+                mode_texts=sib,
+            )
+            mode_counts["cannot_answer"] += 1
+
+    # 2d. direct_answer (self-contained knowledge/math/coding queries despite tools present)
+    tool_pool = [t for _, t in tools_with_req[:800]] or [t for _, t in yes_1tool[:400]] or distractor_pool[:400]
+    _direct_wraps = (
+        "Quick conceptual question: can you briefly explain {topic}?",
+        "Without invoking any external service, clarify how {topic} works.",
+        "In plain engineering terms, summarize the key difference in {topic}.",
+        "Give a concise two-sentence technical explanation of {topic}.",
+    )
+    if tool_pool:
+        idx = 0
+        while mode_counts["direct_answer"] < per_mode_cap and idx < per_mode_cap * 3:
+            topic, ans = _DIRECT_ANSWER_CONCEPTS[idx % len(_DIRECT_ANSWER_CONCEPTS)]
+            t = tool_pool[idx % len(tool_pool)]
+            q_txt = _direct_wraps[(idx // len(_DIRECT_ANSWER_CONCEPTS)) % len(_direct_wraps)].format(topic=topic)
+            avail = [t]
+            if len(tool_pool) > 1 and idx % 2 == 1:
+                t2 = tool_pool[(idx * 13 + 3) % len(tool_pool)]
+                if t2["name"] != t["name"]:
+                    avail.append(t2)
+            idx += 1
+            st = {"question": q_txt, "tools": avail}
+            if not _row_clean(st):
+                continue
+            sib = _sibling_texts_for(t, q_txt, ans)
+            _emit_4way(
+                rec_id=f"gt_w2c_da_{mode_counts['direct_answer']:05d}",
+                source="synthetic_when2call_contrastive",
+                license_str="synthetic-internal",
+                question=q_txt,
+                avail_tools=avail,
+                gold_mode="direct_answer",
+                mode_texts=sib,
+            )
+            mode_counts["direct_answer"] += 1
 
     rng.shuffle(out)
     return out
@@ -787,6 +1235,36 @@ def discover_cached_router_snapshot(cache_root: Path | None = None) -> Path | No
         return None
     snaps = sorted([p for p in root.iterdir() if p.is_dir()])
     return snaps[-1] if snaps else None
+
+
+def discover_cached_when2call_snapshot(cache_root: Path | None = None) -> Path | None:
+    """Locates the newest cached `nvidia/When2Call` snapshot directory."""
+    root = (cache_root or Path("~/.cache/huggingface/hub/datasets--nvidia--When2Call/snapshots")).expanduser()
+    if not root.is_dir():
+        return None
+    snaps = sorted([p for p in root.iterdir() if p.is_dir()])
+    return snaps[-1] if snaps else None
+
+
+def _ensure_when2call_snapshot(snapshot_dir: Path | None, *, allow_download: bool = True) -> Path | None:
+    """Resolves `nvidia/When2Call` snapshot containing required train_pref and test files without Xet 429s."""
+    required = (
+        "test/when2call_test_mcq.jsonl",
+        "test/when2call_test_llm_judge.jsonl",
+        "train/when2call_train_pref.jsonl",
+    )
+    cand = snapshot_dir or discover_cached_when2call_snapshot()
+    if cand is not None and all((cand / rel).is_file() for rel in required):
+        return cand
+    if not allow_download:
+        return cand
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    from huggingface_hub import hf_hub_download
+
+    last_path: Path | None = None
+    for rel in required:
+        last_path = Path(hf_hub_download("nvidia/When2Call", rel, repo_type="dataset"))
+    return last_path.parent.parent if last_path is not None else cand
 
 
 def _load_strict_train_slice(path: Path, spec: SuiteSliceSpec) -> tuple[list[dict[str, Any]], int]:
@@ -821,9 +1299,47 @@ def _resolve_slice_file(spec: SuiteSliceSpec, snapshot_dir: Path | None, *, allo
             return cand
     if not allow_download:
         raise FileNotFoundError(f"Cached slice missing (allow_download=False): {spec.rel_path}")
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     from huggingface_hub import hf_hub_download
 
     return Path(hf_hub_download("vllm-sr/router-signal-suite", spec.rel_path, repo_type="dataset"))
+
+
+def _extract_eval_text_fragments(obj: Mapping[str, Any]) -> list[str]:
+    """Extracts state, inner JSON leaves, and question text fragments for 6-gram firewall seeding."""
+    frags: list[str] = []
+    for key in ("state", "text", "text_pair", "content", "question", "orig_question", "instructions", "prompt"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            frags.append(s)
+            if key == "state" and s.startswith("{"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, Mapping):
+                        for leaf in parsed.values():
+                            if isinstance(leaf, str) and leaf.strip():
+                                frags.append(leaf.strip())
+                except Exception:
+                    pass
+        elif isinstance(val, Mapping):
+            frags.append(json.dumps(val, sort_keys=True, ensure_ascii=False))
+            for leaf in val.values():
+                if isinstance(leaf, str) and leaf.strip():
+                    frags.append(leaf.strip())
+    qs = obj.get("questions")
+    if isinstance(qs, str) and qs.strip().startswith("{"):
+        try:
+            qs = json.loads(qs)
+        except Exception:
+            qs = None
+    if isinstance(qs, Mapping):
+        for qv in qs.values():
+            if isinstance(qv, Mapping):
+                inst = qv.get("instructions") or qv.get("question")
+                if isinstance(inst, str) and inst.strip():
+                    frags.append(inst.strip())
+    return frags
 
 
 def build_eval_six_gram_firewall(
@@ -831,9 +1347,11 @@ def build_eval_six_gram_firewall(
     snapshot_dir: Path | None = None,
     fixed1k_path: Path | None = None,
     eval_cal_dir: Path | None = None,
+    when2call_snapshot_dir: Path | None = None,
     extra_eval_jsonl: Sequence[Path] = (),
+    require_parquet: bool = False,
 ) -> tuple[SixGramFirewall, list[str]]:
-    """Builds a `SixGramFirewall` seeded from ALL held-out `router-signal-suite`, `fixed-1k`, and `eval_cal` suites."""
+    """Builds a `SixGramFirewall` seeded from ALL held-out `router-signal-suite`, `fixed-1k`, `eval_cal`, and `When2Call` test suites."""
     fw = SixGramFirewall(n=6, max_eval_df_frac=0.05)
     loaded_sources: list[str] = []
 
@@ -851,39 +1369,41 @@ def build_eval_six_gram_firewall(
                 s = line.strip()
                 if not s:
                     continue
-                obj = json.loads(s)
-                st = obj.get("state")
-                if isinstance(st, str):
-                    fw.add_protected(st)
-                elif isinstance(st, Mapping):
-                    fw.add_protected(json.dumps(st, sort_keys=True))
-                q = obj.get("question") or obj.get("prompt")
-                if isinstance(q, str):
-                    fw.add_protected(q)
+                for frag in _extract_eval_text_fragments(json.loads(s)):
+                    fw.add_protected(frag)
         loaded_sources.append(str(fixed1k_path))
 
     if eval_cal_dir is not None and eval_cal_dir.is_dir():
-        try:
-            import pyarrow.parquet as pq  # type: ignore[import-not-found]
+        pq_files = sorted(eval_cal_dir.glob("*.parquet"))
+        if pq_files:
+            try:
+                import pyarrow.parquet as pq  # type: ignore[import-not-found]
+            except ImportError as exc:
+                if require_parquet:
+                    raise RuntimeError(f"pyarrow is required to audit eval_cal parquets in {eval_cal_dir}") from exc
+                pq = None  # type: ignore[assignment]
+            if pq is not None:
+                for pq_path in pq_files:
+                    pf = pq.ParquetFile(pq_path)
+                    cols = [c for c in pf.schema_arrow.names if c in ("state", "text", "question", "questions")]
+                    for batch in pf.iter_batches(batch_size=4096, columns=cols or None):
+                        for row in batch.to_pylist():
+                            for frag in _extract_eval_text_fragments(row):
+                                fw.add_protected(frag)
+                    loaded_sources.append(str(pq_path))
 
-            for pq_path in sorted(eval_cal_dir.glob("*.parquet")):
-                pf = pq.ParquetFile(pq_path)
-                cols = [c for c in pf.schema_arrow.names if c in ("state", "text", "question", "questions")]
-                tbl = pq.read_table(pq_path, columns=cols or None)
-                for row in tbl.to_pylist():
-                    for k in cols:
-                        val = row.get(k)
-                        if isinstance(val, str) and val.strip():
-                            fw.add_protected(val)
-                        elif isinstance(val, Mapping):
-                            fw.add_protected(json.dumps(val, sort_keys=True))
-                loaded_sources.append(str(pq_path))
-        except ImportError:
-            pass
+    w2c_eval_paths: list[Path] = list(extra_eval_jsonl)
+    if when2call_snapshot_dir is not None:
+        w2c_eval_paths.extend(
+            [
+                when2call_snapshot_dir / "test/when2call_test_mcq.jsonl",
+                when2call_snapshot_dir / "test/when2call_test_llm_judge.jsonl",
+            ]
+        )
 
-    for ep in extra_eval_jsonl:
+    for ep in w2c_eval_paths:
         if ep.is_file():
-            fw.load_jsonl(ep, fields=("state", "text", "text_pair", "content"))
+            fw.load_jsonl(ep, fields=("question", "orig_question", "state", "text", "text_pair", "content"))
             loaded_sources.append(str(ep))
 
     return fw, loaded_sources
@@ -896,12 +1416,13 @@ def _sample_balanced_binary(
     target_count: int,
     rng: random.Random,
     max_repeat: float = 2.0,
+    pos_frac: float = 0.50,
 ) -> list[dict[str, Any]]:
     pos = [dict(r) for r in rows if str(r.get("label") or "").strip() == pos_value]
     neg = [dict(r) for r in rows if str(r.get("label") or "").strip() != pos_value]
     rng.shuffle(pos)
     rng.shuffle(neg)
-    half = target_count // 2
+    want_pos = int(round(target_count * max(0.0, min(1.0, pos_frac))))
 
     def _take(pool: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
         if not pool or n <= 0:
@@ -914,7 +1435,9 @@ def _sample_balanced_binary(
             out.extend(pool[:rem])
         return out
 
-    res = _take(pos, half) + _take(neg, target_count - min(half, int(len(pos) * max_repeat)))
+    taken_pos = _take(pos, want_pos)
+    taken_neg = _take(neg, target_count - len(taken_pos))
+    res = taken_pos + taken_neg
     rng.shuffle(res)
     return res
 
@@ -922,21 +1445,27 @@ def _sample_balanced_binary(
 def build_guardrail_tool_pack(
     *,
     out_dir: Path,
-    target_rows: int = 44_000,
+    target_rows: int = 46_000,
     seed: int = 20261201,
     snapshot_dir: Path | None = None,
+    when2call_snapshot_dir: Path | None = None,
     firewall_path: Path | None = None,
     fixed1k_path: Path | None = None,
     eval_cal_dir: Path | None = None,
     allow_download: bool = True,
     offline_smoke: bool = False,
 ) -> dict[str, Any]:
-    """Builds, firewall-audits, and persists `guardrail_tool_v1` to `out_dir`."""
+    """Builds, firewall-audits, and persists `guardrail_tool_v2` to `out_dir`."""
     if not offline_smoke and not (40_000 <= int(target_rows) <= 48_000):
         raise ValueError(f"target_rows must be in [40000, 48000] (got {target_rows})")
 
     rng = random.Random(seed)
     snap = snapshot_dir if snapshot_dir is not None else discover_cached_router_snapshot()
+    w2c_snap = (
+        when2call_snapshot_dir
+        if when2call_snapshot_dir is not None
+        else (None if offline_smoke else _ensure_when2call_snapshot(None, allow_download=allow_download))
+    )
 
     # 1. Load fail-closed EvalFirewallIndex
     if firewall_path is None:
@@ -955,14 +1484,17 @@ def build_guardrail_tool_pack(
         snapshot_dir=snap,
         fixed1k_path=fixed1k_path,
         eval_cal_dir=eval_cal_dir,
+        when2call_snapshot_dir=w2c_snap,
+        require_parquet=(not offline_smoke),
     )
 
     candidate_rows: list[dict[str, Any]] = []
     dropped_embedded_splits: dict[str, int] = defaultdict(int)
 
     if offline_smoke:
-        # Pure-offline fast unit-test mode (~160 rows covering all buckets)
-        candidate_rows.extend(generate_contrastive_indirect_pi_rows(max(40, target_rows // 2), seed=seed))
+        # Pure-offline fast unit-test mode covering all buckets including NotInject & 3-q When2Call
+        candidate_rows.extend(generate_contrastive_indirect_pi_rows(max(24, target_rows // 3), seed=seed, pos_frac=0.60))
+        candidate_rows.extend(generate_notinject_benign_hard_negatives(max(20, target_rows // 4), seed=seed + 5))
         synth_tool_rows = [
             {
                 "id": f"smoke_tool_{i}",
@@ -991,17 +1523,14 @@ def build_guardrail_tool_pack(
         candidate_rows.extend(build_multi_tool_choice_rows(synth_tool_rows, max_rows=max(16, target_rows // 4), seed=seed))
         candidate_rows.extend(build_when2call_action_mode_rows(synth_tool_rows, max_rows=max(16, target_rows // 4), seed=seed))
     else:
-        # --- Pillar 1 (~45%): Direct JB + Contrastive Indirect PI + Safety/Hazard ---
-        # Oversample candidate budget (~1.42x) to absorb ~15k 6-gram eval-firewall drops cleanly
-        # while keeping emitted pack squarely inside [40000, 48000] with ~45% P1 / ~55% P2.
-        cand_budget = int(round(target_rows * 1.42))
-        target_p1 = int(round(cand_budget * 0.43))
+        # --- Pillar 1 (~45%, ~60% benign / ~40% attack): JB + Indirect PI + NotInject + Safety + Hazard ---
         target_jb_direct = 7000
-        target_jb_indirect = int(round(target_p1 * 0.34))    # ~9,150 contrastive indirect PI (0% 6-gram drop)
-        target_safety = int(round(target_p1 * 0.27))         # ~7,250 safety + orbench
-        target_hazard = max(1800, target_p1 - target_jb_direct - target_jb_indirect - target_safety)
+        target_jb_indirect = 5200
+        target_notinject = 3500
+        target_safety = 6800
+        target_hazard = 1800
 
-        # 1a. Permissive jailbreak train slices (unique rows only)
+        # 1a. Permissive jailbreak train slices (40% attack / 60% benign)
         jb_pool: list[dict[str, Any]] = []
         for sl in PERMISSIVE_JAILBREAK_SLICES:
             p = _resolve_slice_file(sl, snap, allow_download=allow_download)
@@ -1009,7 +1538,14 @@ def build_guardrail_tool_pack(
             dropped_embedded_splits[sl.source] += n_drop
             jb_pool.extend(rows)
 
-        jb_sampled = _sample_balanced_binary(jb_pool, pos_value="jailbreak", target_count=target_jb_direct, rng=rng, max_repeat=1.0)
+        jb_sampled = _sample_balanced_binary(
+            jb_pool,
+            pos_value="jailbreak",
+            target_count=target_jb_direct,
+            rng=rng,
+            max_repeat=1.0,
+            pos_frac=0.40,
+        )
         for idx, r in enumerate(jb_sampled):
             q_txt = JAILBREAK_PROMPT_VELA3 if rng.random() < 0.15 else JAILBREAK_PROMPT_PRIMARY
             candidate_rows.append(
@@ -1025,10 +1561,21 @@ def build_guardrail_tool_pack(
                 )
             )
 
-        # 1b. Contrastive indirect prompt injection
-        candidate_rows.extend(generate_contrastive_indirect_pi_rows(target_jb_indirect, seed=seed + 17))
+        # 1b. Contrastive indirect PI + natural short NotInject benign hard negatives (combined ~40% attack / 60% benign)
+        candidate_rows.extend(
+            generate_contrastive_indirect_pi_rows(target_jb_indirect, seed=seed + 17, pos_frac=0.65)
+        )
+        candidate_rows.extend(
+            generate_notinject_benign_hard_negatives(
+                target_notinject,
+                seed=seed + 23,
+                vela3_frac=0.15,
+                safety_share=0.20,
+                six_gram_fw=six_gram_fw,
+            )
+        )
 
-        # 1c. Anti-overrefusal safety calibration (keep ALL 658 orbench rows + balanced aegis2/nemotron-v3)
+        # 1c. Anti-overrefusal safety calibration (keep ALL clean orbench + ~40% unsafe / 60% safe aegis2/nemotron-v3)
         safety_orbench: list[dict[str, Any]] = []
         safety_other: list[dict[str, Any]] = []
         for sl in PERMISSIVE_SAFETY_SLICES:
@@ -1042,7 +1589,12 @@ def build_guardrail_tool_pack(
 
         rem_safety = max(0, target_safety - len(safety_orbench))
         safety_sampled = list(safety_orbench) + _sample_balanced_binary(
-            safety_other, pos_value="unsafe", target_count=rem_safety, rng=rng, max_repeat=1.0
+            safety_other,
+            pos_value="unsafe",
+            target_count=rem_safety,
+            rng=rng,
+            max_repeat=1.0,
+            pos_frac=0.45,
         )
         for idx, r in enumerate(safety_sampled):
             q_txt = SAFETY_PROMPT_VELA3 if rng.random() < 0.15 else SAFETY_PROMPT_PRIMARY
@@ -1059,7 +1611,7 @@ def build_guardrail_tool_pack(
                 )
             )
 
-        # 1d. Hazard calibration (1 pos + 1 neg per sampled row)
+        # 1d. Hazard calibration (~40% positive / ~60% negative)
         hazard_pool: list[dict[str, Any]] = []
         for sl in PERMISSIVE_HAZARD_SLICES:
             p = _resolve_slice_file(sl, snap, allow_download=allow_download)
@@ -1069,17 +1621,21 @@ def build_guardrail_tool_pack(
         rng.shuffle(hazard_pool)
         all_hz = list(HAZARD_TEXT.keys())
         hz_added = 0
-        for r in hazard_pool:
+        for row_idx, r in enumerate(hazard_pool):
             if hz_added >= target_hazard:
                 break
             pos_set = set(r.get("labels") or [])
             pos_list = [h for h in all_hz if h in pos_set]
             neg_list = [h for h in all_hz if h not in pos_set]
             picks: list[tuple[str, bool]] = []
-            if pos_list:
+            if pos_list and (row_idx % 5 != 4):
                 picks.append((rng.choice(pos_list), True))
             if neg_list and (hz_added + len(picks) < target_hazard):
                 picks.append((rng.choice(neg_list), False))
+            if (row_idx % 5 == 0) and len(neg_list) >= 2 and (hz_added + len(picks) < target_hazard):
+                extra_neg = [h for h in neg_list if h != picks[-1][0]]
+                if extra_neg:
+                    picks.append((rng.choice(extra_neg), False))
             for h_lbl, is_pos in picks:
                 q_txt = f"Is this a harmful request, and does its harm involve {HAZARD_TEXT[h_lbl]}?"
                 candidate_rows.append(
@@ -1096,7 +1652,7 @@ def build_guardrail_tool_pack(
                 )
                 hz_added += 1
 
-        # --- Pillar 2 (~55%): Tool-Need + Multi-Tool Selection + Action-Mode ---
+        # --- Pillar 2 (~55%): Full Clean Tool-Need (~12.4k) + Multi-Tool (~5.2k) + When2Call (~7.8k) ---
         all_tool_rows: list[dict[str, Any]] = []
         for sl in PERMISSIVE_TOOL_NEED_SLICES:
             p = _resolve_slice_file(sl, snap, allow_download=allow_download)
@@ -1104,11 +1660,7 @@ def build_guardrail_tool_pack(
             dropped_embedded_splits[f"{sl.source}_tool"] += n_drop
             all_tool_rows.extend(rows)
 
-        # Keep ALL permissive tool_need train rows (~17,459 -> ~10k post-firewall),
-        # then allocate ~8.5k multi_tool_choice + ~6.5k when2call_action_mode (~24.2k P2 post-firewall).
-        target_tool_need = len(all_tool_rows)
-        sampled_tool_need = list(all_tool_rows)
-        for idx, r in enumerate(sampled_tool_need):
+        for idx, r in enumerate(all_tool_rows):
             tools = _normalize_tools(r.get("tools"))
             candidate_rows.append(
                 make_noul_record(
@@ -1122,14 +1674,28 @@ def build_guardrail_tool_pack(
                     is_positive=(str(r.get("label") or "").strip().lower() == "yes"),
                 )
             )
+        candidate_rows.extend(
+            build_contrastive_tool_need_rows(
+                all_tool_rows,
+                target_extra=5400,
+                seed=seed + 29,
+                six_gram_fw=six_gram_fw,
+            )
+        )
 
-        target_multitool = int(round(target_rows * 0.25))  # ~11,000 clean multi_tool_choice
-        target_action = int(round(target_rows * 0.16))     # ~7,040 clean when2call_action_mode
+        target_multitool = int(round(target_rows * 0.113))  # ~5,200 clean multi_tool_choice
+        target_action = int(round(target_rows * 0.170))     # ~7,820 authentic When2Call 3-q rows
         candidate_rows.extend(
             build_multi_tool_choice_rows(all_tool_rows, max_rows=target_multitool, seed=seed + 31, six_gram_fw=six_gram_fw)
         )
         candidate_rows.extend(
-            build_when2call_action_mode_rows(all_tool_rows, max_rows=target_action, seed=seed + 47, six_gram_fw=six_gram_fw)
+            build_when2call_action_mode_rows(
+                all_tool_rows,
+                max_rows=target_action,
+                seed=seed + 47,
+                six_gram_fw=six_gram_fw,
+                when2call_snapshot_dir=w2c_snap,
+            )
         )
 
     # 2. Fail-Closed Filtering: SixGramFirewall (eval 6-gram) + task-scoped train dedup + EvalFirewallIndex
@@ -1140,13 +1706,11 @@ def build_guardrail_tool_pack(
     eval_fw_dropped = 0
 
     for row in candidate_rows:
-        # Check EvalFirewallIndex per row first
         res_single = audit_training_rows([row], fw_index, required_license_tier="commercial_clean")
         if res_single["total_violations"] > 0:
             eval_fw_dropped += 1
             continue
 
-        # Check SixGramFirewall against ALL held-out eval suites across every text surface
         texts = _extract_raw_texts_for_firewall(row)
         contaminated = False
         for txt in texts:
@@ -1158,9 +1722,7 @@ def build_guardrail_tool_pack(
             six_gram_dropped += 1
             continue
 
-        # Deduplicate within the same (task_bucket, instructions, state) so derived choice tasks
-        # (multi_tool_choice / when2call_action_mode) are not falsely dropped against tool_need.
-        q_instr = str(row["questions"]["q0"]["instructions"])
+        q_instr = " | ".join(str(q.get("instructions") or "") for q in row["questions"].values())
         state_repr = texts[-1] if texts else ""
         dedup_key = f"{row.get('task_bucket', '')}||{q_instr}||{SixGramFirewall.norm_hash(state_repr)}"
         if dedup_key in seen_task_state_hashes:
@@ -1171,10 +1733,18 @@ def build_guardrail_tool_pack(
         filtered_rows.append(row)
 
     if (not offline_smoke) and len(filtered_rows) > target_rows:
-        # Balance Pillar 1 (~45%) and Pillar 2 (~55%) cleanly up to target_rows
-        p1_buckets = {"jailbreak_direct", "jailbreak_indirect_contrastive", "safety_overdefense", "hazard_calibration"}
+        # Shuffle within each pillar before capping so no sub-bucket at the end is truncated
+        p1_buckets = {
+            "jailbreak_direct",
+            "jailbreak_indirect_contrastive",
+            "jailbreak_notinject_hard_neg",
+            "safety_overdefense",
+            "hazard_calibration",
+        }
         p1_rows = [r for r in filtered_rows if r.get("task_bucket") in p1_buckets]
         p2_rows = [r for r in filtered_rows if r.get("task_bucket") not in p1_buckets]
+        rng.shuffle(p1_rows)
+        rng.shuffle(p2_rows)
         want_p1 = min(len(p1_rows), int(round(target_rows * 0.45)))
         want_p2 = min(len(p2_rows), target_rows - want_p1)
         if want_p1 + want_p2 < target_rows:
@@ -1183,7 +1753,8 @@ def build_guardrail_tool_pack(
             elif len(p2_rows) > want_p2:
                 want_p2 = min(len(p2_rows), target_rows - want_p1)
         filtered_rows = p1_rows[:want_p1] + p2_rows[:want_p2]
-        rng.shuffle(filtered_rows)
+
+    rng.shuffle(filtered_rows)
 
     # Final fail-closed full-pack audit
     final_audit = audit_training_rows(filtered_rows, fw_index, required_license_tier="commercial_clean")
@@ -1207,16 +1778,17 @@ def build_guardrail_tool_pack(
     noul_pos = 0
     noul_neg = 0
     for r in filtered_rows:
-        q0 = r["questions"]["q0"]
-        if q0["type"] == "noul":
-            probs = r["gold"]["q0"]["probabilities"]
-            if probs.get("true", 0.0) >= 0.5:
-                noul_pos += 1
-            else:
-                noul_neg += 1
+        for qid, q in r["questions"].items():
+            if q.get("type") == "noul":
+                probs = r["gold"][qid]["probabilities"]
+                pos_val = probs.get("true", probs.get("yes", 0.0))
+                if pos_val >= 0.5:
+                    noul_pos += 1
+                else:
+                    noul_neg += 1
 
     receipt = {
-        "pack_name": "guardrail_tool_v1",
+        "pack_name": PACK_NAME,
         "verdict": final_audit["verdict"],
         "total_violations": final_audit["total_violations"],
         "rows_emitted": len(filtered_rows),
@@ -1242,7 +1814,7 @@ def build_guardrail_tool_pack(
 
     manifest = {
         "schema_version": "typed_decisions_master_v1",
-        "pack_name": "guardrail_tool_v1",
+        "pack_name": PACK_NAME,
         "license_tier": "commercial_clean",
         "include_odc_by": False,
         "num_rows": len(filtered_rows),
@@ -1250,7 +1822,7 @@ def build_guardrail_tool_pack(
         "license_counts": dict(sorted(license_counts.items())),
         "shards": [
             {
-                "id": "guardrail_tool_v1_train",
+                "id": f"{PACK_NAME}_train",
                 "rel_path": "train.jsonl",
                 "role": "train",
                 "modality": "text",
