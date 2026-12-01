@@ -289,6 +289,11 @@ def verify_quant_bundle(bundle_dir: Path, *, kind: str) -> dict[str, Any]:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Export and optionally verify/push Herb FP8 & INT8 Hub bundles.")
     p.add_argument("--source-repo", default="ericlewis/herb-150m")
+    p.add_argument(
+        "--source-dir",
+        default=None,
+        help="Optional local staged release directory to export from instead of downloading --source-repo.",
+    )
     p.add_argument("--revision", default="main")
     p.add_argument("--fp8-repo", default="ericlewis/herb-150m-fp8")
     p.add_argument("--int8-repo", default="ericlewis/herb-150m-int8")
@@ -299,19 +304,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from huggingface_hub import CommitOperationAdd, HfApi, snapshot_download
-
     args = parse_args(argv)
-    api = HfApi()
-    resolved_rev = api.model_info(args.source_repo, revision=args.revision).sha
-    src_dir = Path(
-        snapshot_download(
-            args.source_repo,
-            revision=resolved_rev,
-            allow_patterns=["*.safetensors", "*.json", "*.py", "*.jinja", "LICENSE"],
+    api = None
+    if args.source_dir:
+        src_dir = Path(args.source_dir).resolve()
+        if not src_dir.is_dir():
+            raise FileNotFoundError(f"--source-dir does not exist or is not a directory: {src_dir}")
+        resolved_rev = args.revision
+        print(f"Using local staged directory {src_dir} (revision={resolved_rev})")
+    else:
+        from huggingface_hub import HfApi, snapshot_download
+
+        api = HfApi()
+        resolved_rev = api.model_info(args.source_repo, revision=args.revision).sha
+        src_dir = Path(
+            snapshot_download(
+                args.source_repo,
+                revision=resolved_rev,
+                allow_patterns=["*.safetensors", "*.json", "*.py", "*.jinja", "LICENSE"],
+            )
         )
-    )
-    print(f"Downloaded {args.source_repo}@{resolved_rev} to {src_dir}")
+        print(f"Downloaded {args.source_repo}@{resolved_rev} to {src_dir}")
 
     work_root = Path(args.work_dir)
     targets = (("fp8", args.fp8_repo), ("int8", args.int8_repo))
@@ -331,6 +344,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.verify:
             entry["verify"] = verify_quant_bundle(dst_dir, kind=kind)
         if args.push:
+            from huggingface_hub import CommitOperationAdd, HfApi
+
+            if api is None:
+                api = HfApi()
             ops = [CommitOperationAdd(path_in_repo=fn, path_or_fileobj=str(dst_dir / fn)) for fn in files]
             cinfo = api.create_commit(
                 repo_id=target_repo,

@@ -760,6 +760,24 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(env["HERB_DTYPE"], "auto")
             self.assertEqual(env["HERB_BATCH_WAIT_US"], "250")
 
+    def test_export_quants_accepts_local_source_dir(self) -> None:
+        export_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "export_quants.py"
+        export_mod = _load_module("hf_endpoint_export_quants_test", export_path)
+        args = export_mod.parse_args(
+            [
+                "--source-dir",
+                "/tmp/staged_v114",
+                "--revision",
+                "v1.1.4",
+                "--work-dir",
+                "/tmp/out_quants",
+            ]
+        )
+        self.assertEqual(args.source_dir, "/tmp/staged_v114")
+        self.assertEqual(args.revision, "v1.1.4")
+        self.assertEqual(args.work_dir, "/tmp/out_quants")
+        self.assertFalse(args.push)
+
 
 @unittest.skipUnless(_HAS_FASTAPI_TESTCLIENT, "fastapi + httpx not installed")
 class TestSystemOneFastAPIServer(unittest.TestCase):
