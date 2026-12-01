@@ -128,25 +128,39 @@ def precompute_infonce_cache(
         txt_embs.append(F.normalize(pooled, dim=-1).to(dtype=torch.bfloat16, device="cpu"))
     all_txt = torch.cat(txt_embs, dim=0)
 
-    # 2. Encode frozen SigLIP2 raw patches per image (bf16 CPU)
+    # 2. Encode frozen SigLIP2 raw patches in fast batches of 32 (bf16 CPU)
+    vdtype = next(m21.vision_encoder.parameters()).dtype
     vis_items: list[tuple[torch.Tensor, int, int]] = []
     valid_idx: list[int] = []
-    for idx, (row, _cap) in enumerate(candidates):
-        try:
-            img = open_sample_image(row)
-            pv, shapes = preproc_mod.preprocess_image_naflex(img, max_patches=256)
-            pv_t = pv.unsqueeze(0).to(device=device, dtype=torch.bfloat16)
-            sh_t = shapes.unsqueeze(0).to(device=device)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                vout = m21.vision_encoder(pixel_values=pv_t, spatial_shapes=sh_t)
-            raw_v = vout.last_hidden_state[0].detach().to(dtype=torch.bfloat16, device="cpu")
-            hp, wp = int(shapes[0].item()), int(shapes[1].item())
-            vis_items.append((raw_v[: hp * wp].contiguous(), hp, wp))
-            valid_idx.append(idx)
-        except Exception:
+    bs_vis = 32
+    for start in range(0, len(candidates), bs_vis):
+        chunk = candidates[start : start + bs_vis]
+        imgs: list[Any] = []
+        chunk_ids: list[int] = []
+        for off, (row, _cap) in enumerate(chunk):
+            try:
+                imgs.append(open_sample_image(row))
+                chunk_ids.append(start + off)
+            except Exception:
+                continue
+        if not imgs:
             continue
-        if (idx + 1) % 2000 == 0 or (idx + 1) == len(candidates):
-            print(f"[infonce-cache] {idx + 1}/{len(candidates)} images ({len(valid_idx)} valid) in {time.time()-t0:.1f}s", flush=True)
+        pv, pm, shapes = preproc_mod.preprocess_siglip2_naflex_images(
+            imgs, patch_size=16, max_num_patches=256, device=device, dtype=vdtype
+        )
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            vout = m21.vision_encoder(pixel_values=pv, pixel_attention_mask=pm, spatial_shapes=shapes).last_hidden_state
+        for bi, orig_idx in enumerate(chunk_ids):
+            hp, wp = int(shapes[bi, 0].item()), int(shapes[bi, 1].item())
+            raw_v = vout[bi, : hp * wp].detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
+            vis_items.append((raw_v, hp, wp))
+            valid_idx.append(orig_idx)
+        done = min(len(candidates), start + bs_vis)
+        if done % 2048 < bs_vis or done == len(candidates):
+            print(f"[infonce-cache] {done}/{len(candidates)} images ({len(valid_idx)} valid) in {time.time()-t0:.1f}s", flush=True)
+
+    if len(vis_items) < 256:
+        raise RuntimeError(f"InfoNCE cache precompute produced only {len(vis_items)} valid items (<256)!")
 
     txt_final = all_txt[valid_idx].contiguous()
     cache_path.parent.mkdir(parents=True, exist_ok=True)
