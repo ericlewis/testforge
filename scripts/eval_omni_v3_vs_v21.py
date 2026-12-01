@@ -639,17 +639,16 @@ def load_omni_v3_trainable_candidate(
     m21.vision_encoder.eval()
     m21.audio_encoder.eval()
 
-    # Load SigLIP2 / Dasheng media preprocessors from omni_v21 modeling module
-    preproc_mod: Any = None
-    omni_path = Path(omni_ref)
-    if (omni_path / "modeling_herb_mm.py").is_file():
-        spec = importlib.util.spec_from_file_location("herb_mm_preproc_eval", str(omni_path / "modeling_herb_mm.py"))
-        assert spec and spec.loader
-        preproc_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(preproc_mod)
-    else:
-        preproc_mod = sys.modules.get(m21.__class__.__module__)
-        if preproc_mod is None:
+    # Load SigLIP2 / Dasheng media preprocessors from the already-loaded omni_v21 module
+    preproc_mod: Any = sys.modules.get(m21.__class__.__module__)
+    if preproc_mod is None or not hasattr(preproc_mod, "preprocess_siglip2_naflex_images"):
+        omni_path = Path(omni_ref)
+        if (omni_path / "modeling_herb_mm.py").is_file():
+            spec = importlib.util.spec_from_file_location("herb_mm_preproc_eval", str(omni_path / "modeling_herb_mm.py"))
+            assert spec and spec.loader
+            preproc_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(preproc_mod)
+        else:
             raise RuntimeError(f"Could not locate media preprocessor module for {omni_ref}")
 
     model = HerbOmniV3(
