@@ -1279,7 +1279,7 @@ async fn preprocess_and_encode_media(
     let t_enc = Instant::now();
     let res = state
         .batcher
-        .encode_media(pre_imgs, pre_auds)
+        .encode_media_cached(pre_imgs, pre_auds, cache_key)
         .await
         .map_err(|e| {
             json_error(
@@ -1288,9 +1288,6 @@ async fn preprocess_and_encode_media(
             )
         });
     timings.media_enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
-    if let (Some(k), Ok(Some(ref ctx))) = (cache_key, &res) {
-        state.engine.media_cache.insert(k, ctx.clone());
-    }
     res
 }
 
