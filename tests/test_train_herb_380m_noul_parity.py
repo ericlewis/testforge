@@ -96,3 +96,38 @@ def test_herb_380m_v3_arms_and_launcher_parity() -> None:
     assert invoc is not None
     used_flags = set(re.findall(r"(--[a-z0-9-]+)", invoc.group(1)))
     assert used_flags.issubset(flags)
+
+
+def test_iter_training_examples_linear_quota_for_prebalanced_v2_v3_packs(tmp_path: Path) -> None:
+    """Pre-balanced 2-shard v2/v3 packs must use linear proportional quotas, not sqrt (#998)."""
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from train_herb_380m_8gpu import iter_training_examples
+
+    def _write_shard(path: Path, n: int, prefix: str) -> None:
+        rows = [
+            {
+                "id": f"{prefix}_{i}",
+                "state": f"ctx {prefix} {i}",
+                "questions": json.dumps({"q": {"type": "choice", "options": ["a", "b"], "instructions": "Pick"}}),
+                "gold": json.dumps({"q": "a"}),
+            }
+            for i in range(n)
+        ]
+        pq.write_table(pa.Table.from_pylist(rows), path)
+
+    comm_p = tmp_path / "herb_380m_v3_commercial_clean.parquet"
+    kd_p = tmp_path / "herb_380m_v3_research_kd.parquet"
+    _write_shard(comm_p, 22, "comm")
+    _write_shard(kd_p, 78, "kd")
+
+    shards = [
+        {"path": str(comm_p), "rel_path": comm_p.name, "num_rows": 22},
+        {"path": str(kd_p), "rel_path": kd_p.name, "num_rows": 78},
+    ]
+    out = iter_training_examples(shards, max_examples=50, seed=42)
+    n_comm = sum(1 for ex in out if str(ex["raw"]["id"]).startswith("comm_"))
+    n_kd = sum(1 for ex in out if str(ex["raw"]["id"]).startswith("kd_"))
+    assert n_comm == 11
+    assert n_kd == 39
