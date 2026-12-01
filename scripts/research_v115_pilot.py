@@ -270,9 +270,9 @@ def _run_sealed_160_confirmation(
     inv_wf = load_workflow_dir(wf_root / "invoice_matching")
     workflows = {rt_wf.workflow_id: rt_wf, inv_wf.workflow_id: inv_wf}
 
-    cases, answer_key = build_sealed_confirmation_suite()
-    store = CaseLibraryStore(repo_root / "box_data" / "case_families")
-    sentinel_cases = list(store.list_cases())
+    cases, answer_key, _conf_variants = build_sealed_confirmation_suite()
+    store = CaseLibraryStore(repo_root / "box_data")
+    sentinel_cases = [v for fam in store.list_case_families() for v in fam.get("variants", [])]
 
     work_dir.mkdir(parents=True, exist_ok=True)
     key_path = work_dir / "sealed_key.jsonl"
@@ -281,26 +281,27 @@ def _run_sealed_160_confirmation(
     inc_engine = HerbAutoModelEngineAdapter("herb-150m-v1.1.4", str(incumbent_dir), orders=1, calibrate=True)
     inc_preds = work_dir / "preds_incumbent.jsonl"
     try:
-        freeze_predictions(cases, workflows, inc_engine, inc_preds, release_id="herb-150m-v1.1.4")
+        freeze_predictions(inc_engine, workflows, cases, inc_preds)
     finally:
         inc_engine.unload()
 
     cand_engine = HerbAutoModelEngineAdapter(cand_id, str(cand_dir), orders=1, calibrate=True)
     cand_preds = work_dir / f"preds_{cand_id}.jsonl"
     try:
-        freeze_predictions(cases, workflows, cand_engine, cand_preds, release_id=cand_id)
-        sentinel_4c = evaluate_four_claims(sentinel_cases, workflows, cand_engine, tolerated_error_rate=0.05)
+        freeze_predictions(cand_engine, workflows, cases, cand_preds)
+        sentinel_4c = evaluate_four_claims(cand_engine, workflows, sentinel_cases, tolerated_error_rate=0.05)
     finally:
         cand_engine.unload()
 
     scorecard = score_sealed_predictions(
         cand_preds,
         key_path,
-        workflows,
-        comparator_predictions_path=inc_preds,
-        tolerated_risk_limit=0.02,
+        split_role="confirmation",
+        scoring_revision="score-v1.1",
+        comparator_predictions_jsonl=inc_preds,
+        tolerated_auto_error_rate=0.02,
     )
-    gates = check_promotion_gates(scorecard, comparator_name="herb-150m-v1.1.4")
+    gates = check_promotion_gates(scorecard, is_simulation=False, enforce=False)
     perm_details = sentinel_4c.get("permanent_regression_details", [])
     perm_passed = sum(1 for d in perm_details if d.get("passed"))
     return {
