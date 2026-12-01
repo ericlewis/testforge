@@ -324,3 +324,29 @@ def test_load_wave2_vision_pack_supports_multi_dir_wave3_and_infonce_caption(tmp
     assert by_id["w2_1"]["infonce_caption"] == "A street sign reading STOP."
     assert by_id["w3_1"]["infonce_caption"] is None
 
+
+def test_wave3_launcher_stage3_cli_flags_match_stage3_box_parser() -> None:
+    import ast
+    import re
+
+    launcher = (REPO_ROOT / "scripts" / "launch_omniv3_wave3_8gpu.sh").read_text(encoding="utf-8")
+    m = re.search(r'"\$STAGE3_BOX"(.+?)>\s*"\$OUT_DIR/', launcher, flags=re.S)
+    assert m is not None, "Could not locate $STAGE3_BOX invocation in launch_omniv3_wave3_8gpu.sh"
+    raw_block = m.group(1).replace("\\\n", " ")
+    flags = re.findall(r"(--[a-z0-9-]+)", raw_block)
+    assert "--w25-ckpt" in flags
+    assert "--lora-rank" in flags and "--lora-alpha" in flags and "--default-image-tokens" in flags
+    assert "--stage2-ckpt" not in flags and "--vision-pack-dir" not in flags
+
+    tree = ast.parse((REPO_ROOT / "scripts" / "train_omni_v3_stage3_box.py").read_text(encoding="utf-8"))
+    known: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                    known.add(arg.value)
+    assert "--w25-ckpt" in known
+    unknown = [f for f in flags if f not in known]
+    assert unknown == [], f"Unknown Stage-3 box CLI flags in launcher: {unknown}"
+
+

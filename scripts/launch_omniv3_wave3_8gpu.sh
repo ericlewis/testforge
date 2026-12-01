@@ -202,8 +202,8 @@ for pid in "${EPIDS[@]}"; do wait "$pid" || true; done
 
 echo "[wave3-8gpu] Stage 3: Running Decoupled box_lora + SpatialBoxHeadV3 atop Top Wave 3 Winner..."
 if [ -f "$STAGE3_BOX" ]; then
-  BEST_ARM=$("$PY_BIN" - "$OUT_DIR" <<'PY'
-import json, sys
+  read -r BEST_ARM BEST_LORA_R BEST_DEF_TOK < <("$PY_BIN" - "$OUT_DIR" <<'PY'
+import json, re, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 best, best_lift = "", -1e9
@@ -213,20 +213,39 @@ for p in sorted(root.glob("w3_*/vision_ood_gate.json")):
     if lift > best_lift:
         best_lift = lift
         best = p.parent.name
-print(best)
+if not best:
+    print(" 64 144")
+    raise SystemExit(0)
+lora_r = 96 if "lora96" in best else 64
+m_tok = re.search(r"_t(\d+)_", best)
+def_tok = int(m_tok.group(1)) if m_tok else 144
+rep_p = root / best / "omni_v3_wave2_report.json"
+if rep_p.is_file():
+    rep = json.loads(rep_p.read_text(encoding="utf-8"))
+    cfg = rep.get("args") or rep.get("config") or {}
+    if cfg.get("lora_rank"):
+        lora_r = int(cfg["lora_rank"])
+    if cfg.get("default_image_tokens"):
+        def_tok = int(cfg["default_image_tokens"])
+print(f"{best} {lora_r} {def_tok}")
 PY
   )
-  if [ -n "$BEST_ARM" ]; then
-    echo "[wave3-8gpu] Best Stage-2 Vision Winner: $BEST_ARM -> launching decoupled Stage-3 box_lora (2000 steps)..."
+  if [ -n "${BEST_ARM:-}" ]; then
+    echo "[wave3-8gpu] Best Stage-2 Vision Winner: $BEST_ARM (lora_r=$BEST_LORA_R, def_tok=$BEST_DEF_TOK) -> launching decoupled Stage-3 box_lora (2000 steps)..."
     CUDA_VISIBLE_DEVICES=0 "$PY_BIN" "$STAGE3_BOX" \
       --base-v114 "$DATA_DIR/base_v114" \
       --omni-v21 "$DATA_DIR/omni_v21" \
-      --stage2-ckpt "$OUT_DIR/$BEST_ARM/omni_v3_trainable.safetensors" \
-      --vision-pack-dir "$DATA_DIR/omniv3_vision_wave2" \
+      --w25-ckpt "$OUT_DIR/$BEST_ARM/omni_v3_trainable.safetensors" \
       --sealed-box-manifest "$BOX_MAN" \
       --out-dir "$OUT_DIR/${BEST_ARM}_stage3_box_lora" \
+      --lora-rank "$BEST_LORA_R" \
+      --lora-alpha "$BEST_LORA_R" \
+      --default-image-tokens "$BEST_DEF_TOK" \
+      --highres-image-tokens 256 \
+      --box-lora-rank 28 \
+      --box-lora-alpha 28 \
       --steps 2000 --lr-box-lora 2e-4 --lr-box-head 1.5e-3 \
-      > "$OUT_DIR/${BEST_ARM}_stage3_box_lora.log" 2>&1 || true
+      > "$OUT_DIR/${BEST_ARM}_stage3_box_lora.log" 2>&1
   fi
 fi
 
