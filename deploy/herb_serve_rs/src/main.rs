@@ -259,21 +259,38 @@ struct Args {
     /// Optional path to `box_lora.safetensors` adapter (defaults to `<model_dir>/adapters/box_lora.safetensors` if present)
     #[arg(long, env = "HERB_BOX_ADAPTER_PATH")]
     box_adapter_path: Option<std::path::PathBuf>,
+
+    /// Enable CUDA Graph bucket capture/replay for fixed-shape backbone passes
+    #[arg(long, env = "HERB_CUDA_GRAPH", default_value_t = false, action = clap::ArgAction::SetTrue)]
+    enable_cuda_graph: bool,
+
+    /// Enable native cuBLASLt FP8 E4M3FN Tensor Core GEMMs (requires CUDA sm_80+)
+    #[arg(long, env = "HERB_NATIVE_FP8_GEMM", default_value_t = false, action = clap::ArgAction::SetTrue)]
+    enable_native_fp8: bool,
 }
 
-fn select_device(spec: &str) -> Result<(Device, String)> {
+fn new_cuda_device(capture_safe: bool) -> Result<Device> {
+    #[cfg(feature = "cuda")]
+    {
+        if capture_safe {
+            Ok(Device::new_cuda_with_stream(0)?)
+        } else {
+            Ok(Device::new_cuda(0)?)
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = capture_safe;
+        bail!("HERB_DEVICE=cuda requested, but herb-serve was built without `--features cuda`")
+    }
+}
+
+fn select_device(spec: &str, capture_safe_cuda: bool) -> Result<(Device, String)> {
     match spec.trim().to_ascii_lowercase().as_str() {
         "cpu" => Ok((Device::Cpu, "cpu".into())),
         "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                let dev = Device::new_cuda(0)?;
-                Ok((dev, "cuda:0".into()))
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                bail!("HERB_DEVICE=cuda requested, but herb-serve was built without `--features cuda`")
-            }
+            let dev = new_cuda_device(capture_safe_cuda)?;
+            Ok((dev, "cuda:0".into()))
         }
         "metal" => {
             #[cfg(feature = "metal")]
@@ -288,7 +305,7 @@ fn select_device(spec: &str) -> Result<(Device, String)> {
         }
         "auto" | "" => {
             #[cfg(feature = "cuda")]
-            if let Ok(dev) = Device::new_cuda(0) {
+            if let Ok(dev) = new_cuda_device(capture_safe_cuda) {
                 return Ok((dev, "cuda:0".into()));
             }
             #[cfg(feature = "metal")]
@@ -367,7 +384,14 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let (device, device_label) = select_device(&args.device)?;
+    if args.enable_cuda_graph {
+        std::env::set_var("HERB_CUDA_GRAPH", "1");
+    }
+    if args.enable_native_fp8 {
+        std::env::set_var("HERB_NATIVE_FP8_GEMM", "1");
+    }
+    let accel = herb_serve::config::AccelConfig::from_env();
+    let (device, device_label) = select_device(&args.device, accel.cuda_graph)?;
     let dtype = select_dtype(&args.dtype, &device)?;
     let on_overflow = OverflowPolicy::parse(&args.on_overflow)?;
 
@@ -375,6 +399,8 @@ async fn main() -> Result<()> {
         model_dir = %args.model_dir,
         device = %device_label,
         dtype = ?dtype,
+        cuda_graph = accel.cuda_graph,
+        native_fp8 = accel.native_fp8,
         "Loading Herb decision model..."
     );
     let t0 = std::time::Instant::now();
@@ -455,6 +481,7 @@ async fn main() -> Result<()> {
         on_overflow,
         api_keys,
         device_label,
+        accel,
     });
 
     let app = build_router(state);

@@ -43,6 +43,7 @@ pub struct AppState {
     pub on_overflow: OverflowPolicy,
     pub api_keys: Vec<String>,
     pub device_label: String,
+    pub accel: crate::config::AccelConfig,
 }
 
 pub(crate) fn should_defer_adaptive_orders(
@@ -1298,6 +1299,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "backend": "rust-candle",
         "model": state.engine.catalog.model_name,
         "capabilities": state.engine.capabilities,
+        "cuda_graph": state.accel.cuda_graph,
+        "native_fp8": state.accel.native_fp8,
     }))
 }
 
@@ -2968,6 +2971,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys,
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         (dir, state)
     }
@@ -3714,6 +3718,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app = build_router(state);
 
@@ -3974,6 +3979,7 @@ mod tests {
                 on_overflow: OverflowPolicy::Truncate,
                 api_keys: vec![],
                 device_label: "cpu".into(),
+            accel: Default::default(),
             });
             build_router(st)
         };
@@ -4056,6 +4062,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app = build_router(state);
         let png_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(60, 180, 90));
@@ -4340,6 +4347,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app = build_router(state);
 
@@ -4536,6 +4544,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app_router = build_router(state_router);
 
