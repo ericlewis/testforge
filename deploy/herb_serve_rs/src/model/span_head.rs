@@ -566,6 +566,199 @@ impl SpanBilinearHead {
             present_prob,
         })
     }
+
+    /// Fast single-item inference path that avoids unused `start_out`/`end_out` projections and
+    /// computes `span_proj` + cosine label similarity ONLY on the `M` candidate `(i, j)` pairs
+    /// passing `sigmoid(pair_logit) >= min_confidence` (instead of all `L×L` pairs).
+    ///
+    /// Mathematically equivalent to [`Self::forward`] + [`candidates_from_head`] while avoiding
+    /// the `[1, L, L, P]` intermediate tensor and `[L, L, C]` GPU-to-CPU copy (and skipping
+    /// label scoring entirely when `M == 0` or `C <= 1`).
+    pub fn forward_single_candidates(
+        &self,
+        h_target: &Tensor,
+        token_offsets: &[(usize, usize)],
+        e_labels: Option<&Tensor>,
+        label_names: &[String],
+        min_confidence: f64,
+        mode: &str,
+    ) -> Result<(f64, Vec<SpanCandidate>)> {
+        let (b, l, d) = h_target.dims3()?;
+        if b != 1 {
+            bail!("forward_single_candidates requires B=1, got B={b}");
+        }
+        let dev = h_target.device();
+        let h = if h_target.dtype() != self.dtype {
+            h_target.to_dtype(self.dtype)?
+        } else {
+            h_target.clone()
+        };
+
+        let n = token_offsets.len().min(l);
+        let mut tok_valid = vec![0u8; l];
+        for i in 0..n {
+            if token_offsets[i].1 > token_offsets[i].0 {
+                tok_valid[i] = 1;
+            }
+        }
+        let tok_u8 = Tensor::from_vec(tok_valid.clone(), (1, l), dev)?;
+        let tok_f = tok_u8.to_dtype(self.dtype)?;
+
+        let s = self.start_proj.forward(&h)?.gelu_erf()?; // [1, L, P]
+        let e = self.end_proj.forward(&h)?.gelu_erf()?; // [1, L, P]
+
+        // Biaffine pair score: (s @ biaffine) @ e^T / sqrt(proj_dim)
+        let s_2d = s.reshape((l, self.proj_dim))?;
+        let e_2d = e.reshape((l, self.proj_dim))?;
+        let s_bi = s_2d.matmul(&self.biaffine)?; // [L, P]
+        let e_t = e_2d.t()?.contiguous()?; // [P, L]
+        let mut pair = (s_bi.matmul(&e_t)? / (self.proj_dim as f64).sqrt())?; // [L, L]
+
+        // Build width indices and valid pair mask in one tight pass
+        let max_w_idx = self.max_span_tokens.saturating_sub(1);
+        let mut widx_vec = vec![0u32; l * l];
+        let mut valid_vec = vec![0u8; l * l];
+        for i in 0..l {
+            let max_j = (i + self.max_span_tokens).min(l);
+            let ti = tok_valid[i] == 1;
+            for j in i..max_j {
+                let idx = i * l + j;
+                widx_vec[idx] = (j - i).min(max_w_idx) as u32;
+                if ti && tok_valid[j] == 1 {
+                    valid_vec[idx] = 1;
+                }
+            }
+        }
+        let widx = Tensor::from_vec(widx_vec, (l, l), dev)?;
+        let w_emb = self.width_emb.forward(&widx)?.squeeze(D::Minus1)?; // [L, L]
+        pair = (pair + w_emb)?;
+
+        let valid_t = Tensor::from_vec(valid_vec, (l, l), dev)?;
+        let neg_ll = Tensor::full(NEG_MASK_VAL, (l, l), dev)?.to_dtype(self.dtype)?;
+        let pair_logits = valid_t.where_cond(&pair, &neg_ll)?; // [L, L]
+
+        // Sequence-level presence logit & temperature-calibrated present_prob
+        let h_2d = h.reshape((l, d))?;
+        let tok_col_f = tok_f.reshape((l, 1))?;
+        let denom = tok_col_f.sum(0)?.clamp(1.0, f64::INFINITY)?; // [1]
+        let mean = h_2d
+            .broadcast_mul(&tok_col_f)?
+            .sum(0)?
+            .broadcast_div(&denom)?
+            .unsqueeze(0)?; // [1, D]
+        let top = pair_logits
+            .flatten_all()?
+            .max_keepdim(0)?
+            .clamp(NEG_MASK_VAL as f64, f64::INFINITY)?
+            .unsqueeze(0)?; // [1, 1]
+        let cat = Tensor::cat(&[&mean, &top], D::Minus1)?; // [1, D + 1]
+        let present_logit = self
+            .present
+            .forward(&cat)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let present_prob = sigmoid_f64((present_logit[0] as f64) / self.cal_span_t);
+
+        // Fetch pair_logits [L, L] once and filter active candidates on CPU
+        let pair_vals = pair_logits
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut active: Vec<(usize, usize, f64)> = Vec::new();
+        for i in 0..n {
+            if tok_valid[i] == 0 {
+                continue;
+            }
+            let max_j = (i + self.max_span_tokens).min(n);
+            for j in i..max_j {
+                if tok_valid[j] == 0 {
+                    continue;
+                }
+                let ex = sigmoid_f64(pair_vals[i * l + j] as f64);
+                if ex >= min_confidence {
+                    active.push((i, j, ex));
+                }
+            }
+        }
+        if active.is_empty() {
+            return Ok((present_prob, Vec::new()));
+        }
+
+        // Sparse candidate-only label scoring: [M, P] instead of [1, L, L, P]!
+        let m = active.len();
+        let multi_label_probs: Option<(Vec<f32>, usize)> = if let Some(el) = e_labels {
+            let (_eb, c, _ed) = el.dims3()?;
+            if c > 1 && c == label_names.len() {
+                let el_2d = if el.dtype() != self.dtype {
+                    el.to_dtype(self.dtype)?.reshape((c, d))?
+                } else {
+                    el.reshape((c, d))?
+                };
+                let i_idx = Tensor::from_vec(
+                    active.iter().map(|&(i, _, _)| i as u32).collect::<Vec<_>>(),
+                    (m,),
+                    dev,
+                )?;
+                let j_idx = Tensor::from_vec(
+                    active.iter().map(|&(_, j, _)| j as u32).collect::<Vec<_>>(),
+                    (m,),
+                    dev,
+                )?;
+                // span_proj has bias=None, so span_proj(s_i + e_j) == span_proj(s_i) + span_proj(e_j)
+                let sum_se = (s_2d.index_select(&i_idx, 0)? + e_2d.index_select(&j_idx, 0)?)?;
+                let span_vec =
+                    l2_normalize_last_dim(&self.span_proj.forward(&sum_se)?, 1e-12)?; // [M, P]
+                let proto = l2_normalize_last_dim(&self.label_proj.forward(&el_2d)?, 1e-12)?; // [C, P]
+                let proto_t = proto.t()?.contiguous()?; // [P, C]
+                let ll = (span_vec.matmul(&proto_t)? * self.label_scale)?; // [M, C]
+                let lp = ops::softmax_last_dim(&ll.to_dtype(DType::F32)?)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                Some((lp, c))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut cands = Vec::with_capacity(m);
+        for (k, &(i, j, ex)) in active.iter().enumerate() {
+            let a = token_offsets[i].0;
+            let b_end = token_offsets[j].1;
+            let (label, confidence, label_probabilities) =
+                if let Some((ref lp_vec, c)) = multi_label_probs {
+                    let base = k * c;
+                    let mut probs = IndexMap::with_capacity(c);
+                    let mut best_name = label_names[0].clone();
+                    let mut best_p = -1.0_f64;
+                    for (idx, name) in label_names.iter().enumerate() {
+                        let p = lp_vec[base + idx] as f64;
+                        if p > best_p {
+                            best_p = p;
+                            best_name = name.clone();
+                        }
+                        probs.insert(name.clone(), p);
+                    }
+                    (Some(best_name), ex * best_p, Some(probs))
+                } else if !label_names.is_empty() {
+                    let mut probs = IndexMap::with_capacity(1);
+                    probs.insert(label_names[0].clone(), 1.0);
+                    (Some(label_names[0].clone()), ex, Some(probs))
+                } else {
+                    (Some(mode.to_string()), ex, None)
+                };
+            cands.push(SpanCandidate {
+                start: a,
+                end: b_end,
+                label,
+                confidence,
+                label_probabilities,
+            });
+        }
+        Ok((present_prob, cands))
+    }
 }
 
 #[inline]
@@ -1236,5 +1429,64 @@ mod tests {
         );
         assert!(empty.spans.is_empty());
         assert_eq!(empty.present_prob, 0.04);
+    }
+
+    #[test]
+    fn forward_single_candidates_matches_dense_reference() -> Result<()> {
+        let dev = Device::Cpu;
+        let (l, d, c, p, max_w) = (6, 16, 3, 8, 4);
+        let det = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as f32) * 0.37 + seed).sin()) * 0.35)
+                .collect()
+        };
+        let mut map = HashMap::new();
+        map.insert("start_proj.weight".to_string(), Tensor::from_vec(det(p * d, 1.0), (p, d), &dev)?);
+        map.insert("start_proj.bias".to_string(), Tensor::from_vec(det(p, 2.0), (p,), &dev)?);
+        map.insert("end_proj.weight".to_string(), Tensor::from_vec(det(p * d, 3.0), (p, d), &dev)?);
+        map.insert("end_proj.bias".to_string(), Tensor::from_vec(det(p, 4.0), (p,), &dev)?);
+        map.insert("start_out.weight".to_string(), Tensor::from_vec(det(p, 5.0), (1, p), &dev)?);
+        map.insert("start_out.bias".to_string(), Tensor::zeros((1,), DType::F32, &dev)?);
+        map.insert("end_out.weight".to_string(), Tensor::from_vec(det(p, 6.0), (1, p), &dev)?);
+        map.insert("end_out.bias".to_string(), Tensor::zeros((1,), DType::F32, &dev)?);
+        map.insert("biaffine".to_string(), Tensor::from_vec(det(p * p, 7.0), (p, p), &dev)?);
+        map.insert("width_emb.weight".to_string(), Tensor::from_vec(vec![0.4f32, 0.2, 0.0, -0.2], (max_w, 1), &dev)?);
+        map.insert("span_proj.weight".to_string(), Tensor::from_vec(det(p * p, 8.0), (p, p), &dev)?);
+        map.insert("label_proj.weight".to_string(), Tensor::from_vec(det(p * d, 9.0), (p, d), &dev)?);
+        map.insert("present.weight".to_string(), Tensor::from_vec(det(d + 1, 10.0), (1, d + 1), &dev)?);
+        map.insert("present.bias".to_string(), Tensor::from_vec(vec![0.15f32], (1,), &dev)?);
+        let cfg = SpanHeadConfig {
+            hidden_size: d,
+            proj_dim: p,
+            max_span_tokens: max_w,
+            cal_span_t: 1.25,
+            label_scale: 8.0,
+        };
+        let head = SpanBilinearHead::load(&cfg, VarBuilder::from_tensors(map, DType::F32, &dev))?;
+
+        let h = Tensor::from_vec(det(l * d, 11.0), (1, l, d), &dev)?;
+        let e_labels = Tensor::from_vec(det(c * d, 12.0), (1, c, d), &dev)?;
+        let offsets = vec![(0, 0), (0, 3), (4, 8), (9, 12), (13, 17), (0, 0)];
+        let tok_mask = Tensor::from_vec(vec![0u8, 1, 1, 1, 1, 0], (1, l), &dev)?;
+        let labels = vec!["person".to_string(), "org".to_string(), "money".to_string()];
+
+        let ref_out = head.forward(&h, Some(&tok_mask), Some(&e_labels))?;
+        let ref_cands = candidates_from_head(&ref_out, &offsets, &labels, 0, 0.40, "ner")?;
+        let (fast_p, fast_cands) =
+            head.forward_single_candidates(&h, &offsets, Some(&e_labels), &labels, 0.40, "ner")?;
+
+        assert!((ref_out.present_prob[0] - fast_p).abs() < 1e-6);
+        assert_eq!(ref_cands.len(), fast_cands.len());
+        assert!(!fast_cands.is_empty());
+        for (rc, fc) in ref_cands.iter().zip(fast_cands.iter()) {
+            assert_eq!((rc.start, rc.end, &rc.label), (fc.start, fc.end, &fc.label));
+            assert!((rc.confidence - fc.confidence).abs() < 1e-5);
+            let rp = rc.label_probabilities.as_ref().unwrap();
+            let fp = fc.label_probabilities.as_ref().unwrap();
+            for name in &labels {
+                assert!((rp[name] - fp[name]).abs() < 1e-5);
+            }
+        }
+        Ok(())
     }
 }

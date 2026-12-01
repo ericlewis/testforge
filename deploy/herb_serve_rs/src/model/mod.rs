@@ -14,9 +14,9 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::config::{
     DecisionConfig, HerbMultimodalConfig, JointHeadConfig, ModelCapabilities, ModelCatalog,
@@ -31,8 +31,8 @@ use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::media_cache::MediaContextCache;
 use crate::model::span_head::{
-    candidates_from_head, decode_spans, DecodeOptions, OffsetUnit, SpanAdapterWeights, SpanAnswer,
-    SpanHeadConfig, TaskLoRARegistry,
+    decode_spans, DecodeOptions, OffsetUnit, SpanAdapterWeights, SpanAnswer, SpanHeadConfig,
+    TaskLoRARegistry,
 };
 use crate::model::ultrabert::UltrabertBackbone;
 use crate::model::vision::{NaFlexPixelShuffleProjector, Siglip2VisionEncoder};
@@ -184,6 +184,58 @@ fn load_router_adapter(
     Ok(true)
 }
 
+const SPAN_LABEL_PROTO_CACHE_CAP: usize = 512;
+
+#[derive(Default)]
+struct SpanLabelProtoCacheInner {
+    map: HashMap<Vec<String>, Tensor>,
+    order: VecDeque<Vec<String>>,
+}
+
+/// Bounded thread-safe cache for frozen base-backbone (`adapter=None`) span label prototypes.
+/// Eliminates the redundant first 24-layer UltraBERT pass on repeated `type: "span"` label schemas
+/// with exact `0.00000000` bit-identical tensors.
+pub struct SpanLabelProtoCache {
+    cap: usize,
+    inner: Mutex<SpanLabelProtoCacheInner>,
+}
+
+impl SpanLabelProtoCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            inner: Mutex::new(SpanLabelProtoCacheInner::default()),
+        }
+    }
+
+    pub fn get(&self, key: &[String]) -> Option<Tensor> {
+        if self.cap == 0 {
+            return None;
+        }
+        let guard = self.inner.lock().ok()?;
+        guard.map.get(key).cloned()
+    }
+
+    pub fn insert(&self, key: Vec<String>, val: Tensor) {
+        if self.cap == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.map.contains_key(&key) {
+                guard.map.insert(key, val);
+                return;
+            }
+            if guard.order.len() >= self.cap {
+                if let Some(old) = guard.order.pop_front() {
+                    guard.map.remove(&old);
+                }
+            }
+            guard.order.push_back(key.clone());
+            guard.map.insert(key, val);
+        }
+    }
+}
+
 pub struct HerbEngine {
     pub backbone: UltrabertBackbone,
     pub head: HybridSetAttentionHead,
@@ -215,6 +267,7 @@ pub struct HerbEngine {
     pub omni_cal_a: [f32; 3],
     pub omni_cal_b: [f32; 3],
     pub media_cache: MediaContextCache,
+    pub span_label_cache: SpanLabelProtoCache,
     pub device: Device,
     pub dtype: DType,
 }
@@ -425,6 +478,7 @@ impl HerbEngine {
             omni_cal_a: [0.0; 3],
             omni_cal_b: [0.0; 3],
             media_cache: MediaContextCache::new(0),
+            span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
             device,
             dtype,
         })
@@ -648,6 +702,7 @@ impl HerbEngine {
             omni_cal_a: vec_to_cal3(&mm_cfg.omni_cal_a),
             omni_cal_b: vec_to_cal3(&mm_cfg.omni_cal_b),
             media_cache: MediaContextCache::from_env(),
+            span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
             device,
             dtype,
         })
@@ -1618,31 +1673,44 @@ impl HerbEngine {
             }
         }
 
-        let mut label_id_vecs: Vec<Vec<u32>> = Vec::with_capacity(label_texts.len());
-        let sep_fallback = self.tokenizer.sep_id.unwrap_or(1);
-        for lt in &label_texts {
-            let l_enc = self
-                .raw_tokenizer
-                .encode_fast(lt.as_str(), true)
-                .map_err(|e| anyhow::anyhow!("span label tokenization error: {e}"))?;
-            let mut l_ids: Vec<u32> = l_enc.get_ids().iter().copied().take(48).collect();
-            if l_ids.is_empty() {
-                l_ids.push(sep_fallback);
+        // Single-label modes (e.g. hallucination) have softmax([1]) == 1.0 identically, so
+        // skip the label prototype backbone pass altogether. For multi-label schemas (PII/NER),
+        // cache frozen base-backbone prototypes by exact label_texts for 0.00000000 bit-exact reuse.
+        let e_labels: Option<Tensor> = if label_names.len() > 1 {
+            if let Some(cached) = self.span_label_cache.get(&label_texts) {
+                Some(cached)
+            } else {
+                let mut label_id_vecs: Vec<Vec<u32>> = Vec::with_capacity(label_texts.len());
+                let sep_fallback = self.tokenizer.sep_id.unwrap_or(1);
+                for lt in &label_texts {
+                    let l_enc = self
+                        .raw_tokenizer
+                        .encode_fast(lt.as_str(), true)
+                        .map_err(|e| anyhow::anyhow!("span label tokenization error: {e}"))?;
+                    let mut l_ids: Vec<u32> = l_enc.get_ids().iter().copied().take(48).collect();
+                    if l_ids.is_empty() {
+                        l_ids.push(sep_fallback);
+                    }
+                    label_id_vecs.push(l_ids);
+                }
+                let label_slices: Vec<&[u32]> = label_id_vecs.iter().map(|v| v.as_slice()).collect();
+                let proto_h = self.backbone.forward_last_hidden_with_adapter(
+                    &label_slices,
+                    None,
+                    self.tokenizer.pad_id,
+                    None,
+                )?;
+                let mut proto_vecs: Vec<Tensor> = Vec::with_capacity(proto_h.len());
+                for h in proto_h {
+                    proto_vecs.push(h.mean(0)?);
+                }
+                let el = Tensor::stack(&proto_vecs, 0)?.unsqueeze(0)?; // [1, C, D]
+                self.span_label_cache.insert(label_texts, el.clone());
+                Some(el)
             }
-            label_id_vecs.push(l_ids);
-        }
-        let label_slices: Vec<&[u32]> = label_id_vecs.iter().map(|v| v.as_slice()).collect();
-        let proto_h = self.backbone.forward_last_hidden_with_adapter(
-            &label_slices,
-            None,
-            self.tokenizer.pad_id,
-            None,
-        )?;
-        let mut proto_vecs: Vec<Tensor> = Vec::with_capacity(proto_h.len());
-        for h in proto_h {
-            proto_vecs.push(h.mean(0)?);
-        }
-        let e_labels = Tensor::stack(&proto_vecs, 0)?.unsqueeze(0)?; // [1, C, D]
+        } else {
+            None
+        };
 
         // Full-bidirectional backbone pass with active mode-scoped TaskLoRA adapter.
         let h_list = self.backbone.forward_last_hidden_with_adapter(
@@ -1652,15 +1720,12 @@ impl HerbEngine {
             Some(adapter_mode),
         )?;
         let h_target = h_list.into_iter().next().unwrap().unsqueeze(0)?; // [1, L, D]
-        let attn_mask_t = Tensor::from_vec(token_valid, (1, seq_len), &self.device)?;
 
-        let head_out = head.forward(&h_target, Some(&attn_mask_t), Some(&e_labels))?;
-        let present_prob = head_out.present_prob.first().copied().unwrap_or(0.0);
-        let cands = candidates_from_head(
-            &head_out,
+        let (present_prob, cands) = head.forward_single_candidates(
+            &h_target,
             offsets,
+            e_labels.as_ref(),
             &label_names,
-            0,
             req.threshold,
             &req.mode,
         )?;
