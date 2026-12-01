@@ -1,0 +1,39 @@
+\section{Multimodal Caching, Batched \texttt{SpatialBoxHead}, and \texttt{span}}
+\label{sec:multimodal}
+
+\subsection{Pre-Decode \texttt{MediaContextCache} \& Parallel Resize}
+Follow-up multimodal queries often target the same image or audio asset. Rather than caching after CPU decoding, \texttt{model/media\_cache.rs} and \texttt{api.rs} (\texttt{83f5ec7}) compute a zero-dependency FIPS~180-4 SHA-256 digest over \texttt{(patch\_size, patch\_cap, raw\_image\_bytes, audio\_samples)} \emph{before} \texttt{spawn\_blocking} image decode/resize and \emph{before} GPU \texttt{batcher.encode\_media}. Cache hits skip both \texttt{media\_pre} and \texttt{media\_enc} entirely:
+\begin{itemize}
+  \item \textbf{GB10 \texttt{omni\_fp8} (\texttt{wave2\_omni\_and\_o2\_receipt.json}):} MISS \texttt{media\_pre} $=2.57\text{ms}$, \texttt{media\_enc} $=22.31\text{ms}$, \texttt{total} $=39.23\text{ms}$ $\to$ HIT \texttt{media\_pre} $=0.00\text{ms}$, \texttt{media\_enc} $=0.00\text{ms}$, \texttt{total} $=\mathbf{9.61\text{ms}}$ (\textbf{$4.08\times$ faster}; \texttt{omni\_bf16}: $38.42 \to 9.68\text{ms}$, $3.97\times$).
+  \item \textbf{Live L4 (\texttt{omni\_fp8\_live\_multibox.json}):} HIT reduces \texttt{media\_pre} ($4.00\text{ms} \to 0.00\text{ms}$) and \texttt{media\_enc} ($5.53\text{ms} \to 0.00\text{ms}$).
+\end{itemize}
+On cache misses, \texttt{media.rs} accelerates CPU preprocessing using \texttt{std::thread::scope} row-striped horizontal/vertical passes implementing bit-exact PIL bilinear resampling.
+
+\subsection{Two-Stage Multi-\texttt{box} Varlen + Batched \texttt{SpatialBoxHead}}
+Evaluating $B$ \texttt{box} grounding questions over an image initially executed $B$ independent SigLIP2, UltraBERT, and \texttt{SpatialBoxHead} passes. We eliminated this redundancy across three stages (Table~\ref{tab:multibox}):
+\begin{enumerate}
+  \item \textbf{Wave~2 (\texttt{83f5ec7}):} \texttt{predict\_box\_with\_media} shares a single \texttt{MediaContext} (\texttt{vis\_grids}, \texttt{vis\_proj\_shapes}, \texttt{prefix}) across all $B$ questions ($1\times$ SigLIP2 + $4\times$ UltraBERT + $4\times$ \texttt{BoxHead}), yielding $75.25\text{ms}$ \texttt{infer} on GB10 ($84.03\text{ms}$ on live L4).
+  \item \textbf{Wave~3a (\texttt{24e00c4}):} Batches all $B$ \texttt{box} prompts into $1\times$ varlen UltraBERT backbone pass and precomputes image-only \texttt{BoxImageStaticFeats} once (\texttt{box\_head.rs}), dropping GB10 4-question \texttt{infer} to $61.77\text{ms}$ ($1.22\times$). Profiling this split revealed that $\sim 55\text{ms}$ remained inside $4\times$ sequential $B=1$ \texttt{SpatialBoxHead} calls.
+  \item \textbf{Wave~3b (\texttt{b3b2248}):} Introduces \texttt{SpatialBoxHead::forward\_batch\_with\_static\_feats}, executing \texttt{ctx\_proj}, bilinear upsample, \texttt{xattn1}, and \texttt{v\_sattn} in a single batched pass with unequal-length query masking (\texttt{k\_mask}). On 4-question multi-\texttt{box}, \texttt{infer} drops to \textbf{$25.93\text{ms}$} on GB10 (\textbf{$2.90\times$}) and \textbf{$25.62\text{ms}$} on live L4 (\textbf{$3.28\times$}), adding only $+3.83\text{ms}$ over a $1$-box pass ($21.79\text{ms}$) with \texttt{max\_abs\_diff} $= 0.0018$ on L4 ($0.0086$ on GB10).
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\small
+\caption{4-question multi-\texttt{box} progression (cache HIT \texttt{infer} p50, ms).}
+\label{tab:multibox}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Stage & Execution Pattern & GB10 (ms) & Live L4 (ms) & Speedup \\
+\midrule
+Wave~2  & $1\times$ SigLIP2 + $4\times$ UB + $4\times$ Box & 75.25 & 84.03 & $1.00\times$ \\
+Wave~3a & $+1\times$ varlen UB + \texttt{StaticFeats} & 61.77 & ---   & $1.22\times$ \\
+Wave~3b & $+$ batched \texttt{SpatialBoxHead} & \textbf{25.93} & \textbf{25.62} & \textbf{2.90$\times$ / 3.28$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Wave~4: \texttt{type:"span"} and Backtick Normalization}
+Wave~4 (\texttt{748aac7}, \texttt{7f72535}, \texttt{b3fccb1}) adds the 5th `/v1/systemone` primitive, \texttt{"type": "span"} (\texttt{docs/HERB\_SPAN\_API\_CONTRACT.md}), via \texttt{SpanBilinearHead} and gated \texttt{TaskLoRALinear} adapters (\texttt{ner}, \texttt{pii}, \texttt{evidence}, \texttt{hallucination}; $49/49$ \texttt{cargo test} pass). Because adapters are gated per request, non-\texttt{span} primitives preserve exact $0.000000$ logit parity across all 4 live adapters, while \texttt{api.rs} converts UTF-8 byte offsets from \texttt{tokenizers::Encoding::get\_offsets()} to Unicode scalar (\texttt{start}/\texttt{end}) and conditional UTF-16 (\texttt{utf16\_start}/\texttt{utf16\_end}) indices against raw unescaped \texttt{target\_text}.
+
+Finally, \texttt{edfddee} normalizes backticked asset references (e.g., \texttt{\`{}image\_1\`{}}) in question text to canonical placeholders before rendering. \textit{Live prod A/B in-flight} for Wave~4 \texttt{span} and \texttt{edfddee} end-to-end production telemetry.

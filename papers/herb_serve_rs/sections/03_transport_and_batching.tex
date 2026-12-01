@@ -1,0 +1,50 @@
+\section{Transport Cliffs, Cold Start, and Batching}
+\label{sec:transport}
+
+\subsection{Root-Cause Proof of $40$--$55\text{ms}$ Delayed-ACK Cliffs}
+Profiling live \texttt{https://herb.ericlewis.ai/v1/systemone} (\texttt{herb-omni-340m}, NVIDIA L4, \texttt{Cache-Control: no-store}, persistent TLS keep-alive) in \texttt{\textasciitilde/bucket/perf/live\_pre\_wave1\_20261201/omni\_live.json} revealed a stark bimodal latency cliff inside \texttt{Server-Timing: parse} (Table~\ref{tab:delack}). Requests with payloads $<1\text{ MSS}$ suffered $>20\text{ms}$ \texttt{parse} stalls on $50.0\%$--$75.0\%$ of calls (p50 $20.30$--$45.19\text{ms}$, max $54.79\text{ms}$), whereas payloads $>2\text{ MSS}$ exhibited $0.0\%$ spikes (p50 $0.51$--$0.90\text{ms}$).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Pre-Wave-1 live L4 \texttt{parse;dur} bimodal cliff (\texttt{omni\_live.json}). Sub-MSS payloads hit $40$--$55\text{ms}$ delayed-ACK stalls on $50$--$75\%$ of requests.}
+\label{tab:delack}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Case & Payload & \texttt{parse} p50/p95/max (ms) & $>20\text{ms}$ & \texttt{infer} p50 \\
+\midrule
+\texttt{short\_1q\_noul}    & $<1\text{ MSS}$ & 22.05 / 47.82 / 48.17 & \textbf{50.0\%} & 4.29 ms \\
+\texttt{short\_3q\_mixed}   & $<1\text{ MSS}$ & 45.19 / 52.59 / 54.79 & \textbf{75.0\%} & 5.04 ms \\
+\texttt{multi\_q\_10q\_short} & $<1\text{ MSS}$ & 20.30 / 44.58 / 44.60 & \textbf{50.0\%} & 25.24 ms \\
+\texttt{multi\_q\_10q\_med}   & $>2\text{ MSS}$ & 0.51 / 0.83 / 0.85    & 0.0\%           & 269.21 ms \\
+\texttt{long\_ctx\_1q\_1500}  & $>2\text{ MSS}$ & 0.90 / 1.11 / 1.19    & 0.0\%           & 12.79 ms \\
+\texttt{long\_ctx\_1q\_4000}  & $>2\text{ MSS}$ & 0.80 / 1.06 / 1.09    & 0.0\%           & 32.71 ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Mechanism.} Even after setting explicit \texttt{Content-Length} in \texttt{cf\_proxy} (\texttt{aa07f08}), Hugging Face Inference Endpoints' internal ingress proxy splits HTTP/1.1 headers and sub-MSS JSON bodies across two separate TCP segments to \texttt{herb-serve:8000}. When the server reads the headers and waits for the body, Linux's delayed-ACK timer (\texttt{TCP\_DELACK\_MIN}, $40\text{ms}$ per RFC~1122~\cite{braden1989rfc1122}) holds the ACK for the header segment; combined with the sender's Nagle/congestion state, the body segment stalls for $40$--$55\text{ms}$.
+
+\paragraph{Fix (\texttt{02bdc60}/\texttt{00124a9}, \texttt{main.rs}).} We wrap \texttt{tokio::net::TcpListener} and \texttt{TcpStream} in \texttt{QuickAckTcpListener} and \texttt{QuickAckStream}. On accept, \texttt{QuickAckStream::new} enables \texttt{TCP\_NODELAY} and sets Linux \texttt{TCP\_QUICKACK} ($=12$). Crucially, because Linux \texttt{TCP\_QUICKACK} is \emph{one-shot} (the kernel resets it to delayed-ACK mode after sending an ACK), \texttt{QuickAckStream::poll\_read} tracks \texttt{saw\_read} and re-arms \texttt{TCP\_QUICKACK} whenever a read transitions from \texttt{Poll::Ready} (with $>0$ bytes) to \texttt{Poll::Pending} mid-request. This eliminates delayed-ACK stalls on both fresh and pooled keep-alive connections: live post-Wave-1 \texttt{parse > 20ms} drops to \textbf{$0.0\%$} (\texttt{parse p50} $= 0.01$--$0.02\text{ms}$).
+
+\subsection{Cold-Start Warmup (\texttt{778b10d}/\texttt{00124a9})}
+Without boot-time warmup, the first live request triggers lazy CUDA kernel initialization and cuBLAS/FlashAttention workspace allocation, causing multi-second tail spikes. Enabling \texttt{HERB\_WARMUP=true} (default in \texttt{main.rs}) executes synthetic warmup passes before \texttt{/health} returns HTTP~200, cutting live \texttt{herb-150m-rs} first-request latency by \textbf{$67\times$} ($9{,}668.3\text{ms} \to 144.7\text{ms}$).
+
+\subsection{Atomic \texttt{ScoreMany} and Idle-Aware Coalescing}
+In \texttt{batcher.rs}, a multi-question request sends all its \texttt{BatchItem}s in a single \texttt{WorkerMsg::ScoreMany(items)} message. When the GPU worker finishes a pass:
+\begin{enumerate}
+  \item It immediately drains any queued \texttt{ScoreMany} messages via \texttt{try\_recv()} with zero sleep.
+  \item \emph{Only} when real concurrency ($C \ge 2$, tracked via \texttt{CONCURRENT\_COALESCE\_WINDOW}) is active does it enter a bounded coalescing window (\texttt{wait\_dur}, sleeping in $\le 50\mu\text{s}$ increments); at $C=1$ it sleeps $0\mu\text{s}$.
+  \item Collected items are grouped by \texttt{(calibrate, use\_vision, use\_audio)} and sorted by \texttt{total\_len()} to minimize padding/varlen imbalance.
+\end{enumerate}
+On GB10 (\texttt{gb10\_base.json} vs.\ \texttt{gb10\_wave1\_v2.json}), this boosts \texttt{burst\_c16} throughput by \textbf{$+48\%$} ($400.4 \to 593.5\text{ QPS}$, p50 $37.65 \to 23.68\text{ms}$). Wave~2 (\texttt{83f5ec7}) further separates \texttt{queue;dur=} (channel + coalesce wait, $0.04$--$0.07\text{ms}$ at $C=1$) from \texttt{gpu\_infer} in \texttt{Server-Timing}.
+
+\subsection{Adaptive Multi-Order Crossover (\texttt{83f5ec7})}
+For \texttt{choice} questions with \texttt{orders=2} and \texttt{orders\_margin=2.0}, a low-margin Pass~1 normally triggers a sequential Pass~2 with reversed option order. On GB10 (\texttt{HERB\_PERF\_REPORT.md}), sequential Pass~2 doubles short-prompt latency ($4.95\text{ms}$ high-margin vs.\ $9.85$--$10.42\text{ms}$ low-margin), whereas batching Pass~2 inline in Pass~1 costs only $+0.54\text{ms}$ on high-margin prompts ($5.49\text{ms}$) while cutting low-margin p50 to $5.47\text{ms}$ ($1.90\times$ faster).
+
+Setting \texttt{HERB\_ORDERS\_INLINE\_MAX\_TOKENS=512} in \texttt{main.rs}/\texttt{api.rs} (\texttt{83f5ec7}) gives the best of both regimes (verified in \texttt{wave2\_omni\_and\_o2\_receipt.json}):
+\begin{itemize}
+  \item \texttt{short\_low\_margin} ($90$ tok): $10.29 \to \mathbf{5.39\text{ms}}$ (\textbf{$1.91\times$ faster}; \texttt{infer} $10.00 \to 5.20\text{ms}$).
+  \item \texttt{short\_high\_margin} ($57$ tok): $5.37 \to 5.34\text{ms}$ (zero overhead).
+  \item \texttt{long\_high\_margin} ($1{,}312$ tok): $14.75 \to 14.32\text{ms}$ (stays deferred, exact $0.97028$ parity).
+\end{itemize}

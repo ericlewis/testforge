@@ -1,0 +1,49 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.75in,columnsep=0.25in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlist{nosep,leftmargin=*}
+
+\title{\textbf{Sub-4ms Typed Decision Serving in Native Rust + Candle FP8:}\\
+Eliminating Transport Cliffs, Kernel Launch Overhead, and Multimodal Redundancy}
+
+\author{
+  TestForge Systems \& Inference Engineering\\
+  \texttt{https://herb.ericlewis.ai/v1/systemone}
+}
+
+\date{December 1, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Typed decision models answer structured judgment queries---\texttt{noul} (calibrated binary probability), \texttt{choice}, \texttt{score}, \texttt{box} (2D visual grounding), and \texttt{span} (token-level extraction)---in a single parallel API call (\texttt{/v1/systemone}). Serving these compact ($150\text{M}$--$340\text{M}$) models at sub-5ms GPU latency exposes bottlenecks that are invisible in autoregressive LLM serving: $40$--$55\text{ms}$ Linux delayed-ACK transport cliffs on sub-MSS payloads, per-question kernel launch overhead in set-attention heads, and redundant multimodal vision/audio encoding across follow-up queries and multi-box requests.
+
+We present \texttt{herb-serve}, a zero-Python inference server written in native Rust and Candle with FlashAttention-2 and per-channel FP8/INT8 quantization. Across three optimization waves grounded in production telemetry and NVIDIA GB10/L4 benchmarks, we: (1) eliminate $50$--$80\%$ sub-MSS transport stalls ($>20\text{ms}$ \texttt{parse} rate $\to 0.0\%$) via one-shot \texttt{TCP\_QUICKACK} re-arming and cut cold-start first-request latency $67\times$ ($9{,}668.3 \to 144.7\text{ms}$); (2) introduce atomic \texttt{ScoreMany} dynamic batching ($+48\%$ burst QPS at $C=16$), \texttt{PackedTappedSpans} immediate per-layer tap gathering ($\sim 768$--$832\text{ MiB}$ peak VRAM saved at $32\text{k}$ context), and vectorized set-attention pooling ($\sim 920 \to \sim 58$ launches), while documenting a negative ablation where load-time fused \texttt{qkv\_proj}/\texttt{gate\_up\_proj} regressed $4\text{k}$ latency by $+20.7\%$; (3) deploy universal lazy \texttt{SimpleBackend} FP8/INT8 loading ($-37.3\%$ model footprint, $3.6\times$ faster cold readiness, $|\Delta| \le 0.0036$) and content-addressed \texttt{MediaContextCache} ($4.08\times$ end-to-end speedup on GB10, $0.00\text{ms}$ live \texttt{media\_enc}); and (4) unify multi-\texttt{box} serving via varlen backbone packing and batched \texttt{SpatialBoxHead} ($3.28\times$ live L4 speedup, $84.03 \to 25.62\text{ms}$). End-to-end live production p50 latency on \texttt{herb-omni} drops $3.36\times$--$4.47\times$ ($127.18 \to 37.83\text{ms}$ on \texttt{short\_1q\_noul}; $109.48 \to 24.47\text{ms}$ on \texttt{short\_3q\_mixed}, QPS $8.61 \to 34.06$), with \texttt{herb-150m} achieving $3.58\text{ms}$ \texttt{gpu\_infer} ($3.99\text{ms}$ server \texttt{total}). Finally, we establish a roofline-grounded T4 vs.\ L4 fleet tiering policy yielding $-37.5\%$ serving COGS on short/medium text workloads.
+\end{abstract}
+
+\input{sections/01_introduction}
+\input{sections/02_architecture}
+\input{sections/03_transport_and_batching}
+\input{sections/04_kernels_and_quantization}
+\input{sections/05_multimodal_and_box_batching}
+\input{sections/06_evaluation}
+\input{sections/07_cogs_and_discussion}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

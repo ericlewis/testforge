@@ -1,0 +1,32 @@
+\section{System Architecture}
+\label{sec:arch}
+
+\texttt{herb-serve} is a standalone Rust binary (\texttt{deploy/herb\_serve\_rs/Cargo.toml}, compiled with \texttt{lto = "thin"}, \texttt{codegen-units = 1}) exposing an OpenAI/TypeSafe-compatible HTTP/1.1 API via \texttt{axum 0.8.9} and \texttt{tokio 1.54.1}. Figure~\ref{fig:arch-stages} summarizes the request pipeline and its per-stage \texttt{Server-Timing} instrumentation.
+
+\begin{figure}[t]
+\centering
+\small
+\fbox{\parbox{0.95\columnwidth}{
+\textbf{HTTP/1.1 Ingress (\texttt{main.rs}):} \texttt{QuickAckTcpListener} $\to$ \texttt{QuickAckStream} (\texttt{TCP\_NODELAY} + one-shot \texttt{TCP\_QUICKACK}) $\to$ \texttt{zstd\_decompress\_middleware} (\texttt{parse})\\[4pt]
+\textbf{Decode \& Render (\texttt{assets.rs}, \texttt{media.rs}, \texttt{render.rs}):} Multipart/base64 extraction (\texttt{decode}) $\to$ parallel row-striped PIL-exact bilinear resize (\texttt{media\_pre}) $\to$ \texttt{encode\_fast} / \texttt{spawn\_blocking} ($\ge 16\text{ KB}$)\\[4pt]
+\textbf{Cache \& Batcher (\texttt{media\_cache.rs}, \texttt{batcher.rs}):} SHA-256 \texttt{MediaContextCache} lookup $\to$ \texttt{WorkerMsg::ScoreMany} atomic channel (\texttt{queue}) $\to$ $C \ge 2$ idle-aware coalescing\\[4pt]
+\textbf{GPU Worker (\texttt{model/}):} Optional SigLIP2/Dasheng (\texttt{media\_enc}) $\to$ UltraBERT varlen FA2 + \texttt{PackedTappedSpans} $\to$ \texttt{HybridSetAttentionHead} / batched \texttt{SpatialBoxHead} / \texttt{SpanBilinearHead} (\texttt{infer})
+}}
+\caption{End-to-end \texttt{herb-serve} pipeline and \texttt{Server-Timing} stage boundaries (\texttt{parse}, \texttt{decode}, \texttt{media\_pre}, \texttt{media\_enc}, \texttt{queue}, \texttt{infer}, \texttt{total}).}
+\label{fig:arch-stages}
+\end{figure}
+
+\subsection{Ingress, Payload Inflation, and Rendering}
+Incoming requests on \texttt{POST /v1/systemone} pass through \texttt{QuickAckStream} (\S\ref{sec:transport}) and \texttt{zstd\_decompress\_middleware} (\texttt{api.rs}, \texttt{assets.rs}), which inflates \texttt{Content-Encoding: zstd} bodies using \texttt{ruzstd} under a strict \texttt{MAX\_BODY\_BYTES} $= 50\text{ MiB}$ zip-bomb ceiling (\texttt{inflate\_zstd\_limited}), returning HTTP~413 on overflow and HTTP~400 on malformed frames. Both \texttt{application/json} and \texttt{multipart/form-data} (including \texttt{zstd}-compressed multipart payloads) are supported.
+
+Text rendering (\texttt{render.rs}) serializes the structured \texttt{state}, question prompt, and candidate options using \texttt{encode\_fast} (skipping unused offset/type-ID allocations) and offloads \texttt{encode\_state} payloads $\ge 16\text{ KB}$ to \texttt{tokio::task::spawn\_blocking} so large-context tokenization never stalls the async reactor.
+
+\subsection{Single-Worker GPU Execution Model}
+Because Candle binds a single default CUDA stream per host thread, \texttt{batcher.rs} dedicates a single synchronous GPU worker thread fed by an unbounded \texttt{tokio::sync::mpsc} channel. All questions within a single \texttt{/v1/systemone} request are submitted atomically via \texttt{WorkerMsg::ScoreMany(Vec<BatchItem>)}, preventing intra-request interleaving and enabling cross-request coalescing under $C \ge 2$ concurrency.
+
+The model stack (\texttt{model/mod.rs}) supports two families:
+\begin{itemize}
+  \item \textbf{\texttt{herb-150m} (Text-Only):} UltraBERT backbone with \texttt{PackedTappedSpans} multi-layer taps and \texttt{HybridSetAttentionHead} (\texttt{noul}, \texttt{choice}, \texttt{score}), plus optional gated \texttt{TaskLoRALinear} + \texttt{SpanBilinearHead} (\texttt{span}).
+  \item \textbf{\texttt{herb-omni} (Multimodal + Grounding):} UltraBERT backbone paired with SigLIP2~\cite{zhai2023siglip} vision encoder, Dasheng audio encoder, \texttt{VisionCrossAttnBridge}, and \texttt{SpatialBoxHead} (\texttt{box}).
+\end{itemize}
+Every model loads through \texttt{model/quant.rs}, which dispatches unquantized BF16/FP16/FP32 checkpoints to zero-copy \texttt{mmap} and quantized \texttt{F8\_E4M3}/\texttt{I8} checkpoints to our lazy \texttt{SharedQuantBackend}.

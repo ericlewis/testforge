@@ -1,0 +1,54 @@
+\section{Kernels, Negative Ablations, and Quantization}
+\label{sec:kernels}
+
+\subsection{\texttt{PackedTappedSpans} and Vectorized Set-Attention}
+UltraBERT extracts intermediate hidden states from tapped transformer layers at only the question token (\texttt{q}) and option span (\texttt{o}) positions. Previously, caching all 12 full $[T, H]$ layer tensors across a $32\text{k}$-token batch consumed $\sim 768$--$832\text{ MiB}$ of peak VRAM and ran final \texttt{rms\_norm} over all $T$ tokens.
+
+In Wave~1/Wave~2 (\texttt{02bdc60}, \texttt{83f5ec7}, \texttt{ultrabert.rs}), \texttt{PackedTappedSpans} gathers only the needed $[\text{total\_qo\_tokens}, H]$ slices immediately at each tapped layer, discards the full $[T, H]$ tensor, and applies final \texttt{rms\_norm} solely to $[\text{total\_qo\_tokens}, D]$. Combined with vectorized \texttt{HybridSetAttentionHead::mix\_packed} and \texttt{pool\_packed\_batch} (\texttt{head.rs}), this reduces CUDA kernel launches on a $10\text{q}$ batch from $\sim 920$ to $\sim 58$ while preserving numerical parity (\texttt{max\_abs\_diff} $= 4.38\times 10^{-8}$ on GB10).
+
+To guard against imbalanced option lengths within a question (e.g., one $200$-token option alongside three $3$-token options), \texttt{head.rs} buckets/pads only within the skewed option group; on \texttt{skewed\_options\_200\_3}, Wave~2 achieves $5.84\text{ms}$ e2e on GB10 (\texttt{gpu\_infer} $= 5.41\text{ms}$) and $4.56\text{ms}$ \texttt{gpu\_infer} on live L4.
+
+\subsection{Honest Negative Ablation: Fused Projections}
+We benchmarked load-time weight fusion of \texttt{qkv\_proj} and \texttt{gate\_up\_proj} on GB10 in an effort to reduce GEMM launch count. Contrary to intuition, $4\text{k}$-context latency \emph{regressed by $+20.7\%$} ($40.35\text{ms} \to 48.70\text{ms}$) because Candle's \texttt{.narrow()} slices produce non-contiguous views, forcing explicit \texttt{.contiguous()} device copies and strided \texttt{silu}/\texttt{mul} fallbacks. We \textbf{reverted} projection fusion and retained separate contiguous weights.
+
+\subsection{External Rust Review: Keep vs.\ Skip Verdict}
+We evaluated a broad set of systems micro-optimizations against our GPU-bound profile (Table~\ref{tab:rust-review}). Keeping zero-clone batcher unzip, \texttt{encode\_fast}, $\ge 16\text{ KB}$ \texttt{spawn\_blocking}, and \texttt{lto = "thin", codegen-units = 1} ($45\text{s}$ incremental GB10 rebuilds) improved tail stability without complicating builds, whereas \texttt{panic = "abort"}, \texttt{lto = "fat"}, and \texttt{mimalloc} were rejected due to availability/CI cost or zero GPU gain.
+
+\begin{table}[t]
+\centering
+\small
+\caption{External Rust systems review Keep vs.\ Skip verdict (\texttt{83f5ec7}).}
+\label{tab:rust-review}
+\begin{tabular}{@{}lp{0.58\columnwidth}@{}}
+\toprule
+Decision & Item \& Empirical Rationale \\
+\midrule
+\textbf{KEEP} & \texttt{encode\_fast} (\texttt{render.rs}), zero-clone \texttt{batcher.rs} unzip, $\ge 16\text{ KB}$ \texttt{spawn\_blocking}, per-layer tap gather, skewed-option guard, \texttt{queue;dur=} split, \texttt{lto="thin", cgu=1}. \\
+\textbf{SKIP} & \texttt{panic="abort"} (risks whole-server crash on worker panic), \texttt{lto="fat"} (high CI cost, zero GPU gain), \texttt{mimalloc} (new dep, GPU-bound), blind \texttt{MAX\_BATCH\_TOKENS>32768} (T4 OOM risk), text/media worker split (single CUDA stream/thread; \texttt{MediaContextCache} already cuts hit \texttt{media\_enc} to $0.00\text{ms}$). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Universal Lazy \texttt{SimpleBackend} FP8/INT8 (\texttt{model/quant.rs})}
+\texttt{model/quant.rs} scans safetensors headers in $<0.2\text{ms}$ (\texttt{has\_quantized\_tensors}). Unquantized checkpoints use zero-copy \texttt{mmap}; quantized checkpoints (\texttt{F8\_E4M3} or \texttt{I8} weights with per-channel FP32 \texttt{*\_scale} vectors) use \texttt{SharedQuantBackend} implementing Candle's \texttt{SimpleBackend}. An OCP E4M3FN $256$-entry LUT (\texttt{fp8\_e4m3fn\_lut}) dequantizes each tensor lazily once into the target compute dtype/device, shared across both \texttt{vb} (backbone) and \texttt{vb\_f32} (heads/bridges).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Native FP8/INT8 quantization vs.\ BF16 on GB10 (\texttt{quant\_and\_cache\_receipt.json}, \texttt{wave2\_omni\_and\_o2\_receipt.json}).}
+\label{tab:quant}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Model & Dtype & Size (MB) & Ready (ms) & \texttt{infer} (ms) & $|\Delta|$ vs.\ BF16 \\
+\midrule
+\texttt{herb-150m} & BF16 & 302.1 & 955.2 & 5.11 & baseline \\
+\texttt{herb-150m} & FP8  & \textbf{189.4} (-37.3\%) & 1,106.8 & \textbf{5.08} & $\le 0.0014$ \\
+\texttt{herb-150m} & INT8 & \textbf{189.4} (-37.3\%) & 1,105.2 & 5.54 & $\le 0.0010$ \\
+\midrule
+\texttt{herb-omni} & BF16 & 687.3 & 9,225.1 & 12.46 & baseline \\
+\texttt{herb-omni} & FP8  & \textbf{556.8} (-19.0\%) & \textbf{2,530.3} (\textbf{3.6$\times$}) & 12.55 & $\le 0.0036$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As Table~\ref{tab:quant} shows, \texttt{herb-150m} FP8 shrinks by $-37.3\%$ with $5.08\text{ms}$ \texttt{infer} (vs.\ $5.11\text{ms}$ BF16) and $|\Delta|\le 0.0014$ (\texttt{method=ach} $0.9894$ vs.\ $0.9880$). On \texttt{herb-omni}, FP8 shrinks weights from $687.3\text{ MB}$ to $556.8\text{ MB}$ and accelerates cold \texttt{/health} readiness by \textbf{$3.6\times$} ($9.23\text{s} \to 2.53\text{s}$ on NFS) with $|\Delta|\le 0.0036$.

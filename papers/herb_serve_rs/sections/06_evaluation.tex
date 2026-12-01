@@ -1,0 +1,73 @@
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Wave~1 GB10 Head-to-Head Suite}
+Table~\ref{tab:gb10-wave1} compares Wave~1 (\texttt{02bdc60}, \texttt{gb10\_wave1\_v2.json}) against the pre-Wave-1 baseline (\texttt{9a59c4e}, \texttt{gb10\_base.json}) on NVIDIA GB10 (\texttt{herb-150m v1.1.4} BF16, \texttt{--features cuda,flash-attn}, $30$ requests, $5$ warmup). All $13/13$ cases improve with zero regressions, led by \texttt{short\_3q\_mixed} ($1.32\times$) and \texttt{burst\_c16} ($1.59\times$ p50, $+48\%$ QPS: $400.4 \to 593.5$).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Wave~1 GB10 head-to-head (\texttt{gb10\_base.json} vs.\ \texttt{gb10\_wave1\_v2.json}).}
+\label{tab:gb10-wave1}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Case & Base p50 & Wave~1 p50 & Speedup & QPS (Base $\to$ W1) \\
+\midrule
+\texttt{short\_1q\_noul}     & 6.12 ms  & \textbf{5.04 ms}  & 1.22$\times$ & 162.3 $\to$ \textbf{197.1} \\
+\texttt{short\_3q\_mixed}    & 7.37 ms  & \textbf{5.58 ms}  & 1.32$\times$ & 135.1 $\to$ \textbf{177.5} \\
+\texttt{multi\_q\_10q\_short} & 34.26 ms & \textbf{29.16 ms} & 1.18$\times$ & 29.1 $\to$ \textbf{33.9} \\
+\texttt{multi\_q\_10q\_med}   & 259.73 ms & \textbf{256.06 ms} & 1.01$\times$ & 3.8 $\to$ \textbf{3.9} \\
+\texttt{long\_ctx\_1q\_1500}  & 16.54 ms & \textbf{15.26 ms} & 1.08$\times$ & 60.0 $\to$ \textbf{64.2} \\
+\texttt{long\_ctx\_1q\_4000}  & 40.35 ms & \textbf{39.43 ms} & 1.02$\times$ & 24.7 $\to$ \textbf{25.3} \\
+\texttt{orders\_ab} (\texttt{o1}/\texttt{o2}) & 5.75 ms & \textbf{5.05 ms} & 1.14$\times$ & 171.9 $\to$ \textbf{196.7} \\
+\texttt{burst\_c4}           & 11.13 ms & \textbf{8.71 ms}  & 1.28$\times$ & 335.4 $\to$ \textbf{425.3} \\
+\texttt{burst\_c8}           & 23.69 ms & \textbf{17.50 ms} & 1.35$\times$ & 326.5 $\to$ \textbf{425.8} \\
+\texttt{burst\_c16}          & 37.65 ms & \textbf{23.68 ms} & \textbf{1.59$\times$} & 400.4 $\to$ \textbf{593.5} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Live Production Progression (\texttt{https://herb.ericlewis.ai/v1/systemone})}
+Table~\ref{tab:live-prog} tracks end-to-end live NVIDIA L4 performance (\texttt{Cache-Control: no-store}) from pre-Wave-1 through Wave~3b (\texttt{omni\_live.json} $\to$ \texttt{omni\_live\_post\_wave1.json} $\to$ \texttt{omni\_fp8\_live\_post\_wave2.json} $\to$ \texttt{omni\_fp8\_live\_post\_wave3.json}). On \texttt{herb-omni}, \texttt{short\_1q\_noul} e2e p50 drops by \textbf{$-70.2\%$ ($3.36\times$)}: $127.18 \to 37.83\text{ms}$, and \texttt{short\_3q\_mixed} drops by \textbf{$-77.7\%$ ($4.47\times$)}: $109.48 \to 24.47\text{ms}$ (QPS $8.61 \to 34.06$). On \texttt{herb-150m} (\texttt{herb150m\_live\_post\_wave2.json}), pure GPU inference reaches \textbf{$3.58\text{ms}$} \texttt{gpu\_infer} ($3.65\text{ms}$ \texttt{infer}, $3.99\text{ms}$ server \texttt{total}) on \texttt{short\_1q\_noul} and $3.89\text{ms}$ \texttt{gpu\_infer} on \texttt{short\_3q\_mixed}.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Live NVIDIA L4 progression on \texttt{herb-omni} (\texttt{no-store}).}
+\label{tab:live-prog}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Case & Stage & E2E p50 & \texttt{parse} p50 & \texttt{infer} p50 & QPS \\
+\midrule
+\texttt{short\_1q\_noul}  & Pre-W1  & 127.18 ms & 22.05 ms & 4.29 ms & 7.54 \\
+                          & Wave~1  & 50.05 ms  & 0.02 ms  & 3.73 ms & 16.92 \\
+                          & Wave~2  & 38.76 ms  & 0.02 ms  & 4.29 ms & 27.65 \\
+                          & Wave~3b & \textbf{37.83 ms} & \textbf{0.07 ms} & \textbf{3.85 ms} & \textbf{27.02} \\
+\midrule
+\texttt{short\_3q\_mixed} & Pre-W1  & 109.48 ms & 45.19 ms & 5.04 ms & 8.61 \\
+                          & Wave~1  & 43.49 ms  & 0.71 ms  & 4.01 ms & 20.00 \\
+                          & Wave~2  & 27.65 ms  & 0.25 ms  & 4.42 ms & 32.85 \\
+                          & Wave~3b & \textbf{24.47 ms} & \textbf{0.01 ms} & \textbf{3.98 ms} & \textbf{34.06} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Omni v3 $<25\text{ms}$ L4 Token-Budget Matrix}
+To guide Omni~v3 early-fusion training, Table~\ref{tab:omni-budget} measures live NVIDIA L4 \texttt{infer p50} across context budgets (\texttt{omni\_v3\_l4\_token\_budget\_20261201.json}). Packing $6$ questions over a shared prefix state ($T + \sim 225$ tokens) instead of $6\times T$ naive tokens delivers \textbf{$3.9$--$4.6\times$} speedups at $T \ge 512$, keeping $4$-image $6$-question requests well under the $25\text{ms}$ GPU budget ($64$ tokens/img $\to \sim 11.1\text{ms}$; $128$--$144$ tokens/img $\to \sim 13.9$--$16\text{ms}$).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Live L4 token-budget matrix (\texttt{omni\_v3\_l4\_token\_budget\_20261201.json}).}
+\label{tab:omni-budget}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Context Budget & $1\text{q}$ (ms) & $6\text{q}$ Naive & $6\text{q}$ Packed & Speedup \\
+\midrule
+$\sim 311$ tok ($256$ budget)  & 5.29  & 15.65 ms & \textbf{6.26 ms}  & 2.5$\times$ \\
+$\sim 626$ tok ($512$ budget)  & 7.25  & 29.42 ms & \textbf{7.48 ms}  & \textbf{3.9$\times$} \\
+$\sim 956$ tok ($768$ budget)  & 8.36  & 43.23 ms & \textbf{10.34 ms} & \textbf{4.2$\times$} \\
+$\sim 1271$ tok ($1024$ budget) & 11.64 & 59.42 ms & \textbf{13.04 ms} & \textbf{4.6$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
