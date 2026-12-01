@@ -76,7 +76,7 @@ Replace TypeSafe's isometric hot-pink cube (`mark.jpg`) and `demo01`'s `T` favic
 
 ### 3.3 Semantic Primitive Palette (Universal Across All Products)
 
-Every Herb UI uses identical visual coding for the four System One primitives so users build instant muscle memory from `herb.ericlewis.ai` to `drive.ericlewis.ai` to Workbench:
+Every Herb UI uses identical visual coding for the five System One primitives so users build instant muscle memory from `herb.ericlewis.ai` to `drive.ericlewis.ai` to Workbench:
 
 | Primitive | Light Foreground / Surface | Dark Foreground / Surface | Visual Representation |
 |---|---|---|---|
@@ -84,6 +84,20 @@ Every Herb UI uses identical visual coding for the four System One primitives so
 | `CHOICE` | `#2F5C91` / `#E8F0FA` | `#6EB4FF` / `rgba(110, 180, 255, 0.14)` | Ranked horizontal probability bars (winner highlighted) |
 | `SCORE` | `#A86318` / `#FBF0E2` | `#FFB347` / `rgba(255, 179, 71, 0.14)` | Segmented level gauge + normalized score readout |
 | `BOX` | `#C44520` / `#FCECE6` | `#FF7A52` / `rgba(255, 122, 82, 0.16)` | Corner-reticle bounding overlay + non-stretched label pill + hover spotlight |
+| `SPAN` | `#6A3FA0` / `#F3ECFA` | `#C79BFF` / `rgba(199, 155, 255, 0.16)` | Inline highlight tint + 2px underline rail + superscript entity/confidence chip |
+
+### 3.4 `SPAN` Sub-Kind Visual Semantics (`NER` · `PII` · `EVIDENCE` · `HALLUCINATION`)
+
+When rendering inline token/character spans inside prose, tickets, or retrieved context (`"type": "span"`), use these four harmonious botanical sub-registers so users distinguish grounded facts, entities, sensitive PII, and unsupported claims at a single glance:
+
+| `SPAN` Sub-Kind | Light Text / Tint / Rail | Dark Text / Tint / Rail | Inline Treatment & Interaction |
+|---|---|---|---|
+| `NER` (Entity) | `#28548A` / `#E8F1FB` / `#3B669C` | `#7EC0FF` / `rgba(110, 180, 255, 0.15)` / `#5AC8FA` | Soft cobalt wash + solid `2px` underline rail + compact `[ORG 94%]` pill |
+| `PII` (Sensitive) | `#9A3412` / `#FCECE4` / `#D4522A` | `#FF8C66` / `rgba(242, 106, 65, 0.18)` / `#F26A41` | Terracotta tint + dashed `2px` warning rail + optional **1-click Redact blur** (`filter: blur(4px)`) toggle |
+| `EVIDENCE` (Grounded) | `#1A5C48` / `#E4F2EC` / `#2A7B5F` | `#4CE0A0` / `rgba(60, 208, 140, 0.15)` / `#3CD08C` | Botanical forest wash + solid `2px` emerald rail + citation anchor link |
+| `HALLUCINATION` (Unsupported) | `#A12630` / `#FCE8EA` / `#C83A44` | `#FF7B84` / `rgba(255, 92, 82, 0.18)` / `#FF5C52` | Crimson tint + wavy `text-decoration: underline wavy` rail + conflict confidence chip |
+
+- **Accessibility & Stacking Rules:** Never rely on color alone — every inline `SPAN` carries a short uppercase micro-tag (`NER`, `PII`, `EVID`, `UNSUP`) or `aria-label` with calibrated probability (`tabular-nums`). Nested/overlapping spans increment vertical bottom-padding by `3px` per layer so underline rails never collide. Hovering any inline span spotlights its corresponding card in the sidebar (matching `BOX` bidirectional hover-sync).
 
 ---
 
