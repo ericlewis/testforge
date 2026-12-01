@@ -57,6 +57,12 @@ Source: `docs/HERB_PROVENANCE.md` & `docs/HERB_PERF_REPORT.md`.
 - **BF16 Reference (`ericlewis/herb-omni` `v2.1.1`):** DI `o1` **42.29**, True AV **80.53%**, VL `@256` **55.85%** (4,270-row zero-shortcut panel), Box **65.07%** RefCOCO / **93.08%** Synth.
 - **FP8 Weight Parity:** `556.8 MiB` (`ready = 2.53s` vs `9.23s` BF16), `|Δ| <= 0.0036` across quantized prefixes, `0.84 GiB` peak VRAM.
 - **Pre-Decode `MediaContextCache` (`omni_fp8`):** MISS `total = 39.23ms` → HIT **`total = 9.61ms` (`4.08×` faster end-to-end)** with `media_pre = 0.00ms` and `media_enc = 0.00ms`.
+- **Live Production L4 Wave 6a+6b (`rust-sha-cc2b598`, `n=15`, `640×480` PNG, `no-store`):**
+  - Source: `~/bucket/perf/live_wave6_box_20261201/live_l4_omni_fp8_wave6_cc2b598.json` (`usage: {"input_tokens": N}`, zero decode tokens).
+  - **`box_1q_warm`:** **`5.98ms`** p50 / `6.45ms` p95 (`total 7.11ms`, **`3.64×`** faster than Wave 3b `21.79ms`).
+  - **`box_4q_warm` (4 simultaneous boxes):** **`11.97ms`** p50 / `12.15ms` p95 (`total 13.15ms`, **`7.02×`** vs Wave 2 `84.03ms`, `+1.99ms`/box).
+  - **`img_qa_1q_warm` (`noul`):** **`7.22ms`** p50 / `7.89ms` p95 (`total 8.73ms`).
+  - **`box_1q_cold_miss`:** `media_pre 3.24ms`, `media_enc 2.41ms`, `infer 8.12ms`, **`total 15.11ms`** p50 / `15.21ms` p95.
 
 ---
 

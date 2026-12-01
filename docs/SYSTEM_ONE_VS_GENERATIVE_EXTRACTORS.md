@@ -2,7 +2,7 @@
 
 > **Audience:** ML engineers, agent-platform architects, and infrastructure teams choosing between a **System One decision/extraction encoder** (`Herb-150M` / `Herb-Omni`) and **9B–27B autoregressive constrained-decoding extractors** (e.g., `Cloudflare/clairic-flash` 9B, Qwen/Gemma/Llama structured-JSON extractors).  
 > **Wire Contract:** `POST https://herb.ericlewis.ai/v1/systemone` ([openapi_systemone.yaml](openapi_systemone.yaml)) — `usage: {"input_tokens": N}` (**zero `output_tokens`**).  
-> **Receipts:** [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md), [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md), [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md), `~/bucket/perf/live_adapters_20261201/live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15`, live Wave 5), `~/bucket/perf/wave5_sub5ms_span_20261201/blossom_wave5_sub5ms_span_and_router_receipt.json`, and `~/bucket/eval_harness/clairic_flash_foil_20261201.json` *(full `clairic_flash_foil_v1` receipt archived; automated card rendering via `scripts/render_clairic_vs_herb_card.py`)*.
+> **Receipts:** [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md), [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md), [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md), `~/bucket/perf/live_adapters_20261201/live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15`, live Wave 5), `~/bucket/perf/live_wave6_box_20261201/live_l4_omni_fp8_wave6_cc2b598.json` (`n=15`, live Wave 6a+6b), `~/bucket/perf/wave5_sub5ms_span_20261201/blossom_wave5_sub5ms_span_and_router_receipt.json`, and `~/bucket/eval_harness/clairic_flash_foil_20261201.json` *(full `clairic_flash_foil_v1` receipt archived; automated card rendering via `scripts/render_clairic_vs_herb_card.py`)*.
 
 ---
 
@@ -44,7 +44,7 @@ Measured on the **same NVIDIA GB10 (`blossom`) hardware** plus live NVIDIA L4 pr
 | **Sealed PII (`span/pii`, `n=10`)** | **`3.92 ms`** live L4 (`p95 4.42 ms`, **`1.0000` F1**) | — | `23,218.3 ms` p50 / `24,290.5 ms` p95 (`301.0` out tok, `0.8966` F1) | **`5,923×` faster & `+10.34 pp` F1** |
 | **Sealed NER (`span/ner`, `n=10`)** | **`3.89 ms`** live L4 (`p95 4.35 ms`, `0.8667` F1) | — | `20,666.0 ms` p50 / `20,696.1 ms` p95 (`258.1` out tok, `1.0000` F1) | **`5,313×` faster live L4** |
 | **Sealed Hallucination (`span/hallucination`, `n=8`)** | **`3.79 ms`** live L4 (`p95 4.65 ms`, **`0.7838` F1**) | — | `6,505.5 ms` p50 / `6,718.5 ms` p95 (`85.2` out tok, `0.0800` F1) | **`1,716×` faster & `+70.38 pp` F1** |
-| **Real-World Vision (`n=11` Real-vs-Blank)** | Text-only | **`8.06–12.55 ms`** (`MediaContextCache` HIT/MISS) | `360.5 ms` p50 / `612.7 ms` p95 (`2.9` out tok, **`90.9%` Real / `+54.5 pp` lift**) | **`~30×` faster serving; elite Apache-2.0 teacher** |
+| **Real-World Vision (`n=11` Real-vs-Blank)** | Text-only | **`7.22 ms`** `img_qa` / **`5.98 ms`** `box_1q` warm (`15.11 ms` cold) | `360.5 ms` p50 / `612.7 ms` p95 (`2.9` out tok, **`90.9%` Real / `+54.5 pp` lift**) | **`49.9×` faster serving; elite Apache-2.0 teacher** |
 
 > **Wave 5 Sub-4 ms `span` Live on Production L4 (`herb-sha-5909b25` / `rust-sha-19a35e6`):** `SpanLabelProtoCache` + sparse candidate `SpanBilinearHead` (`~/bucket/perf/live_adapters_20261201/live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json`, `n=15`, `no-store`) delivers **`3.75–3.92 ms` GPU infer p50** (`4.12–4.25 ms` server total) across ALL 5 primitives (`noul`, `choice`, `score`, `router`, `span`) with `0` contract violations and `0.000000` off-adapter diff.
 
@@ -62,7 +62,7 @@ Because `Herb` executes in a single pass with tiny VRAM footprint (`<1 GiB`), a 
 | :--- | :--- | ---: | ---: | :---: |
 | **`Herb-150M` (T4 FP16, `<=4k` ctx)** | NVIDIA T4 (`$0.50/hr`, `$360/mo`) | `~150–400 QPS` | **`~$0.35 – $0.93 / 1M`** | **Yes (`~4.5–6.5 ms` GPU)** |
 | **`Herb-150M` (L4 BF16+FA2, `32k` ctx)** | NVIDIA L4 (`$0.80/hr`, `$576/mo`) | `~197–593 QPS` | **`~$0.37 – $1.13 / 1M`** | **Yes (`3.47–9.2 ms` GPU)** |
-| **`Herb-Omni` FP8 (L4 BF16+FA2)** | NVIDIA L4 (`$0.80/hr`, `$576/mo`) | `~80–125 QPS` (cached media) | **`~$1.78 – $2.78 / 1M`** | **Yes (`8.1–12.6 ms` GPU)** |
+| **`Herb-Omni` FP8 (L4 BF16+FA2)** | NVIDIA L4 (`$0.80/hr`, `$576/mo`) | `~115–165 QPS` (cached media) | **`~$1.35 – $1.93 / 1M`** | **Yes (`5.98–8.12 ms` GPU)** |
 | **9B Generative Extractor (L4/A10G)** | NVIDIA L4/A10G (`$0.80–$1.20/hr`) | `~0.5 – 5 QPS` (30–300 out tok) | **`~$44 – $667 / 1M`** | **No (hundreds–thousands of ms)** |
 | **27B+ Frontier API Extractor** | Hosted token pricing (`$0.50–$3/1M in`, `$2–$15/1M out`) | API rate-limited | **`~$500 – $5,000+ / 1M`** | **No (1–5 s p95)** |
 
@@ -78,7 +78,7 @@ Use **System One (`Herb`)** on the hot path before, during, and after System Two
 | **Real-time PII redaction & NER** before logging or LLM calls | **`Herb-150M` (`type: "span"`, `mode: "pii" \| "ner"`)** | `8.5–10.8 ms`, verbatim Unicode scalar + UTF-16 character offsets (`0` offset hallucination), calibrated `present_prob` abstention. |
 | **Post-LLM hallucination & grounding guard** | **`Herb-150M` (`type: "span"`, `mode: "hallucination" \| "evidence"`)** | Flags exact unsupported substrings against `{source, claim}` in `~9–10 ms` before streaming to the user. |
 | **Structured triage, rubrics & high-frequency control** (`choice`, `noul`, `score`) | **`Herb-150M`** | `42.94` official Decision Index `0.3`, `99.06%` sealed negation accuracy, up to `32K` context. |
-| **Multimodal verification & `[0..1]` visual grounding** | **`Herb-Omni` FP8 (`type: "box"` + `noul`/`choice`/`score`)** | Native `SigLIP2-NaFlex` + `Dasheng-Base`, `0.84 GiB` VRAM, `4.08×` faster cached follow-ups (`MediaContextCache`). |
+| **Multimodal verification & `[0..1]` visual grounding** | **`Herb-Omni` FP8 (`type: "box"` + `noul`/`choice`/`score`)** | Native `SigLIP2-NaFlex` + `Dasheng-Base`, `0.84 GiB` VRAM, **`5.98 ms`** warm `box` (`11.97 ms` `4q`, `7.22 ms` `img_qa`, `15.11 ms` cold miss) via `MediaContextCache`. |
 | **Open-ended synthesis, code generation, multi-step reasoning, creative prose** | **System Two LLM (frontier / 9B–70B+)** | Generative models shine when you *actually need* free-form generated tokens — pair them with Herb as their `<10 ms` router and verifier. |
 
 ---
