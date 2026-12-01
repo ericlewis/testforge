@@ -434,10 +434,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lwf_refs.append((st_d, q_s, opts_d, ref_l))
 
     # =========================================================================
-    # STAGE 0.5: Backbone-Through Symmetric InfoNCE (#412/#429)
+    # STAGE 0.5: Backbone-Through Symmetric InfoNCE (#412/#429) — auto-resumes if omni_v3_stage05.safetensors exists!
     # =========================================================================
     s05_hist: list[dict[str, Any]] = []
-    if int(args.stage05_steps) > 0:
+    s05_ckpt_path = args.out_dir / "omni_v3_stage05.safetensors"
+    if s05_ckpt_path.is_file():
+        s05_loaded = load_file(str(s05_ckpt_path), device="cpu")
+        model.load_state_dict(s05_loaded, strict=False)
+        print(f"[wave25_stage05_infonce] Resumed saved Stage-0.5 checkpoint {s05_ckpt_path} ({len(s05_loaded)} tensors) — jumping straight to Stage 2!", flush=True)
+    elif int(args.stage05_steps) > 0:
         proj_p, _, adapt_p = _collect_trainable_params(include_box=False)
         pg05 = [
             {"params": proj_p, "lr": float(args.stage05_proj_lr), "base_lr": float(args.stage05_proj_lr)},
@@ -490,7 +495,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     # STAGE 2: Joint Decision + Persistent B=16 InfoNCE Anchor + Box + Audio/AV
     # =========================================================================
     buckets = load_wave2_vision_pack(args.vision_pack_dir, max_per_bucket=args.max_per_bucket, seed=args.seed)
-    esc_train, _esc_eval, esc_cats = load_esc50_splits(seed=args.seed)
+    try:
+        esc_train, _esc_eval, esc_cats = load_esc50_splits(seed=args.seed)
+    except Exception as exc:
+        print(f"[wave25-data] WARNING: ESC-50 load skipped ({type(exc).__name__}: {exc}) — continuing with real-world vision + box!", flush=True)
+        esc_train, _esc_eval, esc_cats = [], [], []
     stream_probs = build_wave2_stream_probs(
         buckets,
         include_audio=len(esc_train) > 0,
