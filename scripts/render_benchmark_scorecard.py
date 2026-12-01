@@ -37,6 +37,9 @@ def render_scorecard(bucket_dir: Path) -> str:
     vela_path = bucket_dir / "eval_harness" / "vela3_head_to_head_20261201.json"
     pilot2_path = bucket_dir / "research" / "multi_image_box_pilot_20261201" / "pilot2_report.json"
     di_v114_path = bucket_dir / "decision_index_submissions" / "herb150m_v114" / "scores.json"
+    di_cd_o1_path = bucket_dir / "ablation_20261129" / "herb150m_cross_basin_kd_campaign" / "di03_full_o1_winner" / "scored" / "scores.json"
+    di_cd_o4_path = bucket_dir / "ablation_20261129" / "herb150m_cross_basin_kd_campaign" / "di03_full_o4_winner" / "scored" / "scores.json"
+    di_wise_path = bucket_dir / "research" / "omni_v3_wave2_8gpu_campaign" / "di03_full_o1_wise_a50" / "scored" / "scores.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
     router_lora_v2_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v2.json"
     router_lora_v1_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v1.json"
@@ -47,6 +50,9 @@ def render_scorecard(bucket_dir: Path) -> str:
     vela = _load_json(vela_path)
     pilot2 = _load_json(pilot2_path)
     di_v114 = _load_json(di_v114_path)
+    di_cd_o1 = _load_json(di_cd_o1_path)
+    di_cd_o4 = _load_json(di_cd_o4_path)
+    di_wise = _load_json(di_wise_path)
     router = _load_json(router_path)
     router_lora = _load_json(router_lora_path)
     mm_cal = _load_json(mm_cal_path)
@@ -122,12 +128,23 @@ def render_scorecard(bucket_dir: Path) -> str:
     if di_v114:
         sb = di_v114.get("scores") or {}
         lines.append(
-            f"| `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`) | `{di_v114.get('complete')}` | **{di_v114.get('decision_index', sb.get('balanced_skill')):.2f}** | {sb.get('balanced_raw', 0.0):.2f} | {sb.get('breadth_skill', 0.0):.2f} | `{di_v114.get('completed', 0):,}` | `decision_index_submissions/herb150m_v114/scores.json` |"
+            f"| `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`, `o1`) | `{di_v114.get('complete')}` | **{di_v114.get('decision_index', sb.get('balanced_skill')):.2f}** | {sb.get('balanced_raw', 0.0):.2f} | {sb.get('breadth_skill', 0.0):.2f} | `{di_v114.get('completed', 0):,}` | `decision_index_submissions/herb150m_v114/scores.json` |"
         )
     else:
         lines.append(
-            "| `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`) | *running on `bliss`* | *pending* | — | — | — | `decision_index_submissions/herb150m_v114/scores.json` |"
+            "| `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`, `o1`) | *running on `bliss`* | *pending* | — | — | — | `decision_index_submissions/herb150m_v114/scores.json` |"
         )
+
+    for label, rec, rel_path in (
+        ("`v1.1.5 wise_a50` (`o1`, Cluster C)", di_wise, "omni_v3_wave2_8gpu_campaign/di03_full_o1_wise_a50/scored/scores.json"),
+        ("`Cluster D ba_wisea50_f0_s1000` (`o1`)", di_cd_o1, "herb150m_cross_basin_kd_campaign/di03_full_o1_winner/scored/scores.json"),
+        ("`Cluster D ba_wisea50_f0_s1000` (`o4`)", di_cd_o4, "herb150m_cross_basin_kd_campaign/di03_full_o4_winner/scored/scores.json"),
+    ):
+        if rec:
+            sb = rec.get("scores") or {}
+            lines.append(
+                f"| {label} | `{rec.get('complete')}` | **{rec.get('decision_index', sb.get('balanced_skill')):.2f}** | {sb.get('balanced_raw', 0.0):.2f} | {sb.get('breadth_skill', 0.0):.2f} | `{rec.get('completed', 0):,}` | `{rel_path}` |"
+            )
 
     lines.extend(
         [

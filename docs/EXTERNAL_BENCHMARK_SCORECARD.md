@@ -21,7 +21,10 @@
 
 | Model / Revision | Complete | Public DI 0.3 | Raw | Breadth | Completed Rows | Source Receipt |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`) | *running on `bliss`* | *pending* | — | — | — | `decision_index_submissions/herb150m_v114/scores.json` |
+| `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`, `o1`) | `True` | **42.94** | 57.20 | 38.56 | `140,178` | `decision_index_submissions/herb150m_v114/scores.json` |
+| `v1.1.5 wise_a50` (`o1`, Cluster C) | `True` | **42.75** | 57.05 | 38.52 | `140,178` | `omni_v3_wave2_8gpu_campaign/di03_full_o1_wise_a50/scored/scores.json` |
+| `Cluster D ba_wisea50_f0_s1000` (`o1`) | `True` | **42.50** | 56.81 | 38.22 | `140,178` | `herb150m_cross_basin_kd_campaign/di03_full_o1_winner/scored/scores.json` |
+| `Cluster D ba_wisea50_f0_s1000` (`o4`) | `True` | **42.81** | 57.00 | 38.59 | `140,178` | `herb150m_cross_basin_kd_campaign/di03_full_o4_winner/scored/scores.json` |
 
 ## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)
 
