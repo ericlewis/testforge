@@ -226,8 +226,10 @@ def run_modality(
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--vl-dir", type=Path, required=True)
-    ap.add_argument("--omni-dir", type=Path, required=True)
+    ap.add_argument("--vl-dir", type=str, required=True)
+    ap.add_argument("--vl-rev", type=str, default=None)
+    ap.add_argument("--omni-dir", type=str, required=True)
+    ap.add_argument("--omni-rev", type=str, default=None)
     ap.add_argument("--mm-data-dir", type=Path, required=True)
     ap.add_argument("--omni-data-dir", type=Path, required=True)
     ap.add_argument("--external-patch-dir", type=Path, default=None)
@@ -250,19 +252,18 @@ def main() -> int:
     report["external_patches_found"] = sorted(ext_patches.keys())
 
     # 1. Herb-240M-VL v2.1 (vision)
-    print(f"[mm-cal] loading VL v2.1 from {args.vl_dir} ...", flush=True)
-    vl_cfg = json.loads((args.vl_dir / "config.json").read_text(encoding="utf-8"))
+    print(f"[mm-cal] loading VL v2.1 from {args.vl_dir} (rev={args.vl_rev}) ...", flush=True)
+    vl_kw: dict[str, Any] = {"trust_remote_code": True, "dtype": torch.bfloat16}
+    if args.vl_rev:
+        vl_kw["revision"] = args.vl_rev
+    vl_model = AutoModelForMultipleChoice.from_pretrained(args.vl_dir, **vl_kw).to("cuda:0").eval()
+    vl_dc = getattr(vl_model.config, "decision_config", None) or {}
     vl_inh = LogCardinalityTemperatureCalibrator(
-        vl_cfg.get("decision_config", {}).get("cal_a", [0, 0, 0]),
-        vl_cfg.get("decision_config", {}).get("cal_b", [0, 0, 0]),
-    )
-    vl_model = (
-        AutoModelForMultipleChoice.from_pretrained(str(args.vl_dir), trust_remote_code=True, dtype=torch.bfloat16)
-        .to("cuda:0")
-        .eval()
+        vl_dc.get("cal_a", [0, 0, 0]),
+        vl_dc.get("cal_b", [0, 0, 0]),
     )
     report["models"]["herb_240m_vl_v21"] = {
-        "model_dir": str(args.vl_dir),
+        "model_ref": f"{args.vl_dir}@{args.vl_rev}" if args.vl_rev else args.vl_dir,
         "vision": run_modality(
             vl_model,
             "vision",
@@ -277,18 +278,17 @@ def main() -> int:
     print("[mm-cal] VL v2.1 done:", report["models"]["herb_240m_vl_v21"]["vision"]["cal_a"], flush=True)
 
     # 2. Herb-Omni v2.1 (vision + audio + joint omni AV)
-    print(f"[mm-cal] loading Omni v2.1 from {args.omni_dir} ...", flush=True)
-    om_cfg = json.loads((args.omni_dir / "config.json").read_text(encoding="utf-8"))
+    print(f"[mm-cal] loading Omni v2.1 from {args.omni_dir} (rev={args.omni_rev}) ...", flush=True)
+    om_kw: dict[str, Any] = {"trust_remote_code": True, "dtype": torch.bfloat16}
+    if args.omni_rev:
+        om_kw["revision"] = args.omni_rev
+    om_model = AutoModelForMultipleChoice.from_pretrained(args.omni_dir, **om_kw).to("cuda:0").eval()
+    om_dc = getattr(om_model.config, "decision_config", None) or {}
     om_inh = LogCardinalityTemperatureCalibrator(
-        om_cfg.get("decision_config", {}).get("cal_a", [0, 0, 0]),
-        om_cfg.get("decision_config", {}).get("cal_b", [0, 0, 0]),
+        om_dc.get("cal_a", [0, 0, 0]),
+        om_dc.get("cal_b", [0, 0, 0]),
     )
-    om_model = (
-        AutoModelForMultipleChoice.from_pretrained(str(args.omni_dir), trust_remote_code=True, dtype=torch.bfloat16)
-        .to("cuda:0")
-        .eval()
-    )
-    omni_res: dict[str, Any] = {"model_dir": str(args.omni_dir)}
+    omni_res: dict[str, Any] = {"model_ref": f"{args.omni_dir}@{args.omni_rev}" if args.omni_rev else args.omni_dir}
     omni_res["vision"] = run_modality(
         om_model,
         "vision",
