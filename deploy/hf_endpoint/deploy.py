@@ -30,6 +30,11 @@ from huggingface_hub.errors import HfHubHTTPError
 
 HERE = Path(__file__).resolve().parent
 
+DEFAULT_MIN_REPLICA = 0
+DEFAULT_MAX_REPLICA = 5
+DEFAULT_SCALE_TO_ZERO_TIMEOUT = 15
+PLAYGROUND_PROTECTED_ENDPOINTS = frozenset({"herb-150m-rs"})
+
 
 def upload_handler_files(api: HfApi, repo_id: str) -> tuple[str | None, str]:
     """Uploads `handler.py`, `server.py`, and `requirements.txt` to the Hub repo in one commit."""
@@ -66,7 +71,7 @@ def fetch_endpoint_logs(namespace: str, name: str, token: str | None) -> str:
 def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
     env_vars: dict[str, str] = {}
     runtime = getattr(args, "runtime", "python")
-    if runtime == "rust":
+    if runtime in ("rust", "playground"):
         env_vars["HF_MODEL_DIR"] = "/repository"
         env_vars["HERB_DEVICE"] = "cuda"
         env_vars["HERB_DTYPE"] = "auto"
@@ -82,6 +87,49 @@ def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
     return env_vars
 
 
+def validate_deploy_safety(args: argparse.Namespace) -> None:
+    """Prevent accidental UI wipes (e.g., deploying bare herb-serve onto herb-150m-rs)."""
+    if getattr(args, "allow_unsafe_overwrite", False):
+        return
+    runtime = getattr(args, "runtime", "python")
+    image_url = str(getattr(args, "image_url", "") or "")
+    name = str(getattr(args, "name", "") or "")
+    if name in PLAYGROUND_PROTECTED_ENDPOINTS:
+        if runtime != "playground" or "typesafe-playground" not in image_url:
+            raise ValueError(
+                f"Refusing to deploy non-playground config (runtime={runtime!r}, image_url={image_url!r}) "
+                f"to protected endpoint {name!r}, which serves both /v1/systemone and the live Playground UI. "
+                "Use --runtime playground with ghcr.io/ericlewis/typesafe-playground:herb-sha-<sha> "
+                "(or pass --allow-unsafe-overwrite to override)."
+            )
+    if runtime == "playground" and "typesafe-playground" not in image_url:
+        raise ValueError(
+            f"Runtime 'playground' requires a typesafe-playground image, got {image_url!r} "
+            "(pass --allow-unsafe-overwrite to override)."
+        )
+
+
+def _resolve_scaling(args: argparse.Namespace, existing_raw: dict[str, Any] | None = None) -> tuple[int, int, int]:
+    """Resolve scaling parameters, preserving existing live values on update when flags are omitted."""
+    existing_scaling = (existing_raw or {}).get("compute", {}).get("scaling", {}) if existing_raw else {}
+    min_r = (
+        args.min_replica
+        if args.min_replica is not None
+        else int(existing_scaling.get("minReplica", DEFAULT_MIN_REPLICA))
+    )
+    max_r = (
+        args.max_replica
+        if args.max_replica is not None
+        else int(existing_scaling.get("maxReplica", DEFAULT_MAX_REPLICA))
+    )
+    s2z = (
+        args.scale_to_zero_timeout
+        if args.scale_to_zero_timeout is not None
+        else int(existing_scaling.get("scaleToZeroTimeout", DEFAULT_SCALE_TO_ZERO_TIMEOUT))
+    )
+    return min_r, max_r, s2z
+
+
 def _custom_container_spec(args: argparse.Namespace) -> tuple[dict[str, Any], list[str], list[str]]:
     custom_image: dict[str, Any] = {
         "url": args.image_url,
@@ -95,7 +143,11 @@ def _custom_container_spec(args: argparse.Namespace) -> tuple[dict[str, Any], li
         custom_image["credentials"] = creds
 
     runtime = getattr(args, "runtime", "python")
-    if runtime == "rust":
+    if runtime == "playground":
+        # Preserve typesafe-playground's native entrypoint (nginx :8000 -> Next.js :3042 + herb-serve-bin :8001).
+        container_command: list[str] = []
+        container_args: list[str] = []
+    elif runtime == "rust":
         container_command = ["/usr/local/bin/herb-serve"]
         container_args = ["--host", "0.0.0.0", "--port", str(int(args.port))]
     elif args.prebuilt:
@@ -110,18 +162,57 @@ def _custom_container_spec(args: argparse.Namespace) -> tuple[dict[str, Any], li
     return custom_image, container_command, container_args
 
 
+def build_deploy_plan(
+    args: argparse.Namespace,
+    *,
+    revision: str | None = None,
+    existing_raw: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-serializable deploy plan (with secrets redacted) for --dry-run inspection."""
+    validate_deploy_safety(args)
+    custom_image, container_command, container_args = _custom_container_spec(args)
+    redacted_image = dict(custom_image)
+    if "credentials" in redacted_image:
+        creds = dict(redacted_image["credentials"])
+        if "password" in creds:
+            creds["password"] = "<redacted>"
+        redacted_image["credentials"] = creds
+    env_vars = _parse_env_vars(args)
+    min_r, max_r, s2z = _resolve_scaling(args, existing_raw)
+    return {
+        "dry_run": bool(getattr(args, "dry_run", False)),
+        "namespace": args.namespace,
+        "name": args.name,
+        "repository": args.repo,
+        "revision": revision or "main",
+        "runtime": args.runtime,
+        "custom_image": redacted_image,
+        "container_command": container_command,
+        "container_args": container_args,
+        "env": env_vars,
+        "scaling": {
+            "min_replica": min_r,
+            "max_replica": max_r,
+            "scale_to_zero_timeout": s2z,
+        },
+    }
+
+
 def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | None = None) -> Any:
     """Updates an existing endpoint (via `api.update_inference_endpoint` so `env` is sent) or creates a new one."""
+    validate_deploy_safety(args)
     custom_image, container_command, container_args = _custom_container_spec(args)
     env_vars = _parse_env_vars(args)
     target_rev = revision or "main"
 
     try:
         ep = get_inference_endpoint(name=args.name, namespace=args.namespace)
+        min_r, max_r, s2z = _resolve_scaling(args, getattr(ep, "raw", None))
         print(f"Found existing endpoint {args.namespace}/{args.name} (status={ep.status}, url={ep.url})")
         print(
-            f"Updating endpoint to custom_image={args.image_url} prebuilt={args.prebuilt} "
-            f"port={args.port} health_route={args.health_route} revision={target_rev} env={env_vars}..."
+            f"Updating endpoint to custom_image={args.image_url} runtime={args.runtime} prebuilt={args.prebuilt} "
+            f"port={args.port} health_route={args.health_route} revision={target_rev} "
+            f"replicas={min_r}..{max_r} scale_to_zero={s2z}m env={env_vars}..."
         )
         update_custom_image = {("healthRoute" if k == "health_route" else k): v for k, v in custom_image.items()}
         try:
@@ -134,9 +225,9 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
                 task="custom",
                 custom_image=update_custom_image,
                 env=env_vars,
-                min_replica=args.min_replica,
-                max_replica=args.max_replica,
-                scale_to_zero_timeout=args.scale_to_zero_timeout,
+                min_replica=min_r,
+                max_replica=max_r,
+                scale_to_zero_timeout=s2z,
             )
         except HfHubHTTPError as exc:
             if exc.response is not None and exc.response.status_code in (400, 422):
@@ -150,9 +241,9 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
                     task="custom",
                     custom_image=update_custom_image,
                     env=env_vars,
-                    min_replica=args.min_replica,
-                    max_replica=args.max_replica,
-                    scale_to_zero_timeout=args.scale_to_zero_timeout,
+                    min_replica=min_r,
+                    max_replica=max_r,
+                    scale_to_zero_timeout=s2z,
                 )
             else:
                 raise
@@ -164,11 +255,12 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
         if exc.response is None or exc.response.status_code != 404:
             raise
 
+    min_r, max_r, s2z = _resolve_scaling(args, None)
     print(
         f"Creating endpoint {args.namespace}/{args.name} for {args.repo} ({target_rev}) on "
         f"{args.vendor}/{args.region} {args.instance_type} ({args.instance_size}), "
-        f"image={args.image_url}, prebuilt={args.prebuilt}, env={env_vars}, "
-        f"replicas={args.min_replica}..{args.max_replica}, scale_to_zero={args.scale_to_zero_timeout}m, "
+        f"image={args.image_url}, runtime={args.runtime}, prebuilt={args.prebuilt}, env={env_vars}, "
+        f"replicas={min_r}..{max_r}, scale_to_zero={s2z}m, "
         f"type={args.endpoint_type}..."
     )
     create_kwargs: dict[str, Any] = dict(
@@ -181,9 +273,9 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
         instance_type=args.instance_type,
         region=args.region,
         vendor=args.vendor,
-        min_replica=args.min_replica,
-        max_replica=args.max_replica,
-        scale_to_zero_timeout=args.scale_to_zero_timeout,
+        min_replica=min_r,
+        max_replica=max_r,
+        scale_to_zero_timeout=s2z,
         task="custom",
         custom_image=custom_image,
         env=env_vars,
@@ -365,8 +457,13 @@ def _post_multipart(
         raise RuntimeError(f"HTTP {err.code} after {elapsed_ms:.1f}ms: {detail}") from err
 
 
-def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list[dict[str, Any]]:
-    """Runs unauthenticated public /health, 6 POST checks, and a 5-call warm latency loop."""
+def run_smoke_tests(
+    endpoint_url: str,
+    *,
+    health_route: str = "/health",
+    runtime: str = "python",
+) -> list[dict[str, Any]]:
+    """Runs unauthenticated public /health, optional playground /api/health, POST checks, and a 5-call warm latency loop."""
     if not endpoint_url:
         raise ValueError("Endpoint URL is empty.")
 
@@ -375,6 +472,11 @@ def run_smoke_tests(endpoint_url: str, *, health_route: str = "/health") -> list
     h_status, h_body, h_ms = _get_json(health_url)
     assert h_status == 200 and h_body.get("status") == "ok", f"health check failed: {h_status} {h_body}"
     print(f"[PASS] {'health':18s} ({h_ms:6.1f} ms) -> {json.dumps(h_body)}")
+
+    if runtime == "playground":
+        ui_status, ui_body, ui_ms = _get_json(f"{base}/api/health")
+        assert ui_status == 200 and isinstance(ui_body, dict), f"playground /api/health failed: {ui_status} {ui_body}"
+        print(f"[PASS] {'playground_ui':18s} ({ui_ms:6.1f} ms) -> {json.dumps(ui_body)[:220]}")
 
     m_status, m_body, m_ms = _get_json(f"{base}/v1/models")
     models_list = m_body.get("models") if isinstance(m_body, dict) else None
@@ -720,11 +822,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--region", default="us-east-1")
     p.add_argument("--instance-type", default="nvidia-l4")
     p.add_argument("--instance-size", default="x1")
-    p.add_argument("--min-replica", type=int, default=0)
-    p.add_argument("--max-replica", type=int, default=1)
-    p.add_argument("--scale-to-zero-timeout", type=int, default=15)
+    p.add_argument("--min-replica", type=int, default=None, help="Min replicas (preserves live value on update; default 0 on create).")
+    p.add_argument("--max-replica", type=int, default=None, help="Max replicas (preserves live value on update; default 5 on create).")
+    p.add_argument("--scale-to-zero-timeout", type=int, default=None, help="Idle minutes before scale-to-zero (preserves live value on update; default 15 on create).")
     p.add_argument("--endpoint-type", default="public", choices=["public", "protected", "private"])
-    p.add_argument("--runtime", default="python", choices=["python", "rust"], help="Serving container runtime.")
+    p.add_argument(
+        "--runtime",
+        default="python",
+        choices=["python", "rust", "playground"],
+        help="Serving container runtime ('playground' preserves typesafe-playground UI+nginx+herb-serve entrypoint).",
+    )
     p.add_argument("--image-url", default="pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime")
     p.add_argument("--prebuilt", action="store_true", help="Image already contains server.py + requirements; skip pip install.")
     p.add_argument("--compile", action="store_true", help="Enable HERB_COMPILE=1 on the endpoint.")
@@ -738,16 +845,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--skip-upload", action="store_true")
     p.add_argument("--skip-create", action="store_true")
     p.add_argument("--skip-smoke", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="Validate guardrails and print redacted deploy plan JSON without mutating HF Hub or Endpoints.")
+    p.add_argument(
+        "--allow-unsafe-overwrite",
+        action="store_true",
+        help="Override playground endpoint protection (allows replacing herb-150m-rs with a non-playground image).",
+    )
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    validate_deploy_safety(args)
+
+    if args.dry_run:
+        plan = build_deploy_plan(args, revision=args.revision)
+        print(json.dumps(plan, indent=2))
+        return 0
+
     api = HfApi()
     token = get_token()
 
     commit_oid: str | None = None
-    if not args.skip_upload and args.runtime != "rust":
+    if not args.skip_upload and args.runtime not in ("rust", "playground"):
         commit_oid, commit_url = upload_handler_files(api, args.repo)
         print(f"Uploaded handler.py + server.py + requirements.txt to {args.repo}: {commit_url}")
 
@@ -767,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Endpoint ready: {ep.url}")
 
     if not args.skip_smoke:
-        run_smoke_tests(ep.url, health_route=args.health_route)
+        run_smoke_tests(ep.url, health_route=args.health_route, runtime=args.runtime)
 
     return 0
 
