@@ -64,7 +64,22 @@
 
 ---
 
-## 6. Living Research Papers (`papers/`)
+## 6. Developer Experience, OpenAPI, Cookbooks & Model Cards (Division 3)
+
+| Artifact | Owner(s) | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| Live Interactive Docs (`https://herb.ericlewis.ai/docs`) | `@vp-docs`, `@vp-design` | **Active** | Interactive `/docs` portal, Run Live Explorer (`Server-Timing` + `input_tokens`-only), and `/docs/openapi.json`. |
+| `docs/openapi_systemone.yaml` & `docs/openapi_systemone.json` | `@vp-devrel` | **Active** | Canonical OpenAPI 3.1.0 specification matching `deploy/herb_serve_rs/src/api.rs` bit-for-bit (`4` paths, `32` schemas). |
+| `docs/SYSTEM_ONE_VS_GENERATIVE_EXTRACTORS.md` | `@vp-devrel`, `@vp-evals`, `@vp-bench` | **Active** | Latency, VRAM, and COGS comparison of zero-output-token System One vs 9B–27B autoregressive extractors (`Cloudflare/clairic-flash`). |
+| `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, `router` + `span_*`). |
+| `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
+| `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
+| `examples/` (`clients/`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel` | **Active** | Zero-dependency Python/TypeScript clients and copy-pasteable `curl`/Python/TS cookbooks. |
+| `docs/CLAIRIC_TEACHER_RESEARCH_PLAN.md` | `@vp-research` | **Active** | Apache-2.0 `Cloudflare/clairic` teacher distillation plan for verbatim span & contrastive vision pairs. |
+
+---
+
+## 7. Living Research Papers (`papers/`)
 
 All living research papers follow the strict provenance rule in [`papers/INDEX.md`](../papers/INDEX.md) (every claim cites an exact git SHA, HF revision SHA, or `~/bucket/` JSON receipt).
 
