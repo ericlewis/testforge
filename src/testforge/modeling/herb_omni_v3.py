@@ -1522,10 +1522,30 @@ class SpatialBoxHeadV3(nn.Module):
         x_left_logits = x_out[:, 0] + x_m_edge[0]
         x_right_logits = x_out[:, 1] + x_m_edge[1]
 
-        p_top = F.softmax(y_top_logits, dim=0)
-        p_bot = F.softmax(y_bot_logits, dim=0)
-        p_left = F.softmax(x_left_logits, dim=0)
-        p_right = F.softmax(x_right_logits, dim=0)
+        # Multi-image cross-reference peak-localized half-plane marginal prior (zero new params,
+        # exact 0.0 single-image passthrough when `ref_vis_patches is None`):
+        # Suppresses secondary distractor modes in 1D edge distributions so expected-value edges
+        # lock tightly around the primary `mask_logits` peak (`top <= py <= bot`, `left <= px <= right`),
+        # while keeping unclipped `y_top_logits..x_right_logits` for smooth edge-CE gradients & conf stats!
+        if ref_vis_patches is not None:
+            peak_flat = int(mask_logits.detach().argmax().item())
+            py_peak = (float(peak_flat // wp) + 0.5) / float(hp)
+            px_peak = (float(peak_flat % wp) + 0.5) / float(wp)
+            max_r = 0.26
+            pen = 35.0
+            y_top_w = y_top_logits - pen * F.relu(ys - py_peak) - pen * F.relu((py_peak - ys) - max_r)
+            y_bot_w = y_bot_logits - pen * F.relu(py_peak - ys) - pen * F.relu((ys - py_peak) - max_r)
+            x_left_w = x_left_logits - pen * F.relu(xs - px_peak) - pen * F.relu((px_peak - xs) - max_r)
+            x_right_w = x_right_logits - pen * F.relu(px_peak - xs) - pen * F.relu((xs - px_peak) - max_r)
+            p_top = F.softmax(y_top_w, dim=0)
+            p_bot = F.softmax(y_bot_w, dim=0)
+            p_left = F.softmax(x_left_w, dim=0)
+            p_right = F.softmax(x_right_w, dim=0)
+        else:
+            p_top = F.softmax(y_top_logits, dim=0)
+            p_bot = F.softmax(y_bot_logits, dim=0)
+            p_left = F.softmax(x_left_logits, dim=0)
+            p_right = F.softmax(x_right_logits, dim=0)
 
         # Expected edge position + bounded sub-patch refinement (+- 0.5 patch)
         dy = 0.5 / float(hp)
@@ -1562,10 +1582,10 @@ class SpatialBoxHeadV3(nn.Module):
             ent = -(p * p.clamp(min=1e-8).log()).sum() / denom
             return p.max(), 1.0 - ent
 
-        s_t, e_t = _sharp(p_top)
-        s_b, e_b = _sharp(p_bot)
-        s_l, e_l = _sharp(p_left)
-        s_r, e_r = _sharp(p_right)
+        s_t, e_t = _sharp(F.softmax(y_top_logits, dim=0))
+        s_b, e_b = _sharp(F.softmax(y_bot_logits, dim=0))
+        s_l, e_l = _sharp(F.softmax(x_left_logits, dim=0))
+        s_r, e_r = _sharp(F.softmax(x_right_logits, dim=0))
         m_max = mask_prob.max()
         m_in = (mask_prob * box_w).sum()
         stats = torch.stack([s_t, e_t, s_b, e_b, s_l, e_l, s_r, e_r, m_max, m_in], dim=0)

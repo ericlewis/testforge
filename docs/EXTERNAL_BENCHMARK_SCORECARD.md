@@ -27,6 +27,7 @@
 | `Cluster D ba_wisea50_f0_s1000` (`o4`) | `True` | **42.81** | 57.00 | 38.59 | `140,178` | `herb150m_cross_basin_kd_campaign/di03_full_o4_winner/scored/scores.json` |
 | `Cluster E di435 winner` (`o1`) | `True` | **42.80** | 57.07 | 38.36 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/scores.json` |
 | `Cluster E di435 winner` (`o4`) | `True` | **43.06** | 57.24 | 38.82 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/scores.json` |
+| **`Herb-380M Cluster H` (`soup_ch_380m_noul_repaired`, `o1`)** | `True` | **45.45** | 58.94 | 42.14 | `140,178` | `eval_harness/herb380m_cluster_h_repaired_di03_o1/scores.json` |
 
 ## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)
 
@@ -153,3 +154,46 @@
 | `h380_full_lr20_p25_s1` (`58`-shard `sqrt(N)`) | **36.19** | `sqrt(N)` micro-shard dilution vs `41.21` |
 | `h380_stage1_head_only` (frozen `soup_X2`) | 34.58 | Stage-1 head-only floor (`arcC 18.50%`) |
 | `h380_comm_*` + `soup_H380_comm` (`6` narrow shards) | 11.33–12.23 | Narrow `commercial_clean` collapse (`arcC 0.00%`) |
+
+## 10. Cluster H `Herb-380M` (`soup_ch_380m_noul_repaired`) DI 0.3 Per-Benchmark Diff (`o1` vs `v1.1.4`)
+
+## DI 0.3 Diff Verdict: **GO** (`42.94 -> 45.45`, `+2.51`)
+
+### Area Deltas
+| Area | Baseline | Candidate | Δ |
+| :--- | :---: | :---: | :---: |
+| `arts` | 31.31 | 35.46 | `+4.15` |
+| `knowledge` | 14.18 | 19.92 | `+5.74` |
+| `language` | 45.41 | 44.81 | `-0.60` |
+| `retrieval` | 65.55 | 64.56 | `-0.99` |
+| `tools` | 61.71 | 66.96 | `+5.25` |
+
+### Top 8 Regressions (Target for Replay)
+| ID | Dataset | Baseline | Candidate | Δ (pp) |
+| :-: | :--- | :---: | :---: | :---: |
+| `[59]` | RAGTruth response-level hallucination | 66.54% | 29.86% | `-36.68pp` |
+| `[3]` | API-Bank | 70.28% | 60.04% | `-10.24pp` |
+| `[10]` | SGD/SGD-X | 36.23% | 26.72% | `-9.51pp` |
+| `[62]` | When2Call MCQ | 82.75% | 75.88% | `-6.87pp` |
+| `[31]` | ChessBench | 22.42% | 16.74% | `-5.68pp` |
+| `[23]` | cfcolor | 58.64% | 53.12% | `-5.52pp` |
+| `[1]` | BFCL | 89.85% | 84.47% | `-5.37pp` |
+| `[56]` | PhishNChips phishing decisions | 92.65% | 87.35% | `-5.30pp` |
+
+### Top 8 Gains
+| ID | Dataset | Baseline | Candidate | Δ (pp) |
+| :-: | :--- | :---: | :---: | :---: |
+| `[9]` | Home appliance simulator | 15.91% | 72.73% | `+56.82pp` |
+| `[22]` | POP909-CL | 18.10% | 32.80% | `+14.70pp` |
+| `[44]` | CLadder | 55.06% | 69.18% | `+14.12pp` |
+| `[30]` | GSM8K | 18.01% | 30.82% | `+12.81pp` |
+| `[20]` | BPoMP | 79.14% | 89.82% | `+10.68pp` |
+| `[39]` | FinEntity | 77.30% | 86.67% | `+9.37pp` |
+| `[33]` | SATA-Bench | 12.06% | 19.45% | `+7.39pp` |
+| `[42]` | NLI4CT | 58.68% | 65.99% | `+7.31pp` |
+
+## 11. Live Certified `span_evidence_v5` (`ericlewis/herb-150m@2a4b4ee`, `span_eval_sealed_v1` `n=40`)
+
+| Adapter Mode | Exact Span F1 | Soft IoU@50 F1 | Abstention AUROC | Absent FP Rate | Contract Violations | Source Receipt |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`span_evidence` (`v5`, live L4 `3.51–3.68 ms`)** | **0.9123** | **0.9123** | **1.0000** | **0.00%** | `0` | `eval_harness/span_evidence_v5_sealed_grade_20261201.json` |
