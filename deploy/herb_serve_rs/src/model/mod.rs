@@ -169,15 +169,17 @@ fn load_named_adapter(
         return Ok(false);
     };
 
-    let weights = if adapter_name == "box" {
+    let weights = if matches!(adapter_name, "box" | "audio_decision") {
         let raw = candle_core::safetensors::load(&path, device)
-            .with_context(|| format!("loading box adapter safetensors {}", path.display()))?;
+            .with_context(|| format!("loading {adapter_name} adapter safetensors {}", path.display()))?;
         let normalized: HashMap<String, Tensor> = raw
             .into_iter()
             .map(|(k, v)| {
                 let clean = k
                     .replace(".box_lora_A", ".lora_A")
-                    .replace(".box_lora_B", ".lora_B");
+                    .replace(".box_lora_B", ".lora_B")
+                    .replace(".audio_lora_A", ".lora_A")
+                    .replace(".audio_lora_B", ".lora_B");
                 (clean, v)
             })
             .collect();
@@ -274,6 +276,7 @@ pub struct HerbEngine {
     pub span_registry: TaskLoRARegistry,
     pub text_adapters: HashSet<String>,
     pub box_lora_loaded: bool,
+    pub audio_lora_loaded: bool,
 
     pub vision_max_num_patches: usize,
     pub vision_global_prefix: bool,
@@ -380,6 +383,8 @@ impl HerbEngine {
             span_adapters_dir,
             router_adapter_path,
             None,
+            None,
+            None,
         )
     }
 
@@ -397,6 +402,8 @@ impl HerbEngine {
         span_adapters_dir: Option<&Path>,
         router_adapter_path: Option<&Path>,
         box_adapter_path: Option<&Path>,
+        guardrail_tool_adapter_path: Option<&Path>,
+        audio_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
         if files.is_multimodal {
@@ -414,6 +421,8 @@ impl HerbEngine {
                 span_adapters_dir,
                 router_adapter_path,
                 box_adapter_path,
+                guardrail_tool_adapter_path,
+                audio_adapter_path,
             );
         }
 
@@ -479,10 +488,23 @@ impl HerbEngine {
         )? {
             text_adapters.insert("router".to_string());
         }
+        if load_named_adapter(
+            "guardrail_tool",
+            "guardrail_tool_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            guardrail_tool_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )? {
+            text_adapters.insert("guardrail_tool".to_string());
+        }
 
         let mut capabilities = ModelCapabilities::default();
         capabilities.span = !span_registry.is_empty();
         capabilities.router = text_adapters.contains("router");
+        capabilities.guardrail_tool = text_adapters.contains("guardrail_tool");
         let catalog = ModelCatalog::from_config_and_env_with_caps(
             model_ref,
             &decision_config,
@@ -522,6 +544,7 @@ impl HerbEngine {
             span_registry,
             text_adapters,
             box_lora_loaded: false,
+            audio_lora_loaded: false,
             vision_max_num_patches: 256,
             vision_global_prefix: false,
             vision_fusion_tok_attn: false,
@@ -560,6 +583,8 @@ impl HerbEngine {
         span_adapters_dir: Option<&Path>,
         router_adapter_path: Option<&Path>,
         box_adapter_path: Option<&Path>,
+        guardrail_tool_adapter_path: Option<&Path>,
+        audio_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
@@ -615,12 +640,34 @@ impl HerbEngine {
         )? {
             text_adapters.insert("router".to_string());
         }
+        if load_named_adapter(
+            "guardrail_tool",
+            "guardrail_tool_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            guardrail_tool_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )? {
+            text_adapters.insert("guardrail_tool".to_string());
+        }
         let box_lora_loaded = load_named_adapter(
             "box",
             "box_lora.safetensors",
             model_ref,
             span_adapters_dir,
             box_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )?;
+        let audio_lora_loaded = load_named_adapter(
+            "audio_decision",
+            "audio_decision_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            audio_adapter_path,
             &mut backbone,
             &device,
             dtype,
@@ -632,6 +679,7 @@ impl HerbEngine {
             box_head: mm_cfg.has_box_head,
             span: !span_registry.is_empty(),
             router: text_adapters.contains("router"),
+            guardrail_tool: text_adapters.contains("guardrail_tool"),
         };
         let catalog = ModelCatalog::from_config_and_env_with_caps(
             model_ref,
@@ -760,6 +808,7 @@ impl HerbEngine {
             span_registry,
             text_adapters,
             box_lora_loaded,
+            audio_lora_loaded,
             vision_max_num_patches: mm_cfg.vision_max_num_patches,
             vision_global_prefix: mm_cfg.vision_global_prefix,
             vision_fusion_tok_attn: mm_cfg.vision_fusion_tok_attn,
@@ -1037,8 +1086,25 @@ impl HerbEngine {
             return Ok(out);
         }
 
+        let audio_passes: Option<Vec<SequencePass>> =
+            if self.audio_lora_loaded && first_aud && first_adapter.is_none() {
+                Some(
+                    passes
+                        .iter()
+                        .cloned()
+                        .map(|mut p| {
+                            p.adapter = Some("audio_decision".to_string());
+                            p
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let eff_passes = audio_passes.as_deref().unwrap_or(passes);
+
         let packed_taps = self.backbone.forward_tapped_spans_packed(
-            passes,
+            eff_passes,
             &self.head.selected_indices,
             self.tokenizer.pad_id,
         )?;

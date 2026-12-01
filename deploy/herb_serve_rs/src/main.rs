@@ -260,6 +260,14 @@ struct Args {
     #[arg(long, env = "HERB_BOX_ADAPTER_PATH")]
     box_adapter_path: Option<std::path::PathBuf>,
 
+    /// Optional path to `guardrail_tool_lora.safetensors` adapter (defaults to `<model_dir>/adapters/guardrail_tool_lora.safetensors` if present)
+    #[arg(long, env = "HERB_GUARDRAIL_TOOL_ADAPTER_PATH")]
+    guardrail_tool_adapter_path: Option<std::path::PathBuf>,
+
+    /// Optional path to `audio_decision_lora.safetensors` adapter (defaults to `<model_dir>/adapters/audio_decision_lora.safetensors` if present)
+    #[arg(long, env = "HERB_AUDIO_ADAPTER_PATH")]
+    audio_adapter_path: Option<std::path::PathBuf>,
+
     /// Enable CUDA Graph bucket capture/replay for fixed-shape backbone passes
     #[arg(long, env = "HERB_CUDA_GRAPH", default_value_t = false, action = clap::ArgAction::SetTrue)]
     enable_cuda_graph: bool,
@@ -417,6 +425,8 @@ async fn main() -> Result<()> {
         args.span_adapters_dir.as_deref(),
         args.router_adapter_path.as_deref(),
         args.box_adapter_path.as_deref(),
+        args.guardrail_tool_adapter_path.as_deref(),
+        args.audio_adapter_path.as_deref(),
     )?);
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
@@ -424,7 +434,9 @@ async fn main() -> Result<()> {
         layers = engine.backbone.num_layers,
         span_modes = ?engine.span_registry.modes(),
         router = engine.capabilities.router,
+        guardrail_tool = engine.capabilities.guardrail_tool,
         box_lora = engine.box_lora_loaded,
+        audio_lora = engine.audio_lora_loaded,
         "Model loaded"
     );
 

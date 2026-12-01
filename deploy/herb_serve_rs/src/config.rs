@@ -248,6 +248,8 @@ pub struct ModelCapabilities {
     pub span: bool,
     #[serde(default)]
     pub router: bool,
+    #[serde(default)]
+    pub guardrail_tool: bool,
 }
 
 fn default_siglip_hidden() -> usize {
