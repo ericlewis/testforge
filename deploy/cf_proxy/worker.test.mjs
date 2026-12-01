@@ -404,3 +404,119 @@ test("TypeSafe /v1/systemone parity: jev-latest alias, multimodal auto-routing, 
     globalThis.fetch = origFetch;
   }
 });
+
+test("HERB_380M_ENDPOINT_URL: optional herb-380m routing, /v1/models gating, /health, and model normalization", async () => {
+  const ENV_380M = {
+    ...ENV,
+    HERB_380M_ENDPOINT_URL: "https://herb380m.example/",
+  };
+
+  // 1. Unbound (prod today): herb-380m aliases fall back cleanly to herb-150m
+  for (const alias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+    assert.deepEqual(resolveUpstream(alias, ENV), {
+      base: "https://primary.example",
+      target: "herb-150m",
+    });
+  }
+
+  // 2. Bound: all 3 aliases route to HERB_380M_ENDPOINT_URL (trailing slash trimmed)
+  for (const alias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+    assert.deepEqual(resolveUpstream(alias, ENV_380M), {
+      base: "https://herb380m.example",
+      target: "herb-380m",
+    });
+  }
+
+  // 3. Multimodal payload with model="herb-380m" still auto-routes safely to herb-omni
+  assert.deepEqual(resolveUpstream("herb-380m", ENV_380M, { multimodal: true }), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+
+  // 4. GET /v1/models advertises herb-380m aliases ONLY when HERB_380M_ENDPOINT_URL is bound (without waking origin)
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    let bodyText = null;
+    if (init && (init.body instanceof Uint8Array || init.body instanceof ArrayBuffer)) {
+      bodyText = new TextDecoder().decode(init.body);
+    }
+    seen.push({ url, bodyText });
+    if (String(url).endsWith("/v1/models")) {
+      return new Response(
+        JSON.stringify({
+          models: [{ name: "herb-150m", description: "base", release_date: "2026-12-01" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (String(url).includes("/health")) {
+      return new Response(JSON.stringify({ status: "ok", model: "herb-380m" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({ model: "herb-380m", answers: { q: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 12 } }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  try {
+    installMockCaches();
+    const rUnbound = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), ENV, CTX);
+    const namesUnbound = (await rUnbound.json()).models.map((m) => m.name);
+    assert.ok(!namesUnbound.includes("herb-380m"));
+    assert.ok(!namesUnbound.includes("herb-380m-latest"));
+    assert.ok(!namesUnbound.includes("ericlewis/herb-380m"));
+
+    installMockCaches();
+    const rBound = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), ENV_380M, CTX);
+    const namesBound = (await rBound.json()).models.map((m) => m.name);
+    assert.ok(namesBound.includes("herb-380m"));
+    assert.ok(namesBound.includes("herb-380m-latest"));
+    assert.ok(namesBound.includes("ericlewis/herb-380m"));
+    assert.equal(seen[1].url, "https://primary.example/v1/models");
+
+    // 5. GET /health?model=herb-380m and X-Herb-Model: ericlewis/herb-380m route to herb380m.example
+    const rH1 = await worker.fetch(new Request("https://herb.ericlewis.ai/health?model=herb-380m"), ENV_380M, CTX);
+    assert.equal(rH1.headers.get("X-Herb-Upstream"), "herb-380m");
+    const rH2 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/health", { headers: { "X-Herb-Model": "ericlewis/herb-380m" } }),
+      ENV_380M,
+      CTX,
+    );
+    assert.equal(rH2.headers.get("X-Herb-Upstream"), "herb-380m");
+    assert.equal(seen[2].url, "https://herb380m.example/health?model=herb-380m");
+    assert.equal(seen[3].url, "https://herb380m.example/health");
+
+    // 6. POST /v1/systemone normalizes alias herb-380m-latest -> herb-380m and isolates cache from herb-150m
+    installMockCaches();
+    const rSys = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "herb-380m-latest", state: "s", questions: { q: { type: "noul" } } }),
+      }),
+      ENV_380M,
+      CTX,
+    );
+    assert.equal(rSys.headers.get("X-Herb-Upstream"), "herb-380m");
+    assert.equal(rSys.headers.get("X-Herb-Cache"), "MISS");
+    assert.equal(seen[4].url, "https://herb380m.example/v1/systemone");
+    assert.equal(JSON.parse(seen[4].bodyText).model, "herb-380m");
+
+    const rSysHit = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "herb-380m-latest", state: "s", questions: { q: { type: "noul" } } }),
+      }),
+      ENV_380M,
+      CTX,
+    );
+    assert.equal(rSysHit.headers.get("X-Herb-Upstream"), "herb-380m");
+    assert.equal(rSysHit.headers.get("X-Herb-Cache"), "HIT");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

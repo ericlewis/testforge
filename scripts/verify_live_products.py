@@ -241,6 +241,7 @@ def verify_herb_site(
     expect_omni_studio: bool = True,
     expect_span: bool = False,
     expect_router: bool = False,
+    expect_380m: bool = False,
     http_fn: HttpFn = default_http,
     timeout: float = 15.0,
 ) -> list[CheckResult]:
@@ -417,6 +418,25 @@ def verify_herb_site(
                 },
                 "claim",
             ),
+            (
+                "herb_systemone_span_evidence",
+                {
+                    "model": "herb-150m",
+                    "state": {
+                        "document": 'Operator remarked: "Invoice INV-827 was cleared by audit on Oct 19." All ledger entries match.'
+                    },
+                    "questions": {
+                        "evidence": {
+                            "type": "span",
+                            "mode": "evidence",
+                            "target": "document",
+                            "instructions": "Highlight the exact factual clause proving whether Invoice INV-827 was cleared.",
+                            "threshold": 0.35,
+                        }
+                    },
+                },
+                "document",
+            ),
         ]
 
         for check_name, payload, target_key in span_cases:
@@ -540,6 +560,79 @@ def verify_herb_site(
         results.append(_run_check("herb_systemone_router_adapter", _check_router_adapter))
         results.append(_run_check("herb_systemone_router_unknown_400", _check_router_unknown_400))
 
+    if expect_380m:
+        def _check_models_380m() -> tuple[bool, int | None, str]:
+            code_v1, _h1, raw_v1 = http_fn("GET", f"{base}/v1/models", {"Accept": "application/json"}, None, timeout)
+            if code_v1 != 200:
+                return False, code_v1, f"/v1/models HTTP {code_v1}"
+            v1_models = {
+                str(m.get("name") or m.get("id") or "")
+                for m in (json.loads(raw_v1.decode("utf-8")).get("models") or [])
+                if isinstance(m, dict)
+            }
+            code_api, _h2, raw_api = http_fn("GET", f"{base}/api/models", {"Accept": "application/json"}, None, timeout)
+            if code_api != 200:
+                return False, code_api, f"/api/models HTTP {code_api}"
+            api_models = {
+                str(m.get("id") or m.get("name") or "")
+                for m in (json.loads(raw_api.decode("utf-8")).get("models") or [])
+                if isinstance(m, dict)
+            }
+            ok = "herb-380m" in v1_models and "herb-380m" in api_models
+            return ok, 200, f"v1_has_380m={'herb-380m' in v1_models}, api_has_380m={'herb-380m' in api_models}"
+
+        def _check_systemone_380m() -> tuple[bool, int | None, str]:
+            body = json.dumps(
+                {
+                    "model": "herb-380m",
+                    "state": {
+                        "ticket": "SSO login returns HTTP 500 error for all enterprise users after SAML certificate rotation."
+                    },
+                    "questions": {
+                        "is_outage": {"type": "noul", "instructions": "Does this describe a login or authentication failure?"},
+                        "team": {
+                            "type": "choice",
+                            "instructions": "Which engineering team should own this ticket?",
+                            "criteria": {
+                                "auth": "SSO, SAML, login, or authentication failures",
+                                "billing": "Invoices, refunds, or payment failures",
+                                "sales": "Pricing, upgrades, or enterprise quotes",
+                            },
+                        },
+                    },
+                }
+            ).encode("utf-8")
+            code, hdrs, raw = http_fn(
+                "POST",
+                f"{base}/v1/systemone",
+                {"Content-Type": "application/json", "X-Herb-Model": "herb-380m", "Cache-Control": "no-store"},
+                body,
+                timeout,
+            )
+            if code != 200:
+                return False, code, raw[:180].decode("utf-8", errors="replace")
+            data = json.loads(raw.decode("utf-8"))
+            usage = data.get("usage") or {}
+            no_output_tokens = "output_tokens" not in usage and isinstance(usage.get("input_tokens"), int)
+            outage_p = data.get("answers", {}).get("is_outage", {}).get("noul")
+            team = data.get("answers", {}).get("team", {}).get("choice")
+            up = str(hdrs.get("x-herb-upstream") or data.get("model") or "")
+            ok = (
+                no_output_tokens
+                and "380m" in up.lower()
+                and isinstance(outage_p, (int, float))
+                and float(outage_p) >= 0.5
+                and team == "auth"
+            )
+            return (
+                ok,
+                code,
+                f"upstream={up!r}, outage={outage_p}, team={team!r}, no_output_tokens={no_output_tokens}, st={hdrs.get('server-timing')}",
+            )
+
+        results.append(_run_check("herb_models_list_380m", _check_models_380m))
+        results.append(_run_check("herb_systemone_herb-380m", _check_systemone_380m))
+
     return results
 
 
@@ -551,6 +644,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-omni-studio-required", action="store_true", help="Mark /language/omni-studio optional before Space roll")
     p.add_argument("--require-span", action="store_true", help="Verify live type:'span' (pii/ner/hallucination + Unicode offsets)")
     p.add_argument("--require-router", action="store_true", help="Verify live adapter:'router' + clean usage (no output_tokens)")
+    p.add_argument("--require-380m", action="store_true", help="Verify live herb-380m /v1/models advertisement & /v1/systemone routing")
     p.add_argument("--json", action="store_true", help="Output JSON report")
     args = p.parse_args(argv)
 
@@ -561,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
             expect_omni_studio=not args.skip_omni_studio_required,
             expect_span=args.require_span,
             expect_router=args.require_router,
+            expect_380m=args.require_380m,
         )
     )
 

@@ -828,7 +828,7 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(plan["container_command"], [])
             self.assertEqual(plan["container_args"], [])
             self.assertEqual(plan["custom_image"]["credentials"]["password"], "<redacted>")
-            self.assertEqual(plan["scaling"], {"min_replica": 1, "max_replica": 8, "scale_to_zero_timeout": 30})
+            self.assertEqual(plan["scaling"], {"min_replica": 1, "max_replica": 8, "scale_to_zero_timeout": None})
             self.assertEqual(plan["env"]["HERB_DTYPE"], "auto")
 
             # 4. --dry-run exits 0 cleanly without instantiating HfApi
@@ -848,6 +848,62 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(rc, 0)
             out_json = json.loads(buf.getvalue())
             self.assertTrue(out_json["dry_run"])
+
+            # 5. Turnkey --preset herb-380m-rs L4 launch spec (rust-sha-cc2b598, HERB_WARMUP=1, CLI overrides respected)
+            buf380 = io.StringIO()
+            with patch("sys.stdout", buf380):
+                rc380 = deploy_mod.main(
+                    [
+                        "--preset",
+                        "herb-380m-rs",
+                        "--revision",
+                        "deadbeef",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc380, 0)
+            plan380 = json.loads(buf380.getvalue())
+            self.assertTrue(plan380["dry_run"])
+            self.assertEqual(plan380["name"], "herb-380m-rs")
+            self.assertEqual(plan380["repository"], "ericlewis/herb-380m")
+            self.assertEqual(plan380["revision"], "deadbeef")
+            self.assertEqual(plan380["runtime"], "rust")
+            self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598")
+            self.assertEqual(plan380["custom_image"]["port"], 8000)
+            self.assertEqual(plan380["scaling"], {"min_replica": 1, "max_replica": 5, "scale_to_zero_timeout": None})
+            self.assertEqual(plan380["env"]["HERB_WARMUP"], "1")
+            self.assertEqual(plan380["env"]["HERB_DTYPE"], "auto")
+            preset_args = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--max-replica", "2"])
+            self.assertEqual(preset_args.instance_type, "nvidia-l4")
+            self.assertEqual(preset_args.min_replica, 1)
+            self.assertEqual(preset_args.max_replica, 2)
+
+            # 6. Always-on production guardrail refuses --min-replica 0 on prod endpoints unless overridden
+            self.assertEqual(deploy_mod.DEFAULT_MIN_REPLICA, 1)
+            for prod_name, rt, img in [
+                ("herb-150m-rs", "playground", "ghcr.io/ericlewis/typesafe-playground:herb-sha-3a7dbfd"),
+                ("herb-omni", "rust", "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598"),
+                ("herb-380m-rs", "rust", "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598"),
+            ]:
+                bad_s2z = deploy_mod.parse_args(
+                    ["--name", prod_name, "--runtime", rt, "--image-url", img, "--min-replica", "0"]
+                )
+                with self.assertRaises(ValueError):
+                    deploy_mod.validate_deploy_safety(bad_s2z)
+                ok_override = deploy_mod.parse_args(
+                    [
+                        "--name",
+                        prod_name,
+                        "--runtime",
+                        rt,
+                        "--image-url",
+                        img,
+                        "--min-replica",
+                        "0",
+                        "--allow-unsafe-overwrite",
+                    ]
+                )
+                deploy_mod.validate_deploy_safety(ok_override)
             self.assertEqual(out_json["scaling"]["max_replica"], 5)
 
     def test_export_quants_accepts_local_source_dir(self) -> None:

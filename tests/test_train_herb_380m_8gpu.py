@@ -311,6 +311,173 @@ def test_launch_cluster_h_8gpu_sh_safety_rails() -> None:
         assert arm.name in text
 
 
+def test_herb_380m_v2_arms_and_cli_overrides(tmp_path: Path) -> None:
+    from train_herb_380m_8gpu import (
+        apply_arm_overrides,
+        build_campaign_plan,
+        herb_380m_v2_arms,
+        parse_args,
+    )
+
+    arms = herb_380m_v2_arms()
+    assert len(arms) == 8
+    assert [a.gpu_id for a in arms] == list(range(8))
+    assert len({a.name for a in arms}) == 8
+    assert all(a.schedule_type == "wsd_1sqrt" for a in arms)
+    assert all(abs(a.stable_frac - 0.65) < 1e-9 for a in arms)
+    assert all(0.88 <= a.layer_decay <= 0.92 for a in arms)
+    assert all(a.freeze_below_layer == 0 for a in arms)
+    assert {a.layer_decay for a in arms} >= {0.88, 0.90, 0.92}
+    assert {a.l2sp_lambda for a in arms} >= {0.0, 1.0e-4, 3.0e-4}
+    assert any(a.license_tier == "commercial_clean" for a in arms)
+
+    args = parse_args(
+        [
+            "--campaign",
+            "herb_380m_v2",
+            "--arm",
+            arms[0].name,
+            "--llrd",
+            "0.89",
+            "--l2sp-lambda",
+            "2e-4",
+            "--stable-frac",
+            "0.60",
+        ]
+    )
+    assert args.campaign == "herb_380m_v2"
+    overridden = apply_arm_overrides(
+        arms[0],
+        llrd=args.llrd,
+        l2sp_lambda=args.l2sp_lambda,
+        stable_frac=args.stable_frac,
+    )
+    assert abs(overridden.layer_decay - 0.89) < 1e-12
+    assert abs(overridden.l2sp_lambda - 2.0e-4) < 1e-12
+    assert abs(overridden.stable_frac - 0.60) < 1e-12
+
+    plan = build_campaign_plan(
+        init_dir=tmp_path / "init",
+        manifest_path=tmp_path / "missing_manifest.json",
+        out_root=tmp_path / "out",
+        campaign="herb_380m_v2",
+    )
+    assert plan["campaign"] == "herb_380m_v2_8gpu"
+    assert len(plan["arms"]) == 8
+    assert len(plan["post_train_soup"]["full_soup_arms"]) == 7
+    assert len(plan["post_train_soup"]["commercial_soup_arms"]) == 1
+
+
+def test_llrd_monotonic_decay_across_layers() -> None:
+    from testforge.training.losses import audit_zero_wd_names
+
+    m = _Tiny380M()
+    lr_backbone = 2.0e-5
+    lr_head = 2.0e-4
+    decay = 0.90
+    groups = build_layerwise_param_groups(
+        m,
+        lr_backbone=lr_backbone,
+        lr_head=lr_head,
+        layer_decay=decay,
+        num_layers=6,
+        freeze_below_layer=0,
+    )
+    assert audit_zero_wd_names(groups) == []
+    lr_by_name = {n: g["lr"] for g in groups for n in g["param_names"]}
+
+    layer_lrs = [lr_by_name[f"backbone.layers.{i}.weight"] for i in range(6)]
+    embed_lr = lr_by_name["backbone.embed_tokens.weight"]
+    head_lr = lr_by_name["head.weight"]
+    assert embed_lr < layer_lrs[0] < layer_lrs[1] < layer_lrs[2] < layer_lrs[3] < layer_lrs[4] < layer_lrs[5] < head_lr
+    assert abs(layer_lrs[5] - lr_backbone) < 1e-10
+    assert abs((layer_lrs[4] / layer_lrs[5]) - decay) < 1e-5
+    assert abs((embed_lr / layer_lrs[0]) - decay) < 1e-5
+
+
+def test_l2sp_anchor_and_penalty_gradients() -> None:
+    from train_herb_380m_8gpu import compute_l2sp_loss, snapshot_backbone_l2sp_anchor
+
+    m = _Tiny380M()
+    anchor = snapshot_backbone_l2sp_anchor(m)
+    # Must include backbone matrix weights and exclude head.* and zero-WD norms/biases
+    assert "backbone.layers.0.weight" in anchor
+    assert "backbone.embed_tokens.weight" in anchor
+    assert "head.weight" not in anchor
+    assert "backbone.norm.weight" not in anchor
+    assert "backbone.layers.0.bias" not in anchor
+
+    # Exact zero at initialization weights
+    loss_init = compute_l2sp_loss(m, anchor, l2sp_lambda=1.0e-4)
+    assert loss_init.item() == 0.0
+
+    # Perturb backbone.layers.0.weight by +0.5 and verify exact quadratic penalty & gradient direction
+    delta = 0.5
+    with torch.no_grad():
+        m.backbone.layers[0].weight.add_(delta)
+
+    # Disabled when l2sp_lambda == 0.0
+    loss_off = compute_l2sp_loss(m, anchor, l2sp_lambda=0.0)
+    assert loss_off.item() == 0.0
+
+    lam = 2.0e-4
+    loss_on = compute_l2sp_loss(m, anchor, l2sp_lambda=lam)
+    expected = 0.5 * lam * (delta ** 2) * m.backbone.layers[0].weight.numel()
+    assert abs(loss_on.item() - expected) < 1e-7
+    loss_on.backward()
+    grad = m.backbone.layers[0].weight.grad
+    assert grad is not None and torch.isfinite(grad).all()
+    assert torch.allclose(grad, torch.full_like(grad, lam * delta), atol=1e-7)
+    # Head receives zero L2-SP gradient
+    assert m.head.weight.grad is None
+
+
+def test_herb_380m_v2_mixture_config_invariants() -> None:
+    import json
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cfg_path = repo_root / "configs" / "herb_380m_v2_mixture_v1.json"
+    assert cfg_path.is_file()
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    assert cfg["schema_version"] == "herb_380m_v2_mixture_v1"
+    total_rows = int(cfg["target_total_rows"])
+    assert total_rows == 450000
+
+    buckets = cfg["buckets"]
+    t1_w = sum(float(b["weight"]) for b in buckets if b["tier"] == "tier1_broad_core")
+    t2_w = sum(float(b["weight"]) for b in buckets if b["tier"] == "tier2_specialist_replay")
+    assert abs(t1_w - 0.72) < 1e-9
+    assert abs(t2_w - 0.28) < 1e-9
+    assert sum(int(b["target_rows"]) for b in buckets) == total_rows
+
+    # Each bucket's shard target_rows + procedural_negation_rows equals bucket target_rows
+    for b in buckets:
+        shard_sum = sum(int(s["target_rows"]) for s in b["shards"]) + int(b.get("procedural_negation_rows", 0))
+        assert shard_sum == int(b["target_rows"]), f"Bucket {b['name']} row sum mismatch: {shard_sum} != {b['target_rows']}"
+
+    # Verify #343 protected replay floors
+    pr = cfg["protected_replay_summary"]
+    assert pr["all_floors_met"] is True
+    for k, floor in (("state_machine_16k", 0.06), ("high_k_intent", 0.05), ("tool_calling", 0.04), ("calibration_hallucination", 0.03)):
+        assert float(pr["fractions"][k]) >= floor
+    assert float(pr["fractions"]["calibration_hallucination"]) >= 0.06
+
+    # Verify noul uplift >= 20% and canonical polarity true=0, false=1
+    tt = cfg["task_type_targets"]
+    assert float(tt["noul_min_frac"]) >= 0.20
+    assert tt["noul_canonical_index"] == {"true": 0, "false": 1}
+
+    # Verify commercial_clean_broad_qa_v1 included in Tier 1 & vela3 blocked
+    all_rel_paths = [s["rel_path"] for b in buckets for s in b["shards"]]
+    assert "data_packs/commercial_clean_broad_qa_v1/commercial_clean_broad_qa_v1.parquet" in all_rel_paths
+    blocked = cfg["eval_firewall_policy"]["blocked_shards"]
+    assert "data_packs/vela3_gold_gated_32k_cluster_e.parquet" in blocked
+    assert cfg["eval_firewall_policy"]["max_violations"] == 0
+    assert cfg["eval_firewall_policy"]["max_six_gram_collisions"] == 0
+
+
+
 
 
 

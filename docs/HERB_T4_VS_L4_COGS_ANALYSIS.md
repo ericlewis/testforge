@@ -64,8 +64,8 @@ Wave 1 (`00124a9`) through Wave 6b (`ae8c052`) delivered two major serving cost 
 
 | Production Endpoint | Definitive GPU Policy | Recommended Weights & Image | Max Context Policy | Economic Rationale |
 |---|---|---|---|---|
-| **`herb-150m-rs` (all 5 primitives + 4 pre-merged adapters)** | **KEEP NVIDIA L4 (`$0.80/hr`, `0..5` scale-to-zero)** | `herb-150m` + 4 adapters on `:herb-sha-*` (`cuda,flash-attn`) | Up to `32k` (`FA2` + `-768 MiB` tap gather) | **Sub-4ms `infer p50` across all primitives** & **`<= $0.37 / 1M req`** (`>= 2.84×` cheaper/req than T4) |
-| **`herb-omni` (multimodal + `box` + long-ctx)** | **KEEP NVIDIA L4 (`$0.80/hr`, `0..5` scale-to-zero)** | `ericlewis/herb-omni-fp8` on `:rust-sha-cc2b598`+ | Up to `32k` (`FA2` + Wave 6b `5.98ms` `box`) | `3.64×` faster `box`, `3.6×` faster cold start, zero `O(L^2)` OOM |
+| **`herb-150m-rs` (all 5 primitives + 4 pre-merged adapters)** | **KEEP NVIDIA L4 (`$0.80/hr`, `1..5` always-on autoscale)** | `herb-150m` + 4 adapters on `:herb-sha-*` (`cuda,flash-attn`) | Up to `32k` (`FA2` + `-768 MiB` tap gather) | **Sub-4ms `infer p50` across all primitives**, zero cold-start `503`s (`min_replica=1`), & **`<= $0.37 / 1M req`** (`>= 2.84×` cheaper/req than T4) |
+| **`herb-omni` (multimodal + `box` + long-ctx)** | **KEEP NVIDIA L4 (`$0.80/hr`, `1..5` always-on autoscale)** | `ericlewis/herb-omni-fp8` on `:rust-sha-cc2b598`+ | Up to `32k` (`FA2` + Wave 6b `5.98ms` `box`) | `3.64×` faster `box`, `3.6×` faster `1->5` scale-up cold start, zero `O(L^2)` OOM |
 | **Always-on idle dev/staging or Turing self-hosters** | Optional T4 (`$0.50/hr`) | `:t4-cu126` / `:t4-sha-ae8c052` (FP16) | Hard-cap `<= 512`–`1k` tok, `< 80 QPS` | Saves `$216/mo` **only** when idle hourly rent dominates over latency (`12–18ms`) & $/req |
 
 ---

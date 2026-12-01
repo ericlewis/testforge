@@ -166,6 +166,24 @@ def test_verify_herb_site_span_checks_validate_verbatim_unicode_and_emoji_offset
                         }
                     }).encode(),
                 )
+            if "evidence" in qs:
+                doc = req["state"]["document"]
+                clause = "Invoice INV-827 was cleared by audit on Oct 19"
+                start = doc.index(clause)
+                return (
+                    200,
+                    {"server-timing": "infer;dur=3.9"},
+                    json.dumps({
+                        "answers": {
+                            "evidence": {
+                                "type": "span",
+                                "mode": "evidence",
+                                "present_prob": 0.99,
+                                "spans": [{"text": clause, "start": start, "end": start + len(clause), "label": "evidence", "confidence": 0.98}],
+                            }
+                        }
+                    }).encode(),
+                )
             return (
                 200,
                 {"x-herb-upstream": "herb-150m"},
@@ -174,7 +192,7 @@ def test_verify_herb_site_span_checks_validate_verbatim_unicode_and_emoji_offset
         return 404, {}, b""
 
     res = mod.verify_herb_site(expect_span=True, http_fn=span_http)
-    assert len(res) == 9
+    assert len(res) == 10
     assert all(r.passed for r in res), [r for r in res if not r.passed]
 
 
@@ -220,6 +238,54 @@ def test_verify_herb_site_router_checks_validate_adapter_and_no_output_tokens() 
         return 404, {}, b""
 
     res = mod.verify_herb_site(expect_router=True, http_fn=router_http)
+    assert len(res) == 8
+    assert all(r.passed for r in res), [r for r in res if not r.passed]
+
+
+def test_verify_herb_site_380m_checks_validate_models_and_routing() -> None:
+    mod = _load_verifier()
+
+    def http_380m(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if url.endswith("/api/health"):
+            return 200, {}, json.dumps({"ok": True, "configured": True}).encode()
+        if url.endswith("herb.ericlewis.ai/"):
+            return 200, {}, b"<html><title>Herb Playground</title></html>"
+        if url.endswith("/language/omni-studio"):
+            return 200, {}, b"<html><h1>Herb Omni Studio</h1></html>"
+        if url.endswith("/v1/models"):
+            return 200, {}, json.dumps({"models": [{"name": "herb-150m"}, {"name": "herb-380m"}]}).encode()
+        if url.endswith("/api/models"):
+            return 200, {}, json.dumps({"source": "live", "models": [{"id": "herb-150m"}, {"id": "herb-380m"}]}).encode()
+        if url.endswith("/v1/systemone"):
+            if headers.get("Content-Encoding") == "zstd":
+                return (
+                    200,
+                    {"x-herb-upstream": "herb-omni", "x-herb-cache": "PASS"},
+                    json.dumps({"answers": {"is_green": {"type": "noul", "noul": 0.61}}}).encode(),
+                )
+            req = json.loads((body or b"{}").decode("utf-8"))
+            if req.get("model") == "herb-380m":
+                assert headers.get("Cache-Control") == "no-store"
+                return (
+                    200,
+                    {"x-herb-upstream": "herb-380m", "server-timing": "infer;dur=5.12, total;dur=5.41"},
+                    json.dumps({
+                        "model": "herb-380m",
+                        "answers": {
+                            "is_outage": {"type": "noul", "noul": 0.96},
+                            "team": {"type": "choice", "choice": "auth", "confidence": 0.99},
+                        },
+                        "usage": {"input_tokens": 94},
+                    }).encode(),
+                )
+            return (
+                200,
+                {"x-herb-upstream": "herb-150m"},
+                json.dumps({"answers": {"is_clear": {"type": "noul", "noul": 0.98}}, "usage": {"input_tokens": 20}}).encode(),
+            )
+        return 404, {}, b""
+
+    res = mod.verify_herb_site(expect_380m=True, http_fn=http_380m)
     assert len(res) == 8
     assert all(r.passed for r in res), [r for r in res if not r.passed]
 

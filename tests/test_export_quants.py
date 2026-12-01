@@ -65,6 +65,38 @@ class TestExportQuants(unittest.TestCase):
         with self.assertRaises(ValueError):
             mod.build_quant_config(src_cfg, "int4")
 
+    def test_herb_380m_config_and_fp8_export_compatibility(self) -> None:
+        mod = _load_export_mod()
+        src_cfg = {
+            "architectures": ["UltrabertModel"],
+            "model_type": "ultrabert",
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "head_width": 512,
+            "vocab_size": 49152,
+            "max_position_embeddings": 32768,
+            "auto_map": {
+                "AutoModelForMultipleChoice": "modeling_herb.HerbForDecisions",
+                "AutoModelForDecision": "modeling_herb.HerbForDecision",
+            },
+        }
+        fp8_cfg = mod.build_quant_config(src_cfg, "fp8", quantized_layers=168)
+        self.assertEqual(fp8_cfg["hidden_size"], 1024)
+        self.assertEqual(fp8_cfg["intermediate_size"], 3072)
+        self.assertEqual(fp8_cfg["head_dim"], 128)
+        self.assertEqual(fp8_cfg["head_width"], 512)
+        self.assertEqual(fp8_cfg["vocab_size"], 49152)
+        self.assertEqual(fp8_cfg["herb_quantization"]["method"], "fp8_e4m3fn_channelwise")
+        self.assertEqual(fp8_cfg["herb_quantization"]["quantized_layers"], 168)
+        self.assertEqual(fp8_cfg["auto_map"]["AutoModelForDecision"], "modeling_herb.HerbForDecision")
+        # Both H=1024 and I=3072 are exact 128-byte aligned multiples for FP8 Tensor Core kernels.
+        self.assertEqual(fp8_cfg["hidden_size"] % 128, 0)
+        self.assertEqual(fp8_cfg["intermediate_size"] % 128, 0)
+
     def test_verify_quant_bundle_rejects_malformed_pipeline_and_blocks_publish(self) -> None:
         import json
         import sys
