@@ -906,6 +906,141 @@ impl HerbEngine {
         Ok(out)
     }
 
+    /// Run a batch of bounding-box questions sharing cached `MediaContext`(s) in a SINGLE
+    /// varlen FlashAttention-2 UltraBERT backbone pass, while also deduplicating `state`
+    /// tokenization and image-only `BoxImageStaticFeats` per unique `MediaContext`.
+    pub fn predict_box_batch_with_media(
+        &self,
+        state: &Value,
+        questions: &[Value],
+        medias: &[Arc<MediaContext>],
+        parse_json_state: bool,
+    ) -> Result<Vec<BoxPrediction>> {
+        if questions.is_empty() {
+            return Ok(Vec::new());
+        }
+        if questions.len() != medias.len() {
+            bail!(
+                "predict_box_batch_with_media length mismatch: {} questions vs {} medias",
+                questions.len(),
+                medias.len()
+            );
+        }
+        let Some(ref box_head) = self.box_head else {
+            bail!("This model does not have a box localization head configured.");
+        };
+
+        let sep_id = self.tokenizer.sep_id;
+        let st_ids = if state.is_null() || state.as_str() == Some("") {
+            Vec::new()
+        } else {
+            self.tokenizer.encode_state(state, parse_json_state)?
+        };
+
+        let n = questions.len();
+        let mut txt_ids_list: Vec<Vec<u32>> = Vec::with_capacity(n);
+        let mut q_spans: Vec<(usize, usize)> = Vec::with_capacity(n);
+        let mut pref_refs: Vec<Option<&Tensor>> = Vec::with_capacity(n);
+        let mut media_meta: Vec<(&Tensor, usize, usize, usize, usize, usize, usize)> =
+            Vec::with_capacity(n);
+
+        for (question, media) in questions.iter().zip(medias.iter()) {
+            let prefix = media
+                .prefix
+                .as_ref()
+                .context("MediaContext missing vision prefix for box prediction")?;
+            let (vis_out, hp, wp) = media
+                .vis_grids
+                .as_ref()
+                .and_then(|g| g.first())
+                .context("MediaContext missing vis_grids for box prediction")?;
+            let &(hg, wg, proj_len) = media
+                .vis_proj_shapes
+                .as_ref()
+                .and_then(|s| s.first())
+                .context("MediaContext missing vis_proj_shapes for box prediction")?;
+            let m_len = prefix.dim(0)?;
+
+            let q_text = render_value(question);
+            let mut q_ids = self.tokenizer.encode_text(&q_text)?;
+            if q_ids.is_empty() {
+                q_ids.push(sep_id.unwrap_or(1));
+            }
+            let mut txt_ids: Vec<u32> = Vec::new();
+            if !st_ids.is_empty() {
+                txt_ids.extend(st_ids.iter().copied().take(512));
+                if let Some(sep) = sep_id {
+                    txt_ids.push(sep);
+                }
+            }
+            let q_s = txt_ids.len();
+            txt_ids.extend(q_ids.iter().copied().take(128));
+            let q_e = txt_ids.len();
+            if let Some(sep) = sep_id {
+                txt_ids.push(sep);
+            }
+
+            q_spans.push((q_s, q_e));
+            txt_ids_list.push(txt_ids);
+            pref_refs.push(Some(prefix));
+            media_meta.push((vis_out, *hp, *wp, hg, wg, proj_len, m_len));
+        }
+
+        // Single packed varlen FA2 (CUDA) or batched (CPU) backbone pass for all N box questions
+        let txt_refs: Vec<&[u32]> = txt_ids_list.iter().map(|v| v.as_slice()).collect();
+        let last_h_vec = self.backbone.forward_last_hidden(
+            &txt_refs,
+            Some(&pref_refs),
+            self.tokenizer.pad_id,
+        )?;
+
+        // Embed all query tokens in one contiguous lookup
+        let mut flat_q_ids: Vec<u32> = Vec::new();
+        let mut q_raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(n);
+        for (i, &(q_s, q_e)) in q_spans.iter().enumerate() {
+            let off = flat_q_ids.len();
+            flat_q_ids.extend_from_slice(&txt_ids_list[i][q_s..q_e]);
+            q_raw_ranges.push((off, flat_q_ids.len() - off));
+        }
+        let flat_q_raw = self.backbone.embed_ids(&flat_q_ids)?.to_dtype(DType::F32)?;
+
+        // Deduplicate image-only BoxImageStaticFeats per unique Arc<MediaContext>
+        let mut static_cache: HashMap<usize, crate::model::box_head::BoxImageStaticFeats> =
+            HashMap::new();
+        let mut preds = Vec::with_capacity(n);
+        for i in 0..n {
+            let (vis_out, hp, wp, hg, wg, proj_len, m_len) = media_meta[i];
+            let (q_s, q_e) = q_spans[i];
+            let (q_off, q_len) = q_raw_ranges[i];
+            let media_ptr = Arc::as_ptr(&medias[i]) as usize;
+            if !static_cache.contains_key(&media_ptr) {
+                let sf = box_head.prepare_image_static_feats(vis_out, hp, wp)?;
+                static_cache.insert(media_ptr, sf);
+            }
+            let sf = &static_cache[&media_ptr];
+            let last_h = &last_h_vec[i];
+            let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
+            let vis_off = if has_glob { 2 } else { 1 };
+            let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
+            let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
+            let q_raw_toks = flat_q_raw.narrow(0, q_off, q_len)?;
+            let seq_len = m_len + txt_ids_list[i].len();
+            let pred = box_head.forward_single_with_static_feats(
+                sf,
+                &ctx_vis,
+                hg,
+                wg,
+                &q_toks,
+                Some(&q_raw_toks),
+                None,
+                0,
+                seq_len,
+            )?;
+            preds.push(pred);
+        }
+        Ok(preds)
+    }
+
     /// Run bounding-box grounding reusing an already-encoded single-image `MediaContext`
     /// (skips redundant SigLIP2 + `vision_projector` passes across multi-box or repeated-image requests).
     pub fn predict_box_with_media(

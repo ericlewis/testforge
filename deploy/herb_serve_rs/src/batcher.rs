@@ -64,11 +64,20 @@ struct BoxMediaJob {
     reply: oneshot::Sender<Result<(BoxPrediction, f64)>>,
 }
 
+struct BoxMediaBatchJob {
+    state: Value,
+    questions: Vec<Value>,
+    medias: Vec<Arc<MediaContext>>,
+    parse_json_state: bool,
+    reply: oneshot::Sender<Result<(Vec<BoxPrediction>, f64)>>,
+}
+
 enum WorkerMsg {
     ScoreMany(Vec<BatchItem>),
     EncodeMedia(MediaEncodeJob),
     Box(BoxJob),
     BoxWithMedia(BoxMediaJob),
+    BoxBatchWithMedia(BoxMediaBatchJob),
 }
 
 #[derive(Clone)]
@@ -153,6 +162,32 @@ impl DynamicBatcher {
                 state,
                 question,
                 media,
+                parse_json_state,
+                reply: reply_tx,
+            }))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("inference batcher dropped response channel"))?
+    }
+
+    pub async fn submit_box_batch_with_media(
+        &self,
+        state: Value,
+        questions: Vec<Value>,
+        medias: Vec<Arc<MediaContext>>,
+        parse_json_state: bool,
+    ) -> Result<(Vec<BoxPrediction>, f64)> {
+        if questions.is_empty() {
+            return Ok((Vec::new(), 0.0));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMsg::BoxBatchWithMedia(BoxMediaBatchJob {
+                state,
+                questions,
+                medias,
                 parse_json_state,
                 reply: reply_tx,
             }))
@@ -429,6 +464,21 @@ fn worker_loop(
                 );
                 let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                 let _ = job.reply.send(res.map(|p| (p, gpu_ms)));
+                if !rx.is_empty() {
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                }
+                continue;
+            }
+            WorkerMsg::BoxBatchWithMedia(job) => {
+                let t_gpu = Instant::now();
+                let res = engine.predict_box_batch_with_media(
+                    &job.state,
+                    &job.questions,
+                    &job.medias,
+                    job.parse_json_state,
+                );
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                let _ = job.reply.send(res.map(|ps| (ps, gpu_ms)));
                 if !rx.is_empty() {
                     concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                 }

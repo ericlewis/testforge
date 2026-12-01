@@ -1467,15 +1467,18 @@ async fn handle_keyed_eval_parsed(
 
     // 2. Box questions (default high_res=true unless caller passed high_res or max_patches)
     // Deduplicate image preprocessing & SigLIP2 encoding per target asset across all box questions
-    // (and across requests via `MediaContextCache`), fixing redundant per-question SigLIP2 passes.
+    // (and across requests via `MediaContextCache`), then run all box questions in a single
+    // packed varlen FlashAttention-2 UltraBERT backbone pass via `submit_box_batch_with_media`.
     if !box_qids.is_empty() {
         let box_high_res = validated
             .high_res_override
             .unwrap_or(max_patches.is_none());
         let mut box_media_by_target: HashMap<String, Arc<MediaContext>> = HashMap::new();
+        let mut box_instrs: Vec<Value> = Vec::with_capacity(box_qids.len());
+        let mut box_medias: Vec<Arc<MediaContext>> = Vec::with_capacity(box_qids.len());
 
-        for qid in box_qids {
-            let raw_instr = match &validated.questions[&qid] {
+        for qid in &box_qids {
+            let raw_instr = match &validated.questions[qid] {
                 ParsedQuestion::Box { instructions } => {
                     instructions.clone().unwrap_or_else(|| Value::String(String::new()))
                 }
@@ -1519,24 +1522,28 @@ async fn handle_keyed_eval_parsed(
                 encoded
             };
 
-            let cleaned_instr = replace_asset_placeholders(&raw_instr, &replacements);
-            let t_binf = Instant::now();
-            let (pred, gpu_ms) = match state
-                .batcher
-                .submit_box_with_media(cleaned_state.clone(), cleaned_instr, media_ctx, true)
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        serde_json::json!({ "detail": format!("Box inference error: {e}") }),
-                    )
-                }
-            };
-            let wall_ms = t_binf.elapsed().as_secs_f64() * 1000.0;
-            timings.infer_ms += gpu_ms;
-            timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
+            box_instrs.push(replace_asset_placeholders(&raw_instr, &replacements));
+            box_medias.push(media_ctx);
+        }
+
+        let t_binf = Instant::now();
+        let (preds, gpu_ms) = match state
+            .batcher
+            .submit_box_batch_with_media(cleaned_state.clone(), box_instrs, box_medias, true)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "detail": format!("Box inference error: {e}") }),
+                )
+            }
+        };
+        let wall_ms = t_binf.elapsed().as_secs_f64() * 1000.0;
+        timings.infer_ms += gpu_ms;
+        timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
+        for (qid, pred) in box_qids.into_iter().zip(preds.into_iter()) {
             total_input_tokens += pred.input_tokens;
             answers_by_qid.insert(qid, format_box_answer(&pred, strict));
         }
@@ -3532,5 +3539,115 @@ mod tests {
         let ca = body_a["answers"]["method"]["confidence"].as_f64().unwrap();
         let cb = body_b["answers"]["method"]["confidence"].as_f64().unwrap();
         assert!((ca - cb).abs() < 1e-5, "inline={ca} vs defer={cb}");
+    }
+
+    #[tokio::test]
+    async fn test_multi_box_batch_matches_single_box_parity() {
+        use base64::Engine as _;
+
+        let dir = make_synthetic_omni_dir();
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+        });
+        let app = build_router(state);
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(60, 180, 90));
+
+        // 1. Single batched multi-box request with 3 distinct box questions sharing 1 image
+        let multi_payload = serde_json::json!({
+            "model": "herb-omni",
+            "state": "<shelf>",
+            "assets": { "shelf": { "type": "image", "data_base64": png_b64 } },
+            "questions": {
+                "b1": { "type": "box", "instructions": "top left box" },
+                "b2": { "type": "box", "instructions": "bottom right item" },
+                "b3": { "type": "box", "instructions": "center bottle" }
+            }
+        });
+        let (st_m, body_m) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("TypeSafe-Danger-Zone-Images", "true")
+                .body(Body::from(multi_payload.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_m, StatusCode::OK);
+
+        // 2. Compare each question against an individual single-box request
+        for (qid, instr) in [
+            ("b1", "top left box"),
+            ("b2", "bottom right item"),
+            ("b3", "center bottle"),
+        ] {
+            let single_payload = serde_json::json!({
+                "model": "herb-omni",
+                "state": "<shelf>",
+                "assets": { "shelf": { "type": "image", "data_base64": png_b64 } },
+                "questions": {
+                    "b": { "type": "box", "instructions": instr }
+                }
+            });
+            let (st_s, body_s) = call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .header("TypeSafe-Danger-Zone-Images", "true")
+                    .body(Body::from(single_payload.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st_s, StatusCode::OK);
+            let bm = &body_m["answers"][qid];
+            let bs = &body_s["answers"]["b"];
+            for coord in ["top", "left", "bottom", "right"] {
+                let vm = bm["box"][coord].as_f64().unwrap();
+                let vs = bs["box"][coord].as_f64().unwrap();
+                assert!(
+                    (vm - vs).abs() < 1e-4,
+                    "{qid}.{coord} mismatch: batched={vm} vs single={vs}"
+                );
+            }
+            let cm = bm["confidence"].as_f64().unwrap();
+            let cs = bs["confidence"].as_f64().unwrap();
+            assert!((cm - cs).abs() < 1e-4, "{qid}.conf mismatch: {cm} vs {cs}");
+        }
     }
 }

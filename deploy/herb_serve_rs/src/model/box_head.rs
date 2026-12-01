@@ -567,11 +567,6 @@ impl SpatialBoxHead {
     }
 
     /// `SpatialBoxHead v2.5` forward pass supporting optional multi-image exemplar cross-reference.
-    ///
-    /// When `vis_ref_all` is `None` (or empty) and `q_ref_len == 0`, executes bit-identically to
-    /// `SpatialBoxHead v2`. When `q_ref_len > 0`, `q_tokens` is `[ctx_ref (q_ref_len); q_text_toks (Lq)]`
-    /// and `q_raw_tokens` (`[Lq, text_dim]`) is projected via `q_raw_proj` and added strictly to the
-    /// `[q_ref_len .. q_ref_len + Lq]` text slice (preventing `LnLinear` bias leak onto `ctx_ref`).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_single_with_cross_ref(
         &self,
@@ -587,46 +582,57 @@ impl SpatialBoxHead {
         q_ref_len: usize,
         input_tokens: usize,
     ) -> Result<BoxPrediction> {
+        let static_feats = self.prepare_image_static_feats(vis_patches, hp, wp)?;
+        self.forward_single_with_static_feats(
+            &static_feats,
+            ctx_vis,
+            hg,
+            wg,
+            q_tokens,
+            q_raw_tokens,
+            vis_ref_all,
+            q_ref_len,
+            input_tokens,
+        )
+    }
+}
+
+/// Precomputed image-only `SpatialBoxHead` tensors shared across multiple `box` questions
+/// targeting the same image (avoids repeating `vis_proj`, `vis_raw_proj`, `mag_proj`, `coord_0/2`,
+/// and `log_mag_t` normalization per question).
+pub struct BoxImageStaticFeats {
+    pub vp: Tensor,        // [hp*wp, vis_dim] FP32
+    pub base_vis: Tensor,  // [hp*wp, hidden_dim] FP32
+    pub coord_emb: Tensor, // [hp*wp, hidden_dim] FP32
+    pub ys: Vec<f32>,
+    pub xs: Vec<f32>,
+    pub hp: usize,
+    pub wp: usize,
+}
+
+impl SpatialBoxHead {
+    /// Precompute image-only static features on-device (zero D2H sync for Bessel `log1p(norm)`).
+    pub fn prepare_image_static_feats(
+        &self,
+        vis_patches: &Tensor,
+        hp: usize,
+        wp: usize,
+    ) -> Result<BoxImageStaticFeats> {
         let n_p = hp * wp;
         let vp = vis_patches.narrow(0, 0, n_p)?.to_dtype(DType::F32)?;
-        let cv = ctx_vis.narrow(0, 0, hg * wg)?.to_dtype(DType::F32)?;
-        let qt = q_tokens.to_dtype(DType::F32)?;
 
-        // log1p(norm) z-scored with Bessel's correction (matching PyTorch .std(dim=0))
-        let norms: Vec<f32> = vp.sqr()?.sum(D::Minus1)?.sqrt()?.to_vec1()?;
-        let log_mags: Vec<f32> = norms.iter().map(|&v| v.ln_1p()).collect();
-        let n_f = (log_mags.len().max(1)) as f64;
-        let mean_m = log_mags.iter().map(|&v| v as f64).sum::<f64>() / n_f;
-        let var_m = if log_mags.len() > 1 {
-            log_mags
-                .iter()
-                .map(|&v| {
-                    let d = (v as f64) - mean_m;
-                    d * d
-                })
-                .sum::<f64>()
-                / ((log_mags.len() - 1) as f64)
+        // log1p(norm) z-scored with Bessel's correction (matching PyTorch .std(dim=0)) on-device
+        let log_mags = (vp.sqr()?.sum(D::Minus1)?.sqrt()? + 1.0)?.log()?; // [n_p]
+        let log_mag_t = if n_p > 1 {
+            let mean = log_mags.mean_all()?;
+            let centered = log_mags.broadcast_sub(&mean)?;
+            let var = (centered.sqr()?.sum_all()? / ((n_p - 1) as f64))?;
+            let eps = Tensor::new(1e-4_f32, &self.device)?;
+            let std = var.sqrt()?.maximum(&eps)?;
+            centered.broadcast_div(&std)?.unsqueeze(1)?
         } else {
-            0.0
+            Tensor::zeros((n_p, 1), DType::F32, &self.device)?
         };
-        let std_m = var_m.sqrt().max(1e-4);
-        let z_mags: Vec<f32> = log_mags
-            .iter()
-            .map(|&v| (((v as f64) - mean_m) / std_m) as f32)
-            .collect();
-        let log_mag_t = Tensor::from_vec(z_mags, (n_p, 1), &self.device)?;
-
-        // Upsample contextualized UltraBERT visual tokens [hg, wg, D] -> [hp, wp, D]
-        let cv_2d = self
-            .ctx_proj
-            .forward(&cv)?
-            .reshape((hg, wg, self.hidden_dim))?
-            .permute((2, 0, 1))?
-            .contiguous()?; // [D, hg, wg]
-        let cv_up = interpolate_bilinear_2d_chw(&cv_2d, hp, wp)?
-            .permute((1, 2, 0))?
-            .contiguous()?
-            .reshape((n_p, self.hidden_dim))?;
 
         // Normalized 2D coordinate grid
         let ys: Vec<f32> = (0..hp).map(|i| (i as f32 + 0.5) / (hp as f32)).collect();
@@ -645,20 +651,68 @@ impl SpatialBoxHead {
             .coord_2
             .forward(&self.coord_0.forward(&coords_t)?.gelu_erf()?)?;
 
+        let base_vis = ((self.vis_proj.forward(&vp)?
+            + self.vis_raw_proj.forward(&(&vp * 0.04)?)?)?
+            + self.mag_proj.forward(&log_mag_t)?)?;
+
+        Ok(BoxImageStaticFeats {
+            vp,
+            base_vis,
+            coord_emb,
+            ys,
+            xs,
+            hp,
+            wp,
+        })
+    }
+
+    /// `SpatialBoxHead v2.5` forward pass reusing precomputed `BoxImageStaticFeats`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single_with_static_feats(
+        &self,
+        static_feats: &BoxImageStaticFeats,
+        ctx_vis: &Tensor,              // [hg*wg, text_dim]
+        hg: usize,
+        wg: usize,
+        q_tokens: &Tensor,             // [q_ref_len + Lq, text_dim]
+        q_raw_tokens: Option<&Tensor>, // [Lq, text_dim]
+        vis_ref_all: Option<&Tensor>,  // [n_ref, vis_dim]
+        q_ref_len: usize,
+        input_tokens: usize,
+    ) -> Result<BoxPrediction> {
+        let hp = static_feats.hp;
+        let wp = static_feats.wp;
+        let n_p = hp * wp;
+        let vp = &static_feats.vp;
+        let ys = &static_feats.ys;
+        let xs = &static_feats.xs;
+        let cv = ctx_vis.narrow(0, 0, hg * wg)?.to_dtype(DType::F32)?;
+        let qt = q_tokens.to_dtype(DType::F32)?;
+
+        // Upsample contextualized UltraBERT visual tokens [hg, wg, D] -> [hp, wp, D]
+        let cv_2d = self
+            .ctx_proj
+            .forward(&cv)?
+            .reshape((hg, wg, self.hidden_dim))?
+            .permute((2, 0, 1))?
+            .contiguous()?; // [D, hg, wg]
+        let cv_up = interpolate_bilinear_2d_chw(&cv_2d, hp, wp)?
+            .permute((1, 2, 0))?
+            .contiguous()?
+            .reshape((n_p, self.hidden_dim))?;
+
         let cross_ref_data = match vis_ref_all {
             Some(vref) if vref.dim(0)? > 0 => {
-                Some(compute_cross_ref_maps(&vp, vref, hp, wp, &self.device)?)
+                Some(compute_cross_ref_maps(vp, vref, hp, wp, &self.device)?)
             }
             _ => None,
         };
 
-        let mut f_vis = ((self.vis_proj.forward(&vp)? + self.vis_raw_proj.forward(&(&vp * 0.04)?)?)?
-            + self.mag_proj.forward(&log_mag_t)?)?;
-        f_vis = (f_vis + cv_up)?;
+        let mut f_vis = (&static_feats.base_vis + cv_up)?;
         if let (Some((sim_map_2d, _)), Some(cr)) = (&cross_ref_data, &self.cross_ref) {
             f_vis = (f_vis + cr.project_sim_map(sim_map_2d)?)?;
         }
-        let f = (&f_vis + coord_emb)?;
+        let f = (&f_vis + &static_feats.coord_emb)?;
 
         let mut qf = self.q_proj.forward(&qt)?;
         if let Some(qraw) = q_raw_tokens {
@@ -1201,6 +1255,40 @@ mod tests {
             15,
         )?;
         assert!(pred_ref_slice.top.is_finite() && pred_ref_slice.confidence.is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_static_feats_matches_bessel_reference_and_reuses_cleanly() -> Result<()> {
+        let dev = Device::Cpu;
+        let (vis_dim, text_dim, d) = (8, 8, 16);
+        let tmap = build_synthetic_box_tensors(vis_dim, text_dim, d, false, 0.0, 0.0, &dev)?;
+        let head = SpatialBoxHead::load(
+            vis_dim,
+            text_dim,
+            d,
+            2,
+            VarBuilder::from_tensors(tmap, DType::F32, &dev),
+            &dev,
+        )?;
+        let vis_data: Vec<f32> = (0..(4 * vis_dim))
+            .map(|i| ((i as f32) * 0.13).sin() * (1.0 + (i / vis_dim) as f32))
+            .collect();
+        let vis_scene = Tensor::from_vec(vis_data, (4, vis_dim), &dev)?;
+        let ctx_vis = Tensor::full(0.25_f32, (4, text_dim), &dev)?;
+        let q1 = Tensor::full(0.1_f32, (2, text_dim), &dev)?;
+        let q2 = Tensor::full(-0.2_f32, (3, text_dim), &dev)?;
+
+        let sf = head.prepare_image_static_feats(&vis_scene, 2, 2)?;
+        let p1_sf = head.forward_single_with_static_feats(&sf, &ctx_vis, 2, 2, &q1, Some(&q1), None, 0, 10)?;
+        let p1_direct = head.forward_single(&vis_scene, 2, 2, &ctx_vis, 2, 2, &q1, Some(&q1), 10)?;
+        let p2_sf = head.forward_single_with_static_feats(&sf, &ctx_vis, 2, 2, &q2, Some(&q2), None, 0, 11)?;
+        let p2_direct = head.forward_single(&vis_scene, 2, 2, &ctx_vis, 2, 2, &q2, Some(&q2), 11)?;
+
+        assert!((p1_sf.top - p1_direct.top).abs() < 1e-6);
+        assert!((p1_sf.confidence - p1_direct.confidence).abs() < 1e-6);
+        assert!((p2_sf.left - p2_direct.left).abs() < 1e-6);
+        assert!((p2_sf.confidence - p2_direct.confidence).abs() < 1e-6);
         Ok(())
     }
 }
