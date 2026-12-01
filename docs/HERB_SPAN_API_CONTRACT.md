@@ -155,6 +155,11 @@ Adding **`"type": "span"`** brings **calibrated token-level extraction and attri
    - No special `Danger-Zone` header required for text-only `span` extraction.
    - Emit standard `X-Herb-Upstream`, `X-Herb-Upstream-Ms`, `X-Herb-Cache`, and `Server-Timing` (`parse`, `decode`, `infer`, `total`).
 
+### 4.1 Model-Science & Attention Path Pins (`@vp-research` Co-Review)
+1. **Full-Bidirectional Pass for `span` (matches `box` Rule):** Because token-level `span` extraction reads contextualized hidden states over `target_text` inside `state`, `"type": "span"` questions MUST execute in a **full-bidirectional** pass (never prefix-isolated shared-state packed) so `target_text` tokens attend directly to `instructions` and `labels`.
+2. **Unified Open-Vocabulary Boundary + Label-Embedding Head (`SpanBilinearHead`):** Score candidate spans `(i, j)` via start/end biaffine/MLP projections + cosine similarity against inline-encoded `[LABEL]` span prototypes, and derive `present_prob = sigmoid(max_span_logit_or_cls)` with dedicated FP64 temperature calibration (`cal_span_T`) so UI threshold sliders are calibrated out of the box.
+3. **Zero-Regression Adapter Isolation (`TaskLoRALinear`):** Store mode-scoped gated LoRA adapters (`r=32`, `~17.7 MB` BF16 per mode, `adapters/span_{mode}.safetensors` or flat `backbone.layers.{i}.*.span_{mode}_lora_{A,B}`) behind a `ContextVar` gate, preserving exact `0.000000` logit parity on `noul`/`choice`/`score`/`box` when `active=False` (and zero vocab resize).
+
 ---
 
 ## 5. UI & Workbench Integration (`@vp-design` + `@vp-product` Alignment)
