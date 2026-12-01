@@ -64,4 +64,11 @@
 
 ## 8. `Cloudflare/clairic-flash` (9B) vs Herb System One
 
-- *Pending `eval_harness/clairic_flash_foil_20261201.json`.*
+
+| Model | Paradigm | Params | Accuracy | p50 (ms) | p95 (ms) | Output Tokens | Cost / 1M Reqs | Source |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `Cloudflare/clairic-flash` (9B `xgrammar`) | Autoregressive (`xgrammar`) | `9B` (`1.0x`) | 65.89% | 16796.62 | 17235.03 | `214.8` | $3732.58 | `clairic_flash_foil_20261201.json` |
+| **`Herb-150M`** (System One) | System One (0-tok) | `150M` (`60x smaller`) | 42.94% | 8.54 | 134.10 | `0` | $1.90 | `herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json` |
+| **`Herb-Omni`** (System One) | System One (0-tok) | `340M` (`26.5x smaller`) | 36.36% | — | — | `0` | — | `live_realworld_demo_pre_wave25.json` |
+
+> **Params:** `60x smaller` · **p50 Speedup:** `1966.8x` · **Cost Reduction:** `1966.8x` · **Herb `output_tokens`:** `0` (vs autoregressive `N`)
