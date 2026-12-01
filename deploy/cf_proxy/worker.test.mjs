@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import test from "node:test";
 import worker, { resolveUpstream } from "./src/worker.js";
+
+if (!globalThis.crypto) {
+  globalThis.crypto = webcrypto;
+}
 
 const ENV = {
   UPSTREAM_URL: "https://primary.example",
@@ -30,8 +35,12 @@ function installMockCaches() {
   return store;
 }
 
-test("resolveUpstream routes herb-omni and herb-240m-vl aliases and defaults to herb-150m", () => {
+test("resolveUpstream routes herb-omni (incl. herb-omni-340m) and herb-240m-vl aliases and defaults to herb-150m", () => {
   assert.deepEqual(resolveUpstream("herb-omni", ENV), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+  assert.deepEqual(resolveUpstream("herb-omni-340m", ENV), {
     base: "https://omni.example",
     target: "herb-omni",
   });
@@ -55,6 +64,21 @@ test("resolveUpstream routes herb-omni and herb-240m-vl aliases and defaults to 
     base: "https://primary.example",
     target: "herb-150m",
   });
+});
+
+test("OPTIONS preflight advertises Content-Encoding and TypeSafe-Danger-Zone-Audio", async () => {
+  const resp = await worker.fetch(
+    new Request("https://herb.ericlewis.ai/v1/systemone", { method: "OPTIONS" }),
+    ENV,
+    CTX,
+  );
+  assert.equal(resp.status, 204);
+  assert.equal(resp.headers.get("Access-Control-Allow-Origin"), "*");
+  const allowHeaders = resp.headers.get("Access-Control-Allow-Headers") || "";
+  assert.ok(allowHeaders.includes("Content-Encoding"));
+  assert.ok(allowHeaders.includes("TypeSafe-Danger-Zone-Audio"));
+  assert.ok(allowHeaders.includes("TypeSafe-Danger-Zone-Images"));
+  assert.ok(allowHeaders.includes("X-Herb-Model"));
 });
 
 test("GET /health routes by ?model= query or X-Herb-Model header", async () => {
@@ -108,13 +132,23 @@ test("GET /v1/models aggregates multimodal models without waking multimodal orig
     const data = await resp.json();
     const names = data.models.map((m) => m.name);
     assert.ok(names.includes("herb-150m"));
+    assert.ok(names.includes("herb-omni-340m"));
     assert.ok(names.includes("herb-omni"));
+    assert.ok(names.includes("herb-omni-latest"));
     assert.ok(names.includes("herb-240m-vl"));
-    const omniEntry = data.models.find((m) => m.name === "herb-omni");
+    const omniEntry = data.models.find((m) => m.name === "herb-omni-340m");
     assert.ok(omniEntry.description.includes("box"));
     const vlEntry = data.models.find((m) => m.name === "herb-240m-vl");
     assert.ok(vlEntry.description.includes("box"));
     assert.deepEqual(seen, ["https://primary.example/v1/models"]);
+
+    // When VL_UPSTREAM_URL is omitted (live config), herb-240m-vl is omitted while herb-omni-340m remains.
+    installMockCaches();
+    const liveEnv = { ...ENV, VL_UPSTREAM_URL: undefined };
+    const liveResp = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), liveEnv, CTX);
+    const liveNames = (await liveResp.json()).models.map((m) => m.name);
+    assert.ok(liveNames.includes("herb-omni-340m"));
+    assert.ok(!liveNames.includes("herb-240m-vl"));
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -177,10 +211,31 @@ test("POST /v1/systemone routes small JSON, large JSON (>512 KiB), and multipart
     assert.equal(rMp.headers.get("X-Herb-Upstream"), "herb-omni");
     assert.equal(rMp.headers.get("X-Herb-Cache"), "PASS");
 
+    // 4. zstd-compressed JSON + TypeSafe-Danger-Zone-Audio forwarded to herb-omni via X-Herb-Model
+    const rZstd = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "zstd",
+          "X-Herb-Model": "herb-omni-340m",
+          "TypeSafe-Danger-Zone-Audio": "true",
+        },
+        body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(rZstd.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(rZstd.headers.get("X-Herb-Cache"), "PASS");
+    assert.equal(seen[3].headers.get("content-encoding"), "zstd");
+    assert.equal(seen[3].headers.get("typesafe-danger-zone-audio"), "true");
+
     assert.deepEqual(
       seen.map((s) => s.url),
       [
         "https://vl.example/v1/systemone",
+        "https://omni.example/v1/systemone",
         "https://omni.example/v1/systemone",
         "https://omni.example/v1/systemone",
       ],

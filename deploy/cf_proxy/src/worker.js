@@ -4,10 +4,12 @@ const DEFAULT_CACHE_TTL_SECONDS = 86400;
 const MODELS_CACHE_TTL_SECONDS = 300;
 const CORS_ALLOW_HEADERS = [
   "Content-Type",
+  "Content-Encoding",
   "Authorization",
   "Cache-Control",
   "Pragma",
   "TypeSafe-Danger-Zone-Images",
+  "TypeSafe-Danger-Zone-Audio",
   "TypeSafe-Danger-Zone-Long-Context",
   "X-Herb-Model",
   "X-Scale-Up-Timeout",
@@ -15,13 +17,20 @@ const CORS_ALLOW_HEADERS = [
 const CORS_EXPOSE_HEADERS = "X-Herb-Cache, X-Herb-Upstream, X-Herb-Upstream-Ms, X-Herb-Cache-Key";
 const FORWARDED_HEADER_NAMES = [
   "content-type",
+  "content-encoding",
   "accept",
   "typesafe-danger-zone-images",
+  "typesafe-danger-zone-audio",
   "typesafe-danger-zone-long-context",
   "x-scale-up-timeout",
 ];
 
-const OMNI_MODEL_NAMES = new Set(["herb-omni", "ericlewis/herb-omni", "herb-omni-latest"]);
+const OMNI_MODEL_NAMES = new Set([
+  "herb-omni",
+  "herb-omni-340m",
+  "ericlewis/herb-omni",
+  "herb-omni-latest",
+]);
 const VL_MODEL_NAMES = new Set(["herb-240m-vl", "ericlewis/herb-240m-vl", "herb-vl-latest"]);
 
 const DIRECT_POST_PATHS = new Set([
@@ -65,18 +74,18 @@ function buildStaticModelEntries(env) {
   if (cleanBaseUrl(env.OMNI_UPSTREAM_URL)) {
     entries.push(
       {
-        name: "herb-omni",
-        description: "herb-omni multimodal decision model (text, vision, audio; noul, choice, score, box).",
+        name: "herb-omni-340m",
+        description: "herb-omni-340m multimodal decision model (text, vision, audio; noul, choice, score, box).",
         release_date: "2026-11-30",
       },
       {
-        name: "ericlewis/herb-omni",
-        description: "Alias for herb-omni.",
+        name: "herb-omni",
+        description: "Alias for herb-omni-340m.",
         release_date: "2026-11-30",
       },
       {
         name: "herb-omni-latest",
-        description: "Alias for herb-omni.",
+        description: "Alias for herb-omni-340m.",
         release_date: "2026-11-30",
       }
     );
@@ -597,6 +606,7 @@ export default {
     }
 
     const reqContentType = (request.headers.get("content-type") || "").toLowerCase();
+    const reqContentEncoding = (request.headers.get("content-encoding") || "").trim().toLowerCase();
     const rawLength = Number.parseInt(request.headers.get("content-length") || "", 10);
 
     if (
@@ -604,7 +614,10 @@ export default {
       url.pathname === "/v1/systemone" &&
       reqContentType.startsWith("application/json")
     ) {
-      if (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES) {
+      if (
+        reqContentEncoding ||
+        (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
+      ) {
         const selected = resolveUpstream(headerModel, env);
         return passthrough({
           request,
@@ -670,6 +683,7 @@ export default {
         q: url.search,
         lc: (request.headers.get("typesafe-danger-zone-long-context") || "").trim().toLowerCase(),
         img: (request.headers.get("typesafe-danger-zone-images") || "").trim().toLowerCase(),
+        aud: (request.headers.get("typesafe-danger-zone-audio") || "").trim().toLowerCase(),
         body: canonicalize(parsed),
       };
       const hash = await sha256Hex(JSON.stringify(keyPayload));
@@ -700,23 +714,12 @@ export default {
       url.pathname === "/v1/systemone" &&
       reqContentType.startsWith("multipart/form-data")
     ) {
-      if (headerModel) {
+      if (
+        headerModel ||
+        reqContentEncoding ||
+        (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
+      ) {
         const selected = resolveUpstream(headerModel, env);
-        return passthrough({
-          request,
-          env,
-          url,
-          upstreamBase: selected.base,
-          upstreamTarget: selected.target,
-          body: request.body,
-          cacheLabel: "PASS",
-          forceNoStore: false,
-          startMs,
-        });
-      }
-
-      if (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES) {
-        const selected = resolveUpstream(null, env);
         return passthrough({
           request,
           env,
@@ -769,7 +772,11 @@ export default {
       DIRECT_POST_PATHS.has(url.pathname) &&
       reqContentType.includes("application/json")
     ) {
-      if (headerModel || (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)) {
+      if (
+        headerModel ||
+        reqContentEncoding ||
+        (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
+      ) {
         const selected = resolveUpstream(headerModel, env);
         return passthrough({
           request,

@@ -4,15 +4,15 @@ Edge proxy and deterministic response cache in front of the Hugging Face Dedicat
 
 ## Behavior
 - **Model-based upstream routing:**
-  - `herb-omni`, `ericlewis/herb-omni`, `herb-omni-latest` → `OMNI_UPSTREAM_URL` (`herb-omni` on L4)
-  - `herb-240m-vl`, `ericlewis/herb-240m-vl`, `herb-vl-latest` → `VL_UPSTREAM_URL` (`herb-240m-vl` on L4)
+  - `herb-omni-340m`, `herb-omni`, `ericlewis/herb-omni`, `herb-omni-latest` → `OMNI_UPSTREAM_URL` (`herb-omni` on L4)
+  - `herb-240m-vl`, `ericlewis/herb-240m-vl`, `herb-vl-latest` → `VL_UPSTREAM_URL` (optional; omitted when retired)
   - `herb-150m`, `ericlewis/herb-150m`, `herb-latest` (or default) → `UPSTREAM_URL` (`herb-150m-rs` on L4)
   - Responses include `X-Herb-Upstream: herb-150m | herb-omni | herb-240m-vl`.
-- **`POST /v1/systemone` (`application/json`, `<= 512 KiB`):** Canonicalizes JSON object keys recursively, hashes `(CACHE_VERSION, upstream, path, query, TypeSafe-Danger-Zone-* headers, canonical_body)` with SHA-256, and caches `200 application/json` responses in Cloudflare's edge `caches.default` under a synthetic `GET` key (`X-Herb-Cache: HIT | MISS | BYPASS | SKIP`). Larger JSON payloads and `multipart/form-data` uploads bypass edge cache (`X-Herb-Cache: PASS`) while still routing by `model` (or `X-Herb-Model`).
-- **`GET /v1/models`:** Returns aggregated `herb-150m`, `herb-omni`, and `herb-240m-vl` entries without waking scaled-to-zero multimodal replicas, cached per PoP for 300s (`CACHE_VERSION`-scoped).
-- **`GET /health`:** Never cached (`Cache-Control: no-store`, `X-Herb-Cache: BYPASS`). Supports `?model=herb-omni` or `?model=herb-240m-vl` (or `X-Herb-Model` header).
+- **`POST /v1/systemone` (`application/json`, `<= 512 KiB`):** Canonicalizes JSON object keys recursively, hashes `(CACHE_VERSION, upstream, path, query, TypeSafe-Danger-Zone-* headers, canonical_body)` with SHA-256, and caches `200 application/json` responses in Cloudflare's edge `caches.default` under a synthetic `GET` key (`X-Herb-Cache: HIT | MISS | BYPASS | SKIP`). Larger JSON payloads, `Content-Encoding: zstd` payloads, and `multipart/form-data` uploads bypass edge cache (`X-Herb-Cache: PASS`) while still routing by `model` (or `X-Herb-Model`).
+- **`GET /v1/models`:** Returns aggregated `herb-150m` and `herb-omni-340m` (plus optional `herb-240m-vl` if `VL_UPSTREAM_URL` is configured) entries without waking scaled-to-zero multimodal replicas, cached per PoP for 300s (`CACHE_VERSION`-scoped).
+- **`GET /health`:** Never cached (`Cache-Control: no-store`, `X-Herb-Cache: BYPASS`). Supports `?model=herb-omni` / `?model=herb-omni-340m` (or `X-Herb-Model` header).
 - **All other routes** (`/`, `/v1/decide`, `/v1/choose`, `/v1/verify`, `/v1/score`, `/v1/ask_many`, `/v1/decide_batch`): Routed by JSON `model` or `X-Herb-Model` header and streamed to upstream (`X-Herb-Cache: PASS`).
-- **CORS:** Full preflight (`OPTIONS -> 204`) and permissive `Access-Control-Allow-Origin: *` headers on every response, exposing `X-Herb-Cache`, `X-Herb-Upstream`, `X-Herb-Upstream-Ms`, and `X-Herb-Cache-Key`.
+- **CORS:** Full preflight (`OPTIONS -> 204`, including `Content-Encoding` and `TypeSafe-Danger-Zone-Audio`) and permissive `Access-Control-Allow-Origin: *` headers on every response, exposing `X-Herb-Cache`, `X-Herb-Upstream`, `X-Herb-Upstream-Ms`, and `X-Herb-Cache-Key`.
 - **Optional protected origin auth:** If an `HF_TOKEN` Worker secret is configured, the proxy injects `Authorization: Bearer <HF_TOKEN>` on upstream requests.
 - **Origin-adjacent placement & API-friendly security:** `herb-proxy` uses targeted placement (`region: "aws:us-east-1"`) to sit adjacent to the `aws/us-east-1` HF endpoint and concentrate edge cache hits in one PoP, and Browser Integrity Check is disabled via a Configuration Rule scoped to `herb.ericlewis.ai`.
 
