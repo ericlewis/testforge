@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""CLI builder for the commercial-clean, zero-leakage `guardrail_tool_v1` data pack.
+"""CLI builder for the commercial-clean, zero-leakage `guardrail_tool_v2` data pack.
 
-Outputs (`--out-dir`, default `~/bucket/data_packs/guardrail_tool_v1`):
-  - `train.jsonl` (`parse_tern_parquet_row`-compatible `noul` + `choice` records)
+Outputs (`--out-dir`, default `~/bucket/data_packs/guardrail_tool_v2`):
+  - `train.jsonl` (`parse_tern_parquet_row`-compatible `noul` + `choice` + multi-question `When2Call` records)
   - `manifest.json` (`typed_decisions_master_v1`-compatible metadata)
   - `eval_firewall_receipt.json` (`verdict: "GO"`, `total_violations: 0`)
 """
@@ -24,15 +24,16 @@ from testforge.data.guardrail_tool_pack import build_guardrail_tool_pack  # noqa
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Build commercial-clean guardrail_tool_v1 training pack")
+    ap = argparse.ArgumentParser(description="Build commercial-clean guardrail_tool_v2 training pack")
     ap.add_argument(
         "--out-dir",
         type=Path,
-        default=Path("~/bucket/data_packs/guardrail_tool_v1").expanduser(),
+        default=Path("~/bucket/data_packs/guardrail_tool_v2").expanduser(),
     )
-    ap.add_argument("--target-rows", type=int, default=44_000)
+    ap.add_argument("--target-rows", type=int, default=46_000)
     ap.add_argument("--seed", type=int, default=20261201)
     ap.add_argument("--snapshot-dir", type=Path, default=None)
+    ap.add_argument("--when2call-snapshot-dir", type=Path, default=None)
     ap.add_argument(
         "--firewall",
         type=Path,
@@ -60,6 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target_rows=args.target_rows,
         seed=args.seed,
         snapshot_dir=args.snapshot_dir.expanduser() if args.snapshot_dir else None,
+        when2call_snapshot_dir=args.when2call_snapshot_dir.expanduser() if args.when2call_snapshot_dir else None,
         firewall_path=args.firewall.expanduser() if args.firewall else None,
         fixed1k_path=args.fixed1k.expanduser() if args.fixed1k else None,
         eval_cal_dir=args.eval_cal_dir.expanduser() if args.eval_cal_dir else None,
