@@ -429,7 +429,7 @@ def verify_herb_site(
                 code, hdrs, raw = http_fn(
                     "POST",
                     f"{base}/v1/systemone",
-                    {"Content-Type": "application/json", "X-Herb-Model": "herb-150m"},
+                    {"Content-Type": "application/json", "X-Herb-Model": "herb-150m", "Cache-Control": "no-store"},
                     json.dumps(p_body).encode("utf-8"),
                     timeout,
                 )
@@ -494,7 +494,7 @@ def verify_herb_site(
             code, hdrs, raw = http_fn(
                 "POST",
                 f"{base}/v1/systemone",
-                {"Content-Type": "application/json", "X-Herb-Model": "herb-150m"},
+                {"Content-Type": "application/json", "X-Herb-Model": "herb-150m", "Cache-Control": "no-store"},
                 body,
                 timeout,
             )
@@ -531,7 +531,7 @@ def verify_herb_site(
             code, _hdrs, raw = http_fn(
                 "POST",
                 f"{base}/v1/systemone",
-                {"Content-Type": "application/json", "X-Herb-Model": "herb-150m"},
+                {"Content-Type": "application/json", "X-Herb-Model": "herb-150m", "Cache-Control": "no-store"},
                 body,
                 timeout,
             )
