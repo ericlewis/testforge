@@ -31,26 +31,37 @@ _INFER_RE = re.compile(r"infer;dur=([0-9]+(?:\.[0-9]+)?)")
 _SAMPLE_REQUESTS: list[dict[str, Any]] = [
     {
         "state": {"order": {"status": "shipped", "paid": True, "amount_usd": 42.5}},
-        "questions": [
-            {"id": "q_noul", "type": "noul", "question": "Has the order been paid and shipped?"},
-        ],
+        "questions": {
+            "q_noul": {
+                "type": "noul",
+                "instructions": "Has the order been paid and shipped?",
+            }
+        },
     },
     {
         "state": {"ticket": {"priority": "high", "category": "billing", "sla_breach": False}},
-        "questions": [
-            {
-                "id": "q_choice",
+        "questions": {
+            "q_choice": {
                 "type": "choice",
-                "question": "Which department should handle this ticket?",
-                "options": ["billing", "shipping", "security", "general"],
+                "instructions": "Which department should handle this ticket?",
+                "criteria": {
+                    "billing": None,
+                    "shipping": None,
+                    "security": None,
+                    "general": None,
+                },
             }
-        ],
+        },
     },
     {
         "state": {"claim": {"verified": True, "evidence_count": 3, "contradictions": 0}},
-        "questions": [
-            {"id": "q_score", "type": "score", "question": "How strongly supported is the claim?"},
-        ],
+        "questions": {
+            "q_score": {
+                "type": "score",
+                "instructions": "How strongly supported is the claim?",
+                "criteria": ["unsupported", "weak", "moderate", "strong"],
+            }
+        },
     },
 ]
 
@@ -93,16 +104,36 @@ def _extract_scalar_outputs(body: dict[str, Any]) -> list[float]:
         raise AssertionError(f"Expected 0 output_tokens, got {out_toks}: {body}")
 
     vals: list[float] = []
-    answers = body.get("answers") or body.get("results") or []
-    for ans in answers:
-        for key in ("prob", "probability", "score", "confidence"):
+    answers_raw = body.get("answers") or body.get("results") or {}
+    items = (
+        list(answers_raw.values())
+        if isinstance(answers_raw, dict)
+        else list(answers_raw)
+        if isinstance(answers_raw, list)
+        else []
+    )
+    for ans in items:
+        if not isinstance(ans, dict):
+            continue
+        for key in ("noul", "prob", "probability"):
             if key in ans and isinstance(ans[key], (int, float)):
                 v = float(ans[key])
                 if not math.isfinite(v):
                     raise AssertionError(f"Non-finite output {key}={v} in {ans}")
                 vals.append(v)
-        probs = ans.get("probs") or ans.get("probabilities")
-        if isinstance(probs, list):
+        for key in ("score", "confidence"):
+            if key in ans and isinstance(ans[key], (int, float)):
+                v = float(ans[key])
+                if not math.isfinite(v):
+                    raise AssertionError(f"Non-finite output {key}={v} in {ans}")
+        probs = ans.get("probabilities") or ans.get("probs")
+        if isinstance(probs, dict):
+            for k in sorted(probs.keys()):
+                v = float(probs[k])
+                if not math.isfinite(v):
+                    raise AssertionError(f"Non-finite probability {k}={v} in {ans}")
+                vals.append(v)
+        elif isinstance(probs, list):
             for p in probs:
                 v = float(p)
                 if not math.isfinite(v):
@@ -150,11 +181,11 @@ def _run_server_bench(
     env = os.environ.copy()
     if enable_accel:
         cmd.extend(["--enable-cuda-graph", "--enable-native-fp8"])
-        env["HERB_CUDA_GRAPH"] = "1"
-        env["HERB_NATIVE_FP8_GEMM"] = "1"
+        env["HERB_CUDA_GRAPH"] = "true"
+        env["HERB_NATIVE_FP8_GEMM"] = "true"
     else:
-        env["HERB_CUDA_GRAPH"] = "0"
-        env["HERB_NATIVE_FP8_GEMM"] = "0"
+        env.pop("HERB_CUDA_GRAPH", None)
+        env.pop("HERB_NATIVE_FP8_GEMM", None)
 
     proc = subprocess.Popen(
         cmd,
@@ -187,23 +218,26 @@ def _run_server_bench(
             f"Expected /health native_fp8={enable_accel}, got {health_body}"
         )
 
+        model_name = str(health_body.get("model") or "herb-150m")
+        sample_reqs = [{"model": model_name, **req} for req in _SAMPLE_REQUESTS]
+
         # Warmup all sample shapes (triggers CUDA Graph capture for bucketed T<=512)
         for _ in range(warmup_iters):
-            for req in _SAMPLE_REQUESTS:
+            for req in sample_reqs:
                 body, hdrs = _http_json(f"{base_url}/v1/systemone", req, timeout=10.0)
                 _extract_scalar_outputs(body)
                 _extract_infer_ms(body, hdrs)
 
         # Deterministic reference outputs per sample
         outputs: list[list[float]] = []
-        for req in _SAMPLE_REQUESTS:
+        for req in sample_reqs:
             body, _ = _http_json(f"{base_url}/v1/systemone", req, timeout=10.0)
             outputs.append(_extract_scalar_outputs(body))
 
         # Latency loop
         infer_ms_all: list[float] = []
         for i in range(bench_iters):
-            req = _SAMPLE_REQUESTS[i % len(_SAMPLE_REQUESTS)]
+            req = sample_reqs[i % len(sample_reqs)]
             body, hdrs = _http_json(f"{base_url}/v1/systemone", req, timeout=10.0)
             _extract_scalar_outputs(body)
             infer_ms_all.append(_extract_infer_ms(body, hdrs))

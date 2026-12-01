@@ -20,7 +20,7 @@ use candle_core::cuda_backend::cudarc::driver::{sys, CudaGraph};
 
 /// Default fixed-shape token-length buckets for CUDA Graph capture.
 /// Requests longer than the largest bucket fall back cleanly to eager varlen FA2.
-pub const DEFAULT_SEQ_BUCKETS: &[usize] = &[48, 64, 128, 256, 512];
+pub const DEFAULT_SEQ_BUCKETS: &[usize] = &[48, 64, 80, 96, 128, 192, 256, 384, 512];
 
 /// Returns the smallest bucket >= `seq_len`, or `None` if `seq_len` exceeds all buckets.
 pub fn select_seq_bucket(seq_len: usize, buckets: &[usize]) -> Option<usize> {
@@ -28,6 +28,12 @@ pub fn select_seq_bucket(seq_len: usize, buckets: &[usize]) -> Option<usize> {
         return buckets.first().copied();
     }
     buckets.iter().copied().find(|&b| b >= seq_len)
+}
+
+/// Returns the smallest bucket strictly > `seq_len` (so varlen segment 1 `[seq_len..bucket]`
+/// always has >= 1 token and FlashAttention-2 never sees a zero-length trailing segment).
+pub fn select_strict_seq_bucket(seq_len: usize, buckets: &[usize]) -> Option<usize> {
+    buckets.iter().copied().find(|&b| b > seq_len)
 }
 
 /// Disables per-tensor `cuEventRecord` tracking on a single-stream CUDA worker.
@@ -147,15 +153,17 @@ impl GraphBucketKey {
 #[cfg(feature = "cuda")]
 struct CapturedEntry {
     input_var: Var,
+    input_b_var: Option<Var>,
     output_var: Var,
     graph: CudaGraph,
 }
 
 /// Thread-confined CUDA Graph bucket cache.
 ///
-/// Per NVIDIA driver rules, `CUgraph` / `CUgraphExec` objects are not internally thread-safe
-/// and belong exclusively to the single-threaded GPU execution worker (`batcher.rs`).
+/// Per NVIDIA driver rules, `CUgraph` / `CUgraphExec` objects are not internally thread-safe;
+/// callers storing this cache on a `Sync` model wrap it in a `Mutex` so every access is serialized.
 pub struct CudaGraphBucketCache<K: Eq + Hash> {
+    #[allow(dead_code)]
     max_entries: usize,
     #[cfg(feature = "cuda")]
     entries: HashMap<K, CapturedEntry>,
@@ -164,6 +172,9 @@ pub struct CudaGraphBucketCache<K: Eq + Hash> {
     capture_hits: u64,
     capture_misses: u64,
 }
+
+// SAFETY: Access is serialized externally via `Mutex` on the single-stream GPU worker.
+unsafe impl<K: Eq + Hash + Send> Send for CudaGraphBucketCache<K> {}
 
 impl<K: Eq + Hash> CudaGraphBucketCache<K> {
     pub fn new(max_entries: usize) -> Self {
@@ -287,6 +298,7 @@ impl<K: Eq + Hash> CudaGraphBucketCache<K> {
                     key,
                     CapturedEntry {
                         input_var,
+                        input_b_var: None,
                         output_var,
                         graph,
                     },
@@ -306,6 +318,258 @@ impl<K: Eq + Hash> CudaGraphBucketCache<K> {
     {
         self.capture_misses += 1;
         f(input)
+    }
+
+    /// Two-input variant (`ids_var`, `cu_seqlens_var`) returning the static `output_var` tensor
+    /// directly without an extra device copy (safe on serialized single-stream GPU worker).
+    #[cfg(feature = "cuda")]
+    pub fn run_or_capture_pair<F>(
+        &mut self,
+        key: K,
+        in_a: &Tensor,
+        in_b: &Tensor,
+        mut f: F,
+    ) -> Result<Tensor>
+    where
+        F: FnMut(&Tensor, &Tensor) -> Result<Tensor>,
+    {
+        if !is_capture_safe_device(in_a.device()) {
+            return f(in_a, in_b);
+        }
+
+        if let Some(entry) = self.entries.get(&key) {
+            if let Some(ref b_var) = entry.input_b_var {
+                if entry.input_var.shape() == in_a.shape()
+                    && entry.input_var.dtype() == in_a.dtype()
+                    && b_var.shape() == in_b.shape()
+                    && b_var.dtype() == in_b.dtype()
+                {
+                    if let Ok(cuda_dev) = in_a.device().as_cuda_device() {
+                        let _ = cuda_dev.cuda_stream().context().bind_to_thread();
+                    }
+                    entry.input_var.set(in_a)?;
+                    b_var.set(in_b)?;
+                    entry
+                        .graph
+                        .launch()
+                        .map_err(|e| anyhow::anyhow!("CUDA graph pair launch failed: {e:?}"))?;
+                    self.capture_hits += 1;
+                    return Ok(entry.output_var.as_tensor().clone());
+                }
+            }
+        }
+
+        if self.entries.len() >= self.max_entries {
+            return f(in_a, in_b);
+        }
+
+        let cuda_dev = in_a.device().as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let input_var = Var::zeros(in_a.shape().clone(), in_a.dtype(), in_a.device())?;
+        let input_b_var = Var::zeros(in_b.shape().clone(), in_b.dtype(), in_b.device())?;
+        input_var.set(in_a)?;
+        input_b_var.set(in_b)?;
+
+        let _htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
+        let _ = f(input_var.as_tensor(), input_b_var.as_tensor())?;
+        let sample_out = f(input_var.as_tensor(), input_b_var.as_tensor())?;
+        let output_var = Var::zeros(
+            sample_out.shape().clone(),
+            sample_out.dtype(),
+            sample_out.device(),
+        )?;
+        drop(sample_out);
+        stream
+            .synchronize()
+            .map_err(|e| anyhow::anyhow!("CUDA stream sync pre-capture failed: {e:?}"))?;
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| anyhow::anyhow!("cuStreamBeginCapture failed: {e:?}"))?;
+
+        let capture_result = (|| -> Result<()> {
+            let out = f(input_var.as_tensor(), input_b_var.as_tensor())?;
+            output_var.set(&out)?;
+            drop(out);
+            Ok(())
+        })();
+        let graph_opt = stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .map_err(|e| anyhow::anyhow!("cuStreamEndCapture failed: {e:?}"))?;
+
+        match (capture_result, graph_opt) {
+            (Ok(()), Some(graph)) => {
+                graph
+                    .upload()
+                    .map_err(|e| anyhow::anyhow!("cuGraphUpload failed: {e:?}"))?;
+                graph
+                    .launch()
+                    .map_err(|e| anyhow::anyhow!("initial pair cuGraphLaunch failed: {e:?}"))?;
+                let ret = output_var.as_tensor().clone();
+                self.entries.insert(
+                    key,
+                    CapturedEntry {
+                        input_var,
+                        input_b_var: Some(input_b_var),
+                        output_var,
+                        graph,
+                    },
+                );
+                self.capture_misses += 1;
+                Ok(ret)
+            }
+            (Err(err), _) => Err(err),
+            (Ok(()), None) => f(in_a, in_b),
+        }
+    }
+
+    /// Zero-allocation two-`u32`-slice variant with caller-owned persistent `static_out`:
+    /// - Writes `in_a_slice` and `in_b_slice` directly HtoD into the captured `Var` buffers
+    ///   (eliminating `Tensor::from_vec` `cudaMalloc`/`DtoD`/`cudaFree` on every request).
+    /// - Executes `f(ids_var, cu_var)` directly into `static_out` (eliminating `output_var.set`).
+    #[cfg(feature = "cuda")]
+    pub fn run_or_capture_u32_slices_static_out<F>(
+        &mut self,
+        key: K,
+        device: &Device,
+        in_a_slice: &[u32],
+        in_b_slice: &[u32],
+        static_out: &Tensor,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Tensor, &Tensor) -> Result<()>,
+    {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        use candle_core::cuda_backend::CudaStorageSlice;
+        use candle_core::{CudaStorage, Storage};
+
+        let copy_u32_htod = |dst_var: &Var, src: &[u32]| -> Result<()> {
+            let cuda_dev = dst_var.device().as_cuda_device()?;
+            let stream = cuda_dev.cuda_stream();
+            let _ = stream.context().bind_to_thread();
+            let (st, lay) = dst_var.as_tensor().storage_and_layout();
+            let dst_ptr = match &*st {
+                Storage::Cuda(CudaStorage {
+                    slice: CudaStorageSlice::U32(s),
+                    ..
+                }) => {
+                    let (p, _g) = s.device_ptr(&stream);
+                    p + (lay.start_offset() * std::mem::size_of::<u32>()) as u64
+                }
+                _ => anyhow::bail!("expected CUDA U32 Var for direct HtoD copy"),
+            };
+            let res = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dst_ptr,
+                    src.as_ptr().cast(),
+                    std::mem::size_of_val(src),
+                    stream.cu_stream(),
+                )
+            };
+            if res != sys::CUresult::CUDA_SUCCESS {
+                anyhow::bail!("cuMemcpyHtoDAsync_v2 failed: {res:?}");
+            }
+            Ok(())
+        };
+
+        if !is_capture_safe_device(device) {
+            let a_t = Tensor::from_slice(in_a_slice, in_a_slice.len(), device)?;
+            let b_t = Tensor::from_slice(in_b_slice, in_b_slice.len(), device)?;
+            return f(&a_t, &b_t);
+        }
+
+        if let Some(entry) = self.entries.get(&key) {
+            if let Some(ref b_var) = entry.input_b_var {
+                if entry.input_var.elem_count() == in_a_slice.len()
+                    && b_var.elem_count() == in_b_slice.len()
+                {
+                    copy_u32_htod(&entry.input_var, in_a_slice)?;
+                    copy_u32_htod(b_var, in_b_slice)?;
+                    entry
+                        .graph
+                        .launch()
+                        .map_err(|e| anyhow::anyhow!("CUDA graph static-out launch failed: {e:?}"))?;
+                    self.capture_hits += 1;
+                    return Ok(());
+                }
+            }
+        }
+
+        if self.entries.len() >= self.max_entries {
+            let a_t = Tensor::from_slice(in_a_slice, in_a_slice.len(), device)?;
+            let b_t = Tensor::from_slice(in_b_slice, in_b_slice.len(), device)?;
+            return f(&a_t, &b_t);
+        }
+
+        let cuda_dev = device.as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let _ = stream.context().bind_to_thread();
+        let input_var = Var::zeros(in_a_slice.len(), DType::U32, device)?;
+        let input_b_var = Var::zeros(in_b_slice.len(), DType::U32, device)?;
+        copy_u32_htod(&input_var, in_a_slice)?;
+        copy_u32_htod(&input_b_var, in_b_slice)?;
+
+        let _htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
+        f(input_var.as_tensor(), input_b_var.as_tensor())?;
+        f(input_var.as_tensor(), input_b_var.as_tensor())?;
+        // Dummy tiny Var for CapturedEntry bookkeeping; real output lives in caller's `static_out`.
+        let output_var = Var::zeros(1, static_out.dtype(), device)?;
+        stream
+            .synchronize()
+            .map_err(|e| anyhow::anyhow!("CUDA stream sync pre-capture failed: {e:?}"))?;
+
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(|e| anyhow::anyhow!("cuStreamBeginCapture failed: {e:?}"))?;
+
+        let capture_result = f(input_var.as_tensor(), input_b_var.as_tensor());
+        let graph_opt = stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .map_err(|e| anyhow::anyhow!("cuStreamEndCapture failed: {e:?}"))?;
+
+        match (capture_result, graph_opt) {
+            (Ok(()), Some(graph)) => {
+                graph
+                    .upload()
+                    .map_err(|e| anyhow::anyhow!("cuGraphUpload failed: {e:?}"))?;
+                graph
+                    .launch()
+                    .map_err(|e| anyhow::anyhow!("initial static-out cuGraphLaunch failed: {e:?}"))?;
+                self.entries.insert(
+                    key,
+                    CapturedEntry {
+                        input_var,
+                        input_b_var: Some(input_b_var),
+                        output_var,
+                        graph,
+                    },
+                );
+                self.capture_misses += 1;
+                Ok(())
+            }
+            (Err(err), _) => Err(err),
+            (Ok(()), None) => f(input_var.as_tensor(), input_b_var.as_tensor()),
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn run_or_capture_pair<F>(
+        &mut self,
+        _key: K,
+        in_a: &Tensor,
+        in_b: &Tensor,
+        mut f: F,
+    ) -> Result<Tensor>
+    where
+        F: FnMut(&Tensor, &Tensor) -> Result<Tensor>,
+    {
+        self.capture_misses += 1;
+        f(in_a, in_b)
     }
 }
 

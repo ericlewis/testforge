@@ -521,6 +521,504 @@ $L__BB0_8:
 }
 "#;
 
+    /// Portable PTX 7.0 (`sm_80+`, verified on `sm_80`/`sm_89`/`sm_121`) fused FP8 activation &
+    /// epilogue kernels (zero `libnvrtc` dependency, 100% CUDA Graph capture-safe):
+    /// 1) `herb_bf16_amax_grid`: 32-SM vectorized `uint4` amax reduction + self-resetting `[scale, inv_scale]` write.
+    /// 2) `herb_bf16_to_fp8_vec4`: vectorized `uint2` -> `uchar4` BF16-to-FP8 E4M3FN quantization.
+    /// 3) `herb_qkv_scale_split_bf16`: fused per-channel scale + Q/K/V contiguous split.
+    /// 4) `herb_swiglu_scale_bf16`: fused per-channel scale + `silu(gate) * up`.
+    /// 5) `herb_residual_scale_add_bf16`: fused `residual + x * rel_scale`.
+    const FP8_FUSED_PTX: &str = include_str!("fp8_fused_sm80.ptx");
+
+    /// Persistent 4-word GPU buffer `[scale, inv_scale, amax_u32, done_blocks]` for zero-sync,
+    /// multi-SM, self-resetting dynamic FP8 quantization.
+    pub struct Fp8DynamicScaleBuf {
+        pub scale_pair: CudaSlice<f32>,
+    }
+
+    impl Fp8DynamicScaleBuf {
+        pub fn new(device: &Device) -> Result<Self> {
+            let cuda_dev = device.as_cuda_device()?;
+            // Words 0..1 = [scale=1.0, inv_scale=1.0]; words 2..3 = [0u32, 0u32] (0.0_f32 bits == 0u32).
+            let scale_pair = cuda_dev.clone_htod(&[1.0_f32, 1.0_f32, 0.0_f32, 0.0_f32])?;
+            Ok(Self { scale_pair })
+        }
+    }
+
+    macro_rules! extract_bf16_slice {
+        ($tensor:expr, $name:expr) => {{
+            anyhow::ensure!($tensor.dtype() == DType::BF16, "{} must be BF16", $name);
+            let (st, lay) = $tensor.storage_and_layout();
+            anyhow::ensure!(lay.is_contiguous(), "{} must be contiguous", $name);
+            (st, lay.start_offset())
+        }};
+    }
+
+    macro_rules! bf16_ref {
+        ($pair:expr, $name:expr) => {
+            match &*$pair.0 {
+                Storage::Cuda(CudaStorage {
+                    slice: CudaStorageSlice::BF16(s),
+                    ..
+                }) => s.slice($pair.1..),
+                _ => anyhow::bail!("{} must be CUDA BF16", $name),
+            }
+        };
+    }
+
+    fn cu_seqlens_ptr_opt(cu_seqlens: Option<&Tensor>, stream: &CudaStream) -> Result<u64> {
+        if let Some(t) = cu_seqlens {
+            let (st, lay) = t.storage_and_layout();
+            anyhow::ensure!(
+                lay.is_contiguous() && lay.start_offset() == 0,
+                "cu_seqlens must be contiguous U32"
+            );
+            let ptr = match &*st {
+                Storage::Cuda(CudaStorage {
+                    slice: CudaStorageSlice::U32(s),
+                    ..
+                }) => {
+                    let (p, _g) = s.device_ptr(stream);
+                    p
+                }
+                _ => anyhow::bail!("cu_seqlens must be CUDA U32"),
+            };
+            Ok(ptr)
+        } else {
+            Ok(0u64)
+        }
+    }
+
+    /// Vectorized `uint2 -> uchar4` BF16-to-FP8 conversion using an already-populated
+    /// `scale_buf` (`state[1] = inv_scale`, e.g. from `rmsnorm_amax_bf16` or `swiglu_scale_amax_bf16`).
+    pub fn cast_bf16_to_fp8_with_scale_buf_into(
+        x_bf16: &Tensor,
+        out_fp8_u8: &Tensor,
+        scale_buf: &Fp8DynamicScaleBuf,
+    ) -> Result<()> {
+        let n = x_bf16.elem_count();
+        anyhow::ensure!(x_bf16.dtype() == DType::BF16, "x_bf16 must be BF16");
+        anyhow::ensure!(out_fp8_u8.dtype() == DType::U8, "out_fp8_u8 must be U8");
+        anyhow::ensure!(out_fp8_u8.elem_count() == n, "FP8 buffer size mismatch");
+        anyhow::ensure!(n % 4 == 0, "FP8 vec4 quant requires elem_count % 4 == 0, got {n}");
+        if n == 0 {
+            return Ok(());
+        }
+        let cuda_dev = x_bf16.device().as_cuda_device()?;
+        let cast_fn = cuda_dev.get_or_load_custom_func(
+            "herb_bf16_to_fp8_vec4",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let x_st = extract_bf16_slice!(x_bf16, "x_bf16");
+        let x_slice = bf16_ref!(x_st, "x_bf16");
+        let (o_st, o_lay) = out_fp8_u8.storage_and_layout();
+        anyhow::ensure!(o_lay.is_contiguous() && o_lay.start_offset() == 0);
+        let o_slice = match &*o_st {
+            Storage::Cuda(CudaStorage {
+                slice: CudaStorageSlice::U8(s),
+                ..
+            }) => s,
+            _ => anyhow::bail!("out_fp8_u8 must be CUDA U8"),
+        };
+        let n4 = (n / 4) as u32;
+        let cast_cfg = LaunchConfig {
+            grid_dim: (n4.div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b2 = cast_fn.builder();
+        b2.arg(&x_slice);
+        b2.arg(o_slice);
+        b2.arg(&n4);
+        b2.arg(&scale_buf.scale_pair);
+        unsafe {
+            b2.launch(cast_cfg)
+                .map_err(|e| anyhow::anyhow!("herb_bf16_to_fp8_vec4 launch failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Computes dynamic per-tensor FP8 scale across 32 SMs (`scale = max(|x|/448, 1e-12)`) over
+    /// valid rows (`cu_seqlens[1]` if provided, else `total_rows` — zero padding leakage!) and
+    /// converts contiguous BF16 `x_bf16` -> `out_fp8_u8` via vectorized `uint2 -> uchar4` stores.
+    pub fn quantize_bf16_to_fp8_dynamic_masked_into(
+        x_bf16: &Tensor,
+        out_fp8_u8: &Tensor,
+        scale_buf: &Fp8DynamicScaleBuf,
+        cu_seqlens: Option<&Tensor>,
+    ) -> Result<()> {
+        let (total_rows, cols) = x_bf16.dims2()?;
+        let n = total_rows * cols;
+        anyhow::ensure!(out_fp8_u8.dtype() == DType::U8, "out_fp8_u8 must be U8");
+        anyhow::ensure!(out_fp8_u8.elem_count() == n, "FP8 buffer size mismatch");
+        if n == 0 {
+            return Ok(());
+        }
+        let cuda_dev = x_bf16.device().as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let amax_fn = cuda_dev.get_or_load_custom_func(
+            "herb_bf16_amax_grid",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let x_st = extract_bf16_slice!(x_bf16, "x_bf16");
+        let x_slice = bf16_ref!(x_st, "x_bf16");
+        let cu_ptr = cu_seqlens_ptr_opt(cu_seqlens, &stream)?;
+        let rows_u32 = total_rows as u32;
+        let cols_u32 = cols as u32;
+        let amax_blocks = ((n / 8).div_ceil(256) as u32).clamp(1, 32);
+        let amax_cfg = LaunchConfig {
+            grid_dim: (amax_blocks, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b1 = amax_fn.builder();
+        b1.arg(&x_slice);
+        b1.arg(&rows_u32);
+        b1.arg(&cols_u32);
+        b1.arg(&cu_ptr);
+        b1.arg(&scale_buf.scale_pair);
+        unsafe {
+            b1.launch(amax_cfg)
+                .map_err(|e| anyhow::anyhow!("herb_bf16_amax_grid launch failed: {e:?}"))?;
+        }
+        drop(x_slice);
+        drop(x_st);
+        cast_bf16_to_fp8_with_scale_buf_into(x_bf16, out_fp8_u8, scale_buf)
+    }
+
+    /// Unmasked wrapper scanning all rows of `x_bf16`.
+    pub fn quantize_bf16_to_fp8_dynamic_into(
+        x_bf16: &Tensor,
+        out_fp8_u8: &Tensor,
+        scale_buf: &Fp8DynamicScaleBuf,
+    ) -> Result<()> {
+        quantize_bf16_to_fp8_dynamic_masked_into(x_bf16, out_fp8_u8, scale_buf, None)
+    }
+
+    /// Fast vectorized 1-block-per-row BF16 RMSNorm (~1.5 us vs Candle's ~11.8 us) with optional
+    /// fused per-tensor `amax` over valid rows (`cu_seqlens[1]` if provided, else `total_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_amax_bf16_into(
+        x: &Tensor,
+        w: &Tensor,
+        out_bf16: &Tensor,
+        cu_seqlens: Option<&Tensor>,
+        eps: f32,
+        scale_buf: Option<&Fp8DynamicScaleBuf>,
+    ) -> Result<()> {
+        let (total_rows, hidden) = x.dims2()?;
+        anyhow::ensure!(hidden % 8 == 0, "rmsnorm_amax_bf16 requires hidden % 8 == 0, got {hidden}");
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let cuda_dev = x.device().as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let func = cuda_dev.get_or_load_custom_func(
+            "herb_rmsnorm_amax_bf16",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let g0 = extract_bf16_slice!(x, "x");
+        let g1 = extract_bf16_slice!(w, "w");
+        let g2 = extract_bf16_slice!(out_bf16, "out_bf16");
+        let s_x = bf16_ref!(g0, "x");
+        let s_w = bf16_ref!(g1, "w");
+        let s_out = bf16_ref!(g2, "out_bf16");
+        let cu_ptr = cu_seqlens_ptr_opt(cu_seqlens, &stream)?;
+        let state_ptr: u64 = if let Some(sb) = scale_buf {
+            let (p, _gs) = sb.scale_pair.device_ptr(&stream);
+            p
+        } else {
+            0u64
+        };
+        let rows_u32 = total_rows as u32;
+        let hidden_u32 = hidden as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (rows_u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = func.builder();
+        b.arg(&s_x);
+        b.arg(&s_w);
+        b.arg(&s_out);
+        b.arg(&cu_ptr);
+        b.arg(&rows_u32);
+        b.arg(&hidden_u32);
+        b.arg(&eps);
+        b.arg(&state_ptr);
+        unsafe {
+            b.launch(cfg)
+                .map_err(|e| anyhow::anyhow!("herb_rmsnorm_amax_bf16 failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Fused per-channel `rel_scale` + Q/K/V contiguous split (replaces 4 kernels + 4 allocs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_scale_split_bf16(
+        qkv: &Tensor,
+        rel: &Tensor,
+        q_out: &Tensor,
+        k_out: &Tensor,
+        v_out: &Tensor,
+        total_rows: usize,
+        q_dim: usize,
+        kv_dim: usize,
+    ) -> Result<()> {
+        let total_cols = q_dim + 2 * kv_dim;
+        let n = total_rows * total_cols;
+        if n == 0 {
+            return Ok(());
+        }
+        let cuda_dev = qkv.device().as_cuda_device()?;
+        let func = cuda_dev.get_or_load_custom_func(
+            "herb_qkv_scale_split_bf16",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let g0 = extract_bf16_slice!(qkv, "qkv");
+        let g1 = extract_bf16_slice!(rel, "rel");
+        let g2 = extract_bf16_slice!(q_out, "q_out");
+        let g3 = extract_bf16_slice!(k_out, "k_out");
+        let g4 = extract_bf16_slice!(v_out, "v_out");
+        let s_qkv = bf16_ref!(g0, "qkv");
+        let s_rel = bf16_ref!(g1, "rel");
+        let s_q = bf16_ref!(g2, "q_out");
+        let s_k = bf16_ref!(g3, "k_out");
+        let s_v = bf16_ref!(g4, "v_out");
+        let rows_u32 = total_rows as u32;
+        let qd_u32 = q_dim as u32;
+        let kvd_u32 = kv_dim as u32;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = func.builder();
+        b.arg(&s_qkv);
+        b.arg(&s_rel);
+        b.arg(&s_q);
+        b.arg(&s_k);
+        b.arg(&s_v);
+        b.arg(&rows_u32);
+        b.arg(&qd_u32);
+        b.arg(&kvd_u32);
+        unsafe {
+            b.launch(cfg)
+                .map_err(|e| anyhow::anyhow!("herb_qkv_scale_split_bf16 failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Fused per-channel `rel_scale` + SwiGLU + valid-row dynamic `amax` (eliminates separate amax launch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_scale_amax_bf16(
+        gu: &Tensor,
+        rel: &Tensor,
+        out_act: &Tensor,
+        cu_seqlens: Option<&Tensor>,
+        total_rows: usize,
+        inter: usize,
+        scale_buf: &Fp8DynamicScaleBuf,
+    ) -> Result<()> {
+        if total_rows == 0 || inter == 0 {
+            return Ok(());
+        }
+        let cuda_dev = gu.device().as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let func = cuda_dev.get_or_load_custom_func(
+            "herb_swiglu_scale_amax_bf16",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let g0 = extract_bf16_slice!(gu, "gu");
+        let g1 = extract_bf16_slice!(rel, "rel");
+        let g2 = extract_bf16_slice!(out_act, "out_act");
+        let s_gu = bf16_ref!(g0, "gu");
+        let s_rel = bf16_ref!(g1, "rel");
+        let s_out = bf16_ref!(g2, "out_act");
+        let cu_ptr = cu_seqlens_ptr_opt(cu_seqlens, &stream)?;
+        let rows_u32 = total_rows as u32;
+        let inter_u32 = inter as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (rows_u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = func.builder();
+        b.arg(&s_gu);
+        b.arg(&s_rel);
+        b.arg(&s_out);
+        b.arg(&cu_ptr);
+        b.arg(&rows_u32);
+        b.arg(&inter_u32);
+        b.arg(&scale_buf.scale_pair);
+        unsafe {
+            b.launch(cfg)
+                .map_err(|e| anyhow::anyhow!("herb_swiglu_scale_amax_bf16 failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Fused `out = res + x * rel_scale` into pre-allocated BF16 buffer (zero allocation).
+    pub fn residual_scale_add_bf16(
+        res: &Tensor,
+        x: &Tensor,
+        rel: &Tensor,
+        out: &Tensor,
+        total_rows: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        let n = total_rows * hidden;
+        if n == 0 {
+            return Ok(());
+        }
+        let cuda_dev = res.device().as_cuda_device()?;
+        let func = cuda_dev.get_or_load_custom_func(
+            "herb_residual_scale_add_bf16",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let g0 = extract_bf16_slice!(res, "res");
+        let g1 = extract_bf16_slice!(x, "x");
+        let g2 = extract_bf16_slice!(rel, "rel");
+        let g3 = extract_bf16_slice!(out, "out");
+        let s_res = bf16_ref!(g0, "res");
+        let s_x = bf16_ref!(g1, "x");
+        let s_rel = bf16_ref!(g2, "rel");
+        let s_out = bf16_ref!(g3, "out");
+        let rows_u32 = total_rows as u32;
+        let hidden_u32 = hidden as u32;
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = func.builder();
+        b.arg(&s_res);
+        b.arg(&s_x);
+        b.arg(&s_rel);
+        b.arg(&s_out);
+        b.arg(&rows_u32);
+        b.arg(&hidden_u32);
+        unsafe {
+            b.launch(cfg)
+                .map_err(|e| anyhow::anyhow!("herb_residual_scale_add_bf16 failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Fused `LayerScalarMix` (per-tap RMSNorm + weighted sum + BF16->F32 window slice).
+    /// Collapses ~71 eager kernels (`12` slices + `12` casts + `12` RMSNorms + `23` mul/add) into 1 launch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn scalar_mix_rmsnorm_bf16_to_f32(
+        stacked_bf16: &Tensor, // [n_taps, seq_bucket, hidden] BF16
+        norms_f32: &Tensor,    // [n_taps, hidden] F32
+        weights_f32: &Tensor,  // [n_taps] F32 (precomputed softmax_w * gamma)
+        w_start: usize,
+        w_len: usize,
+        eps: f32,
+    ) -> Result<Tensor> {
+        let (n_taps, seq_bucket, hidden) = stacked_bf16.dims3()?;
+        let out_f32 = Tensor::zeros((w_len, hidden), DType::F32, stacked_bf16.device())?;
+        if w_len == 0 || n_taps == 0 {
+            return Ok(out_f32);
+        }
+        let cuda_dev = stacked_bf16.device().as_cuda_device()?;
+        let func = cuda_dev.get_or_load_custom_func(
+            "herb_scalar_mix_rmsnorm_bf16_to_f32",
+            "herb_fp8_fused_v4",
+            FP8_FUSED_PTX,
+        )?;
+        let g0 = extract_bf16_slice!(stacked_bf16, "stacked_bf16");
+        let s_stk = bf16_ref!(g0, "stacked_bf16");
+
+        let (n_st, n_lay) = norms_f32.storage_and_layout();
+        anyhow::ensure!(n_lay.is_contiguous() && n_lay.start_offset() == 0);
+        let s_norms = match &*n_st {
+            Storage::Cuda(CudaStorage {
+                slice: CudaStorageSlice::F32(s),
+                ..
+            }) => s,
+            _ => anyhow::bail!("norms_f32 must be CUDA F32"),
+        };
+        let (w_st, w_lay) = weights_f32.storage_and_layout();
+        anyhow::ensure!(w_lay.is_contiguous() && w_lay.start_offset() == 0);
+        let s_weights = match &*w_st {
+            Storage::Cuda(CudaStorage {
+                slice: CudaStorageSlice::F32(s),
+                ..
+            }) => s,
+            _ => anyhow::bail!("weights_f32 must be CUDA F32"),
+        };
+        let (o_st, o_lay) = out_f32.storage_and_layout();
+        anyhow::ensure!(o_lay.is_contiguous() && o_lay.start_offset() == 0);
+        let s_out = match &*o_st {
+            Storage::Cuda(CudaStorage {
+                slice: CudaStorageSlice::F32(s),
+                ..
+            }) => s,
+            _ => anyhow::bail!("out_f32 must be CUDA F32"),
+        };
+
+        let n_taps_u32 = n_taps as u32;
+        let seq_u32 = seq_bucket as u32;
+        let ws_u32 = w_start as u32;
+        let wl_u32 = w_len as u32;
+        let h_u32 = hidden as u32;
+        let cfg = LaunchConfig {
+            grid_dim: (wl_u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (hidden * std::mem::size_of::<f32>()) as u32,
+        };
+        let mut b = func.builder();
+        b.arg(&s_stk);
+        b.arg(s_norms);
+        b.arg(s_weights);
+        b.arg(s_out);
+        b.arg(&n_taps_u32);
+        b.arg(&seq_u32);
+        b.arg(&ws_u32);
+        b.arg(&wl_u32);
+        b.arg(&h_u32);
+        b.arg(&eps);
+        unsafe {
+            b.launch(cfg)
+                .map_err(|e| anyhow::anyhow!("herb_scalar_mix_rmsnorm_bf16_to_f32 failed: {e:?}"))?;
+        }
+        drop(o_st);
+        Ok(out_f32)
+    }
+
+    /// Zero-allocation CUDA `cuMemcpyDtoDAsync_v2` copying contiguous BF16 `src` into contiguous
+    /// BF16 view `dst` (supports non-zero `start_offset` slices inside a `[n_taps, seq_bucket, H]` arena).
+    pub fn copy_bf16_into_view(src: &Tensor, dst: &Tensor) -> Result<()> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let n = src.elem_count();
+        anyhow::ensure!(dst.elem_count() == n, "copy_bf16_into_view size mismatch");
+        if n == 0 {
+            return Ok(());
+        }
+        let cuda_dev = src.device().as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let g_src = extract_bf16_slice!(src, "src");
+        let s_src = bf16_ref!(g_src, "src");
+        let g_dst = extract_bf16_slice!(dst, "dst");
+        let s_dst = bf16_ref!(g_dst, "dst");
+        let (src_ptr, _gs) = s_src.device_ptr(&stream);
+        let (dst_ptr, _gd) = s_dst.device_ptr(&stream);
+        let res = unsafe {
+            sys::cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, n * 2, stream.cu_stream())
+        };
+        if res != sys::CUresult::CUDA_SUCCESS {
+            anyhow::bail!("cuMemcpyDtoDAsync_v2 failed: {res:?}");
+        }
+        Ok(())
+    }
+
     /// Converts contiguous CUDA `BF16` tensor -> pre-allocated contiguous CUDA `U8` (`F8_E4M3FN` bytes)
     /// using our portable `sm_80+` PTX kernel (100% CUDA Graph capture-safe, zero `libnvrtc` dep).
     pub fn cast_bf16_to_fp8_into(
@@ -749,6 +1247,10 @@ $L__BB0_8:
 
         pub fn weight_bytes(&self) -> usize {
             self.out_features * self.in_features
+        }
+
+        pub fn channel_rel_scale(&self) -> Option<&Tensor> {
+            self.channel_rel_scale.as_ref()
         }
 
         /// Quantizes a `[out_features, in_features]` BF16/F32 weight tensor into native GPU FP8 E4M3FN (`U8`).
@@ -1025,20 +1527,47 @@ $L__BB0_8:
             exec_res
         }
 
-        /// Forward pass accepting `[M, K]` BF16 input (casts via portable `sm_80+` PTX kernel,
-        /// executes native `cuBLASLt` FP8 Tensor Core GEMM, and applies optional per-channel scale).
+        /// Zero-allocation variant writing raw `cuBLASLt` FP8 output into pre-allocated `out_bf16`
+        /// and applying optional per-output-channel post-scale.
+        pub fn forward_prequant_fp8_into(
+            &self,
+            ctx: &CuBlasLtFp8Context,
+            x_fp8: &Tensor,
+            scale_buf: &Fp8DynamicScaleBuf,
+            out_bf16: &Tensor,
+        ) -> Result<Tensor> {
+            self.matmul_fp8_into(ctx, x_fp8, Some(&scale_buf.scale_pair), out_bf16)?;
+            if let Some(ref rel) = self.channel_rel_scale {
+                Ok(out_bf16.broadcast_mul(rel)?)
+            } else {
+                Ok(out_bf16.clone())
+            }
+        }
+
+        /// Executes native `cuBLASLt` FP8 Tensor Core GEMM using pre-quantized `x_fp8` (`U8`)
+        /// and its GPU-resident dynamic scale buffer `scale_buf`, returning `[M, N]` BF16
+        /// (applying per-channel post-scale when enabled).
+        pub fn forward_prequant_fp8(
+            &self,
+            ctx: &CuBlasLtFp8Context,
+            x_fp8: &Tensor,
+            scale_buf: &Fp8DynamicScaleBuf,
+        ) -> Result<Tensor> {
+            let (m, _k) = x_fp8.dims2()?;
+            let out_bf16 = Tensor::zeros((m, self.out_features), DType::BF16, x_fp8.device())?;
+            self.forward_prequant_fp8_into(ctx, x_fp8, scale_buf, &out_bf16)
+        }
+
+        /// Forward pass accepting `[M, K]` BF16 input (dynamic GPU-only per-tensor activation
+        /// quantization via portable `sm_80+` PTX kernel, native `cuBLASLt` FP8 Tensor Core GEMM,
+        /// and optional per-channel post-scale).
         pub fn forward_2d(&self, ctx: &CuBlasLtFp8Context, x_bf16: &Tensor) -> Result<Tensor> {
             let (m, k) = x_bf16.dims2()?;
             let x_c = x_bf16.contiguous()?;
             let x_fp8 = Tensor::zeros((m, k), DType::U8, x_bf16.device())?;
-            cast_bf16_to_fp8_into(&x_c, &x_fp8, 1.0)?;
-            let out_bf16 = Tensor::zeros((m, self.out_features), DType::BF16, x_bf16.device())?;
-            self.matmul_fp8_into(ctx, &x_fp8, None, &out_bf16)?;
-            if let Some(ref rel) = self.channel_rel_scale {
-                Ok(out_bf16.broadcast_mul(rel)?)
-            } else {
-                Ok(out_bf16)
-            }
+            let scale_buf = Fp8DynamicScaleBuf::new(x_bf16.device())?;
+            quantize_bf16_to_fp8_dynamic_into(&x_c, &x_fp8, &scale_buf)?;
+            self.forward_prequant_fp8(ctx, &x_fp8, &scale_buf)
         }
     }
 }

@@ -208,3 +208,17 @@ To push past the `3.58–5.24 ms` launch-bound barrier (`~500` small CUDA launch
 |---|---:|---:|---:|---:|---:|
 | **`Herb-150M`** (`H=768, I=1536`, `226.5 -> 113.3 MB`) | `4.82 ms` (full) | **`2.32 ms`** (`2.07×`, `0.0` diff) | `1.521 ms` (`186 GB/s`) | **`1.183 ms/pass`** (`< 2.0 ms` target!) | `0.881 ms` pure / `0.931 ms` +quant (`1.73×`) |
 | **`Herb-380M`** (`H=1024, I=3072`, `654.3 -> 327.2 MB`) | `5.48 ms` (full) | **`4.36 ms`** (`1.26×`, `0.0` diff) | `3.237 ms` (`202 GB/s`) | **`2.063 ms/pass`** (`< 3.5 ms` target!) | `1.631 ms` pure / `1.760 ms` +quant (`1.98×`) |
+
+### 10.1 Wave 7 / Track 5C Live End-to-End HTTP `/v1/systemone` Certification (`verdict: "PASS"`)
+
+Wired `CudaGraphBucketCache` + native `cuBLASLt` FP8 Tensor Cores + `7` portable PTX 7.0 (`sm_80`/`sm_89`/`sm_121`) fused kernels (`deploy/herb_serve_rs/src/model/fp8_fused_sm80.ptx`) end-to-end into `herb-serve` (`--enable-cuda-graph --enable-native-fp8` / `HERB_CUDA_GRAPH=1 HERB_NATIVE_FP8_GEMM=1`, advertised in `GET /health`), verified live over HTTP `/v1/systemone` across `noul`, `choice`, and `score` (`15` warmup + `120` measured requests each, `0` NaNs, `0` `output_tokens`, `67/67` Rust CUDA+FA2 tests PASS, `0` warnings; receipt archived at `~/bucket/perf/wave7_sub2ms_20261201/wave7_http_receipt.json`):
+
+- **Key Kernel & Precision Breakthroughs (`nsys`-driven on GB10):**
+  1. **Vectorized Fused `RMSNorm` + Valid-Row Masked `amax` (`herb_rmsnorm_amax_bf16`):** Replaced Candle's `11.8 us` `rmsnorm_bf16` (the `#1` GPU hotspot at `20.3%` of total time!) with a 1-block-per-row `uint4` warp-shuffle kernel (`~2.7 us`, `4.4×` faster) that reads `cu_seqlens[1]` on GPU to exclude `[PAD]` rows from `amax` — cutting padding-induced FP8 probability drift `4×` (`0.0419 -> 0.0107`) with `0.000000` gap between padded CUDA Graph and unpadded eager FP8.
+  2. **Zero-Copy Tap Arena + Direct HtoD + Fused `LayerScalarMix` (`herb_scalar_mix_rmsnorm_bf16_to_f32`):** Eliminated `36` redundant tap copies (`buf_taps` direct write + `cuMemcpyHtoDAsync_v2` directly into captured `Var`s) and collapsed `71` eager `LayerScalarMix` kernels (`12` slices/casts/RMSNorms/adds) into a single `26 us` PTX kernel, plus CUDA-Graphed `HybridSetAttentionHead::score_pooled_vecs` per `(q_type, K)`.
+  3. **Wide-Backbone Unnormalized `o_proj` Precision Guard:** Keeping boundary layers (`0` and `23`) in BF16 (and unnormalized FA2 `o_proj` — only `~8%` of weights — in BF16 on wide `intermediate_size >= 2048` backbones like `Herb-380M`) delivers `max_abs_diff = 0.010658` (`150M`) and `0.021039` (`380M`, `<= 0.03` gate) while beating both latency gates even at `p95`!
+
+| Live HTTP `/v1/systemone` (`bubbles` GB10 `sm_121`, `n=120`) | Pre-Wave-7 Eager BF16 `p50` | Wave 7 Eager BF16 `p50` (fast RMSNorm) | **Wave 7 `--enable-cuda-graph --enable-native-fp8` `p50 / p95 / min`** | Gate (`p50`) | Max Abs Prob Diff vs BF16 (`<= 0.03`) | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| **`ericlewis/herb-150m`** (`T=65..79`, bucket `80`) | `4.95 ms` | `3.24 ms` | **`1.96 / 1.99 / 1.95 ms`** (**`2.53×`** vs pre-W7) | `< 2.0 ms` | **`0.010658`** (`0` NaNs, `0` out tok) | **`PASS`** |
+| **`Herb-380M`** (`soup_ch_380m_noul_repaired`, bucket `80`) | `5.40 ms` | `5.32 ms` | **`3.30 / 3.32 / 3.29 ms`** (**`1.64×`** vs pre-W7) | `< 3.5 ms` | **`0.021039`** (`0` NaNs, `0` out tok) | **`PASS`** |
