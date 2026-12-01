@@ -218,6 +218,48 @@ _RAW_PRESETS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "id": "span-pii-ner",
+        "title": "Span Extraction: PII & NER (`type: \"span\"`)",
+        "category": "extraction",
+        "badge": "herb-150m",
+        "description": "Calibrated token-level PII & NER extraction with verbatim Unicode scalar & UTF-16 offsets.",
+        "model": "herb-150m",
+        "extra_headers": {},
+        "payload": {
+            "model": "herb-150m",
+            "state": {
+                "document": "👋 Please send Dr. Maya Lin's W-9 to maya.lin@acme-corp.io or call (415) 555-0199 (Ref INV-4410, $12,500)."
+            },
+            "questions": {
+                "sensitive_pii": {
+                    "type": "span",
+                    "mode": "pii",
+                    "target": "document",
+                    "instructions": "Locate personally identifiable information (names, emails, and phone numbers) for redaction.",
+                    "labels": {
+                        "person": "Personal names",
+                        "email": "Email addresses",
+                        "phone": "Phone numbers",
+                    },
+                    "threshold": 0.45,
+                    "max_spans": 24,
+                },
+                "entities": {
+                    "type": "span",
+                    "mode": "ner",
+                    "target": "document",
+                    "instructions": "Extract invoice IDs and monetary amounts.",
+                    "labels": {
+                        "invoice_id": "Invoice identifiers",
+                        "money": "Monetary amounts",
+                    },
+                    "threshold": 0.5,
+                    "max_spans": 16,
+                },
+            },
+        },
+    },
 )
 
 

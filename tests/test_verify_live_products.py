@@ -92,6 +92,92 @@ def test_verify_drive_and_herb_sites_pass_on_clean_responses() -> None:
     assert all(r.passed for r in herb_res), [r for r in herb_res if not r.passed]
 
 
+def test_verify_herb_site_span_checks_validate_verbatim_unicode_and_emoji_offsets() -> None:
+    mod = _load_verifier()
+
+    def span_http(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if url.endswith("/api/health"):
+            return 200, {}, json.dumps({"ok": True, "configured": True}).encode()
+        if url.endswith("herb.ericlewis.ai/"):
+            return 200, {}, b"<html><title>Herb Playground</title></html>"
+        if url.endswith("/language/omni-studio"):
+            return 200, {}, b"<html><h1>Herb Omni Studio</h1></html>"
+        if url.endswith("/v1/systemone"):
+            if headers.get("Content-Encoding") == "zstd":
+                return (
+                    200,
+                    {"x-herb-upstream": "herb-omni", "x-herb-cache": "PASS"},
+                    json.dumps({"answers": {"is_green": {"type": "noul", "noul": 0.61}}}).encode(),
+                )
+            req = json.loads((body or b"{}").decode("utf-8"))
+            qs = req.get("questions", {})
+            if "pii" in qs:
+                doc = req["state"]["document"]
+                email = "alice.chen@acme-corp.io"
+                start = doc.index(email)
+                end = start + len(email)
+                return (
+                    200,
+                    {"server-timing": "infer;dur=4.2"},
+                    json.dumps({
+                        "answers": {
+                            "pii": {
+                                "type": "span",
+                                "mode": "pii",
+                                "present_prob": 0.99,
+                                "spans": [{"text": email, "start": start, "end": end, "utf16_start": start + 1, "utf16_end": end + 1, "label": "email", "confidence": 0.99}],
+                            }
+                        }
+                    }).encode(),
+                )
+            if "ner" in qs:
+                doc = req["state"]["document"]
+                ent = "Vanguard Optics"
+                start = doc.index(ent)
+                return (
+                    200,
+                    {"server-timing": "infer;dur=4.1"},
+                    json.dumps({
+                        "answers": {
+                            "ner": {
+                                "type": "span",
+                                "mode": "ner",
+                                "present_prob": 0.98,
+                                "spans": [{"text": ent, "start": start, "end": start + len(ent), "label": "org", "confidence": 0.97}],
+                            }
+                        }
+                    }).encode(),
+                )
+            if "hallucination" in qs:
+                claim = req["state"]["claim"]
+                bad = "Net 90 days"
+                start = claim.index(bad)
+                return (
+                    200,
+                    {"server-timing": "infer;dur=4.3"},
+                    json.dumps({
+                        "answers": {
+                            "hallucination": {
+                                "type": "span",
+                                "mode": "hallucination",
+                                "present_prob": 0.95,
+                                "spans": [{"text": bad, "start": start, "end": start + len(bad), "label": "hallucination", "confidence": 0.94}],
+                            }
+                        }
+                    }).encode(),
+                )
+            return (
+                200,
+                {"x-herb-upstream": "herb-150m"},
+                json.dumps({"answers": {"is_clear": {"type": "noul", "noul": 0.98}}}).encode(),
+            )
+        return 404, {}, b""
+
+    res = mod.verify_herb_site(expect_span=True, http_fn=span_http)
+    assert len(res) == 9
+    assert all(r.passed for r in res), [r for r in res if not r.passed]
+
+
 def test_verify_drive_flags_stale_brand_text() -> None:
     mod = _load_verifier()
 

@@ -239,6 +239,7 @@ def verify_herb_site(
     base_url: str = "https://herb.ericlewis.ai",
     *,
     expect_omni_studio: bool = True,
+    expect_span: bool = False,
     http_fn: HttpFn = default_http,
     timeout: float = 15.0,
 ) -> list[CheckResult]:
@@ -344,6 +345,126 @@ def verify_herb_site(
 
     results.append(_run_check("herb_systemone_zstd_multimodal", _check_zstd_multimodal_autoroute))
 
+    if expect_span:
+        span_cases: list[tuple[str, dict[str, Any], str]] = [
+            (
+                "herb_systemone_span_pii",
+                {
+                    "model": "herb-150m",
+                    "state": {
+                        "document": "👋 Contact Alice Chen at alice.chen@acme-corp.io or (415) 555-0199."
+                    },
+                    "questions": {
+                        "pii": {
+                            "type": "span",
+                            "mode": "pii",
+                            "target": "document",
+                            "instructions": "Locate PII (names, emails, phone numbers).",
+                            "labels": {
+                                "person": "Personal names",
+                                "email": "Email addresses",
+                                "phone": "Phone numbers",
+                            },
+                            "threshold": 0.45,
+                        }
+                    },
+                },
+                "document",
+            ),
+            (
+                "herb_systemone_span_ner",
+                {
+                    "model": "herb-150m",
+                    "state": {
+                        "document": "Sofia Alvarez at Vanguard Optics approved INV-4410 for $12,500."
+                    },
+                    "questions": {
+                        "ner": {
+                            "type": "span",
+                            "mode": "ner",
+                            "target": "document",
+                            "instructions": "Extract named people, organizations, invoice IDs, and monetary amounts.",
+                            "labels": {
+                                "person": "Named individuals",
+                                "org": "Organizations",
+                                "invoice_id": "Invoice identifiers",
+                                "money": "Monetary amounts",
+                            },
+                            "threshold": 0.45,
+                        }
+                    },
+                },
+                "document",
+            ),
+            (
+                "herb_systemone_span_hallucination",
+                {
+                    "model": "herb-150m",
+                    "state": {
+                        "source": "Standard payment terms are Net 30 days from invoice receipt.",
+                        "claim": "Customers have Net 90 days to pay invoices.",
+                    },
+                    "questions": {
+                        "hallucination": {
+                            "type": "span",
+                            "mode": "hallucination",
+                            "target": "claim",
+                            "instructions": "Highlight phrases in the claim that contradict the source document.",
+                            "threshold": 0.45,
+                        }
+                    },
+                },
+                "claim",
+            ),
+        ]
+
+        for check_name, payload, target_key in span_cases:
+            def _check_span(
+                p_body: dict[str, Any] = payload,
+                t_key: str = target_key,
+            ) -> tuple[bool, int | None, str]:
+                q_key = next(iter(p_body["questions"].keys()))
+                target_text = str(p_body["state"][t_key])
+                code, hdrs, raw = http_fn(
+                    "POST",
+                    f"{base}/v1/systemone",
+                    {"Content-Type": "application/json", "X-Herb-Model": "herb-150m"},
+                    json.dumps(p_body).encode("utf-8"),
+                    timeout,
+                )
+                if code != 200:
+                    return False, code, raw[:180].decode("utf-8", errors="replace")
+                data = json.loads(raw.decode("utf-8"))
+                ans = data.get("answers", {}).get(q_key, {})
+                spans = ans.get("spans") or []
+                present_prob = ans.get("present_prob")
+                verbatim_ok = all(
+                    isinstance(s.get("start"), int)
+                    and isinstance(s.get("end"), int)
+                    and target_text[s["start"]:s["end"]] == s.get("text")
+                    for s in spans
+                )
+                emoji_ok = True
+                if "👋" in target_text and spans:
+                    first = spans[0]
+                    if first.get("utf16_start") is not None:
+                        emoji_ok = first["utf16_start"] == first["start"] + 1
+                ok = (
+                    ans.get("type") == "span"
+                    and isinstance(present_prob, (int, float))
+                    and float(present_prob) >= 0.5
+                    and len(spans) >= 1
+                    and verbatim_ok
+                    and emoji_ok
+                )
+                return (
+                    ok,
+                    code,
+                    f"present={present_prob}, spans={len(spans)}, verbatim={verbatim_ok}, emoji={emoji_ok}, st={hdrs.get('server-timing')}",
+                )
+
+            results.append(_run_check(check_name, _check_span))
+
     return results
 
 
@@ -353,11 +474,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--herb-url", default="https://herb.ericlewis.ai")
     p.add_argument("--skip-staged-demos", action="store_true", help="Skip Demo02/Demo03/HEAD checks before deploy")
     p.add_argument("--skip-omni-studio-required", action="store_true", help="Mark /language/omni-studio optional before Space roll")
+    p.add_argument("--require-span", action="store_true", help="Verify live type:'span' (pii/ner/hallucination + Unicode offsets)")
     p.add_argument("--json", action="store_true", help="Output JSON report")
     args = p.parse_args(argv)
 
     checks = verify_drive_site(args.drive_url, include_staged_demos=not args.skip_staged_demos)
-    checks.extend(verify_herb_site(args.herb_url, expect_omni_studio=not args.skip_omni_studio_required))
+    checks.extend(
+        verify_herb_site(
+            args.herb_url,
+            expect_omni_studio=not args.skip_omni_studio_required,
+            expect_span=args.require_span,
+        )
+    )
 
     failed = [c for c in checks if not c.passed and not c.optional]
     summary = {
