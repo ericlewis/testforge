@@ -12,23 +12,26 @@ To pair the anti-collapse projector (\texttt{c56ab36}) and \texttt{SpatialBoxHea
   \item \textbf{Zero-Leakage Firewall:} Independent verification (\texttt{eval\_firewall\_receipt.json}) confirms \textbf{\texttt{GO}} with $0/30{,}000$ violations across sealed text hashes, case IDs, image hashes, forbidden eval paths, license tiers, and brittle placeholder phrasing.
 \end{itemize}
 
-\subsection{Cluster C Wave 2 Status}
-Cluster C (\texttt{63433535}, $8\times$ RTX PRO 6000 WS) is currently executing Wave 2 training with fresh \texttt{vision\_projector} initialization (\texttt{out\_scale=0.06}), the Stage-1 \texttt{proj\_red\_vs\_blue\_diff} $\ge 0.03$ gate, and \texttt{compute\_spatial\_box\_v3\_loss}. Table~\ref{tab:wave2_slots} reserves structured slots for the final Wave 2 receipts.
+\subsection{Cluster C Wave 2 Results (\texttt{63433535})}
+Cluster~C (\texttt{63433535}, $8\times$ RTX PRO 6000 WS, destroyed at zero idle after bucket sync) trained 8 parallel Wave~2 arms across \texttt{omniv3\_vision\_wave2} ($30{,}000$ rows), ESC-50 audio, Joint AV, and multi-image \texttt{box}. Table~\ref{tab:wave2_slots} summarizes the verified Cluster~C receipts (\texttt{omni\_v3\_wave2\_8gpu\_campaign/*/omni\_v3\_wave2\_report.json}), documenting $8/8$ bit-identical text invariance ($0.000000$), $2.9\times$ \texttt{SpatialBoxHeadV3} \texttt{mIoU} gain ($0.0369 \to 0.1077$), and unanimous Stage-1 visual-token silencing across all 8/8 frozen-Stage-1 arms (motivating Wave~2.5 \texttt{stage1\_steps=0} + VICReg variance hinge in Section~\ref{subsec:stage1_silencing}).
 
 \begin{table}[t]
 \centering
-\caption{Cluster C Wave 2 evaluation slots (\texttt{63433535}, live in-flight).}
+\caption{Cluster C Wave 2 8-arm summary (\texttt{omni\_v3\_wave2\_8gpu\_campaign/*/omni\_v3\_wave2\_report.json}). Every arm verified \texttt{max\_abs\_logit\_diff} $= 0.000000$; all 8/8 arms collapsed $4.4\times\text{--}13.3\times$ during frozen Stage~1 (\texttt{h0} $\to$ \texttt{h1}).}
 \label{tab:wave2_slots}
-\small
-\begin{tabular}{@{}llll@{}}
+\scriptsize
+\begin{tabular}{@{}lrrrrrrr@{}}
 \toprule
-\textbf{Evaluation Suite} & \textbf{Metric} & \textbf{Cluster A Baseline} & \textbf{Cluster C Wave 2} \\
+\textbf{Wave 2 Arm} & \textbf{S1} & \textbf{Step-0 $\Delta$} & \textbf{Post-S1 $\Delta$} & \textbf{Final $\Delta$} & \textbf{Box mIoU} & \textbf{Box PtAcc} & \textbf{Text Diff} \\
 \midrule
-Real-vs-Blank Vision OOD Gate & Gates Passed / 8 & $0/8$ (\texttt{NO-GO}) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
-\texttt{MME} Real vs.\ Blank & Real Acc / Lift & $49.33\%$ ($+0.33$\,pp) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
-\texttt{sanity\_noul} & Real Acc / Flip & $50.00\%$ ($0.0\%$) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
-\texttt{multi\_image\_box\_sealed\_v1} & Acc@50 / mIoU & $0.0\%$ / $0.0369$ & \textit{Pending (Cluster C Wave 2 in-flight)} \\
-Text-Only Parity (\texttt{v11\_val}) & Max Logit Diff & $0.000000$ ($85.67\%$) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
+\texttt{w2\_lora\_r64\_bal} & 250 & $0.02334$ & $0.00422$ & $0.00310$ & $\mathbf{0.1077}$ & $14.17\%$ & $0.000000$ \\
+\texttt{w2\_cont\_r64\_noul13} & 100 & $0.02167$ & $0.00411$ & $\mathbf{0.00507}$ & $0.0964$ & $14.17\%$ & $0.000000$ \\
+\texttt{w2\_lora\_r32\_hi144\_256} & 250 & $0.02243$ & $0.00505$ & $0.00368$ & $0.0917$ & $\mathbf{15.83\%}$ & $0.000000$ \\
+\texttt{w2\_lora\_r32\_bal} & 250 & $0.02147$ & $0.00162$ & $0.00102$ & $0.0822$ & $11.67\%$ & $0.000000$ \\
+\texttt{w2\_uvb\_r64\_hi256} & 250 & $0.02166$ & $0.00248$ & $0.00155$ & $0.0748$ & $5.83\%$ & $0.000000$ \\
+\texttt{w2\_uvb\_r64\_vismax} & 250 & $0.02212$ & $0.00375$ & $0.00148$ & $0.0700$ & $6.67\%$ & $0.000000$ \\
+\texttt{w2\_uvb\_r32\_bal} & 250 & $0.02337$ & $0.00455$ & $0.00201$ & $0.0676$ & $6.67\%$ & $0.000000$ \\
+\texttt{w2\_cont\_r64\_hi256\_noul15} & 100 & $0.02211$ & $0.00306$ & $0.00255$ & $0.0626$ & $5.83\%$ & $0.000000$ \\
 \bottomrule
 \end{tabular}
 \end{table}

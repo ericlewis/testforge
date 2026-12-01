@@ -41,6 +41,9 @@ _PORTABLE_FILES_TO_COPY: tuple[str, ...] = (
     "modeling_herb.py",
     "lean_sequence.py",
     "cosine_head.py",
+    "decision.json",
+    "decision_template.jinja",
+    "unsloth_decision_config.json",
     "LICENSE",
 )
 

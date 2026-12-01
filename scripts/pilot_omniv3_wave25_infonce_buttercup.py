@@ -323,6 +323,10 @@ def main() -> int:
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--infonce-aux-weight", type=float, default=0.25)
     ap.add_argument("--infonce-aux-batch", type=int, default=16)
+    ap.add_argument("--stage05-lora-lr", type=float, default=4.0e-5)
+    ap.add_argument("--stage2-lora-lr", type=float, default=3.0e-5)
+    ap.add_argument("--box-prob", type=float, default=0.0)
+    ap.add_argument("--text-kl-weight", type=float, default=0.25)
     ap.add_argument("--lora-rank", type=int, default=64)
     ap.add_argument("--proj-init-scale", type=float, default=0.04)
     ap.add_argument("--max-cache-train", type=int, default=2500)
@@ -421,7 +425,7 @@ def main() -> int:
     opt05 = torch.optim.AdamW(
         [
             {"params": proj_params, "lr": 6.0e-4},
-            {"params": lora_params, "lr": 2.0e-4},
+            {"params": lora_params, "lr": float(args.stage05_lora_lr)},
             {"params": [logit_scale], "lr": 1.0e-3},
         ],
         weight_decay=0.01,
@@ -457,7 +461,8 @@ def main() -> int:
     ret_post05 = eval_infonce_retrieval(model, val_cache, device, batch_size=32)
     h_post05 = measure_proj_health(model, preproc_mod, device)
     san_post05 = eval_real_vs_blank_sanity(model, m114, preproc_mod, tokenizer, sanity_probes, device)
-    print(f"[stage0.5-done] ret={ret_post05} health={h_post05} sanity_noul={san_post05}", flush=True)
+    val_post05 = eval_real_vs_blank_heldout(model, m114, preproc_mod, tokenizer, val_eval_rows[:100], device)
+    print(f"[stage0.5-done] ret={ret_post05} health={h_post05} val_100={val_post05['all']} sanity_noul={san_post05}", flush=True)
 
     # ------------------------------------------------------------------
     # Stage 2: Joint Decision (choice + noul + 50/50 box) + InfoNCE Anchor
@@ -466,7 +471,7 @@ def main() -> int:
         [
             {"params": proj_params, "lr": 3.0e-4},
             {"params": box_params, "lr": 1.5e-3},
-            {"params": lora_params, "lr": 1.5e-4},
+            {"params": lora_params, "lr": float(args.stage2_lora_lr)},
             {"params": [logit_scale], "lr": 5.0e-4},
         ],
         weight_decay=0.01,
@@ -485,7 +490,7 @@ def main() -> int:
 
     for step in range(1, args.stage2_steps + 1):
         for _ in range(args.grad_accum):
-            if rng.random() < 0.20:
+            if args.box_prob > 0.0 and rng.random() < float(args.box_prob):
                 samp = generate_multi_image_box_sample(rng, bg_imgs, absent_prob=0.50)
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     bout = forward_multi_image_box_inline(
@@ -495,7 +500,7 @@ def main() -> int:
                         bout, samp.get("gt_box") if samp["present"] else None,
                         present=bool(samp["present"]), conf_weight=2.0
                     )
-                    loss = ld["loss"]
+                    loss = 0.1 * ld["loss"]
                 k_name = "box"
             else:
                 row = train_rows[rng.randrange(len(train_rows))]
@@ -512,6 +517,33 @@ def main() -> int:
             (loss / float(args.grad_accum)).backward()
             loss_sums[k_name] = loss_sums.get(k_name, 0.0) + float(loss.item())
             loss_cnts[k_name] = loss_cnts.get(k_name, 0) + 1
+
+        # Text-decision KL preservation under modality_lora_context(True) so ModalityLoRA never forgets [Q]/[O] reading!
+        if args.text_kl_weight > 0.0:
+            trow = train_rows[rng.randrange(len(train_rows))]
+            with torch.no_grad():
+                with modality_lora_context(False):
+                    base_logits = forward_decision_inline(
+                        model, m114, tokenizer, {"image": "<image>"}, trow["question"], trow["options"],
+                        kind=trow["kind"], media_spans=[], device=device
+                    ).float()
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                # Force modality_lora ON even with no media spans to anchor text-decision subspaces
+                with modality_lora_context(True):
+                    from run_omni_v3_spark_gpu import build_decision_tokens_and_spans, score_decision_from_backbone_out
+                    in_ids, qsp, osps, _, ht = build_decision_tokens_and_spans(
+                        m114, tokenizer, {"image": "<image>"}, trow["question"], trow["options"], kind=trow["kind"]
+                    )
+                    bo = model.backbone(input_ids=torch.tensor([in_ids], device=device), output_hidden_states=True)
+                    lora_logits = score_decision_from_backbone_out(model.decision_head, bo, qsp, osps, ht).float()
+                kl_txt = F.kl_div(
+                    F.log_softmax(lora_logits / 1.5, dim=0),
+                    F.softmax(base_logits / 1.5, dim=0),
+                    reduction="sum",
+                ) * (1.5 ** 2)
+            (float(args.text_kl_weight) * kl_txt).backward()
+            loss_sums["text_kl"] = loss_sums.get("text_kl", 0.0) + float(kl_txt.item())
+            loss_cnts["text_kl"] = loss_cnts.get("text_kl", 0) + 1
 
         # Persistent mini-batch InfoNCE anchor prevents ModalityLoRA from ever silencing vision!
         if args.infonce_aux_weight > 0.0:
@@ -542,13 +574,70 @@ def main() -> int:
             model.vision_encoder.eval()
             model.audio_encoder.eval()
 
-    # Final Comprehensive Real-vs-Blank + Box + Invariance Proof
+    # Final Comprehensive Real-vs-Blank + Box + Invariance Proof + Concrete Demo Predictions (#422)
     text_after = eval_text_probes(model, m114, tokenizer, device)
     max_text_diff = float(np.max(np.abs(text_after - text_before)))
     ret_final = eval_infonce_retrieval(model, val_cache, device, batch_size=32)
     val_final = eval_real_vs_blank_heldout(model, m114, preproc_mod, tokenizer, val_eval_rows, device)
     san_final = eval_real_vs_blank_sanity(model, m114, preproc_mod, tokenizer, sanity_probes, device)
-    box_final = eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
+    print(f"[final-vision] val_300={val_final} sanity_noul={san_final} text_diff={max_text_diff:.8f}", flush=True)
+
+    # Concrete real-input example predictions (real vs blank) for #422 Founder standing rule
+    demo_examples: list[dict[str, Any]] = []
+    model.eval()
+    blank_img = Image.new("RGB", (224, 224), (128, 128, 128))
+    with torch.no_grad():
+        bspan, _ = encode_image_to_span(model, preproc_mod, blank_img, "image", high_res=False, device=device)
+        # 4 sanity probes: solid red, solid blue, cracked screen, pristine screen
+        pick_sanity = [sanity_probes[0], sanity_probes[4], sanity_probes[16], sanity_probes[17]]
+        for pr in pick_sanity:
+            rspan, _ = encode_image_to_span(model, preproc_mod, pr["image"], "image", high_res=False, device=device)
+            lr = forward_decision_inline(model, m114, tokenizer, {"image": "<image>"}, pr["question"], pr["options"], kind=pr["kind"], media_spans=[rspan], device=device)
+            lb = forward_decision_inline(model, m114, tokenizer, {"image": "<image>"}, pr["question"], pr["options"], kind=pr["kind"], media_spans=[bspan], device=device)
+            pr_r = torch.softmax(lr.float(), dim=0).tolist()
+            pr_b = torch.softmax(lb.float(), dim=0).tolist()
+            demo_examples.append({
+                "source": f"sanity_{pr['group']}",
+                "question": pr["question"],
+                "gold_is_yes": bool(pr["gold_idx"] == 1),
+                "real_p_yes": round(pr_r[1], 4),
+                "blank_p_yes": round(pr_b[1], 4),
+                "real_correct": bool(int(np.argmax(pr_r)) == int(pr["gold_idx"])),
+            })
+        # 4 unseen real held-out VQA photos from vision_wave2_train_0005
+        for r in val_eval_rows[:4]:
+            img = Image.open(io.BytesIO(r["image_bytes"])).convert("RGB")
+            rspan, _ = encode_image_to_span(model, preproc_mod, img, "image", high_res=False, device=device)
+            lr = forward_decision_inline(model, m114, tokenizer, {"image": "<image>"}, r["question"], r["options"], kind=r["kind"], media_spans=[rspan], device=device)
+            lb = forward_decision_inline(model, m114, tokenizer, {"image": "<image>"}, r["question"], r["options"], kind=r["kind"], media_spans=[bspan], device=device)
+            keys = list(r["options"].keys())
+            pr_r = torch.softmax(lr.float(), dim=0).tolist()
+            pr_b = torch.softmax(lb.float(), dim=0).tolist()
+            demo_examples.append({
+                "source": f"heldout_{r['bucket']}",
+                "question": r["question"][:100],
+                "gold_answer": str(r["options"][r["gold_key"]]),
+                "real_pred": str(r["options"][keys[int(np.argmax(pr_r))]]),
+                "real_conf": round(float(max(pr_r)), 4),
+                "blank_pred": str(r["options"][keys[int(np.argmax(pr_b))]]),
+                "blank_conf": round(float(max(pr_b)), 4),
+                "real_correct": bool(int(np.argmax(pr_r)) == int(r["gold_idx"])),
+            })
+
+    box_final = (
+        eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
+        if args.sealed_box_manifest.is_file()
+        else {"skipped": str(args.sealed_box_manifest)}
+    )
+
+    # Save trained multimodal adapter weights for immediate reuse / real-photo probing
+    from safetensors.torch import save_file
+    adapter_sd = {
+        k: v.detach().cpu().contiguous()
+        for k, v in model.state_dict().items()
+        if any(k.startswith(p) for p in ("vision_projector.", "box_head.", "img_start_embed", "img_end_embed")) or "lora_" in k
+    }
+    save_file(adapter_sd, str(args.out_dir / "wave25_infonce_adapter.safetensors"))
 
     report = {
         "recipe": "wave25_stage05_backbone_infonce_plus_stage2_joint_anchor",
@@ -563,10 +652,12 @@ def main() -> int:
         "retrieval_post_stage05": ret_post05,
         "retrieval_final": ret_final,
         "val_heldout_step0_100": val0,
+        "val_heldout_post_stage05_100": val_post05,
         "val_heldout_final_300": val_final,
         "sanity_noul_step0": san0,
         "sanity_noul_post_stage05": san_post05,
         "sanity_noul_final": san_final,
+        "demo_examples": demo_examples,
         "sealed_box_final": box_final,
     }
     out_json = args.out_dir / "wave25_infonce_spark_proof.json"
