@@ -917,6 +917,8 @@ def build_plan(args: argparse.Namespace, *, firewall_status: Mapping[str, Any] |
     tokens_per_step_est = world_size * int(args.grad_accum_steps) * int(args.micro_batch_size) * int(args.seq_len)
     return {
         "schema_version": "from_scratch_phase1_cluster_m_plan_v1",
+        "stage_label": str(args.stage_label),
+        "init_bundle": str(args.init_bundle) if args.init_bundle else None,
         "tier": args.tier,
         "objective": args.objective,
         "optimizer_mode": args.optimizer_mode,
@@ -978,6 +980,48 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     mlm_model = HerbFoundationForMaskedLM(cfg)
     dec_model = HerbFoundationForDecisions(cfg)
     dec_model.backbone = mlm_model.backbone
+    if args.init_bundle is not None:
+        bdir = Path(args.init_bundle)
+        if not bdir.is_dir():
+            raise FileNotFoundError(f"--init-bundle directory does not exist: {bdir}")
+        loaded_bundle = load_herb_bundle(bdir, device="cpu")
+        if list(loaded_bundle.head.rank_gate.shape) != []:
+            raise ValueError(
+                f"Expected scalar rank_gate shape [] in init-bundle, got {list(loaded_bundle.head.rank_gate.shape)}"
+            )
+        if (
+            loaded_bundle.backbone.config.hidden_size != cfg.hidden_size
+            or loaded_bundle.backbone.config.num_hidden_layers != cfg.num_hidden_layers
+            or loaded_bundle.backbone.config.vocab_size != cfg.vocab_size
+        ):
+            raise ValueError(
+                f"Init-bundle geometry ({loaded_bundle.backbone.config.hidden_size}H/"
+                f"{loaded_bundle.backbone.config.num_hidden_layers}L/V={loaded_bundle.backbone.config.vocab_size}) "
+                f"does not match target config ({cfg.hidden_size}H/{cfg.num_hidden_layers}L/V={cfg.vocab_size})"
+            )
+        mlm_model.backbone.load_state_dict(loaded_bundle.backbone.state_dict(), strict=True)
+        dec_model.head.load_state_dict(loaded_bundle.head.state_dict(), strict=True)
+        mlm_head_path = bdir / "mlm_head.safetensors"
+        mlm_head_restored = False
+        if mlm_head_path.is_file():
+            from safetensors.torch import load_file
+
+            raw_mlm_sd = load_file(str(mlm_head_path), device="cpu")
+            head_sd = {k[len("head.") :]: v.float() for k, v in raw_mlm_sd.items() if k.startswith("head.")}
+            cls_sd = {k[len("cls.") :]: v.float() for k, v in raw_mlm_sd.items() if k.startswith("cls.")}
+            if head_sd:
+                mlm_model.head.load_state_dict(head_sd, strict=True)
+            if cls_sd:
+                mlm_model.cls.load_state_dict(cls_sd, strict=True)
+            mlm_head_restored = bool(head_sd or cls_sd)
+        if rank == 0:
+            print(
+                f"[{args.stage_label}] Loaded Phase-1 weights from --init-bundle={bdir} "
+                f"(backbone+head restored, mlm_head_restored={mlm_head_restored}, "
+                f"rank_gate={list(dec_model.head.rank_gate.shape)}, "
+                f"max_seq_len={cfg.max_position_embeddings})",
+                flush=True,
+            )
     if args.gradient_checkpointing:
         mlm_model.backbone.enable_gradient_checkpointing(True)
 
@@ -1326,6 +1370,13 @@ def _run_train_loop(
             raise RuntimeError(
                 f"Expected scalar rank_gate shape [], got {bundle_info.get('rank_gate_shape')}"
             )
+        from safetensors.torch import save_file
+
+        mlm_head_sd = {
+            **{f"head.{k}": v.detach().cpu().float().contiguous() for k, v in joint.mlm_head.state_dict().items()},
+            **{f"cls.{k}": v.detach().cpu().float().contiguous() for k, v in joint.lm_head.state_dict().items()},
+        }
+        save_file(mlm_head_sd, str(bundle_dir / "mlm_head.safetensors"))
 
         reloaded = load_herb_bundle(bundle_dir, device="cpu")
         reloaded.eval()
@@ -1338,6 +1389,8 @@ def _run_train_loop(
 
         report = {
             "schema_version": "from_scratch_phase1_cluster_m_v1",
+            "stage_label": str(args.stage_label),
+            "init_bundle": str(args.init_bundle) if args.init_bundle else None,
             "mode": "dry_run" if args.dry_run else "cluster_m_ddp",
             "host": platform.node(),
             "arch": platform.machine(),
@@ -1383,6 +1436,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--optimizer-mode", default="muon_adamw_hybrid", choices=("muon_adamw_hybrid", "adamw"))
     p.add_argument("--corpus-dir", type=Path, default=None)
     p.add_argument("--firewall-receipt", type=Path, default=None)
+    p.add_argument("--init-bundle", type=Path, default=None)
+    p.add_argument("--stage-label", default="phase1")
     p.add_argument("--out-dir", type=Path, default=Path("out/from_scratch_phase1"))
     p.add_argument("--out-json", type=Path, default=None)
     p.add_argument("--tokenizer-dir", default="ericlewis/herb-150m")

@@ -332,6 +332,119 @@ class TestTrainFromScratchHerb8GPU(unittest.TestCase):
             self.assertEqual(rep["nan_inf_count"], 0)
             self.assertEqual(rep["bundle_export"]["rank_gate_shape"], [])
 
+    def test_init_bundle_stage2_resume(self) -> None:
+        from testforge.modeling.herb_foundation import load_herb_bundle
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p1_out = root / "phase1"
+            rc1 = trainer.main(
+                [
+                    "--dry-run",
+                    "--device",
+                    "cpu",
+                    "--tier",
+                    "herb_50m_proxy",
+                    "--stage-label",
+                    "phase1",
+                    "--steps",
+                    "2",
+                    "--eval-every",
+                    "2",
+                    "--micro-batch-size",
+                    "2",
+                    "--grad-accum-steps",
+                    "2",
+                    "--seq-len",
+                    "32",
+                    "--max-seq-len",
+                    "512",
+                    "--out-dir",
+                    str(p1_out),
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            p1_bundle = p1_out / "bundle"
+            self.assertTrue((p1_bundle / "mlm_head.safetensors").is_file())
+            loaded = load_herb_bundle(p1_bundle, device="cpu")
+            self.assertEqual(list(loaded.head.rank_gate.shape), [])
+
+            # Resume into Stage-2 with expanded max_seq_len and stage2_4k label.
+            s2_out = root / "stage2"
+            rc2 = trainer.main(
+                [
+                    "--dry-run",
+                    "--device",
+                    "cpu",
+                    "--tier",
+                    "herb_50m_proxy",
+                    "--stage-label",
+                    "stage2_4k",
+                    "--init-bundle",
+                    str(p1_bundle),
+                    "--steps",
+                    "2",
+                    "--eval-every",
+                    "2",
+                    "--micro-batch-size",
+                    "2",
+                    "--grad-accum-steps",
+                    "2",
+                    "--seq-len",
+                    "32",
+                    "--max-seq-len",
+                    "1024",
+                    "--muon-lr",
+                    "5e-4",
+                    "--adamw-lr",
+                    "1.5e-4",
+                    "--out-dir",
+                    str(s2_out),
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            s2_rep = json.loads((s2_out / "from_scratch_phase1_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(s2_rep["stage_label"], "stage2_4k")
+            self.assertEqual(s2_rep["init_bundle"], str(p1_bundle))
+            self.assertEqual(s2_rep["rank_gate_shape"], [])
+            self.assertEqual(s2_rep["bundle_export"]["rank_gate_shape"], [])
+            self.assertEqual(s2_rep["zero_wd_violations"], 0)
+            self.assertEqual(s2_rep["nan_inf_count"], 0)
+            s2_cfg = json.loads((s2_out / "bundle" / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(s2_cfg["max_position_embeddings"], 1024)
+
+            # Verify backwards compatibility when Phase-1 bundle lacks mlm_head.safetensors.
+            (p1_bundle / "mlm_head.safetensors").unlink()
+            s2_compat_out = root / "stage2_compat"
+            rc3 = trainer.main(
+                [
+                    "--dry-run",
+                    "--device",
+                    "cpu",
+                    "--tier",
+                    "herb_50m_proxy",
+                    "--stage-label",
+                    "stage2_compat",
+                    "--init-bundle",
+                    str(p1_bundle),
+                    "--steps",
+                    "1",
+                    "--eval-every",
+                    "1",
+                    "--micro-batch-size",
+                    "2",
+                    "--grad-accum-steps",
+                    "1",
+                    "--seq-len",
+                    "32",
+                    "--max-seq-len",
+                    "1024",
+                    "--out-dir",
+                    str(s2_compat_out),
+                ]
+            )
+            self.assertEqual(rc3, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
