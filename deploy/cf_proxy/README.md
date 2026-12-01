@@ -12,7 +12,7 @@ Edge proxy and deterministic response cache in front of the Hugging Face Dedicat
 - **`GET /v1/models`:** Returns aggregated `herb-150m` and `herb-omni-340m` (plus optional `herb-240m-vl` if `VL_UPSTREAM_URL` is configured) entries without waking scaled-to-zero multimodal replicas, cached per PoP for 300s (`CACHE_VERSION`-scoped).
 - **`GET /health`:** Never cached (`Cache-Control: no-store`, `X-Herb-Cache: BYPASS`). Supports `?model=herb-omni` / `?model=herb-omni-340m` (or `X-Herb-Model` header).
 - **All other routes** (`/`, `/v1/decide`, `/v1/choose`, `/v1/verify`, `/v1/score`, `/v1/ask_many`, `/v1/decide_batch`): Routed by JSON `model` or `X-Herb-Model` header and streamed to upstream (`X-Herb-Cache: PASS`).
-- **CORS:** Full preflight (`OPTIONS -> 204`, including `Content-Encoding` and `TypeSafe-Danger-Zone-Audio`) and permissive `Access-Control-Allow-Origin: *` headers on every response, exposing `X-Herb-Cache`, `X-Herb-Upstream`, `X-Herb-Upstream-Ms`, and `X-Herb-Cache-Key`.
+- **CORS:** Full preflight (`OPTIONS -> 204`, including `Content-Encoding` and `TypeSafe-Danger-Zone-Audio`) and permissive `Access-Control-Allow-Origin: *` headers on every response, exposing `X-Herb-Cache`, `X-Herb-Upstream`, `X-Herb-Upstream-Ms`, `X-Herb-Cache-Key`, and `Server-Timing`.
 - **Optional protected origin auth:** If an `HF_TOKEN` Worker secret is configured, the proxy injects `Authorization: Bearer <HF_TOKEN>` on upstream requests.
 - **Origin-adjacent placement & API-friendly security:** `herb-proxy` uses targeted placement (`region: "aws:us-east-1"`) to sit adjacent to the `aws/us-east-1` HF endpoint and concentrate edge cache hits in one PoP, and Browser Integrity Check is disabled via a Configuration Rule scoped to `herb.ericlewis.ai`.
 

@@ -178,6 +178,7 @@ test("POST /v1/systemone routes small JSON, large JSON (>512 KiB), and multipart
     );
     assert.equal(rVl.headers.get("X-Herb-Upstream"), "herb-240m-vl");
     assert.equal(rVl.headers.get("X-Herb-Cache"), "MISS");
+    assert.ok((rVl.headers.get("Access-Control-Expose-Headers") || "").includes("Server-Timing"));
 
     // 2. Large JSON (>512 KiB) for herb-omni -> still routes to omni, bypasses cache (PASS)
     const big = "x".repeat(600_000);

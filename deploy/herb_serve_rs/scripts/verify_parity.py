@@ -420,7 +420,10 @@ def _run_rust_check(
     orders: int,
     payload: dict[str, Any],
     run_bench: bool,
+    dtype: str = "fp32",
+    max_abs_tol: float | None = None,
 ) -> dict[str, float] | None:
+    tol = max_abs_tol if max_abs_tol is not None else (1e-4 if dtype == "fp32" else 1.5e-2)
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(
@@ -435,7 +438,7 @@ def _run_rust_check(
             "--device",
             device,
             "--dtype",
-            "fp32",
+            dtype,
             "--default-orders",
             str(orders),
             "--batch-wait-us",
@@ -455,10 +458,10 @@ def _run_rust_check(
         ref_answers = _py_eval_systemone(backbone, head, tok, dc, payload, orders=orders)
         max_diff = _compare_answers(ref_answers, got["answers"])
         print(
-            f"[PARITY PASS] device={health['device']} orders={orders} "
-            f"max_abs_diff={max_diff:.2e} (< 1e-4)"
+            f"[PARITY PASS] device={health['device']} dtype={dtype} orders={orders} "
+            f"max_abs_diff={max_diff:.2e} (< {tol:.1e})"
         )
-        assert max_diff < 1e-4, f"Parity failed: max_abs_diff={max_diff}"
+        assert max_diff < tol, f"Parity failed (dtype={dtype}): max_abs_diff={max_diff} >= {tol}"
 
         if run_bench:
             return _bench_http(base_url, payload)
@@ -510,6 +513,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, help="Path to compiled herb-serve binary")
     parser.add_argument("--devices", default="cpu,metal", help="Comma-separated devices to test")
+    parser.add_argument("--dtypes", default="fp32", help="Comma-separated dtypes to test (e.g. fp32,fp16,bf16,auto)")
     args = parser.parse_args()
 
     binary = Path(args.binary).resolve()
@@ -548,24 +552,26 @@ def main() -> int:
             f"p95={py_bench['conc_p95_ms']:.2f}ms ({py_bench['conc_rps']:.1f} req/s)"
         )
 
+        dtypes = [dt.strip() for dt in args.dtypes.split(",") if dt.strip()]
         for dev in [d.strip() for d in args.devices.split(",") if d.strip()]:
-            bench = _run_rust_check(
-                binary, tmpdir, backbone, head, tok, dc,
-                device=dev, orders=1, payload=payload, run_bench=True,
-            )
-            _run_rust_check(
-                binary, tmpdir, backbone, head, tok, dc,
-                device=dev, orders=4, payload=payload, run_bench=False,
-            )
-            if bench:
-                speedup_seq = py_bench["seq_p50_ms"] / max(bench["seq_p50_ms"], 1e-6)
-                speedup_rps = bench["conc_rps"] / max(py_bench["conc_rps"], 1e-6)
-                print(
-                    f"[BENCH] Rust herb-serve ({dev}): seq p50={bench['seq_p50_ms']:.2f}ms "
-                    f"p95={bench['seq_p95_ms']:.2f}ms ({speedup_seq:.2f}x faster) | "
-                    f"8-conc p50={bench['conc_p50_ms']:.2f}ms p95={bench['conc_p95_ms']:.2f}ms "
-                    f"({bench['conc_rps']:.1f} req/s, {speedup_rps:.2f}x throughput)"
+            for dt in dtypes:
+                bench = _run_rust_check(
+                    binary, tmpdir, backbone, head, tok, dc,
+                    device=dev, orders=1, payload=payload, run_bench=True, dtype=dt,
                 )
+                _run_rust_check(
+                    binary, tmpdir, backbone, head, tok, dc,
+                    device=dev, orders=4, payload=payload, run_bench=False, dtype=dt,
+                )
+                if bench:
+                    speedup_seq = py_bench["seq_p50_ms"] / max(bench["seq_p50_ms"], 1e-6)
+                    speedup_rps = bench["conc_rps"] / max(py_bench["conc_rps"], 1e-6)
+                    print(
+                        f"[BENCH] Rust herb-serve ({dev}/{dt}): seq p50={bench['seq_p50_ms']:.2f}ms "
+                        f"p95={bench['seq_p95_ms']:.2f}ms ({speedup_seq:.2f}x faster) | "
+                        f"8-conc p50={bench['conc_p50_ms']:.2f}ms p95={bench['conc_p95_ms']:.2f}ms "
+                        f"({bench['conc_rps']:.1f} req/s, {speedup_rps:.2f}x throughput)"
+                    )
 
     return 0
 
