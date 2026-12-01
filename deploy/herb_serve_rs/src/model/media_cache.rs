@@ -311,6 +311,7 @@ mod tests {
                 vis_grids: None,
                 vis_proj_shapes: None,
                 vis_pooled: None,
+                box_static_feats: Arc::new(std::sync::OnceLock::new()),
                 aud_seq: None,
                 use_vision: true,
                 use_audio: false,

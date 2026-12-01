@@ -240,20 +240,27 @@ pub fn preprocess_siglip2_naflex_image(
     let resized = resize_rgb_pil_bilinear(rgb.as_raw(), orig_w, orig_h, tw, th);
 
     // Patchify in [hp, wp, patch_size, patch_size, 3] order with (x / 255.0 - 0.5) / 0.5
+    static NORM_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let lut = NORM_LUT.get_or_init(|| {
+        let mut arr = [0.0_f32; 256];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = ((i as f32) / 255.0 - 0.5) / 0.5;
+        }
+        arr
+    });
     let pdim = patch_size * patch_size * 3;
-    let mut patches = Vec::with_capacity(hp * wp * pdim);
+    let mut patches = vec![0.0_f32; hp * wp * pdim];
+    let mut out_idx = 0usize;
     for py in 0..hp {
+        let y_base = py * patch_size;
         for px in 0..wp {
+            let x_base = px * patch_size;
             for dy in 0..patch_size {
-                let y = py * patch_size + dy;
-                let row_off = y * tw * 3;
-                for dx in 0..patch_size {
-                    let x = px * patch_size + dx;
-                    let off = row_off + x * 3;
-                    for c in 0..3 {
-                        let v = ((resized[off + c] as f32) / 255.0 - 0.5) / 0.5;
-                        patches.push(v);
-                    }
+                let row_off = (y_base + dy) * tw * 3 + x_base * 3;
+                let row_bytes = &resized[row_off..row_off + patch_size * 3];
+                for &b in row_bytes {
+                    patches[out_idx] = lut[b as usize];
+                    out_idx += 1;
                 }
             }
         }

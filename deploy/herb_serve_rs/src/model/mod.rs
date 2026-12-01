@@ -868,6 +868,7 @@ impl HerbEngine {
                 vis_grids,
                 vis_proj_shapes,
                 vis_pooled,
+                box_static_feats: Arc::new(std::sync::OnceLock::new()),
                 aud_seq,
                 use_vision,
                 use_audio,
@@ -1329,7 +1330,16 @@ impl HerbEngine {
             let idxs = &groups[&media_ptr];
             let first = idxs[0];
             let (vis_out, hp, wp, hg, wg, proj_len, m_len) = media_meta[first];
-            let sf = box_head.prepare_image_static_feats(vis_out, hp, wp)?;
+            let sf = if let Some(cached) = medias[first].box_static_feats.get() {
+                cached
+            } else {
+                let computed = box_head.prepare_image_static_feats(vis_out, hp, wp)?;
+                let _ = medias[first].box_static_feats.set(computed);
+                medias[first]
+                    .box_static_feats
+                    .get()
+                    .expect("box_static_feats OnceLock just initialized")
+            };
             let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
             let vis_off = if has_glob { 2 } else { 1 };
 
