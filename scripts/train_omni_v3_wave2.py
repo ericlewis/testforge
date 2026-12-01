@@ -500,6 +500,38 @@ def measure_vision_projector_health(
     }
 
 
+def compute_projector_vicreg_variance_loss(
+    span_embeds: torch.Tensor,
+    *,
+    prev_image_mean: torch.Tensor | None = None,
+    has_boundary_tokens: bool = True,
+    target_std: float = 0.03,
+    eps: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Wave 2.5 anti-silencing VICReg spatial + inter-image variance hinge (#394/#396).
+
+    Prevents `vision_projector` from collapsing all patches and images into a single
+    constant DC vector (which leaves per-token LayerNorm std high while crushing
+    `proj_red_vs_blue_diff` to ~0.001). Returns `(loss, detached_cur_image_mean)`.
+    """
+    content = span_embeds[1:-1].float() if (has_boundary_tokens and span_embeds.shape[0] > 2) else span_embeds.float()
+    if content.shape[0] >= 2:
+        spatial_std = torch.sqrt(content.var(dim=0, unbiased=False) + float(eps))
+        spatial_loss = F.relu(float(target_std) - spatial_std).pow(2).mean()
+    else:
+        spatial_loss = content.new_zeros(())
+
+    cur_mean = content.mean(dim=0)
+    if prev_image_mean is not None and prev_image_mean.shape == cur_mean.shape:
+        diff = cur_mean - prev_image_mean.detach().to(device=cur_mean.device, dtype=cur_mean.dtype)
+        inter_diff = torch.sqrt(diff.pow(2).mean() + float(eps))
+        inter_loss = F.relu(float(target_std) - inter_diff).pow(2)
+    else:
+        inter_loss = cur_mean.new_zeros(())
+
+    return spatial_loss + inter_loss, cur_mean.detach()
+
+
 # ---------------------------------------------------------------------------
 # Main Wave 2 GPU Training Loop
 # ---------------------------------------------------------------------------
@@ -535,6 +567,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--min-proj-red-blue-diff", type=float, default=0.03, help="Stage-1 red-vs-blue projector health gate (#352)")
     ap.add_argument("--strict-health-gate", action="store_true", help="Abort Stage 2 if Stage 1 fails proj_red_vs_blue_diff gate.")
     ap.add_argument("--keep-v21-vision-projector", action="store_true", help="Keep collapsed v2.1 vision_projector weights (default: fresh anti-collapse init).")
+    ap.add_argument("--vicreg-var-weight", type=float, default=0.0, help="Wave 2.5 VICReg spatial+inter-image variance hinge weight (#396; e.g. 25.0).")
+    ap.add_argument("--vicreg-target-std", type=float, default=0.03, help="Wave 2.5 VICReg minimum spatial std & inter-image diff floor (#396).")
     ap.add_argument("--noul-boost", type=float, default=1.0)
     ap.add_argument("--box-weight", type=float, default=0.15)
     ap.add_argument("--max-per-bucket", type=int, default=25000)
@@ -703,6 +737,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return name
         return stream_probs[-1][0]
 
+    prev_vision_mean: dict[str, torch.Tensor | None] = {"mean": None}
+
     def _step_loss(stream: str) -> tuple[torch.Tensor, dict[str, float]]:
         if stream in CANONICAL_BUCKETS:
             row = buckets[stream][rng.randrange(len(buckets[stream]))]
@@ -724,8 +760,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 media_spans=[vspan],
                 device=device,
             )
-            loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([row["gold_idx"]], device=device))
-            return loss, {stream: float(loss.item())}
+            ce_loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([row["gold_idx"]], device=device))
+            info = {stream: float(ce_loss.item())}
+            loss = ce_loss
+            if float(args.vicreg_var_weight) > 0.0:
+                vreg, cur_mean = compute_projector_vicreg_variance_loss(
+                    vspan.embeds,
+                    prev_image_mean=prev_vision_mean["mean"],
+                    has_boundary_tokens=bool(vspan.has_boundary_tokens),
+                    target_std=float(args.vicreg_target_std),
+                )
+                prev_vision_mean["mean"] = cur_mean
+                loss = loss + float(args.vicreg_var_weight) * vreg
+                info["vicreg"] = float(vreg.item())
+            return loss, info
 
         if stream == "audio":
             arow = esc_train[rng.randrange(len(esc_train))]
@@ -779,8 +827,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 media_spans=[vspan, aspan],
                 device=device,
             )
-            loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([gold], device=device))
-            return loss, {"av": float(loss.item())}
+            ce_loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([gold], device=device))
+            info = {"av": float(ce_loss.item())}
+            loss = ce_loss
+            if float(args.vicreg_var_weight) > 0.0:
+                vreg, cur_mean = compute_projector_vicreg_variance_loss(
+                    vspan.embeds,
+                    prev_image_mean=prev_vision_mean["mean"],
+                    has_boundary_tokens=bool(vspan.has_boundary_tokens),
+                    target_std=float(args.vicreg_target_std),
+                )
+                prev_vision_mean["mean"] = cur_mean
+                loss = loss + float(args.vicreg_var_weight) * vreg
+                info["vicreg"] = float(vreg.item())
+            return loss, info
 
         # stream == "box" (#351: compute_spatial_box_v3_loss fixes center-collapse + absent-FP!)
         samp = generate_multi_image_box_sample(rng, None, absent_prob=0.25)
@@ -878,17 +938,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"[{stage_name}] step {step}/{steps} elapsed={rec['elapsed_s']}s losses={rec['losses']}", flush=True)
         return hist
 
-    # Stage 1: Projector + BoxHead alignment (LoRA frozen)
-    h1 = _run_stage("wave2_stage1_proj", args.stage1_steps, args.stage1_lr, train_lora=False)
-    stage1_proj_health = measure_vision_projector_health(
-        model, preproc_mod, device, min_proj_diff=float(args.min_proj_red_blue_diff)
-    )
-    print(f"[wave2-health] Post-Stage-1 vision_projector health gate: {stage1_proj_health}", flush=True)
-    if not stage1_proj_health["passed"]:
-        msg = f"Stage-1 vision_projector health gate FAILED (proj_red_vs_blue_diff={stage1_proj_health['proj_red_vs_blue_diff']} < {args.min_proj_red_blue_diff})!"
-        if args.strict_health_gate:
-            raise RuntimeError(msg)
-        print(f"[wave2-health] WARNING: {msg} Continuing because --strict-health-gate is off.", flush=True)
+    # Stage 1: Projector + BoxHead alignment (LoRA frozen) — skip cleanly when stage1_steps=0 (Wave 2.5 #396!)
+    if int(args.stage1_steps) > 0:
+        h1 = _run_stage("wave2_stage1_proj", args.stage1_steps, args.stage1_lr, train_lora=False)
+        stage1_proj_health = measure_vision_projector_health(
+            model, preproc_mod, device, min_proj_diff=float(args.min_proj_red_blue_diff)
+        )
+        print(f"[wave2-health] Post-Stage-1 vision_projector health gate: {stage1_proj_health}", flush=True)
+        if not stage1_proj_health["passed"]:
+            msg = f"Stage-1 vision_projector health gate FAILED (proj_red_vs_blue_diff={stage1_proj_health['proj_red_vs_blue_diff']} < {args.min_proj_red_blue_diff})!"
+            if args.strict_health_gate:
+                raise RuntimeError(msg)
+            print(f"[wave2-health] WARNING: {msg} Continuing because --strict-health-gate is off.", flush=True)
+    else:
+        h1 = []
+        stage1_proj_health = init_proj_health
+        print(
+            f"[wave2-health] Skipping frozen Stage 1 (stage1_steps=0 — Wave 2.5 joint Step-0 ModalityLoRA + vision_projector; "
+            f"vicreg_var_weight={args.vicreg_var_weight}, vicreg_target_std={args.vicreg_target_std})",
+            flush=True,
+        )
 
     # Stage 2: Joint Projector + BoxHead + ContextVar-gated Modality-LoRA (base backbone 100% frozen!)
     h2 = _run_stage("wave2_stage2_lora", args.stage2_steps, args.stage2_lr, train_lora=True)
@@ -928,6 +997,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "highres_image_tokens": args.highres_image_tokens,
             "stage1_steps": args.stage1_steps,
             "stage2_steps": args.stage2_steps,
+            "vicreg_var_weight": args.vicreg_var_weight,
+            "vicreg_target_std": args.vicreg_target_std,
             "noul_boost": args.noul_boost,
             "box_weight": args.box_weight,
             "init_omni_v3_ckpt": str(args.init_omni_v3_ckpt) if args.init_omni_v3_ckpt else None,

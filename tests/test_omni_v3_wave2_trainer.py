@@ -14,6 +14,7 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
 from train_omni_v3_wave2 import (  # noqa: E402
     CANONICAL_BUCKETS,
     build_wave2_stream_probs,
+    compute_projector_vicreg_variance_loss,
     configure_vision_projector_anti_collapse,
     format_natural_vision_prompt,
     has_literal_placeholder_leak,
@@ -194,4 +195,35 @@ def test_normalize_wave2_record_ic_bucket_names() -> None:
     assert r_b is not None and r_b["bucket"] == "binary_noul" and r_b["kind"] == "noul"
     assert r_c is not None and r_c["bucket"] == "defect_attribute" and r_c["high_res"] is True
     assert r_d is not None and r_d["bucket"] == "defect_attribute" and r_d["high_res"] is True
+
+
+def test_vicreg_variance_loss_penalizes_spatial_and_inter_image_collapse() -> None:
+    import torch
+
+    # Collapsed tokens: all 16 content patches identical -> spatial_std ~ 0 -> strong penalty + nonzero grad
+    collapsed = torch.ones((18, 32), dtype=torch.float32) * 0.06
+    collapsed[1:-1] += torch.linspace(-1e-5, 1e-5, 16)[:, None]
+    collapsed.requires_grad_(True)
+    loss_c, mean_c = compute_projector_vicreg_variance_loss(collapsed, prev_image_mean=None, target_std=0.03)
+    assert loss_c.item() > 0.0003
+    loss_c.backward()
+    assert collapsed.grad is not None and collapsed.grad[1:-1].abs().sum().item() > 0.0
+
+    # Identical consecutive image means incur inter-image contrast penalty even if spatially diverse
+    g = torch.Generator().manual_seed(42)
+    diverse_a = torch.randn((18, 32), generator=g) * 0.12
+    loss_a, mean_a = compute_projector_vicreg_variance_loss(diverse_a, prev_image_mean=None, target_std=0.03)
+    assert loss_a.item() == 0.0
+
+    same_mean_b = (diverse_a + 1e-4).clone().detach().requires_grad_(True)
+    loss_same, _ = compute_projector_vicreg_variance_loss(same_mean_b, prev_image_mean=mean_a, target_std=0.03)
+    assert loss_same.item() > 0.0003
+    loss_same.backward()
+    assert same_mean_b.grad is not None and same_mean_b.grad[1:-1].abs().sum().item() > 0.0
+
+    # Distinct consecutive images with high spatial & inter-image variance -> exact 0.0 loss
+    diverse_b = torch.randn((18, 32), generator=g) * 0.12 + 0.15
+    loss_ok, _ = compute_projector_vicreg_variance_loss(diverse_b, prev_image_mean=mean_a, target_std=0.03)
+    assert loss_ok.item() == 0.0
+
 
