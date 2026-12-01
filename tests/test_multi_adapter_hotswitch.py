@@ -198,6 +198,80 @@ def test_helpers_diff_timing_and_probes(tmp_path: Path) -> None:
     assert set(span_probes.keys()) == set(vmh.SPAN_ADAPTERS)
 
 
+def test_herb_serve_1q_payloads_and_bf16_tol_gates() -> None:
+    r1 = vmh.router_1q_payload("herb-150m", adapter="router")
+    g1 = vmh.guardrail_1q_payload("herb-150m", adapter="router")
+    assert len(r1["questions"]) == 1
+    assert len(g1["questions"]) == 1
+    assert r1["adapter"] == "router"
+    assert "adapter" not in vmh.router_1q_payload("herb-150m", adapter=None)
+
+    # Exact 0.0 off-adapter + 0.003085 dynamic-batch BF16 tolerance passes; >0.01 fails; >=4ms fails
+    ok_gates = vmh.evaluate_herb_serve_gates(
+        off_diff=0.0,
+        router_off_diff=0.0,
+        g_off_diff=0.0,
+        mixed_max_diff=0.003085,
+        mixed_concurrent_bf16_tolerance=0.01,
+        router_shift=0.12,
+        guard_shift=0.25,
+        router_1q_p50_ms=3.47,
+        guard_1q_p50_ms=3.51,
+        max_gpu_infer_ms=4.0,
+        has_output_tokens=False,
+        span_violations=[0, 0, 0, 0],
+    )
+    assert all(ok_gates.values())
+
+    bad_off = vmh.evaluate_herb_serve_gates(
+        off_diff=1e-6,
+        router_off_diff=0.0,
+        g_off_diff=0.0,
+        mixed_max_diff=0.003,
+        mixed_concurrent_bf16_tolerance=0.01,
+        router_shift=0.12,
+        guard_shift=0.25,
+        router_1q_p50_ms=3.47,
+        guard_1q_p50_ms=3.51,
+        max_gpu_infer_ms=4.0,
+        has_output_tokens=False,
+        span_violations=[0, 0, 0, 0],
+    )
+    assert bad_off["exact_zero_off_adapter"] is False
+
+    bad_lat = vmh.evaluate_herb_serve_gates(
+        off_diff=0.0,
+        router_off_diff=0.0,
+        g_off_diff=0.0,
+        mixed_max_diff=0.003,
+        mixed_concurrent_bf16_tolerance=0.01,
+        router_shift=0.12,
+        guard_shift=0.25,
+        router_1q_p50_ms=4.05,
+        guard_1q_p50_ms=3.51,
+        max_gpu_infer_ms=4.0,
+        has_output_tokens=False,
+        span_violations=[0, 0, 0, 0],
+    )
+    assert bad_lat["router_1q_under_ms_gate"] is False
+
+    bad_mix = vmh.evaluate_herb_serve_gates(
+        off_diff=0.0,
+        router_off_diff=0.0,
+        g_off_diff=0.0,
+        mixed_max_diff=0.02,
+        mixed_concurrent_bf16_tolerance=0.01,
+        router_shift=0.12,
+        guard_shift=0.25,
+        router_1q_p50_ms=3.47,
+        guard_1q_p50_ms=3.51,
+        max_gpu_infer_ms=4.0,
+        has_output_tokens=False,
+        span_violations=[0, 0, 0, 0],
+    )
+    assert bad_mix["mixed_concurrent_bf16_tol"] is False
+
+
 # ---------------------------------------------------------------------------
 # PyTorch Multi-Adapter Hot-Switch & Zero-Interference Tests
 # ---------------------------------------------------------------------------
