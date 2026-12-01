@@ -193,7 +193,7 @@ def test_swarm_hq_reads_ops_board_excludes_forbidden_bolt_and_builds_roster(tmp_
                 "timestamp": "2026-12-01T00:05:56Z",
                 "from": "ceo",
                 "to": "all",
-                "msg": "Destroyed idle Vast R3. Active Vast burn now $13.89/hr (R5 63106434 only).",
+                "msg": "Destroyed idle Vast R3 (-$14.98/hr). Active Vast burn now $13.89/hr (R5 63106434 only).",
             }
         ),
         encoding="utf-8",

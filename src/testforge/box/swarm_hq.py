@@ -52,7 +52,7 @@ _ALERT_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 _DONE_KEYWORDS_RE = re.compile(r"(\[done\]|\bCOMPLETE\b|\bCERTIFIED\b|\bLIVE VERIFIED\b|\bPASSED GREEN\b)", re.IGNORECASE)
-_VAST_BURN_RE = re.compile(r"\$([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", re.IGNORECASE)
+_VAST_BURN_RE = re.compile(r"(?<![-\u2212])\$([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", re.IGNORECASE)
 
 TransportFn = Callable[[str, dict[str, str], bytes, float], tuple[int, str]]
 
@@ -1011,10 +1011,10 @@ class SwarmHQService:
         vast_claims = [c for c in claims if str(c.get("node") or "").lower().startswith("vast_")]
         burn_usd_hr: float | None = None
         for msg in reversed(ops_messages):
-            m = _VAST_BURN_RE.search(str(msg.get("msg") or ""))
-            if m:
+            matches = list(_VAST_BURN_RE.finditer(str(msg.get("msg") or "")))
+            if matches:
                 try:
-                    burn_usd_hr = float(m.group(1))
+                    burn_usd_hr = float(matches[-1].group(1))
                     break
                 except ValueError:
                     pass
