@@ -36,7 +36,9 @@
 | Document | Owner(s) | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [HERB_OMNI_V3_NO_BRIDGE_SPEC.md](HERB_OMNI_V3_NO_BRIDGE_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-training` | **Implemented** | Herb-Omni v3 early-fusion ("No-Bridge") multimodal architecture and serving spec. |
+| [OMNI_V3_WAVE3_SPEC.md](OMNI_V3_WAVE3_SPEC.md) | `@vp-research`, `@vp-training` | **Active** | Wave 3 Production-GO vision recipe (`3k–5k` InfoNCE `hi256`, `clairic` KD, decoupled Stage-3 `SpatialBoxHeadV3`). |
 | [HERB_380M_SPEC.md](HERB_380M_SPEC.md) | `@vp-research` | **Active** | Herb-380M architecture, Vela3-Fast weight surgery, and super-teacher specification. |
+| [FROM_SCRATCH_PRETRAIN_RFC.md](FROM_SCRATCH_PRETRAIN_RFC.md) | `@svp-pretrain`, `@vp-data`, `@vp-pretrain`, `@vp-scaling` | **RFC Ready** | From-scratch System One foundation encoder RFC (`50M/150M/380M/500M`), firewall-cleared 3-stage mixture, `$0/hr` Spark proofs, and `$250/$1k/$5k` Vast tiers. |
 | [TYPED_DECISIONS_MASTER_V1.md](TYPED_DECISIONS_MASTER_V1.md) | `@vp-data`, `@vp-training` | **Active** | `typed_decisions_master_v1` manifest-driven 13-key unified datapack architecture. |
 | [HERB_PROVENANCE.md](HERB_PROVENANCE.md) | `@vp-research`, `@vp-docs` | **Active** | Complete Herb model family provenance graph from foundations and Tern waves to v1.1.x & Omni. |
 | [V115_RESEARCH_ROADMAP.md](V115_RESEARCH_ROADMAP.md) | `@vp-research` | **Active** | Herb-150M v1.1.5 & frontier multimodal research roadmap (DI 0.3 ceiling & KD plans). |
@@ -74,7 +76,8 @@
 | `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, `router` + `span_*`). |
 | `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
 | `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
-| `examples/` (`clients/`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel` | **Active** | Zero-dependency Python/TypeScript clients and copy-pasteable `curl`/Python/TS cookbooks. |
+| `docs/model_cards/PUBLISH_CHECKLIST.md` | `@vp-devrel` | **Staged (Gated)** | Founder HF Hub release packet with SHA-256 inventory, receipts, and dry-run `hf upload` commands. |
+| `examples/` (`clients/`, `benchmark_systemone_latency.py`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel` | **Active** | Zero-dependency Python/TypeScript clients, live latency vs. 9B foil benchmark script, and runnable cookbooks. |
 | `docs/CLAIRIC_TEACHER_RESEARCH_PLAN.md` | `@vp-research` | **Active** | Apache-2.0 `Cloudflare/clairic` teacher distillation plan for verbatim span & contrastive vision pairs. |
 
 ---

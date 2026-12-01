@@ -224,6 +224,54 @@ def test_verify_herb_site_router_checks_validate_adapter_and_no_output_tokens() 
     assert all(r.passed for r in res), [r for r in res if not r.passed]
 
 
+def test_verify_herb_site_380m_checks_validate_models_and_routing() -> None:
+    mod = _load_verifier()
+
+    def http_380m(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if url.endswith("/api/health"):
+            return 200, {}, json.dumps({"ok": True, "configured": True}).encode()
+        if url.endswith("herb.ericlewis.ai/"):
+            return 200, {}, b"<html><title>Herb Playground</title></html>"
+        if url.endswith("/language/omni-studio"):
+            return 200, {}, b"<html><h1>Herb Omni Studio</h1></html>"
+        if url.endswith("/v1/models"):
+            return 200, {}, json.dumps({"models": [{"name": "herb-150m"}, {"name": "herb-380m"}]}).encode()
+        if url.endswith("/api/models"):
+            return 200, {}, json.dumps({"source": "live", "models": [{"id": "herb-150m"}, {"id": "herb-380m"}]}).encode()
+        if url.endswith("/v1/systemone"):
+            if headers.get("Content-Encoding") == "zstd":
+                return (
+                    200,
+                    {"x-herb-upstream": "herb-omni", "x-herb-cache": "PASS"},
+                    json.dumps({"answers": {"is_green": {"type": "noul", "noul": 0.61}}}).encode(),
+                )
+            req = json.loads((body or b"{}").decode("utf-8"))
+            if req.get("model") == "herb-380m":
+                assert headers.get("Cache-Control") == "no-store"
+                return (
+                    200,
+                    {"x-herb-upstream": "herb-380m", "server-timing": "infer;dur=5.12, total;dur=5.41"},
+                    json.dumps({
+                        "model": "herb-380m",
+                        "answers": {
+                            "is_outage": {"type": "noul", "noul": 0.96},
+                            "team": {"type": "choice", "choice": "auth", "confidence": 0.99},
+                        },
+                        "usage": {"input_tokens": 94},
+                    }).encode(),
+                )
+            return (
+                200,
+                {"x-herb-upstream": "herb-150m"},
+                json.dumps({"answers": {"is_clear": {"type": "noul", "noul": 0.98}}, "usage": {"input_tokens": 20}}).encode(),
+            )
+        return 404, {}, b""
+
+    res = mod.verify_herb_site(expect_380m=True, http_fn=http_380m)
+    assert len(res) == 8
+    assert all(r.passed for r in res), [r for r in res if not r.passed]
+
+
 def test_verify_drive_flags_stale_brand_text() -> None:
     mod = _load_verifier()
 

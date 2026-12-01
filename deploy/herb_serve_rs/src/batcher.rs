@@ -46,6 +46,7 @@ struct BatchItem {
 struct MediaEncodeJob {
     images: Vec<PreprocessedImage>,
     audios: Vec<(Vec<f32>, usize, usize)>,
+    cache_key: Option<[u8; 32]>,
     reply: oneshot::Sender<Result<Option<Arc<MediaContext>>>>,
 }
 
@@ -116,6 +117,18 @@ impl DynamicBatcher {
         images: Vec<PreprocessedImage>,
         audios: Vec<(Vec<f32>, usize, usize)>,
     ) -> Result<Option<Arc<MediaContext>>> {
+        self.encode_media_cached(images, audios, None).await
+    }
+
+    /// Encode preprocessed media on the GPU worker thread and optionally insert into
+    /// `engine.media_cache` on the same GPU thread so LRU evictions never drop CUDA
+    /// tensors on a Tokio HTTP worker thread.
+    pub async fn encode_media_cached(
+        &self,
+        images: Vec<PreprocessedImage>,
+        audios: Vec<(Vec<f32>, usize, usize)>,
+        cache_key: Option<[u8; 32]>,
+    ) -> Result<Option<Arc<MediaContext>>> {
         if images.is_empty() && audios.is_empty() {
             return Ok(None);
         }
@@ -124,6 +137,7 @@ impl DynamicBatcher {
             .send(WorkerMsg::EncodeMedia(MediaEncodeJob {
                 images,
                 audios,
+                cache_key,
                 reply: reply_tx,
             }))
             .await
@@ -447,6 +461,9 @@ fn worker_loop(
                 match engine.encode_preprocessed_media_batch(&refs) {
                     Ok(ctxs) => {
                         for (job, ctx) in jobs.into_iter().zip(ctxs.into_iter()) {
+                            if let (Some(k), Some(ref c)) = (job.cache_key, &ctx) {
+                                engine.media_cache.insert(k, c.clone());
+                            }
                             let _ = job.reply.send(Ok(ctx));
                         }
                     }

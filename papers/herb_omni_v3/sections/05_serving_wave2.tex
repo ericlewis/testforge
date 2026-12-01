@@ -35,3 +35,44 @@ Cluster~C (\texttt{63433535}, $8\times$ RTX PRO 6000 WS, destroyed at zero idle 
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Cluster F Wave 2.5 Breakthrough: Backbone-Through Symmetric InfoNCE (\texttt{63444140})}
+\label{subsec:cluster_f_wave25}
+Applying the two-regime Backbone-Through Symmetric InfoNCE schedule (Section~\ref{subsec:stage1_silencing}, \texttt{e032387}) on Cluster~F (\texttt{63444140}, $8\times$ RTX PRO 6000 WS, destroyed at zero idle after archiving all 24 core artifacts to \texttt{omni\_v3\_wave25\_infonce\_8gpu\_campaign/}) pitted 4 ContextVar-gated \texttt{ModalityLoRA} arms ($0.000000$ text diff) directly against 4 top-$K$ unfrozen \textsc{UltraBERT} ($K \in \{6, 12\}$) + LwF arms over a shared $16{,}000$-pair positive InfoNCE cache. Table~\ref{tab:wave25_cluster_f} reports all 8 verified arms:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Zero Projector Collapse Across All 8/8 Arms:} Every arm maintained healthy \texttt{proj\_red\_vs\_blue\_diff} $= 0.01114\text{--}0.02635$ ($11\text{--}26\times$ above Cluster~C's collapsed $0.00102$) and held-out Stage-0.5 retrieval $\texttt{val\_i2t\_r5} = 37.1\%\text{--}41.0\%$.
+  \item \textbf{5/5 Positive OOD Real-vs-Blank Breakthrough (\texttt{w25\_lora\_r64\_ince1200\_hi256}):} ContextVar-gated \texttt{ModalityLoRA} ($r=64$, $1{,}200$-step Stage-0.5 InfoNCE, \texttt{hi256} visual tokens) achieved $\mathbf{+10.70}$\textbf{\,pp mean real-vs-blank lift} across all 5 OOD benchmarks (\texttt{sanity\_noul} $71.9\%$ / $+25.00$\,pp, \texttt{ChartQA-Hard} $51.8\%$ / $+17.75$\,pp, \texttt{MMStar} $30.6\%$ / $+6.80$\,pp, \texttt{GQA-Verify} $53.4\%$ / $+2.60$\,pp, \texttt{MME} $49.8\%$ / $+1.33$\,pp) and $+18.18$\,pp on the real-world demo suite ($100.0\%$ on cracked vs.\ pristine phone detection, $+50.0$\,pp lift; $\$24.50$ OCR price tag PASS; 4-square count PASS) with \textbf{exact $0.000000$ text-only diff}.
+  \item \textbf{\texttt{ModalityLoRA} Decisively Beats Top-$K$ Unfrozen:} \texttt{w25\_lora\_r64\_ince1200\_hi256} ($+10.70$\,pp, $0.000000$ text diff) outperformed all 4 top-$K$ unfrozen arms ($+1.81$\,pp to $-6.59$\,pp, $1.14\text{--}2.54$ text logit drift), confirming that freezing base text weights via ContextVar-gated LoRA is both strictly safer \emph{and} empirically stronger.
+  \item \textbf{Decoupled Stage-3 Frozen-LoRA \texttt{SpatialBoxHeadV3} Verification (\texttt{w25\_lora\_r64\_ince1200\_hi256\_stage3\_box/stage3\_box\_report.json}):} Freezing \texttt{ModalityLoRA} and \texttt{vision\_projector} completely and training only \texttt{box\_head.*} ($2.69\text{M}$ parameters) for $800$ steps at $\$0$/hr lifted \texttt{multi\_image\_box\_sealed\_v1} ($n=150$) by $\mathbf{4.4\times}$ \texttt{mIoU} ($0.0839 \to \mathbf{0.3688}$), \texttt{Acc@50} $1.67\% \to \mathbf{35.00\%}$ ($+33.33$\,pp), \texttt{Acc@75} $0.00\% \to \mathbf{18.33\%}$, \texttt{point\_acc} $10.83\% \to \mathbf{51.67\%}$ ($55.83\%$ at $1{,}000$ steps), and slashed \texttt{absent\_fp\_rate} from $100.00\% \to \mathbf{13.33\%}$ ($3.33\%$ at $1{,}000$ steps) with exact $0.00000000$ drift on both text and vision OOD (\texttt{non\_box\_max\_abs\_weight\_diff} $= 0.0$).
+  \item \textbf{Clear Wave~3 Scaling Law:} Scaling Stage-0.5 InfoNCE from $800$ steps at $64$ tokens (\texttt{w25\_lora\_r64\_ince800}, $+0.58$\,pp) to $1{,}200$ steps at \texttt{hi256} (\texttt{w25\_lora\_r64\_ince1200\_hi256}, $+10.70$\,pp) yielded a $+10.12$\,pp jump, motivating Wave~3 (\texttt{docs/OMNI\_V3\_WAVE3\_SPEC.md}): $3\text{k}\text{--}5\text{k}$ InfoNCE steps on \texttt{hi256}, Apache-2.0 \texttt{Cloudflare/clairic} OCR/counting/defect teacher pairs (\texttt{e282ad6}), and a dedicated gated \texttt{box\_lora} + \texttt{SpatialBoxHeadV3} Stage~3 for $0.60+$ \texttt{mIoU} at exact $0.00000000$ text and VQA drift.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Cluster F Wave 2.5 8-arm verified receipts (\texttt{omni\_v3\_wave25\_infonce\_8gpu\_campaign/*/\{omni\_v3\_wave2\_report,vision\_ood\_gate,realworld\_demo\_card\}.json}). Every arm prevented projector collapse ($\text{Final }\Delta \ge 0.011$); gated \texttt{w25\_lora\_r64\_ince1200\_hi256} achieved $+10.70$\,pp mean OOD lift across 5/5 benchmarks with exact $0.000000$ text diff.}
+\label{tab:wave25_cluster_f}
+\scriptsize
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Wave 2.5 Arm} & \textbf{Text Diff} & \textbf{Final $\Delta$} & \textbf{R@5} & \textbf{Sanity $\Delta$} & \textbf{ChartQA $\Delta$} & \textbf{MMStar $\Delta$} & \textbf{MME $\Delta$} & \textbf{Mean OOD $\Delta$} \\
+\midrule
+\textbf{\texttt{w25\_lora\_r64\_ince1200\_hi256}} & $\mathbf{0.000000}$ & $0.01865$ & $39.8\%$ & $\mathbf{+25.00}$ & $\mathbf{+17.75}$ & $\mathbf{+6.80}$ & $+1.33$ & $\mathbf{+10.70}$\textbf{\,pp} \\
+\texttt{w25\_cont\_r64\_ince800} & $0.000000$ & $0.01752$ & $40.2\%$ & $+3.12$ & $-3.00$ & $-1.60$ & $\mathbf{+6.67}$ & $+1.32$\,pp \\
+\texttt{w25\_lora\_r64\_ince800} & $0.000000$ & $0.01476$ & $38.3\%$ & $+0.00$ & $+1.25$ & $+0.00$ & $+0.67$ & $+0.58$\,pp \\
+\texttt{w25\_uvb\_r64\_ince1000} & $0.000000$ & $\mathbf{0.02635}$ & $39.5\%$ & $-15.62$ & $+8.75$ & $-0.80$ & $+3.83$ & $-0.77$\,pp \\
+\midrule
+\texttt{w25\_topk12\_ince800\_lwf} & $1.790732$ & $0.01428$ & $37.1\%$ & $+9.38$ & $+1.25$ & $-6.20$ & $+0.83$ & $+1.81$\,pp \\
+\texttt{w25\_topk12\_ince1200\_vismax} & $2.539901$ & $0.01114$ & $\mathbf{41.0\%}$ & $-3.12$ & $-0.75$ & $+0.20$ & $+1.33$ & $-0.83$\,pp \\
+\texttt{w25\_topk6\_ince1200\_hi256} & $1.138287$ & $0.01806$ & $37.5\%$ & $-9.38$ & $-4.50$ & $+0.60$ & $-1.67$ & $-3.59$\,pp \\
+\texttt{w25\_topk6\_ince800\_lwf} & $1.182824$ & $0.01229$ & $37.1\%$ & $-21.88$ & $-21.25$ & $+3.80$ & $+3.00$ & $-6.59$\,pp \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Wave 3 Commercial-Clean Pack and Decoupled \texttt{box\_lora} Readiness}
+\label{subsec:wave3_readiness}
+To prepare Wave~3 at $\$0$/hr on DGX Sparks prior to any 8-GPU burst, we materialized both Phase~1 prerequisites:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{\texttt{omniv3\_vision\_wave3} ($62{,}000$ Rows, $45$ Shards, Fail-Closed \texttt{eval\_firewall\_v1} \texttt{GO}):} Expands \texttt{omniv3\_vision\_wave2} ($30{,}000$ rows) to $92{,}000$ combined commercial-clean rows ($12{,}000$ \texttt{TextVQA\_train}, $10{,}000$ \texttt{DocVQA\_train}, $10{,}000$ \texttt{TallyQA}, $6{,}000$ \texttt{TextCaps}, $6{,}000$ \texttt{LocalizedNarratives}, $6{,}000$ \texttt{ChartQA} train-only, plus $12{,}000$ Apache-2.0 \texttt{Cloudflare/clairic-flash} $9$\,B multimodal teacher pairs generated at $97.4\%$ JSON parse rate across $2{,}720$ real images). Enforces exact $50/50$ \texttt{noul} balance ($19{,}500$ \texttt{true} / $19{,}500$ \texttt{false}), $42{,}500$ explicit positive \texttt{infonce\_caption} rows (strictly \texttt{None} on negative \texttt{noul}), $100\%$ commercial-clean licenses ($12\text{k}$ Apache-2.0, $24\text{k}$ CC-BY-4.0, $26\text{k}$ MIT), and $0/62{,}000$ violations against $37{,}651$ sealed text hashes and $20{,}053$ case IDs.
+  \item \textbf{Decoupled Stage-3 \texttt{box\_lora} ($14.8$\,MB BF16) + \texttt{SpatialBoxHeadV3} (\texttt{f5d8246}):} Adding a ContextVar-gated \texttt{BoxLoRALinear} slot ($r=28$, $168$ linear layers, Candle-compatible flat keys) atop frozen \texttt{w25\_lora\_r64\_ince1200\_hi256} verified exact $0.00000000$ drift on \emph{both} text-only and Stage-2 VQA while cutting \texttt{multi\_image\_box\_sealed\_v1} \texttt{absent\_fp\_rate} from $100.0\% \to \mathbf{0.00\%}$ and lifting \texttt{mIoU} $4.0\times$ ($0.0839 \to 0.3368$, still rising monotonically at step $1{,}000$, ready for $2{,}000$-step Wave~3 training at $\eta_{\text{box}}=2\times 10^{-4}$).
+\end{itemize}

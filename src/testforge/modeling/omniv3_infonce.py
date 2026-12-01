@@ -37,10 +37,13 @@ def extract_positive_infonce_caption(
     question: str,
     options: Mapping[str, Any],
     gold_key: str,
+    infonce_caption: str | None = None,
 ) -> str | None:
     """Return a clean positive semantic caption for InfoNCE, or ``None`` for negative claims.
 
     - ``kind == "noul"`` and ``gold_key != "true"`` -> ``None`` (negative claim!).
+    - Explicit non-empty ``infonce_caption`` (Wave 3 dense/teacher captions) -> returned directly
+      for positive rows (`choice` or `noul` with `gold_key == "true"`).
     - ``kind == "noul"`` and ``gold_key == "true"`` -> quoted claim if present, else ``question``.
     - ``kind == "choice"`` -> ``"{question} {gold_option_text}"``.
     """
@@ -52,8 +55,14 @@ def extract_positive_infonce_caption(
     if k == "noul":
         if gk.lower() != "true":
             return None
+        cap = str(infonce_caption or "").strip()
+        if cap:
+            return cap
         m = _QUOTED_CLAIM_RE.search(q)
         return m.group(1).strip() if m else q
+    cap = str(infonce_caption or "").strip()
+    if cap:
+        return cap
     gold_txt = str(options.get(gk, "")).strip()
     return f"{q} {gold_txt}".strip() if gold_txt else q
 

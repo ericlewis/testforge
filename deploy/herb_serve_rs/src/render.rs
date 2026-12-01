@@ -231,6 +231,9 @@ pub struct MediaContext {
     /// Pre-pooled `[80, vis_dim]` (or `[16, vis_dim]`) FP32 visual pyramid grids cached once per image
     /// so multi-question & multi-order passes never re-run CPU pooling matrix build + H2D transfer.
     pub vis_pooled: Option<Vec<Tensor>>,
+    /// Lazily cached image-only `SpatialBoxHead` tensors (`vis_proj`, `vis_raw_proj`, `mag_proj`, `coord_emb`)
+    /// so repeat `box` requests on the same `MediaContext` skip `prepare_image_static_feats`.
+    pub box_static_feats: std::sync::Arc<std::sync::OnceLock<crate::model::box_head::BoxImageStaticFeats>>,
     pub aud_seq: Option<Tensor>,
     pub use_vision: bool,
     pub use_audio: bool,

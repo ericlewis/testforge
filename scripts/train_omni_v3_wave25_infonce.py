@@ -76,12 +76,13 @@ def _load_infonce_module():
 @torch.no_grad()
 def precompute_infonce_cache(
     *,
-    vision_pack_dir: Path,
+    vision_pack_dir: Path | str,
     base_v114_dir: Path,
     omni_v21_dir: Path,
     cache_path: Path,
     max_items: int = 16000,
     max_per_bucket: int = 25000,
+    max_num_patches: int = 256,
     seed: int = 20261202,
     device: torch.device,
 ) -> Path:
@@ -106,7 +107,13 @@ def precompute_infonce_cache(
         for row in buckets.get(bname, []):
             keys = list(row["options"].keys())
             gk = keys[row["gold_idx"]]
-            cap = extract_pos(kind=row["kind"], question=row["question"], options=row["options"], gold_key=gk)
+            cap = extract_pos(
+                kind=row["kind"],
+                question=row["question"],
+                options=row["options"],
+                gold_key=gk,
+                infonce_caption=row.get("infonce_caption"),
+            )
             if cap:
                 candidates.append((row, cap))
     rng.shuffle(candidates)
@@ -146,7 +153,7 @@ def precompute_infonce_cache(
         if not imgs:
             continue
         pv, pm, shapes = preproc_mod.preprocess_siglip2_naflex_images(
-            imgs, patch_size=16, max_num_patches=256, device=device, dtype=vdtype
+            imgs, patch_size=16, max_num_patches=int(max_num_patches), device=device, dtype=vdtype
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             vout = m21.vision_encoder(pixel_values=pv, pixel_attention_mask=pm, spatial_shapes=shapes).last_hidden_state
@@ -173,11 +180,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Wave 2.5 Backbone-Through Symmetric InfoNCE Omni v3 Trainer")
     ap.add_argument("--arm", choices=("gated_lora", "ultravbert_warmstart", "topk_unfrozen"), default="gated_lora")
     ap.add_argument("--local-dir", type=Path, required=True)
-    ap.add_argument("--vision-pack-dir", type=Path, required=True)
+    ap.add_argument("--vision-pack-dir", type=str, required=True, help="Single pack dir or comma-separated list (e.g. wave2,wave3)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--infonce-cache", type=Path, required=True)
     ap.add_argument("--precompute-cache-only", action="store_true")
     ap.add_argument("--infonce-cache-max", type=int, default=16000)
+    ap.add_argument("--infonce-max-patches", type=int, default=256, help="SigLIP2 NaFlex max_num_patches during InfoNCE cache (e.g. 400-576 for Wave 3 hi256)")
     ap.add_argument("--init-omni-v3-ckpt", type=Path, default=None)
     ap.add_argument("--ultravbert-dir", type=Path, default=None)
     ap.add_argument("--ultravbert-init-scale", type=float, default=0.5)
@@ -221,6 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_path=args.infonce_cache,
             max_items=args.infonce_cache_max,
             max_per_bucket=args.max_per_bucket,
+            max_num_patches=args.infonce_max_patches,
             seed=args.seed,
             device=device,
         )
@@ -238,6 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     from run_omni_v3_spark_gpu import (
         _load_media_preprocessors,
+        build_decision_tokens_and_spans,
         encode_audio_to_span,
         encode_image_to_span,
         eval_sealed_multi_image_box,
@@ -246,6 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         forward_multi_image_box_inline,
         generate_multi_image_box_sample,
         load_esc50_splits,
+        score_decision_from_backbone_out,
     )
 
     _, init_infonce_logit_scale, forward_backbone_visual_embeddings, compute_symmetric_infonce_loss = _load_infonce_module()
@@ -434,10 +445,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lwf_refs.append((st_d, q_s, opts_d, ref_l))
 
     # =========================================================================
-    # STAGE 0.5: Backbone-Through Symmetric InfoNCE (#412/#429)
+    # STAGE 0.5: Backbone-Through Symmetric InfoNCE (#412/#429) — auto-resumes if omni_v3_stage05.safetensors exists!
     # =========================================================================
     s05_hist: list[dict[str, Any]] = []
-    if int(args.stage05_steps) > 0:
+    s05_ckpt_path = args.out_dir / "omni_v3_stage05.safetensors"
+    if s05_ckpt_path.is_file():
+        s05_loaded = load_file(str(s05_ckpt_path), device="cpu")
+        model.load_state_dict(s05_loaded, strict=False)
+        print(f"[wave25_stage05_infonce] Resumed saved Stage-0.5 checkpoint {s05_ckpt_path} ({len(s05_loaded)} tensors) — jumping straight to Stage 2!", flush=True)
+    elif int(args.stage05_steps) > 0:
         proj_p, _, adapt_p = _collect_trainable_params(include_box=False)
         pg05 = [
             {"params": proj_p, "lr": float(args.stage05_proj_lr), "base_lr": float(args.stage05_proj_lr)},
@@ -490,7 +506,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     # STAGE 2: Joint Decision + Persistent B=16 InfoNCE Anchor + Box + Audio/AV
     # =========================================================================
     buckets = load_wave2_vision_pack(args.vision_pack_dir, max_per_bucket=args.max_per_bucket, seed=args.seed)
-    esc_train, _esc_eval, esc_cats = load_esc50_splits(seed=args.seed)
+    try:
+        esc_train, _esc_eval, esc_cats = load_esc50_splits(seed=args.seed)
+    except Exception as exc:
+        print(f"[wave25-data] WARNING: ESC-50 load skipped ({type(exc).__name__}: {exc}) — continuing with real-world vision + box!", flush=True)
+        esc_train, _esc_eval, esc_cats = [], [], []
     stream_probs = build_wave2_stream_probs(
         buckets,
         include_audio=len(esc_train) > 0,
@@ -625,19 +645,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema["infonce_anchor"] = 0.9 * ema.get("infonce_anchor", m_in["loss"]) + 0.1 * m_in["loss"]
 
         # Text-decision KL/MSE preservation anchor (#444: prevents ModalityLoRA & top-K from overwriting [Q]/[O] reading!)
+        # For use_lora=True, invoke forward_backbone(..., has_media=True) so ModalityLoRA IS active on text decisions!
         if lwf_refs:
-            from testforge.modeling.herb_omni_v3 import modality_lora_context
             st_d, q_s, opts_d, ref_l = lwf_refs[step % len(lwf_refs)]
             w_td = float(args.text_decision_kl_weight if use_lora else args.text_lwf_weight)
             if w_td > 0.0:
-                with modality_lora_context(use_lora), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    cur_l = forward_decision_inline(
-                        model, m114, tokenizer, st_d, q_s, opts_d,
-                        kind="noul" if len(opts_d) == 2 and "true" in opts_d else "choice",
-                        media_spans=[], device=device,
+                kind_d = "noul" if len(opts_d) == 2 and "true" in opts_d else "choice"
+                ids_d, q_sp, o_sps, _k_d, h_type = build_decision_tokens_and_spans(
+                    m114, tokenizer, st_d, q_s, opts_d, kind=kind_d
+                )
+                ids_dt = torch.tensor(ids_d, dtype=torch.long, device=device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    emb_d = model.embed_tokens(ids_dt).unsqueeze(0)
+                    bb_d = model.forward_backbone(
+                        inputs_embeds=emb_d,
+                        has_media=use_lora,
+                        output_hidden_states=True,
+                    )
+                    cur_l = score_decision_from_backbone_out(
+                        model.decision_head, bb_d, q_sp, o_sps, h_type
                     ).float()
                     lwf_l = F.mse_loss(cur_l, ref_l)
-                (w_td * lwf_l).backward()
+                if lwf_l.requires_grad:
+                    (w_td * lwf_l).backward()
                 ema["text_lwf"] = 0.9 * ema.get("text_lwf", float(lwf_l.item())) + 0.1 * float(lwf_l.item())
 
         torch.nn.utils.clip_grad_norm_(trainable2, 1.0)
@@ -656,12 +686,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if use_lora and max_diff > 1e-5:
         raise RuntimeError(f"Text zero-diff invariant violated on gated_lora arm: {zero_diff}")
 
-    box_eval = None
-    if args.sealed_box_manifest is not None and args.sealed_box_manifest.is_file():
-        box_eval = eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
-        print(f"[wave25-eval] sealed_box={box_eval}", flush=True)
-
-    # Save compact safetensors delta (LoRA arms: vision/audio/box/lora; topk arms: also unfrozen backbone layers!)
+    # Save compact safetensors delta BEFORE optional sealed-box eval so an eval path issue never discards weights!
     keep_prefixes = ["vision_projector.", "audio_projector.", "box_head.", "img_start_embed", "img_end_embed", "aud_start_embed", "aud_end_embed"]
     if not use_lora:
         layers = getattr(model.backbone, "layers", None)
@@ -676,6 +701,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     ckpt_path = args.out_dir / "omni_v3_trainable.safetensors"
     save_file(delta_sd, str(ckpt_path))
+
+    box_eval = None
+    if args.sealed_box_manifest is not None and args.sealed_box_manifest.is_file():
+        try:
+            box_eval = eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
+            print(f"[wave25-eval] sealed_box={box_eval}", flush=True)
+        except Exception as exc:
+            box_eval = {"error": str(exc)}
+            print(f"[wave25-eval] WARNING sealed_box failed: {exc}", flush=True)
     report = {
         "arm": args.arm,
         "wave": "omni_v3_wave25_infonce",

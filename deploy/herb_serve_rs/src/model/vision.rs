@@ -11,9 +11,8 @@ use crate::media::PreprocessedImage;
 use crate::model::nn_ops::{layer_norm_unparam, linear, sdpa_dense, LayerNorm};
 
 struct Siglip2Attention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    w_qkv: Tensor, // [D, 3*D]
+    b_qkv: Tensor, // [3*D]
     out_proj: Linear,
     num_heads: usize,
     head_dim: usize,
@@ -25,10 +24,17 @@ impl Siglip2Attention {
         let d = cfg.hidden_size;
         let h = cfg.num_attention_heads;
         let hd = d / h;
+        let q_w = vb.pp("q_proj").get((d, d), "weight")?;
+        let k_w = vb.pp("k_proj").get((d, d), "weight")?;
+        let v_w = vb.pp("v_proj").get((d, d), "weight")?;
+        let w_qkv = Tensor::cat(&[&q_w, &k_w, &v_w], 0)?.t()?.contiguous()?;
+        let q_b = vb.pp("q_proj").get(d, "bias")?;
+        let k_b = vb.pp("k_proj").get(d, "bias")?;
+        let v_b = vb.pp("v_proj").get(d, "bias")?;
+        let b_qkv = Tensor::cat(&[&q_b, &k_b, &v_b], 0)?;
         Ok(Self {
-            q_proj: linear(d, d, vb.pp("q_proj"))?,
-            k_proj: linear(d, d, vb.pp("k_proj"))?,
-            v_proj: linear(d, d, vb.pp("v_proj"))?,
+            w_qkv,
+            b_qkv,
             out_proj: linear(d, d, vb.pp("out_proj"))?,
             num_heads: h,
             head_dim: hd,
@@ -38,46 +44,27 @@ impl Siglip2Attention {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (b, seq, d) = x.dims3()?;
+        let qkv = x
+            .reshape((b * seq, d))?
+            .matmul(&self.w_qkv)?
+            .broadcast_add(&self.b_qkv)?
+            .reshape((b, seq, 3, self.num_heads, self.head_dim))?;
         #[cfg(feature = "flash-attn")]
         if x.device().is_cuda()
             && ((self.head_dim == 64 && x.dtype() == DType::BF16)
                 || (self.head_dim == 128 && matches!(x.dtype(), DType::BF16 | DType::F16)))
         {
-            let q = self
-                .q_proj
-                .forward(x)?
-                .reshape((b, seq, self.num_heads, self.head_dim))?
-                .contiguous()?;
-            let k = self
-                .k_proj
-                .forward(x)?
-                .reshape((b, seq, self.num_heads, self.head_dim))?
-                .contiguous()?;
-            let v = self
-                .v_proj
-                .forward(x)?
-                .reshape((b, seq, self.num_heads, self.head_dim))?
-                .contiguous()?;
+            let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.contiguous()?;
+            let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.contiguous()?;
+            let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.contiguous()?;
             let out = candle_flash_attn::flash_attn(&q, &k, &v, self.scale as f32, false)?
                 .reshape((b, seq, d))?;
             return Ok(self.out_proj.forward(&out)?);
         }
 
-        let q = self
-            .q_proj
-            .forward(x)?
-            .reshape((b, seq, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let k = self
-            .k_proj
-            .forward(x)?
-            .reshape((b, seq, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = self
-            .v_proj
-            .forward(x)?
-            .reshape((b, seq, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
+        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
         let attn = sdpa_dense(&q, &k, &v, None, self.scale)?;
         let out = attn.transpose(1, 2)?.contiguous()?.reshape((b, seq, d))?;
         Ok(self.out_proj.forward(&out)?)
@@ -86,21 +73,13 @@ impl Siglip2Attention {
     #[cfg(feature = "flash-attn")]
     fn forward_varlen(&self, x: &Tensor, cu_seqlens: &Tensor, max_seqlen: usize) -> Result<Tensor> {
         let (total_tok, d) = x.dims2()?;
-        let q = self
-            .q_proj
-            .forward(x)?
-            .reshape((total_tok, self.num_heads, self.head_dim))?
-            .contiguous()?;
-        let k = self
-            .k_proj
-            .forward(x)?
-            .reshape((total_tok, self.num_heads, self.head_dim))?
-            .contiguous()?;
-        let v = self
-            .v_proj
-            .forward(x)?
-            .reshape((total_tok, self.num_heads, self.head_dim))?
-            .contiguous()?;
+        let qkv = x
+            .matmul(&self.w_qkv)?
+            .broadcast_add(&self.b_qkv)?
+            .reshape((total_tok, 3, self.num_heads, self.head_dim))?;
+        let q = qkv.narrow(1, 0, 1)?.squeeze(1)?.contiguous()?;
+        let k = qkv.narrow(1, 1, 1)?.squeeze(1)?.contiguous()?;
+        let v = qkv.narrow(1, 2, 1)?.squeeze(1)?.contiguous()?;
         let out = candle_flash_attn::flash_attn_varlen(
             &q,
             &k,

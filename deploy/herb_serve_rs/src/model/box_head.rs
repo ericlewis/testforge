@@ -21,12 +21,12 @@ pub struct BoxPrediction {
 
 /// Exact PyTorch `nn.MultiheadAttention(embed_dim, num_heads, batch_first=True)`.
 struct PyTorchMha {
-    w_q: Tensor, // [D, D]
-    w_k: Tensor, // [D, D]
-    w_v: Tensor, // [D, D]
-    b_q: Tensor, // [D]
-    b_k: Tensor, // [D]
-    b_v: Tensor, // [D]
+    w_qkv: Tensor, // [D, 3*D] for self-attention
+    b_qkv: Tensor, // [3*D]
+    w_q: Tensor,   // [D, D] for cross-attention
+    w_kv: Tensor,  // [D, 2*D] for cross-attention
+    b_q: Tensor,   // [D]
+    b_kv: Tensor,  // [2*D]
     out_proj: Linear,
     num_heads: usize,
     head_dim: usize,
@@ -37,21 +37,21 @@ impl PyTorchMha {
     fn load(dim: usize, num_heads: usize, vb: VarBuilder) -> Result<Self> {
         let in_w = vb.get((3 * dim, dim), "in_proj_weight")?;
         let in_b = vb.get(3 * dim, "in_proj_bias")?;
+        let w_qkv = in_w.t()?.contiguous()?;
+        let b_qkv = in_b.clone();
         let w_q = in_w.narrow(0, 0, dim)?.t()?.contiguous()?;
-        let w_k = in_w.narrow(0, dim, dim)?.t()?.contiguous()?;
-        let w_v = in_w.narrow(0, 2 * dim, dim)?.t()?.contiguous()?;
+        let w_kv = in_w.narrow(0, dim, 2 * dim)?.t()?.contiguous()?;
         let b_q = in_b.narrow(0, 0, dim)?;
-        let b_k = in_b.narrow(0, dim, dim)?;
-        let b_v = in_b.narrow(0, 2 * dim, dim)?;
+        let b_kv = in_b.narrow(0, dim, 2 * dim)?;
         let out_proj = linear(dim, dim, vb.pp("out_proj"))?;
         let head_dim = dim / num_heads;
         Ok(Self {
+            w_qkv,
+            b_qkv,
             w_q,
-            w_k,
-            w_v,
+            w_kv,
             b_q,
-            b_k,
-            b_v,
+            b_kv,
             out_proj,
             num_heads,
             head_dim,
@@ -59,37 +59,46 @@ impl PyTorchMha {
         })
     }
 
-    fn forward(&self, q_in: &Tensor, k_in: &Tensor, v_in: &Tensor) -> Result<Tensor> {
-        self.forward_masked(q_in, k_in, v_in, None)
+    fn forward_self(&self, x: &Tensor) -> Result<Tensor> {
+        let (b, lq, d) = x.dims3()?;
+        let qkv = x
+            .reshape((b * lq, d))?
+            .matmul(&self.w_qkv)?
+            .broadcast_add(&self.b_qkv)?
+            .reshape((b, lq, 3, self.num_heads, self.head_dim))?;
+        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let attn = sdpa_dense(&q, &k, &v, None, self.scale)?;
+        let out = attn.transpose(1, 2)?.contiguous()?.reshape((b, lq, d))?;
+        Ok(self.out_proj.forward(&out)?)
+    }
+
+    fn forward(&self, q_in: &Tensor, kv_in: &Tensor) -> Result<Tensor> {
+        self.forward_masked(q_in, kv_in, None)
     }
 
     fn forward_masked(
         &self,
         q_in: &Tensor,
-        k_in: &Tensor,
-        v_in: &Tensor,
+        kv_in: &Tensor,
         mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let (b, lq, d) = q_in.dims3()?;
-        let lk = k_in.dim(1)?;
+        let lk = kv_in.dim(1)?;
         let q = q_in
             .reshape((b * lq, d))?
             .matmul(&self.w_q)?
             .broadcast_add(&self.b_q)?
             .reshape((b, lq, self.num_heads, self.head_dim))?
             .transpose(1, 2)?;
-        let k = k_in
+        let kv = kv_in
             .reshape((b * lk, d))?
-            .matmul(&self.w_k)?
-            .broadcast_add(&self.b_k)?
-            .reshape((b, lk, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
-        let v = v_in
-            .reshape((b * lk, d))?
-            .matmul(&self.w_v)?
-            .broadcast_add(&self.b_v)?
-            .reshape((b, lk, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?;
+            .matmul(&self.w_kv)?
+            .broadcast_add(&self.b_kv)?
+            .reshape((b, lk, 2, self.num_heads, self.head_dim))?;
+        let k = kv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+        let v = kv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
         let attn = sdpa_dense(&q, &k, &v, mask, self.scale)?;
         let out = attn.transpose(1, 2)?.contiguous()?.reshape((b, lq, d))?;
         Ok(self.out_proj.forward(&out)?)
@@ -119,13 +128,16 @@ impl FfnBlock {
 }
 
 struct SepConv2dBlock {
-    dw_w: Tensor,  // [D, 1, 3, 3]
-    dw_b: Tensor,  // [1, D, 1, 1]
-    gn: GroupNorm, // GroupNorm(8, D)
-    pw1_w: Tensor, // [2D, D, 1, 1]
-    pw1_b: Tensor, // [1, 2D, 1, 1]
-    pw2_w: Tensor, // [D, 2D, 1, 1]
-    pw2_b: Tensor, // [1, D, 1, 1]
+    /// Pre-extracted 9 spatial taps (`[1, D, 1, 1]`) for 3×3 depthwise conv.
+    /// Avoids Candle's non-cuDNN `conv2d(..., groups=D)` Rust loop that launches
+    /// `D` (`256`) separate `narrow` + `im2col` + `SGEMM` CUDA kernels per block!
+    dw_taps: [Tensor; 9],
+    dw_b: Tensor,    // [1, D, 1, 1]
+    gn: GroupNorm,   // GroupNorm(8, D)
+    pw1_w: Tensor,   // [2D, D] for zero-permute CHW pointwise GEMM
+    pw1_b: Tensor,   // [1, 2D, 1]
+    pw2_w: Tensor,   // [D, 2D] for zero-permute CHW pointwise GEMM
+    pw2_b: Tensor,   // [1, D, 1]
     dim: usize,
     dilation: usize,
 }
@@ -133,14 +145,34 @@ struct SepConv2dBlock {
 impl SepConv2dBlock {
     fn load(dim: usize, dilation: usize, vb: VarBuilder) -> Result<Self> {
         let dw_w = vb.get((dim, 1, 3, 3), "dw.weight")?;
+        let mut taps_vec = Vec::with_capacity(9);
+        for kh in 0..3 {
+            for kw in 0..3 {
+                let tap = dw_w
+                    .narrow(2, kh, 1)?
+                    .narrow(3, kw, 1)?
+                    .reshape((1, dim, 1, 1))?
+                    .contiguous()?;
+                taps_vec.push(tap);
+            }
+        }
+        let dw_taps: [Tensor; 9] = taps_vec
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected 9 depthwise 3x3 taps"))?;
         let dw_b = vb.get(dim, "dw.bias")?.reshape((1, dim, 1, 1))?;
         let gn = GroupNorm::load(8, dim, 1e-5, vb.pp("gn"))?;
-        let pw1_w = vb.get((dim * 2, dim, 1, 1), "pw1.weight")?;
-        let pw1_b = vb.get(dim * 2, "pw1.bias")?.reshape((1, dim * 2, 1, 1))?;
-        let pw2_w = vb.get((dim, dim * 2, 1, 1), "pw2.weight")?;
-        let pw2_b = vb.get(dim, "pw2.bias")?.reshape((1, dim, 1, 1))?;
+        let pw1_w = vb
+            .get((dim * 2, dim, 1, 1), "pw1.weight")?
+            .reshape((dim * 2, dim))?
+            .contiguous()?;
+        let pw1_b = vb.get(dim * 2, "pw1.bias")?.reshape((1, dim * 2, 1))?;
+        let pw2_w = vb
+            .get((dim, dim * 2, 1, 1), "pw2.weight")?
+            .reshape((dim, dim * 2))?
+            .contiguous()?;
+        let pw2_b = vb.get(dim, "pw2.bias")?.reshape((1, dim, 1))?;
         Ok(Self {
-            dw_w,
+            dw_taps,
             dw_b,
             gn,
             pw1_w,
@@ -153,18 +185,51 @@ impl SepConv2dBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = x
-            .conv2d(&self.dw_w, self.dilation, 1, self.dilation, self.dim)?
-            .broadcast_add(&self.dw_b)?;
+        let (b, c, h_dim, w_dim) = x.dims4()?;
+        debug_assert_eq!(c, self.dim);
+        let d = self.dilation;
+        let x_pad = x.pad_with_zeros(2, d, d)?.pad_with_zeros(3, d, d)?;
+        let mut acc: Option<Tensor> = None;
+        for kh in 0..3 {
+            let row = x_pad.narrow(2, kh * d, h_dim)?;
+            for kw in 0..3 {
+                let patch = row.narrow(3, kw * d, w_dim)?;
+                let term = patch.broadcast_mul(&self.dw_taps[kh * 3 + kw])?;
+                acc = Some(match acc {
+                    None => term,
+                    Some(prev) => (prev + term)?,
+                });
+            }
+        }
+        let h = acc.unwrap().broadcast_add(&self.dw_b)?;
         let h = self.gn.forward(&h)?;
-        let h = h
-            .conv2d(&self.pw1_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.pw1_b)?
-            .gelu_erf()?;
-        let h = h
-            .conv2d(&self.pw2_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.pw2_b)?;
-        Ok((x + h)?)
+        // Zero-permute 1×1 pointwise conv via CHW matmul: [2D, D] @ [B, D, H*W] -> [B, 2D, H*W]
+        let hw = h_dim * w_dim;
+        let h_flat = h.reshape((b, c, hw))?;
+        let h1 = if b == 1 {
+            self.pw1_w
+                .matmul(&h_flat.squeeze(0)?)?
+                .unsqueeze(0)?
+                .broadcast_add(&self.pw1_b)?
+                .gelu_erf()?
+        } else {
+            self.pw1_w
+                .broadcast_matmul(&h_flat)?
+                .broadcast_add(&self.pw1_b)?
+                .gelu_erf()?
+        };
+        let h2 = if b == 1 {
+            self.pw2_w
+                .matmul(&h1.squeeze(0)?)?
+                .unsqueeze(0)?
+                .broadcast_add(&self.pw2_b)?
+        } else {
+            self.pw2_w
+                .broadcast_matmul(&h1)?
+                .broadcast_add(&self.pw2_b)?
+        };
+        let h_out = h2.reshape((b, c, h_dim, w_dim))?;
+        Ok((x + h_out)?)
     }
 }
 
@@ -193,12 +258,12 @@ impl EdgeHead {
 /// Optional FP32 residual cross-image adapter (`box_head.cross_ref.*`) for `SpatialBoxHead v2.5`.
 /// See `docs/SPATIAL_BOX_V25_SERVING_SPEC.md` for the PyTorch <-> Candle parity contract.
 pub struct CrossRefAdapter {
-    sim_c0_w: Tensor,  // [hidden_dim, 4, 3, 3]
-    sim_c0_b: Tensor,  // [1, hidden_dim, 1, 1]
-    sim_gn: GroupNorm, // GroupNorm(8, hidden_dim, eps=1e-5)
-    sim_c3_w: Tensor,  // [hidden_dim, hidden_dim, 1, 1]
-    sim_c3_b: Tensor,  // [1, hidden_dim, 1, 1]
-    align_w: Tensor,   // [4, 1, 1]
+    sim_c0_w: Tensor,      // [hidden_dim, 4, 3, 3]
+    sim_c0_b: Tensor,      // [1, hidden_dim, 1, 1]
+    sim_gn: GroupNorm,     // GroupNorm(8, hidden_dim, eps=1e-5)
+    sim_c3_w_flat: Tensor, // [hidden_dim, hidden_dim]
+    sim_c3_b_flat: Tensor, // [hidden_dim, 1]
+    align_w: Tensor,       // [4, 1, 1]
     align_b: f64,
     conf_fc0: Linear, // Linear(4 -> hidden_dim)
     conf_fc2: Linear, // Linear(hidden_dim -> 1)
@@ -221,15 +286,16 @@ impl CrossRefAdapter {
             .reshape((1, hidden_dim, 1, 1))?;
         let sim_gn = GroupNorm::load(8, hidden_dim, 1e-5, vb.pp("sim_proj.1"))
             .context("box_head.cross_ref.sim_proj.1")?;
-        let sim_c3_w = vb
+        let sim_c3_w_flat = vb
             .get((hidden_dim, hidden_dim, 1, 1), "sim_proj.3.weight")
             .context("box_head.cross_ref.sim_proj.3.weight")?
-            .to_dtype(DType::F32)?;
-        let sim_c3_b = vb
+            .to_dtype(DType::F32)?
+            .reshape((hidden_dim, hidden_dim))?;
+        let sim_c3_b_flat = vb
             .get(hidden_dim, "sim_proj.3.bias")
             .context("box_head.cross_ref.sim_proj.3.bias")?
             .to_dtype(DType::F32)?
-            .reshape((1, hidden_dim, 1, 1))?;
+            .reshape((hidden_dim, 1))?;
         let align_w = vb
             .get(4, "align_w")
             .context("box_head.cross_ref.align_w")?
@@ -248,8 +314,8 @@ impl CrossRefAdapter {
             sim_c0_w,
             sim_c0_b,
             sim_gn,
-            sim_c3_w,
-            sim_c3_b,
+            sim_c3_w_flat,
+            sim_c3_b_flat,
             align_w,
             align_b: align_b as f64,
             conf_fc0,
@@ -266,11 +332,11 @@ impl CrossRefAdapter {
             .conv2d(&self.sim_c0_w, 1, 1, 1, 1)?
             .broadcast_add(&self.sim_c0_b)?;
         let h = self.sim_gn.forward(&h)?.gelu_erf()?;
-        let out = h
-            .conv2d(&self.sim_c3_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.sim_c3_b)?
-            .squeeze(0)?; // [D, hp, wp]
-        Ok(out.reshape((self.hidden_dim, hp * wp))?.t()?.contiguous()?)
+        let out = self
+            .sim_c3_w_flat
+            .matmul(&h.reshape((self.hidden_dim, hp * wp))?)?
+            .broadcast_add(&self.sim_c3_b_flat)?; // [D, hp*wp]
+        Ok(out.t()?.contiguous()?)
     }
 
     /// Computes `[hp, wp]` additive cross-image shift for `align_logits`.
@@ -416,8 +482,8 @@ pub struct SpatialBoxHead {
     mask_c0_w: Tensor,
     mask_c0_b: Tensor,
     mask_gn: GroupNorm,
-    mask_c3_w: Tensor,
-    mask_c3_b: Tensor,
+    mask_c3_w_flat: Tensor,
+    mask_c3_b_flat: Tensor,
 
     y_head: EdgeHead,
     x_head: EdgeHead,
@@ -484,8 +550,10 @@ impl SpatialBoxHead {
         let mask_c0_w = vb.get((half_d, hidden_dim + 1, 3, 3), "mask_head.0.weight")?;
         let mask_c0_b = vb.get(half_d, "mask_head.0.bias")?.reshape((1, half_d, 1, 1))?;
         let mask_gn = GroupNorm::load(8, half_d, 1e-5, vb.pp("mask_head.1"))?;
-        let mask_c3_w = vb.get((1, half_d, 1, 1), "mask_head.3.weight")?;
-        let mask_c3_b = vb.get(1, "mask_head.3.bias")?.reshape((1, 1, 1, 1))?;
+        let mask_c3_w_flat = vb
+            .get((1, half_d, 1, 1), "mask_head.3.weight")?
+            .reshape((1, half_d))?;
+        let mask_c3_b_flat = vb.get(1, "mask_head.3.bias")?.reshape((1, 1))?;
 
         let edge_in = hidden_dim * 3 + 2;
         let y_head = EdgeHead::load(edge_in, hidden_dim, vb.pp("y_head")).context("box_head.y_head")?;
@@ -526,8 +594,8 @@ impl SpatialBoxHead {
             mask_c0_w,
             mask_c0_b,
             mask_gn,
-            mask_c3_w,
-            mask_c3_b,
+            mask_c3_w_flat,
+            mask_c3_b_flat,
             y_head,
             x_head,
             conf_ln,
@@ -610,6 +678,7 @@ impl SpatialBoxHead {
 /// Precomputed image-only `SpatialBoxHead` tensors shared across multiple `box` questions
 /// targeting the same image (avoids repeating `vis_proj`, `vis_raw_proj`, `mag_proj`, `coord_0/2`,
 /// and `log_mag_t` normalization per question).
+#[derive(Debug)]
 pub struct BoxImageStaticFeats {
     pub vp: Tensor,        // [hp*wp, vis_dim] FP32
     pub base_vis: Tensor,  // [hp*wp, hidden_dim] FP32
@@ -758,16 +827,16 @@ impl SpatialBoxHead {
 
         // Cross-attn 1 -> Visual self-attn -> Cross-attn 2
         let mut f_seq = f.unsqueeze(0)?;
-        let a1 = self.xattn1.forward(&self.xnorm1.forward(&f_seq)?, &qf, &qf)?;
+        let a1 = self.xattn1.forward(&self.xnorm1.forward(&f_seq)?, &qf)?;
         f_seq = (f_seq + a1)?;
         f_seq = (&f_seq + self.xffn1.forward(&f_seq)?)?;
 
         let vs_in = self.v_snorm.forward(&f_seq)?;
-        let sa = self.v_sattn.forward(&vs_in, &vs_in, &vs_in)?;
+        let sa = self.v_sattn.forward_self(&vs_in)?;
         f_seq = (f_seq + sa)?;
         f_seq = (&f_seq + self.v_sffn.forward(&f_seq)?)?;
 
-        let a2 = self.xattn2.forward(&self.xnorm2.forward(&f_seq)?, &qf, &qf)?;
+        let a2 = self.xattn2.forward(&self.xnorm2.forward(&f_seq)?, &qf)?;
         f_seq = (f_seq + a2)?;
         f_seq = (&f_seq + self.xffn2.forward(&f_seq)?)?;
 
@@ -794,11 +863,12 @@ impl SpatialBoxHead {
             .conv2d(&self.mask_c0_w, 1, 1, 1, 1)?
             .broadcast_add(&self.mask_c0_b)?;
         let m_h = self.mask_gn.forward(&m_h)?.gelu_erf()?;
-        let mask_logits = m_h
-            .conv2d(&self.mask_c3_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.mask_c3_b)?
-            .squeeze(0)?
-            .squeeze(0)?; // [hp, wp]
+        let half_d = self.hidden_dim / 2;
+        let mask_logits = self
+            .mask_c3_w_flat
+            .matmul(&m_h.reshape((half_d, n_p))?)?
+            .broadcast_add(&self.mask_c3_b_flat)?
+            .reshape((hp, wp))?; // [hp, wp]
         let mask_prob = ops::sigmoid(&mask_logits)?; // [hp, wp]
         let f_masked = f_2d.broadcast_mul(&mask_prob.unsqueeze(0)?)?; // [D, hp, wp]
 
@@ -829,8 +899,13 @@ impl SpatialBoxHead {
         .t()?
         .contiguous()?; // [wp, 3D+2]
 
-        let y_out: Vec<Vec<f32>> = self.y_head.forward(&y_feat)?.to_vec2()?; // [hp][4]
-        let x_out: Vec<Vec<f32>> = self.x_head.forward(&x_feat)?.to_vec2()?; // [wp][4]
+        let y_out_t = self.y_head.forward(&y_feat)?.reshape(hp * 4)?;
+        let x_out_t = self.x_head.forward(&x_feat)?.reshape(wp * 4)?;
+        let mask_t = mask_prob.reshape(n_p)?;
+        let packed: Vec<f32> = Tensor::cat(&[&y_out_t, &x_out_t, &mask_t], 0)?.to_vec1()?;
+        let y_flat = &packed[..hp * 4];
+        let x_flat = &packed[hp * 4..hp * 4 + wp * 4];
+        let mask_vals = &packed[hp * 4 + wp * 4..];
 
         let softmax_1d = |vals: &[f32]| -> Vec<f64> {
             let mx = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -839,10 +914,10 @@ impl SpatialBoxHead {
             exps.into_iter().map(|e| e / s).collect()
         };
 
-        let y_top_l: Vec<f32> = y_out.iter().map(|r| r[0]).collect();
-        let y_bot_l: Vec<f32> = y_out.iter().map(|r| r[1]).collect();
-        let x_left_l: Vec<f32> = x_out.iter().map(|r| r[0]).collect();
-        let x_right_l: Vec<f32> = x_out.iter().map(|r| r[1]).collect();
+        let y_top_l: Vec<f32> = (0..hp).map(|i| y_flat[i * 4]).collect();
+        let y_bot_l: Vec<f32> = (0..hp).map(|i| y_flat[i * 4 + 1]).collect();
+        let x_left_l: Vec<f32> = (0..wp).map(|j| x_flat[j * 4]).collect();
+        let x_right_l: Vec<f32> = (0..wp).map(|j| x_flat[j * 4 + 1]).collect();
 
         let p_top = softmax_1d(&y_top_l);
         let p_bot = softmax_1d(&y_bot_l);
@@ -852,16 +927,16 @@ impl SpatialBoxHead {
         let dy = 0.5 / (hp as f64);
         let dx = 0.5 / (wp as f64);
         let top_raw: f64 = (0..hp)
-            .map(|i| p_top[i] * ((ys[i] as f64) + dy * (y_out[i][2] as f64).tanh()))
+            .map(|i| p_top[i] * ((ys[i] as f64) + dy * (y_flat[i * 4 + 2] as f64).tanh()))
             .sum();
         let bot_raw: f64 = (0..hp)
-            .map(|i| p_bot[i] * ((ys[i] as f64) + dy * (y_out[i][3] as f64).tanh()))
+            .map(|i| p_bot[i] * ((ys[i] as f64) + dy * (y_flat[i * 4 + 3] as f64).tanh()))
             .sum();
         let left_raw: f64 = (0..wp)
-            .map(|j| p_left[j] * ((xs[j] as f64) + dx * (x_out[j][2] as f64).tanh()))
+            .map(|j| p_left[j] * ((xs[j] as f64) + dx * (x_flat[j * 4 + 2] as f64).tanh()))
             .sum();
         let right_raw: f64 = (0..wp)
-            .map(|j| p_right[j] * ((xs[j] as f64) + dx * (x_out[j][3] as f64).tanh()))
+            .map(|j| p_right[j] * ((xs[j] as f64) + dx * (x_flat[j * 4 + 3] as f64).tanh()))
             .sum();
 
         let top = top_raw.min(bot_raw).clamp(0.0, 0.995);
@@ -912,7 +987,6 @@ impl SpatialBoxHead {
         let (s_l, e_l) = sharp(&p_left);
         let (s_r, e_r) = sharp(&p_right);
 
-        let mask_vals: Vec<f32> = mask_prob.flatten_all()?.to_vec1()?;
         let m_max = mask_vals.iter().copied().fold(0.0_f32, f32::max);
         let m_in: f32 = mask_vals
             .iter()
@@ -1065,20 +1139,18 @@ impl SpatialBoxHead {
         let a1 = self.xattn1.forward_masked(
             &self.xnorm1.forward(&f_seq)?,
             &qf_batch,
-            &qf_batch,
             k_mask.as_ref(),
         )?;
         f_seq = (f_seq + a1)?;
         f_seq = (&f_seq + self.xffn1.forward(&f_seq)?)?;
 
         let vs_in = self.v_snorm.forward(&f_seq)?;
-        let sa = self.v_sattn.forward(&vs_in, &vs_in, &vs_in)?;
+        let sa = self.v_sattn.forward_self(&vs_in)?;
         f_seq = (f_seq + sa)?;
         f_seq = (&f_seq + self.v_sffn.forward(&f_seq)?)?;
 
         let a2 = self.xattn2.forward_masked(
             &self.xnorm2.forward(&f_seq)?,
-            &qf_batch,
             &qf_batch,
             k_mask.as_ref(),
         )?;
@@ -1106,10 +1178,12 @@ impl SpatialBoxHead {
             .conv2d(&self.mask_c0_w, 1, 1, 1, 1)?
             .broadcast_add(&self.mask_c0_b)?;
         let m_h = self.mask_gn.forward(&m_h)?.gelu_erf()?;
-        let mask_logits = m_h
-            .conv2d(&self.mask_c3_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.mask_c3_b)?
-            .squeeze(1)?; // [B, hp, wp]
+        let half_d = d / 2;
+        let mask_logits = self
+            .mask_c3_w_flat
+            .broadcast_matmul(&m_h.reshape((b, half_d, n_p))?)?
+            .broadcast_add(&self.mask_c3_b_flat.unsqueeze(0)?)?
+            .reshape((b, hp, wp))?; // [B, hp, wp]
         let mask_prob = ops::sigmoid(&mask_logits)?; // [B, hp, wp]
         let f_masked = f_2d.broadcast_mul(&mask_prob.unsqueeze(1)?)?; // [B, D, hp, wp]
 
@@ -1140,9 +1214,11 @@ impl SpatialBoxHead {
         .transpose(1, 2)?
         .contiguous()?; // [B, wp, 3D+2]
 
-        let y_out_all: Vec<Vec<Vec<f32>>> = self.y_head.forward(&y_feat)?.to_vec3()?; // [B][hp][4]
-        let x_out_all: Vec<Vec<Vec<f32>>> = self.x_head.forward(&x_feat)?.to_vec3()?; // [B][wp][4]
-        let mask_all: Vec<Vec<Vec<f32>>> = mask_prob.to_vec3()?; // [B][hp][wp]
+        let y_out_t = self.y_head.forward(&y_feat)?.reshape((b, hp * 4))?;
+        let x_out_t = self.x_head.forward(&x_feat)?.reshape((b, wp * 4))?;
+        let mask_t = mask_prob.reshape((b, n_p))?;
+        let packed_all: Vec<Vec<f32>> =
+            Tensor::cat(&[&y_out_t, &x_out_t, &mask_t], 1)?.to_vec2()?;
 
         let softmax_1d = |vals: &[f32]| -> Vec<f64> {
             let mx = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -1164,13 +1240,14 @@ impl SpatialBoxHead {
         let mut box_w_flat = Vec::with_capacity(b * n_p);
         let mut stats_flat = Vec::with_capacity(b * 10);
 
-        for bi in 0..b {
-            let y_out = &y_out_all[bi];
-            let x_out = &x_out_all[bi];
-            let y_top_l: Vec<f32> = y_out.iter().map(|r| r[0]).collect();
-            let y_bot_l: Vec<f32> = y_out.iter().map(|r| r[1]).collect();
-            let x_left_l: Vec<f32> = x_out.iter().map(|r| r[0]).collect();
-            let x_right_l: Vec<f32> = x_out.iter().map(|r| r[1]).collect();
+        for row in &packed_all {
+            let y_flat = &row[..hp * 4];
+            let x_flat = &row[hp * 4..hp * 4 + wp * 4];
+            let mask_flat = &row[hp * 4 + wp * 4..];
+            let y_top_l: Vec<f32> = (0..hp).map(|i| y_flat[i * 4]).collect();
+            let y_bot_l: Vec<f32> = (0..hp).map(|i| y_flat[i * 4 + 1]).collect();
+            let x_left_l: Vec<f32> = (0..wp).map(|j| x_flat[j * 4]).collect();
+            let x_right_l: Vec<f32> = (0..wp).map(|j| x_flat[j * 4 + 1]).collect();
 
             let p_top = softmax_1d(&y_top_l);
             let p_bot = softmax_1d(&y_bot_l);
@@ -1178,16 +1255,16 @@ impl SpatialBoxHead {
             let p_right = softmax_1d(&x_right_l);
 
             let top_raw: f64 = (0..hp)
-                .map(|i| p_top[i] * ((ys[i] as f64) + dy * (y_out[i][2] as f64).tanh()))
+                .map(|i| p_top[i] * ((ys[i] as f64) + dy * (y_flat[i * 4 + 2] as f64).tanh()))
                 .sum();
             let bot_raw: f64 = (0..hp)
-                .map(|i| p_bot[i] * ((ys[i] as f64) + dy * (y_out[i][3] as f64).tanh()))
+                .map(|i| p_bot[i] * ((ys[i] as f64) + dy * (y_flat[i * 4 + 3] as f64).tanh()))
                 .sum();
             let left_raw: f64 = (0..wp)
-                .map(|j| p_left[j] * ((xs[j] as f64) + dx * (x_out[j][2] as f64).tanh()))
+                .map(|j| p_left[j] * ((xs[j] as f64) + dx * (x_flat[j * 4 + 2] as f64).tanh()))
                 .sum();
             let right_raw: f64 = (0..wp)
-                .map(|j| p_right[j] * ((xs[j] as f64) + dx * (x_out[j][3] as f64).tanh()))
+                .map(|j| p_right[j] * ((xs[j] as f64) + dx * (x_flat[j * 4 + 3] as f64).tanh()))
                 .sum();
 
             let top = top_raw.min(bot_raw).clamp(0.0, 0.995);
@@ -1227,14 +1304,11 @@ impl SpatialBoxHead {
 
             let mut m_max = 0.0_f32;
             let mut m_in = 0.0_f32;
-            for r in 0..hp {
-                for c in 0..wp {
-                    let mv = mask_all[bi][r][c];
-                    if mv > m_max {
-                        m_max = mv;
-                    }
-                    m_in += mv * box_w_flat[start_off + r * wp + c];
+            for (idx, &mv) in mask_flat.iter().enumerate() {
+                if mv > m_max {
+                    m_max = mv;
                 }
+                m_in += mv * box_w_flat[start_off + idx];
             }
             let (s_t, e_t) = sharp(&p_top);
             let (s_b, e_b) = sharp(&p_bot);
@@ -1641,6 +1715,63 @@ mod tests {
             assert!((bp.bottom - sp.bottom).abs() < 1e-5, "bot: {} vs {}", bp.bottom, sp.bottom);
             assert!((bp.right - sp.right).abs() < 1e-5, "right: {} vs {}", bp.right, sp.right);
             assert!((bp.confidence - sp.confidence).abs() < 1e-5, "conf: {} vs {}", bp.confidence, sp.confidence);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sep_conv2d_matches_grouped_conv_reference() -> Result<()> {
+        let dev = Device::Cpu;
+        let dim = 16usize;
+        let det = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as f32) * 0.29 + seed).sin()) * 0.4)
+                .collect()
+        };
+        for dilation in [1usize, 2usize] {
+            let dw_w = Tensor::from_vec(det(dim * 9, 1.0 + dilation as f32), (dim, 1, 3, 3), &dev)?;
+            let dw_b = Tensor::from_vec(det(dim, 2.0), dim, &dev)?;
+            let gn_w = Tensor::from_vec(det(dim, 3.0), dim, &dev)?;
+            let gn_b = Tensor::from_vec(det(dim, 4.0), dim, &dev)?;
+            let pw1_w = Tensor::from_vec(det(dim * 2 * dim, 5.0), (dim * 2, dim, 1, 1), &dev)?;
+            let pw1_b = Tensor::from_vec(det(dim * 2, 6.0), dim * 2, &dev)?;
+            let pw2_w = Tensor::from_vec(det(dim * dim * 2, 7.0), (dim, dim * 2, 1, 1), &dev)?;
+            let pw2_b = Tensor::from_vec(det(dim, 8.0), dim, &dev)?;
+
+            let mut tensors = HashMap::new();
+            tensors.insert("dw.weight".to_string(), dw_w.clone());
+            tensors.insert("dw.bias".to_string(), dw_b.clone());
+            tensors.insert("gn.weight".to_string(), gn_w.clone());
+            tensors.insert("gn.bias".to_string(), gn_b.clone());
+            tensors.insert("pw1.weight".to_string(), pw1_w.clone());
+            tensors.insert("pw1.bias".to_string(), pw1_b.clone());
+            tensors.insert("pw2.weight".to_string(), pw2_w.clone());
+            tensors.insert("pw2.bias".to_string(), pw2_b.clone());
+            let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+            let block = SepConv2dBlock::load(dim, dilation, vb.clone())?;
+            let gn_ref = GroupNorm::load(8, dim, 1e-5, vb.pp("gn"))?;
+
+            for b in [1usize, 3usize] {
+                let x = Tensor::from_vec(det(b * dim * 7 * 9, 9.0 + b as f32), (b, dim, 7, 9), &dev)?;
+                let fast = block.forward(&x)?;
+                let h_ref = x
+                    .conv2d(&dw_w, dilation, 1, dilation, dim)?
+                    .broadcast_add(&dw_b.reshape((1, dim, 1, 1))?)?;
+                let h_ref = gn_ref.forward(&h_ref)?;
+                let h_ref = h_ref
+                    .conv2d(&pw1_w, 0, 1, 1, 1)?
+                    .broadcast_add(&pw1_b.reshape((1, dim * 2, 1, 1))?)?
+                    .gelu_erf()?;
+                let h_ref = h_ref
+                    .conv2d(&pw2_w, 0, 1, 1, 1)?
+                    .broadcast_add(&pw2_b.reshape((1, dim, 1, 1))?)?;
+                let expected = (&x + &h_ref)?;
+                let max_diff = (&fast - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    max_diff < 1e-5,
+                    "SepConv2dBlock parity failed (dilation={dilation}, b={b}): max_diff={max_diff}"
+                );
+            }
         }
         Ok(())
     }

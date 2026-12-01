@@ -74,30 +74,61 @@ $\sim 1271$ tok ($1024$ budget) & 11.64 & 59.42 ms & \textbf{13.04 ms} & \textbf
 \end{tabular}
 \end{table}
 
-\subsection{Track~1 (\texttt{span}) \& Track~2 (\texttt{router}) Multi-Adapter Evaluation}
-Table~\ref{tab:lora-premerge} compares unmerged runtime LoRA (\texttt{blossom\_router\_and\_span\_receipt.json}) against load-time FP32 pre-merged \texttt{TaskLoRALinear} (\texttt{blossom\_router\_and\_span\_premerged\_receipt.json}, \texttt{HERB\_LORA\_PREMERGE=true}, commit \texttt{ee42e21}) on NVIDIA GB10, alongside live production NVIDIA L4 measurements before (\texttt{herb-sha-4059360}) and after (\texttt{herb-sha-1f3163d}, \texttt{live\_l4\_track2\_router\_and\_span\_herb\_sha\_1f3163d.json}) deploying FP32 pre-merging on \texttt{https://herb.ericlewis.ai/v1/systemone}.
+\subsection{Track~1 (\texttt{span}), Track~2 (\texttt{router}), \& Wave~5 Sub-4ms Multi-Adapter Evaluation}
+Table~\ref{tab:lora-premerge} tracks multi-adapter \texttt{infer p50} across three consecutive serving waves on \texttt{https://herb.ericlewis.ai/v1/systemone} (live NVIDIA L4, \texttt{Cache-Control: no-store}, $n=15$) alongside NVIDIA GB10 certification receipts:
+(i)~Track~1 unmerged runtime LoRA (\texttt{herb-sha-4059360}),
+(ii)~Track~2 load-time FP32 pre-merged \texttt{TaskLoRALinear} (\texttt{ee42e21} / \texttt{herb-sha-1f3163d}), and
+(iii)~Wave~5 \texttt{SpanLabelProtoCache} plus sparse candidate-only \texttt{SpanBilinearHead} (\texttt{19a35e6} / \texttt{herb-sha-5909b25}, \texttt{live\_l4\_wave5\_sub5ms\_span\_and\_router\_herb\_sha\_5909b25.json}), which eliminates the redundant base-backbone label pass on repeated multi-label schemas (and skips it entirely on single-label \texttt{hallucination}) while restricting cosine label scoring from $[1, L, L, 192]$ to only the $M$ candidate pairs passing threshold.
 
-Pre-merging cuts \texttt{router\_1q} \texttt{infer p50} by \textbf{$2.01\times$} on GB10 ($6.98\text{ms} \to \textbf{3.47\text{ms}}$, p95 $3.48\text{ms}$) and delivers \textbf{$3.97\text{ms}$ p50} (p95 $4.26\text{ms}$, \texttt{total} $4.19\text{ms}$) live in production on L4, passing the $<5\text{ms}$ gate on both accelerators. On live L4, FP32 pre-merging also accelerates all three \texttt{type: "span"} modes by \textbf{$1.51$--$1.58\times$} ($10.29$--$10.76\text{ms} \to \textbf{6.74--6.82\text{ms}}$) with $0$ contract violations. Off-adapter parity remains exact (\texttt{off\_adapter\_max\_abs\_diff} $= 0.0$ on GB10; \texttt{mixed\_batch\_*\_isolation\_max\_diff} $= 0.0$ live on L4), unknown adapters return HTTP~$400$, and \texttt{usage} omits \texttt{output\_tokens} (\texttt{clean\_usage\_no\_output\_tokens = true}).
+Together, Track~2 + Wave~5 bring \textbf{every single System~One primitive below $4\text{ms}$ GPU \texttt{infer p50} and below $5\text{ms}$ \texttt{total p95} live on NVIDIA L4}: \texttt{router\_1q} reaches \textbf{$3.75\text{ms}$} (p95 $4.22\text{ms}$, \texttt{total} $4.13\text{ms}$), \texttt{router\_2q} runs at \textbf{$3.96\text{ms}$} vs.\ \texttt{base\_2q} $4.04\text{ms}$ ($0.00\text{ms}$ adapter tax), and \texttt{span} accelerates by \textbf{$2.63$--$2.77\times$} live (\texttt{pii} $10.29 \to \textbf{3.92\text{ms}}$, \texttt{ner} $10.76 \to \textbf{3.89\text{ms}}$, \texttt{hallucination} $10.29 \to \textbf{3.79\text{ms}}$) with $0$ contract violations, exact $0.0$ mixed-batch/off-adapter isolation, HTTP~$400$ unknown-adapter guard, and zero \texttt{output\_tokens}.
 
 \begin{table}[t]
 \centering
 \small
-\caption{Track~1 (\texttt{span}) \& Track~2 (\texttt{router}) multi-adapter \texttt{infer p50} (ms) on GB10 and live production L4 (\texttt{herb-sha-4059360} pre-merge vs.\ \texttt{herb-sha-1f3163d} FP32 pre-merged, \texttt{no-store}, $n=15$).}
+\caption{Live NVIDIA L4 (\texttt{no-store}, $n=15$) and GB10 Wave~5 multi-adapter \texttt{infer p50} (ms) from Track~1 (\texttt{4059360}) through Track~2 FP32 pre-merge (\texttt{1f3163d}) to Wave~5 \texttt{SpanLabelProtoCache} + sparse head (\texttt{5909b25}).}
 \label{tab:lora-premerge}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
-Case / Metric & GB10 Unmerged & GB10 Pre-Merged & Live L4 Pre & Live L4 Pre-Merged \\
+Case / Metric & GB10 Wave~5 & Live L4 T1 & Live L4 T2 & Live L4 Wave~5 \\
 \midrule
-\texttt{router\_1q}            & 6.98 ms & \textbf{3.47 ms} (p95 3.48) & ---      & \textbf{3.97 ms} (p95 4.26) \\
-\texttt{router\_2q}            & 7.23 ms & \textbf{5.25 ms} (p95 5.29) & ---      & \textbf{4.36 ms} (p95 4.61) \\
-\texttt{base\_2q}              & 4.53 ms & 5.28 ms (p95 5.40)          & ---      & 4.21 ms (p95 5.38) \\
-\texttt{base\_off\_adapter}    & 5.38 ms & 5.39 ms                     & 4.76 ms  & \textbf{4.43 ms} (p95 4.67) \\
-\texttt{span\_pii}             & 9.21 ms & 8.54 ms                     & 10.29 ms & \textbf{6.82 ms} ($1.51\times$) \\
-\texttt{span\_ner}             & 9.54 ms & 9.16 ms                     & 10.76 ms & \textbf{6.80 ms} ($1.58\times$) \\
-\texttt{span\_hallucination}   & 9.37 ms & 9.02 ms                     & 10.29 ms & \textbf{6.74 ms} ($1.53\times$) \\
+\texttt{router\_1q}            & 3.47 ms (T2) & ---      & 3.97 ms & \textbf{3.75 ms} (p95 4.22) \\
+\texttt{router\_2q}            & 5.25 ms (T2) & ---      & 4.36 ms & \textbf{3.96 ms} (p95 4.27) \\
+\texttt{base\_2q}              & 5.28 ms (T2) & ---      & 4.21 ms & 4.04 ms (p95 4.48) \\
+\texttt{base\_off\_adapter}    & 5.42 ms      & 4.76 ms  & 4.43 ms & 4.63 ms (p95 4.80) \\
+\texttt{span\_pii}             & \textbf{3.23 ms} & 10.29 ms & 6.82 ms & \textbf{3.92 ms} ($2.63\times$) \\
+\texttt{span\_ner}             & \textbf{3.17 ms} & 10.76 ms & 6.80 ms & \textbf{3.89 ms} ($2.77\times$) \\
+\texttt{span\_hallucination}   & \textbf{4.67 ms} & 10.29 ms & 6.74 ms & \textbf{3.79 ms} ($2.72\times$) \\
 \midrule
-Off-adapter / iso $|\Delta|$   & 0.0     & \textbf{0.0}                & ---      & \textbf{0.0} \\
-\texttt{span} contract viol.   & 0       & \textbf{0}                  & 0        & \textbf{0} \\
+Off-adapter / iso $|\Delta|$   & \textbf{0.0} & ---      & \textbf{0.0} & \textbf{0.0} \\
+\texttt{span} contract viol.   & \textbf{0}   & 0        & \textbf{0} & \textbf{0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Empirical NVIDIA T4 (\texttt{sm\_75}) Staging Qualification vs.\ L4 (\texttt{sm\_89})}
+To test whether T4's lower hourly price ($\$0.50/\text{hr}$ vs.\ $\$0.80/\text{hr}$ on L4, $-37.5\%$) and higher nominal GDDR6 bandwidth ($320$ vs.\ $300\text{ GB/s}$) translate to real production savings, we qualified fresh Wave~6b \texttt{ghcr.io/ericlewis/herb-serve:t4-sha-ae8c052} (Turing \texttt{sm\_75}, FP16 dense SDPA with prescaling, \texttt{HERB\_WARMUP=1}, all $4$ pre-merged adapters loaded) on a short-lived HF Endpoint (\texttt{t4\_qual.json}, \texttt{t4\_qual\_adapters.json}, $n=15$, \texttt{no-store}) against both a pre-Wave-1 \texttt{t4-cu126} baseline (\texttt{t4\_qual\_pre\_wave1.json}) and live L4 receipts (Table~\ref{tab:t4-qual}).
+
+Wave~1--6b eliminated delayed-ACK stalls on T4 (\texttt{parse > 20ms}: $13.3$--$26.7\% \to \mathbf{0.0\%}$, \texttt{short\_1q\_noul} e2e p95 $61.44 \to 19.84\text{ms}$, $3.10\times$), cut cold first-request latency $671\times$ ($9{,}338 \to 13.92\text{ms}$), raised \texttt{burst\_c16} throughput $1.61\times$ ($81.41 \to 130.67\text{ QPS}$), and verified clean FP16 parity ($0$ NaNs, $0$ \texttt{output\_tokens}, $\max|\Delta| \le 0.003812$ vs.\ L4 BF16, $3/3$ exact \texttt{span} match, $0.01\text{ms}$ pre-merged adapter tax). Nevertheless, T4 \textbf{fails both the $\le 8\text{ms}$ latency gate and the per-request unit-economics bar}: \texttt{short\_1q\_noul} \texttt{gpu\_infer} is $11.98\text{ms}$ ($3.35\times$ slower than L4 $3.58\text{ms}$), \texttt{router\_1q} is $12.46\text{ms}$ ($3.32\times$ slower), \texttt{span} is $9.21$--$11.59\text{ms}$ ($2.37$--$3.06\times$ slower), \texttt{long\_ctx\_1q\_4000} reaches $303.03\text{ms}$ ($9.26\times$ slower without FA2), and \texttt{burst\_c16} saturates at $130.67\text{ QPS}$ (\textbf{$\$1.06 / 1\text{M req}$}) vs.\ L4's $\ge 593.5\text{ QPS}$ throughput floor (\textbf{$\le \$0.37 / 1\text{M req}$}).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Empirical T4 (\texttt{sm\_75}, \texttt{t4-sha-ae8c052}) staging qualification vs.\ pre-Wave-1 T4 and live L4 (\texttt{sm\_89}).}
+\label{tab:t4-qual}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Case (\texttt{infer} p50 / QPS) & T4 Pre-W1 & T4 Wave~6b & Live L4 \\
+\midrule
+\texttt{short\_1q\_noul}      & 11.60 ms & 12.07 ms ($11.98$ gpu) & \textbf{3.65 ms} ($3.58$ gpu) \\
+\texttt{short\_3q\_mixed}     & 12.30 ms & 11.51 ms ($11.40$ gpu) & \textbf{3.96 ms} ($3.89$ gpu) \\
+\texttt{router\_1q}           & ---      & 12.46 ms (p95 12.50)   & \textbf{3.75 ms} (W5) \\
+\texttt{span\_pii/ner/hal}    & ---      & 10.35 / 9.21 / 11.59   & \textbf{3.92 / 3.89 / 3.79} \\
+\texttt{long\_ctx\_1q\_1500}  & 78.96 ms & 80.92 ms               & \textbf{12.79 ms} \\
+\texttt{long\_ctx\_1q\_4000}  & 297.72 ms & 303.03 ms             & \textbf{32.71 ms} \\
+\texttt{multi\_q\_10q\_med}   & 2440.4 ms & 2501.1 ms             & \textbf{269.2 ms} \\
+\texttt{parse > 20ms} rate    & 13--27\% & \textbf{0.0\%}         & \textbf{0.0\%} \\
+\texttt{burst\_c16} QPS       & 81.41    & 130.67                 & \textbf{$\ge 593.5$} (GB10 floor) \\
+Cost / 1M req @ cap.          & \$1.71   & \$1.06                 & \textbf{$\le \$0.37$} ($\ge 2.84\times$ cheaper) \\
 \bottomrule
 \end{tabular}
 \end{table}

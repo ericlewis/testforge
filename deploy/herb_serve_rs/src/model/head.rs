@@ -10,6 +10,12 @@ const VECTORIZED_SPAN_MAX_LEN: usize = 128;
 const VECTORIZED_SPAN_MAX_CELLS: usize = 16384;
 const SKEW_PADDING_RATIO: usize = 4;
 
+fn load_scalar_or_len1(vb: &VarBuilder, name: &str) -> Result<f64> {
+    let t = vb.get((), name).or_else(|_| vb.get(1, name))?;
+    let vals = t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    Ok(vals[0] as f64)
+}
+
 fn rms_norm_fp32(x: &Tensor, weight: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
     if x.dtype() == DType::F32 {
         ops::rms_norm(x, weight, eps)
@@ -589,8 +595,7 @@ impl HybridSetAttentionHead {
 
         let rank_l0 = linear(2, cfg.width / 2, vb.pp("rank_mlp.0"))?;
         let rank_l2 = linear(cfg.width / 2, cfg.width, vb.pp("rank_mlp.2"))?;
-        let rank_gate_t = vb.get((), "rank_gate")?;
-        let rank_gate = rank_gate_t.to_scalar::<f32>()? as f64;
+        let rank_gate = load_scalar_or_len1(&vb, "rank_gate")?;
 
         let sab = SetAttentionBlock::load(cfg.width, cfg.sab_heads, cfg.sab_ffn, vb.pp("sab"))
             .context("loading sab")?;
@@ -993,6 +998,18 @@ mod tests {
         let mask_vals: Vec<Vec<f32>> = mask_batched.to_vec2()?;
         assert_eq!(mask_vals[0], vec![1.0, 1.0, 1.0, 1.0]);
         assert_eq!(mask_vals[1], vec![1.0, 1.0, 1.0, 1.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn load_scalar_or_len1_accepts_both_empty_and_len1_shapes() -> Result<()> {
+        let dev = Device::Cpu;
+        let mut tensors = std::collections::HashMap::new();
+        tensors.insert("rg_scalar".to_string(), Tensor::new(0.25_f32, &dev)?);
+        tensors.insert("rg_len1".to_string(), Tensor::new(&[0.25_f32][..], &dev)?);
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+        assert!((load_scalar_or_len1(&vb, "rg_scalar")? - 0.25).abs() < 1e-6);
+        assert!((load_scalar_or_len1(&vb, "rg_len1")? - 0.25).abs() < 1e-6);
         Ok(())
     }
 }

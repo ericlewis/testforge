@@ -17,6 +17,10 @@ mkdir -p "$DATA_DIR/herb_380m_init" "$DATA_DIR/data_packs/typed_decisions_master
 trap 'echo FAIL > "$WORK_ROOT/campaign.done"' ERR
 
 export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export NUMEXPR_NUM_THREADS=4
 export HF_HOME="${HF_HOME:-/dev/shm/work/hf_cache}"
 export HF_XET_HIGH_PERFORMANCE=1
 export TOKENIZERS_PARALLELISM=false
@@ -65,7 +69,7 @@ for sh in manifest.get("shards", []):
     if sh.get("role") == "eval_only" or sh.get("firewall_status") not in ("train_cleared", "PASS"):
         continue
     rel = str(sh.get("rel_path") or "").lstrip("/")
-    if not rel or rel in seen:
+    if not rel or rel.startswith("hf://") or "hf:/" in rel or rel in seen:
         continue
     seen.add(rel)
     dst = data_dir / rel
@@ -151,7 +155,7 @@ for i in "${!CANDS[@]}"; do
 done
 wait
 
-WINNER_DIR=$("$PY_BIN" - "$OUT_DIR" << 'PYEOF'
+WINNER_INFO=$("$PY_BIN" - "$OUT_DIR" << 'PYEOF'
 import json, sys
 from pathlib import Path
 out = Path(sys.argv[1])
@@ -162,22 +166,25 @@ for sd in sorted((out / "di1k").glob("*/summary.json")):
     rows.append({"tag": tag, "di_fixed1k": float(s.get("balanced_skill", 0.0)), "dir": str(out / tag)})
 rows.sort(key=lambda r: r["di_fixed1k"], reverse=True)
 (out / "herb_380m_leaderboard.json").write_text(json.dumps(rows, indent=2) + "\n")
-print(rows[0]["dir"] if rows else "")
+if rows and rows[0]["di_fixed1k"] >= 48.0:
+    print(rows[0]["dir"])
+else:
+    print("")
 PYEOF
 )
 
-echo "[herb-380m] #1 Candidate for Full 8-GPU DI 0.3: $WINNER_DIR"
-if [ -n "$WINNER_DIR" ] && [ -d "$WINNER_DIR" ]; then
+echo "[herb-380m] #1 Candidate clearing >= 48.0 fixed1k for Full 8-GPU DI 0.3: ${WINNER_INFO:-NONE_BELOW_48}"
+if [ -n "$WINNER_INFO" ] && [ -d "$WINNER_INFO" ]; then
   PYTHONPATH="$REPO_DIR/src:$REPO_DIR:$KIT_DIR" "$PY_BIN" \
     "$REPO_DIR/src/testforge/eval/native_di03_8gpu.py" \
     --mode full --orders 1 --gpus 8 --no-wandb \
-    --model-dir "$WINNER_DIR" --name "herb_380m_winner_full_o1" \
+    --model-dir "$WINNER_INFO" --name "herb_380m_winner_full_o1" \
     --out-dir "$OUT_DIR/di03_full_o1_winner" \
     --suite-dir "$SUITE_DIR" --kit-dir "$KIT_DIR"
   PYTHONPATH="$REPO_DIR/src:$REPO_DIR:$KIT_DIR" "$PY_BIN" \
     "$REPO_DIR/src/testforge/eval/native_di03_8gpu.py" \
     --mode full --orders 4 --gpus 8 --no-wandb \
-    --model-dir "$WINNER_DIR" --name "herb_380m_winner_full_o4" \
+    --model-dir "$WINNER_INFO" --name "herb_380m_winner_full_o4" \
     --out-dir "$OUT_DIR/di03_full_o4_winner" \
     --suite-dir "$SUITE_DIR" --kit-dir "$KIT_DIR"
 fi
