@@ -214,7 +214,7 @@ for p in sorted(root.glob("w3_*/vision_ood_gate.json")):
         best_lift = lift
         best = p.parent.name
 if not best:
-    print(" 64 144")
+    print("NONE 64 144")
     raise SystemExit(0)
 lora_r = 96 if "lora96" in best else 64
 m_tok = re.search(r"_t(\d+)_", best)
@@ -230,7 +230,7 @@ if rep_p.is_file():
 print(f"{best} {lora_r} {def_tok}")
 PY
   )
-  if [ -n "${BEST_ARM:-}" ]; then
+  if [ -n "${BEST_ARM:-}" ] && [ "$BEST_ARM" != "NONE" ]; then
     echo "[wave3-8gpu] Best Stage-2 Vision Winner: $BEST_ARM (lora_r=$BEST_LORA_R, def_tok=$BEST_DEF_TOK) -> launching decoupled Stage-3 box_lora (2000 steps)..."
     CUDA_VISIBLE_DEVICES=0 "$PY_BIN" "$STAGE3_BOX" \
       --base-v114 "$DATA_DIR/base_v114" \
