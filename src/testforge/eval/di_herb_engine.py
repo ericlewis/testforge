@@ -39,12 +39,12 @@ except ImportError:  # pragma: no cover - fallback when decision_index is not in
 
 
 DEFAULT_MODEL_ID = "ericlewis/herb-150m"
-DEFAULT_REVISION = "6bff1d3c61164c958b8fb79771b16278b862b41"
+DEFAULT_REVISION = "6bff1d3c61164c958b8fb79771b16278b7862b41"
 DEFAULT_MAX_SEQ_LEN = 32768
 
 
 def apply_spark_triton_guard() -> bool:
-    """Disable Triton/Inductor paths on aarch64 (DGX Spark GB10) if not explicitly overridden.
+    """Disable Triton/Inductor paths and redirect TRITON_CACHE_DIR on aarch64 (DGX Spark GB10).
 
     Returns True when the guard was activated.
     """
@@ -52,6 +52,7 @@ def apply_spark_triton_guard() -> bool:
     if machine in ("aarch64", "arm64") and os.environ.get("HERB_ALLOW_SPARK_TRITON") != "1":
         os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
         os.environ.setdefault("HERB_COMPILE", "0")
+        os.environ.setdefault("TRITON_CACHE_DIR", f"/tmp/triton_cache_{os.getuid()}")
         return True
     return False
 

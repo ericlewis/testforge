@@ -12,7 +12,7 @@ The live leaderboard ([`multimodalart/jev-decision-index`](https://huggingface.c
 
 | Step | Requirement (`apolinario/decision-index` + `multimodalart/jev-decision-index`) | Status in `paper/BENCH_SUBMISSION.md` | Current Gap / Action Required |
 | :--- | :--- | :---: | :--- |
-| **1. Public HF Model Weights & License** | Public HF repo with pinned commit SHA, Apache-2.0 license, runnable inference code | **Done** (`v1.1` `bd190625`; superseded by `v1.1.4` `6bff1d3c`) | **Ready** — pin `v1.1.4` (`6bff1d3c61164c958b8fb79771b16278b862b41`) or upcoming `v1.1.5` SHA |
+| **1. Public HF Model Weights & License** | Public HF repo with pinned commit SHA, Apache-2.0 license, runnable inference code | **Done** (`v1.1` `bd190625`; superseded by `v1.1.4` `6bff1d3c`) | **Ready** — pin `v1.1.4` (`6bff1d3c61164c958b8fb79771b16278b7862b41`) or upcoming `v1.1.5` SHA |
 | **2. Official Kit `--edition 0.3` Run** | Complete run via `python -m decision_index pipeline --edition 0.3` producing `results.jsonl.gz`, `benchmark-summary.json`, `index.json`, `scores.json` (`"complete": true`), `environment.json`, `status.json` | **Missing** (only internal `testforge.eval.native_di03_8gpu` receipts exist) | **Required** — maintainers re-score `results.jsonl.gz` from the official kit |
 | **3. Public HF Results Dataset** | Upload run directory to `<user>/<repo>` (e.g. `ericlewis/herb-150m-decision-index-results`) with `runs/<name>/scores.json` + `results.jsonl.gz` | **Missing** | **Required** — create public HF dataset & upload run directory |
 | **4. GitHub PR to `apolinario/decision-index`** | Open PR adding row to `submissions/README.md` + model details in `submissions/herb-150m/README.md` (matching PRs `#551`, `#544`, `#550`) | **Missing** | **Required** — open PR using Section 4 templates |
@@ -25,7 +25,7 @@ The live leaderboard ([`multimodalart/jev-decision-index`](https://huggingface.c
 ### 2.1 Verified Model Artifact (`v1.1.4` Live on HF Hub)
 
 - **Repository:** [`ericlewis/herb-150m`](https://huggingface.co/ericlewis/herb-150m) (`private=False`, Apache-2.0)
-- **Pinned `v1.1.4` / `main` Commit SHA:** `6bff1d3c61164c958b8fb79771b16278b862b41` (tag `v1.1.4`)
+- **Pinned `v1.1.4` / `main` Commit SHA:** `6bff1d3c61164c958b8fb79771b16278b7862b41` (tag `v1.1.4`)
 - **Architecture:** `dmis-lab/UltraBERT-150M` (24L × 768H, 152.9M params) + `HybridSetAttentionHead` (`width=384`, `sab_heads=6`, FP32) + per-type `LayerScalarMix` + fitted `cal_a`/`cal_b`
 - **Context & Refusal Spec:** `max_seq_len=16384` default, `max_position_window=32768` (`decision_config.json`)
 - **Verified Internal DI 0.3 Receipts (`v1.1.4`):** **43.03** DI (`--orders 1`) / **43.33** DI (`--orders 2`, `m=2.0` SDPA) / **43.28** (`flex`), `0` unsupported out of `140,178` scoreable requests
@@ -82,7 +82,7 @@ PYTHONPATH="." python -m decision_index pipeline \
   --suite-dir suite-0.3 \
   --engine herb_engine:HerbEngine \
   --option model=ericlewis/herb-150m \
-  --option revision=6bff1d3c61164c958b8fb79771b16278b862b41 \
+  --option revision=6bff1d3c61164c958b8fb79771b16278b7862b41 \
   --option max_seq_len=32768 \
   --option orders=1 \
   --out runs/herb-150m-v1.1.4
@@ -93,7 +93,7 @@ PYTHONPATH="." python -m decision_index pipeline \
 ```bash
 # Terminal 1: Start shipped FastAPI server from pinned v1.1.4 snapshot
 huggingface-cli download ericlewis/herb-150m \
-  --revision 6bff1d3c61164c958b8fb79771b16278b862b41 \
+  --revision 6bff1d3c61164c958b8fb79771b16278b7862b41 \
   --local-dir ./herb-150m-v1.1.4
 
 HF_MODEL_DIR=./herb-150m-v1.1.4 \
@@ -135,7 +135,7 @@ hf upload ericlewis/herb-150m-decision-index-results runs/herb-150m-v1.1.4 runs/
 
 ## 4. Copy-Ready `apolinario/decision-index` PR Packet
 
-> Replace `<RESULTS_DATASET_COMMIT_SHA>`, `<PUBLIC_DI_SCORE>`, `<RAW_SCORE>`, `<BREADTH_SCORE>`, `<KIT_COMMIT_SHA>`, and `<HARDWARE_AND_LATENCY>` with the exact values from `runs/herb-150m-v1.1.4/scores.json` and `environment.json` after the kit run completes. (For `v1.1.5`, swap `v1.1.4` and `6bff1d3c61164c958b8fb79771b16278b862b41` for the pinned `v1.1.5` tag and commit SHA.)
+> Replace `<RESULTS_DATASET_COMMIT_SHA>`, `<PUBLIC_DI_SCORE>`, `<RAW_SCORE>`, `<BREADTH_SCORE>`, `<KIT_COMMIT_SHA>`, and `<HARDWARE_AND_LATENCY>` with the exact values from `runs/herb-150m-v1.1.4/scores.json` and `environment.json` after the kit run completes. (For `v1.1.5`, swap `v1.1.4` and `6bff1d3c61164c958b8fb79771b16278b7862b41` for the pinned `v1.1.5` tag and commit SHA.)
 
 ### 4.1 PR Title & Description
 
@@ -145,9 +145,9 @@ hf upload ericlewis/herb-150m-decision-index-results runs/herb-150m-v1.1.4 runs/
   ```
 - **PR Body:**
   ```markdown
-  Adds **Herb-150M (`ericlewis/herb-150m` @ `6bff1d3c61164c958b8fb79771b16278b862b41`, Apache-2.0)** to the Decision Index text leaderboard.
+  Adds **Herb-150M (`ericlewis/herb-150m` @ `6bff1d3c61164c958b8fb79771b16278b7862b41`, Apache-2.0)** to the Decision Index text leaderboard.
 
-  - **Model:** [`ericlewis/herb-150m`](https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b862b41) (`v1.1.4`, 152.9M params, `dmis-lab/UltraBERT-150M` bidirectional encoder + `HybridSetAttentionHead`, Apache-2.0)
+  - **Model:** [`ericlewis/herb-150m`](https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b7862b41) (`v1.1.4`, 152.9M params, `dmis-lab/UltraBERT-150M` bidirectional encoder + `HybridSetAttentionHead`, Apache-2.0)
   - **Complete 0.3 Public Run:** [`ericlewis/herb-150m-decision-index-results`](https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/tree/<RESULTS_DATASET_COMMIT_SHA>/runs/herb-150m-v1.1.4) (`complete: true`, `140,178 / 140,178` ok, `0` unsupported)
   - **Public 0.3 Score:** `<PUBLIC_DI_SCORE>` (raw `<RAW_SCORE>`, breadth `<BREADTH_SCORE>`)
   - **Declared Limits:** Text only; `32,768` max input tokens (`max_seq_len=32768`, `on_overflow="error"`, no truncation); arbitrary `choice` / `noul` / `score` options.
@@ -157,7 +157,7 @@ hf upload ericlewis/herb-150m-decision-index-results runs/herb-150m-v1.1.4 runs/
 ### 4.2 `submissions/README.md` Entry
 
 ```markdown
-| [Herb-150M v1.1.4](https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b862b41) @ `6bff1d3c` (open weights, Apache-2.0) | 0.3 | <PUBLIC_DI_SCORE> | [scores.json](https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/blob/<RESULTS_DATASET_COMMIT_SHA>/runs/herb-150m-v1.1.4/scores.json) ([complete run](https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/tree/<RESULTS_DATASET_COMMIT_SHA>/runs/herb-150m-v1.1.4)) | `herb_engine:HerbEngine` (or `http` via shipped `server.py`) @ `6bff1d3c`; kit `<KIT_COMMIT_SHA>` (0.3) | <HARDWARE_AND_LATENCY>; bf16 backbone + fp32 `HybridSetAttentionHead`, PyTorch blocked sliding-window SDPA, `orders=1`, calibrated `cal_a`/`cal_b` | Text only; 32,768 max input tokens (`on_overflow="error"`, no truncation; 140,178 / 140,178 answered, 0 unsupported) |
+| [Herb-150M v1.1.4](https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b7862b41) @ `6bff1d3c` (open weights, Apache-2.0) | 0.3 | <PUBLIC_DI_SCORE> | [scores.json](https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/blob/<RESULTS_DATASET_COMMIT_SHA>/runs/herb-150m-v1.1.4/scores.json) ([complete run](https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/tree/<RESULTS_DATASET_COMMIT_SHA>/runs/herb-150m-v1.1.4)) | `herb_engine:HerbEngine` (or `http` via shipped `server.py`) @ `6bff1d3c`; kit `<KIT_COMMIT_SHA>` (0.3) | <HARDWARE_AND_LATENCY>; bf16 backbone + fp32 `HybridSetAttentionHead`, PyTorch blocked sliding-window SDPA, `orders=1`, calibrated `cal_a`/`cal_b` | Text only; 32,768 max input tokens (`on_overflow="error"`, no truncation; 140,178 / 140,178 answered, 0 unsupported) |
 ```
 
 ### 4.3 `submissions/herb-150m/README.md`
@@ -165,7 +165,7 @@ hf upload ericlewis/herb-150m-decision-index-results runs/herb-150m-v1.1.4 runs/
 ```markdown
 # Herb-150M (`v1.1.4`)
 
-Herb-150M ([`ericlewis/herb-150m`](https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b862b41) @ `6bff1d3c`, Apache-2.0) is a 152.9M-parameter bidirectional encoder decision model built on [`dmis-lab/UltraBERT-150M`](https://huggingface.co/dmis-lab/UltraBERT-150M) with a `HybridSetAttentionHead` (`width=384`, 6 heads, FP32) and per-type `LayerScalarMix`. It scores `choice`, `noul`, and `score` questions in a single forward pass (`0` generated tokens).
+Herb-150M ([`ericlewis/herb-150m`](https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b7862b41) @ `6bff1d3c`, Apache-2.0) is a 152.9M-parameter bidirectional encoder decision model built on [`dmis-lab/UltraBERT-150M`](https://huggingface.co/dmis-lab/UltraBERT-150M) with a `HybridSetAttentionHead` (`width=384`, 6 heads, FP32) and per-type `LayerScalarMix`. It scores `choice`, `noul`, and `score` questions in a single forward pass (`0` generated tokens).
 
 ## Run
 
@@ -178,7 +178,7 @@ PYTHONPATH="." python -m decision_index pipeline \
   --suite-dir suite-0.3 \
   --engine herb_engine:HerbEngine \
   --option model=ericlewis/herb-150m \
-  --option revision=6bff1d3c61164c958b8fb79771b16278b862b41 \
+  --option revision=6bff1d3c61164c958b8fb79771b16278b7862b41 \
   --option max_seq_len=32768 \
   --option orders=1 \
   --out runs/herb-150m-v1.1.4
@@ -188,7 +188,7 @@ PYTHONPATH="." python -m decision_index pipeline \
 
 ```bash
 huggingface-cli download ericlewis/herb-150m \
-  --revision 6bff1d3c61164c958b8fb79771b16278b862b41 \
+  --revision 6bff1d3c61164c958b8fb79771b16278b7862b41 \
   --local-dir ./herb-150m-v1.1.4
 HF_MODEL_DIR=./herb-150m-v1.1.4 HERB_DTYPE=bfloat16 HERB_MAX_SEQ_LEN=32768 \
   HERB_ON_OVERFLOW=error HERB_DEFAULT_ORDERS=1 \
@@ -220,7 +220,7 @@ class HerbEngine(Engine):
     def __init__(
         self,
         model: str = "ericlewis/herb-150m",
-        revision: str = "6bff1d3c61164c958b8fb79771b16278b862b41",
+        revision: str = "6bff1d3c61164c958b8fb79771b16278b7862b41",
         device: str | None = None,
         dtype: str = "bfloat16",
         max_seq_len: int = 32768,
@@ -295,10 +295,10 @@ class HerbEngine(Engine):
   ```
 - **Discussion Body:**
   ```markdown
-  Hi! Submitting **Herb-150M (`ericlewis/herb-150m` @ `6bff1d3c61164c958b8fb79771b16278b862b41`, Apache-2.0)** — a 152.9M-parameter bidirectional encoder decision model (`UltraBERT-150M` + `HybridSetAttentionHead`, 0 generated tokens, ~3 ms median latency on RTX PRO 6000) — for Decision Index 0.4 private evaluation.
+  Hi! Submitting **Herb-150M (`ericlewis/herb-150m` @ `6bff1d3c61164c958b8fb79771b16278b7862b41`, Apache-2.0)** — a 152.9M-parameter bidirectional encoder decision model (`UltraBERT-150M` + `HybridSetAttentionHead`, 0 generated tokens, ~3 ms median latency on RTX PRO 6000) — for Decision Index 0.4 private evaluation.
 
   - **GitHub submission PR:** https://github.com/apolinario/decision-index/pull/<PR_NUMBER>
-  - **Model weights (public, pinned, Apache-2.0):** https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b862b41
+  - **Model weights (public, pinned, Apache-2.0):** https://huggingface.co/ericlewis/herb-150m/tree/6bff1d3c61164c958b8fb79771b16278b7862b41
   - **Complete 0.3 public results dataset (ungated):** https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/tree/<RESULTS_DATASET_COMMIT_SHA>/runs/herb-150m-v1.1.4 (`complete: true`, `140,178 / 140,178` ok, `0` unsupported, public 0.3 index `<PUBLIC_DI_SCORE>`)
   - **Inference for private run:** Supports both in-process `herb_engine:HerbEngine` (included in PR) and `POST /v1/systemone` via the `server.py` + `handler.py` shipped in the model repo (`HERB_MAX_SEQ_LEN=32768 HERB_ON_OVERFLOW=error`).
 
