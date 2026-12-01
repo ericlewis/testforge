@@ -57,3 +57,11 @@
 | Candidate | `v11_val` Acc | `w2c_val` Acc | `sealed_160` Paired Δ | 95% CI | Behavior Gate | Sentinel Gate |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `merge_c_dsbm6_w75_cal` | 86.15% | 93.08% | **+12.50pp** | [+8.12pp, +17.50pp] | `True` | `3/7` |
+
+## 7. Cluster E Post-Run DI 0.3 Per-Benchmark Diff (`o1` vs `v1.1.4`)
+
+- *Pending `ablation_20261129/herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/`*
+
+## 8. `Cloudflare/clairic-flash` (9B) vs Herb System One
+
+- *Pending `eval_harness/clairic_flash_foil_20261201.json`.*
