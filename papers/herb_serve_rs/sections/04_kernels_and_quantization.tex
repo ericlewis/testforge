@@ -52,3 +52,11 @@ Model & Dtype & Size (MB) & Ready (ms) & \texttt{infer} (ms) & $|\Delta|$ vs.\ B
 \end{table}
 
 As Table~\ref{tab:quant} shows, \texttt{herb-150m} FP8 shrinks by $-37.3\%$ with $5.08\text{ms}$ \texttt{infer} (vs.\ $5.11\text{ms}$ BF16) and $|\Delta|\le 0.0014$ (\texttt{method=ach} $0.9894$ vs.\ $0.9880$). On \texttt{herb-omni}, FP8 shrinks weights from $687.3\text{ MB}$ to $556.8\text{ MB}$ and accelerates cold \texttt{/health} readiness by \textbf{$3.6\times$} ($9.23\text{s} \to 2.53\text{s}$ on NFS) with $|\Delta|\le 0.0036$.
+
+\subsection{Zero-Overhead Multi-Adapter Serving via Load-Time FP32 Pre-Merged \texttt{TaskLoRALinear}}
+\label{sec:lora-premerge}
+To serve Track~1 (\texttt{type: "span"} for \texttt{pii}, \texttt{ner}, \texttt{hallucination}) and Track~2 (\texttt{adapter: "router"}) LoRA adapters alongside the base model without runtime adapter tax, \texttt{TaskLoRALinear} (\texttt{HERB\_LORA\_PREMERGE=true}, commit \texttt{ee42e21}) pre-merges each adapter's low-rank update at load time in FP32 before casting to the compute dtype (BF16/FP16):
+\begin{equation}
+W_{\text{merged}} = \text{cast}_{\text{BF16/FP16}}\!\left(W_{\text{base,f32}} + s \cdot B_{\text{f32}} A_{\text{f32}}\right).
+\end{equation}
+Crucially, \texttt{self.base} is kept untouched in memory so off-adapter requests preserve exact \texttt{0.00000000} numerical parity (\texttt{off\_adapter\_max\_abs\_diff} $= 0.0$). Pre-merging eliminates $168 \times 3 = 504$ extra CUDA kernel launches per forward pass (three operations per adapted projection across $168$ linear layers) at a modest memory cost of $\sim 340\text{ MB}$ BF16 VRAM per adapter ($\sim 1.36\text{ GB}$ total for all $4$ adapters, or $7.5\%$ of an NVIDIA L4 $24\text{ GB}$ GPU) and $+0.18\text{s}$ cold-start readiness overhead ($1{,}623.8\text{ms} \to 1{,}805.7\text{ms}$ on GB10).

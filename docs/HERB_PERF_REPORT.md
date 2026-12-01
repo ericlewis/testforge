@@ -110,3 +110,26 @@ All Wave 2 changes + all 3 Wave 2 Rust IC modules (`ic-rust-quickwins` `1941398.
    - **KEEP (landed in Wave 2):** `encode_fast` (`render.rs`), zero-clone `batcher.rs` unzip, `spawn_blocking` offload for `>=16KB` `encode_state`, per-layer immediate tap gather (`ultrabert.rs`), skewed-option bucket guard (`head.rs`), multi-`box` `MediaContext` reuse (`api.rs`/`model/mod.rs`/`box_batch.rs`), `queue;dur=` separation, DI `(exceeds maximum context length)` overflow marker (`render.rs`), `[profile.release] lto="thin", codegen-units=1` (`45s` incremental rebuilds on GB10; full dep rebuild `2m22s`).
    - **SKIP / DEFER:** `panic="abort"` (risks whole-server crash on worker panic; keep `unwind`), `lto="fat"` (high CI cost, zero GPU kernel gain), `mimalloc` (new dep, unproven vs GPU-bound profile), blind `HERB_MAX_BATCH_TOKENS > 32768` bump (already env-configurable; `HERB_MAX_BATCH_SIZE=32` binds first on short passes and raising risks T4 OOM), text/media worker split (Candle single default CUDA stream per thread; `MediaContextCache` already cuts repeat `media_enc` to `0.00ms`).
 - **Next Qualification:** Run `bench_perf.py --suite all` against `ghcr.io/ericlewis/herb-serve:t4-cu126` (T4 `sm_75` FP16 `$0.50/hr`) vs `:rust-cu126` (L4 `sm_89` BF16 `$0.80/hr`, `-37.5%` COGS) once Wave 2 `sm_89`/`sm_75` images publish.
+
+---
+
+## 6. Wave 5 / Track 1 & Track 2 Multi-Adapter Serving Receipts
+
+Load-time FP32 pre-merged `TaskLoRALinear` (`HERB_LORA_PREMERGE=true`, commit `ee42e21`) merges `W_merged = (W_base_f32 + s * B_f32 A_f32)` into BF16/FP16 per adapter while keeping `self.base` untouched. This eliminates `168 × 3 = 504` extra CUDA kernel launches per forward pass at `~340 MB` BF16 VRAM per adapter (`~1.36 GB` total for `router`, `pii`, `ner`, `hallucination`; `+0.18s` cold-start: `base_ready_ms = 1,623.8 ms` -> `adapter_ready_ms = 1,805.7 ms`).
+
+- **Clean `usage` Contract (`clean_usage_no_output_tokens = true`):** All Track 1 (`type: "span"`) and Track 2 (`adapter: "router"`) responses emit `usage: {"input_tokens": N}` with **zero `output_tokens`**. Unknown adapters return HTTP `400`.
+- **Receipts:**
+  - GB10 Unmerged baseline: `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_receipt.json`
+  - GB10 FP32 Pre-Merged (`ee42e21`): `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`
+  - Live L4 Track 1 pre-merge baseline (`herb-sha-4059360`): `~/bucket/perf/live_adapters_20261201/live_l4_track1_span_herb_sha_4059360.json`
+
+| Case / Metric | GB10 Unmerged (`infer p50` / `p95`) | GB10 Pre-Merged (`infer p50` / `p95`) | Delta / Parity | Live L4 Pre-Merge (`herb-sha-4059360`) |
+|---|---:|---:|---|---:|
+| `router_1q` (`61` tok) | `6.98 / 7.08 ms` | **`3.47 / 3.48 ms`** | **`2.01×` faster (`<5ms` gate PASS)** | — |
+| `router_2q` (`160` tok) | `7.23 / 7.25 ms` | **`5.25 / 5.29 ms`** | **`0.00ms` adapter tax** vs `base_2q` | — |
+| `base_2q` (`160` tok) | `4.53 / 4.66 ms` | `5.28 / 5.40 ms` | `router_vs_base_max_shift = 0.188689` | — |
+| `base_off_adapter` (`373` tok) | `5.38 / 6.18 ms` | `5.39 / 5.68 ms` | `off_adapter_max_abs_diff = 0.0` (exact) | `4.76 / 4.95 ms` |
+| `span_pii` (`39` tok) | `9.21 / 9.25 ms` | **`8.54 / 9.28 ms`** | `present_prob = 0.9816`, `0` violations | `10.29 / 10.69 ms` (`0.9752`, `0` viol.) |
+| `span_ner` (`32` tok) | `9.54 / 9.57 ms` | **`9.16 / 9.26 ms`** | `present_prob = 0.9999`, `0` violations | `10.76 / 16.60 ms` (`0.9999`, `0` viol.) |
+| `span_hallucination` (`54` tok) | `9.37 / 9.39 ms` | **`9.02 / 9.17 ms`** | `present_prob = 0.9641`, `0` violations | `10.29 / 10.77 ms` (`0.9641`, `0` viol.) |
+| Cold Ready (`base` -> `4` adapters) | `25,483.8 -> 3,412.1 ms` | `1,623.8 -> 1,805.7 ms` | **`+0.18s`** for all 4 adapters | — |

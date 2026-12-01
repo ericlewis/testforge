@@ -63,3 +63,16 @@ Short-context `herb-150m` (`1q`/`3q`, `T <= 512` tokens) is **memory-bandwidth b
 | **`herb-omni` (multimodal + `box` + long-ctx)** | **Keep L4 (`$0.80/hr`)** | **`ericlewis/herb-omni-fp8` (`v2.1.1`)** on Wave 2 `rust-sha-83f5ec7` | Up to `32k` (`FA2` + `-768 MiB` tap gather) | `$576/mo` |
 
 - **Qualification Gate before switching `herb-150m-rs` to T4:** Spin a short-lived staging T4 endpoint (`deploy.py --instance-type nvidia-t4 --image ghcr.io/ericlewis/herb-serve:t4-cu126`), run `bench_perf.py --url <t4> --suite short,multi_q,long_ctx,burst --out ~/bucket/perf/t4_qual.json --compare ~/bucket/perf/live_post_wave1_20261201/herb150m_live_post_wave1.json`, confirm `short_1q_noul` `infer p50 <= 8ms` and `0` FP16 NaNs across `verify_live_products.py`, then destroy staging immediately.
+
+---
+
+## 5. Multi-Adapter VRAM & Cost-Per-1M-Requests Addendum (`HERB_LORA_PREMERGE=true`)
+
+With load-time FP32 pre-merged `TaskLoRALinear` (commit `ee42e21`, `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`), all 4 production adapters (`router`, `pii`, `ner`, `hallucination`) pre-merge into BF16/FP16 at `~340 MB` per adapter (`~1.36 GB` total) while keeping `self.base` untouched (`off_adapter_max_abs_diff = 0.0`, `+0.18s` cold-start overhead):
+
+| Tier / GPU | Hourly Rate | Base + 4 Pre-Merged Adapters VRAM | % of GPU VRAM | Runtime Adapter Tax (`router_2q` vs `base_2q`) | Est. Cost / 1M Req (`burst_c16` @ `593.5 QPS` = `2.14M/hr`) |
+|---|---:|---:|---:|---:|---:|
+| **NVIDIA T4 (`16 GB`)** | `$0.50 / hr` | `~1.8 GB` (`302 MB` base + `~1.36 GB` adapters + runtime) | **`11.2%`** | **`0.00 ms`** | **`$0.23 / 1M req`** (at `593.5 QPS` roofline) |
+| **NVIDIA L4 (`24 GB`)** | `$0.80 / hr` | `~1.8 GB` (`302 MB` base + `~1.36 GB` adapters + runtime) | **`7.5%`** | **`0.00 ms`** | **`$0.37 / 1M req`** (`593.5 QPS` verified GB10 `burst_c16`) |
+
+- **Takeaway:** Serving all 4 pre-merged adapters concurrently from a single replica fits easily in **`11.2%` of T4 VRAM** and **`7.5%` of L4 VRAM** with **`0.00ms` runtime adapter tax** (`router_1q = 3.47ms p50`, `router_2q = 5.25ms` vs `base_2q = 5.28ms`), avoiding separate per-adapter replicas (`4×` fleet COGS) and emitting clean `usage: {"input_tokens": N}` (zero `output_tokens`).

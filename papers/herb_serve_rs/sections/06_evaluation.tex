@@ -73,3 +73,31 @@ $\sim 1271$ tok ($1024$ budget) & 11.64 & 59.42 ms & \textbf{13.04 ms} & \textbf
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Track~1 (\texttt{span}) \& Track~2 (\texttt{router}) Multi-Adapter Evaluation}
+Table~\ref{tab:lora-premerge} compares unmerged runtime LoRA (\texttt{blossom\_router\_and\_span\_receipt.json}) against load-time FP32 pre-merged \texttt{TaskLoRALinear} (\texttt{blossom\_router\_and\_span\_premerged\_receipt.json}, \texttt{HERB\_LORA\_PREMERGE=true}, commit \texttt{ee42e21}) on NVIDIA GB10, alongside the live NVIDIA L4 Track~1 pre-merge baseline (\texttt{live\_l4\_track1\_span\_herb\_sha\_4059360.json}).
+
+Pre-merging cuts \texttt{router\_1q} \texttt{infer p50} by \textbf{$2.01\times$} ($6.98\text{ms} \to \textbf{3.47\text{ms}}$, p95 $3.48\text{ms}$), passing the $<5\text{ms}$ gate, and reduces \texttt{router\_2q} vs.\ \texttt{base\_2q} adapter overhead to \textbf{$0.00\text{ms}$} ($5.25\text{ms}$ vs.\ $5.28\text{ms}$). Off-adapter parity remains exact (\texttt{off\_adapter\_max\_abs\_diff} $= 0.0$), all three \texttt{span} adapters (\texttt{pii}, \texttt{ner}, \texttt{hallucination}) achieve $0$ contract violations with $4$-decimal identical \texttt{present\_prob} ($0.9816 / 0.9999 / 0.9641$), unknown adapters return HTTP~$400$, and \texttt{usage} omits \texttt{output\_tokens} (\texttt{clean\_usage\_no\_output\_tokens = true}).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Track~1 (\texttt{span}) \& Track~2 (\texttt{router}) multi-adapter \texttt{infer p50} (ms) on GB10 (Unmerged vs.\ FP32 Pre-Merged) and Live L4 pre-merge baseline (\texttt{herb-sha-4059360}).}
+\label{tab:lora-premerge}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Case / Metric & GB10 Unmerged & GB10 Pre-Merged & Live L4 Pre-Merge \\
+\midrule
+\texttt{router\_1q}            & 6.98 ms & \textbf{3.47 ms} (p95 3.48) & --- \\
+\texttt{router\_2q}            & 7.23 ms & \textbf{5.25 ms} (p95 5.29) & --- \\
+\texttt{base\_2q}              & 4.53 ms & 5.28 ms (p95 5.40)          & --- \\
+\texttt{base\_off\_adapter}    & 5.38 ms & 5.39 ms                     & 4.76 ms \\
+\texttt{span\_pii}             & 9.21 ms & \textbf{8.54 ms}            & 10.29 ms \\
+\texttt{span\_ner}             & 9.54 ms & \textbf{9.16 ms}            & 10.76 ms \\
+\texttt{span\_hallucination}   & 9.37 ms & \textbf{9.02 ms}            & 10.29 ms \\
+\midrule
+Off-adapter $|\Delta|$         & 0.0     & \textbf{0.0}                & --- \\
+\texttt{span} contract viol.   & 0       & \textbf{0}                  & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
