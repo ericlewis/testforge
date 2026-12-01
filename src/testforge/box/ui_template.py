@@ -366,6 +366,43 @@ WORKBENCH_HTML = r"""<!doctype html>
   .timing-swatch.t-infer { background: var(--emerald); }
   .timing-swatch.t-other { background: var(--warn); }
   .timing-swatch.t-net { background: rgba(196, 218, 204, 0.36); }
+
+  /* ---- 5th Primitive SPAN Preview & Token Rail (View 2) ---- */
+  .span-prose-box {
+    padding: 14px 16px; border-radius: 10px; background: var(--well);
+    border: 1px solid var(--border); font-size: 13.5px; line-height: 2.05;
+    color: var(--fg); white-space: pre-wrap; word-break: break-word;
+  }
+  .herb-span {
+    display: inline; padding: 2px 5px 3px; border-radius: 5px;
+    transition: box-shadow 0.14s ease, filter 0.14s ease; cursor: pointer;
+  }
+  .herb-span.is-hot { box-shadow: 0 0 0 2px var(--lime); }
+  .herb-span-chip {
+    display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 4px;
+    font: 600 9.5px/1.45 var(--mono); letter-spacing: 0.04em; vertical-align: 1px;
+    font-variant-numeric: tabular-nums;
+  }
+  .herb-span-ner { background: rgba(110, 180, 255, 0.16); border-bottom: 2px solid #5ac8fa; }
+  .herb-span-ner .herb-span-chip { color: #7ec0ff; background: rgba(90, 200, 250, 0.14); }
+  .herb-span-pii { background: rgba(242, 106, 65, 0.18); border-bottom: 2px dashed #f26a41; }
+  .herb-span-pii .herb-span-chip { color: #ff8c66; background: rgba(242, 106, 65, 0.16); }
+  .herb-span-pii.is-redacted .herb-span-text { filter: blur(4.5px); user-select: none; }
+  .herb-span-evidence { background: rgba(60, 208, 140, 0.16); border-bottom: 2px solid #3cd08c; }
+  .herb-span-evidence .herb-span-chip { color: #4ce0a0; background: rgba(60, 208, 140, 0.15); }
+  .herb-span-hallucination {
+    background: rgba(255, 92, 82, 0.18);
+    text-decoration: underline wavy #ff5c52; text-underline-offset: 4px;
+  }
+  .herb-span-hallucination .herb-span-chip { color: #ff7b84; background: rgba(255, 92, 82, 0.16); text-decoration: none; }
+  .span-rail { display: flex; flex-wrap: wrap; gap: 7px; }
+  .span-rail-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px;
+    border-radius: 8px; background: var(--well); border: 1px solid var(--border);
+    font: 11px/1.2 var(--mono); color: var(--muted); cursor: pointer;
+    transition: border-color 0.14s, transform 0.14s;
+  }
+  .span-rail-chip:hover, .span-rail-chip.is-hot { border-color: var(--lime); color: var(--fg); transform: translateY(-1px); }
 </style>
 </head>
 <body>
@@ -553,6 +590,31 @@ WORKBENCH_HTML = r"""<!doctype html>
           </div>
           <pre id="live-herb-snippet" class="out"></pre>
         </div>
+      </div>
+      <div class="card">
+        <h2>
+          5th Primitive SPAN Preview &amp; Token Rail
+          <span class="badge lime">NER · PII · EVIDENCE · HALLUCINATION</span>
+        </h2>
+        <p class="sub">Interactive preview of the canonical <code>/v1/systemone</code> <code>"type": "span"</code> contract (<code>docs/HERB_SPAN_API_CONTRACT.md</code>) with Unicode scalar offset rails, live confidence thresholding, and 1-click PII redaction blur.</p>
+        <div class="row-actions" style="justify-content:space-between">
+          <span class="row-actions">
+            <button type="button" class="btn sm is-active" data-span-demo="pii-ner">PII &amp; Entity Audit</button>
+            <button type="button" class="btn sm" data-span-demo="rag-halluc">RAG Evidence vs Hallucination</button>
+            <button type="button" class="btn sm" data-span-demo="abstain">Zero-Span Abstention</button>
+          </span>
+          <span class="row-actions">
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted)">
+              <input id="span-redact-chk" type="checkbox" /> Redact PII
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted)">
+              Threshold <input id="span-thresh-rng" type="range" min="30" max="95" step="5" value="50" style="width:92px" />
+              <strong id="span-thresh-val" class="code" style="color:var(--lime)">50%</strong>
+            </label>
+          </span>
+        </div>
+        <div id="span-preview-stage" style="display:grid;gap:10px"></div>
+        <div id="span-offset-rail" class="span-rail"></div>
       </div>
     </div>
   </section>
@@ -1842,8 +1904,156 @@ document.addEventListener('click', async (ev) => {
   } catch (e) { showToast(e.message, 'error'); }
 });
 
+/* ---- 5th Primitive SPAN Preview Renderer (docs/HERB_SPAN_API_CONTRACT.md) ---- */
+const SPAN_DEMOS = {
+  'pii-ner': {
+    blocks: [
+      {
+        target: 'document',
+        present_prob: 0.9914,
+        text: 'Dr. Maya Lin (maya.lin@acme.io, SSN 123-45-6789) approved invoice INV-418 for $4,200 on Nov 28, 2026.',
+        spans: [
+          { start: 0, end: 12, label: 'person', mode: 'pii', confidence: 0.964 },
+          { start: 14, end: 30, label: 'email', mode: 'pii', confidence: 0.992 },
+          { start: 36, end: 47, label: 'ssn', mode: 'pii', confidence: 0.988 },
+          { start: 66, end: 73, label: 'invoice_id', mode: 'ner', confidence: 0.941 },
+          { start: 78, end: 84, label: 'money', mode: 'ner', confidence: 0.915 },
+        ],
+      },
+    ],
+  },
+  'rag-halluc': {
+    blocks: [
+      {
+        target: 'document',
+        present_prob: 0.972,
+        text: 'Source: Invoice INV-418 was approved for $4,200 via ACH on Nov 28, 2026.',
+        spans: [
+          { start: 8, end: 47, label: 'evidence', mode: 'evidence', confidence: 0.952 },
+          { start: 52, end: 55, label: 'method', mode: 'ner', confidence: 0.884 },
+        ],
+      },
+      {
+        target: 'claim',
+        present_prob: 0.948,
+        text: 'Claim: Invoice INV-418 was rejected by John Doe for $9,000.',
+        spans: [
+          { start: 27, end: 47, label: 'contradiction', mode: 'hallucination', confidence: 0.934 },
+          { start: 52, end: 58, label: 'wrong_amount', mode: 'hallucination', confidence: 0.961 },
+        ],
+      },
+    ],
+  },
+  'abstain': {
+    blocks: [
+      {
+        target: 'document',
+        present_prob: 0.042,
+        text: 'System status operational across all US-East regions. Zero customer records referenced.',
+        spans: [],
+      },
+    ],
+  },
+};
+
+let ACTIVE_SPAN_DEMO = 'pii-ner';
+let HOT_SPAN_KEY = '';
+
+function renderSpanDemo() {
+  const stage = document.getElementById('span-preview-stage');
+  const rail = document.getElementById('span-offset-rail');
+  if (!stage || !rail) return;
+  const demo = SPAN_DEMOS[ACTIVE_SPAN_DEMO] || SPAN_DEMOS['pii-ner'];
+  const redact = Boolean(document.getElementById('span-redact-chk')?.checked);
+  const thresh = Number(document.getElementById('span-thresh-rng')?.value || 50) / 100.0;
+  const tv = document.getElementById('span-thresh-val');
+  if (tv) tv.textContent = Math.round(thresh * 100) + '%';
+
+  const railItems = [];
+  let blocksHtml = '';
+
+  demo.blocks.forEach((blk, bIdx) => {
+    const chars = Array.from(blk.text);
+    const activeSpans = (blk.spans || [])
+      .filter(s => Number(s.confidence || 0) >= thresh)
+      .slice()
+      .sort((a, b) => a.start - b.start);
+
+    let cursor = 0;
+    let proseHtml = '';
+    activeSpans.forEach((sp, sIdx) => {
+      const s = Math.max(cursor, Math.min(chars.length, sp.start));
+      const e = Math.max(s, Math.min(chars.length, sp.end));
+      if (s > cursor) proseHtml += esc(chars.slice(cursor, s).join(''));
+      const key = bIdx + ':' + sIdx;
+      const mode = sp.mode || 'ner';
+      const sliceTxt = chars.slice(s, e).join('');
+      const cls = 'herb-span herb-span-' + esc(mode)
+        + (redact && mode === 'pii' ? ' is-redacted' : '')
+        + (HOT_SPAN_KEY === key ? ' is-hot' : '');
+      const pctTxt = Math.round(Number(sp.confidence || 0) * 100) + '%';
+      proseHtml += '<mark class="' + cls + '" data-span-key="' + esc(key) + '" title="' + esc(mode.toUpperCase() + ' · ' + sp.label + ' [' + s + ':' + e + '] ' + pctTxt) + '">'
+        + '<span class="herb-span-text">' + esc(sliceTxt) + '</span>'
+        + '<span class="herb-span-chip">' + esc(String(sp.label || mode).toUpperCase()) + ' ' + pctTxt + '</span>'
+        + '</mark>';
+      railItems.push({ key, target: blk.target, mode, label: sp.label, start: s, end: e, pctTxt, text: sliceTxt });
+      cursor = e;
+    });
+    if (cursor < chars.length) proseHtml += esc(chars.slice(cursor).join(''));
+
+    const pBadge = activeSpans.length
+      ? '<span class="badge ok">' + activeSpans.length + ' span' + (activeSpans.length === 1 ? '' : 's') + ' · present_prob ' + Math.round(blk.present_prob * 100) + '%</span>'
+      : '<span class="badge warn">NO SPANS ABOVE ' + Math.round(thresh * 100) + '% · present_prob ' + Math.round(blk.present_prob * 100) + '%</span>';
+
+    blocksHtml += '<div>'
+      + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">'
+      + '<span class="kpi-lbl">target: ' + esc(blk.target) + ' (' + chars.length + ' chars)</span>'
+      + pBadge + '</div>'
+      + '<div class="span-prose-box">' + proseHtml + '</div>'
+      + '</div>';
+  });
+
+  stage.innerHTML = blocksHtml;
+  rail.innerHTML = railItems.length
+    ? railItems.map(it => {
+        const bcls = it.mode === 'evidence' ? 'ok' : (it.mode === 'hallucination' ? 'bad' : (it.mode === 'pii' ? 'warn' : 'sky'));
+        return '<span class="span-rail-chip' + (HOT_SPAN_KEY === it.key ? ' is-hot' : '') + '" data-span-key="' + esc(it.key) + '">'
+          + '<span class="badge ' + bcls + '">' + esc(it.mode.toUpperCase()) + '</span>'
+          + '<strong>' + esc(it.label) + '</strong>'
+          + '<span>[' + it.start + ':' + it.end + ']</span>'
+          + '<span>' + esc(it.pctTxt) + '</span>'
+          + '</span>';
+      }).join('')
+    : '<span class="sub">Calibrated abstention active — lower threshold or switch preset to inspect span rails.</span>';
+
+  document.querySelectorAll('button[data-span-demo]').forEach(b => {
+    b.classList.toggle('is-active', b.getAttribute('data-span-demo') === ACTIVE_SPAN_DEMO);
+  });
+}
+
+document.querySelectorAll('button[data-span-demo]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    ACTIVE_SPAN_DEMO = btn.getAttribute('data-span-demo') || 'pii-ner';
+    HOT_SPAN_KEY = '';
+    renderSpanDemo();
+  });
+});
+document.getElementById('span-redact-chk')?.addEventListener('change', () => renderSpanDemo());
+document.getElementById('span-thresh-rng')?.addEventListener('input', () => renderSpanDemo());
+document.addEventListener('mouseover', (ev) => {
+  const el = ev.target && ev.target.closest ? ev.target.closest('[data-span-key]') : null;
+  const nextKey = el ? (el.getAttribute('data-span-key') || '') : '';
+  if (nextKey !== HOT_SPAN_KEY) {
+    HOT_SPAN_KEY = nextKey;
+    document.querySelectorAll('[data-span-key]').forEach(node => {
+      node.classList.toggle('is-hot', Boolean(HOT_SPAN_KEY) && node.getAttribute('data-span-key') === HOT_SPAN_KEY);
+    });
+  }
+});
+
 (async () => {
   buildChronoTicks();
+  renderSpanDemo();
   await loadLiveHerbCatalog();
   await refreshFast();
   await refreshLive();
