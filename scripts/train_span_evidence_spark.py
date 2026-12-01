@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -276,10 +277,11 @@ def compute_evidence_span_loss(
     gamma: float = 2.0,
     alpha: float = 0.75,
     neg_scale: float = 16.0,
-    ignore_iou_threshold: float | None = 0.80,
+    ignore_iou_threshold: float | None = 0.85,
     hard_neg_topk: int = 16,
+    boundary_neg_weight: float = 0.0,
 ) -> dict[str, torch.Tensor]:
-    """Compute focal span loss with top-k hard-negative mining preventing L^2 dilution."""
+    """Compute focal span loss with IoU-masked negatives + focal top-k hard negatives."""
     valid = out["valid_mask"].bool()  # type: ignore[union-attr]
     pair_logits = out["pair_logits"]  # type: ignore[assignment]
     assert pair_logits is not None
@@ -288,13 +290,14 @@ def compute_evidence_span_loss(
     bce_raw = F.binary_cross_entropy_with_logits(pair_logits, gold, reduction="none")
     p_sig = torch.sigmoid(pair_logits)
     pos_mask = valid & (gold >= 0.5)
-    neg_mask = valid & (gold < 0.5)
+    raw_neg_mask = valid & (gold < 0.5)
+    neg_mask = raw_neg_mask
     if ignore_iou_threshold is not None and 0.0 < float(ignore_iou_threshold) < 1.0:
         near_miss = _compute_near_miss_ignore_mask(valid, gold, float(ignore_iou_threshold))
         neg_mask = neg_mask & ~near_miss
 
     pos_l = (
-        (alpha * (1.0 - p_sig).pow(gamma) * bce_raw * pos_mask).sum() / pos_mask.sum().clamp(min=1.0) * 1.5
+        (alpha * (1.0 - p_sig).pow(1.5) * bce_raw * pos_mask).sum() / pos_mask.sum().clamp(min=1.0) * 1.8
         if pos_mask.any()
         else pair_logits.new_zeros(())
     )
@@ -307,10 +310,24 @@ def compute_evidence_span_loss(
     )
     hard_neg_l = pair_logits.new_zeros(())
     if hard_neg_topk > 0 and neg_mask.any():
-        neg_bce_flat = (bce_raw * neg_mask.float()).flatten(1)
+        # Focal-damped top-k hard negatives so well-suppressed (<0.15) negatives do not drag pair logits below 0.5
+        neg_bce_flat = (p_sig.pow(gamma) * bce_raw * neg_mask.float()).flatten(1)
         k = min(int(hard_neg_topk), neg_bce_flat.shape[1])
-        hard_neg_l = torch.topk(neg_bce_flat, k=k, dim=1).values.mean() * 0.35
-    pair_l = pos_l + neg_l + hard_neg_l
+        hard_neg_l = torch.topk(neg_bce_flat, k=k, dim=1).values.mean() * 0.40
+    margin_l = pair_logits.new_zeros(())
+    if boundary_neg_weight > 0.0 and pos_mask.any():
+        # Include all 0.50 <= IoU < 1.0 wrappers (even >= ignore_iou_threshold) in symmetric pairwise margin
+        near_gold_boundary = raw_neg_mask & _compute_near_miss_ignore_mask(valid, gold, 0.50)
+        if near_gold_boundary.any():
+            margin_terms: list[torch.Tensor] = []
+            for bi in range(pair_logits.shape[0]):
+                if pos_mask[bi].any() and near_gold_boundary[bi].any():
+                    min_pos = pair_logits[bi][pos_mask[bi]].min()
+                    max_neg = pair_logits[bi][near_gold_boundary[bi]].max()
+                    margin_terms.append(F.relu(1.5 - (min_pos - max_neg)))
+            if margin_terms:
+                margin_l = torch.stack(margin_terms).mean() * (0.4 * float(boundary_neg_weight))
+    pair_l = pos_l + neg_l + hard_neg_l + margin_l
 
     tok = out["start_logits"] > -5e3  # type: ignore[operator]
     g_start = (gold.sum(2) > 0).float()
@@ -325,7 +342,7 @@ def compute_evidence_span_loss(
 
     present_t = (gold.flatten(1).sum(1) > 0).float()
     present_l = F.binary_cross_entropy_with_logits(out["present_logit"], present_t)  # type: ignore[arg-type]
-    total = pair_l + 0.75 * (start_l + end_l) + present_l
+    total = pair_l + 1.0 * (start_l + end_l) + present_l
     return {
         "loss": total,
         "pair": pair_l,
@@ -333,6 +350,35 @@ def compute_evidence_span_loss(
         "end": end_l,
         "present": present_l,
     }
+
+
+_ABBREV_END_RE = re.compile(r"(?:\b[A-Z][a-z]{0,2}|\bInc|\bLtd|\bCorp|\bp\.m|\ba\.m|\bNo|\bFig|\bSec|\bv\d+)\.$")
+_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("\u201c", "\u201d"), ("\u2018", "\u2019"))
+
+
+def trim_span_boundary_wrappers(text: str, start: int, end: int) -> tuple[int, int]:
+    """Strip outer wrapper quotes and sentence-final punctuation while preserving inner abbreviations."""
+    s, e = int(start), int(end)
+    while s < e and text[s].isspace():
+        s += 1
+    while e > s and text[e - 1].isspace():
+        e -= 1
+    for _ in range(2):
+        sub = text[s:e]
+        if len(sub) > 6:
+            for lq, rq in _QUOTE_PAIRS:
+                if sub.startswith(lq) and sub.endswith(rq):
+                    s += 1
+                    e -= 1
+                    sub = text[s:e]
+                    break
+        if len(sub) > 6 and (sub.endswith(";") or (sub.endswith(".") and not sub.endswith("..") and not _ABBREV_END_RE.search(sub))):
+            e -= 1
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+    return (s, e) if (0 <= s < e <= len(text) and text[s:e].strip()) else (int(start), int(end))
 
 
 def _normalize_pack_row(raw: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -748,11 +794,22 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
     if excl:
         train_rows = [r for r in train_rows if str(r.get("source") or "") not in excl]
         cal_rows = [r for r in cal_rows if str(r.get("source") or "") not in excl]
-    # Upweight high-precision Clairic teacher, RAGTruth, QASPER, and non-BMP stress clauses in train only
+    # Normalize outer wrapper quotes & trailing sentence periods on train_rows only; upweight inner-clause boundary supervision
     weighted_train: list[dict[str, Any]] = []
     for r in train_rows:
         src = str(r.get("source") or "")
-        rep_n = 4 if src.startswith("clairic_flash_") else (3 if src in ("ragtruth", "synthetic_clairic") else (2 if src == "qasper" else 1))
+        if r.get("spans"):
+            tgt_text = str(r["target_text"])
+            trimmed_spans = []
+            for sp in r["spans"]:
+                ns, ne = trim_span_boundary_wrappers(tgt_text, int(sp["start"]), int(sp["end"]))
+                trimmed_spans.append({"start": ns, "end": ne, "label": sp.get("label", "evidence")})
+            r = {**r, "spans": trimmed_spans}
+        rep_n = (
+            4
+            if (src.startswith("clairic_flash_") or src == "synthetic_clairic")
+            else (3 if src == "ragtruth" else (2 if src == "qasper" else 1))
+        )
         for _ in range(rep_n):
             weighted_train.append(r)
     train_rows = weighted_train
@@ -810,6 +867,30 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
         rank=args.rank,
         alpha=args.alpha,
     )
+    init_adapter = getattr(args, "init_adapter", None)
+    if init_adapter is not None:
+        from safetensors.torch import load_file
+
+        init_path = Path(init_adapter).expanduser()
+        if not init_path.is_file():
+            raise FileNotFoundError(f"Missing --init-adapter checkpoint: {init_path}")
+        init_sd = load_file(str(init_path), device=str(device))
+        loaded_lora = 0
+        for name, param in model.named_parameters():
+            key = name[: -len(".evidence")] if name.endswith(".evidence") else name
+            if key in init_sd:
+                param.data.copy_(init_sd[key].to(dtype=param.dtype, device=param.device))
+                loaded_lora += 1
+        head_sd = {
+            k[len("span_head.") :]: v.to(dtype=torch.float32, device=device)
+            for k, v in init_sd.items()
+            if k.startswith("span_head.")
+        }
+        head.load_state_dict(head_sd, strict=True)
+        print(
+            f"[SpanEvidence] Warm-started from {init_path} (lora={loaded_lora}, head={len(head_sd)})",
+            flush=True,
+        )
     trainable = freeze_base_and_enable_task_lora(model, "evidence", head=head)
     param_groups = build_span_evidence_param_groups(
         model, head, lr_lora=args.lr_lora, lr_head=args.lr_head, weight_decay=args.weight_decay
@@ -844,6 +925,7 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
             neg_scale=float(args.neg_scale),
             ignore_iou_threshold=args.ignore_iou,
             hard_neg_topk=int(args.hard_neg_topk),
+            boundary_neg_weight=float(getattr(args, "boundary_neg_weight", 1.5)),
         )
         return out, loss_d, gold_pairs
 
@@ -985,8 +1067,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--lr-head", type=float, default=1.2e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--neg-scale", type=float, default=16.0)
-    ap.add_argument("--ignore-iou", type=float, default=0.80)
+    ap.add_argument("--ignore-iou", type=float, default=0.85)
     ap.add_argument("--hard-neg-topk", type=int, default=16)
+    ap.add_argument("--boundary-neg-weight", type=float, default=0.0)
+    ap.add_argument("--init-adapter", type=Path, default=None)
     ap.add_argument("--exclude-sources", type=str, default="duorc")
     ap.add_argument("--seed", type=int, default=20261201)
     return ap.parse_args(argv)

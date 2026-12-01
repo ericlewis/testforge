@@ -330,6 +330,87 @@ def _build_synthetic_candidates(
             (),
             False,
         ),
+        (
+            "quoted_treasury_wire",
+            (
+                'Treasury controller wrote: "Purchase Order PO-742 passed dual sign-off on Nov 04." '
+                "Regional ledger sync completed on schedule."
+            ),
+            "What status was reported for Purchase Order PO-742?",
+            ("Purchase Order PO-742 passed dual sign-off on Nov 04",),
+            True,
+        ),
+        (
+            "quoted_customs_hold",
+            (
+                'Port inspector remarked: "Container MSCU-4910 cleared customs inspection on Jun 12." '
+                "Cold-chain telemetry stayed within 2–4 °C."
+            ),
+            "What happened to Container MSCU-4910 at customs?",
+            ("Container MSCU-4910 cleared customs inspection on Jun 12",),
+            True,
+        ),
+        (
+            "quoted_sre_failover",
+            (
+                "Incident lead logged: 'Primary database shard db-west-2 promoted cleanly in 18 seconds.' "
+                "Read replicas caught up within two minutes."
+            ),
+            "How did primary shard db-west-2 recover during failover?",
+            ("Primary database shard db-west-2 promoted cleanly in 18 seconds",),
+            True,
+        ),
+        (
+            "quoted_lab_calibration",
+            (
+                'Quality chemist noted: "Spectrometer Unit-19 passed blank drift validation at 08:15 UTC." '
+                "Solvent bottles were restocked afterward."
+            ),
+            "What validation result did Spectrometer Unit-19 achieve?",
+            ("Spectrometer Unit-19 passed blank drift validation at 08:15 UTC",),
+            True,
+        ),
+        (
+            "quoted_multi_clause_freight",
+            (
+                'Dispatch coordinator confirmed: "Shipment SHP-908 departed Memphis hub via air cargo." '
+                "Automated tracking updates remain enabled; "
+                'Receiving clerk replied: "Dock 4 staging bay is reserved for early unloading."'
+            ),
+            "Which shipment departed Memphis and where is unloading staged?",
+            ("Shipment SHP-908 departed Memphis hub via air cargo", "Dock 4 staging bay is reserved for early unloading"),
+            True,
+        ),
+        (
+            "unquoted_clause_no_period",
+            (
+                "Quarterly Compliance Digest: Payroll batch PR-308 settled prior to the 16:00 EST cutoff. "
+                "Tax withholding schedules require no manual amendment."
+            ),
+            "When did payroll batch PR-308 settle?",
+            ("Payroll batch PR-308 settled prior to the 16:00 EST cutoff",),
+            True,
+        ),
+        (
+            "quoted_unanswerable_wire",
+            (
+                'Treasury controller wrote: "Purchase Order PO-742 passed dual sign-off on Nov 04." '
+                "Regional ledger sync completed on schedule."
+            ),
+            "Which bank branch issued a wire reversal chargeback for PO-742?",
+            (),
+            False,
+        ),
+        (
+            "quoted_unanswerable_customs",
+            (
+                'Port inspector remarked: "Container MSCU-4910 cleared customs inspection on Jun 12." '
+                "Cold-chain telemetry stayed within 2–4 °C."
+            ),
+            "What hazardous tariff penalty fine was assessed against Container MSCU-4910?",
+            (),
+            False,
+        ),
     ]
 
     prefixes = [
@@ -1109,7 +1190,7 @@ def load_raw_evidence_candidates(
         if include_synthetic_stress:
             candidates.extend(
                 _build_synthetic_candidates(
-                    target_count=min(600, max(120, target_rows // 10)),
+                    target_count=min(1200, max(240, target_rows // 10)),
                     seed=seed,
                     teacher_model=clairic_model,
                 )

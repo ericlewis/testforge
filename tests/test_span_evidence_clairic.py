@@ -421,3 +421,64 @@ def test_trainer_fail_closed_pack_loader_and_dry_run_export(tmp_path: Path) -> N
     tr_rows, cal_rows, rec = trainer.load_span_evidence_pack(go_pack, require_firewall_go=True)
     assert rec["verdict"] == "GO"
     assert len(tr_rows) == 1 and cal_rows == []
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="PyTorch not installed in local environment")
+def test_boundary_hard_neg_loss_and_init_adapter_warmstart(tmp_path: Path) -> None:
+    import build_span_evidence_clairic_pack as builder
+    import train_span_evidence_spark as trainer
+    from testforge.modeling.span_head import SpanBilinearHead, wrap_linears_with_task_lora
+    from train_task_lora_adapter import TARGET_LINEAR_SUFFIXES
+
+    # (a) Synthetic inner-clause quote-wrapper templates strictly omit speaker attribution, quotes, and trailing period
+    cands = builder._build_synthetic_candidates(target_count=40, seed=42)
+    quoted = [c for c in cands if c.doc_id.startswith("synth_quoted_") and c.expected_present]
+    assert quoted
+    for c in quoted:
+        for q in c.candidate_quotes:
+            assert not q.endswith(".") and not q.startswith('"') and not q.endswith('"')
+
+    # (b) Near-gold boundary hard-negative term (0.5 <= IoU < 1.0) penalizes off-by-1 boundary wrappers
+    pair_logits = torch.full((1, 8, 8), -8.0)
+    pair_logits[0, 2, 4] = 4.0   # exact gold [2, 4]
+    pair_logits[0, 2, 5] = 4.0   # over-extended wrapper [2, 5], IoU = 3/4 = 0.75 >= 0.50
+    gold_pairs = torch.zeros((1, 8, 8))
+    gold_pairs[0, 2, 4] = 1.0
+    valid_mask = torch.triu(torch.ones((1, 8, 8), dtype=torch.bool), diagonal=0)
+    out = {
+        "valid_mask": valid_mask,
+        "pair_logits": pair_logits,
+        "start_logits": torch.zeros((1, 8)),
+        "end_logits": torch.zeros((1, 8)),
+        "present_logit": torch.tensor([3.0]),
+    }
+    loss_no_bnd = trainer.compute_evidence_span_loss(out, gold_pairs, boundary_neg_weight=0.0)
+    loss_with_bnd = trainer.compute_evidence_span_loss(out, gold_pairs, boundary_neg_weight=2.0)
+    assert float(loss_with_bnd["pair"].item()) > float(loss_no_bnd["pair"].item()) + 0.5
+
+    # (b2) Boundary wrapper normalization strips outer quotes & sentence-final periods while keeping abbreviations
+    sample_a = 'Note: "Invoice INV-827 passed audit on Oct 19."'
+    s_a, e_a = trainer.trim_span_boundary_wrappers(sample_a, 6, len(sample_a))
+    assert sample_a[s_a:e_a] == "Invoice INV-827 passed audit on Oct 19"
+    sample_b = "Acme Corp. Inc."
+    s_b, e_b = trainer.trim_span_boundary_wrappers(sample_b, 0, len(sample_b))
+    assert sample_b[s_b:e_b] == "Acme Corp. Inc."
+
+    # (c) Dry-run export + --init-adapter warm-start roundtrip
+    dry_out = tmp_path / "warm_src"
+    assert trainer.main(["--out-dir", str(dry_out), "--dry-run", "--max-steps", "2"]) == 0
+    adapter_file = dry_out / "adapters" / "span_evidence.safetensors"
+    assert adapter_file.is_file()
+    model = trainer._TinyWrappedModel(hidden_size=32)
+    wrap_linears_with_task_lora(model.backbone, target_suffixes=TARGET_LINEAR_SUFFIXES, adapter_names=("evidence",), rank=4, alpha=8.0)
+    head = SpanBilinearHead(hidden_size=32, proj_dim=16, max_span_tokens=16)
+    from safetensors.torch import load_file
+
+    init_sd = load_file(str(adapter_file))
+    matched = sum(
+        1
+        for n, _ in model.named_parameters()
+        if (n[: -len(".evidence")] if n.endswith(".evidence") else n) in init_sd
+    )
+    assert matched > 0
+    assert any(k.startswith("span_head.") for k in init_sd) and isinstance(head, SpanBilinearHead)
