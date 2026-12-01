@@ -65,12 +65,13 @@ Source: `docs/EXTERNAL_BENCHMARK_SCORECARD.md` (`herb-150m v1.1.4` + `router_lor
 
 ### 3. Production & Pre-Merged Serving Latency (`herb-serve` Rust/Candle)
 
-Sources: `docs/HERB_PERF_REPORT.md` & `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`.
+Sources: `docs/HERB_PERF_REPORT.md`, `~/bucket/perf/live_adapters_20261201/live_l4_track2_router_and_span_herb_sha_1f3163d.json` (`n=15`, `no-store`), and `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`.
 
-- **GB10 `short_1q_noul`:** `5.04ms` p50 (`197.1 QPS`), `burst_c16`: `23.68ms` p50 (`593.5 QPS`).
-- **Live L4 (`herb-150m v1.1.4`):** `infer p50 = 3.64ms` (`short_1q_noul`), `parse p50 = 0.01ms`; live `adapter: "router"` `infer = 4.22ms` (`total = 4.76ms`); live pre-merged `span` NER `infer = 6.90ms` (`total = 7.24ms`, `1.58×` faster than unmerged `10.90ms`).
-- **Track 2 Pre-Merged GB10 Router (`adapter: "router"`, `1q`):** `infer p50 = 3.47ms` (`p95 = 3.48ms`), `e2e p50 = 3.79ms`, `off_adapter_max_abs_diff = 0.0`.
-- **Track 2 Pre-Merged GB10 Span (`type: "span"`):** `pii` `infer p50 = 8.54ms` (`present_prob = 0.9816`), `ner` `infer p50 = 9.16ms` (`present_prob = 0.9999`), `hallucination` `infer p50 = 9.02ms` (`present_prob = 0.9641`).
+- **Live L4 (`herb-150m v1.1.4`, `herb-sha-1f3163d`, `n=15`):**
+  - `short_1q_noul`: `infer p50 = 3.64ms`, `parse p50 = 0.01ms`.
+  - **Router (`adapter: "router"`, `router_1q` `61` tok):** **`infer p50 = 3.97ms`** (`p95 = 4.26ms`, `total = 4.19ms` — sub-4ms live!); `router_2q` `4.36ms` p50 vs `base_2q` `4.21ms`.
+  - **Pre-Merged Span (`type: "span"`, `0` violations):** `span_pii` **`6.82ms`** (`p95 = 7.14ms`, `1.51×`), `span_ner` **`6.80ms`** (`p95 = 7.21ms`, `1.58×`), `span_hallucination` **`6.74ms`** (`p95 = 7.11ms`, `1.53×`).
+- **GB10 Pre-Merged (`blossom`):** `router_1q` **`infer p50 = 3.47ms`** (`p95 = 3.48ms`, `off_adapter_max_abs_diff = 0.0`), `short_1q_noul` `5.04ms` (`197.1 QPS`), `burst_c16` `23.68ms` (`593.5 QPS`); `span` `pii = 8.54ms`, `ner = 9.16ms`, `hallucination = 9.02ms`.
 
 ---
 
