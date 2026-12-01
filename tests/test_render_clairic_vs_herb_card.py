@@ -92,7 +92,7 @@ def test_build_comparison_card_clairic_v1_vs_herb():
             "p50_ms": 12.10,
             "p95_ms": 15.80,
         },
-        herb150m_perf_data=_sample_herb150m_perf(),
+        herb150m_perf_data=None,
         clairic_source="clairic_flash_foil_20261201.json",
         herb150m_source="herb150m_span_receipt.json",
         herb_omni_source="herb_omni_demo_receipt.json",
@@ -159,3 +159,60 @@ def test_cli_end_to_end_and_pending_mode(tmp_path: Path):
     payload2 = json.loads(out_json.read_text(encoding="utf-8"))
     assert payload2["rows"][0]["status"] == "ready"
     assert payload2["rows"][0]["output_tokens"] == 301.0
+
+
+def test_apples_to_apples_span_f1_and_live_l4_latency_never_mixes_scores_json(tmp_path: Path):
+    eval_dir = tmp_path / "eval_harness"
+    perf_dir = tmp_path / "perf" / "live_adapters_20261201"
+    span_dir = tmp_path / "research" / "span_lora_v1"
+    di_dir = tmp_path / "decision_index_submissions" / "herb150m_v114"
+    for d in (eval_dir, perf_dir, span_dir, di_dir):
+        d.mkdir(parents=True)
+
+    clairic = _sample_clairic_v1()
+    clairic["span_eval_sealed_v1"]["ner"] = {"exact_text_f1": 1.0, "median_ms": 20666.0, "p95_ms": 20696.1, "mean_output_tokens": 258.1}
+    clairic["span_eval_sealed_v1"]["hallucination"] = {"exact_text_f1": 0.08, "median_ms": 6505.5, "p95_ms": 6718.5, "mean_output_tokens": 85.2}
+    (eval_dir / "clairic_flash_foil_20261201.json").write_text(json.dumps(clairic), encoding="utf-8")
+
+    perf = _sample_herb150m_perf()
+    perf["span"]["span_pii"]["infer_ms"] = {"p50": 6.82, "p95": 7.14}
+    (perf_dir / "live_l4_track2_router_and_span_herb_sha_1f3163d.json").write_text(json.dumps(perf), encoding="utf-8")
+
+    (span_dir / "span_pii_report.json").write_text(
+        json.dumps({"adapter_path": "span_pii.safetensors", "sealed_eval": {"pii": {"exact_f1": 1.0}, "ner": {"exact_f1": 0.6409}}}),
+        encoding="utf-8",
+    )
+    (span_dir / "span_ner_report.json").write_text(
+        json.dumps({"mode": "ner", "sealed_eval": {"mode": "ner", "exact_f1": 0.8667}}),
+        encoding="utf-8",
+    )
+    (span_dir / "span_hallucination_report.json").write_text(
+        json.dumps({"mode": "hallucination", "sealed_eval": {"mode": "hallucination", "exact_f1": 0.7838}}),
+        encoding="utf-8",
+    )
+    (di_dir / "scores.json").write_text(
+        json.dumps({"decision_index": 42.94, "latency_ms": {"median": 46.3, "p95": 134.1}}),
+        encoding="utf-8",
+    )
+
+    out_md = tmp_path / "CARD.md"
+    out_json = tmp_path / "CARD.json"
+    rc = main(["--bucket-dir", str(tmp_path), "--out-md", str(out_md), "--out-json", str(out_json)])
+    assert rc == 0
+
+    card = json.loads(out_json.read_text(encoding="utf-8"))
+    h150 = {r["model_id"]: r for r in card["rows"]}["ericlewis/herb-150m"]
+    assert h150["accuracy"] == pytest.approx(0.8835)
+    assert h150["accuracy_metric"] == "3-Mode Span F1"
+    assert h150["di03_score"] == pytest.approx(42.94)
+    assert h150["p50_ms"] == pytest.approx(6.82)
+    assert h150["p95_ms"] == pytest.approx(7.14)
+    assert card["summary"]["herb150m_span_f1_delta_pp"] == pytest.approx(22.46)
+    assert card["summary"]["herb150m_di03_score"] == pytest.approx(42.94)
+
+    md = out_md.read_text(encoding="utf-8")
+    assert "88.35%" in md
+    assert "42.94" in md
+    assert "7.14" in md
+    assert "134.10" not in md
+    assert "+22.46 pp" in md
