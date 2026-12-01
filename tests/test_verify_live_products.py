@@ -67,6 +67,15 @@ def test_verify_drive_and_herb_sites_pass_on_clean_responses() -> None:
         if url.endswith("/language/omni-studio"):
             return 200, {}, b"<html><h1>Herb Omni Studio</h1></html>"
         if url.endswith("/v1/systemone"):
+            if headers.get("Content-Encoding") == "zstd":
+                assert headers.get("TypeSafe-Danger-Zone-Images") == "true"
+                assert "X-Herb-Model" not in headers
+                assert body is not None and body[:4] == b"\x28\xb5\x2f\xfd"
+                return (
+                    200,
+                    {"x-herb-upstream": "herb-omni", "x-herb-cache": "PASS", "server-timing": "infer;dur=9.1"},
+                    json.dumps({"answers": {"is_green": {"type": "noul", "noul": 0.61}}}).encode(),
+                )
             return (
                 200,
                 {"x-herb-upstream": "herb-150m", "x-herb-upstream-ms": "22"},
@@ -79,7 +88,7 @@ def test_verify_drive_and_herb_sites_pass_on_clean_responses() -> None:
     assert all(r.passed for r in drive_res), [r for r in drive_res if not r.passed]
 
     herb_res = mod.verify_herb_site(http_fn=fake_http)
-    assert len(herb_res) == 5
+    assert len(herb_res) == 6
     assert all(r.passed for r in herb_res), [r for r in herb_res if not r.passed]
 
 

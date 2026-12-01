@@ -133,8 +133,9 @@ _RAW_PRESETS: tuple[dict[str, Any], ...] = (
             "model": "herb-omni",
             "assets": {
                 "scene_photo": {
-                    "mime_type": "image/png",
-                    "data": "<base64-encoded-png-or-jpeg>",
+                    "type": "image",
+                    "format": "png",
+                    "data_base64": "<base64-encoded-png-or-jpeg>",
                 }
             },
             "state": {"camera_frame": "<scene_photo>"},
