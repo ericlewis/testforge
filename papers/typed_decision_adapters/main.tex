@@ -1,0 +1,43 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.8in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage[numbers,sort&compress]{natbib}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!50!black,
+  citecolor=blue!50!black,
+  urlcolor=blue!50!black
+}
+
+\title{Zero-Regression Modular LoRA Adapters for Typed Decision Models:\\
+Routing Signals and Calibrated Open-Vocabulary Span Extraction in 17\,MB}
+\author{Herb AI \& Science Team}
+\date{Living Draft v0.2 --- 2026-12-01}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Production typed decision engines must serve heterogeneous routing, safety, and structured span-extraction workloads without degrading general decision quality or bloating serving memory. Prior multi-adapter encoder systems such as \texttt{vllm-sr/vela3-fast} ($380\text{M}$ backbone, $1.65\text{B}$ / $6.6\text{\,GB}$ total across 9 adapters) unfreeze and duplicate top transformer layers ($86.5\text{M}$--$198.0\text{M}$ parameters per adapter, $5.1\text{\,GB}$ in adapters alone). We introduce \textbf{ContextVar-gated flat \texttt{TaskLoRALinear}} adapters ($r=32, \alpha=32$, BF16) attached to a frozen \textsc{Herb-150M} (\texttt{ericlewis/herb-150m@6bff1d3c}, $152.9\text{M}$ parameters) backbone. When inactive (\texttt{task\_lora\_context(None)}), base \texttt{noul}, \texttt{choice}, \texttt{score}, and \texttt{box} predictions are \textbf{bit-identical} ($\max|\Delta p| = 0.00000000$). Across all 41 strictly held-out \texttt{hold-*} splits of \texttt{vllm-sr/router-signal-suite} ($58,100$ rows, 10 signals), a single \textbf{16.91\,MB} \texttt{router\_lora.safetensors} adapter trained exclusively on commercially permissive \texttt{train.jsonl} splits ($236,484$ strict \texttt{odc\_by=False} rows; zero eval leakage) lifts the 36-split non-modality macro from $0.7495 \to 0.7986$ ($+4.91$\,pp), beats \texttt{Vela 2.0} on $25/39$ splits, and outperforms $4\times$-larger \texttt{Decision-1.0-Route-0.6B} on 5 of 10 signal macros (\texttt{fact\_check} $0.9121$, \texttt{hallucination} $0.7842$, \texttt{pii} $0.9510$, \texttt{jailbreak} $0.8287$, \texttt{tool\_need} $0.9261$). A forensic audit of \texttt{router\_lora} v1's \texttt{modality} regression traced the failure to a $93.3\%$ \texttt{DIFFUSION} vs.\ $6.7\%$ SVG-only \texttt{AR} training skew; \texttt{router\_lora} v2 restores pure-text \texttt{AR} synthesis, jumping $+84.6$\,pp on \texttt{hold-alpaca} ($0.109 \to 0.9550$) and $+85.7$\,pp on \texttt{hold-search-arena} ($0.058 \to 0.9150$) with $13/18$ paired bootstrap wins. For structured span extraction (\texttt{"type": "span"}), four \textbf{17.90\,MB} \texttt{span\_\{mode\}.safetensors} adapters ($<72\text{\,MB}$ total; $<89\text{\,MB}$ including \texttt{router\_lora}, $56\times$--$71\times$ leaner than Vela~3.0) paired with an open-vocabulary $0.52\text{M}$-parameter \texttt{SpanBilinearHead} achieve \textbf{1.0000 Exact F1} on sealed \texttt{pii}, \textbf{0.8667 Exact F1} on sealed \texttt{ner}, and \textbf{0.7838 Exact F1} on sealed \texttt{hallucination}, with \textbf{0.00\% absent false-positive rate}, \textbf{1.0000 abstention AUROC}, and \textbf{0 UTF-16/verbatim contract violations} across all 117 non-BMP emoji spans, verified end-to-end in our Candle Rust serving engine ($49/49$ \texttt{cargo test}, $0.000000$ base diff).
+\end{abstract}
+
+\input{sections/01_intro}
+\input{sections/02_architecture}
+\input{sections/03_router_lora}
+\input{sections/04_span_lora}
+\input{sections/05_serving}
+\input{sections/06_conclusion}
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

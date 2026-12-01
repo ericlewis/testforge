@@ -1,0 +1,9 @@
+\section{Live Candle Rust Serving Integration}
+\label{sec:serving}
+
+To guarantee zero training-serving skew, the entire \texttt{TaskLoRALinear} and \texttt{SpanBilinearHead} stack is implemented natively in our Rust Candle serving engine (\texttt{deploy/herb\_serve\_rs}, commit \texttt{b3fccb1}):
+\begin{itemize}
+    \item \textbf{Single-Endpoint Contract (\texttt{docs/HERB\_SPAN\_API\_CONTRACT.md}):} \texttt{POST /v1/systemone} serves \texttt{"type": "span"} alongside \texttt{noul}, \texttt{choice}, \texttt{score}, and \texttt{box}. Models advertise \texttt{capabilities.span: true} on \texttt{/v1/models} and \texttt{/health}.
+    \item \textbf{Exact Unicode \& UTF-16 Offset Parity:} Rust \texttt{tokenizers::Encoding::get\_offsets()} returns UTF-8 byte offsets; \texttt{api.rs} maps them against the raw unescaped \texttt{target\_text} into Unicode scalar $[s,e)$ indices and emits \texttt{utf16\_start}/\texttt{utf16\_end} whenever non-BMP characters (e.g., emojis) shift UTF-16 code-unit positions.
+    \item \textbf{Full-Bidirectional Conditioning \& Verification:} \texttt{evidence} and \texttt{hallucination} requests execute in full-bidirectional mode with \texttt{[BOS] <context> [SEP] <target\_text> [SEP]} conditioning. The Rust test suite passes \textbf{49/49 \texttt{cargo test}} checks, and live integration across all four span adapters on our DGX Spark node (\texttt{bunny}) confirms $\max|\Delta p| = 0.000000$ on base text requests.
+\end{itemize}

@@ -1,0 +1,4 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have shown that ContextVar-gated flat \texttt{TaskLoRALinear} adapters ($r=32$, BF16, $16.91$--$17.90\text{\,MB}$ each) enable a compact $152.9\text{M}$-parameter typed decision encoder (\textsc{Herb-150M}) to serve both 10-signal routing and 4-mode calibrated open-vocabulary span extraction in $<89\text{\,MB}$ total adapter memory ($56\times$--$71\times$ leaner than \texttt{vllm-sr/vela3-fast}) with bit-identical base-task parity ($\max|\Delta p| = 0.00000000$). Our strict commercial license audit ($236,484$ \texttt{odc\_by=False} rows), \texttt{router\_lora} v2 modality recovery ($+84.6$\,pp / $+85.7$\,pp), sealed span ablations ($1.0000$ \texttt{pii}, $0.8667$ \texttt{ner}, $0.7838$ \texttt{hallucination}), and $49/49$ Candle Rust serving verification establish a reproducible blueprint for zero-regression modular adapters in production decision systems.

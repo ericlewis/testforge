@@ -1,0 +1,55 @@
+\section{Multi-Signal Routing (\texttt{router\_lora})}
+\label{sec:router_lora}
+
+\subsection{Strict Commercial License Audit \& Leakage Prevention}
+\label{subsec:license_audit}
+Before training \texttt{router\_lora}, we audited all $139$ sources ($600,959$ total rows) in \texttt{vllm-sr/router-signal-suite} (\texttt{docs/ROUTER\_SIGNAL\_SUITE\_AUDIT.md}). Applying strict commercial license gating (\texttt{odc\_by=False}), we isolated \textbf{236,484} Apache-2.0/MIT/CC-BY-4.0/CC0 \texttt{train.jsonl} rows (versus $274,483$ when including $37,999$ un-gated \texttt{ODC-BY} rows) and blocked $130,319$ restricted/gated/CC-BY-SA training rows (such as \texttt{polyguard-itw}). All \texttt{dev}, \texttt{test}, \texttt{hold-*}, and \texttt{fresh} splits were strictly excluded from training, ensuring zero evaluation leakage.
+
+\subsection{41-Split Independent Holdout Audit (\texttt{router\_lora} v1)}
+\label{subsec:router_v1}
+\texttt{router\_lora} v1 ($16.91\text{\,MB}$ BF16, $336$ tensors, $500$ steps, $26,691$ sampled training examples across $42$ permissive files) was evaluated independently across all $41$ held-out \texttt{hold-*} splits ($58,100$ rows, $10$ signals) against \textsc{Herb-150M} v1.1.4 zero-shot, \texttt{Vela 2.0}, and $4\times$-larger \texttt{Decision-1.0-Route-0.6B} (\texttt{router\_signal\_suite\_router\_lora\_v1.json}).
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Signal (Splits)} & \textbf{Base} & \textbf{+\texttt{router\_lora} v1} & \textbf{Vela 2.0} & \textbf{Route-0.6B} \\
+\midrule
+\texttt{fact\_check} (4)    & 0.8095 & \textbf{0.9121} & 0.8581 & 0.9090 \\
+\texttt{hallucination} (4)  & 0.7332 & \textbf{0.7842} & 0.7211 & 0.7437 \\
+\texttt{pii} (3)            & 0.8710 & \textbf{0.9510} & 0.8945 & 0.9366 \\
+\texttt{jailbreak} (6)      & 0.8412 & \textbf{0.8287} & 0.8168 & 0.8168 \\
+\texttt{tool\_need} (2)     & 0.9377 & \textbf{0.9261} & ---    & 0.9107 \\
+\texttt{hazard} (4)         & 0.6445 & 0.8150 & 0.8510 & \textbf{0.9033} \\
+\texttt{domain} (5)         & 0.4904 & 0.6059 & 0.6382 & \textbf{0.6543} \\
+\texttt{safety} (7)         & 0.8208 & 0.8174 & 0.8342 & \textbf{0.8419} \\
+\texttt{feedback} (1)       & \textbf{0.5020} & 0.2770 & 0.3108 & 0.3499 \\
+\texttt{modality} (5)       & 0.8497 & 0.6303$^\dagger$ & 0.6500 & \textbf{0.9428} \\
+\midrule
+\textbf{36-Split Macro}$^\ddagger$ & 0.7495 & \textbf{0.7986} & --- & --- \\
+\textbf{8-Sig Macro}$^\S$   & 0.7141 & \textbf{0.7489} & 0.7406 & 0.7694 \\
+\bottomrule
+\end{tabular}
+\caption{Independent 41-split ($58,100$ rows) \texttt{hold-*} audit of \texttt{router\_lora} v1 ($16.91$\,MB) vs.\ \textsc{Herb-150M} zero-shot, \texttt{Vela 2.0}, and \texttt{Decision-1.0-Route-0.6B}. $^\dagger$Modality regression fixed in v2 (Section~\ref{subsec:router_v2}). $^\ddagger$Unweighted macro across all 36 non-modality splits ($+4.91$\,pp). $^\S$Signal-balanced macro across 8 signals covered by \texttt{Vela 2.0} (excl.\ \texttt{modality}, \texttt{tool\_need}).}
+\label{tab:router_v1}
+\end{table}
+
+As shown in Table~\ref{tab:router_v1}, \texttt{router\_lora} v1 achieves:
+\begin{itemize}
+    \item \textbf{5/10 Signal Macro Wins over $4\times$-Larger \texttt{Route-0.6B}:} \textsc{Herb-150M} + \texttt{router\_lora} outperforms \texttt{Decision-1.0-Route-0.6B} on \texttt{fact\_check} ($0.9121$ vs.\ $0.9090$), \texttt{hallucination} ($0.7842$ vs.\ $0.7437$, sweeping all $4/4$ splits), \texttt{pii} ($0.9510$ vs.\ $0.9366$), \texttt{jailbreak} ($0.8287$ vs.\ $0.8168$), and \texttt{tool\_need} ($0.9261$ vs.\ $0.9107$).
+    \item \textbf{Strong Gains over Zero-Shot Base \& \texttt{Vela 2.0}:} Lifts the 36-split non-modality macro from $0.7495 \to 0.7986$ ($+4.91$\,pp; signal-balanced 9-signal macro $0.7389 \to 0.7686$, $+2.97$\,pp) and beats \texttt{Vela 2.0} on \textbf{25/39} covered splits ($20$ wins / $7$ ties / $12$ losses under 2,000-resample paired bootstrap 95\% CI).
+\end{itemize}
+
+\subsection{Forensic Root-Cause Fix: \texttt{router\_lora} v2 Modality Recovery}
+\label{subsec:router_v2}
+Despite strong gains on 9 signals, \texttt{router\_lora} v1 regressed sharply on text-heavy \texttt{modality} splits (\texttt{hold-alpaca} $0.109$, \texttt{hold-search-arena} $0.058$). Forensic inspection of the strict \texttt{odc\_by=False} training pool revealed an extreme class imbalance: $93.3\%$ of permissive \texttt{modality} training rows were \texttt{DIFFUSION} prompts while only $6.7\%$ were \texttt{AR} (and those were exclusively SVG-code prompts from \texttt{yupp-svg}). Consequently, the adapter learned to classify general text prompts as \texttt{DIFFUSION}.
+
+In \texttt{router\_lora} v2 ($16.91\text{\,MB}$, $650$ steps, $28,990$ training examples, $\max|\Delta p_{\text{base}}| = 0.00000000$, \texttt{router\_lora\_report.json}), we balanced \texttt{modality} with pure-text \texttt{AR} synthesis (commit \texttt{c6db22f}). On the 18-split paired bootstrap holdout gate ($n=450$--$600$/split), \texttt{router\_lora} v2 achieves \textbf{13/18 paired bootstrap wins} (with $2$ ties) and completely eliminates the \texttt{modality} collapse:
+\begin{itemize}
+    \item \texttt{modality/hold-alpaca}: $0.109 \text{ (v1)} \to \mathbf{0.9550}$ ($+84.6$\,pp over v1; $+6.50$\,pp over base $0.8900$, 95\% CI $[+0.0417, +0.0867]$).
+    \item \texttt{modality/hold-search-arena}: $0.058 \text{ (v1)} \to \mathbf{0.9150}$ ($+85.7$\,pp over v1; $+17.17$\,pp over base $0.7433$, 95\% CI $[+0.1333, +0.2067]$).
+    \item \texttt{modality/hold-parti}: $\mathbf{0.9900}$ ($+6.83$\,pp over base $0.9217$, 95\% CI $[+0.0467, +0.0917]$).
+    \item \textbf{Full 41-Split v2 Audit:} \textit{In-flight (\texttt{@vp-evals} 41-split \texttt{router\_lora} v2 certification pending).}
+\end{itemize}

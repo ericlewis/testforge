@@ -1,0 +1,55 @@
+\section{Architecture \& Zero-Regression Invariant}
+\label{sec:architecture}
+
+\subsection{ContextVar-Gated \texttt{TaskLoRALinear}}
+\label{subsec:task_lora}
+\textsc{Herb-150M} builds on a 24-layer \texttt{UltraBERT-150M} backbone ($H=768$, intermediate size $I=1024$, $6$ attention heads with $d=128$, alternating sliding-window $128$ and global RoPE attention, \texttt{vocab\_size=49152}) paired with a \texttt{HybridSetAttentionHead}~\citep{herb2026ultrabert}. Every attention and MLP linear projection across all 24 layers ($24 \times 7 = 168$ modules: \texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj}, \texttt{o\_proj}, \texttt{gate\_proj}, \texttt{up\_proj}, \texttt{down\_proj}) is wrapped in \texttt{TaskLoRALinear} (\texttt{src/testforge/modeling/span\_head.py}).
+
+Unlike \texttt{vela3-fast}~\citep{vllmsr2026vela3}, which unfreezes and stores full-weight copies of the top 4--12 transformer layers per adapter ($86.5\text{M}$--$198.0\text{M}$ parameters each, totaling $5.1\text{\,GB}$ across 9 adapters), \texttt{TaskLoRALinear} stores only flat low-rank factors $A \in \mathbb{R}^{r \times d_{\text{in}}}$ and $B \in \mathbb{R}^{d_{\text{out}} \times r}$ ($r=32$, $\alpha=32$, BF16) with zero unfrozen backbone layers and zero vocabulary expansion:
+\begin{equation}
+\label{eq:task_lora}
+y = \begin{cases}
+\mathrm{Linear}(x; W, b), & \text{if } \texttt{active\_adapter} = \texttt{None}, \\
+\mathrm{Linear}(x; W, b) + \frac{\alpha}{r} B_{\text{name}}(A_{\text{name}} x), & \text{otherwise}.
+\end{cases}
+\end{equation}
+Because \texttt{task\_lora\_context(None)} bypasses adapter arithmetic completely, base \texttt{noul}, \texttt{choice}, \texttt{score}, and \texttt{box} evaluations are mathematically guaranteed to be bit-identical ($\max|\Delta p| = 0.00000000$). Each exported adapter occupies $16.91\text{\,MB}$ (\texttt{router\_lora}, $336$ flat tensors) or $17.90\text{\,MB}$ (\texttt{span\_\{mode\}}, $351$ flat tensors including head weights), yielding $<72\text{\,MB}$ for all four span modes and $<89\text{\,MB}$ total including \texttt{router\_lora}---a \textbf{$56\times$--$71\times$ reduction} relative to \texttt{vela3-fast}'s $5.1\text{\,GB}$ adapter bundle (Table~\ref{tab:arch_compare}).
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcc}
+\toprule
+\textbf{Dimension} & \textbf{\texttt{vela3-fast}} & \textbf{\textsc{Herb-150M} + \texttt{TaskLoRA}} \\
+\midrule
+Base Backbone & \texttt{UltraBERT-380M} (1.5\,GB) & \texttt{Herb-150M} (0.6\,GB) \\
+Adapter Design & LoRA + top 4--12 full layers & Pure flat LoRA ($r=32$, BF16) \\
+Per-Adapter Size & $86.5\text{M}$--$198.0\text{M}$ params & $16.91$--$17.90$\,MB \\
+Total Adapters & $5.1$\,GB (9 adapters) & $<89$\,MB (5 adapters; $56\times$--$71\times$ leaner) \\
+Vocab Mutation & $+8$ marker tokens ($49160$) & Zero resize ($49152$) \\
+Base Parity & Separate passes & Bit-identical ($\max|\Delta p|=0.0$) \\
+\bottomrule
+\end{tabular}
+\caption{Architectural comparison between \texttt{vllm-sr/vela3-fast} and ContextVar-gated \texttt{TaskLoRALinear} on \textsc{Herb-150M}.}
+\label{tab:arch_compare}
+\end{table}
+
+\subsection{Open-Vocabulary \texttt{SpanBilinearHead} \& Training Loss}
+\label{subsec:span_head}
+To support \texttt{"type": "span"} inside \texttt{/v1/systemone} without vocabulary modification, target sequences are encoded in a \textbf{full-bidirectional} pass so target tokens attend directly to instructions and inline label descriptions. For \texttt{evidence} and \texttt{hallucination} tasks, inputs are conditioned using the exact template \texttt{[BOS] <context> [SEP] <target\_text> [SEP]}.
+
+Given last-layer target hidden states $H \in \mathbb{R}^{B \times L \times 768}$, \texttt{SpanBilinearHead} ($517{,}700$ parameters $\approx 0.52\text{M}$ at $\texttt{proj\_dim}=192$, $\texttt{max\_span\_tokens}=64$) computes start/end projections $s_i = \mathrm{GELU}(W_s h_i)$ and $e_j = \mathrm{GELU}(W_e h_j)$, biaffine pair logits~\citep{dozat2017biaffine,yu2020ner} with learned width embeddings $w_{j-i}$ over valid spans ($0 \le j - i < 64$):
+\begin{equation}
+\label{eq:biaffine}
+\ell^{\text{pair}}_{i,j} = \frac{s_i^\top U e_j}{\sqrt{d_{\text{proj}}}} + w_{j-i},
+\end{equation}
+and scores each candidate span $(i,j)$ against normalized label prototype embeddings $e_{\text{label},c}$ via cosine similarity scaled by $\tau_{\text{label}} = 10.0$:
+\begin{equation}
+\label{eq:label_proto}
+\ell^{\text{lbl}}_{i,j,c} = \tau_{\text{label}} \cdot \left\langle \widehat{W_{\text{sp}}(s_i + e_j)},\; \widehat{W_{\text{lb}} e_{\text{label},c}} \right\rangle.
+\end{equation}
+An abstention head predicts sequence-level presence probability $p_{\text{present}} = \sigma(\ell_{\text{present}} / T_{\text{span}})$ from $[\bar{h}, \max_{i,j} \ell^{\text{pair}}_{i,j}]$, where $T_{\text{span}}$ (\texttt{cal\_span\_T}) is calibrated via FP64 temperature scaling~\citep{guo2017calibration}.
+
+\paragraph{Positive-Normalized Focal Span Loss \& Span Normalization.}
+Because a sequence of length $L$ contains $\mathcal{O}(L^2)$ candidate pairs but typically only $1$--$5$ gold spans, standard unnormalized focal BCE~\citep{lin2017focal} is drowned out by negative pairs (yielding only $0.2222$ Exact F1 on \texttt{span\_pii} in early ablation). In commit \texttt{5baeeb9}, we normalize the positive focal term by the count of positive pairs and weight the negative focal term separately ($\gamma=2.0$, $\alpha=0.75$, $\texttt{neg\_scale}=20.0$), while retaining all $12$ open-vocabulary labels per batch. Furthermore, upstream PII datasets such as \texttt{nemotron-pii} and \texttt{gretel-finance} frequently split personal names into adjacent tokens (\texttt{"Priya"} + \texttt{" "} + \texttt{"Nair"}). Commit \texttt{3b23bc5} introduces \texttt{merge\_adjacent\_same\_label\_spans} during training normalization to merge same-label spans separated solely by horizontal whitespace. Finally, \texttt{decode\_spans} converts raw UTF-8 byte offsets from Rust/HuggingFace tokenizers into exact Unicode scalar $[s, e)$ offsets and emits optional \texttt{utf16\_start}/\texttt{utf16\_end} indices (\texttt{offset\_unit="char"|"byte"}), guaranteeing exact string-slice parity (\texttt{b3fccb1}).
