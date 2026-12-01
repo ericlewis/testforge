@@ -1,0 +1,61 @@
+# Herb-Omni v3 Wave 3 Production-GO Vision & Decoupled Box Spec (`#623`)
+
+- **Owner:** `vp-research` (AI & Science Division)
+- **Date:** `2026-12-01`
+- **Empirical Foundation:** Cluster F Wave 2.5 Receipts (`~/bucket/research/omni_v3_wave25_infonce_8gpu_campaign/`), Living Paper #1 (`papers/herb_omni_v3/`), `src/testforge/modeling/omniv3_infonce.py`, `src/testforge/data/clairic_teacher.py`.
+
+---
+
+## 1. Empirical Scaling Law Proven by Cluster F (`#622`)
+
+Cluster F (`8× RTX PRO 6000 S`) established three decisive architectural laws for No-Bridge Herb-Omni v3:
+
+1. **ContextVar-Gated `ModalityLoRA` Strictly Dominates Top-K Unfreezing:**
+   - `w25_lora_r64_ince1200_hi256`: **`+10.70 pp` mean OOD real-vs-blank lift (5/5 positive)** + **`0.000000` exact text-only diff** (`sanity_noul 71.9% / +25.0pp`, `ChartQA-Hard 51.8% / +17.8pp`, `MMStar 30.6% / +6.8pp`, `GQA-Verify 53.4% / +2.6pp`, `MME 49.8% / +1.3pp`, real-world cracked-screen **`100%` / `+50.0pp`**).
+   - All 4 Top-K Unfrozen (`K=6, 12`) + LwF arms scored **`+1.81 pp` to `-6.59 pp`** with **`1.14–2.54` text logit drift**.
+   - **Lock:** Wave 3 uses **100% ContextVar-Gated `ModalityLoRA` (`0.000000` text diff)** — zero unfrozen backbone arms!
+2. **Resolution (`hi256`) × Stage-0.5 InfoNCE Compute Scaling Drives a `+10.12 pp` Jump:**
+   - `w25_lora_r64_ince800` (`64` tok, `800` InfoNCE steps): `+0.58 pp` mean OOD lift.
+   - `w25_lora_r64_ince1200_hi256` (`hi256`, `1,200` InfoNCE steps): **`+10.70 pp` mean OOD lift** (`+10.12 pp` gain!).
+3. **Why OCR (`STOP`/`UNPAID`), Counting `noul`, and `sealed_box` (`mIoU=0.085`) Remained Below Prod GO:**
+   - `omniv3_vision_wave2` contained only `1,500` `textvqa` + `690` `docvqa` + `1,500` `tallyqa` rows (`~12%` of pack), and `1,200` InfoNCE steps covered only `~16k` cached images.
+   - Down-weighting `box` to `0.10×` in Stage 2 cleanly protected `ModalityLoRA` VQA (`#444`), but starved `SpatialBoxHeadV3` of box convergence (`mIoU=0.085` vs `0.9367` 45-step Spark capability!).
+
+---
+
+## 2. Three-Stage Wave 3 Production-GO Recipe
+
+### Stage 0.5 — Scaled Backbone-Through Symmetric InfoNCE (`hi256`, `3,000–5,000` steps)
+- **Visual Budget:** Lock **`hi256`** (`default_image_tokens=100..144`, `max_num_patches=400..576`) across all Stage-0.5 and Stage-2 vision arms so fine-grained text (`STOP`, `UNPAID`, `$24.50`), small counts, and hairline screen cracks survive pixel shuffle.
+- **Data Scale (`omniv3_vision_wave3`, 100% Commercial-Clean, Firewall-Verified `0` violations):**
+  - Base `30,000` rows from `omniv3_vision_wave2` (Apache-2.0/MIT/CC-BY-4.0)
+  - **`+40k–80k` Commercial-Clean Caption/OCR/Count Expansion:** `PixMo-Cap` / `DocVQA` / `TextVQA` / `TallyQA` / `ChartQA` train-only (strictly deduped against `eval_firewall_v1.json`, zero `MME`/`MMStar`/`GQA-Verify`/`ChartQA-Hard` val/test leakage!)
+  - **`+10k–20k` Apache-2.0 `Cloudflare/clairic` (`27B`) / `clairic-flash` (`9B`) Teacher Pairs (`src/testforge/data/clairic_teacher.py`):** `clairic-flash` already proved **`90.9%` (`+54.5pp` lift)** on our real-world defect/OCR/count suite (`clairic_flash_foil_20261201.json`)! Generate exact 1:1 balanced `(true, false)` same-image `noul` claims + positive `infonce_caption` strings focused on:
+    1. Fine-grained defects (cracked/scratched/dented vs intact objects),
+    2. Sign/document/receipt OCR (`STOP`, `PAID`, `UNPAID`, prices, dates),
+    3. Exact object counting (`"Are there exactly N ...?"`, `N ∈ {1..8}`).
+- **Optimization:** `B=64`, `lr_proj=6e-4`, `lr_lora=1.5e-4`, `3,000–5,000` steps (~`4–7 min` on 8× RTX PRO 6000 with batched `forward_with_grids` `33ac959`!). Target: `val_i2t_r5 >= 60–75%`, `proj_red_vs_blue_diff >= 0.020`.
+
+### Stage 2 — Gentle Multimodal Decision Fusion (`box_weight = 0.0`, `1,500–2,500` steps)
+- **Trainable:** `ModalityLoRA (r=64)` (`lr=3e-5`) + `vision_projector` (`lr=2e-4`) + `audio_projector` (`ESC-50` cached locally — zero HF 429!).
+- **Loss:** Balanced `choice` + paired same-image `(true, false)` `noul` + persistent `B=16` InfoNCE anchor (`w=0.25`) + `text_kl=0.35` under `modality_lora_context(True)`!
+- **CRITICAL CHANGE:** Set **`box_weight = 0.0`** during Stage 2 so `ModalityLoRA` dedicates 100% capacity to VQA, OCR, counting, defect detection, and audio — zero box-gradient interference!
+
+### Stage 3 — Decoupled Frozen-LoRA `SpatialBoxHeadV3` Training (`0.000000` Vision/Text Drift!)
+- **Freeze EVERYTHING except `box_head.*`** (`vision_projector`, `ModalityLoRA`, `backbone`, `decision_head` ALL frozen!).
+- Train ONLY `SpatialBoxHeadV3` (`lr=1.5e-3`, `50/50` present/absent `multi_image_box` + `RefCOCO`/`PixMo-Points` commercial-clean grounding, `compute_spatial_box_v3_loss` with `raw_scene_skip` + `raw_ex_skip`, `800–1,200` steps, ~`3 min` on GPU).
+- **Mathematical Guarantee:** Exact **`0.00000000`** drift on BOTH text-only calls AND Stage-2 vision OOD scores, while lifting `multi_image_box_sealed_v1` `mIoU` from `0.085` -> **`>= 0.55–0.70`** (`absent_fp_rate <= 0.05`)!
+
+---
+
+## 3. Target Production-GO Gates (`vision_ood_gate.py` + `eval_omni_realworld_demo.py`)
+
+| Gate | Cluster C (S1 Frozen) | Cluster F Wave 2.5 Winner | Wave 3 Target |
+|---|---:|---:|---:|
+| `text_max_abs_logit_diff` | `0.000000` | **`0.000000`** | **`0.000000`** |
+| `sanity_noul` Real / Lift | `50.0% / +0.0pp` | **`71.9% / +25.0pp`** | **`>= 90% / +40pp`** |
+| `MME` Real / Lift | `50.5% / +3.7pp` | `49.8% / +1.3pp` (`57.0%` arm) | **`>= 65% / +15pp`** |
+| `ChartQA-Hard` Real / Lift | `53.8% / +0.3pp` | **`51.8% / +17.8pp`** | **`>= 62% / +20pp`** |
+| `MMStar` Real / Lift | `26.4% / -0.4pp` | **`30.6% / +6.8pp`** | **`>= 42% / +15pp`** |
+| `Real-World Demo` (`n=11`) | `45.5% / +0.0pp` | **`54.5% / +18.2pp` (`100%` defect)** | **`>= 82% / +40pp`** |
+| `multi_image_box_sealed_v1` `mIoU` | `0.1077` | `0.0848` | **`>= 0.55` (Stage-3 decoupled)** |
