@@ -22,6 +22,13 @@ def test_noul_true_is_index_0_matching_modeling_herb_and_render_rs() -> None:
     assert _resolve_gold_index("noul", {"label": "false"}, perm_keys, None) == 1
     assert _resolve_gold_index("noul", 1, perm_keys, None) == 0
     assert _resolve_gold_index("noul", 0, perm_keys, None) == 1
+    assert _resolve_gold_index("noul", {"noul": 1.0}, perm_keys, None) == 0
+    assert _resolve_gold_index("noul", {"noul": 0.0}, perm_keys, None) == 1
+    assert _resolve_gold_index("noul", {"noul": 0.85}, perm_keys, None) == 0
+    assert _resolve_gold_index("noul", {"noul": 0.15}, perm_keys, None) == 1
+    assert _resolve_gold_index("noul", {"choice": "false"}, perm_keys, None) == 1
+    assert _resolve_gold_index("noul", 0.8, perm_keys, None) == 0
+    assert _resolve_gold_index("noul", 0.2, perm_keys, None) == 1
     assert _resolve_gold_index("noul", "yes", [], None) == 0
     assert _resolve_gold_index("noul", "no", [], None) == 1
 

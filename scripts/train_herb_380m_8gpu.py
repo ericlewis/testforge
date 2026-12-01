@@ -526,6 +526,10 @@ def _resolve_gold_index(
             gold = gold["value"]
         elif "score" in gold and gold["score"] is not None:
             gold = gold["score"]
+        elif "choice" in gold and gold["choice"] is not None:
+            gold = gold["choice"]
+        elif "noul" in gold and gold["noul"] is not None:
+            gold = float(gold["noul"]) >= 0.5
         elif isinstance(gold.get("probabilities"), Mapping) and gold["probabilities"]:
             gold = max(gold["probabilities"].items(), key=lambda kv: float(kv[1]))[0]
 
@@ -533,8 +537,10 @@ def _resolve_gold_index(
         is_true: bool | None = None
         if isinstance(gold, bool):
             is_true = gold
-        elif isinstance(gold, (int, float)):
-            is_true = int(gold) != 0
+        elif isinstance(gold, int):
+            is_true = gold != 0
+        elif isinstance(gold, float):
+            is_true = gold >= 0.5
         else:
             s = str(gold).strip().lower()
             if s in ("true", "yes", "1", "present", "supported", "valid"):
