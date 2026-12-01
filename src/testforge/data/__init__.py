@@ -10,6 +10,17 @@ from testforge.data.governance import (
     PolicyRule,
     RuleConflictItem,
 )
+from testforge.data.master_pack import (
+    CANONICAL_FIELDS,
+    DEFAULT_MANIFEST_PATH,
+    MASTER_SCHEMA_VERSION,
+    PILLARS,
+    PROTECTED_REPLAY_FLOORS,
+    adapt_row_to_canonical,
+    filter_shards,
+    load_master_manifest,
+    validate_master_manifest,
+)
 from testforge.data.sampling import (
     DEFAULT_TASK_CAPS,
     estimate_row_tokens,
@@ -30,4 +41,13 @@ __all__ = [
     "OptionBank",
     "Gate2ACollatorConfig",
     "Gate2AAugmentingCollator",
+    "CANONICAL_FIELDS",
+    "DEFAULT_MANIFEST_PATH",
+    "MASTER_SCHEMA_VERSION",
+    "PILLARS",
+    "PROTECTED_REPLAY_FLOORS",
+    "load_master_manifest",
+    "filter_shards",
+    "adapt_row_to_canonical",
+    "validate_master_manifest",
 ]
