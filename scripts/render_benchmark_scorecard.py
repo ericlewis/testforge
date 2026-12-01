@@ -87,8 +87,25 @@ def render_scorecard(bucket_dir: Path) -> str:
     mm_cal_path = bucket_dir / "calibration" / "mm_v21_evals_crosscheck_20261201" / "mm_v211_ood_crossgrade.json"
     v115_pilot_path = bucket_dir / "research" / "v115_pilot_20261201" / "merge_c_dsbm6_w75_cal_receipt.json"
     clairic_path = bucket_dir / "eval_harness" / "clairic_flash_foil_20261201.json"
-    herb150m_perf_path = bucket_dir / "perf" / "track2_router_lora_20261201" / "blossom_router_and_span_premerged_receipt.json"
-    herb_omni_demo_path = bucket_dir / "eval_harness" / "live_realworld_demo_pre_wave25.json"
+    w5_perf_path = bucket_dir / "perf" / "live_adapters_20261201" / "live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json"
+    herb150m_perf_path = w5_perf_path if w5_perf_path.is_file() else (
+        bucket_dir / "perf" / "track2_router_lora_20261201" / "blossom_router_and_span_premerged_receipt.json"
+    )
+    w25_omni_demo_path = (
+        bucket_dir
+        / "research"
+        / "omni_v3_wave25_infonce_8gpu_campaign"
+        / "w25_lora_r64_ince1200_hi256"
+        / "realworld_demo_card.json"
+    )
+    herb_omni_demo_path = w25_omni_demo_path if w25_omni_demo_path.is_file() else (
+        bucket_dir / "eval_harness" / "live_realworld_demo_pre_wave25.json"
+    )
+    span_dir = bucket_dir / "research" / "span_lora_v1"
+    span_reports = [
+        d for m in ("pii", "ner", "hallucination")
+        if (d := _load_json(span_dir / f"span_{m}_report.json")) is not None
+    ]
 
     vela = _load_json(vela_path)
     pilot2 = _load_json(pilot2_path)
@@ -319,14 +336,26 @@ def render_scorecard(bucket_dir: Path) -> str:
 
     lines.extend(["", "## 8. `Cloudflare/clairic-flash` (9B) vs Herb System One", ""])
     if clairic is not None:
+        h150_src = (
+            f"span_lora_v1 (pii/ner/hallucination) + {herb150m_perf_path.name}"
+            if span_reports and herb150m_perf is not None
+            else "herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json"
+        )
+        homni_src = (
+            "w25_lora_r64_ince1200_hi256/realworld_demo_card.json"
+            if herb_omni_demo_path == w25_omni_demo_path
+            else "live_realworld_demo_pre_wave25.json"
+        )
         card = build_comparison_card(
             clairic_data=clairic,
-            herb150m_data=di_v114,
+            herb150m_data=None if span_reports else di_v114,
             herb_omni_data=herb_omni_demo,
             herb150m_perf_data=herb150m_perf,
+            herb150m_span_data=span_reports or None,
+            herb150m_di03_data=di_v114,
             clairic_source="clairic_flash_foil_20261201.json",
-            herb150m_source="herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json",
-            herb_omni_source="live_realworld_demo_pre_wave25.json",
+            herb150m_source=h150_src,
+            herb_omni_source=homni_src,
         )
         # Skip the top-level H1 from render_clairic_markdown since Section 8 provides the heading.
         card_lines = [ln for ln in render_clairic_markdown(card).splitlines() if not ln.startswith("# ")]

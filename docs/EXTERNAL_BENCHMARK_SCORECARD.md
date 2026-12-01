@@ -140,7 +140,7 @@
 | Model | Paradigm | Params | 3-Mode Span F1 | DI 0.3 | p50 (ms) | p95 (ms) | Output Tokens | Cost / 1M Reqs | Source |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `Cloudflare/clairic-flash` (9B `xgrammar`) | Autoregressive (`xgrammar`) | `9B` (`1.0x`) | 65.89% | — | 16796.62 | 17235.03 | `214.8` | $3732.58 | `clairic_flash_foil_20261201.json` |
-| **`Herb-150M`** (System One) | System One (0-tok) | `150M` (`60x smaller`) | — | 42.94 | 8.54 | 9.28 | `0` | $1.90 | `herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json` |
-| **`Herb-Omni`** (System One) | System One (0-tok) | `340M` (`26.5x smaller`) | 36.36% (Vision) | — | — | — | `0` | — | `live_realworld_demo_pre_wave25.json` |
+| **`Herb-150M`** (System One) | System One (0-tok) | `150M` (`60x smaller`) | 88.35% | 42.94 | 3.92 | 4.42 | `0` | $0.87 | `span_lora_v1 (pii/ner/hallucination) + live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` |
+| **`Herb-Omni`** (System One) | System One (0-tok) | `340M` (`26.5x smaller`) | 54.55% (Vision) | — | — | — | `0` | — | `w25_lora_r64_ince1200_hi256/realworld_demo_card.json` |
 
-> **Params:** `60x smaller` · **Official DI 0.3:** `42.94` · **p50 Speedup:** `1966.8x` · **Cost Reduction:** `1966.8x` · **Herb `output_tokens`:** `0` (vs autoregressive `N`)
+> **Params:** `60x smaller` · **3-Mode Span F1 Δ:** `+22.46 pp` · **Official DI 0.3:** `42.94` · **p50 Speedup:** `4284.9x` · **Cost Reduction:** `4284.9x` · **Herb `output_tokens`:** `0` (vs autoregressive `N`)
