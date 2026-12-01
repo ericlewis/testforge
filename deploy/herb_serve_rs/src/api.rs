@@ -4195,6 +4195,16 @@ mod tests {
     }
 
     fn write_synthetic_router_adapter(adapters_dir: &std::path::Path) {
+        write_synthetic_named_adapter(adapters_dir, "router_lora.safetensors", ".lora_A", ".lora_B", 0.15);
+    }
+
+    fn write_synthetic_named_adapter(
+        adapters_dir: &std::path::Path,
+        filename: &str,
+        suffix_a: &str,
+        suffix_b: &str,
+        val: f32,
+    ) {
         std::fs::create_dir_all(adapters_dir).unwrap();
         let hidden = 32usize;
         let inter = 48usize;
@@ -4214,22 +4224,21 @@ mod tests {
                 "self_attn.v_proj",
                 "self_attn.o_proj",
             ] {
-                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_A"), vec![rank, hidden], 0.15);
-                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_B"), vec![hidden, rank], 0.15);
+                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}{suffix_a}"), vec![rank, hidden], val);
+                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}{suffix_b}"), vec![hidden, rank], val);
             }
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_A"), vec![rank, hidden], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_B"), vec![inter, rank], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_A"), vec![rank, hidden], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_B"), vec![inter, rank], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_A"), vec![rank, inter], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_B"), vec![hidden, rank], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj{suffix_a}"), vec![rank, hidden], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj{suffix_b}"), vec![inter, rank], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj{suffix_a}"), vec![rank, hidden], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj{suffix_b}"), vec![inter, rank], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj{suffix_a}"), vec![rank, inter], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj{suffix_b}"), vec![hidden, rank], val);
         }
-
         let views: HashMap<&str, TensorView<'_>> = bufs
             .iter()
             .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
             .collect();
-        safetensors::serialize_to_file(&views, None, &adapters_dir.join("router_lora.safetensors")).unwrap();
+        safetensors::serialize_to_file(&views, None, &adapters_dir.join(filename)).unwrap();
     }
 
     #[tokio::test]
@@ -4705,5 +4714,179 @@ mod tests {
         assert_eq!(res_on.0, StatusCode::OK);
         assert_eq!(res_off.1["answers"]["q_noul"]["noul"].as_f64().unwrap(), p_noul_off);
         assert_eq!(res_on.1["answers"]["q_noul"]["noul"].as_f64().unwrap(), p_noul_on);
+    }
+
+    #[tokio::test]
+    async fn test_guardrail_tool_and_audio_decision_adapter_isolation_and_zero_base_diff() {
+        let (_dir_base, state_base) = make_test_state(vec![]);
+        assert!(!state_base.engine.capabilities.guardrail_tool);
+        let app_base = build_router(state_base);
+
+        let base_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok1 tok2 tok3",
+            "questions": {
+                "q_noul": { "type": "noul", "instructions": "tok4" }
+            }
+        });
+        let (st_base, body_base) = call_json(
+            &app_base,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(base_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_base, StatusCode::OK);
+
+        // Load both router_lora + guardrail_tool_lora into <model_dir>/adapters/
+        let dir = make_synthetic_model_dir();
+        write_synthetic_named_adapter(&dir.path().join("adapters"), "router_lora.safetensors", ".lora_A", ".lora_B", 0.15);
+        write_synthetic_named_adapter(&dir.path().join("adapters"), "guardrail_tool_lora.safetensors", ".lora_A", ".lora_B", 0.22);
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(engine.capabilities.router);
+        assert!(engine.capabilities.guardrail_tool);
+        assert!(engine.text_adapters.contains("guardrail_tool"));
+        assert!(!engine.audio_lora_loaded);
+
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 0,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 2048,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: None,
+            on_overflow: OverflowPolicy::Error,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        let (st_h, health) = call_json(&app, Request::builder().uri("/health").body(Body::empty()).unwrap()).await;
+        assert_eq!(st_h, StatusCode::OK);
+        assert_eq!(health["capabilities"]["guardrail_tool"], true);
+
+        // Off-adapter (None) must have exact 0.000000 diff vs base
+        let (st_off, body_off) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(base_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_off, StatusCode::OK);
+        assert_eq!(
+            body_off["answers"]["q_noul"]["noul"].as_f64().unwrap(),
+            body_base["answers"]["q_noul"]["noul"].as_f64().unwrap()
+        );
+
+        // adapter: "guardrail_tool" must shift output and differ from adapter: "router"
+        let mut g_req = base_req.clone();
+        g_req["adapter"] = serde_json::json!("guardrail_tool");
+        let mut r_req = base_req.clone();
+        r_req["adapter"] = serde_json::json!("router");
+        let (res_g, res_r) = tokio::join!(
+            call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(g_req.to_string()))
+                    .unwrap(),
+            ),
+            call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r_req.to_string()))
+                    .unwrap(),
+            )
+        );
+        assert_eq!(res_g.0, StatusCode::OK);
+        assert_eq!(res_r.0, StatusCode::OK);
+        let p_g = res_g.1["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        let p_r = res_r.1["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        let p_off = body_off["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        assert!((p_g - p_off).abs() > 1e-6);
+        assert!((p_g - p_r).abs() > 1e-6);
+
+        // Verify audio_decision_lora.safetensors (.audio_lora_A/.audio_lora_B normalization + 0.0 text/vision drift)
+        write_synthetic_named_adapter(
+            &dir.path().join("adapters"),
+            "audio_decision_lora.safetensors",
+            ".audio_lora_A",
+            ".audio_lora_B",
+            0.18,
+        );
+        let raw_audio = candle_core::safetensors::load(
+            dir.path().join("adapters").join("audio_decision_lora.safetensors"),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let norm_audio: HashMap<String, candle_core::Tensor> = raw_audio
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.replace(".audio_lora_A", ".lora_A")
+                        .replace(".audio_lora_B", ".lora_B"),
+                    v,
+                )
+            })
+            .collect();
+        let audio_w = crate::model::span_head::SpanAdapterWeights::from_tensors(
+            "audio_decision",
+            norm_audio,
+            &crate::model::span_head::SpanHeadConfig::default(),
+            None,
+            &Device::Cpu,
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(audio_w.lora_layers.len(), 28);
+        let pair = audio_w.lora_layers.get("backbone.layers.0.self_attn.q_proj").unwrap().clone();
+        let base_w = candle_core::Tensor::randn(0.0f32, 0.1, (32, 32), &Device::Cpu).unwrap();
+        let mut tll = crate::model::span_head::TaskLoRALinear::new(candle_nn::Linear::new(base_w.clone(), None));
+        tll.insert_adapter("audio_decision", pair);
+        let x = candle_core::Tensor::randn(0.0f32, 1.0, (3, 32), &Device::Cpu).unwrap();
+        let y_base = tll.forward(&x, None).unwrap();
+        let y_aud = tll.forward(&x, Some("audio_decision")).unwrap();
+        let base_expected = x.matmul(&base_w.t().unwrap()).unwrap();
+        let diff_none = (&y_base - &base_expected).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff_aud = (&y_aud - &y_base).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert_eq!(diff_none, 0.0);
+        assert!(diff_aud > 1e-4);
     }
 }

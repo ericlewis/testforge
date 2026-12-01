@@ -223,17 +223,17 @@ Wired `CudaGraphBucketCache` + native `cuBLASLt` FP8 Tensor Cores + `7` portable
 | **`ericlewis/herb-150m`** (`T=65..79`, bucket `80`) | `4.95 ms` | `3.24 ms` | **`1.96 / 1.99 / 1.95 ms`** (**`2.53×`** vs pre-W7) | `< 2.0 ms` | **`0.010658`** (`0` NaNs, `0` out tok) | **`PASS`** |
 | **`Herb-380M`** (`soup_ch_380m_noul_repaired`, bucket `80`) | `5.40 ms` | `5.32 ms` | **`3.30 / 3.32 / 3.29 ms`** (**`1.64×`** vs pre-W7) | `< 3.5 ms` | **`0.021039`** (`0` NaNs, `0` out tok) | **`PASS`** |
 
-### 10.2 Live AWS NVIDIA L4 (`sm_89`) Wave 7 Staging Certification (`wave7_l4_live_20261201.json`)
+### 10.2 Live AWS NVIDIA L4 (`sm_89`) Wave 7 Staging Certification (`wave7_l4_live_20261201.json`, `wave7_l4_live_f28e9f0_20261201.json`)
 
-Staged `ghcr.io/ericlewis/herb-serve:rust-sha-9ce0b6b` (`ericlewis/herb-150m@2a4b4ee`, `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=true`, `HERB_WARMUP=true`) on live AWS `us-east-1` `nvidia-l4 x1` (`sm_89`, `n=25` measured calls/case after `30`-call warmup, `$0.02` staging spend, torn down immediately to `HTTP 404`):
+Staged `ghcr.io/ericlewis/herb-serve:rust-sha-9ce0b6b` (`22/24` FP8) and `rust-sha-f28e9f0` (`FAST_ACCUM=0` + `cc_major < 10` `20/24` FP8) on live AWS `us-east-1` `nvidia-l4 x1` (`sm_89`, `ericlewis/herb-150m@2a4b4ee`, `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=true`, `HERB_WARMUP=true`, `n=25` measured calls/case after `30`-call warmup, `$0.02`/run staging spend, torn down immediately to `HTTP 404`):
 
-| Live AWS L4 (`sm_89`) Case (`n=25`) | Live Prod Eager BF16 | **Wave 7 Live L4 `infer p50 / p95 / min`** | Speedup | Max Abs Diff vs Prod BF16 | Notes |
+| Live AWS L4 (`sm_89`) Case (`n=25`) | Live Prod Eager BF16 | `9ce0b6b` (`22/24` FP8) `p50` / Diff | **`f28e9f0` (`20/24` FP8, `FAST_ACCUM=0`) `p50 / p95`** | **`f28e9f0` Max Abs Diff vs Prod BF16** | Notes |
 |---|---:|---:|---:|---:|---|
-| **`noul_1q`** (`T=76`, bucket `80`) | `3.97 ms` | **`1.87 / 1.88 / 1.86 ms`** | **`2.12×`** | **`0.000248`** | `0` NaNs, `0` out tok |
-| **`choice_1q`** (`T=65`, bucket `80`) | `3.93 ms` | **`1.86 / 1.89 / 1.86 ms`** | **`2.11×`** | **`0.013033`** | `0` NaNs, `0` out tok |
-| **`score_1q`** (`T=79`, bucket `80`) | `3.94 ms` | **`1.87 / 1.89 / 1.87 ms`** | **`2.11×`** | `0.041925`* | *Ada `sm_89` 14-bit FP8 MMA accum (vs `0.0107` on Blackwell `sm_121`); hardened via `FAST_ACCUM=0` + `sm_89` 2-layer boundary BF16 guard |
-| **`router_1q`** (`T=81`, bucket `96`, BF16 Graph) | `3.90 ms` | **`2.50 / 2.51 / 2.49 ms`** | **`1.56×`** | **`0.000881`** | Pre-merged LoRA runs zero-drift BF16 CUDA Graph |
-| **`span_evidence`** (`T=46`) | `4.98 ms` | **`3.12 / 3.37 / 2.91 ms`** | **`1.60×`** | **`0.001500`** | Exact verbatim span `[20:58]` (`p=0.9985`) |
-| **`span_pii`** (`T=16`) | `4.62 ms` | **`3.00 / 3.36 / 2.76 ms`** | **`1.54×`** | **`0.000000`** | Exact verbatim PII span (`p=0.9801`) |
+| **`noul_1q`** (`T=76`, bucket `80`) | `3.97–4.35 ms` | `1.87 ms` / `0.000248` | **`1.93 / 1.94 ms`** (**`2.25×`**) | **`0.000235`** | PASS (`0` NaNs, `0` out tok) |
+| **`choice_1q`** (`T=65`, bucket `80`) | `3.84–3.93 ms` | `1.86 ms` / `0.013033` | **`1.94 / 1.95 ms`** (**`1.98×`**) | **`0.002652`** | PASS (**`5×` tighter** vs `9ce0b6b`) |
+| **`score_1q`** (`T=79`, bucket `80`) | `3.94–4.19 ms` | `1.87 ms` / `0.041925` | **`1.93 / 1.94 ms`** (**`2.17×`**) | **`0.070502`** (**FAIL `<= 0.03`**) | High-entropy 4-class posterior (`conf~0.15`) remains sensitive to Ada `sm_89` 14-bit FP8 MMA accum + per-tensor FFN scaling |
+| **`router_1q`** (`T=81`, bucket `96`, BF16 Graph) | `3.90 ms` | `2.50 ms` / `0.000881` | **`2.50 / 2.51 ms`** (**`1.56×`**) | **`0.000881`** | Pre-merged LoRA runs zero-drift BF16 CUDA Graph |
+| **`span_evidence`** (`T=46`) | `4.98 ms` | `3.12 ms` / `0.001500` | **`3.00 ms`** (**`1.66×`**) | **`0.001500`** | Exact verbatim span `[20:58]` |
+| **`span_pii`** (`T=16`) | `4.62 ms` | `3.00 ms` / `0.000000` | **`2.79 ms`** (**`1.66×`**) | **`0.000000`** | Exact verbatim PII span |
 
-- **Ada `sm_89` vs Blackwell `sm_121` FP8 Precision Finding:** On identical weights and inputs, `score_1q` differed by only `0.0107` on Blackwell `sm_121` (full 23-bit IEEE FP32 FP8 MMA accumulators) vs `0.0419` on Ada `sm_89` (14-bit internal FP8 MMA accumulators before periodic promotion). We explicitly set `CUBLASLT_MATMUL_DESC_FAST_ACCUM = 0i8` in `quant.rs` and keep 2 boundary layers at each end (`0,1` and `22,23`) in BF16 when `cc_major < 10` (`sm_89`/`sm_90`) so Ada L4 matches Blackwell's sub-`0.03` parity at `< 2.0 ms`, while `HERB_CUDA_GRAPH=true` BF16-only already delivers `~2.35–2.50 ms` (`1.6×`) with exact `0.0` drift.
+- **Honest Production Policy (`Ada sm_89` vs `Blackwell sm_121`):** While Blackwell `sm_121` (full 23-bit IEEE FP32 FP8 MMA accumulators) passes every Wave 7 latency and parity gate (`1.96 ms` `diff = 0.0107` on `150M`; `3.30 ms` `diff = 0.0210` on `380M`), Ada `sm_89` (14-bit internal FP8 MMA accumulators before periodic promotion) tightened `choice_1q` `5×` (`0.0130 -> 0.0027`) under `FAST_ACCUM=0` + `20/24` FP8 but **failed `score_1q <= 0.03`** (`0.0419 -> 0.0705`). We therefore **defer `HERB_NATIVE_FP8_GEMM=true` on Ada `sm_89` L4 production** (keeping it certified for Blackwell `sm_121` and opt-in for future per-row / `down_proj`-BF16 Ada work) and promote `rust-sha-f28e9f0` to live `herb-150m-rs` with **`HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `HERB_WARMUP=true`** — delivering **`~2.35–2.50 ms` (`~1.6×`)** live L4 inference (`2.79–3.00 ms` `span`) with **exact `0.000000` BF16 parity** across all 5 primitives.

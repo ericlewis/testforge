@@ -61,12 +61,23 @@ class OpenApiSystemOneTests(unittest.TestCase):
         api_rs = API_RS_PATH.read_text(encoding="utf-8")
         config_rs = CONFIG_RS_PATH.read_text(encoding="utf-8")
 
-        # 1. Capabilities in OpenAPI match ModelCapabilities in config.rs
+        # 1. Capabilities & health flags in OpenAPI match ModelCapabilities (config.rs) and health() (api.rs)
         caps_props = set(self.spec["components"]["schemas"]["ModelCapabilities"]["properties"].keys())
-        self.assertEqual(caps_props, {"vision", "audio", "box", "span", "router"})
+        self.assertEqual(caps_props, {"vision", "audio", "box", "span", "router", "guardrail_tool"})
         self.assertIn("pub struct ModelCapabilities", config_rs)
-        for field in ("pub vision: bool", "pub audio: bool", "pub box_head: bool", "pub span: bool", "pub router: bool"):
+        for field in (
+            "pub vision: bool",
+            "pub audio: bool",
+            "pub box_head: bool",
+            "pub span: bool",
+            "pub router: bool",
+            "pub guardrail_tool: bool",
+        ):
             self.assertIn(field, config_rs)
+        health_props = set(self.spec["components"]["schemas"]["HealthResponse"]["properties"].keys())
+        self.assertTrue({"cuda_graph", "native_fp8"}.issubset(health_props))
+        self.assertIn('"cuda_graph":', api_rs)
+        self.assertIn('"native_fp8":', api_rs)
 
         # 2. Usage strictly contains input_tokens only (no output_tokens in api.rs or OpenAPI)
         usage_schema = self.spec["components"]["schemas"]["Usage"]

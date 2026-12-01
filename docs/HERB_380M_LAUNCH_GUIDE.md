@@ -88,8 +88,8 @@ Locked preset defaults (`deploy/hf_endpoint/deploy.py`):
 - `repo`: `ericlewis/herb-380m` · `name`: `herb-380m-rs` · `namespace`: `ericlewis`
 - `vendor`: `aws` · `region`: `us-east-1` · `instance_type`: `nvidia-l4` · `instance_size`: `x1`
 - `min_replica`: `1` · `max_replica`: `5` · `endpoint_type`: `public`
-- `runtime`: `rust` · `image_url`: `ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598` · `port`: `8000` · `health_route`: `/health`
-- `env`: `HERB_WARMUP=1`
+- `runtime`: `rust` · `image_url`: `ghcr.io/ericlewis/herb-serve:rust-sha-9ce0b6b` · `port`: `8000` · `health_route`: `/health`
+- `env`: `HERB_WARMUP=true` *(Clap requires boolean `true`/`false`, not `1`)*
 
 Always run **`--dry-run`** first and inspect the redacted JSON plan before deploying:
 
