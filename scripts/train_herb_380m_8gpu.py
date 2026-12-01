@@ -430,16 +430,24 @@ def _resolve_gold_index(
             gold = max(gold["probabilities"].items(), key=lambda kv: float(kv[1]))[0]
 
     if kind == "noul":
+        is_true: bool | None = None
         if isinstance(gold, bool):
-            return 1 if gold else 0
-        if isinstance(gold, (int, float)):
-            return 1 if int(gold) != 0 else 0
-        s = str(gold).strip().lower()
-        if s in ("true", "yes", "1", "present", "supported", "valid"):
-            return 1
-        if s in ("false", "no", "0", "absent", "unsupported", "invalid"):
-            return 0
-        return None
+            is_true = gold
+        elif isinstance(gold, (int, float)):
+            is_true = int(gold) != 0
+        else:
+            s = str(gold).strip().lower()
+            if s in ("true", "yes", "1", "present", "supported", "valid"):
+                is_true = True
+            elif s in ("false", "no", "0", "absent", "unsupported", "invalid"):
+                is_true = False
+        if is_true is None:
+            return None
+        keys = [str(k).strip().lower() for k in perm_keys] if perm_keys else ["true", "false"]
+        target = "true" if is_true else "false"
+        if target in keys:
+            return keys.index(target)
+        return 0 if is_true else 1
 
     if isinstance(gold, int) and not isinstance(gold, bool):
         if isinstance(orig_options, list) and 0 <= gold < len(orig_options):
@@ -714,7 +722,12 @@ def _run_stage_loop(
                 )
             except ValueError:
                 continue
-            perm_keys = (meta.get("perm_keys") or [[]])[0]
+            if tt == "choice":
+                perm_keys = (meta.get("perm_keys") or [[]])[0]
+            elif tt == "score":
+                perm_keys = list(meta.get("keys") or opts or [])
+            else:  # noul: modeling_herb._prepare_question_spec & render.rs emit ["true", "false"]
+                perm_keys = ["true", "false"]
             gold_idx = _resolve_gold_index(tt, canon.get("gold"), perm_keys, opts)
             teacher_probs = _extract_teacher_probs(raw, perm_keys) if perm_keys else None
             if gold_idx is None and teacher_probs is None:
