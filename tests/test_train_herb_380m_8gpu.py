@@ -298,6 +298,7 @@ def test_launch_cluster_h_8gpu_sh_safety_rails() -> None:
     text = launcher.read_text(encoding="utf-8")
     assert "OMP_NUM_THREADS=4" in text
     assert "eval_firewall_receipt.json" in text
+    assert "firewall_text_hash_count" in text
     assert 'trap \'echo FAIL > "$WORK_ROOT/campaign.done"\' ERR' in text
     assert "cluster_h_clean_slate_campaign/phase_a_380m" in text
     assert "cluster_h_clean_slate_campaign/phase_b_150m" in text

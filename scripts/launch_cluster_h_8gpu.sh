@@ -118,9 +118,12 @@ if not rp.is_file():
 d = json.loads(rp.read_text(encoding="utf-8"))
 v = int(d.get("total_violations", d.get("violations", d.get("post_filter_violations", -1))))
 verdict = str(d.get("verdict", "GO" if v == 0 else "NO-GO")).upper()
-if v != 0 or verdict != "GO":
-    raise SystemExit(f"FATAL: eval_firewall_v1 gate failed: violations={v} verdict={verdict}")
-print(f"[cluster-h] Verified eval_firewall_v1 receipt: violations={v} verdict={verdict} (PASS)")
+fw_hashes = int(d.get("firewall_text_hash_count", 0))
+if v != 0 or verdict != "GO" or fw_hashes <= 0:
+    raise SystemExit(
+        f"FATAL: eval_firewall_v1 gate failed: violations={v} verdict={verdict} firewall_text_hash_count={fw_hashes}"
+    )
+print(f"[cluster-h] Verified eval_firewall_v1 receipt: violations={v} verdict={verdict} text_hashes={fw_hashes} (PASS)")
 PYEOF
 
 ARMS_A=(
