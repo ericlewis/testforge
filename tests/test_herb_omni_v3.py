@@ -1044,3 +1044,19 @@ def test_spatial_box_head_v3_escapes_center_collapse_and_converges_present_absen
     assert float(op["confidence"].item()) >= 0.80
     assert float(oa["confidence"].item()) <= 0.20
 
+
+def test_vision_projector_preserves_inter_image_contrast_under_shared_dc() -> None:
+    torch.manual_seed(352)
+    proj = NaFlexPixelShuffleProjector(in_dim=64, hidden_dim=64, out_dim=64, scale=2)
+    # Simulate SigLIP2 patches with strong shared DC mean (~0.85 cosine between red & blue)
+    dc = torch.randn(1, 1, 64) * 1.5
+    color_dir = torch.randn(1, 1, 64) * 0.8
+    red_p = dc + color_dir + torch.randn(1, 64, 64) * 0.3
+    blue_p = dc - color_dir + torch.randn(1, 64, 64) * 0.3
+    shapes = torch.tensor([[8, 8]], dtype=torch.long)
+    out_r = proj(red_p, shapes)[0]
+    out_b = proj(blue_p, shapes)[0]
+    diff = (out_r - out_b).abs().mean().item()
+    assert diff >= 0.03, f"Vision projector collapsed inter-image contrast: diff={diff:.5f}"
+    assert float(proj.out_scale.item()) == pytest.approx(0.06, abs=1e-6)
+

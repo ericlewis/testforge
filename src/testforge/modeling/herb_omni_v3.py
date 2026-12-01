@@ -677,7 +677,7 @@ class NaFlexPixelShuffleProjector(nn.Module):
         self.fc2 = nn.Linear(self.hidden_dim, self.out_dim)
         nn.init.normal_(self.fc2.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.fc2.bias)
-        self.out_scale = nn.Parameter(torch.tensor(0.02, dtype=torch.float32))
+        self.out_scale = nn.Parameter(torch.tensor(0.06, dtype=torch.float32))
 
     def forward_with_grids(
         self,
@@ -717,7 +717,7 @@ class NaFlexPixelShuffleProjector(nn.Module):
         cat_x = torch.cat(packed_list, dim=0)
         raw = self.fc2(self.act(self.fc1(self.norm(cat_x))))
         normed = F.layer_norm(raw.float(), (raw.shape[-1],)).to(dtype=raw.dtype)
-        scaled = normed * self.out_scale.clamp(-0.15, 0.15).to(dtype=raw.dtype)
+        scaled = normed * self.out_scale.clamp(-0.30, 0.30).to(dtype=raw.dtype)
 
         results: list[ProjectedVisionGrid] = []
         for chunk, (hp, wp, hg, wg) in zip(scaled.split(lengths, dim=0), meta):
@@ -764,7 +764,7 @@ class DashengAudioProjector(nn.Module):
         self.fc2 = nn.Linear(self.hidden_dim, self.out_dim)
         nn.init.normal_(self.fc2.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.fc2.bias)
-        self.out_scale = nn.Parameter(torch.tensor(0.02, dtype=torch.float32))
+        self.out_scale = nn.Parameter(torch.tensor(0.06, dtype=torch.float32))
 
     def forward(
         self,
