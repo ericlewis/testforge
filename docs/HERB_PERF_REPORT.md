@@ -122,14 +122,15 @@ Load-time FP32 pre-merged `TaskLoRALinear` (`HERB_LORA_PREMERGE=true`, commit `e
   - GB10 Unmerged baseline: `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_receipt.json`
   - GB10 FP32 Pre-Merged (`ee42e21`): `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`
   - Live L4 Track 1 pre-merge baseline (`herb-sha-4059360`): `~/bucket/perf/live_adapters_20261201/live_l4_track1_span_herb_sha_4059360.json`
+  - Live L4 Track 2 FP32 pre-merged prod (`herb-sha-1f3163d`, `Cache-Control: no-store`, `15` iters): `~/bucket/perf/live_adapters_20261201/live_l4_track2_router_and_span_herb_sha_1f3163d.json`
 
-| Case / Metric | GB10 Unmerged (`infer p50` / `p95`) | GB10 Pre-Merged (`infer p50` / `p95`) | Delta / Parity | Live L4 Pre-Merge (`herb-sha-4059360`) |
-|---|---:|---:|---|---:|
-| `router_1q` (`61` tok) | `6.98 / 7.08 ms` | **`3.47 / 3.48 ms`** | **`2.01×` faster (`<5ms` gate PASS)** | — |
-| `router_2q` (`160` tok) | `7.23 / 7.25 ms` | **`5.25 / 5.29 ms`** | **`0.00ms` adapter tax** vs `base_2q` | — |
-| `base_2q` (`160` tok) | `4.53 / 4.66 ms` | `5.28 / 5.40 ms` | `router_vs_base_max_shift = 0.188689` | — |
-| `base_off_adapter` (`373` tok) | `5.38 / 6.18 ms` | `5.39 / 5.68 ms` | `off_adapter_max_abs_diff = 0.0` (exact) | `4.76 / 4.95 ms` |
-| `span_pii` (`39` tok) | `9.21 / 9.25 ms` | **`8.54 / 9.28 ms`** | `present_prob = 0.9816`, `0` violations | `10.29 / 10.69 ms` (`0.9752`, `0` viol.) |
-| `span_ner` (`32` tok) | `9.54 / 9.57 ms` | **`9.16 / 9.26 ms`** | `present_prob = 0.9999`, `0` violations | `10.76 / 16.60 ms` (`0.9999`, `0` viol.) |
-| `span_hallucination` (`54` tok) | `9.37 / 9.39 ms` | **`9.02 / 9.17 ms`** | `present_prob = 0.9641`, `0` violations | `10.29 / 10.77 ms` (`0.9641`, `0` viol.) |
-| Cold Ready (`base` -> `4` adapters) | `25,483.8 -> 3,412.1 ms` | `1,623.8 -> 1,805.7 ms` | **`+0.18s`** for all 4 adapters | — |
+| Case / Metric | GB10 Unmerged (`p50` / `p95`) | GB10 Pre-Merged (`p50` / `p95`) | Live L4 Pre-Merge (`herb-sha-4059360`) | Live L4 Pre-Merged (`herb-sha-1f3163d`) | Live L4 Speedup / Gate |
+|---|---:|---:|---:|---:|---|
+| `router_1q` (`61` tok) | `6.98 / 7.08 ms` | **`3.47 / 3.48 ms`** | — | **`3.97 / 4.26 ms`** (`min 3.76ms`) | **PASS `<5ms` gate (`total 4.19ms`)** |
+| `router_2q` (`160` tok) | `7.23 / 7.25 ms` | **`5.25 / 5.29 ms`** | — | **`4.36 / 4.61 ms`** (`total 4.75ms`) | **`+0.15ms`** vs `base_2q`, `shift=0.190` |
+| `base_2q` (`160` tok) | `4.53 / 4.66 ms` | `5.28 / 5.40 ms` | — | `4.21 / 5.38 ms` | `mixed_batch_isolation_diff = 0.0` |
+| `base_off_adapter` (`373` tok) | `5.38 / 6.18 ms` | `5.39 / 5.68 ms` | `4.76 / 4.95 ms` | **`4.43 / 4.67 ms`** | `off_adapter_max_abs_diff = 0.0` (GB10) |
+| `span_pii` (`39` tok) | `9.21 / 9.25 ms` | `8.54 / 9.28 ms` | `10.29 / 10.69 ms` | **`6.82 / 7.14 ms`** | **`1.51×` faster** (`0` violations) |
+| `span_ner` (`32` tok) | `9.54 / 9.57 ms` | `9.16 / 9.26 ms` | `10.76 / 16.60 ms` | **`6.80 / 7.21 ms`** | **`1.58×` faster** (`0` violations) |
+| `span_hallucination` (`54` tok) | `9.37 / 9.39 ms` | `9.02 / 9.17 ms` | `10.29 / 10.77 ms` | **`6.74 / 7.11 ms`** | **`1.53×` faster** (`0` violations) |
+| Cold Ready (`base` -> `4` adapters) | `25,483.8 -> 3,412.1 ms` | `1,623.8 -> 1,805.7 ms` | — | — | **`+0.18s`** for all 4 adapters |
