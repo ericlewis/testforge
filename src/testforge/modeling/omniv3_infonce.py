@@ -99,19 +99,24 @@ def forward_backbone_visual_embeddings(
     s_tok = model.img_start_embed.reshape(1, -1).to(device=dev, dtype=proj_dtype)
     e_tok = model.img_end_embed.reshape(1, -1).to(device=dev, dtype=proj_dtype)
 
-    seqs: list[torch.Tensor] = []
-    for raw_v, hp, wp in vis_grids:
-        rv = raw_v.to(device=dev, dtype=proj_dtype)
-        if rv.ndim == 2:
-            rv = rv.unsqueeze(0)
-        shapes = torch.tensor([[int(hp), int(wp)]], dtype=torch.long, device=dev)
-        grid = model.vision_projector.forward_with_grids(
-            rv, shapes, max_tokens=model.config.default_image_tokens
-        )[0]
-        seqs.append(torch.cat([s_tok, grid.tokens, e_tok], dim=0))
+    bsz = len(vis_grids)
+    max_p = max(int(rv.shape[0] if rv.ndim == 2 else rv.shape[1]) for rv, _, _ in vis_grids)
+    vdim = int(vis_grids[0][0].shape[-1])
+    batched_rv = torch.zeros((bsz, max_p, vdim), dtype=proj_dtype)
+    shape_rows: list[list[int]] = []
+    for bi, (raw_v, hp, wp) in enumerate(vis_grids):
+        rv = raw_v[0] if raw_v.ndim == 3 else raw_v
+        n_tok = int(rv.shape[0])
+        batched_rv[bi, :n_tok] = rv.to(dtype=proj_dtype)
+        shape_rows.append([int(hp), int(wp)])
+    batched_rv = batched_rv.to(device=dev, non_blocking=True)
+    batched_shapes = torch.tensor(shape_rows, dtype=torch.long, device=dev)
+    grids = model.vision_projector.forward_with_grids(
+        batched_rv, batched_shapes, max_tokens=model.config.default_image_tokens
+    )
+    seqs = [torch.cat([s_tok, g.tokens, e_tok], dim=0) for g in grids]
 
     max_l = max(int(s.shape[0]) for s in seqs)
-    bsz = len(seqs)
     hdim = int(seqs[0].shape[-1])
     padded = torch.zeros((bsz, max_l, hdim), device=dev, dtype=proj_dtype)
     mask = torch.zeros((bsz, max_l), device=dev, dtype=torch.long)
