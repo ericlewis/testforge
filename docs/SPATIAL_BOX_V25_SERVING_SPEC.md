@@ -33,7 +33,7 @@ Already aligned with `@vp-serving` (`aa07f08` / `2731659`):
   - `ctx_ref = last_h[m_scene : m_len]` (all contextualized exemplar visual tokens across `M` exemplars)
   - `q_text_toks = last_h[m_len + q_s : m_len + q_e]`
   - Combined query tokens for `SpatialBoxHead`: `q_tokens = cat([ctx_ref, q_text_toks], dim=0)` (`[L_ref + L_q, 768]`).
-  - Note on `q_raw_tokens`: apply `q_raw_proj` ONLY to the `q_text_toks` tail (zero-pad the `ctx_ref` prefix slice) so text embedding residual parity is preserved.
+  - **Bit-exact `q_raw_proj` slicing rule (no bias leak onto `ctx_ref`):** `q_raw_proj` is `LnLinear` (LayerNorm + bias), so do **NOT** zero-pad `q_raw_tokens` over `ctx_ref` and apply `q_raw_proj` to the full sequence. Instead, compute `qf = q_proj(q_tokens)` over `[L_ref + L_q, D]`, compute `q_raw_proj(q_raw_tokens)` strictly on the `[L_q, text_dim]` text slice, and add it strictly to `qf[L_ref : L_ref + L_q]`.
 
 ### Step C — Dense 4-Channel SigLIP2 Cross-Image Patch Cosine Similarity (`<0.3ms` in Candle)
 Compute in **FP32** on GPU:
@@ -49,31 +49,33 @@ sim_z    = (sim_max - mean(sim_max)) / max(std(sim_max, unbiased=False), 1e-4)
 
 sim_map_2d = stack([sim_max, sim_top3, sim_mean, sim_z], dim=0).reshape(4, Hp, Wp)
 ```
-Global scalar summary for absent-target rejection (length `4`):
+Global scalar summary for absent-target rejection (length `4`; `median` pinned to PyTorch's lower median `sorted[(n - 1) // 2]` for exact Rust<->Python parity):
 ```text
-sim_stats = [max(sim_max), max(sim_top3), max(sim_z), max(sim_max) - median(sim_max)]  # [4]
+sim_stats = [max(sim_max), max(sim_top3), max(sim_z), max(sim_max) - lower_median(sim_max)]  # [4]
 ```
 
 ### Step D — Zero-Initialized Residual Adapter Tensors (Optional Safetensors Keys)
-All `SpatialBoxHead v2` keys remain **unchanged**. `SpatialBoxHead v2.5` adds ONLY these optional FP32 tensors under `box_head.cross_ref.*` (if absent in a `v2.1` checkpoint, `herb-serve` gracefully uses the zero-shot fallback `align_logits += alpha * sim_z`):
+All `SpatialBoxHead v2` keys remain **unchanged**. `SpatialBoxHead v2.5` adds ONLY these optional FP32 tensors under `box_head.cross_ref.*` (if absent in a `v2.1` checkpoint, `herb-serve` reads `config.json` `cross_ref_zeroshot_alpha` — default `0.0` until `ic-box-pilot` proves lift — and adds `alpha * sim_z` only when `alpha != 0.0`):
 
 | Safetensors Key | Shape | Dtype | Purpose |
 |---|---|---|---|
-| `box_head.cross_ref.sim_proj.0.weight` | `[hidden_dim, 4, 3, 3]` | `F32` | 3x3 spatial conv over 4-ch `sim_map_2d` |
+| `box_head.cross_ref.sim_proj.0.weight` | `[hidden_dim, 4, 3, 3]` | `F32` | 3x3 spatial conv (`padding=1`) over 4-ch `sim_map_2d` |
 | `box_head.cross_ref.sim_proj.0.bias` | `[hidden_dim]` | `F32` | Conv bias |
-| `box_head.cross_ref.sim_proj.1.weight` | `[hidden_dim]` | `F32` | `GroupNorm(8, hidden_dim)` weight |
-| `box_head.cross_ref.sim_proj.1.bias` | `[hidden_dim]` | `F32` | `GroupNorm(8, hidden_dim)` bias |
+| `box_head.cross_ref.sim_proj.1.weight` | `[hidden_dim]` | `F32` | `GroupNorm(8, hidden_dim, eps=1e-5)` weight |
+| `box_head.cross_ref.sim_proj.1.bias` | `[hidden_dim]` | `F32` | `GroupNorm(8, hidden_dim, eps=1e-5)` bias |
+| *(layer `.2`)* | — | — | Exact `nn.GELU()` (`gelu_erf`, matching `box_head.rs`) |
 | `box_head.cross_ref.sim_proj.3.weight` | `[hidden_dim, hidden_dim, 1, 1]` | `F32` | Pointwise residual projection (zero-init!) |
 | `box_head.cross_ref.sim_proj.3.bias` | `[hidden_dim]` | `F32` | Zero-init |
 | `box_head.cross_ref.align_w` | `[4]` | `F32` | Linear blend weights over `[sim_max, sim_top3, sim_mean, sim_z]` added to `align_logits` |
 | `box_head.cross_ref.align_b` | `[]` | `F32` | Scalar offset for `align_logits` cross-image shift |
 | `box_head.cross_ref.conf_delta.0.weight` | `[hidden_dim, 4]` | `F32` | Maps `sim_stats` (`[4]`) -> hidden |
 | `box_head.cross_ref.conf_delta.0.bias` | `[hidden_dim]` | `F32` | Bias |
+| *(layer `.1`)* | — | — | Exact `nn.GELU()` (`gelu_erf`, matching `box_head.rs`) |
 | `box_head.cross_ref.conf_delta.2.weight` | `[1, hidden_dim]` | `F32` | Additive logit adjustment to `conf_logit` for absent-target suppression (zero-init!) |
 | `box_head.cross_ref.conf_delta.2.bias` | `[1]` | `F32` | Zero-init |
 
 **Forward injection points (executed ONLY when `exemplar_images` is non-empty):**
-1. Before `xattn1`: `f_vis += sim_proj(sim_map_2d).flatten(1).T`
+1. **Before BOTH `f = f_vis + coord_emb` AND `align_v(f_vis)`:** `f_vis += sim_proj(sim_map_2d).flatten(1).T` (so both `xattn1` and `align_logits` observe the cross-image spatial signal)
 2. At alignment map: `align_logits += (sim_map_2d * align_w[:, None, None]).sum(0) + align_b`
 3. At confidence output: `conf_logit += conf_delta(sim_stats)` -> `confidence = sigmoid(conf_logit)`
 
