@@ -46,7 +46,11 @@ Measured on the **same NVIDIA GB10 (`blossom`) hardware** plus live NVIDIA L4 pr
 | **Sealed Hallucination (`span/hallucination`, `n=8`)** | **`6.74 ms`** live L4 / `9.02 ms` GB10 (**`0.7838` F1**) | — | `6,505.5 ms` p50 / `6,718.5 ms` p95 (`85.2` out tok, `0.0800` F1) | **`965×` faster & `+70.38 pp` F1** |
 | **Real-World Vision (`n=11` Real-vs-Blank)** | Text-only | **`8.06–12.55 ms`** (`MediaContextCache` HIT/MISS) | `360.5 ms` p50 / `612.7 ms` p95 (`2.9` out tok, **`90.9%` Real / `+54.5 pp` lift**) | **`~30×` faster serving; elite Apache-2.0 teacher** |
 
-> **Methodology & Fairness Note:** `clairic_flash_foil_20261201.json` ran on `aarch64` NVIDIA GB10 (`blossom`) using PyTorch SDPA eager because `clairic_runtime` requires x86_64 `sgl-deep-gemm`. Even with an idealized `5–10×` x86_64 FP8/SGLang kernel speedup on `clairic-flash`, emitting `31–301` output tokens across `9–17` constrained passes still lands in the **`150 ms – 2,500+ ms`** regime — **15× to 250× slower** than `Herb-150M`'s single-pass `3.5–10 ms` encoder forward pass, while consuming **`>22×` more GPU memory**.
+> **Wave 5 Sub-5 ms `span` (`rust-sha-19a35e6`, GB10 Certified — Rolling to L4):** Adding `SpanLabelProtoCache` + sparse candidate `SpanBilinearHead` (`~/bucket/perf/wave5_sub5ms_span_20261201/blossom_wave5_sub5ms_span_and_router_receipt.json`) further cuts `Herb-150M` GB10 `span` latency to **`3.17 ms` (`span_ner`, `3.01×`)**, **`3.23 ms` (`span_pii`, `2.85×`)**, and **`4.67 ms` (`span_hallucination`, `2.01×`)** with `0` contract violations and `0.000000` off-adapter diff — bringing all 5 primitives (`noul`, `choice`, `score`, `router`, `span`) under `5 ms`.
+
+> **Methodology & Fairness Note:** `clairic_flash_foil_20261201.json` ran on `aarch64` NVIDIA GB10 (`blossom`) using PyTorch SDPA eager because `clairic_runtime` requires x86_64 `sgl-deep-gemm`. Even with an idealized `5–10×` x86_64 FP8/SGLang kernel speedup on `clairic-flash`, emitting `31–301` output tokens across `9–17` constrained passes still lands in the **`150 ms – 2,500+ ms`** regime — **15× to 250× slower** than `Herb-150M`'s single-pass `3.2–6.8 ms` encoder forward pass, while consuming **`~22–40×` more GPU memory**.
+
+Run the benchmark live yourself with `python3 examples/benchmark_systemone_latency.py --runs 5`.
 
 ---
 

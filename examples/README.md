@@ -24,4 +24,14 @@ Drop-in typed wrappers covering `/v1/systemone`, `/v1/models`, `/health`, all 5 
 - **Python (`stdlib` only):** [`clients/herb_client.py`](clients/herb_client.py)
 - **TypeScript (`fetch` only):** [`clients/herb_client.ts`](clients/herb_client.ts)
 
+## Live Latency & 9B Foil Benchmark
+
+Run a zero-dependency uncached (`Cache-Control: no-store`) latency benchmark against `https://herb.ericlewis.ai/v1/systemone` or a local `herb-serve` instance, verifying zero output tokens and printing a Markdown speedup table against archived `Cloudflare/clairic-flash` (`9B`) receipts:
+
+```bash
+python3 examples/benchmark_systemone_latency.py --runs 5
+```
+
+- **Script:** [`benchmark_systemone_latency.py`](benchmark_systemone_latency.py)
+
 > **Response Contract:** Every `/v1/systemone` response returns `Server-Timing` in headers and `usage: {"input_tokens": <int>}` in the JSON body (`output_tokens` is never emitted). See [`docs/openapi_systemone.yaml`](../docs/openapi_systemone.yaml).
