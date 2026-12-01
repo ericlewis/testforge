@@ -267,14 +267,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"[SpanLoRA] Train={len(train_rows)} (pos={n_pos_tr}, neg={n_neg_tr}), Cal={len(cal_rows)}", flush=True)
 
     print(f"[SpanLoRA] 2. Loading frozen Herb-150M v1.1.4 from {args.model_dir}...", flush=True)
-    from transformers import AutoModel, AutoTokenizer
+    from transformers import AutoModelForMultipleChoice, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir), trust_remote_code=True)
-    model = AutoModel.from_pretrained(
+    model = AutoModelForMultipleChoice.from_pretrained(
         str(args.model_dir),
         trust_remote_code=True,
-        torch_dtype=torch.bfloat16,
-        attn_implementation="sdpa",
+        dtype=torch.bfloat16,
     ).to(device)
     model.eval()
 

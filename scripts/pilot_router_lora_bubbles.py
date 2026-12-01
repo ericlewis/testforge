@@ -62,9 +62,11 @@ from huggingface_hub import HfApi, hf_hub_download  # noqa: E402
 from testforge.modeling.span_head import (  # noqa: E402
     TaskLoRALinear,
     export_span_adapter_state_dict,
+    load_span_adapter_state_dict,
     task_lora_context,
     wrap_linears_with_task_lora,
 )
+from testforge.modeling.decision_model import TypedDecisionModel  # noqa: E402
 from testforge.training.lwf_lab import (  # noqa: E402
     pack_length_bucketed_batches,
     resolve_collate_attention_mode,
@@ -355,17 +357,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     load_kw: dict[str, Any] = {"trust_remote_code": True}
     if not Path(args.model_ref).exists() and args.revision:
-        load_kw["revision"] = args.revision
-    print(f"[RouterLoRA] 2. Loading frozen Herb-150M v1.1.4 from {args.model_ref} ({load_kw.get('revision', 'local')})...", flush=True)
-    from transformers import AutoModel, AutoTokenizer
+        from huggingface_hub import snapshot_download
+        local_model_dir = Path(snapshot_download(args.model_ref, revision=args.revision))
+    else:
+        local_model_dir = Path(args.model_ref)
+    print(f"[RouterLoRA] 2. Loading frozen Herb-150M v1.1.4 from {local_model_dir}...", flush=True)
+    from transformers import AutoModelForMultipleChoice, AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model_ref, **load_kw)
-    model = AutoModel.from_pretrained(
-        args.model_ref,
-        torch_dtype=torch.bfloat16,
-        attn_implementation="sdpa",
-        **load_kw,
-    ).to(device)
+    tokenizer = AutoTokenizer.from_pretrained(str(local_model_dir), trust_remote_code=True)
+    try:
+        model = TypedDecisionModel.from_hf_pretrained(
+            str(local_model_dir), trust_remote_code=True, attn_implementation="sdpa"
+        ).to(device)
+    except TypeError:
+        model = TypedDecisionModel.from_hf_pretrained(
+            str(local_model_dir), trust_remote_code=True
+        ).to(device)
     model.eval()
 
     # Load baseline zero-shot ref outputs BEFORE wrapping/training for exact 0.000000 parity proof
@@ -383,8 +390,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "kind": "choice",
         },
     ]
+    eval_model_ref = AutoModelForMultipleChoice.from_pretrained(
+        str(local_model_dir), trust_remote_code=True, dtype=torch.bfloat16
+    ).to(device).eval()
     with torch.no_grad():
-        base_parity_before = model.decide_batch(parity_probes, calibrate=True)
+        base_parity_before = eval_model_ref.decide_batch(parity_probes, calibrate=True)
+    del eval_model_ref
+    torch.cuda.empty_cache()
     print("[RouterLoRA] Baseline parity probe:", json.dumps(base_parity_before), flush=True)
 
     # Wrap ONLY model.backbone linears with ContextVar-gated TaskLoRALinear ("router")
@@ -511,9 +523,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     train_s = round(time.perf_counter() - t_tr, 1)
     model.eval()
 
-    # 3. Verify EXACT 0.000000 text-only parity when adapter is OFF (None)
+    # 3. Export standalone BF16 Candle-ready `adapters/router_lora.safetensors`
+    adapter_path = args.out_dir / "adapters" / "router_lora.safetensors"
+    adapter_path.parent.mkdir(parents=True, exist_ok=True)
+    sd = export_span_adapter_state_dict(model, "router", head=None, dtype=torch.bfloat16)
+    from safetensors.torch import save_file
+
+    save_file(sd, str(adapter_path))
+    size_mb = adapter_path.stat().st_size / (1024 * 1024)
+    print(f"[RouterLoRA] Exported {len(sd)} BF16 tensors ({size_mb:.2f} MB) -> {adapter_path}", flush=True)
+
+    # Free training model, reload production AutoModelForMultipleChoice + load adapter_path for end-to-end proof!
+    del model, optimizer
+    torch.cuda.empty_cache()
+
+    eval_model = AutoModelForMultipleChoice.from_pretrained(
+        str(local_model_dir), trust_remote_code=True, dtype=torch.bfloat16
+    ).to(device).eval()
+    wrap_linears_with_task_lora(
+        eval_model.backbone,
+        target_suffixes=TARGET_LINEAR_SUFFIXES,
+        adapter_names=("router",),
+        rank=args.rank,
+        alpha=args.alpha,
+    )
+    loaded_k = load_span_adapter_state_dict(eval_model, "router", adapter_path)
+    eval_model.to(device).eval()
+    print(f"[RouterLoRA] Reloaded {len(loaded_k)} adapter tensors into AutoModelForMultipleChoice", flush=True)
+
+    # 4. Verify EXACT 0.000000 text-only parity when adapter is OFF (None)
     with torch.no_grad(), task_lora_context(None):
-        base_parity_after = model.decide_batch(parity_probes, calibrate=True)
+        base_parity_after = eval_model.decide_batch(parity_probes, calibrate=True)
     max_parity_diff = 0.0
     for b0, b1 in zip(base_parity_before, base_parity_after):
         p0 = b0.get("probabilities", {})
@@ -524,16 +564,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if max_parity_diff != 0.0:
         raise RuntimeError(f"Base model drifted! max_abs_prob_diff={max_parity_diff}")
 
-    # 4. Export standalone BF16 Candle-ready `adapters/router_lora.safetensors`
-    adapter_path = args.out_dir / "adapters" / "router_lora.safetensors"
-    adapter_path.parent.mkdir(parents=True, exist_ok=True)
-    sd = export_span_adapter_state_dict(model, "router", head=None, dtype=torch.bfloat16)
-    from safetensors.torch import save_file
-
-    save_file(sd, str(adapter_path))
-    size_mb = adapter_path.stat().st_size / (1024 * 1024)
-    print(f"[RouterLoRA] Exported {len(sd)} BF16 tensors ({size_mb:.2f} MB) -> {adapter_path}", flush=True)
-
     # 5. Paired head-to-head evaluation on strictly held-out `hold-*` splits!
     print("[RouterLoRA] 5. Evaluating zero-shot (None) vs gated ('router') on 14 held-out hold-* splits...", flush=True)
     repo_files = HfApi().list_repo_files(args.suite_repo, repo_type="dataset")
@@ -541,7 +571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     text_index, _ = discover_suite_files(repo_files, eval_sigs, ("hold",))
 
     base_hold = _eval_hold_splits(
-        model,
+        eval_model,
         args.suite_repo,
         DEFAULT_HOLD_EVAL_TARGETS,
         text_index,
@@ -551,7 +581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
     )
     lora_hold = _eval_hold_splits(
-        model,
+        eval_model,
         args.suite_repo,
         DEFAULT_HOLD_EVAL_TARGETS,
         text_index,
