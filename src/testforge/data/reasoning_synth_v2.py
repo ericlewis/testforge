@@ -1130,55 +1130,27 @@ def generate_sci_clinical_nli_rows(n: int, *, seed: int = 20261201) -> list[dict
     return rows
 
 
-_IRONY_CONTRAST_SEEDS: tuple[tuple[str, str, str, str], ...] = (
-    (
-        "eng_oncall",
-        "Nothing starts a Friday evening quite like paging four teams at 11:58 PM for a schema migration nobody tested.",
-        "I am genuinely relieved that our canary check caught the schema drift in staging before the Friday deploy window.",
-        "verbal_irony",
-    ),
-    (
-        "transit_commute",
-        "Oh fantastic, the express train turned into a 90-minute scenic tour of dark tunnel walls.",
-        "The express train bypassed three local stops as scheduled and arrived two minutes early.",
-        "verbal_irony",
-    ),
-    (
-        "product_review",
-        "Three stars? Sure, if you love a waterproof watch that fills up with mist the moment you wash your hands.",
-        "The watch kept accurate time after swimming two kilometers and showed zero condensation under the glass.",
-        "sarcastic_critique",
-    ),
-    (
-        "finance_ops",
-        "Brilliant planning by billing: sending duplicate late notices to clients who already wired payment last Tuesday.",
-        "Billing reconciled Tuesday's wire receipts automatically and paused all automated reminder notices.",
-        "sarcastic_critique",
-    ),
-    (
-        "weather_travel",
-        "What a tropical paradise out there—sideways sleet and a windchill that freezes your eyelashes in ten seconds.",
-        "Temperatures stayed around 22 degrees Celsius under clear skies with a light coastal breeze.",
-        "hyperbolic_irony",
-    ),
-    (
-        "customer_support",
-        "Love how 'priority 15-minute callback' actually means waiting four hours just to hear the chatbot say goodbye.",
-        "A specialist called back within twelve minutes and resolved the billing adjustment on the first call.",
-        "sarcastic_critique",
-    ),
-    (
-        "code_review",
-        "Sure, committing commented-out passwords directly to main is definitely peak enterprise security.",
-        "Pre-commit secret scanning blocked the accidental credential string before it left the developer workstation.",
-        "verbal_irony",
-    ),
-    (
-        "office_ops",
-        "A four-hour meeting to decide the agenda for next week's planning sync—truly peak productivity.",
-        "We finalized the quarterly milestones in twenty minutes and canceled the redundant follow-up sync.",
-        "verbal_irony",
-    ),
+_IRONY_OPENERS = (
+    "Oh fantastic,",
+    "What a relief—",
+    "Love how",
+    "Brilliant work:",
+    "Just wonderful,",
+    "Sure, nothing beats",
+    "Peak efficiency:",
+    "Gotta appreciate when",
+)
+_IRONY_SLOT_EVENTS: tuple[tuple[str, str, str, str], ...] = (
+    ("eng_oncall", "canary schema rollback", "waking {k} teams at {hh}:45 PM", "automated pre-flight caught the schema mismatch in staging with zero alerts"),
+    ("transit_commute", "downtown express line", "turning a {m}-minute commute into {h} hours inside a stalled tunnel", "bypassing three local stops on schedule and arriving {m2} minutes early"),
+    ("product_review", "waterproof field watch", "fogging up completely after washing dishes for {m2} seconds", "staying crystal clear through a {m}-minute lap swim"),
+    ("finance_ops", "quarterly invoice bot", "sending {k} duplicate overdue warnings for wires settled Tuesday", "reconciling all {k} wire receipts cleanly with zero duplicate notices"),
+    ("weather_travel", "coastal weekend forecast", "delivering sideways sleet and {m}-knot freezing gusts", "holding a steady 22C breeze under clear skies all afternoon"),
+    ("customer_support", "priority 15-minute callback", "leaving callers on hold {h} hours before dropping the line", "connecting a specialist in {m2} minutes and resolving the ticket on one call"),
+    ("code_review", "production config patch", "disabling linter checks and committing plain tokens to main", "blocking the credential pattern in pre-commit before push"),
+    ("office_ops", "executive alignment sync", "taking {h} hours solely to schedule next week's agenda sync", "closing all {k} milestones in {m} minutes and canceling follow-ups"),
+    ("warehouse_ops", "automated barcode scanner", "flagging empty pallets as {k}00 surplus units in bay {b}", "reconciling bay {b} pallet counts within {m2} seconds of dock arrival"),
+    ("cloud_infra", "predictive autoscaler", "spinning up {k}0 idle nodes two hours after traffic subsided", "right-sizing cluster capacity within {m2} minutes of the burst ending"),
 )
 
 
@@ -1186,13 +1158,32 @@ def generate_irony_sarcasm_rows(n: int, *, seed: int = 20261201) -> list[dict[st
     """Generate ``n`` contrastive ironic/sarcastic vs sincere literal interpretation items."""
     rng = random.Random(int(seed) + 59)
     rows: list[dict[str, Any]] = []
-    speakers = ("ops_lead", "commuter", "verified_buyer", "analyst", "developer", "reviewer")
+    speakers = ("ops_lead", "commuter", "verified_buyer", "analyst", "developer", "reviewer", "sre", "pm")
+    channels = ("incident_slack", "support_ticket", "product_forum", "team_standup", "status_update", "pr_comment")
+    subtypes = ("verbal_irony", "sarcastic_critique", "hyperbolic_irony")
     for i in range(n):
-        genre, ironic_txt, literal_txt, subtype = _IRONY_CONTRAST_SEEDS[i % len(_IRONY_CONTRAST_SEEDS)]
+        genre, subj, bad_evt, good_evt = _IRONY_SLOT_EVENTS[i % len(_IRONY_SLOT_EVENTS)]
+        k = rng.randint(2, 9)
+        hh = rng.randint(8, 11)
+        m = rng.randint(15, 45)
+        m2 = rng.randint(3, 12)
+        h = rng.randint(2, 5)
+        b = rng.choice(["A", "B", "C", "D", "E", "F"])
+        fmt = {"k": k, "hh": hh, "m": m, "m2": m2, "h": h, "b": b}
+        bad_filled = bad_evt.format(**fmt)
+        good_filled = good_evt.format(**fmt)
+
         is_ironic = (i % 2) == 0
-        utterance = ironic_txt if is_ironic else literal_txt
-        speaker = speakers[i % len(speakers)]
-        context = f"[{genre}] message from {speaker} (#case_{i // 2})"
+        opener = rng.choice(_IRONY_OPENERS)
+        subtype = subtypes[(i // len(_IRONY_SLOT_EVENTS)) % len(subtypes)]
+        if is_ironic:
+            utterance = f"{opener} the {subj} is {bad_filled}."
+        else:
+            utterance = f"Glad to confirm the {subj} succeeded by {good_filled}."
+
+        speaker = speakers[(i + rng.randint(0, 7)) % len(speakers)]
+        channel = channels[(i + rng.randint(0, 5)) % len(channels)]
+        context = f"[{genre}] {channel} note from {speaker} regarding {subj}"
 
         if (i // 2) % 3 == 0:
             gold_key = subtype if is_ironic else "literal"
@@ -1212,7 +1203,7 @@ def generate_irony_sarcasm_rows(n: int, *, seed: int = 20261201) -> list[dict[st
                     q_type="choice",
                     instructions="Determine whether the utterance is literal or a specific form of sarcasm/irony.",
                     criteria=criteria,
-                    probs={k: (1.0 if k == gold_key else 0.0) for k in criteria},
+                    probs={k_opt: (1.0 if k_opt == gold_key else 0.0) for k_opt in criteria},
                     gold_choice=gold_key,
                     domain_bucket="irony_sarcasm",
                 )

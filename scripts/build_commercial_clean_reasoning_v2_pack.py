@@ -430,6 +430,7 @@ def _select_balanced_bucket_rows(
     seen_ids: set[str],
     drop_stats: Counter[str],
     rng: random.Random,
+    preserve_order: bool = False,
 ) -> list[dict[str, Any]]:
     """Filter candidates through firewall and select balanced `50/50` `noul` + `choice` rows."""
     noul_true: list[dict[str, Any]] = []
@@ -437,7 +438,8 @@ def _select_balanced_bucket_rows(
     non_noul: list[dict[str, Any]] = []
 
     pool = list(candidates)
-    rng.shuffle(pool)
+    if not preserve_order:
+        rng.shuffle(pool)
     half_noul = noul_target // 2
     actual_noul_target = 2 * half_noul
     choice_target = max(0, bucket_target - actual_noul_target)
@@ -602,7 +604,7 @@ def build_commercial_clean_reasoning_v2_pack(
                 )
                 if pair is not None:
                     pubmedqa_contrast.append(pair)
-            if len(pubmedqa_rows) >= max(2000, int(target_rows * 0.25)):
+            if len(pubmedqa_rows) >= max(2000, int(target_rows * 0.50)):
                 break
     except FileNotFoundError:
         if local_fixtures_dir is None:
@@ -615,7 +617,8 @@ def build_commercial_clean_reasoning_v2_pack(
         if local_fixtures_dir is None:
             raise
 
-    # Assemble candidate pools per domain bucket and balance 50/50 noul vs choice
+    # Assemble candidate pools per domain bucket: shuffle Clairic + real HF priority tier FIRST,
+    # then append shuffled programmatic fallback tier so real/Clairic data is never drowned out.
     admitted: list[dict[str, Any]] = []
     for b_idx, bucket in enumerate(DOMAIN_BUCKETS):
         share, noul_frac = BUCKET_ALLOCATION[bucket]
@@ -623,12 +626,12 @@ def build_commercial_clean_reasoning_v2_pack(
         noul_tgt = int(round(b_target * noul_frac))
         b_seed = int(seed) + b_idx * 997
 
-        cands: list[dict[str, Any]] = list(clairic_by_bucket[bucket])
+        priority_cands: list[dict[str, Any]] = list(clairic_by_bucket[bucket])
+        fallback_cands: list[dict[str, Any]] = []
         if bucket == "ragtruth_long_ctx_noul":
-            cands.extend(ragtruth_rows)
-            cands.extend(router_by_bucket[bucket])
-            # Add synthetic long-ctx grounded/perturbed noul contrasts (unique sources only)
-            contrast_needed = max(0, b_target * 2 - len(cands))
+            priority_cands.extend(ragtruth_rows)
+            priority_cands.extend(router_by_bucket[bucket])
+            contrast_needed = max(0, b_target * 2 - len(priority_cands))
             if ragtruth_grounded and contrast_needed > 0:
                 for ci, (sid, passage, resp_txt) in enumerate(ragtruth_grounded[:contrast_needed]):
                     sent = next((s.strip() for s in re.split(r"(?<=[.!?])\s+", resp_txt) if len(s.split()) >= 6), resp_txt)
@@ -643,30 +646,31 @@ def build_commercial_clean_reasoning_v2_pack(
                         emit_true=(ci % 2 == 0),
                     )
                     if pair is not None:
-                        cands.append(pair)
-            if len(cands) < b_target * 2:
-                # Fallback long-context contrasts from clinical NLI synth generator tagged to ragtruth_long_ctx_noul
+                        fallback_cands.append(pair)
+            if len(priority_cands) + len(fallback_cands) < b_target * 2:
                 extra = generate_sci_clinical_nli_rows(b_target * 6, seed=b_seed + 11)
                 for row in extra:
                     if str(row.get("task_type")) == "noul":
                         r_copy = dict(row)
                         r_copy["id"] = f"cc_r2_rtfallback_{r_copy['id']}"
                         r_copy["domain_bucket"] = "ragtruth_long_ctx_noul"
-                        cands.append(r_copy)
+                        fallback_cands.append(r_copy)
         elif bucket == "causal_dag":
-            # generate_causal_dag_rows emits ~1/3 choice + 2/3 noul -> oversample 5x single-call for unique IDs & choice quota
-            cands.extend(generate_causal_dag_rows(max(b_target * 5, 512), seed=b_seed))
+            fallback_cands.extend(generate_causal_dag_rows(max(b_target * 5, 512), seed=b_seed))
         elif bucket == "python_exec_trace":
-            cands.extend(mbpp_rows)
-            cands.extend(generate_python_trace_rows(max(b_target * 3, 512), seed=b_seed))
+            priority_cands.extend(mbpp_rows)
+            fallback_cands.extend(generate_python_trace_rows(max(b_target * 3, 512), seed=b_seed))
         elif bucket == "sci_clinical_nli":
-            cands.extend(pubmedqa_rows)
-            cands.extend(pubmedqa_contrast)
-            cands.extend(router_by_bucket[bucket])
-            cands.extend(generate_sci_clinical_nli_rows(max(b_target * 2, 256), seed=b_seed))
+            priority_cands.extend(pubmedqa_rows)
+            priority_cands.extend(pubmedqa_contrast)
+            priority_cands.extend(router_by_bucket[bucket])
+            fallback_cands.extend(generate_sci_clinical_nli_rows(max(b_target * 2, 256), seed=b_seed))
         elif bucket == "irony_sarcasm":
-            # generate_irony_sarcasm_rows emits ~1/3 choice + 2/3 noul -> oversample 6x so choice quota is full
-            cands.extend(generate_irony_sarcasm_rows(max(b_target * 6, 512), seed=b_seed))
+            fallback_cands.extend(generate_irony_sarcasm_rows(max(b_target * 6, 512), seed=b_seed))
+
+        rng.shuffle(priority_cands)
+        rng.shuffle(fallback_cands)
+        cands = priority_cands + fallback_cands
 
         selected = _select_balanced_bucket_rows(
             cands,
@@ -678,6 +682,7 @@ def build_commercial_clean_reasoning_v2_pack(
             seen_ids=seen_ids,
             drop_stats=drop_stats,
             rng=rng,
+            preserve_order=True,
         )
         admitted.extend(selected)
 
