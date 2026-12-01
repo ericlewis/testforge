@@ -88,10 +88,11 @@ for raw in (data_dir / "data_packs/entity_other_v1/train.jsonl").read_text(encod
 (data_dir / "vela_kd/repair_triage_train.jsonl").write_text("\n".join(rt_lines) + "\n", encoding="utf-8")
 print(f"[vela-kd-prep] v45_train=4000, repair_triage={len(rt_lines)}", flush=True)
 PYEOF
+  "$HF_BIN" download "vllm-sr/vela3-fast" --local-dir "$DATA_DIR/vela_kd/vela3_fast_repo" || true
   if CUDA_VISIBLE_DEVICES=0 "$PY_BIN" "$REPO_DIR/scripts/extract_vela3_kd_logits.py" \
       --inputs "$DATA_DIR/vela_kd/v45_real_train_4k.parquet" "$DATA_DIR/vela_kd/repair_triage_train.jsonl" \
       --output "$VELA_KD_OUT" \
-      --model-path "vllm-sr/vela3-fast" --dtype bf16 --mode gold_gated_ensemble --min-gold-prob 0.5 \
+      --model-path "$DATA_DIR/vela_kd/vela3_fast_repo" --dtype bf16 --mode gold_gated_ensemble --min-gold-prob 0.5 \
       > "$OUT_DIR/stage05_vela3_kd.log" 2>&1; then
     if [ -f "$VELA_KD_OUT" ]; then
       VELA_KD_FLAG="--vela-kd-parquet $VELA_KD_OUT"

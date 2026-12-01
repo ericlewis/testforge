@@ -48,7 +48,7 @@ done
 "$HF_BIN" buckets cp "$B/eval_cal/v11_val_balanced.parquet" "$DATA_DIR/eval_cal/v11_val_balanced.parquet"
 
 echo "[cluster-a] Downloading athrael-soju/UltraVBERT (MIT) for Arm C SVD Modality-LoRA warm-start..."
-"$HF_BIN" download athrael-soju/UltraVBERT --local-dir "$UVB_DIR" --include "*.safetensors" "config.json"
+"$HF_BIN" download athrael-soju/UltraVBERT --local-dir "$UVB_DIR" --include "*.safetensors" --include "config.json"
 
 # Pre-warm HF datasets cache once (single process) so all 8 parallel GPUs read from local /dev/shm cache!
 echo "[cluster-a] Pre-warming A-OKVQA & ESC-50 caches into $HF_HOME..."

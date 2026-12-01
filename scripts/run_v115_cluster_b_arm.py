@@ -229,12 +229,11 @@ def main() -> None:
 
     raw_dir = args.out_dir / "raw"
     train_meta = train_lwf_arm(
-        base_dir=args.init_dir,
-        anchor_dir=args.anchor_dir,
+        base_backbone=args.init_dir,
         target_rows=target_rows,
         replay_rows=replay_rows,
-        out_dir=raw_dir,
         cfg=cfg,
+        out_dir=raw_dir,
     )
     print(f"[{args.arm_name}] train done: {train_meta}", flush=True)
 
