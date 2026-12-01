@@ -261,14 +261,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         highres_box_tokens=int(args.highres_image_tokens),
         shared_state_dense_sdpa_max_len=1024,
         modality_lora=ModalityLoRAConfig(
-            enabled=use_lora,
-            rank=int(args.lora_rank),
+            rank=int(args.lora_rank) if use_lora else 0,
             alpha=float(args.lora_alpha),
-            target_modules=("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj"),
             dropout=0.0,
         ),
-        enable_audio=True,
-        enable_box_head=True,
+        has_audio=True,
+        has_box_head=True,
     )
     model = HerbOmniV3(
         backbone=m114.model if hasattr(m114, "model") else m114.backbone,
