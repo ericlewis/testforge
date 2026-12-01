@@ -35,6 +35,9 @@ def test_parse_args_defaults_and_overrides() -> None:
     assert cfg.lwf_beta == 0.8
     assert cfg.lwf_tau == 2.0
     assert cfg.max_image_tokens == 128
+    assert cfg.default_image_tokens == 64
+    assert cfg.highres_box_tokens == 144
+    assert cfg.shared_state_max_len == 1024
     assert cfg.local_cache_dir == "/tmp/omniv3_local"
     assert cfg.seed == 20261201
     assert cfg.dry_run is False

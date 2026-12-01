@@ -120,6 +120,9 @@ class OmniV3PilotConfig:
     lwf_beta: float = 0.8
     lwf_tau: float = 2.0
     max_image_tokens: int = 128
+    default_image_tokens: int = 64
+    highres_box_tokens: int = 144
+    shared_state_max_len: int = 1024
     seed: int = 20261201
     dry_run: bool = False
 
@@ -169,6 +172,12 @@ class OmniV3PilotConfig:
             raise ValueError(f"lwf_tau must be > 0.0, got {self.lwf_tau}")
         if self.max_image_tokens <= 0:
             raise ValueError(f"max_image_tokens must be > 0, got {self.max_image_tokens}")
+        if self.default_image_tokens <= 0:
+            raise ValueError(f"default_image_tokens must be > 0, got {self.default_image_tokens}")
+        if self.highres_box_tokens <= 0:
+            raise ValueError(f"highres_box_tokens must be > 0, got {self.highres_box_tokens}")
+        if self.shared_state_max_len <= 0:
+            raise ValueError(f"shared_state_max_len must be > 0, got {self.shared_state_max_len}")
         if self.freeze_below_layer < 0:
             raise ValueError(f"freeze_below_layer must be >= 0, got {self.freeze_below_layer}")
         if not (0.0 < self.llrd <= 1.0):
@@ -1708,7 +1717,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-image-tokens",
         type=int,
         default=128,
-        help="Per-image inline token budget (configurable to match @vp-perf budget).",
+        help="Per-image inline token budget override (legacy alias).",
+    )
+    ap.add_argument(
+        "--default-image-tokens",
+        type=int,
+        default=64,
+        help="Locked #143/#146 L4 budget for noul/choice/score images (default: 64 tokens/img).",
+    )
+    ap.add_argument(
+        "--highres-box-tokens",
+        type=int,
+        default=144,
+        help="Locked #143/#146 L4 budget for box/dense OCR images (default: 144 tokens/img).",
+    )
+    ap.add_argument(
+        "--shared-state-max-len",
+        type=int,
+        default=1024,
+        help="Max sequence length for shared-state block-diagonal 6q SDPA packing (default: 1024).",
     )
     ap.add_argument("--freeze-below-layer", type=int, default=0)
     ap.add_argument("--llrd", type=float, default=0.85)
@@ -1737,6 +1764,9 @@ def parse_args(argv: Sequence[str] | None = None) -> OmniV3PilotConfig:
         lwf_beta=ns.lwf_beta,
         lwf_tau=ns.lwf_tau,
         max_image_tokens=ns.max_image_tokens,
+        default_image_tokens=ns.default_image_tokens,
+        highres_box_tokens=ns.highres_box_tokens,
+        shared_state_max_len=ns.shared_state_max_len,
         freeze_below_layer=ns.freeze_below_layer,
         llrd=ns.llrd,
         seed=ns.seed,
