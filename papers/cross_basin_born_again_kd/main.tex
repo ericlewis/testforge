@@ -34,14 +34,15 @@ Interpolating \texttt{joint\_f4\_s1100\_lr11e6/raw} back toward the \texttt{v1.1
 \texttt{joint\_f4\_s1100} (raw)     & 42.38 & ---   & \textbf{80.42\%} & \textbf{100.0\%} & \textbf{86.20\%} \\
 \texttt{dsbm6\_w75}                 & 42.42 & ---   & 79.75\% & \textbf{100.0\%} & ---     \\
 \textbf{\texttt{wise\_a50}}         & \textbf{42.75} & \textbf{43.21} & 77.42\% & \textbf{100.0\%} & 86.11\% \\
+\texttt{ba\_wisea50\_f0\_s1000}     & 42.50 / 42.81\textsuperscript{\dag} & 42.99 & 79.25\% & 75.0\% & 85.94\% \\
 \bottomrule
 \end{tabular}
-\caption{WiSE-FT Pareto sweep between \texttt{v1.1.4} and \texttt{joint\_f4\_s1100\_lr11e6/raw}. Official 140,178-row DI 0.3 (\texttt{o1}, \texttt{complete: true}) confirms \texttt{wise\_a50} recovers $+0.37$ over raw ($42.38 \to 42.75$, raw $57.05$, breadth $38.52$) while keeping 100\% decisive pairs.}
+\caption{WiSE-FT and Cross-Basin Born-Again KD receipts (\texttt{o1}, \texttt{complete: true}, 140,178 rows; \textsuperscript{\dag}\texttt{o4} = 42.81, raw 57.00, breadth 38.59). \texttt{wise\_a50} recovers $+0.37$ over raw ($42.38 \to 42.75$) while keeping 100\% decisive pairs.}
 \label{tab:wiseft}
 \end{table}
 
 \section{Cross-Basin Born-Again KD \& Protected Replay}
 \label{sec:crossbasin}
-Prior cross-lineage weight merging between \textsc{Herb-150M} (\texttt{z54c}, 43.14 \texttt{o4}) and an independently trained reranker basin (\texttt{ub\_rerank\_stage3b\_r5}, 41.95 \texttt{o4}) degraded DI 0.3 by $-2.08$ to $-3.13$ points (\texttt{runs/spark\_nandi\_minilm\_ablation\_20261129/REPORT.md}). In contrast, a $0.5/0.5$ Born-Again probability ensemble of both teachers outperformed both individual teachers on every shard (91.56\% vs.\ 89.18\% / 83.91\%), with cold Born-Again (\texttt{step3\_s3b\_warm}, 41.63 \texttt{o4}) missing 43.14 solely due to absent \texttt{API-Bank}/tool-calling ($-16.46$) and \texttt{BANKING77}-style intent replay. Cluster D (\textit{in-flight}) tests warm-started cross-basin Born-Again KD with explicit protected replay buckets under \texttt{eval\_firewall\_v1.json} (commit \texttt{911d1fd}).
+Prior cross-lineage weight merging between \textsc{Herb-150M} (\texttt{z54c}, 43.14 \texttt{o4}) and an independently trained reranker basin (\texttt{ub\_rerank\_stage3b\_r5}, 41.95 \texttt{o4}) degraded DI 0.3 by $-2.08$ to $-3.13$ points (\texttt{runs/spark\_nandi\_minilm\_ablation\_20261129/REPORT.md}). In contrast, a $0.5/0.5$ Born-Again probability ensemble of both teachers outperformed both individual teachers on every shard (91.56\% vs.\ 89.18\% / 83.91\%). On Cluster D (8$\times$ RTX PRO 6000 S, receipt: \texttt{\textasciitilde/bucket/ablation\_20261129/herb150m\_cross\_basin\_kd\_campaign/}), live online Cross-Basin Born-Again KD with protected \texttt{API-Bank}/\texttt{BANKING77}/\texttt{RAGTruth}/\texttt{PhishNChips}/\texttt{16K} replay under \texttt{eval\_firewall\_v1.json} (commit \texttt{911d1fd}) produced 11/15 candidates passing all 6 local gates, led by \texttt{ba\_wisea50\_f0\_s1000\_b70/raw} (\texttt{H2} 79.25\%, \texttt{Demo01} 95.45\%, \texttt{v11\_val} 85.94\%, official DI 0.3 \textbf{42.50 \texttt{o1} / 42.81 \texttt{o4}}). While \texttt{ba\_wisea50} improves $+0.12$ \texttt{o1} over \texttt{joint\_f4\_s1100} (42.38), \texttt{v1.1.4} (\textbf{43.03 \texttt{o1}}) remains the top general DI 0.3 anchor, confirming that full-140k DI 0.3 gating is essential before replacing production \texttt{main}.
 
 \end{document}
