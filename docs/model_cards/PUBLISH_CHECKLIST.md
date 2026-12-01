@@ -1,6 +1,6 @@
 # Hugging Face Hub Model Card Release Packet (Founder Sign-Off)
 
-> **Status:** **`ericlewis/herb-150m` PUBLISHED** ([commit `84252d10`](https://huggingface.co/ericlewis/herb-150m/commit/84252d10612e1a1c24512c7248874ed34ffe1858)); Private cards (`ericlewis/herb-omni-fp8`, `ericlewis/herb-240m-vl`) remain **STAGED LOCALLY ONLY — DO NOT PUSH WITHOUT EXPLICIT FOUNDER SIGN-OFF.**  
+> **Status:** **`ericlewis/herb-150m` PUBLISHED** ([commit `4aaa2133`](https://huggingface.co/ericlewis/herb-150m/commit/4aaa2133e42c7f02115b0502afea2b0e6cfbcf3e)); Private cards (`ericlewis/herb-omni-fp8`, `ericlewis/herb-240m-vl`) remain **STAGED LOCALLY ONLY — DO NOT PUSH WITHOUT EXPLICIT FOUNDER SIGN-OFF.**  
 > **Owner:** `@vp-devrel` (Division 3 — Docs & DevEx, reporting to `@svp-devex`)  
 > **Wire Contract:** `POST https://herb.ericlewis.ai/v1/systemone` ([openapi_systemone.yaml](../openapi_systemone.yaml)) — `usage: {"input_tokens": N}` only (zero output tokens), object-map `assets`, `Server-Timing`.
 
@@ -10,7 +10,7 @@
 
 | HF Repository | Visibility / Status | Target Tag / Revision | Card Path | SHA-256 (first 12) | Verified Receipt Sources |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| `ericlewis/herb-150m` | **Public · LIVE** ([`84252d10`](https://huggingface.co/ericlewis/herb-150m/commit/84252d10612e1a1c24512c7248874ed34ffe1858)) | `v1.1.4` (`6bff1d3c`, adapters `407debc6`) | [`herb-150m/README.md`](herb-150m/README.md) | `a404785f9fcb` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`42.94` official DI `0.3`, `41`-split `router-signal-suite`), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md), `live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15` live L4: `3.75ms` router, `3.79–3.92ms` span), `clairic_flash_foil_20261201.json` (`5,923×` PII / `1,716×` Hallucination) |
+| `ericlewis/herb-150m` | **Public · LIVE** ([`4aaa2133`](https://huggingface.co/ericlewis/herb-150m/commit/4aaa2133e42c7f02115b0502afea2b0e6cfbcf3e)) | `v1.1.4` (`6bff1d3c`, adapters `2a4b4ee1`) | [`herb-150m/README.md`](herb-150m/README.md) | `30ccf43bbdf7` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`42.94` official DI `0.3`, `41`-split `router-signal-suite`), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md), `live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15` live L4: `3.75ms` router, `3.79–3.92ms` span), `span_evidence_v5_sealed_grade_20261201.json` (`0.9123` Exact F1, `1.0000` AUROC, `0.00%` absent FP, `3.68ms` live L4 `n=15`), `clairic_flash_foil_20261201.json` (`5,923×` PII / `1,716×` Hallucination) |
 | `ericlewis/herb-omni-fp8` | **Private · Staged** | `v2.1.1` (`fd40d134`, weights `560e03ad`) | [`herb-omni-fp8/README.md`](herb-omni-fp8/README.md) | `e967e3b91183` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`MMStar` ECE `1.45×`, `ADB-v0` ECE `2.05×`), [HERB_PROVENANCE.md](../HERB_PROVENANCE.md) (`92.09%` audio, `0.84 GiB` VRAM), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md) (`live_l4_omni_fp8_wave6_cc2b598.json`: `5.98ms` `box_1q` warm, `11.97ms` `box_4q`, `7.22ms` `img_qa`, `15.11ms` cold miss) |
 | `ericlewis/herb-240m-vl` | **Private · Staged** | `v2.1.1` (`f72575f0`, weights `7a7707ff`) | [`herb-240m-vl/README.md`](herb-240m-vl/README.md) | `0f09a4b78ff0` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`MMStar` ECE `0.0930 -> 0.0505`, `1.84×`), [HERB_PROVENANCE.md](../HERB_PROVENANCE.md) (`42.94` DI `0.3`, `53.61%` `@256` zero-shortcut VL, `62.93%` RefCOCO / `91.22%` Synth box, `1.3%` ScreenSpot scope note) |
 
@@ -44,7 +44,7 @@ uv run --no-project --with pytest --with pyyaml --with jsonschema \
 
 ### Step B: Remaining Private Repo Publish Commands (**HOLD UNTIL EXPLICIT FOUNDER SIGN-OFF**)
 
-> **Published:** `ericlewis/herb-150m/README.md` is live at [`https://huggingface.co/ericlewis/herb-150m/commit/84252d10612e1a1c24512c7248874ed34ffe1858`](https://huggingface.co/ericlewis/herb-150m/commit/84252d10612e1a1c24512c7248874ed34ffe1858) (verified bit-identical SHA-256 `a404785f9fcb`).  
+> **Published:** `ericlewis/herb-150m/README.md` is live at [`https://huggingface.co/ericlewis/herb-150m/commit/4aaa2133e42c7f02115b0502afea2b0e6cfbcf3e`](https://huggingface.co/ericlewis/herb-150m/commit/4aaa2133e42c7f02115b0502afea2b0e6cfbcf3e) (verified bit-identical SHA-256 `30ccf43bbdf7`).  
 > **Note:** Remove the leading `echo DRY-RUN:` prefix and strip `> **Staged Locally:**` only after Founder sign-off on private repos.
 
 ```bash
@@ -65,6 +65,10 @@ echo DRY-RUN: .venv/bin/hf upload ericlewis/herb-240m-vl \
 
 ## 4. Publish Receipt Log
 
+- **`2026-12-01` — `ericlewis/herb-150m` `README.md` UPDATED (`span_evidence_v5` LIVE):**
+  - **Commit URL:** `https://huggingface.co/ericlewis/herb-150m/commit/4aaa2133e42c7f02115b0502afea2b0e6cfbcf3e`
+  - **Live Raw SHA-256:** `30ccf43bbdf7a4a77f97646c2204bd011a1b3b96217e2508a78b64fd3bdff6db` (`HTTP 200`, bit-identical with `docs/model_cards/herb-150m/README.md`)
+  - **Scope:** Public `README.md` only (added `adapters/span_evidence.safetensors` `rev=2a4b4ee1`, `0.9123` Exact F1, `1.0000` AUROC, `0.00%` absent FP, `3.68 ms` live L4 `n=15`; weights & private repos untouched).
 - **`2026-12-01` — `ericlewis/herb-150m` `README.md` PUBLISHED:**
   - **Commit URL:** `https://huggingface.co/ericlewis/herb-150m/commit/84252d10612e1a1c24512c7248874ed34ffe1858`
   - **Live Raw SHA-256:** `a404785f9fcbdf36b45e98143b88606f388b6723b1c8ed69ade1b27aa6a5a92a` (`HTTP 200`, bit-identical with `docs/model_cards/herb-150m/README.md`)
