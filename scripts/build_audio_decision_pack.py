@@ -206,26 +206,42 @@ def _generate_split_rows(
         "mid_tone": "Mid-frequency tone between 500 Hz and 1100 Hz",
         "high_tone": "High-frequency treble tone above 1600 Hz",
     }
-    for i in range(n_per_family):
-        mode = ["silence", "low_tone", "mid_tone", "high_tone"][i % 4]
-        if mode == "silence":
-            wav = _wav_bytes_from_float(_synth_waveform("silence", 0.0, noise_std=1e-4 if is_eval else 2e-4, rng=rng))
-            cap = "A silent dead-microphone audio clip with no tonal signal."
-        elif mode == "low_tone":
-            f = rng.uniform(140.0, 320.0) + freq_offset
-            wav = _wav_bytes_from_float(_synth_waveform("sine", f, rng=rng))
-            cap = f"A low-frequency bass sine tone around {int(f)} Hz."
-        elif mode == "mid_tone":
-            f = rng.uniform(550.0, 950.0) + freq_offset
-            wav = _wav_bytes_from_float(_synth_waveform("harmonic", f, rng=rng))
-            cap = f"A mid-frequency harmonic tone around {int(f)} Hz."
-        else:
-            f = rng.uniform(1750.0, 2600.0) + freq_offset
-            wav = _wav_bytes_from_float(_synth_waveform("square", f, rng=rng))
-            cap = f"A high-frequency treble tone around {int(f)} Hz."
+    band_modes = ["silence", "low_tone", "mid_tone", "high_tone"]
+    non_high_modes = ["silence", "low_tone", "mid_tone"]
 
+    def _band_audio(mode: str) -> tuple[bytes, str]:
+        if mode == "silence":
+            return (
+                _wav_bytes_from_float(_synth_waveform("silence", 0.0, noise_std=1e-4 if is_eval else 2e-4, rng=rng)),
+                "A silent dead-microphone audio clip with no tonal signal.",
+            )
+        if mode == "low_tone":
+            f = rng.uniform(140.0, 320.0) + freq_offset
+            return (
+                _wav_bytes_from_float(_synth_waveform("sine", f, rng=rng)),
+                f"A low-frequency bass sine tone around {int(f)} Hz.",
+            )
+        if mode == "mid_tone":
+            f = rng.uniform(550.0, 950.0) + freq_offset
+            return (
+                _wav_bytes_from_float(_synth_waveform("harmonic", f, rng=rng)),
+                f"A mid-frequency harmonic tone around {int(f)} Hz.",
+            )
+        f = rng.uniform(1750.0, 2600.0) + freq_offset
+        return (
+            _wav_bytes_from_float(_synth_waveform("square", f, rng=rng)),
+            f"A high-frequency treble tone around {int(f)} Hz.",
+        )
+
+    ac_choice_idx = 0
+    ac_noul_idx = 0
+    ac_score_idx = 0
+    for i in range(n_per_family):
         tt = ["choice", "noul", "noul", "score"][i % 4]
         if tt == "choice":
+            mode = band_modes[ac_choice_idx % len(band_modes)]
+            ac_choice_idx += 1
+            wav, cap = _band_audio(mode)
             rows.append(_make_row(
                 row_id=f"{split}_ac_{i:05d}",
                 split=split,
@@ -241,7 +257,10 @@ def _generate_split_rows(
                 out_dir=out_dir,
             ))
         elif tt == "noul":
-            is_high = mode == "high_tone"
+            is_high = (ac_noul_idx % 2 == 0)
+            mode = "high_tone" if is_high else non_high_modes[(ac_noul_idx // 2) % len(non_high_modes)]
+            ac_noul_idx += 1
+            wav, cap = _band_audio(mode)
             rows.append(_make_row(
                 row_id=f"{split}_ac_{i:05d}",
                 split=split,
@@ -257,10 +276,11 @@ def _generate_split_rows(
                 out_dir=out_dir,
             ))
         else:
-            snr_noise = [0.40, 0.22, 0.08, 0.02, 0.0][i % 5]
-            f_s = 660.0 + freq_offset + (i % 7) * 25.0
+            snr_noise = [0.40, 0.22, 0.08, 0.02, 0.0][ac_score_idx % 5]
+            f_s = 660.0 + freq_offset + (ac_score_idx % 7) * 25.0
             wav_s = _wav_bytes_from_float(_synth_waveform("sine", f_s, noise_std=snr_noise, rng=rng))
-            gold_s = str((i % 5) + 1)
+            gold_s = str((ac_score_idx % 5) + 1)
+            ac_score_idx += 1
             rows.append(_make_row(
                 row_id=f"{split}_ac_{i:05d}",
                 split=split,
@@ -282,13 +302,18 @@ def _generate_split_rows(
         "monotone": "Flat monotone steady-pitch cadence",
         "urgent_alarm": "Alternating urgent dual-tone alarm cadence",
     }
+    pros_modes = ["rising_question", "falling_statement", "monotone", "urgent_alarm"]
+    pros_wtypes = {"rising_question": "rising", "falling_statement": "falling", "monotone": "sine", "urgent_alarm": "alarm"}
+    pr_choice_idx = 0
+    pr_noul_q0_idx = 0
+    pr_noul_q1_idx = 0
     for i in range(n_per_family):
-        pmode = ["rising_question", "falling_statement", "monotone", "urgent_alarm"][i % 4]
-        base_f = rng.uniform(160.0, 240.0) + freq_offset
-        wtype = {"rising_question": "rising", "falling_statement": "falling", "monotone": "sine", "urgent_alarm": "alarm"}[pmode]
-        wav = _wav_bytes_from_float(_synth_waveform(wtype, base_f, rng=rng))
-        cap = f"Audio clip with {pros_opts[pmode].lower()}."
         if i % 2 == 0:
+            pmode = pros_modes[pr_choice_idx % len(pros_modes)]
+            pr_choice_idx += 1
+            base_f = rng.uniform(160.0, 240.0) + freq_offset
+            wav = _wav_bytes_from_float(_synth_waveform(pros_wtypes[pmode], base_f, rng=rng))
+            cap = f"Audio clip with {pros_opts[pmode].lower()}."
             rows.append(_make_row(
                 row_id=f"{split}_pr_{i:05d}",
                 split=split,
@@ -304,13 +329,22 @@ def _generate_split_rows(
                 out_dir=out_dir,
             ))
         else:
-            ask_rising = (i % 4 == 1)
-            q_txt = (
-                "Does the pitch contour rise toward the end like a question?"
-                if ask_rising
-                else "Does the audio exhibit an urgent alternating alarm cadence?"
-            )
-            g_bool = (pmode == "rising_question") if ask_rising else (pmode == "urgent_alarm")
+            ask_rising = ((i // 2) % 2 == 0)
+            if ask_rising:
+                q_txt = "Does the pitch contour rise toward the end like a question?"
+                g_bool = (pr_noul_q0_idx % 2 == 0)
+                neg_modes = ["falling_statement", "monotone", "urgent_alarm"]
+                pmode = "rising_question" if g_bool else neg_modes[(pr_noul_q0_idx // 2) % len(neg_modes)]
+                pr_noul_q0_idx += 1
+            else:
+                q_txt = "Does the audio exhibit an urgent alternating alarm cadence?"
+                g_bool = (pr_noul_q1_idx % 2 == 1)
+                neg_modes = ["rising_question", "falling_statement", "monotone"]
+                pmode = "urgent_alarm" if g_bool else neg_modes[(pr_noul_q1_idx // 2) % len(neg_modes)]
+                pr_noul_q1_idx += 1
+            base_f = rng.uniform(160.0, 240.0) + freq_offset
+            wav = _wav_bytes_from_float(_synth_waveform(pros_wtypes[pmode], base_f, rng=rng))
+            cap = f"Audio clip with {pros_opts[pmode].lower()}."
             rows.append(_make_row(
                 row_id=f"{split}_pr_{i:05d}",
                 split=split,
@@ -366,13 +400,14 @@ def _generate_split_rows(
                 out_dir=out_dir,
             ))
 
+    av_palette = [(35, 110, 210), (45, 150, 90), (200, 60, 50), (210, 140, 35)]
+    av_combos = [(nv, m) for nv in (2, 3, 4, 5) for m in (True, False)]
     for i in range(n_per_family):
-        n_vis = [2, 3, 4, 5][i % 4]
-        match = (i % 2 == 0)
-        n_aud = n_vis if match else ([c for c in (2, 3, 4, 5) if c != n_vis][(i // 2) % 3])
+        n_vis, match = av_combos[i % len(av_combos)]
+        n_aud = n_vis if match else ([c for c in (2, 3, 4, 5) if c != n_vis][(i // len(av_combos)) % 3])
         f_av = 480.0 + freq_offset + (i % 8) * 35.0
         wav = _wav_bytes_from_float(_synth_bursts(n_aud, f_av))
-        col = (35, 110, 210) if match else (200, 60, 50)
+        col = av_palette[rng.randrange(len(av_palette))]
         img = _render_marker_image(n_vis, col, bg_rgb)
         rows.append(_make_row(
             row_id=f"{split}_av_{i:05d}",
