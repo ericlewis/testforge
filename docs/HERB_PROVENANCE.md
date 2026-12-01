@@ -197,8 +197,18 @@ flowchart TB
 | Ettin-150M Reranker Phase B (`pb_ettin150m_rerank_s2`) | `~/bucket/ablation_20261129/phase_b_full_r5/pb_ettin150m_rerank_s2` | Ettin-150M reranker | DI 0.3 `37.26 o1` (`52.63 raw`, 320 unsupported) — NO-GO |
 | UltraBERT Reranker Stage 3b (`ub_rerank_stage3b_r5` & DSBM) | `~/bucket/ablation_20261129/ub_rerank_stage3b_r5`, `ub_rerank_stage3b_dsbm_r5` | Phase B `pb_ub_rerank_lr3e5_s2` | Stage 3b: `41.42 o1 / 41.95 o4`; DSBM: `41.47 o1 / 41.64 o4` — NO-GO vs `herb-150m` |
 | Born-Again Reranker R3 (`step3_s3b_warm`) | `~/bucket/ablation_20261129/ub_rerank_born_again_r5/step3_s3b_warm` | Stage 3b R5 warm start | DI 0.3 `41.33 o1 / 41.63 o4` (`sgd=0.0`, `sb=0.0`, `router=15.94`) — **NO-GO** |
-| Born-Again Reranker R5 (`ub_rerank_born_again_r5`) | Active on Vast R5 (`63106434`) -> `~/bucket/ablation_20261129/ub_rerank_born_again_r5/` | Phase B / Stage 3b | Training in progress (pending DI 0.3 `full o1/o4` & QA grading) |
+| Born-Again Reranker R5 (`ub_rerank_born_again_r5`) | Active on Vast R5 (`63106434`) -> `~/bucket/ablation_20261129/ub_rerank_born_again_r5/` | Phase B / Stage 3b | Step `3500` complete; `fixed1k o1 = 41.81` (`know=19.2%`, `+4.9pp` vs `v1.1.4`); `di03_full_o1/o4` + bucket sync in progress |
 | MiniMind-3o Decision Ablations | `runs/minimind_3o_decision_20261130/text/` | MiniMind-3o | `fixed1k` DI 0.3 `7.19–7.42` (`bidir_flat`, `causal_tree`, `frozen500`) — **NO-GO** (early research) |
+
+## Verified Data Packs & Sealed Release Gates (2026-12-01)
+
+| Artifact | Location (`~/bucket/...`) | Rows / Pairs | QA Integrity & Verification Notes |
+| :--- | :--- | ---: | :--- |
+| Stage 3 Ready Knowledge/Code/Causal Promotions | `stage3_ready/{v38,v39,v41,v42,v43,v45}_*_karpo_kd.parquet` | 332,000 | Promoted from `stage3_chunks/` with `null=0`, `empty_teacher_probs=0`, `bad=0`, SHA-256 + `.done` markers |
+| Stage 3 Ready `v26_knowledge_arts_120k` | `stage3_ready/v26_knowledge_arts_120k_karpo_kd.parquet` | 120,000 | `120/120` chunks merged (`zstd`, `65.3 MB`, `sha256=a2a7f9cb...`), `0` overlap vs `v28_clean_hard_*`; `v40` & `v44` (`60k`+`60k`) verified `100%` already represented in `v49_super380m_part2` / `v50_super380m_v44real` / `v51_tr_o4_part1` |
+| `v1.1.5` Flywheel `entity_other_v1` Pack | `data_packs/entity_other_v1/{train,eval_sealed}.jsonl` | 4,380 / 502 | 7 disjoint train workflows; 3 sealed eval workflows (`repair_triage`, `invoice_matching`, `other_sink_demo01_sealed`); `v1.1.4` (`6bff1d3c`) reference baseline archived in `baseline_v114_receipt.json` (combined decisive-pair `38.33%`, H2 `seed=9115` macro `66.58%`) |
+| Multi-Image Cross-Reference `box` Sealed Bench | `eval_harness/multi_image_box_sealed_v1/manifest_sealed_v1.jsonl` | 150 pairs | `120` present (`easy`/`hard_distractor`/`small_scale`) + `30` target-absent controls (`seed=20261201`), SHA-256 frozen; graded by `src/testforge/eval/multi_image_box_bench.py` |
+| TypeSafe `/v1/systemone` Live Parity Suite | `scripts/verify_typesafe_parity.py` | 5 checks | Verified `5/5` HTTP `200` on `herb-proxy` (`aa07f08`): `jev-latest` alias + nested `criteria` + multimodal auto-routing (`herb-latest`/`jev-latest` -> `herb-omni`) |
 
 ## Primary Provenance Sources
 
