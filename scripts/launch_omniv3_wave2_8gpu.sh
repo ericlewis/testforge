@@ -30,7 +30,7 @@ export PYTHONPATH="$REPO_DIR/src:$REPO_DIR/scripts"
 
 B="hf://buckets/ericlewis/tern-decisions-master-v20-bucket"
 OUT_B="$B/research/omni_v3_wave2_8gpu_campaign"
-CLUSTER_A_ARM="${CLUSTER_A_ARM:-armC_ultravbert_svd_r32_s05}"
+CLUSTER_A_ARM="${CLUSTER_A_ARM:-armA_gated_lora_r64}"
 
 echo "[wave2-8gpu] Stage 0: Direct HF Bucket -> /dev/shm sync at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "$HF_BIN" buckets sync "$B/ablation_20261129/herb150m_v114_campaign_r2/release_v114_staged" "$DATA_DIR/base_v114"
@@ -90,20 +90,20 @@ CUDA_VISIBLE_DEVICES=3 "$PY_BIN" "$TRAINER" \
   --out-dir "$OUT_DIR/w2_uvb_r64_hi256" > "$OUT_DIR/w2_uvb_r64_hi256.log" 2>&1 &
 PIDS+=($!)
 
-# GPU 4: Cluster A Warm-Start + Wave 2 Vision/Noul Continuation (preserves Audio/AV + boosts MME/MMStar)
+# GPU 4: Cluster A Winner (armA_gated_lora_r64) Warm-Start + Wave 2 Vision/Noul Continuation (97% Audio + MME/MMStar!)
 CUDA_VISIBLE_DEVICES=4 "$PY_BIN" "$TRAINER" \
-  --arm gated_lora --lora-rank 32 --lora-alpha 32.0 --highres-image-tokens 144 $INIT_FLAG \
+  --arm gated_lora --lora-rank 64 --lora-alpha 64.0 --highres-image-tokens 144 $INIT_FLAG \
   --stage1-steps 100 --stage2-steps 1500 --noul-boost 1.3 --box-weight 0.15 --seed 3274 \
   --local-dir "$DATA_DIR" --vision-pack-dir "$PACK_DIR" --sealed-box-manifest "$SEALED_LOCAL" \
-  --out-dir "$OUT_DIR/w2_cont_r32_noul13" > "$OUT_DIR/w2_cont_r32_noul13.log" 2>&1 &
+  --out-dir "$OUT_DIR/w2_cont_r64_noul13" > "$OUT_DIR/w2_cont_r64_noul13.log" 2>&1 &
 PIDS+=($!)
 
-# GPU 5: Noul-Heavy Grounding Arm (1.5x binary vision noul + claim_verify contrastive boost)
+# GPU 5: Cluster A Winner (armA_gated_lora_r64) Warm-Start + High-Res 256 + Noul 1.5x Grounding Arm
 CUDA_VISIBLE_DEVICES=5 "$PY_BIN" "$TRAINER" \
-  --arm gated_lora --lora-rank 64 --lora-alpha 64.0 --highres-image-tokens 144 \
-  --stage1-steps 250 --stage2-steps 1400 --noul-boost 1.5 --box-weight 0.10 --seed 3275 \
+  --arm gated_lora --lora-rank 64 --lora-alpha 64.0 --highres-image-tokens 256 $INIT_FLAG \
+  --stage1-steps 100 --stage2-steps 1500 --noul-boost 1.5 --box-weight 0.10 --seed 3275 \
   --local-dir "$DATA_DIR" --vision-pack-dir "$PACK_DIR" --sealed-box-manifest "$SEALED_LOCAL" \
-  --out-dir "$OUT_DIR/w2_lora_r64_noul15" > "$OUT_DIR/w2_lora_r64_noul15.log" 2>&1 &
+  --out-dir "$OUT_DIR/w2_cont_r64_hi256_noul15" > "$OUT_DIR/w2_cont_r64_hi256_noul15.log" 2>&1 &
 PIDS+=($!)
 
 # GPU 6: High-Res 256px Patch Coverage Arm (defect/cracked-screen/fine-grained inspection specialist)
