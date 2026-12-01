@@ -38,7 +38,7 @@ echo "[wave25-8gpu] Stage 0: Syncing models + omniv3_vision_wave2 + sealed box i
 "$HF_BIN" buckets sync "$B/data_packs/omniv3_vision_wave2" "$DATA_DIR/omniv3_vision_wave2"
 "$HF_BIN" buckets sync "$B/eval_harness/multi_image_box_sealed_v1" "$DATA_DIR/eval_harness/multi_image_box_sealed_v1"
 "$HF_BIN" buckets cp "$B/research/omni_v3_8gpu_campaign/armA_gated_lora_r64/omni_v3_trainable.safetensors" "$DATA_DIR/cluster_a_winner/omni_v3_trainable.safetensors"
-"$HF_BIN" download ericlewis/ultravbert-base-mit --local-dir "$WORK_ROOT/ultravbert_mit" --include "*.safetensors" "config.json"
+"$HF_BIN" download athrael-soju/UltraVBERT --local-dir "$WORK_ROOT/ultravbert_mit" --include "*.safetensors" "config.json"
 
 TRAINER="$REPO_DIR/scripts/train_omni_v3_wave25_infonce.py"
 BOX_MAN="$DATA_DIR/eval_harness/multi_image_box_sealed_v1/manifest_sealed_v1.jsonl"
