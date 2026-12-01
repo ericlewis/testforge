@@ -135,8 +135,9 @@ Adding **`"type": "span"`** brings **calibrated token-level extraction and attri
 ```
 
 ### 3.1 Offset & Unicode Safety Contract (Rust <-> Python <-> JS)
-- **`start` and `end`** are **0-based, half-open Unicode scalar code-point offsets** (`text[start:end]` in Python, `Array.from(text).slice(start, end).join("")` in JS, and `char_indices()` in Rust).
-- For ASCII-only strings, UTF-8 byte offsets, UTF-16 code units (`String.prototype.slice`), and Unicode scalar offsets are identical. When non-BMP characters (e.g. emoji) appear in `target`, the server MUST also emit optional `utf16_start` / `utf16_end` if `utf16_start != start` so browser DOM ranges stay exact with zero client re-indexing!
+- **Raw Unescaped `target_text` Pin (JSON-Escaping Trap):** Compact JSON rendering escapes quotes (`\"`) and newlines (`\n`), which shifts byte/char indices relative to raw `state[target]`. Both Python and Rust MUST compute tokenizer offsets strictly against the **raw unescaped `target_text`** (never JSON-escaped bytes) and return **HTTP `422`** if `state` is a JSON object and `target` is missing or resolves to a non-string value.
+- **`start` and `end`** are **0-based, half-open Unicode scalar code-point offsets** (`text[start:end]` in Python, `Array.from(text).slice(start, end).join("")` in JS).
+- **Rust `tokenizers` Conversion Pin:** `tokenizers::Encoding::get_offsets()` yields UTF-8 byte offsets; Rust `api.rs` converts byte offsets to Unicode scalar offsets via `.chars().count()` for `start`/`end` and `.encode_utf16().count()` for optional `utf16_start`/`utf16_end` (emitted whenever `utf16_start != start`), stripping leading BPE whitespace markers (`Ġ`/`▁`) before slicing.
 - **Invariant:** `0 <= start < end <= target_char_len` and `spans[i].text == target_text[start:end]` verbatim.
 - **Empty / Abstention:** When no span exceeds `threshold`, return `"spans": []` with calibrated `present_prob` (e.g. `0.04`) — never fabricate low-confidence hallucinated offsets.
 
