@@ -597,7 +597,9 @@ def _resolve_default_paths(
     if not herb150m.is_file():
         herb150m = None
     herb_omni = bucket_dir / "eval_harness" / "herb_omni_clairic_foil_20261201.json"
-    herb150m_perf = bucket_dir / "perf" / "live_adapters_20261201" / "live_l4_track2_router_and_span_herb_sha_1f3163d.json"
+    herb150m_perf = bucket_dir / "perf" / "live_adapters_20261201" / "live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json"
+    if not herb150m_perf.is_file():
+        herb150m_perf = bucket_dir / "perf" / "live_adapters_20261201" / "live_l4_track2_router_and_span_herb_sha_1f3163d.json"
     if not herb150m_perf.is_file():
         herb150m_perf = bucket_dir / "perf" / "track2_router_lora_20261201" / "blossom_router_and_span_premerged_receipt.json"
     herb_omni_perf = bucket_dir / "perf" / "live_post_wave1_20261201" / "omni_v211_summary.json"
