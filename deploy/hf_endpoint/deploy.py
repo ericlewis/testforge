@@ -47,7 +47,6 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
         "instance_size": "x1",
         "min_replica": 1,
         "max_replica": 5,
-        "scale_to_zero_timeout": 15,
         "endpoint_type": "public",
         "runtime": "rust",
         "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598",
@@ -138,8 +137,12 @@ def validate_deploy_safety(args: argparse.Namespace) -> None:
         )
 
 
-def _resolve_scaling(args: argparse.Namespace, existing_raw: dict[str, Any] | None = None) -> tuple[int, int, int]:
-    """Resolve scaling parameters, preserving existing live values on update when flags are omitted."""
+def _resolve_scaling(args: argparse.Namespace, existing_raw: dict[str, Any] | None = None) -> tuple[int, int, int | None]:
+    """Resolve scaling parameters, preserving existing live values on update when flags are omitted.
+
+    HF Dedicated Inference Endpoints rejects `scaleToZeroTimeout` whenever `minReplica > 0`,
+    so `scale_to_zero_timeout` is returned as `None` for always-on (`min_r >= 1`) configs.
+    """
     existing_scaling = (existing_raw or {}).get("compute", {}).get("scaling", {}) if existing_raw else {}
     min_r = (
         args.min_replica
@@ -151,11 +154,15 @@ def _resolve_scaling(args: argparse.Namespace, existing_raw: dict[str, Any] | No
         if args.max_replica is not None
         else int(existing_scaling.get("maxReplica", DEFAULT_MAX_REPLICA))
     )
-    s2z = (
-        args.scale_to_zero_timeout
-        if args.scale_to_zero_timeout is not None
-        else int(existing_scaling.get("scaleToZeroTimeout", DEFAULT_SCALE_TO_ZERO_TIMEOUT))
-    )
+    s2z: int | None
+    if min_r > 0:
+        s2z = None
+    else:
+        s2z = (
+            args.scale_to_zero_timeout
+            if args.scale_to_zero_timeout is not None
+            else int(existing_scaling.get("scaleToZeroTimeout", DEFAULT_SCALE_TO_ZERO_TIMEOUT))
+        )
     return min_r, max_r, s2z
 
 
