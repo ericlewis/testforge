@@ -35,6 +35,27 @@ DEFAULT_MAX_REPLICA = 5
 DEFAULT_SCALE_TO_ZERO_TIMEOUT = 15
 PLAYGROUND_PROTECTED_ENDPOINTS = frozenset({"herb-150m-rs"})
 
+DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
+    "herb-380m-rs": {
+        "repo": "ericlewis/herb-380m",
+        "name": "herb-380m-rs",
+        "namespace": "ericlewis",
+        "vendor": "aws",
+        "region": "us-east-1",
+        "instance_type": "nvidia-l4",
+        "instance_size": "x1",
+        "min_replica": 0,
+        "max_replica": 5,
+        "scale_to_zero_timeout": 15,
+        "endpoint_type": "public",
+        "runtime": "rust",
+        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598",
+        "port": 8000,
+        "health_route": "/health",
+        "env": ["HERB_WARMUP=1"],
+    },
+}
+
 
 def upload_handler_files(api: HfApi, repo_id: str) -> tuple[str | None, str]:
     """Uploads `handler.py`, `server.py`, and `requirements.txt` to the Hub repo in one commit."""
@@ -813,7 +834,13 @@ def run_smoke_tests(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Deploy Herb-150M to Hugging Face Dedicated Inference Endpoints.")
+    p = argparse.ArgumentParser(description="Deploy Herb models to Hugging Face Dedicated Inference Endpoints.")
+    p.add_argument(
+        "--preset",
+        default=None,
+        choices=sorted(DEPLOY_PRESETS.keys()),
+        help="Optional turnkey deployment preset (explicit CLI flags override preset values).",
+    )
     p.add_argument("--repo", default="ericlewis/herb-150m")
     p.add_argument("--name", default="herb-150m")
     p.add_argument("--namespace", default="ericlewis")
@@ -851,7 +878,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Override playground endpoint protection (allows replacing herb-150m-rs with a non-playground image).",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.preset:
+        preset_cfg = DEPLOY_PRESETS[args.preset]
+        raw_argv = list(sys.argv[1:] if argv is None else argv)
+        explicit_flags = {tok.split("=", 1)[0] for tok in raw_argv if tok.startswith("--")}
+        for field, val in preset_cfg.items():
+            if field == "env":
+                args.env = list(val) + list(args.env or [])
+                continue
+            flag = "--" + field.replace("_", "-")
+            if flag not in explicit_flags:
+                setattr(args, field, val)
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

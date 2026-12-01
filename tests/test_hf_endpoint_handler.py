@@ -848,6 +848,34 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(rc, 0)
             out_json = json.loads(buf.getvalue())
             self.assertTrue(out_json["dry_run"])
+
+            # 5. Turnkey --preset herb-380m-rs L4 launch spec (rust-sha-cc2b598, HERB_WARMUP=1, CLI overrides respected)
+            buf380 = io.StringIO()
+            with patch("sys.stdout", buf380):
+                rc380 = deploy_mod.main(
+                    [
+                        "--preset",
+                        "herb-380m-rs",
+                        "--revision",
+                        "deadbeef",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc380, 0)
+            plan380 = json.loads(buf380.getvalue())
+            self.assertTrue(plan380["dry_run"])
+            self.assertEqual(plan380["name"], "herb-380m-rs")
+            self.assertEqual(plan380["repository"], "ericlewis/herb-380m")
+            self.assertEqual(plan380["revision"], "deadbeef")
+            self.assertEqual(plan380["runtime"], "rust")
+            self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598")
+            self.assertEqual(plan380["custom_image"]["port"], 8000)
+            self.assertEqual(plan380["scaling"], {"min_replica": 0, "max_replica": 5, "scale_to_zero_timeout": 15})
+            self.assertEqual(plan380["env"]["HERB_WARMUP"], "1")
+            self.assertEqual(plan380["env"]["HERB_DTYPE"], "auto")
+            preset_args = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--max-replica", "2"])
+            self.assertEqual(preset_args.instance_type, "nvidia-l4")
+            self.assertEqual(preset_args.max_replica, 2)
             self.assertEqual(out_json["scaling"]["max_replica"], 5)
 
     def test_export_quants_accepts_local_source_dir(self) -> None:
