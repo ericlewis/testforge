@@ -306,6 +306,32 @@ WORKBENCH_HTML = r"""<!doctype html>
     border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.04);
     font: 10px var(--mono); color: var(--muted);
   }
+
+  /* ---- Live /v1/systemone Visual Readout Cards (View 2 Lab) ---- */
+  .live-herb-card {
+    border-color: rgba(60, 208, 140, 0.28);
+    background: linear-gradient(155deg, rgba(26, 92, 72, 0.16), var(--surface-solid) 48%);
+  }
+  .live-outcome-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 11px 14px; border-radius: 10px;
+    background: rgba(26, 92, 72, 0.26); border: 1px solid rgba(60, 208, 140, 0.36);
+  }
+  .live-outcome-bar strong { font-size: 14px; color: var(--fg); letter-spacing: -0.01em; }
+  .live-judgments-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+  .live-j-card {
+    padding: 11px 12px; border-radius: 10px; background: var(--well); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .live-j-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; }
+  .live-j-head strong { color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prob-row { display: grid; grid-template-columns: minmax(64px, 0.9fr) minmax(56px, 1.3fr) 38px; align-items: center; gap: 7px; font-size: 11px; color: var(--muted); }
+  .prob-row.is-top { color: var(--fg); font-weight: 600; }
+  .prob-track { display: block; height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); overflow: hidden; }
+  .prob-fill { display: block; height: 100%; border-radius: 999px; background: var(--emerald); transition: width 0.28s ease; }
+  .prob-row:not(.is-top) .prob-fill { background: rgba(142, 163, 152, 0.45); }
+  .prob-val { text-align: right; font: 10.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
+  .preset-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 </style>
 </head>
 <body>
@@ -455,6 +481,32 @@ WORKBENCH_HTML = r"""<!doctype html>
           </div>
           <pre id="lab-out" class="out">Select a workflow and run a comparison, diagnosis, or intervention probe.</pre>
         </div>
+      </div>
+      <div class="card live-herb-card">
+        <h2>
+          Live Herb /v1/systemone Inference Bench
+          <span id="live-herb-telemetry" class="badge lime">herb.ericlewis.ai/v1/systemone</span>
+        </h2>
+        <p class="sub">Score the active workflow &amp; State JSON directly against the canonical live Herb endpoint with calibrated probability distributions and edge telemetry.</p>
+        <div class="row-actions">
+          <select id="live-herb-model" aria-label="Live Herb model" style="width:auto">
+            <option value="herb-latest">herb-latest (150M)</option>
+            <option value="herb-150m">herb-150m</option>
+            <option value="herb-omni">herb-omni (340M)</option>
+            <option value="herb-omni-340m">herb-omni-340m</option>
+          </select>
+          <select id="live-herb-orders" aria-label="Permutation orders" style="width:auto">
+            <option value="1">orders=1 (fast)</option>
+            <option value="2">orders=2 (debiased)</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted)">
+            <input id="live-herb-nostore" type="checkbox" /> Bypass edge cache (no-store)
+          </label>
+          <button type="button" class="btn coral" id="btn-lab-live-herb">Run Live on Herb ↗</button>
+        </div>
+        <div id="live-herb-visual"></div>
+        <div id="live-herb-presets" class="preset-bar" hidden></div>
+        <pre id="live-herb-snippet" class="out" hidden></pre>
       </div>
     </div>
   </section>
@@ -1448,6 +1500,91 @@ document.getElementById('btn-lab-diagnose')?.addEventListener('click', async () 
   } catch (e) { showToast(e.message, 'error'); }
 });
 
+function renderLiveHerbResult(res) {
+  const wrap = document.getElementById('live-herb-visual');
+  const pill = document.getElementById('live-herb-telemetry');
+  if (!wrap) return;
+  const tr = res?.trace || {};
+  const tel = res?.telemetry || {};
+  const out = tr.outcome || {};
+  const parts = [res?.model || 'herb-latest'];
+  if (tel.upstream) parts.push('up:' + tel.upstream);
+  if (tel.upstream_ms != null) parts.push(tel.upstream_ms + 'ms');
+  if (tel.cache) parts.push(tel.cache);
+  if (tr.latency_ms != null) parts.push(Math.round(Number(tr.latency_ms)) + 'ms total');
+  if (pill) pill.textContent = parts.join(' · ');
+
+  const juds = Object.values(tr.judgments || {});
+  const cards = juds.map(j => {
+    const labels = j.option_labels || j.option_ids || [];
+    const probs = j.probs || [];
+    const topIdx = Number(j.top_index ?? -1);
+    const bars = labels.map((lbl, i) => {
+      const p = Number(probs[i] || 0);
+      const pctVal = Math.round(p * 100);
+      return '<div class="prob-row' + (i === topIdx ? ' is-top' : '') + '">'
+        + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(lbl) + '</span>'
+        + '<span class="prob-track"><span class="prob-fill" style="width:' + pctVal + '%"></span></span>'
+        + '<span class="prob-val">' + pctVal + '%</span>'
+        + '</div>';
+    }).join('');
+    return '<div class="live-j-card">'
+      + '<div class="live-j-head"><strong>' + esc(j.qid) + '</strong><span class="badge sky">' + esc(String(j.kind || 'choice').toUpperCase()) + '</span></div>'
+      + bars
+      + '<div style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)">'
+      + '<span>' + esc(j.target_semantics || '') + '</span>'
+      + '<span class="code">' + Math.round(Number(j.confidence || 0) * 100) + '% conf</span>'
+      + '</div></div>';
+  }).join('');
+
+  wrap.innerHTML = '<div class="live-outcome-bar">'
+    + '<span><span class="kpi-lbl" style="display:block">Policy Decision</span><strong>' + esc(out.action || out.label || 'evaluated') + '</strong></span>'
+    + '<span class="badge ok">' + esc(out.reason || ('workflow: ' + (res?.workflow_id || ''))) + '</span>'
+    + '</div>'
+    + '<div class="live-judgments-grid" style="margin-top:10px">' + cards + '</div>';
+}
+
+let HERB_PRESETS = [];
+async function loadLiveHerbCatalog() {
+  try {
+    const data = await apiGet('/api/herb/models');
+    const sel = document.getElementById('live-herb-model');
+    if (sel && Array.isArray(data.models) && data.models.length) {
+      syncSelectOptions(sel, data.models, m => m.id, m => m.label, true);
+    }
+  } catch (e) {}
+  try {
+    const p = await apiGet('/api/herb/presets');
+    HERB_PRESETS = p?.presets || [];
+    const bar = document.getElementById('live-herb-presets');
+    if (bar && HERB_PRESETS.length) {
+      bar.hidden = false;
+      bar.innerHTML = '<span class="kpi-lbl">API Presets:</span>'
+        + HERB_PRESETS.map((it, idx) =>
+          '<button type="button" class="btn sm" data-action="herb-preset" data-id="' + esc(idx) + '">' + esc(it.title || it.id || ('Preset ' + (idx + 1))) + '</button>'
+        ).join('');
+    }
+  } catch (e) {}
+}
+
+document.getElementById('btn-lab-live-herb')?.addEventListener('click', async () => {
+  const btn = document.getElementById('btn-lab-live-herb');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiPost('/api/herb/live', {
+      workflow_id: document.getElementById('lab-wf-sel').value,
+      state: parseJsonBox('lab-state-json'),
+      model: document.getElementById('live-herb-model')?.value || 'herb-latest',
+      orders: Number(document.getElementById('live-herb-orders')?.value || 1),
+      no_store: Boolean(document.getElementById('live-herb-nostore')?.checked),
+    });
+    renderLiveHerbResult(res);
+    document.getElementById('lab-out').textContent = JSON.stringify(res, null, 2);
+    showToast('Live Herb /v1/systemone evaluation complete', 'ok');
+  } catch (e) { showToast(e.message, 'error'); }
+  finally { if (btn) btn.disabled = false; }
+});
+
 document.getElementById('btn-lab-probe')?.addEventListener('click', async () => {
   try {
     const res = await apiPost('/api/intervene', {
@@ -1533,12 +1670,20 @@ document.addEventListener('click', async (ev) => {
       await apiPost('/api/swarm/inbox/ack', { id, status: 'resolved', actor: 'founder' });
       showToast('Resolved directive ' + id, 'ok');
       await refreshSwarm();
+    } else if (action === 'herb-preset') {
+      const item = HERB_PRESETS[Number(id)];
+      const pre = document.getElementById('live-herb-snippet');
+      if (item && pre) {
+        pre.hidden = false;
+        pre.textContent = item.curl || item.python || JSON.stringify(item.payload || item, null, 2);
+      }
     }
   } catch (e) { showToast(e.message, 'error'); }
 });
 
 (async () => {
   buildChronoTicks();
+  await loadLiveHerbCatalog();
   await refreshFast();
   await refreshLive();
 })();
