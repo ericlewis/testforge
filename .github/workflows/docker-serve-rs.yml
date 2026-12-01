@@ -82,7 +82,7 @@ jobs:
           else
             TAG="${{ github.event.inputs.tag || 'rust-cu126' }}"
             CAP="${{ github.event.inputs.cuda_compute_cap || '89' }}"
-            FEATURES="${{ github.event.inputs.cargo_features || 'cuda,flash-attn' }}"
+            FEATURES=$(printf '%s' "${{ github.event.inputs.cargo_features || 'cuda,flash-attn' }}" | tr -d '[:space:]')
             TAGS="${IMAGE}:rust-latest,${IMAGE}:${TAG},${IMAGE}:rust-sha-${SHORT_SHA}"
             if [ "${FEATURES}" = "cuda,flash-attn" ]; then
               CACHE_SCOPE="herb-serve-rs-sm${CAP}"
@@ -108,6 +108,7 @@ jobs:
           build-args: |
             CUDA_COMPUTE_CAP=${{ steps.meta.outputs.cuda_compute_cap }}
             CARGO_FEATURES=${{ steps.meta.outputs.cargo_features }}
+            TARGET_CACHE_ID=${{ steps.meta.outputs.cache_scope }}
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha,scope=${{ steps.meta.outputs.cache_scope }}
           cache-to: type=gha,scope=${{ steps.meta.outputs.cache_scope }},mode=max

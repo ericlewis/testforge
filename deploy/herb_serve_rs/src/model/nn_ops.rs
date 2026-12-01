@@ -117,11 +117,21 @@ pub fn sdpa_dense(
 ) -> Result<Tensor> {
     let orig_dtype = q.dtype();
     let kt = k.transpose(2, 3)?.contiguous()?;
-    let mut scores = (q.contiguous()?.matmul(&kt)?.to_dtype(DType::F32)? * scale)?;
+    let mut scores = if orig_dtype == DType::F16 {
+        // Pre-scale Q before FP16 matmul so pre-scale dot products >65504 cannot overflow to inf/NaN.
+        let q_scaled = (q.contiguous()? * scale)?;
+        q_scaled.matmul(&kt)?.to_dtype(DType::F32)?
+    } else {
+        (q.contiguous()?.matmul(&kt)?.to_dtype(DType::F32)? * scale)?
+    };
     if let Some(m) = additive_mask {
         scores = scores.broadcast_add(m)?;
     }
-    let probs = ops::softmax_last_dim(&scores)?.to_dtype(orig_dtype)?;
+    let probs = {
+        let probs_f32 = ops::softmax_last_dim(&scores)?;
+        drop(scores);
+        probs_f32.to_dtype(orig_dtype)?
+    };
     probs.matmul(&v.contiguous()?)
 }
 
@@ -265,5 +275,28 @@ impl LnLinear {
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.proj.forward(&self.ln.forward(x)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdpa_dense_f16_prescale_avoids_overflow_nan() -> Result<()> {
+        let dev = Device::Cpu;
+        let (b_sz, heads, seq_len, head_dim) = (1, 2, 4, 64);
+        let scale = (head_dim as f64).powf(-0.5);
+        // Unscaled dot product = 64 * 40 * 40 = 102_400 > FP16 max (65504); pre-scaled is 12_800 (finite).
+        let q = Tensor::full(40.0f32, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)?;
+        let k = Tensor::full(40.0f32, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)?;
+        let v = Tensor::full(2.25f32, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)?;
+        let out = sdpa_dense(&q, &k, &v, None, scale)?;
+        assert_eq!(out.dtype(), DType::F16);
+        let vals = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        for (idx, &val) in vals.iter().enumerate() {
+            assert!(val.is_finite() && (val - 2.25).abs() < 1e-2, "sdpa idx {idx}: {val}");
+        }
+        Ok(())
     }
 }

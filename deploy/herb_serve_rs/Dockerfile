@@ -4,6 +4,7 @@
 
 ARG CUDA_COMPUTE_CAP=89
 ARG CARGO_FEATURES=cuda,flash-attn
+ARG TARGET_CACHE_ID=default
 
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS builder
 
@@ -27,6 +28,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 
 ARG CUDA_COMPUTE_CAP
 ARG CARGO_FEATURES=cuda,flash-attn
+ARG TARGET_CACHE_ID=default
 ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP} \
     RAYON_NUM_THREADS=2 \
     CANDLE_FLASH_ATTN_BUILD_DIR=/build/.fa_cache
@@ -35,7 +37,8 @@ WORKDIR /build
 COPY scripts/trim_fa2.py ./scripts/trim_fa2.py
 
 # Fetch candle-flash-attn 0.11.1 and trim to Herb's 4 inference-only hdim=64(bf16)+128 .cu files when flash-attn is enabled
-RUN case ",${CARGO_FEATURES}," in \
+RUN FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]'); \
+    case ",${FEATURES_CLEAN}," in \
       *,flash-attn,*) \
         mkdir -p /build/vendor \
         && curl -sSL https://static.crates.io/crates/candle-flash-attn/candle-flash-attn-0.11.1.crate \
@@ -52,11 +55,12 @@ COPY src ./src
 # and libflashattention.a hot across src/ and Cargo.toml edits.
 RUN --mount=type=cache,id=herb-cargo-reg,target=/root/.cargo/registry \
     --mount=type=cache,id=herb-cargo-git,target=/root/.cargo/git \
-    --mount=type=cache,id=herb-target-sm${CUDA_COMPUTE_CAP},target=/build/target \
+    --mount=type=cache,id=herb-target-sm${CUDA_COMPUTE_CAP}-${TARGET_CACHE_ID},target=/build/target \
     --mount=type=cache,id=herb-fa2-sm${CUDA_COMPUTE_CAP},target=/build/.fa_cache \
     set -eu; \
-    set -- --release --features "${CARGO_FEATURES}"; \
-    case ",${CARGO_FEATURES}," in \
+    FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]'); \
+    set -- --release --features "${FEATURES_CLEAN}"; \
+    case ",${FEATURES_CLEAN}," in \
       *,flash-attn,*) \
         TRIM_SHA=$(sha256sum /build/scripts/trim_fa2.py | awk '{print $1}'); \
         if [ ! -f /build/.fa_cache/.trim_sha ] || [ "$(cat /build/.fa_cache/.trim_sha)" != "$TRIM_SHA" ]; then \
@@ -121,7 +125,8 @@ RUN ls -lh /usr/local/bin/herb-serve /usr/local/cuda/lib64/ \
     && ! (ldd /usr/local/bin/herb-serve /usr/local/cuda/lib64/*.so.* | grep -v "libcuda.so.1" | grep "not found") \
     && test "$(stat -c%s /usr/local/bin/herb-serve)" -gt 5000000 \
     && grep -aq "Zero-Python Rust inference server" /usr/local/bin/herb-serve \
-    && case ",${CARGO_FEATURES}," in \
+    && FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]') \
+    && case ",${FEATURES_CLEAN}," in \
          *,flash-attn,*) grep -aq "run_mha" /usr/local/bin/herb-serve ;; \
        esac
 

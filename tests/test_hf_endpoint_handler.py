@@ -757,7 +757,7 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(cargs, ["--host", "0.0.0.0", "--port", "8000"])
             self.assertEqual(env["HF_MODEL_DIR"], "/repository")
             self.assertEqual(env["HERB_DEVICE"], "cuda")
-            self.assertEqual(env["HERB_DTYPE"], "bf16")
+            self.assertEqual(env["HERB_DTYPE"], "auto")
             self.assertEqual(env["HERB_BATCH_WAIT_US"], "250")
 
 

@@ -248,8 +248,14 @@ fn dense_attention(
     let orig_dtype = q.dtype();
     let mut scores = {
         let k_t = k.transpose(2, 3)?.contiguous()?;
-        let raw = q.contiguous()?.matmul(&k_t)?;
-        (raw.to_dtype(DType::F32)? * scale)?
+        if orig_dtype == DType::F16 {
+            // Pre-scale Q before FP16 matmul so pre-scale dot products >65504 cannot overflow to inf/NaN.
+            let q_scaled = (q.contiguous()? * scale)?;
+            q_scaled.matmul(&k_t)?.to_dtype(DType::F32)?
+        } else {
+            let raw = q.contiguous()?.matmul(&k_t)?;
+            (raw.to_dtype(DType::F32)? * scale)?
+        }
     };
     if let Some(m) = band_mask {
         scores = scores.broadcast_add(m)?;
@@ -277,6 +283,11 @@ fn blocked_sliding_window_attention(
     let (_b_sz, _heads, seq_len, _d) = q.dims4()?;
     let block_size = window.max(1);
     let orig_dtype = q.dtype();
+    let q_prescaled = if orig_dtype == DType::F16 {
+        Some((q.contiguous()? * scale)?)
+    } else {
+        None
+    };
     let mut out_blocks: Vec<Tensor> = Vec::with_capacity(seq_len.div_ceil(block_size));
 
     let mut q_start = 0;
@@ -288,9 +299,14 @@ fn blocked_sliding_window_attention(
         let k_len = k_end - k_start;
 
         let mut scores = {
-            let q_blk = q.narrow(2, q_start, q_len)?.contiguous()?;
             let k_blk = k.narrow(2, k_start, k_len)?.transpose(2, 3)?.contiguous()?;
-            (q_blk.matmul(&k_blk)?.to_dtype(DType::F32)? * scale)?
+            if let Some(ref qs) = q_prescaled {
+                let q_blk = qs.narrow(2, q_start, q_len)?.contiguous()?;
+                q_blk.matmul(&k_blk)?.to_dtype(DType::F32)?
+            } else {
+                let q_blk = q.narrow(2, q_start, q_len)?.contiguous()?;
+                (q_blk.matmul(&k_blk)?.to_dtype(DType::F32)? * scale)?
+            }
         };
 
         let k_canon_start = block_size - (q_start - k_start);
@@ -995,6 +1011,36 @@ mod tests {
         let b = out2.i(1)?.narrow(1, 0, 4)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
         for (idx, (&av, &bv)) in a.iter().zip(b.iter()).enumerate() {
             assert!((av - bv).abs() < 1e-3, "pad leak at {idx}: {av} vs {bv}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f16_attention_prescale_avoids_overflow_nan() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        let (b_sz, heads, seq_len, head_dim) = (1, 1, 6, 128);
+        let scale = 1.0 / (head_dim as f64).sqrt();
+        // Unscaled dot product = 128 * 30 * 30 = 115_200 > FP16 max (65504); pre-scaled is ~10_182 (finite).
+        let q = Tensor::full(30.0f32, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)?;
+        let k = Tensor::full(30.0f32, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)?;
+        let v = Tensor::full(1.5f32, (b_sz, heads, seq_len, head_dim), &dev)?.to_dtype(DType::F16)?;
+
+        let dense_out = dense_attention(&q, &k, &v, scale, None, None)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (idx, &val) in dense_out.iter().enumerate() {
+            assert!(val.is_finite() && (val - 1.5).abs() < 1e-2, "dense idx {idx}: {val}");
+        }
+
+        let window = 2;
+        let canon_band = build_band_mask_gpu(window, window, 0, 3 * window, window, &dev)?;
+        let blk_out = blocked_sliding_window_attention(&q, &k, &v, window, scale, &canon_band, None)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        for (idx, &val) in blk_out.iter().enumerate() {
+            assert!(val.is_finite() && (val - 1.5).abs() < 1e-2, "blocked idx {idx}: {val}");
         }
         Ok(())
     }

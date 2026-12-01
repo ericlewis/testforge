@@ -69,7 +69,7 @@ def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
     if runtime == "rust":
         env_vars["HF_MODEL_DIR"] = "/repository"
         env_vars["HERB_DEVICE"] = "cuda"
-        env_vars["HERB_DTYPE"] = "bf16"
+        env_vars["HERB_DTYPE"] = "auto"
         env_vars["HERB_BATCH_WAIT_US"] = "500"
     elif args.compile:
         env_vars["HERB_COMPILE"] = "1"
