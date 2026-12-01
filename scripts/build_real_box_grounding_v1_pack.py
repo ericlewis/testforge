@@ -365,6 +365,7 @@ def build_real_box_grounding_v1_pack(
         pf = pq.ParquetFile(str(fpath))
         cols = [c for c in ("image", "image_id", "ann_id", "img_width", "img_height", "bbox", "text") if c in pf.schema_arrow.names]
         by_image: dict[int, dict[str, Any]] = {}
+        raw_sha_ok: dict[str, bool] = {}
         for batch in pf.iter_batches(batch_size=2048, columns=cols):
             for raw in batch.to_pylist():
                 raw_img = raw.get("image")
@@ -373,8 +374,16 @@ def build_real_box_grounding_v1_pack(
                     drop_stats["missing_image"] += 1
                     continue
                 b_bytes = bytes(img_bytes)
-                raw_sha, rgb_sha = _rgb_hash(b_bytes)
-                if raw_sha in img_denylist or rgb_sha in img_denylist or raw_sha in fw_idx.image_hashes:
+                raw_sha = bytes_sha256(b_bytes)
+                is_clean_img = raw_sha_ok.get(raw_sha)
+                if is_clean_img is None:
+                    if raw_sha in img_denylist or raw_sha in fw_idx.image_hashes:
+                        is_clean_img = False
+                    else:
+                        _, rgb_sha = _rgb_hash(b_bytes)
+                        is_clean_img = rgb_sha not in img_denylist
+                    raw_sha_ok[raw_sha] = is_clean_img
+                if not is_clean_img:
                     drop_stats["sealed_image_collision"] += 1
                     continue
 
