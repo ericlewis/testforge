@@ -34,7 +34,14 @@ from testforge.box.cases import (
     validate_record_id,
 )
 from testforge.box.demo_seed import get_historical_step_one_status
-from testforge.box.engines import EngineRegistry, EntityBindingDemoEngine, build_default_engine_registry
+from testforge.box.engines import (
+    ALLOWED_HERB_MODELS,
+    HERB_SYSTEMONE_URL,
+    EngineRegistry,
+    EntityBindingDemoEngine,
+    HerbSystemOneEngineAdapter,
+    build_default_engine_registry,
+)
 from testforge.box.identities import compute_visible_state_id
 from testforge.box.interventions import InterventionBench
 from testforge.box.live_telemetry import LiveClusterPoller, scan_official_di03_leaderboard
@@ -439,6 +446,48 @@ class WorkbenchApp:
             dedup_key="",
         )
 
+    def list_live_herb_models(self) -> dict[str, Any]:
+        return {
+            "endpoint": HERB_SYSTEMONE_URL,
+            "default_model": "herb-latest",
+            "models": [
+                {"id": "herb-latest", "label": "herb-latest (150M)"},
+                {"id": "herb-150m", "label": "herb-150m"},
+                {"id": "herb-omni", "label": "herb-omni (340M)"},
+                {"id": "herb-omni-340m", "label": "herb-omni-340m"},
+            ],
+            "allowed_models": list(ALLOWED_HERB_MODELS),
+        }
+
+    def run_live_herb(
+        self,
+        workflow_id: str,
+        state: dict[str, Any],
+        *,
+        model: str = "herb-latest",
+        orders: int = 1,
+        no_store: bool = False,
+        endpoint_url: str = HERB_SYSTEMONE_URL,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        wf = self.workflows[workflow_id]
+        adapter = HerbSystemOneEngineAdapter(
+            release_id=model,
+            model=model,
+            endpoint_url=endpoint_url,
+            orders=orders,
+            no_store=no_store,
+            transport=transport,
+        )
+        trace = run_workflow(wf, adapter, state)
+        return {
+            "workflow_id": workflow_id,
+            "model": adapter.model,
+            "endpoint": adapter.endpoint_url,
+            "trace": trace.to_dict(),
+            "telemetry": adapter.last_telemetry,
+        }
+
 
 MAX_BODY_BYTES = 1024 * 1024
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -583,6 +632,9 @@ def create_workbench_server(
                 agent_filter = qs.get("agent", [""])[0].strip() or None
                 self._send_json(app.get_swarm_state(since=since, agent=agent_filter, limit=limit))
                 return
+            if parsed.path == "/api/herb/models":
+                self._send_json(app.list_live_herb_models())
+                return
             if parsed.path == "/api/swarm/inbox":
                 qs = parse_qs(parsed.query)
                 try:
@@ -725,6 +777,16 @@ def create_workbench_server(
                     return
                 if parsed.path == "/api/swarm/events":
                     self._send_json(app.record_swarm_event(body), status=HTTPStatus.CREATED)
+                    return
+                if parsed.path == "/api/herb/live":
+                    res = app.run_live_herb(
+                        str(body["workflow_id"]),
+                        dict(body["state"]),
+                        model=str(body.get("model") or "herb-latest"),
+                        orders=int(body.get("orders", 1)),
+                        no_store=bool(body.get("no_store", False)),
+                    )
+                    self._send_json(res)
                     return
                 if parsed.path == "/api/swarm/test-alert":
                     self._send_json(app.test_swarm_alert(body))
