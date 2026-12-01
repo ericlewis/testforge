@@ -176,12 +176,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--highres-image-tokens", type=int, default=144)
     ap.add_argument("--stage05-steps", type=int, default=800, help="Stage-0.5 Backbone-Through Symmetric InfoNCE steps")
     ap.add_argument("--stage05-batch", type=int, default=64, help="Stage-0.5 InfoNCE batch size")
-    ap.add_argument("--stage05-proj-lr", type=float, default=4.0e-4)
-    ap.add_argument("--stage05-lora-lr", type=float, default=1.5e-4)
+    ap.add_argument("--stage05-proj-lr", type=float, default=3.5e-4)
+    ap.add_argument("--stage05-lora-lr", type=float, default=6.0e-5, help="Gentle Stage-0.5 LoRA LR (#444 prevents lora_B blowup)")
     ap.add_argument("--stage2-steps", type=int, default=1400)
     ap.add_argument("--grad-accum", type=int, default=4)
-    ap.add_argument("--stage2-lr", type=float, default=8.0e-5)
+    ap.add_argument("--stage2-lr", type=float, default=3.0e-5, help="Gentle Stage-2 LoRA LR (#444 <= 3e-5 prevents overwriting [Q]/[O])")
     ap.add_argument("--box-head-lr", type=float, default=8.0e-4)
+    ap.add_argument("--box-loss-scale", type=float, default=0.10, help="Scale down box loss so loss=4.0 never blows up ModalityLoRA (#444)")
+    ap.add_argument("--text-decision-kl-weight", type=float, default=0.35, help="v1.1.4 text-decision KL anchor under modality_lora_context(True) (#444)")
     ap.add_argument("--infonce-stage2-weight", type=float, default=0.30, help="Persistent Stage-2 InfoNCE anchor weight")
     ap.add_argument("--infonce-stage2-batch", type=int, default=16)
     ap.add_argument("--vicreg-var-weight", type=float, default=10.0)
@@ -398,9 +400,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.audio_encoder.eval()
         return {"val_i2t_r1": round(r1, 4), "val_i2t_r5": round(r5, 4)}
 
-    # Text LwF reference inputs (only needed for topk_unfrozen!)
+    # Text-decision reference logits (used for BOTH LoRA decision-reading anchor #444 AND topk_unfrozen LwF!)
     lwf_refs: list[tuple[dict[str, Any], str, dict[str, str], torch.Tensor]] = []
-    if not use_lora and float(args.text_lwf_weight) > 0.0:
+    if (not use_lora and float(args.text_lwf_weight) > 0.0) or (use_lora and float(args.text_decision_kl_weight) > 0.0):
         sample_qs = [
             ({"text": "Invoice #1042 status is Paid in full on 2026-10-01."}, "Is the invoice unpaid?", {"false": "No", "true": "Yes"}),
             ({"text": "Customer requests refund for damaged screen within 14-day window."}, "Should we approve refund?", {"false": "No", "true": "Yes"}),
@@ -458,6 +460,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     s05_health = measure_vision_projector_health(model, preproc_mod, device, min_proj_diff=0.008)
     s05_val = _eval_infonce_val()
     print(f"[wave25-health] Post-Stage-0.5 health={s05_health} val={s05_val}", flush=True)
+    # Save Stage-0.5 InfoNCE checkpoint immediately (#444 insurance — guarantees +11..18pp checkpoint!)
+    s05_keep = ["vision_projector.", "audio_projector.", "box_head.", "img_start_embed", "img_end_embed", "aud_start_embed", "aud_end_embed"]
+    if not use_lora and getattr(model.backbone, "layers", None) is not None:
+        k_start = max(0, len(model.backbone.layers) - int(args.unfreeze_top_k))
+        s05_keep.extend(f"backbone.layers.{li}." for li in range(k_start, len(model.backbone.layers)))
+    s05_sd = {
+        k: v.detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
+        for k, v in model.state_dict().items()
+        if any(k.startswith(p) for p in s05_keep) or ("lora_A" in k) or ("lora_B" in k)
+    }
+    save_file(s05_sd, str(args.out_dir / "omni_v3_stage05.safetensors"))
 
     # =========================================================================
     # STAGE 2: Joint Decision + Persistent B=16 InfoNCE Anchor + Box + Audio/AV
@@ -547,14 +560,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             ce = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([perm.index(0)], device=device))
             return ce, {"av": float(ce.item())}
 
-        # Box stream (#351: 50/50 present/absent + compute_spatial_box_v3_loss!)
+        # Box stream (#351: 50/50 present/absent + compute_spatial_box_v3_loss, scaled by box_loss_scale #444!)
         samp = generate_multi_image_box_sample(rng, None, absent_prob=0.50)
         bout = forward_multi_image_box_inline(model, preproc_mod, tokenizer, samp["scene"], samp["exemplar"], device=device)
         ld = compute_spatial_box_v3_loss(
             bout, samp["gt_box"] if samp["present"] else None, present=bool(samp["present"]),
             mask_pos_weight=8.0, edge_sigma=0.75, conf_weight=1.5,
         )
-        return ld["loss"], {"box": float(ld["loss"].item())}
+        return ld["loss"] * float(args.box_loss_scale), {"box": float(ld["loss"].item())}
 
     proj_p, box_p, adapt_p = _collect_trainable_params(include_box=True)
     pg2 = [
@@ -597,18 +610,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             (float(args.infonce_stage2_weight) * l_in).backward()
             ema["infonce_anchor"] = 0.9 * ema.get("infonce_anchor", m_in["loss"]) + 0.1 * m_in["loss"]
 
-        # Text LwF anchor for topk_unfrozen arms
-        if lwf_refs and float(args.text_lwf_weight) > 0.0:
+        # Text-decision KL/MSE preservation anchor (#444: prevents ModalityLoRA & top-K from overwriting [Q]/[O] reading!)
+        if lwf_refs:
+            from testforge.modeling.herb_omni_v3 import modality_lora_context
             st_d, q_s, opts_d, ref_l = lwf_refs[step % len(lwf_refs)]
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                cur_l = forward_decision_inline(
-                    model, m114, tokenizer, st_d, q_s, opts_d,
-                    kind="noul" if len(opts_d) == 2 and "true" in opts_d else "choice",
-                    media_spans=[], device=device,
-                ).float()
-                lwf_l = F.mse_loss(cur_l, ref_l)
-            (float(args.text_lwf_weight) * lwf_l).backward()
-            ema["text_lwf"] = 0.9 * ema.get("text_lwf", float(lwf_l.item())) + 0.1 * float(lwf_l.item())
+            w_td = float(args.text_decision_kl_weight if use_lora else args.text_lwf_weight)
+            if w_td > 0.0:
+                with modality_lora_context(use_lora), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    cur_l = forward_decision_inline(
+                        model, m114, tokenizer, st_d, q_s, opts_d,
+                        kind="noul" if len(opts_d) == 2 and "true" in opts_d else "choice",
+                        media_spans=[], device=device,
+                    ).float()
+                    lwf_l = F.mse_loss(cur_l, ref_l)
+                (w_td * lwf_l).backward()
+                ema["text_lwf"] = 0.9 * ema.get("text_lwf", float(lwf_l.item())) + 0.1 * float(lwf_l.item())
 
         torch.nn.utils.clip_grad_norm_(trainable2, 1.0)
         opt2.step()
