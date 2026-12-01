@@ -22,7 +22,7 @@ tags:
 
 # Herb-150M (`ericlewis/herb-150m` `v1.1.4`)
 
-> **Good judgment on a small budget — sub-4 ms System One decisions, routing, and span extraction with zero output tokens.**
+> **Good judgment on a small budget — 2.3–3.7 ms live Wave 7 CUDA-Graph System One decisions, routing, and span extraction with zero output tokens.**
 
 **Herb-150M** (`152.9M` parameters, `302.1 MiB` BF16 / `189.4 MiB` FP8, `32K` context, Apache-2.0) is a fast, calibrated **System One Decision Model** built on [`dmis-lab/UltraBERT-150M`](https://huggingface.co/dmis-lab/UltraBERT-150M) and named for Herbert A. Simon's concept of *bounded rationality*. Instead of generating free-form tokens autoregressively, Herb evaluates typed questions (`noul`, `choice`, `score`, and gated-LoRA `span` / `router`) over structured JSON or unstructured text `state` in a **single parallel forward pass** via `POST /v1/systemone`.
 
@@ -70,20 +70,20 @@ Measured with `ericlewis/herb-150m` `v1.1.4` + bundled `adapters/router_lora.saf
 | `safety` | 7 | 0.8208 | **0.8472** | 0.8415 | 0.8367 |
 | `tool_need` | 2 | 0.9377 | **0.9245** | 0.9046 | — |
 
-### 3. Live Production L4 Serving Latency & 9B Extractor Comparison (`herb-serve` Rust/Candle)
+### 3. Live Production L4 Serving Latency & 9B Extractor Comparison (`herb-serve` Rust/Candle Wave 7)
 
-Measured live on NVIDIA L4 (`https://herb.ericlewis.ai/v1/systemone`, `n=15`, `Cache-Control: no-store`, Wave 5 `SpanLabelProtoCache` + sparse candidate `SpanBilinearHead`, `0` contract violations, `0.000000` off-adapter diff):
+Measured live on AWS NVIDIA L4 (`https://herb.ericlewis.ai/v1/systemone`, `n=15` + `3` warmup, `Cache-Control: no-store`, Wave 7 BF16 CUDA Graph `rust-sha-f28e9f0` / `herb-sha-3e9860d`, `cuda_graph: true, native_fp8: false`, `0` NaNs, `0` contract violations, `0.000000` off-adapter diff):
 
 | Workload / Primitive | Live L4 GPU `infer` p50 (p95) | Server `total` p50 | Output Tokens | Sealed Exact-Text F1 | vs. 9B Autoregressive Foil (`Cloudflare/clairic-flash`) |
 | :--- | ---: | ---: | :---: | :---: | :--- |
-| **`short_1q_noul`** | **`3.64 ms`** | — | **`0`** | — | Sub-4 ms binary judgment (`parse = 0.01 ms`) |
-| **Router (`adapter: "router"`, `router_1q`)** | **`3.75 ms`** (`4.22 ms`) | `4.13 ms` | **`0`** | — | `0.00 ms` adapter tax vs base (`router_2q 3.96ms` vs `4.04ms`) |
-| **Span PII (`mode: "pii"`)** | **`3.92 ms`** (`4.42 ms`) | `4.25 ms` | **`0`** | **`1.0000`** | **`5,923×` faster & `+10.34 pp` F1** vs `23,218.3 ms` (`0.8966` F1) |
-| **Span Evidence (`mode: "evidence"`)** | **`3.68 ms`** (`3.93 ms`) | `3.86 ms` | **`0`** | **`0.9123`** | **`1.0000` abstention AUROC**, **`0.00%` absent FP** (`0/10`), `100%` verbatim UTF-16 parity (`span_eval_sealed_v1`, `n=40`) |
-| **Span NER (`mode: "ner"`)** | **`3.89 ms`** (`4.35 ms`) | `4.20 ms` | **`0`** | `0.8667` | **`5,313×` faster** sealed NER / **`280×`** on `INV-4410` |
-| **Span Hallucination (`mode: "hallucination"`)** | **`3.79 ms`** (`4.65 ms`) | `4.12 ms` | **`0`** | **`0.7838`** | **`1,716×` faster & `+70.38 pp` F1** vs `6,505.5 ms` (`0.0800` F1) |
+| **Base (`choice` / `score` / `noul` `1q`)** | **`2.49–2.51 ms`** (`2.50–2.53 ms`) | `2.86–2.93 ms` | **`0`** | — | Sub-3 ms BF16 CUDA-Graph typed judgment (`0.0` FP8 drift) |
+| **Router (`adapter: "router"`, `router_1q`)** | **`2.32 ms`** (`2.33 ms`) | `2.64 ms` | **`0`** | — | Sub-2.5 ms hot-path routing (`0.000000` off-adapter diff) |
+| **Span Evidence (`mode: "evidence"`)** | **`3.37 ms`** (`3.53 ms`) | `3.59 ms` | **`0`** | **`0.9123`** | **`1.0000` abstention AUROC**, **`0.00%` absent FP** (`0/10`), `100%` verbatim UTF-16 parity (`span_eval_sealed_v1`, `n=40`) |
+| **Span Hallucination (`mode: "hallucination"`)** | **`3.59 ms`** (`3.89 ms`) | `3.93 ms` | **`0`** | **`0.7838`** | **`1,812×` faster & `+70.38 pp` F1** vs `6,505.5 ms` (`0.0800` F1) |
+| **Span NER (`mode: "ner"`)** | **`3.65 ms`** (`4.15 ms`) | `3.96 ms` | **`0`** | `0.8667` | **`5,662×` faster** sealed NER / **`298×`** on `INV-4410` |
+| **Span PII (`mode: "pii"`)** | **`3.72 ms`** (`3.96 ms`) | `4.04 ms` | **`0`** | **`1.0000`** | **`6,241×` faster & `+10.34 pp` F1** vs `23,218.3 ms` (`0.8966` F1) |
 
-- **GB10 (`blossom`) Throughput & Latency:** `router_1q` `3.47 ms`, Wave 5 `span` `3.17 ms` (`ner`) / `3.23 ms` (`pii`) / `4.67 ms` (`hallucination`), `short_1q_noul` `5.04 ms` (`197.1 QPS`), `burst_c16` `23.68 ms` (`593.5 QPS`).
+- **Blackwell GB10 (`sm_121`) Wave 7:** Native cuBLASLt FP8 + CUDA Graph reaches **`1.96 ms`** `150M` (`max_abs_diff <= 0.0107`); GB10 throughput reaches `593.5 QPS` at `burst_c16`.
 
 ---
 
