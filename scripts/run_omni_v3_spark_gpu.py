@@ -695,7 +695,7 @@ def forward_multi_image_box_inline(
     scene_span, raw_scene_skip = encode_image_to_span(
         model, preproc_mod, scene_img, "scene", high_res=True, device=device
     )
-    ex_span, _ = encode_image_to_span(
+    ex_span, raw_ex_skip = encode_image_to_span(
         model, preproc_mod, exemplar_img, "exemplar", high_res=False, device=device
     )
     prompt = f"SCENE: <scene>\nQUERY: {instructions}"
@@ -707,7 +707,7 @@ def forward_multi_image_box_inline(
         input_ids=ids_t,
         placeholder_spans=placeholders,
         media_spans=[scene_span, ex_span],
-        raw_vision_skips={"scene": raw_scene_skip},
+        raw_vision_skips={"scene": raw_scene_skip, "exemplar": raw_ex_skip},
         target_box_key="scene",
         attention_mask=None,
     )
