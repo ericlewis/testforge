@@ -70,6 +70,9 @@ EVAL_CAL_SEED_FILES: tuple[str, ...] = (
     "public_core_val.parquet",
     "amber_gold_val.parquet",
     "v11_ood_cal.parquet",
+    "when2call_pref_val.parquet",
+    "routing_cal.parquet",
+    "nli_144_confirmation.parquet",
 )
 
 OUTPUT_COLUMNS: tuple[str, ...] = (
@@ -162,15 +165,15 @@ BROAD_QA_SOURCES: tuple[SourceSpec, ...] = (
 )
 
 ROUTER_CLEAR_SLICES: tuple[tuple[str, str, str, str], ...] = (
-    # (repo_file, signal, license, domain_bucket)
+    # (repo_file, signal, license, domain_bucket) — verified against sources.json
     ("text/k-qa/domain/train.jsonl", "domain", "MIT", "router_domain"),
     ("text/webinstruct/domain/train.jsonl", "domain", "Apache-2.0", "router_domain"),
     ("text/ragtruth/hallucination/train.jsonl", "hallucination", "MIT", "calibration_hallucination"),
-    ("text/when2call/tool_need/train.jsonl", "tool_need", "Apache-2.0", "tool_calling"),
+    ("text/when2call/tool_need/train.jsonl", "tool_need", "CC-BY-4.0", "tool_calling"),
     ("text/toolace/tool_need/train.jsonl", "tool_need", "Apache-2.0", "tool_calling"),
     ("text/toucan/tool_need/train.jsonl", "tool_need", "Apache-2.0", "tool_calling"),
-    ("text/open-question-type/fact_check/train.jsonl", "fact_check", "Apache-2.0", "calibration_hallucination"),
-    ("text/nf-cats/fact_check/train.jsonl", "fact_check", "Apache-2.0", "calibration_hallucination"),
+    ("text/open-question-type/fact_check/train.jsonl", "fact_check", "CC-BY-4.0", "calibration_hallucination"),
+    ("text/nf-cats/fact_check/train.jsonl", "fact_check", "MIT", "calibration_hallucination"),
 )
 
 
