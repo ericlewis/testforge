@@ -270,7 +270,7 @@ def _run_sealed_160_confirmation(
     inv_wf = load_workflow_dir(wf_root / "invoice_matching")
     workflows = {rt_wf.workflow_id: rt_wf, inv_wf.workflow_id: inv_wf}
 
-    cases, answer_key = build_sealed_confirmation_suite(rt_wf, inv_wf)
+    cases, answer_key = build_sealed_confirmation_suite()
     store = CaseLibraryStore(repo_root / "box_data" / "case_families")
     sentinel_cases = list(store.list_cases())
 
