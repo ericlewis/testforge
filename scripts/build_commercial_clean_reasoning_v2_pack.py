@@ -656,7 +656,7 @@ def build_commercial_clean_reasoning_v2_pack(
                         r_copy["domain_bucket"] = "ragtruth_long_ctx_noul"
                         fallback_cands.append(r_copy)
         elif bucket == "causal_dag":
-            fallback_cands.extend(generate_causal_dag_rows(max(b_target * 5, 512), seed=b_seed))
+            fallback_cands.extend(generate_causal_dag_rows(max(b_target * 6, 512), seed=b_seed))
         elif bucket == "python_exec_trace":
             priority_cands.extend(mbpp_rows)
             fallback_cands.extend(generate_python_trace_rows(max(b_target * 3, 512), seed=b_seed))

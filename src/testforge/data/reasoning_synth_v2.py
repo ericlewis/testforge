@@ -17,6 +17,7 @@ import copy
 import json
 import random
 import re
+import warnings
 from collections import deque
 from typing import Any, Mapping, Sequence
 
@@ -644,7 +645,9 @@ def generate_causal_dag_rows(n: int, *, seed: int = 20261201) -> list[dict[str, 
 
 
 def _assert_safe_ast(source_code: str) -> None:
-    tree = ast.parse(source_code)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(source_code)
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise ValueError("Imports are forbidden in safe Python tracer.")
@@ -656,11 +659,13 @@ def _assert_safe_ast(source_code: str) -> None:
 
 def safe_exec_python_call(source_code: str, call_expr: str) -> str:
     """Safely execute pure Python function + expression and return ``repr(result)``."""
-    _assert_safe_ast(source_code)
-    _assert_safe_ast(call_expr)
-    ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS}
-    exec(compile(source_code, "<reasoning_v2_trace>", "exec"), ns, ns)  # noqa: S102
-    val = eval(compile(call_expr, "<reasoning_v2_call>", "eval"), ns, ns)  # noqa: S307
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        _assert_safe_ast(source_code)
+        _assert_safe_ast(call_expr)
+        ns: dict[str, Any] = {"__builtins__": _SAFE_BUILTINS}
+        exec(compile(source_code, "<reasoning_v2_trace>", "exec"), ns, ns)  # noqa: S102
+        val = eval(compile(call_expr, "<reasoning_v2_call>", "eval"), ns, ns)  # noqa: S307
     return repr(val)
 
 
