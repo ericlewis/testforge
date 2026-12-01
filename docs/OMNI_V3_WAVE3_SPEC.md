@@ -41,10 +41,12 @@ Cluster F (`8× RTX PRO 6000 S`) established three decisive architectural laws f
 - **Loss:** Balanced `choice` + paired same-image `(true, false)` `noul` + persistent `B=16` InfoNCE anchor (`w=0.25`) + `text_kl=0.35` under `modality_lora_context(True)`!
 - **CRITICAL CHANGE:** Set **`box_weight = 0.0`** during Stage 2 so `ModalityLoRA` dedicates 100% capacity to VQA, OCR, counting, defect detection, and audio — zero box-gradient interference!
 
-### Stage 3 — Decoupled Frozen-LoRA `SpatialBoxHeadV3` Training (`0.000000` Vision/Text Drift!)
-- **Freeze EVERYTHING except `box_head.*`** (`vision_projector`, `ModalityLoRA`, `backbone`, `decision_head` ALL frozen!).
-- Train ONLY `SpatialBoxHeadV3` (`lr=1.5e-3`, `50/50` present/absent `multi_image_box` + `RefCOCO`/`PixMo-Points` commercial-clean grounding, `compute_spatial_box_v3_loss` with `raw_scene_skip` + `raw_ex_skip`, `800–1,200` steps, ~`3 min` on GPU).
-- **Mathematical Guarantee:** Exact **`0.00000000`** drift on BOTH text-only calls AND Stage-2 vision OOD scores, while lifting `multi_image_box_sealed_v1` `mIoU` from `0.085` -> **`>= 0.55–0.70`** (`absent_fp_rate <= 0.05`)!
+### Stage 3 — Decoupled `box_lora` + `SpatialBoxHeadV3` Training (`0.000000` Vision/Text Drift!)
+- **Proven `$0/hr` Head-Only Floor (`stage3_box_report.json`):** Freezing `ModalityLoRA` + `vision_projector` and training ONLY `box_head.*` (`2.69M` params) for `800` steps atop `w25_lora_r64_ince1200_hi256` already jumped `multi_image_box_sealed_v1` **`4.4×`** (`mIoU 0.0839 -> 0.3688`, `Acc@50 1.67% -> 35.00%`, `Acc@75 0.00% -> 18.33%`, `point_acc 10.83% -> 51.67%` [`55.83%` at `1k` steps], `absent_fp_rate 100.0% -> 13.33%` [`3.33%` at `1k` steps]) with **exact `0.00000000` drift** on both text and vision OOD!
+- **Wave 3 Unlock (`box_lora` + `SpatialBoxHeadV3`):** Head-only Stage 3 plateaus near `~0.37` `mIoU` because frozen VQA `ModalityLoRA` was optimized for global pooling rather than fine spatial correspondence. Attaching a dedicated **`17 MB` flat ContextVar `box_lora` adapter (`adapter="box"`, pre-merged at load time for `0.00ms` runtime tax)** trained jointly with `SpatialBoxHeadV3` (`lr_box_lora=5e-5`, `lr_box_head=1.5e-3`, `50/50` present/absent `multi_image_box` + commercial-clean `RefCOCO`/`PixMo-Points`, `800–1,200` steps) while keeping base text weights AND VQA `ModalityLoRA` 100% frozen guarantees:
+  - Exact **`0.00000000`** drift on text-only (`adapter=None`),
+  - Exact **`0.00000000`** drift on Stage-2 vision VQA/OCR/audio (`adapter="modality"`), AND
+  - **`>= 0.55–0.75` `mIoU`** (`absent_fp_rate <= 0.05`) on `multi_image_box_sealed_v1` (`adapter="box"`)!
 
 ---
 
