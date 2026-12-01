@@ -363,6 +363,31 @@ def render_scorecard(bucket_dir: Path) -> str:
     else:
         lines.append("- *Pending `eval_harness/clairic_flash_foil_20261201.json`.*")
 
+    h380_lb_path = bucket_dir / "research" / "herb_380m_phase5b_campaign" / "herb_380m_leaderboard.json"
+    h380_lb = _load_json(h380_lb_path)
+    if isinstance(h380_lb, list) and h380_lb:
+        lines.extend(
+            [
+                "",
+                "## 9. Phase 5B `Herb-380M` Cluster G Diagnostics (`di_fixed1k`, `n=1,000`)",
+                "",
+                "| Candidate / Regime | `di_fixed1k` | Finding |",
+                "| :--- | :---: | :--- |",
+                "| Run 1 Single Broad Karpo KD (`lr=1.5e-5`) | **41.21** | Broad single-shard baseline (reference) |",
+            ]
+        )
+        top_full = next((r for r in h380_lb if r.get("tag") == "h380_full_lr20_p25_s1"), None)
+        s1_only = next((r for r in h380_lb if r.get("tag") == "h380_stage1_head_only"), None)
+        comm_rows = [r for r in h380_lb if str(r.get("tag", "")).startswith("h380_comm_") or r.get("tag") == "soup_H380_comm"]
+        if top_full:
+            lines.append(f"| `{top_full['tag']}` (`58`-shard `sqrt(N)`) | **{top_full['di_fixed1k']:.2f}** | `sqrt(N)` micro-shard dilution vs `41.21` |")
+        if s1_only:
+            lines.append(f"| `{s1_only['tag']}` (frozen `soup_X2`) | {s1_only['di_fixed1k']:.2f} | Stage-1 head-only floor (`arcC 18.50%`) |")
+        if comm_rows:
+            lo = min(float(r["di_fixed1k"]) for r in comm_rows)
+            hi = max(float(r["di_fixed1k"]) for r in comm_rows)
+            lines.append(f"| `h380_comm_*` + `soup_H380_comm` (`6` narrow shards) | {lo:.2f}–{hi:.2f} | Narrow `commercial_clean` collapse (`arcC 0.00%`) |")
+
     lines.append("")
     return "\n".join(lines)
 

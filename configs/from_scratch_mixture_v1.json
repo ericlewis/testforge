@@ -1,0 +1,517 @@
+{
+  "schema_version": "from_scratch_mixture_v1",
+  "name": "herb_from_scratch_system_one_mixture_v1",
+  "target_models": [
+    "50M_proxy",
+    "150M",
+    "380M",
+    "500M"
+  ],
+  "vocab_contract": {
+    "vocab_size": 49152,
+    "add_control_tokens": false,
+    "special_token_ids": {
+      "pad_token_id": 0,
+      "bos_token_id": 0,
+      "sep_token_id": 15,
+      "mask_token_id": 16
+    },
+    "render_format": "lean_start",
+    "layout": "state_first",
+    "options_never_truncated": true,
+    "state_head_tail_frac": 0.65,
+    "pad_multiple": 128,
+    "allow_state_to_single_q": false
+  },
+  "tracks": {
+    "commercial_clean": {
+      "description": "Strict commercial-clean lineage (Apache-2.0, MIT, CC-BY-4.0, CC-BY-3.0, CC0, BSD, synthetic-internal, Cloudflare/clairic Apache-2.0 KD; external upstream ODC-BY pretraining corpora allowed only after permissive-license review, whereas local typed_decisions shards require eval_firewall.classify_license_tier=='commercial_clean'). Zero research_kd/Karpo shards.",
+      "allowed_license_tiers": [
+        "commercial_clean"
+      ],
+      "forbid_research_kd": true
+    },
+    "all": {
+      "description": "Full super-teacher lineage (commercial_clean + research_kd Karpo-31B shards from typed_decisions_master_v1) for 380M->150M distillation and internal research.",
+      "allowed_license_tiers": [
+        "commercial_clean",
+        "research_kd"
+      ],
+      "forbid_research_kd": false
+    }
+  },
+  "firewall": {
+    "eval_firewall_path": "~/bucket/eval_harness/eval_firewall_v1.json",
+    "master_manifest_path": "~/bucket/data_packs/typed_decisions_master_v1/manifest.json",
+    "ngram_n": 6,
+    "max_eval_df_frac": 0.05,
+    "dedup_train_exact": true,
+    "zero_eval_collision_tolerance": 0.0,
+    "require_quarantine_zero_mass": true,
+    "forbid_uniform_fallback": true,
+    "row_level_firewall_filter_required_for_kd": true,
+    "boilerplate_metadata_hashes": [
+      "5effc7557e1881155843a711f863da4b",
+      "baffce4732a95986346a079b18d14721",
+      "5a82b1d1ba11fa0409f458431056ad26"
+    ],
+    "explicit_blocklist_paths": [
+      "data_packs/vela3_gold_gated_32k_cluster_e.parquet",
+      "vela3_gold_gated_32k_cluster_e.parquet",
+      "data_packs/entity_other_v1/eval_sealed.jsonl",
+      "eval_cal/",
+      "eval_harness/",
+      "decision_index_submissions/",
+      "stage2/",
+      "stage3_pending/",
+      "stage3_unscored/"
+    ],
+    "explicit_blocklist_roles": [
+      "eval_only"
+    ],
+    "explicit_blocklist_license_tiers": [
+      "blocked"
+    ]
+  },
+  "gate2a_sampling": {
+    "sampling_alpha": 0.40,
+    "anti_dilution_rule": "hierarchical_bucket_quotas_before_within_bucket_alpha",
+    "per_task_caps": {
+      "jev": 600,
+      "tern": 8000,
+      "public": 10000,
+      "procedural": 12000,
+      "tools": 15000,
+      "routing": 15000,
+      "ordinal": 15000,
+      "high_k": 20000,
+      "schemalab": 15000,
+      "policy_replay": 10000
+    },
+    "protected_replay_floors": {
+      "tool_calling": 0.04,
+      "high_k_intent": 0.05,
+      "calibration_hallucination": 0.03,
+      "state_machine_16k": 0.06
+    }
+  },
+  "stages": {
+    "stage1_pretrain": {
+      "description": "Bidirectional span-corruption / MLM + calibration/reasoning prior on permissive general web, code, math, and structured prose.",
+      "objective": "bidirectional_mlm_span_corruption",
+      "sequence_regime": {
+        "seq_lens": [
+          4096,
+          8192
+        ],
+        "primary_max_seq_len": 4096,
+        "extended_max_seq_len": 8192,
+        "pad_multiple": 128,
+        "packing_mode": "multi_doc_packed"
+      },
+      "target_token_budgets": {
+        "50M_proxy": 1000000000,
+        "150M": 10000000000,
+        "380M": 25000000000,
+        "500M": 40000000000
+      },
+      "target_seq_length_histogram": {
+        "<=4k": 0.75,
+        "4k-8k": 0.25,
+        "8k-16k": 0.0,
+        "16k-32k": 0.0
+      },
+      "track_weights": {
+        "commercial_clean": {
+          "general_web_edu": 0.44,
+          "code_and_structured": 0.22,
+          "math_and_formal_logic": 0.16,
+          "open_qa_nli_calibration_prior": 0.10,
+          "synthetic_statemachine_prose": 0.08
+        },
+        "all": {
+          "general_web_edu": 0.42,
+          "code_and_structured": 0.21,
+          "math_and_formal_logic": 0.15,
+          "open_qa_nli_calibration_prior": 0.14,
+          "synthetic_statemachine_prose": 0.08
+        }
+      },
+      "sources": {
+        "general_web_edu": {
+          "license_tier": "commercial_clean",
+          "licenses": [
+            "ODC-BY",
+            "Apache-2.0",
+            "CC-BY-4.0"
+          ],
+          "corpora": [
+            "HuggingFaceFW/fineweb-edu",
+            "mlfoundations/dclm-baseline-1.0-parquet"
+          ]
+        },
+        "code_and_structured": {
+          "license_tier": "commercial_clean",
+          "licenses": [
+            "Apache-2.0",
+            "MIT",
+            "BSD-3-Clause"
+          ],
+          "corpora": [
+            "HuggingFaceTB/stack-edu",
+            "bigcode/the-stack-v2-dedup-permissive"
+          ]
+        },
+        "math_and_formal_logic": {
+          "license_tier": "commercial_clean",
+          "licenses": [
+            "ODC-BY",
+            "Apache-2.0",
+            "MIT"
+          ],
+          "corpora": [
+            "HuggingFaceTB/finemath",
+            "open-web-math/open-web-math"
+          ]
+        },
+        "open_qa_nli_calibration_prior": {
+          "license_tier": "commercial_clean",
+          "licenses": [
+            "Apache-2.0",
+            "MIT",
+            "CC-BY-4.0"
+          ],
+          "corpora": [
+            "allenai/sciq",
+            "allenai/ai2_arc_train_filtered",
+            "nyu-mll/multi_nli_permissive",
+            "Cloudflare/clairic_open_qa_kd"
+          ],
+          "all_track_extra_shard_ids": [
+            "p1_stage1_v19_820k"
+          ]
+        },
+        "synthetic_statemachine_prose": {
+          "license_tier": "commercial_clean",
+          "licenses": [
+            "synthetic-internal"
+          ],
+          "shard_ids": [
+            "p1_stage3_v34_statemachine_policy_48k",
+            "p1_stage3_v35_statemachine_policy_96k",
+            "p1_stage3_v36_code_causal_logic_64k",
+            "p1_stage3_v36_universal_statemachine_96k",
+            "p1_stage3_v37_arts_knowledge_prog_80k"
+          ]
+        }
+      }
+    },
+    "stage2_midtrain": {
+      "description": "Long-context RoPE extension (4k->8k->16k->32k) + native lean_start [STATE]/[Q]/[O] structural bridge + state-machine simulators (eliminates Cluster G vela3->lean_start cold-start tax).",
+      "objective": "prefix_tree_mlm_plus_native_lean_start_decision_bridge",
+      "sequence_regime": {
+        "seq_lens": [
+          4096,
+          8192,
+          16384,
+          32768
+        ],
+        "curriculum_phases": [
+          {
+            "name": "phase_2a_4k",
+            "max_seq_len": 4096,
+            "token_frac": 0.25,
+            "global_rope_theta": 160000.0
+          },
+          {
+            "name": "phase_2b_8k",
+            "max_seq_len": 8192,
+            "token_frac": 0.30,
+            "global_rope_theta": 640000.0
+          },
+          {
+            "name": "phase_2c_16k",
+            "max_seq_len": 16384,
+            "token_frac": 0.25,
+            "global_rope_theta": 1280000.0
+          },
+          {
+            "name": "phase_2d_32k",
+            "max_seq_len": 32768,
+            "token_frac": 0.20,
+            "global_rope_theta": 2560000.0
+          }
+        ],
+        "pad_multiple": 128,
+        "packing_mode": "prefix_tree_multi_doc_packed",
+        "pack_shared_state": true,
+        "max_questions_per_seq": 8
+      },
+      "target_token_budgets": {
+        "50M_proxy": 200000000,
+        "150M": 2000000000,
+        "380M": 5000000000,
+        "500M": 8000000000
+      },
+      "target_seq_length_histogram": {
+        "<=4k": 0.40,
+        "4k-8k": 0.28,
+        "8k-16k": 0.20,
+        "16k-32k": 0.12
+      },
+      "track_weights": {
+        "commercial_clean": {
+          "long_doc_web_code_replay": 0.30,
+          "statemachine_simulators_native": 0.28,
+          "lean_start_broad_qa_bridge": 0.24,
+          "span_and_router_long_context": 0.18,
+          "karpo_kd_anchor_replay": 0.0
+        },
+        "all": {
+          "long_doc_web_code_replay": 0.22,
+          "statemachine_simulators_native": 0.20,
+          "lean_start_broad_qa_bridge": 0.30,
+          "span_and_router_long_context": 0.14,
+          "karpo_kd_anchor_replay": 0.14
+        }
+      },
+      "sources": {
+        "long_doc_web_code_replay": {
+          "license_tier": "commercial_clean",
+          "corpora": [
+            "HuggingFaceTB/stack-edu-8k-32k",
+            "HuggingFaceFW/fineweb-edu-longctx"
+          ]
+        },
+        "statemachine_simulators_native": {
+          "license_tier": "commercial_clean",
+          "protected_replay_bucket": "state_machine_16k",
+          "shard_ids": [
+            "p1_stage3_v34_statemachine_policy_48k",
+            "p1_stage3_v35_statemachine_policy_96k",
+            "p1_stage3_v36_universal_statemachine_96k",
+            "p1_stage3_v36_code_causal_logic_64k"
+          ]
+        },
+        "lean_start_broad_qa_bridge": {
+          "commercial_clean_shards": [
+            "p1_stage3_v37_arts_knowledge_prog_80k",
+            "p1_entity_other_v1_train"
+          ],
+          "commercial_clean_open_corpora": [
+            "Cloudflare/clairic_open_qa_lean_start_kd",
+            "allenai/sciq_lean_start",
+            "allenai/ai2_arc_lean_start"
+          ],
+          "all_track_shards": [
+            "p1_stage3_v21_longctx_16k_32k_karpo_kd",
+            "p1_stage3_v21_stage3_longctx_mix",
+            "p1_stage3_v21_tsj_clean_204_karpo_kd",
+            "p1_stage3_v38_pyexec_32k_karpo_kd"
+          ]
+        },
+        "span_and_router_long_context": {
+          "license_tier": "commercial_clean",
+          "shard_ids": [
+            "p3_ragtruth_mit_train",
+            "p3_span_clear_qa_sources",
+            "p3_router_signal_suite_clear_train"
+          ]
+        },
+        "karpo_kd_anchor_replay": {
+          "license_tier": "research_kd",
+          "shard_ids": [
+            "p1_stage1_v19_820k",
+            "p1_stage2_v20_260k",
+            "p1_stage3_v11_1_stage1_kd"
+          ]
+        }
+      }
+    },
+    "stage3_posttrain": {
+      "description": "Full System One Multi-Primitive Post-Training (noul, choice, score, span, router, box) with bucket-level anti-dilution quotas, Gate 2A online collator, #343 replay floors, and decoupled Stage-3b SpatialBoxHeadV3.",
+      "objective": "system_one_typed_decisions_kd_ce_perm_and_decoupled_heads",
+      "sequence_regime": {
+        "seq_lens": [
+          4096,
+          8192,
+          16384,
+          32768
+        ],
+        "pad_multiple": 128,
+        "packing_mode": "prefix_tree_lpt_packed",
+        "pack_shared_state": true,
+        "lpt_ddp": {
+          "max_tokens_per_band": 16384,
+          "max_rows_per_band": 64,
+          "pad_align": 128
+        }
+      },
+      "target_seq_length_histogram": {
+        "<=4k": 0.62,
+        "4k-8k": 0.20,
+        "8k-16k": 0.11,
+        "16k-32k": 0.07
+      },
+      "primitive_weights": {
+        "choice": 0.38,
+        "noul": 0.22,
+        "score": 0.14,
+        "span": 0.10,
+        "router": 0.08,
+        "box": 0.08
+      },
+      "two_tier_hierarchical_law": {
+        "broad_multi_domain_core_weight": 0.72,
+        "specialist_and_protected_replay_weight": 0.28,
+        "note": "Enforces #681/#682/#685: prevents flat sqrt(N) over ~50 micro-shards from drowning broad DI 0.3 curriculum."
+      },
+      "track_weights": {
+        "commercial_clean": {
+          "general_broad_decision": 0.36,
+          "longctx_state_machine": 0.14,
+          "protected_replay": 0.18,
+          "negation_entity": 0.10,
+          "span_router": 0.12,
+          "multimodal_vision_av_box": 0.10
+        },
+        "all": {
+          "general_broad_decision": 0.40,
+          "longctx_state_machine": 0.12,
+          "protected_replay": 0.18,
+          "negation_entity": 0.08,
+          "span_router": 0.12,
+          "multimodal_vision_av_box": 0.10
+        }
+      },
+      "buckets": {
+        "general_broad_decision": {
+          "anti_dilution_note": "Pinned bucket quota prevents 50+ micro-shards from drowning core DI 0.3 broad choice/noul/score curriculum (#681/#682/#685).",
+          "commercial_clean_sources": [
+            "p1_stage3_v37_arts_knowledge_prog_80k",
+            "Cloudflare/clairic_open_qa_science_math_kd",
+            "allenai/sciq_train_cleared",
+            "allenai/ai2_arc_train_cleared",
+            "Rowan/hellaswag_train_cleared",
+            "allenai/winogrande_train_cleared",
+            "facebook/anli_train_cleared",
+            "google/boolq_train_cleared"
+          ],
+          "all_track_shards": [
+            "p1_stage1_v19_820k",
+            "p1_stage2_v20_260k",
+            "p1_stage3_v11_1_stage1_kd",
+            "p1_stage3_v11_1_stage2_kd",
+            "p1_stage3_v26_knowledge_arts_120k_karpo_kd",
+            "p1_stage3_v39_arts_math_60k_karpo_kd",
+            "p1_stage3_v41_causal_clinical_sarcasm_musr_60k_karpo_kd",
+            "p1_stage3_v43_real_esci_anli_hella_wino_arts_60k_karpo_kd",
+            "p1_stage3_v47c_born_again_4x2ord_120k",
+            "p1_stage3_v51_tr_o4_part1",
+            "p1_stage3_v51_tr_o4_part2",
+            "p1_stage3_v52_alltypes_allow380_320k",
+            "p1_stage3_v53_gen2_alltypes_allow380_440k",
+            "p1_stage3_v54_gen3_v46_alltypes_allow380_460k",
+            "p1_stage3_v55_gen4_v47_alltypes_allow380_500k"
+          ]
+        },
+        "longctx_state_machine": {
+          "protected_replay_bucket": "state_machine_16k",
+          "commercial_clean_shards": [
+            "p1_stage3_v34_statemachine_policy_48k",
+            "p1_stage3_v35_statemachine_policy_96k",
+            "p1_stage3_v36_code_causal_logic_64k",
+            "p1_stage3_v36_universal_statemachine_96k"
+          ],
+          "all_track_extra_shards": [
+            "p1_stage3_v21_longctx_16k_32k_karpo_kd",
+            "p1_stage3_v21_stage3_longctx_mix",
+            "p1_stage3_v38_pyexec_32k_karpo_kd"
+          ]
+        },
+        "protected_replay": {
+          "min_floors": {
+            "tool_calling": 0.04,
+            "high_k_intent": 0.05,
+            "calibration_hallucination": 0.03,
+            "state_machine_16k": 0.06
+          },
+          "commercial_clean_shards": [
+            "p3_router_signal_suite_clear_train",
+            "p3_ragtruth_mit_train",
+            "p1_stage3_v35_statemachine_policy_96k",
+            "p1_stage3_v36_universal_statemachine_96k"
+          ],
+          "all_track_extra_shards": [
+            "p1_stage3_v21_tsj_clean_204_karpo_kd",
+            "p1_stage3_v42_tools_retrieval_arts_60k_karpo_kd",
+            "p1_stage3_v45_real_causal_halluc_math_irony_pref_60k_karpo_kd"
+          ]
+        },
+        "negation_entity": {
+          "commercial_clean_sources": [
+            "p1_entity_other_v1_train",
+            "procedural://testforge/negation_noul_v1"
+          ],
+          "perm_consistency_weight": 0.30
+        },
+        "span_router": {
+          "commercial_clean_sources": [
+            "p3_router_signal_suite_clear_train",
+            "p3_ragtruth_mit_train",
+            "p3_span_clear_qa_sources",
+            "procedural://testforge/clairic_verbatim_span_v1",
+            "procedural://testforge/router_lora_v2_10signal"
+          ],
+          "adapter_specs": {
+            "router_lora_v2_signals": [
+              "hazard",
+              "pii",
+              "domain",
+              "fact_check",
+              "safety",
+              "jailbreak",
+              "hallucination",
+              "tool_need",
+              "modality",
+              "feedback"
+            ],
+            "span_lora_v1_modes": [
+              "pii",
+              "ner",
+              "hallucination",
+              "evidence"
+            ]
+          }
+        },
+        "multimodal_vision_av_box": {
+          "recipes": {
+            "vision_infonce": "backbone_through_symmetric_infonce_positive_only_hi256",
+            "box_stage3b_decoupled": "decoupled_spatial_box_head_v3_box_lora_only"
+          },
+          "commercial_clean_shards": [
+            "p2_vision_wave2_train_0000",
+            "p2_vision_wave2_train_0001",
+            "p2_vision_wave2_train_0002",
+            "p2_vision_wave2_train_0003",
+            "p2_vision_wave2_train_0004",
+            "p2_vision_wave2_train_0005",
+            "p2_vision_wave2_train_0006",
+            "p2_vision_wave2_train_0007",
+            "p2_vision_wave2_train_0008",
+            "p2_vision_wave2_train_0009",
+            "p2_vision_wave2_train_0010",
+            "p2_vision_wave2_train_0011",
+            "p2_vision_wave2_train_0012",
+            "p2_vision_wave2_train_0013",
+            "p2_mm_v2_av_true_train",
+            "p2_mm_v2_av_train_v2",
+            "p2_mm_v2_omni_train_v2",
+            "p2_multi_image_box_procedural_spec",
+            "procedural://testforge/clairic_flash_vision_wave3"
+          ]
+        }
+      }
+    }
+  }
+}

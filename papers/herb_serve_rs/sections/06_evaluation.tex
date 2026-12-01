@@ -104,3 +104,31 @@ Off-adapter / iso $|\Delta|$   & \textbf{0.0} & ---      & \textbf{0.0} & \textb
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Empirical NVIDIA T4 (\texttt{sm\_75}) Staging Qualification vs.\ L4 (\texttt{sm\_89})}
+To test whether T4's lower hourly price ($\$0.50/\text{hr}$ vs.\ $\$0.80/\text{hr}$ on L4, $-37.5\%$) and higher nominal GDDR6 bandwidth ($320$ vs.\ $300\text{ GB/s}$) translate to real production savings, we qualified fresh Wave~6b \texttt{ghcr.io/ericlewis/herb-serve:t4-sha-ae8c052} (Turing \texttt{sm\_75}, FP16 dense SDPA with prescaling, \texttt{HERB\_WARMUP=1}, all $4$ pre-merged adapters loaded) on a short-lived HF Endpoint (\texttt{t4\_qual.json}, \texttt{t4\_qual\_adapters.json}, $n=15$, \texttt{no-store}) against both a pre-Wave-1 \texttt{t4-cu126} baseline (\texttt{t4\_qual\_pre\_wave1.json}) and live L4 receipts (Table~\ref{tab:t4-qual}).
+
+Wave~1--6b eliminated delayed-ACK stalls on T4 (\texttt{parse > 20ms}: $13.3$--$26.7\% \to \mathbf{0.0\%}$, \texttt{short\_1q\_noul} e2e p95 $61.44 \to 19.84\text{ms}$, $3.10\times$), cut cold first-request latency $671\times$ ($9{,}338 \to 13.92\text{ms}$), raised \texttt{burst\_c16} throughput $1.61\times$ ($81.41 \to 130.67\text{ QPS}$), and verified clean FP16 parity ($0$ NaNs, $0$ \texttt{output\_tokens}, $\max|\Delta| \le 0.003812$ vs.\ L4 BF16, $3/3$ exact \texttt{span} match, $0.01\text{ms}$ pre-merged adapter tax). Nevertheless, T4 \textbf{fails both the $\le 8\text{ms}$ latency gate and the per-request unit-economics bar}: \texttt{short\_1q\_noul} \texttt{gpu\_infer} is $11.98\text{ms}$ ($3.35\times$ slower than L4 $3.58\text{ms}$), \texttt{router\_1q} is $12.46\text{ms}$ ($3.32\times$ slower), \texttt{span} is $9.21$--$11.59\text{ms}$ ($2.37$--$3.06\times$ slower), \texttt{long\_ctx\_1q\_4000} reaches $303.03\text{ms}$ ($9.26\times$ slower without FA2), and \texttt{burst\_c16} saturates at $130.67\text{ QPS}$ (\textbf{$\$1.06 / 1\text{M req}$}) vs.\ L4's $\ge 593.5\text{ QPS}$ throughput floor (\textbf{$\le \$0.37 / 1\text{M req}$}).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Empirical T4 (\texttt{sm\_75}, \texttt{t4-sha-ae8c052}) staging qualification vs.\ pre-Wave-1 T4 and live L4 (\texttt{sm\_89}).}
+\label{tab:t4-qual}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Case (\texttt{infer} p50 / QPS) & T4 Pre-W1 & T4 Wave~6b & Live L4 \\
+\midrule
+\texttt{short\_1q\_noul}      & 11.60 ms & 12.07 ms ($11.98$ gpu) & \textbf{3.65 ms} ($3.58$ gpu) \\
+\texttt{short\_3q\_mixed}     & 12.30 ms & 11.51 ms ($11.40$ gpu) & \textbf{3.96 ms} ($3.89$ gpu) \\
+\texttt{router\_1q}           & ---      & 12.46 ms (p95 12.50)   & \textbf{3.75 ms} (W5) \\
+\texttt{span\_pii/ner/hal}    & ---      & 10.35 / 9.21 / 11.59   & \textbf{3.92 / 3.89 / 3.79} \\
+\texttt{long\_ctx\_1q\_1500}  & 78.96 ms & 80.92 ms               & \textbf{12.79 ms} \\
+\texttt{long\_ctx\_1q\_4000}  & 297.72 ms & 303.03 ms             & \textbf{32.71 ms} \\
+\texttt{multi\_q\_10q\_med}   & 2440.4 ms & 2501.1 ms             & \textbf{269.2 ms} \\
+\texttt{parse > 20ms} rate    & 13--27\% & \textbf{0.0\%}         & \textbf{0.0\%} \\
+\texttt{burst\_c16} QPS       & 81.41    & 130.67                 & \textbf{$\ge 593.5$} (GB10 floor) \\
+Cost / 1M req @ cap.          & \$1.71   & \$1.06                 & \textbf{$\le \$0.37$} ($\ge 2.84\times$ cheaper) \\
+\bottomrule
+\end{tabular}
+\end{table}
