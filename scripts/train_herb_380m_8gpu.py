@@ -146,6 +146,20 @@ def herb_380m_v2_arms() -> list[Herb380MArmSpec]:
     ]
 
 
+def herb_380m_v3_arms() -> list[Herb380MArmSpec]:
+    """Herb-380M v3 8-GPU Campaign (#993): Cluster H+J winning recipe (llrd in {0.98, 1.00}, f0, l2sp, wsd_1sqrt)."""
+    return [
+        Herb380MArmSpec("h380_v3_llrd100_l2sp5e5_lr20", gpu_id=0, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=1.00, l2sp_lambda=5.0e-5, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261231),
+        Herb380MArmSpec("h380_v3_llrd98_l2sp5e5_lr20",  gpu_id=1, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.98, l2sp_lambda=5.0e-5, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261232),
+        Herb380MArmSpec("h380_v3_llrd100_l2sp1e4_lr20", gpu_id=2, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=1.00, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261233),
+        Herb380MArmSpec("h380_v3_llrd98_l2sp1e4_lr20",  gpu_id=3, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.98, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261234),
+        Herb380MArmSpec("h380_v3_llrd100_l2sp0_lr20",   gpu_id=4, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=1.00, l2sp_lambda=0.0,    alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261235),
+        Herb380MArmSpec("h380_v3_llrd98_l2sp5e5_hkd",   gpu_id=5, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.98, l2sp_lambda=5.0e-5, alpha_kd=0.85, kd_tau=2.0, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261236),
+        Herb380MArmSpec("h380_v3_llrd100_l2sp5e5_320k", gpu_id=6, license_tier="all",              stage1_steps=400, stage2_steps=10000, lr_backbone_s2=1.8e-5, lr_head_s2=1.8e-4, layer_decay=1.00, l2sp_lambda=5.0e-5, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261237),
+        Herb380MArmSpec("h380_v3_comm_llrd98_l2sp5e5",  gpu_id=7, license_tier="commercial_clean", stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.98, l2sp_lambda=5.0e-5, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261238),
+    ]
+
+
 def apply_arm_overrides(
     arm: Herb380MArmSpec,
     *,
@@ -404,7 +418,10 @@ def build_campaign_plan(
     campaign: str = "default",
 ) -> dict[str, Any]:
     """Emits a deterministic 8-GPU Herb-380M campaign plan without touching GPUs."""
-    if campaign == "herb_380m_v2":
+    if campaign == "herb_380m_v3":
+        arms = herb_380m_v3_arms()
+        campaign_name = "herb_380m_v3_8gpu"
+    elif campaign == "herb_380m_v2":
         arms = herb_380m_v2_arms()
         campaign_name = "herb_380m_v2_8gpu"
     elif campaign == "cluster_h":
@@ -435,11 +452,11 @@ def build_campaign_plan(
         },
         "target_gates": {
             "official_di03_o1": ">= 50.0-52.0 (beat Cluster H 45.28 & rival/beat vela3-fast 50.36)"
-            if campaign == "herb_380m_v2"
+            if campaign in ("herb_380m_v2", "herb_380m_v3")
             else ">= 52.0 (beat vela3-fast 50.36 by +1.6 to +3.6 pts)",
             "demo01_o1_o2": ">= 95.0%",
             "h2_entity_binding": ">= 82.0%",
-            "v11_val": ">= 86.5%" if campaign == "herb_380m_v2" else ">= 89.0%",
+            "v11_val": ">= 86.5%" if campaign in ("herb_380m_v2", "herb_380m_v3") else ">= 89.0%",
             "ex418_p_unpaid": "<= 0.15",
             "candle_rust_parity": "max_abs_diff < 1e-3 (zero Rust code changes)",
         },
@@ -573,24 +590,70 @@ def _resolve_gold_index(
 
 def _extract_teacher_probs(raw_row: Mapping[str, Any], perm_keys: Sequence[str]) -> list[float] | None:
     """Extracts aligned teacher probability vector if present in the shard row."""
-    tp = raw_row.get("teacher_probs") or raw_row.get("karpo_probs")
+    tp = raw_row.get("teacher_probs")
+    if tp is None:
+        tp = raw_row.get("karpo_probs")
     if isinstance(tp, str):
         try:
             tp = json.loads(tp)
         except Exception:
             tp = None
+
+    def _scalar_noul(val: Any) -> list[float] | None:
+        if (
+            list(perm_keys) == ["true", "false"]
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+        ):
+            p_true = max(0.0, min(1.0, float(val)))
+            return [p_true, 1.0 - p_true]
+        return None
+
+    scalar_hit = _scalar_noul(tp)
+    if scalar_hit is not None:
+        return scalar_hit
+
     if isinstance(tp, Mapping):
-        # Unwrap stage_decision_v1 `{question_key: {opt: prob}}` nesting when present
-        if not any(k in tp for k in perm_keys) and len(tp) == 1:
-            inner = next(iter(tp.values()))
-            if isinstance(inner, Mapping):
-                tp = inner
-        vals = [float(tp.get(k, 0.0)) for k in perm_keys]
-        if sum(vals) > 0:
-            return vals
+        # Unwrap single-key nested dict even when the outer question key collides with perm_keys (#889/#991).
+        if len(tp) == 1:
+            only_val = next(iter(tp.values()))
+            if isinstance(only_val, Mapping):
+                tp = only_val
+            else:
+                scalar_inner = _scalar_noul(only_val)
+                if scalar_inner is not None:
+                    return scalar_inner
+        elif not any(
+            k in tp and isinstance(tp.get(k), (int, float)) and not isinstance(tp.get(k), bool)
+            for k in perm_keys
+        ):
+            # Multi-question dict fallback: pick first nested Mapping (or scalar noul) if no flat numeric keys.
+            for v in tp.values():
+                if isinstance(v, Mapping):
+                    tp = v
+                    break
+                scalar_inner = _scalar_noul(v)
+                if scalar_inner is not None:
+                    return scalar_inner
+
+        if isinstance(tp, Mapping):
+            vals: list[float] = []
+            for k in perm_keys:
+                v = tp.get(k, 0.0)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    vals.append(float(v))
+                else:
+                    vals.append(0.0)
+            if sum(vals) > 0:
+                return vals
+            if list(perm_keys) == ["true", "false"] and "noul" in tp:
+                scalar_inner = _scalar_noul(tp["noul"])
+                if scalar_inner is not None:
+                    return scalar_inner
+
     if isinstance(tp, (list, tuple)) and len(tp) == len(perm_keys):
-        vals = [float(x) for x in tp]
-        if sum(vals) > 0:
+        vals = [float(x) for x in tp if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if len(vals) == len(perm_keys) and sum(vals) > 0:
             return vals
     return None
 
@@ -631,7 +694,9 @@ def iter_training_examples(
         "v55_",
         "cluster_h_clean_slate",
         "commercial_clean_broad_qa",
+        "commercial_clean_reasoning_v2",
         "herb_380m_v2",
+        "herb_380m_v3",
     )
 
     if len(shard_list) == 1:
@@ -657,9 +722,18 @@ def iter_training_examples(
                 for i, w in zip(idxs, ws):
                     quotas[i] = max(min_q, int(round(budget * (w / w_sum))))
         else:
-            ws = [math.sqrt(max(1.0, float(sh.get("num_rows") or sh.get("rows") or 10000))) for sh in shard_list]
+            prebalanced_tokens = ("herb_380m_v2", "herb_380m_v3", "cluster_h_clean_slate")
+            is_prebalanced = len(shard_list) <= 4 and all(
+                any(tok in str(sh.get("rel_path") or sh.get("path") or "").lower() for tok in prebalanced_tokens)
+                for sh in shard_list
+            )
+            if is_prebalanced:
+                # Preserve exact proportional tier ratios across pre-balanced v2/v3 packs (#998).
+                ws = [max(1.0, float(sh.get("num_rows") or sh.get("rows") or 10000)) for sh in shard_list]
+            else:
+                ws = [math.sqrt(max(1.0, float(sh.get("num_rows") or sh.get("rows") or 10000))) for sh in shard_list]
             w_sum = sum(ws) or 1.0
-            min_q = max(1, min(16, max_examples // max(1, len(shard_list))))
+            min_q = 1 if is_prebalanced else max(1, min(16, max_examples // max(1, len(shard_list))))
             quotas = [max(min_q, int(round(max_examples * (w / w_sum)))) for w in ws]
 
     def _valid_canon(raw_obj: dict[str, Any], adapter: Any, sh_meta: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -1095,7 +1169,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH.expanduser())
     ap.add_argument("--bucket-root", type=Path, default=Path("~/bucket").expanduser())
     ap.add_argument("--out-dir", type=Path, default=Path("runs/herb_380m_phase5b"))
-    ap.add_argument("--campaign", choices=["default", "cluster_h", "herb_380m_v2"], default="default")
+    ap.add_argument("--campaign", choices=["default", "cluster_h", "herb_380m_v2", "herb_380m_v3"], default="default")
     ap.add_argument("--plan-only", action="store_true", help="Emit 8-GPU campaign plan JSON and exit")
     ap.add_argument("--arm", type=str, default=None, help="Run a single Herb380MArmSpec by name")
     ap.add_argument("--llrd", type=float, default=None, help="Override layerwise LR decay (e.g. 0.88-0.92)")
@@ -1135,7 +1209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.arm:
-        all_arms = default_8gpu_campaign_arms() + cluster_h_phase_a_arms() + herb_380m_v2_arms()
+        all_arms = default_8gpu_campaign_arms() + cluster_h_phase_a_arms() + herb_380m_v2_arms() + herb_380m_v3_arms()
         arms_by_name = {a.name: a for a in all_arms}
         if args.arm not in arms_by_name:
             raise SystemExit(f"Unknown arm {args.arm!r}. Valid arms: {sorted(arms_by_name)}")

@@ -49,10 +49,10 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
         "max_replica": 5,
         "endpoint_type": "public",
         "runtime": "rust",
-        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598",
+        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-9ce0b6b",
         "port": 8000,
         "health_route": "/health",
-        "env": ["HERB_WARMUP=1"],
+        "env": ["HERB_WARMUP=true"],
     },
 }
 
