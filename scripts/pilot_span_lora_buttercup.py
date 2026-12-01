@@ -417,7 +417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if (step + 1) % 50 == 0 or step == 0:
             print(
                 f"[SpanLoRA] step {step+1}/{args.max_steps} loss={lv:.4f} avg50={float(np.mean(losses[-50:])):.4f} "
-                f"(pair={float(loss_d['pair_loss']):.4f} lbl={float(loss_d['label_loss']):.4f} pres={float(loss_d['present_loss']):.4f}) "
+                f"(pair={float(loss_d['pair']):.4f} lbl={float(loss_d['label']):.4f} pres={float(loss_d['present']):.4f}) "
                 f"({time.perf_counter()-t_tr:.1f}s)",
                 flush=True,
             )
