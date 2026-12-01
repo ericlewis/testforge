@@ -116,3 +116,43 @@ def test_build_campaign_plan_reads_real_master_manifest_when_present(tmp_path: P
     if manifest.is_file():
         assert plan["shard_counts"]["all_text_shards"] > 0
         assert plan["shard_counts"]["commercial_clean_text_shards"] > 0
+
+
+def test_launch_herb_380m_8gpu_sh_safety_rails() -> None:
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    launcher = repo_root / "scripts" / "launch_herb_380m_8gpu.sh"
+    assert launcher.is_file()
+    assert os.access(launcher, os.X_OK), "launch_herb_380m_8gpu.sh must be executable"
+    subprocess.run(["bash", "-n", str(launcher)], check=True)
+
+    text = launcher.read_text(encoding="utf-8")
+    assert "/dev/shm/herb_380m_8gpu" in text
+    assert 'trap \'echo FAIL > "$WORK_ROOT/campaign.done"\' ERR' in text
+    assert "buckets sync" in text
+    assert "native_di03_8gpu.py" in text
+    assert "soup_H380_full" in text
+    assert "soup_H380_comm" in text
+    for arm in default_8gpu_campaign_arms():
+        assert arm.name in text
+
+
+def test_resolve_gold_index_and_extract_teacher_probs() -> None:
+    from train_herb_380m_8gpu import _extract_teacher_probs, _resolve_gold_index
+
+    perm_keys = ["__no_tool__", "calculate_rental_income"]
+    gold_dict = {
+        "probabilities": {"calculate_rental_income": 1.0, "__no_tool__": 0.0},
+        "type": "choice",
+        "label": "calculate_rental_income",
+    }
+    assert _resolve_gold_index("choice", gold_dict, perm_keys, None) == 1
+    assert _resolve_gold_index("noul", {"label": "true"}, ["false", "true"], None) == 1
+    assert _resolve_gold_index("noul", False, ["false", "true"], None) == 0
+
+    nested_tp = {"tool_choice": {"calculate_rental_income": 0.9, "__no_tool__": 0.1}}
+    assert _extract_teacher_probs({"teacher_probs": nested_tp}, perm_keys) == [0.1, 0.9]
+
+

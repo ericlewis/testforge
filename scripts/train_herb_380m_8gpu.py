@@ -36,7 +36,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from testforge.data.master_pack import DEFAULT_MANIFEST_PATH, load_master_manifest
+from testforge.data.master_pack import DEFAULT_MANIFEST_PATH, adapt_row_to_canonical, load_master_manifest
+
+
+def _configure_spark_runtime() -> None:
+    """Disable native Triton JIT overrides on DGX Spark GB10 to avoid Python.h compile errors."""
+    os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
+    try:
+        reg = getattr(getattr(torch, "_native", None), "registry", None)
+        if reg is not None and hasattr(reg, "deregister_op_overrides"):
+            reg.deregister_op_overrides(disable_dsl_names=["triton"])
+    except Exception:
+        pass
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,28 +308,374 @@ def soup_herb_380m_checkpoints(
     return out_dir
 
 
+def _resolve_gold_index(
+    kind: str,
+    gold: Any,
+    perm_keys: Sequence[str],
+    orig_options: Any,
+) -> int | None:
+    """Maps canonical gold value (scalar or stage_decision_v1 dict) into an index in ``perm_keys``."""
+    if isinstance(gold, Mapping):
+        if "label" in gold and gold["label"] is not None:
+            gold = gold["label"]
+        elif "answer" in gold and gold["answer"] is not None:
+            gold = gold["answer"]
+        elif "value" in gold and gold["value"] is not None:
+            gold = gold["value"]
+        elif "score" in gold and gold["score"] is not None:
+            gold = gold["score"]
+        elif isinstance(gold.get("probabilities"), Mapping) and gold["probabilities"]:
+            gold = max(gold["probabilities"].items(), key=lambda kv: float(kv[1]))[0]
+
+    if kind == "noul":
+        if isinstance(gold, bool):
+            return 1 if gold else 0
+        if isinstance(gold, (int, float)):
+            return 1 if int(gold) != 0 else 0
+        s = str(gold).strip().lower()
+        if s in ("true", "yes", "1", "present", "supported", "valid"):
+            return 1
+        if s in ("false", "no", "0", "absent", "unsupported", "invalid"):
+            return 0
+        return None
+
+    if isinstance(gold, int) and not isinstance(gold, bool):
+        if isinstance(orig_options, list) and 0 <= gold < len(orig_options):
+            target_key = str(orig_options[gold])
+            if target_key in perm_keys:
+                return list(perm_keys).index(target_key)
+        return gold if 0 <= gold < len(perm_keys) else None
+
+    g_str = str(gold).strip()
+    if g_str in perm_keys:
+        return list(perm_keys).index(g_str)
+    for idx, k in enumerate(perm_keys):
+        if str(k).strip().lower() == g_str.lower():
+            return idx
+    return None
+
+
+def _extract_teacher_probs(raw_row: Mapping[str, Any], perm_keys: Sequence[str]) -> list[float] | None:
+    """Extracts aligned teacher probability vector if present in the shard row."""
+    tp = raw_row.get("teacher_probs") or raw_row.get("karpo_probs")
+    if isinstance(tp, str):
+        try:
+            tp = json.loads(tp)
+        except Exception:
+            tp = None
+    if isinstance(tp, Mapping):
+        # Unwrap stage_decision_v1 `{question_key: {opt: prob}}` nesting when present
+        if not any(k in tp for k in perm_keys) and len(tp) == 1:
+            inner = next(iter(tp.values()))
+            if isinstance(inner, Mapping):
+                tp = inner
+        vals = [float(tp.get(k, 0.0)) for k in perm_keys]
+        if sum(vals) > 0:
+            return vals
+    if isinstance(tp, (list, tuple)) and len(tp) == len(perm_keys):
+        vals = [float(x) for x in tp]
+        if sum(vals) > 0:
+            return vals
+    return None
+
+
+def iter_training_examples(
+    shards: Sequence[Mapping[str, Any]],
+    *,
+    max_examples: int,
+    seed: int = 20261201,
+) -> list[dict[str, Any]]:
+    """Streams up to ``max_examples`` canonical text decision examples from Parquet shards."""
+    import pyarrow.parquet as pq
+
+    rng = random.Random(seed)
+    shard_list = [sh for sh in shards if sh.get("path") and Path(str(sh["path"])).is_file()]
+    if not shard_list:
+        raise FileNotFoundError("No readable training shards found on disk.")
+    rng.shuffle(shard_list)
+
+    examples: list[dict[str, Any]] = []
+    for sh in shard_list:
+        if len(examples) >= max_examples:
+            break
+        pf = pq.ParquetFile(str(sh["path"]))
+        adapter = sh.get("schema_adapter")
+        for batch in pf.iter_batches(batch_size=64):
+            for raw in batch.to_pylist():
+                canon = adapt_row_to_canonical(raw, schema_adapter=adapter, source_meta=sh)
+                tt = str(canon.get("task_type") or "choice").lower()
+                if tt not in ("choice", "score", "noul"):
+                    continue
+                opts = canon.get("options")
+                if tt in ("choice", "score") and (not opts or (isinstance(opts, (list, dict)) and len(opts) < 2)):
+                    continue
+                examples.append({"canon": canon, "raw": raw})
+                if len(examples) >= max_examples:
+                    break
+            if len(examples) >= max_examples:
+                break
+    if not examples:
+        raise RuntimeError("Zero valid decision examples extracted from training shards.")
+    return examples
+
+
+def load_herb_380m_for_training(
+    init_dir: Path,
+    *,
+    device: torch.device,
+    max_seq_len: int = 4096,
+) -> tuple[nn.Module, Any]:
+    """Loads Herb-380M (`HerbForDecisions`) with BF16 backbone + FP32 PortableHybridSetAttentionHead."""
+    from transformers import AutoModelForMultipleChoice, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(str(init_dir), trust_remote_code=True, local_files_only=True)
+    model = AutoModelForMultipleChoice.from_pretrained(
+        str(init_dir),
+        trust_remote_code=True,
+        local_files_only=True,
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa",
+        max_seq_len=int(max_seq_len),
+        tokenizer=tokenizer,
+    )
+    model.to(device)
+    if hasattr(model, "head") and model.head is not None:
+        model.head.float()
+    return model, tokenizer
+
+
+def _run_stage_loop(
+    model: nn.Module,
+    *,
+    examples: Sequence[Mapping[str, Any]],
+    optimizer: torch.optim.Optimizer,
+    steps: int,
+    stage_name: str,
+    arm: Herb380MArmSpec,
+    grad_accum: int = 1,
+    max_grad_norm: float = 1.0,
+) -> list[dict[str, float | int | str]]:
+    """Executes ``steps`` optimizer updates with strict finite-loss & finite-grad checks."""
+    model.train()
+    records: list[dict[str, float | int | str]] = []
+    ex_idx = 0
+    n_ex = len(examples)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+
+    for step in range(1, steps + 1):
+        optimizer.zero_grad(set_to_none=True)
+        accum_loss = 0.0
+        accum_ce = 0.0
+        accum_kd = 0.0
+        accum_perm = 0.0
+        valid_micro = 0
+
+        for _ in range(max(1, grad_accum)):
+            ex = examples[ex_idx % n_ex]
+            ex_idx += 1
+            canon = ex["canon"]
+            raw = ex["raw"]
+            tt = str(canon["task_type"]).lower()
+            opts = canon["options"]
+
+            raw_state_ids = model._tokenize_state(canon["state"], tokenizer=model.tokenizer, parse_json_state=True)
+            _, meta, passes = model._prepare_question_spec(
+                raw_state_ids,
+                question=canon["question"],
+                options=opts if tt == "choice" else None,
+                levels=opts if tt == "score" else None,
+                kind=tt,
+                orders=2 if tt in ("choice", "score") else 1,
+                tokenizer=model.tokenizer,
+                max_seq_len=model.max_seq_len,
+                on_overflow="truncate",
+                warn_on_truncate=False,
+            )
+            perm_keys = (meta.get("perm_keys") or [[]])[0]
+            gold_idx = _resolve_gold_index(tt, canon.get("gold"), perm_keys, opts)
+            teacher_probs = _extract_teacher_probs(raw, perm_keys) if perm_keys else None
+
+            logits_list = model._score_spans_batch(passes, calibrate=False)
+            fwd_logits = logits_list[0]
+            rev_logits = logits_list[1] if len(logits_list) > 1 else None
+            step_losses = compute_decision_kd_step_loss(
+                fwd_logits,
+                gold_idx=gold_idx,
+                teacher_probs=teacher_probs,
+                rev_logits=rev_logits,
+                alpha_kd=arm.alpha_kd,
+                kd_tau=arm.kd_tau,
+                perm_weight=arm.perm_weight,
+            )
+            loss = step_losses["loss"] / float(max(1, grad_accum))
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"[{stage_name} step={step}] Non-finite loss: {loss.item()}")
+            loss.backward()
+            accum_loss += float(step_losses["loss"].item())
+            accum_ce += float(step_losses["ce"].item())
+            accum_kd += float(step_losses["kd"].item())
+            accum_perm += float(step_losses["perm"].item())
+            valid_micro += 1
+
+        for p in trainable_params:
+            if p.grad is not None and not torch.isfinite(p.grad).all():
+                raise FloatingPointError(f"[{stage_name} step={step}] Non-finite gradient detected!")
+
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm).item())
+        if not math.isfinite(grad_norm):
+            raise FloatingPointError(f"[{stage_name} step={step}] Non-finite grad_norm: {grad_norm}")
+        optimizer.step()
+
+        rec = {
+            "stage": stage_name,
+            "step": step,
+            "loss": round(accum_loss / max(1, valid_micro), 5),
+            "ce": round(accum_ce / max(1, valid_micro), 5),
+            "kd": round(accum_kd / max(1, valid_micro), 5),
+            "perm": round(accum_perm / max(1, valid_micro), 5),
+            "grad_norm": round(grad_norm, 5),
+        }
+        records.append(rec)
+        print(
+            f"[{arm.name}][{stage_name}] step={step}/{steps} "
+            f"loss={rec['loss']:.4f} ce={rec['ce']:.4f} kd={rec['kd']:.4f} "
+            f"perm={rec['perm']:.4f} grad_norm={rec['grad_norm']:.4f}",
+            flush=True,
+        )
+    return records
+
+
+def run_arm_training(
+    arm: Herb380MArmSpec,
+    *,
+    init_dir: Path,
+    manifest_path: Path,
+    bucket_root: Path | None,
+    out_dir: Path,
+    smoke_steps: int | None = None,
+    max_seq_len: int = 4096,
+    grad_accum: int = 4,
+) -> dict[str, Any]:
+    """Runs two-stage Phase 5B Herb-380M training (or N-step GPU smoke test) for one arm."""
+    _configure_spark_runtime()
+    random.seed(arm.seed)
+    np.random.seed(arm.seed)
+    torch.manual_seed(arm.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(arm.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    shards = resolve_training_shards(manifest_path, license_tier=arm.license_tier, bucket_root=bucket_root)
+
+    if smoke_steps is not None:
+        s1_steps = min(2, max(1, smoke_steps // 2))
+        s2_steps = max(1, smoke_steps - s1_steps)
+        eff_accum = 1
+        max_ex = max(16, smoke_steps * 2)
+    else:
+        s1_steps = arm.stage1_steps
+        s2_steps = arm.stage2_steps
+        eff_accum = max(1, grad_accum)
+        max_ex = (s1_steps + s2_steps) * eff_accum
+
+    examples = iter_training_examples(shards, max_examples=max_ex, seed=arm.seed)
+    model, _ = load_herb_380m_for_training(init_dir, device=device, max_seq_len=max_seq_len)
+
+    t0 = time.time()
+    # Stage 1: Frozen backbone head warmup
+    for p in model.backbone.parameters():
+        p.requires_grad = False
+    for p in model.head.parameters():
+        p.requires_grad = True
+    opt_s1 = torch.optim.AdamW([p for p in model.head.parameters() if p.requires_grad], lr=arm.lr_head_s1, weight_decay=0.01)
+    s1_logs = _run_stage_loop(
+        model, examples=examples, optimizer=opt_s1, steps=s1_steps, stage_name="stage1_head", arm=arm, grad_accum=eff_accum
+    )
+
+    # Stage 2: Full-model layerwise-decay decision KD + permutation consistency
+    num_layers = int(getattr(getattr(model, "config", None), "num_hidden_layers", 24))
+    param_groups = build_layerwise_param_groups(
+        model,
+        lr_backbone=arm.lr_backbone_s2,
+        lr_head=arm.lr_head_s2,
+        layer_decay=arm.layer_decay,
+        num_layers=num_layers,
+        freeze_below_layer=arm.freeze_below_layer,
+    )
+    opt_s2 = torch.optim.AdamW(param_groups)
+    s2_logs = _run_stage_loop(
+        model, examples=examples, optimizer=opt_s2, steps=s2_steps, stage_name="stage2_full", arm=arm, grad_accum=eff_accum
+    )
+
+    elapsed_s = round(time.time() - t0, 2)
+    metrics = {
+        "arm": dataclasses.asdict(arm),
+        "device": str(device),
+        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "smoke_steps": smoke_steps,
+        "stage1_steps_run": s1_steps,
+        "stage2_steps_run": s2_steps,
+        "elapsed_s": elapsed_s,
+        "stage1_logs": s1_logs,
+        "stage2_logs": s2_logs,
+        "final_loss": s2_logs[-1]["loss"] if s2_logs else s1_logs[-1]["loss"],
+        "final_grad_norm": s2_logs[-1]["grad_norm"] if s2_logs else s1_logs[-1]["grad_norm"],
+    }
+    save_portable_herb_380m_checkpoint(model, init_dir=init_dir, out_dir=out_dir, metrics=metrics)
+    print(f"[{arm.name}] Saved checkpoint to {out_dir} in {elapsed_s}s", flush=True)
+    return metrics
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Turnkey 8-GPU Phase 5B Herb-380M Trainer & Campaign Planner")
     ap.add_argument("--init-dir", type=Path, default=Path("~/bucket/research/herb_380m_init").expanduser())
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH.expanduser())
+    ap.add_argument("--bucket-root", type=Path, default=Path("~/bucket").expanduser())
     ap.add_argument("--out-dir", type=Path, default=Path("runs/herb_380m_phase5b"))
     ap.add_argument("--plan-only", action="store_true", help="Emit 8-GPU campaign plan JSON and exit")
+    ap.add_argument("--arm", type=str, default=None, help="Run a single Herb380MArmSpec by name")
+    ap.add_argument("--smoke-steps", type=int, default=None, help="Run an N-step GPU smoke test (e.g. 5)")
+    ap.add_argument("--max-seq-len", type=int, default=4096)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--soup-dirs", type=Path, nargs="+", default=None, help="Checkpoint dirs to soup")
+    ap.add_argument("--soup-out", type=Path, default=None, help="Output dir for souped checkpoint")
     return ap.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    plan = build_campaign_plan(init_dir=args.init_dir, manifest_path=args.manifest, out_root=args.out_dir)
+    if args.soup_dirs:
+        if args.soup_out is None:
+            raise SystemExit("--soup-out is required when --soup-dirs is provided")
+        out = soup_herb_380m_checkpoints(args.soup_dirs, args.soup_out)
+        print(f"[soup] Wrote {out}")
+        return 0
+
     if args.plan_only:
+        plan = build_campaign_plan(init_dir=args.init_dir, manifest_path=args.manifest, out_root=args.out_dir)
         args.out_dir.mkdir(parents=True, exist_ok=True)
         out_json = args.out_dir / "phase5b_campaign_plan.json"
         out_json.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(plan, indent=2))
         return 0
-    raise SystemExit(
-        "Use --plan-only on CPU hub, or invoke per-GPU arms via torchrun/Vast.ai launcher "
-        "importing build_layerwise_param_groups, compute_decision_kd_step_loss, and soup_herb_380m_checkpoints."
-    )
+
+    if args.arm:
+        arms_by_name = {a.name: a for a in default_8gpu_campaign_arms()}
+        if args.arm not in arms_by_name:
+            raise SystemExit(f"Unknown arm {args.arm!r}. Valid arms: {sorted(arms_by_name)}")
+        run_arm_training(
+            arms_by_name[args.arm],
+            init_dir=args.init_dir.expanduser(),
+            manifest_path=args.manifest.expanduser(),
+            bucket_root=args.bucket_root.expanduser(),
+            out_dir=args.out_dir.expanduser(),
+            smoke_steps=args.smoke_steps,
+            max_seq_len=args.max_seq_len,
+            grad_accum=args.grad_accum,
+        )
+        return 0
+
+    raise SystemExit("Specify --plan-only, --arm <name>, or --soup-dirs <dirs...> --soup-out <dir>.")
 
 
 if __name__ == "__main__":
