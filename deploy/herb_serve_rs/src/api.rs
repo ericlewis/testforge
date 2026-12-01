@@ -200,6 +200,51 @@ fn resolve_span_target_text(state: &Value, target: Option<&str>) -> Option<(Stri
     }
 }
 
+/// Build the full-bidirectional conditioning prefix for conditioned span modes
+/// (`evidence` and `hallucination`), matching `_encode_conditioned_batch` in
+/// `scripts/pilot_span_modes_all.py`. `pii` / `ner` return `None` so they encode
+/// raw unescaped `target_text` directly (`[BOS] target_text [SEP]`).
+fn build_span_context(
+    mode: &str,
+    instructions: &str,
+    state: &Value,
+    resolved_target: &str,
+) -> Option<String> {
+    let instr = instructions.trim();
+    match mode {
+        "evidence" => (!instr.is_empty()).then(|| instr.to_string()),
+        "hallucination" => {
+            let other_str = if let Value::Object(map) = state {
+                let target_root = resolved_target.split('.').next().unwrap_or("");
+                let mut parts: Vec<String> = Vec::new();
+                for (k, v) in map {
+                    if k == target_root {
+                        continue;
+                    }
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => parts.push(s.trim().to_string()),
+                        Value::Null => {}
+                        other => parts.push(crate::render::render_value(other)),
+                    }
+                }
+                parts.join("\n")
+            } else {
+                String::new()
+            };
+            if !other_str.is_empty() {
+                if instr.is_empty() {
+                    Some(format!("Source document: {other_str}"))
+                } else {
+                    Some(format!("{instr}\nSource document: {other_str}"))
+                }
+            } else {
+                (!instr.is_empty()).then(|| instr.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
 struct ValidatedSystemOne {
     model: Option<String>,
     state: Value,
@@ -1854,10 +1899,17 @@ async fn handle_keyed_eval_parsed(
                 err_type: "value_error".into(),
             }]);
         };
+        let span_context = build_span_context(
+            mode.as_str(),
+            instructions.as_str(),
+            &validated.state,
+            resolved_target.as_str(),
+        );
         let span_req = SpanRequest {
             mode: mode.clone(),
             target: resolved_target,
             target_text,
+            context: span_context,
             instructions: instructions.clone(),
             labels: labels.clone(),
             threshold: *threshold,

@@ -56,6 +56,7 @@ pub struct SpanRequest {
     pub mode: String,
     pub target: String,
     pub target_text: String,
+    pub context: Option<String>,
     pub instructions: String,
     pub labels: Option<IndexMap<String, String>>,
     pub threshold: f64,
@@ -1382,13 +1383,72 @@ impl HerbEngine {
             ));
         }
 
-        let enc = self
-            .raw_tokenizer
-            .encode_fast(req.target_text.as_str(), true)
-            .map_err(|e| anyhow::anyhow!("span tokenization error: {e}"))?;
-        let full_ids = enc.get_ids();
-        let full_offsets = enc.get_offsets();
-        let seq_len = full_ids.len().min(self.backbone.max_pos);
+        let max_pos = self.backbone.max_pos;
+        let ctx_trimmed = req
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (ids_vec, offsets_vec): (Vec<u32>, Vec<(usize, usize)>) = if let Some(ctx) = ctx_trimmed
+        {
+            // Full-bidirectional conditioned encoding (`_encode_conditioned_batch` in pilot_span_modes_all.py):
+            // `[BOS] <context> [SEP] <target_text> [SEP]` with `(0, 0)` offsets on BOS/context/SEP
+            // so `SpanBilinearHead` scores ONLY `target_text` spans while cross-attending to `context`.
+            let t_enc = self
+                .raw_tokenizer
+                .encode(req.target_text.as_str(), false)
+                .map_err(|e| anyhow::anyhow!("span target tokenization error: {e}"))?;
+            let t_ids = t_enc.get_ids();
+            let t_offs = t_enc.get_offsets();
+
+            let mut seq_ids: Vec<u32> = Vec::with_capacity(max_pos.min(t_ids.len() + 256));
+            let mut seq_offs: Vec<(usize, usize)> = Vec::with_capacity(seq_ids.capacity());
+            if let Some(bos) = self.tokenizer.bos_id {
+                seq_ids.push(bos);
+                seq_offs.push((0, 0));
+            }
+            let max_ctx = max_pos
+                .saturating_sub(t_ids.len().min(max_pos / 2) + 3)
+                .max(32);
+            let c_enc = self
+                .raw_tokenizer
+                .encode_fast(ctx, false)
+                .map_err(|e| anyhow::anyhow!("span context tokenization error: {e}"))?;
+            let c_take = c_enc.get_ids().len().min(max_ctx);
+            seq_ids.extend_from_slice(&c_enc.get_ids()[..c_take]);
+            seq_offs.extend(std::iter::repeat((0, 0)).take(c_take));
+            if let Some(sep) = self.tokenizer.sep_id {
+                seq_ids.push(sep);
+                seq_offs.push((0, 0));
+            }
+            let sep_reserve = usize::from(self.tokenizer.sep_id.is_some());
+            let rem = max_pos
+                .saturating_sub(seq_ids.len() + sep_reserve)
+                .max(4)
+                .min(t_ids.len());
+            seq_ids.extend_from_slice(&t_ids[..rem]);
+            seq_offs.extend_from_slice(&t_offs[..rem]);
+            if let Some(sep) = self.tokenizer.sep_id {
+                seq_ids.push(sep);
+                seq_offs.push((0, 0));
+            }
+            let cap = seq_ids.len().min(max_pos);
+            seq_ids.truncate(cap);
+            seq_offs.truncate(cap);
+            (seq_ids, seq_offs)
+        } else {
+            let enc = self
+                .raw_tokenizer
+                .encode(req.target_text.as_str(), true)
+                .map_err(|e| anyhow::anyhow!("span tokenization error: {e}"))?;
+            let full_ids = enc.get_ids();
+            let full_offsets = enc.get_offsets();
+            let cap = full_ids.len().min(max_pos);
+            (full_ids[..cap].to_vec(), full_offsets[..cap].to_vec())
+        };
+
+        let seq_len = ids_vec.len();
         if seq_len == 0 {
             return Ok((
                 SpanAnswer {
@@ -1402,8 +1462,8 @@ impl HerbEngine {
                 0,
             ));
         }
-        let ids = &full_ids[..seq_len];
-        let offsets = &full_offsets[..seq_len];
+        let ids: &[u32] = &ids_vec;
+        let offsets: &[(usize, usize)] = &offsets_vec;
         let token_valid: Vec<u8> = offsets.iter().map(|&(s, e)| u8::from(e > s)).collect();
         if !token_valid.iter().any(|&v| v == 1) {
             return Ok((
