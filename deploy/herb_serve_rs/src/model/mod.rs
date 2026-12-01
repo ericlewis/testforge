@@ -2,14 +2,15 @@ pub mod audio;
 pub mod audio_fusion;
 pub mod box_head;
 pub mod head;
+pub mod media_cache;
 pub mod nn_ops;
+pub mod quant;
 pub mod ultrabert;
 pub mod vision;
 pub mod vision_fusion;
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::model::audio::{DashengAudioEncoder, DashengAudioProjector};
 use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
+use crate::model::media_cache::MediaContextCache;
 use crate::model::ultrabert::UltrabertBackbone;
 use crate::model::vision::{NaFlexPixelShuffleProjector, Siglip2VisionEncoder};
 use crate::model::vision_fusion::VisionCrossAttnBridge;
@@ -69,6 +71,7 @@ pub struct HerbEngine {
     pub audio_cal_b: [f32; 3],
     pub omni_cal_a: [f32; 3],
     pub omni_cal_b: [f32; 3],
+    pub media_cache: MediaContextCache,
     pub device: Device,
     pub dtype: DType,
 }
@@ -151,25 +154,24 @@ impl HerbEngine {
             .unwrap_or(32768)
             .max(1024);
 
-        // SAFETY: weight files are read-only mmaped safetensors owned by the model directory.
-        let backbone_vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&files.backbone_safetensors, dtype, &device)
-                .context("mmaping backbone safetensors")?
-        };
+        let (backbone_vb, backbone_quantized) =
+            quant::load_var_builder(&files.backbone_safetensors, dtype, &device)
+                .context("loading backbone safetensors")?;
+        if backbone_quantized {
+            tracing::info!("Loaded quantized (FP8/INT8) backbone safetensors with per-channel dequantization");
+        }
         let backbone = UltrabertBackbone::load(&ub_cfg, backbone_vb, max_pos, dtype, &device)?;
 
         let jh_weights_path = files
             .joint_head_safetensors
             .as_ref()
             .context("missing joint_head.safetensors")?;
-        let head_vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(
-                std::slice::from_ref(jh_weights_path),
-                DType::F32,
-                &device,
-            )
-            .context("mmaping joint_head.safetensors")?
-        };
+        let (head_vb, _) = quant::load_var_builder(
+            std::slice::from_ref(jh_weights_path),
+            DType::F32,
+            &device,
+        )
+        .context("loading joint_head.safetensors")?;
         let head = HybridSetAttentionHead::load(&jh_cfg, head_vb, &device)?;
 
         let cal_a = vec_to_cal3(&decision_config.cal_a);
@@ -200,6 +202,7 @@ impl HerbEngine {
             audio_cal_b: [0.0; 3],
             omni_cal_a: [0.0; 3],
             omni_cal_b: [0.0; 3],
+            media_cache: MediaContextCache::new(0),
             device,
             dtype,
         })
@@ -254,15 +257,12 @@ impl HerbEngine {
             .unwrap_or(32768)
             .max(1024);
 
-        // SAFETY: weight files are read-only mmaped safetensors owned by the model directory.
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&files.backbone_safetensors, dtype, &device)
-                .context("mmaping multimodal model.safetensors (compute dtype)")?
-        };
-        let vb_f32 = unsafe {
-            VarBuilder::from_mmaped_safetensors(&files.backbone_safetensors, DType::F32, &device)
-                .context("mmaping multimodal model.safetensors (FP32)")?
-        };
+        let (vb, vb_f32, mm_quantized) =
+            quant::load_var_builder_pair(&files.backbone_safetensors, dtype, &device)
+                .context("loading multimodal model.safetensors")?;
+        if mm_quantized {
+            tracing::info!("Loaded quantized (FP8/INT8) multimodal safetensors with per-channel dequantization");
+        }
 
         let backbone = UltrabertBackbone::load(
             &mm_cfg.text_config,
@@ -401,6 +401,7 @@ impl HerbEngine {
             audio_cal_b: vec_to_cal3(&mm_cfg.audio_cal_b),
             omni_cal_a: vec_to_cal3(&mm_cfg.omni_cal_a),
             omni_cal_b: vec_to_cal3(&mm_cfg.omni_cal_b),
+            media_cache: MediaContextCache::from_env(),
             device,
             dtype,
         })
@@ -446,12 +447,19 @@ impl HerbEngine {
             return Ok(Vec::new());
         }
 
+        let mut results: Vec<Option<Arc<MediaContext>>> = vec![None; jobs.len()];
+        let mut active_indices: Vec<usize> = Vec::new();
         let mut flat_imgs: Vec<&PreprocessedImage> = Vec::new();
-        let mut img_ranges: Vec<(usize, usize)> = Vec::with_capacity(jobs.len());
+        let mut img_ranges: Vec<(usize, usize)> = Vec::new();
         let mut flat_auds: Vec<(&[f32], usize)> = Vec::new();
-        let mut aud_ranges: Vec<(usize, usize)> = Vec::with_capacity(jobs.len());
+        let mut aud_ranges: Vec<(usize, usize)> = Vec::new();
 
-        for &(imgs, auds) in jobs {
+        for (job_idx, &(imgs, auds)) in jobs.iter().enumerate() {
+            if imgs.is_empty() && auds.is_empty() {
+                continue;
+            }
+            active_indices.push(job_idx);
+
             let is = flat_imgs.len();
             for im in imgs {
                 flat_imgs.push(im);
@@ -463,6 +471,10 @@ impl HerbEngine {
                 flat_auds.push((mel.as_slice(), *t_mel));
             }
             aud_ranges.push((as_, auds.len()));
+        }
+
+        if active_indices.is_empty() {
+            return Ok(results);
         }
 
         let vis_outs: Vec<Tensor> = if !flat_imgs.is_empty() {
@@ -485,17 +497,14 @@ impl HerbEngine {
             Vec::new()
         };
 
-        let mut results = Vec::with_capacity(jobs.len());
-        for (job_idx, &(imgs, auds)) in jobs.iter().enumerate() {
+        for (active_pos, &job_idx) in active_indices.iter().enumerate() {
+            let (imgs, auds) = jobs[job_idx];
             let use_vision = !imgs.is_empty();
             let use_audio = !auds.is_empty();
-            if !use_vision && !use_audio {
-                results.push(None);
-                continue;
-            }
 
             let mut prefix_parts: Vec<Tensor> = Vec::new();
             let mut vis_grids: Option<Vec<(Tensor, usize, usize)>> = None;
+            let mut vis_proj_shapes: Option<Vec<(usize, usize, usize)>> = None;
             let mut vis_pooled: Option<Vec<Tensor>> = None;
             let mut aud_seq: Option<Tensor> = None;
 
@@ -504,14 +513,16 @@ impl HerbEngine {
                     .vision_projector
                     .as_ref()
                     .context("vision_projector is not configured on this model")?;
-                let (start, count) = img_ranges[job_idx];
+                let (start, count) = img_ranges[active_pos];
                 let mut v_chunks = Vec::with_capacity(count);
                 let mut grids = Vec::with_capacity(count);
+                let mut proj_shapes = Vec::with_capacity(count);
                 let mut pooled_list = self.vision_fusion.as_ref().map(|_| Vec::with_capacity(count));
                 for offset in 0..count {
                     let img = &imgs[offset];
                     let vis_out = vis_outs[start + offset].clone();
-                    let (proj, _hg, _wg) = v_proj.project_single(&vis_out, img.hp, img.wp)?;
+                    let (proj, hg, wg) = v_proj.project_single(&vis_out, img.hp, img.wp)?;
+                    let proj_len = proj.dim(0)?;
                     let wrapped = v_proj
                         .wrap_with_boundaries(&proj)?
                         .to_dtype(self.backbone.dtype)?;
@@ -521,9 +532,11 @@ impl HerbEngine {
                         plist.push(vf.pool_single_image(&vis_out, img.hp, img.wp)?);
                     }
                     grids.push((vis_out, img.hp, img.wp));
+                    proj_shapes.push((hg, wg, proj_len));
                 }
                 prefix_parts.push(Tensor::cat(&v_chunks, 0)?);
                 vis_grids = Some(grids);
+                vis_proj_shapes = Some(proj_shapes);
                 vis_pooled = pooled_list;
             }
 
@@ -532,7 +545,7 @@ impl HerbEngine {
                     .audio_projector
                     .as_ref()
                     .context("audio_projector is not configured on this model")?;
-                let (start, count) = aud_ranges[job_idx];
+                let (start, count) = aud_ranges[active_pos];
                 let mut a_chunks = Vec::with_capacity(count);
                 let mut raw_seqs = Vec::with_capacity(count);
                 for offset in 0..count {
@@ -548,15 +561,17 @@ impl HerbEngine {
 
             let prefix = Tensor::cat(&prefix_parts, 0)?;
             let prefix_len = prefix.dim(0)?;
-            results.push(Some(Arc::new(MediaContext {
+            let ctx = Arc::new(MediaContext {
                 prefix: Some(prefix),
                 prefix_len,
                 vis_grids,
+                vis_proj_shapes,
                 vis_pooled,
                 aud_seq,
                 use_vision,
                 use_audio,
-            })));
+            });
+            results[job_idx] = Some(ctx);
         }
 
         Ok(results)
@@ -891,6 +906,43 @@ impl HerbEngine {
         Ok(out)
     }
 
+    /// Run bounding-box grounding reusing an already-encoded single-image `MediaContext`
+    /// (skips redundant SigLIP2 + `vision_projector` passes across multi-box or repeated-image requests).
+    pub fn predict_box_with_media(
+        &self,
+        state: &Value,
+        question: &Value,
+        media: &MediaContext,
+        parse_json_state: bool,
+    ) -> Result<BoxPrediction> {
+        let prefix = media
+            .prefix
+            .as_ref()
+            .context("MediaContext missing vision prefix for box prediction")?;
+        let (vis_out, hp, wp) = media
+            .vis_grids
+            .as_ref()
+            .and_then(|g| g.first())
+            .context("MediaContext missing vis_grids for box prediction")?;
+        let &(hg, wg, proj_len) = media
+            .vis_proj_shapes
+            .as_ref()
+            .and_then(|s| s.first())
+            .context("MediaContext missing vis_proj_shapes for box prediction")?;
+        self.predict_box_from_encoded(
+            state,
+            question,
+            vis_out,
+            *hp,
+            *wp,
+            prefix,
+            hg,
+            wg,
+            proj_len,
+            parse_json_state,
+        )
+    }
+
     /// Run bounding-box grounding on an already-preprocessed image (`modeling_herb_mm.py:box`).
     pub fn predict_box_preprocessed(
         &self,
@@ -899,9 +951,6 @@ impl HerbEngine {
         image: &PreprocessedImage,
         parse_json_state: bool,
     ) -> Result<BoxPrediction> {
-        let Some(ref box_head) = self.box_head else {
-            bail!("This model does not have a box localization head configured.");
-        };
         let v_enc = self
             .vision_encoder
             .as_ref()
@@ -913,9 +962,41 @@ impl HerbEngine {
 
         let vis_out = v_enc.forward_single(&image.patches, image.hp, image.wp)?;
         let (vis_pref, hg, wg) = v_proj.project_single(&vis_out, image.hp, image.wp)?;
+        let proj_len = vis_pref.dim(0)?;
         let prefix = v_proj
             .wrap_with_boundaries(&vis_pref)?
             .to_dtype(self.backbone.dtype)?;
+        self.predict_box_from_encoded(
+            state,
+            question,
+            &vis_out,
+            image.hp,
+            image.wp,
+            &prefix,
+            hg,
+            wg,
+            proj_len,
+            parse_json_state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn predict_box_from_encoded(
+        &self,
+        state: &Value,
+        question: &Value,
+        vis_out: &Tensor,
+        hp: usize,
+        wp: usize,
+        prefix: &Tensor,
+        hg: usize,
+        wg: usize,
+        vis_pref_len: usize,
+        parse_json_state: bool,
+    ) -> Result<BoxPrediction> {
+        let Some(ref box_head) = self.box_head else {
+            bail!("This model does not have a box localization head configured.");
+        };
         let m_len = prefix.dim(0)?;
 
         let sep_id = self.tokenizer.sep_id;
@@ -952,20 +1033,20 @@ impl HerbEngine {
 
         let last_h_vec = self.backbone.forward_last_hidden(
             &[txt_ids.as_slice()],
-            Some(&[Some(&prefix)]),
+            Some(&[Some(prefix)]),
             self.tokenizer.pad_id,
         )?;
         let last_h = &last_h_vec[0];
 
-        let has_glob = self.vision_global_prefix && vis_pref.dim(0)? == hg * wg + 1;
+        let has_glob = self.vision_global_prefix && vis_pref_len == hg * wg + 1;
         let vis_off = if has_glob { 2 } else { 1 };
         let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
         let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
 
         box_head.forward_single(
-            &vis_out,
-            image.hp,
-            image.wp,
+            vis_out,
+            hp,
+            wp,
             &ctx_vis,
             hg,
             wg,

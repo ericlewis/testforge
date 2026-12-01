@@ -22,6 +22,7 @@ use crate::assets::{
 use crate::batcher::DynamicBatcher;
 use crate::media::{dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio};
 use crate::model::box_head::BoxPrediction;
+use crate::model::media_cache::raw_media_job_key;
 use crate::model::HerbEngine;
 use crate::render::{
     format_legacy_answer, format_systemone_answer, prepare_choice_passes_with_media,
@@ -35,12 +36,42 @@ pub struct AppState {
     pub batcher: DynamicBatcher,
     pub default_orders: usize,
     pub orders_margin: f32,
+    pub orders_inline_max_tokens: usize,
     pub max_seq_len: usize,
     pub standard_max_seq_len: Option<usize>,
     pub long_context_max_seq_len: Option<usize>,
     pub on_overflow: OverflowPolicy,
     pub api_keys: Vec<String>,
     pub device_label: String,
+}
+
+pub(crate) fn should_defer_adaptive_orders(
+    orders: usize,
+    orders_margin: f32,
+    orders_inline_max_tokens: usize,
+    total_pass_tokens: usize,
+) -> bool {
+    orders >= 2 && orders_margin > 0.0 && total_pass_tokens > orders_inline_max_tokens
+}
+
+const LONG_STATE_OFFLOAD_BYTES: usize = 16 * 1024;
+
+/// Offloads BPE tokenization of large (`>= 16 KB`) rendered states onto Tokio's blocking pool
+/// so 4k-16k long-context requests never starve the async reactor for concurrent HTTP traffic.
+async fn encode_state_async(
+    engine: &Arc<HerbEngine>,
+    state: &Value,
+    parse_json_state: bool,
+) -> anyhow::Result<Vec<u32>> {
+    let rendered = crate::render::render_state_text(state, parse_json_state);
+    if rendered.len() >= LONG_STATE_OFFLOAD_BYTES {
+        let eng = engine.clone();
+        tokio::task::spawn_blocking(move || eng.tokenizer.encode_text(&rendered))
+            .await
+            .map_err(|e| anyhow::anyhow!("state tokenization join error: {e}"))?
+    } else {
+        engine.tokenizer.encode_text(&rendered)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -683,6 +714,7 @@ struct RequestTimings {
     decode_ms: f64,
     media_pre_ms: f64,
     media_enc_ms: f64,
+    queue_ms: f64,
     infer_ms: f64,
 }
 
@@ -810,8 +842,8 @@ fn select_box_target_and_exemplars(
 fn attach_server_timing(mut resp: Response, req_start: Instant, t: &RequestTimings) -> Response {
     let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
     let val = format!(
-        "parse;dur={:.2}, decode;dur={:.2}, media_pre;dur={:.2}, media_enc;dur={:.2}, infer;dur={:.2}, total;dur={:.2}",
-        t.parse_ms, t.decode_ms, t.media_pre_ms, t.media_enc_ms, t.infer_ms, total_ms
+        "parse;dur={:.2}, decode;dur={:.2}, media_pre;dur={:.2}, media_enc;dur={:.2}, queue;dur={:.2}, infer;dur={:.2}, total;dur={:.2}",
+        t.parse_ms, t.decode_ms, t.media_pre_ms, t.media_enc_ms, t.queue_ms, t.infer_ms, total_ms
     );
     if let Ok(hv) = HeaderValue::from_str(&val) {
         resp.headers_mut()
@@ -833,6 +865,18 @@ async fn preprocess_and_encode_media(
     }
     let patch_size = state.engine.vision_patch_size();
     let patch_cap = state.engine.resolve_max_patches(high_res, max_patches);
+
+    // Check raw-asset LRU cache BEFORE image decode/resize (`media_pre`) and GPU encoding
+    // (`media_enc`) so repeated follow-up questions over the same media skip both stages.
+    let cache_key = if state.engine.media_cache.is_enabled() {
+        let k = raw_media_job_key(&images, &audios, patch_size, patch_cap);
+        if let Some(hit) = state.engine.media_cache.get(&k) {
+            return Ok(Some(hit));
+        }
+        Some(k)
+    } else {
+        None
+    };
 
     let t_pre = Instant::now();
     let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -872,6 +916,9 @@ async fn preprocess_and_encode_media(
             )
         });
     timings.media_enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
+    if let (Some(k), Ok(Some(ref ctx))) = (cache_key, &res) {
+        state.engine.media_cache.insert(k, ctx.clone());
+    }
     res
 }
 
@@ -1152,7 +1199,7 @@ async fn handle_keyed_eval_parsed(
     }
 
     let cleaned_state = replace_asset_placeholders(&validated.state, &replacements);
-    let raw_state_ids = match state.engine.tokenizer.encode_state(&cleaned_state, true) {
+    let raw_state_ids = match encode_state_async(&state.engine, &cleaned_state, true).await {
         Ok(ids) => ids,
         Err(e) => return bad_request(e.to_string()),
     };
@@ -1190,10 +1237,9 @@ async fn handle_keyed_eval_parsed(
                 .push(qid.clone());
         }
 
-        let adaptive_orders = orders >= 2 && state.orders_margin > 0.0;
-        let mut all_passes: Vec<SequencePass> = Vec::new();
-        let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize, Vec<SequencePass>)> =
+        let mut staged: Vec<(String, PreparedQuestionMeta, Vec<SequencePass>)> =
             Vec::with_capacity(other_qids.len());
+        let mut total_staged_tokens: usize = 0;
 
         for ((eff_img_keys, eff_aud_keys), group_qids) in grouped {
             let mut group_imgs: Vec<Vec<u8>> = eff_img_keys
@@ -1305,28 +1351,45 @@ async fn handle_keyed_eval_parsed(
                     }
                     ParsedQuestion::Box { .. } => unreachable!(),
                 };
-                let (meta, mut q_passes) = match prep {
+                let (meta, q_passes) = match prep {
                     Ok(p) => p,
                     Err(e) => return bad_request(e.to_string()),
                 };
-                let start = all_passes.len();
-                let deferred = if adaptive_orders
-                    && matches!(meta, PreparedQuestionMeta::Choice { .. })
-                    && q_passes.len() >= 2
-                {
-                    let tail = q_passes.split_off(1);
-                    all_passes.extend(q_passes);
-                    tail
-                } else {
-                    all_passes.extend(q_passes);
-                    Vec::new()
-                };
-                prepared.push((qid, meta, start, all_passes.len(), deferred));
+                for p in &q_passes {
+                    total_staged_tokens = total_staged_tokens.saturating_add(p.total_len());
+                }
+                staged.push((qid, meta, q_passes));
             }
         }
 
+        let adaptive_orders = should_defer_adaptive_orders(
+            orders,
+            state.orders_margin,
+            state.orders_inline_max_tokens,
+            total_staged_tokens,
+        );
+        let mut all_passes: Vec<SequencePass> = Vec::new();
+        let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize, Vec<SequencePass>)> =
+            Vec::with_capacity(staged.len());
+        for (qid, meta, mut q_passes) in staged {
+            let start = all_passes.len();
+            let deferred = if adaptive_orders
+                && matches!(meta, PreparedQuestionMeta::Choice { .. })
+                && q_passes.len() >= 2
+            {
+                let tail = q_passes.split_off(1);
+                all_passes.extend(q_passes);
+                tail
+            } else {
+                all_passes.extend(q_passes);
+                Vec::new()
+            };
+            prepared.push((qid, meta, start, all_passes.len(), deferred));
+        }
+
         let t_inf = Instant::now();
-        let all_logits = match state.batcher.submit_many(all_passes, calibrate).await {
+        let (all_logits, gpu_ms) = match state.batcher.submit_many_timed(all_passes, calibrate).await
+        {
             Ok(l) => l,
             Err(e) => {
                 return json_error(
@@ -1335,7 +1398,9 @@ async fn handle_keyed_eval_parsed(
                 );
             }
         };
-        timings.infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
+        let wall_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
+        timings.infer_ms += gpu_ms;
+        timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
 
         let mut extra_passes: Vec<SequencePass> = Vec::new();
         let mut extra_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -1356,16 +1421,19 @@ async fn handle_keyed_eval_parsed(
 
         let extra_logits = if !extra_passes.is_empty() {
             let t_inf2 = Instant::now();
-            let res = match state.batcher.submit_many(extra_passes, calibrate).await {
-                Ok(l) => l,
-                Err(e) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        serde_json::json!({ "detail": format!("Inference error: {e}") }),
-                    );
-                }
-            };
-            timings.infer_ms += t_inf2.elapsed().as_secs_f64() * 1000.0;
+            let (res, gpu_ms2) =
+                match state.batcher.submit_many_timed(extra_passes, calibrate).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({ "detail": format!("Inference error: {e}") }),
+                        );
+                    }
+                };
+            let wall_ms2 = t_inf2.elapsed().as_secs_f64() * 1000.0;
+            timings.infer_ms += gpu_ms2;
+            timings.queue_ms += (wall_ms2 - gpu_ms2).max(0.0);
             res
         } else {
             Vec::new()
@@ -1398,12 +1466,13 @@ async fn handle_keyed_eval_parsed(
     }
 
     // 2. Box questions (default high_res=true unless caller passed high_res or max_patches)
+    // Deduplicate image preprocessing & SigLIP2 encoding per target asset across all box questions
+    // (and across requests via `MediaContextCache`), fixing redundant per-question SigLIP2 passes.
     if !box_qids.is_empty() {
         let box_high_res = validated
             .high_res_override
             .unwrap_or(max_patches.is_none());
-        let patch_size = state.engine.vision_patch_size();
-        let patch_cap = state.engine.resolve_max_patches(box_high_res, max_patches);
+        let mut box_media_by_target: HashMap<String, Arc<MediaContext>> = HashMap::new();
 
         for qid in box_qids {
             let raw_instr = match &validated.questions[&qid] {
@@ -1413,7 +1482,8 @@ async fn handle_keyed_eval_parsed(
                 _ => unreachable!(),
             };
 
-            let target_bytes: Vec<u8> = if !extracted.named_images.is_empty() {
+            let (cache_slot, target_bytes): (String, Vec<u8>) = if !extracted.named_images.is_empty()
+            {
                 let (chosen_key, _exemplar_keys) = select_box_target_and_exemplars(
                     &raw_instr,
                     &img_keys,
@@ -1422,33 +1492,38 @@ async fn handle_keyed_eval_parsed(
                     &state_path_to_img_keys,
                     &leaf_to_img_paths,
                 );
-                extracted.named_images[&chosen_key].clone()
+                let bytes = extracted.named_images[&chosen_key].clone();
+                (chosen_key, bytes)
             } else {
-                extracted.extra_images[0].clone()
+                ("__extra_0__".to_string(), extracted.extra_images[0].clone())
+            };
+
+            let media_ctx = if let Some(cached) = box_media_by_target.get(&cache_slot) {
+                cached.clone()
+            } else {
+                let encoded = match preprocess_and_encode_media(
+                    &state,
+                    vec![target_bytes],
+                    Vec::new(),
+                    box_high_res,
+                    max_patches,
+                    &mut timings,
+                )
+                .await
+                {
+                    Ok(Some(m)) => m,
+                    Ok(None) => return bad_request("Box questions require at least one image asset."),
+                    Err(resp) => return resp,
+                };
+                box_media_by_target.insert(cache_slot, encoded.clone());
+                encoded
             };
 
             let cleaned_instr = replace_asset_placeholders(&raw_instr, &replacements);
-            let t_bpre = Instant::now();
-            let pre_img = match tokio::task::spawn_blocking(move || {
-                preprocess_siglip2_naflex_image(&target_bytes, patch_size, patch_cap)
-            })
-            .await
-            {
-                Ok(Ok(img)) => img,
-                Ok(Err(e)) => return bad_request(format!("Invalid media payload: {e}")),
-                Err(e) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        serde_json::json!({ "detail": format!("Image preprocessing join error: {e}") }),
-                    )
-                }
-            };
-            timings.media_pre_ms += t_bpre.elapsed().as_secs_f64() * 1000.0;
-
             let t_binf = Instant::now();
-            let pred = match state
+            let (pred, gpu_ms) = match state
                 .batcher
-                .submit_box(cleaned_state.clone(), cleaned_instr, pre_img, true)
+                .submit_box_with_media(cleaned_state.clone(), cleaned_instr, media_ctx, true)
                 .await
             {
                 Ok(p) => p,
@@ -1459,7 +1534,9 @@ async fn handle_keyed_eval_parsed(
                     )
                 }
             };
-            timings.infer_ms += t_binf.elapsed().as_secs_f64() * 1000.0;
+            let wall_ms = t_binf.elapsed().as_secs_f64() * 1000.0;
+            timings.infer_ms += gpu_ms;
+            timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
             total_input_tokens += pred.input_tokens;
             answers_by_qid.insert(qid, format_box_answer(&pred, strict));
         }
@@ -1844,7 +1921,7 @@ async fn handle_legacy_eval(
                 .get("parse_json_state")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(parse_json_state);
-            let state_ids = match state.engine.tokenizer.encode_state(&req_state, req_parse) {
+            let state_ids = match encode_state_async(&state.engine, &req_state, req_parse).await {
                 Ok(ids) => ids,
                 Err(e) => return bad_request(e.to_string()),
             };
@@ -1928,7 +2005,7 @@ async fn handle_legacy_eval(
             };
 
             let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
-            let state_ids = match state.engine.tokenizer.encode_state(&req_state, parse_json_state) {
+            let state_ids = match encode_state_async(&state.engine, &req_state, parse_json_state).await {
                 Ok(ids) => ids,
                 Err(e) => return bad_request(e.to_string()),
             };
@@ -2064,7 +2141,7 @@ async fn handle_legacy_eval(
         Err(resp) => return resp,
     };
     let req_state = payload.get("state").cloned().unwrap_or(Value::Null);
-    let state_ids = match state.engine.tokenizer.encode_state(&req_state, parse_json_state) {
+    let state_ids = match encode_state_async(&state.engine, &req_state, parse_json_state).await {
         Ok(ids) => ids,
         Err(e) => return bad_request(e.to_string()),
     };
@@ -2402,6 +2479,7 @@ mod tests {
             batcher,
             default_orders: 1,
             orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
             max_seq_len: 256,
             standard_max_seq_len: None,
             long_context_max_seq_len: Some(256),
@@ -3147,6 +3225,7 @@ mod tests {
             batcher,
             default_orders: 1,
             orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
             max_seq_len: 256,
             standard_max_seq_len: None,
             long_context_max_seq_len: Some(256),
@@ -3380,5 +3459,78 @@ mod tests {
         );
         assert_eq!(target3, "77b0d4a1-poster");
         assert!(exemplars3.is_empty());
+    }
+
+    #[test]
+    fn test_should_defer_adaptive_orders_crossover() {
+        // Single-order or disabled margin never defers
+        assert!(!should_defer_adaptive_orders(1, 2.0, 512, 4096));
+        assert!(!should_defer_adaptive_orders(2, 0.0, 512, 4096));
+        // Short prompts at or below inline threshold batch inline in 1 GPU call
+        assert!(!should_defer_adaptive_orders(2, 2.0, 512, 160));
+        assert!(!should_defer_adaptive_orders(2, 2.0, 512, 512));
+        // Long prompts above threshold defer extra permutations behind margin gating
+        assert!(should_defer_adaptive_orders(2, 2.0, 512, 513));
+        assert!(should_defer_adaptive_orders(2, 2.0, 512, 3000));
+        // inline_max = 0 restores pure 2-pass adaptive gating for any non-empty prompt
+        assert!(should_defer_adaptive_orders(2, 2.0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn test_orders_inline_crossover_systemone_parity() {
+        let (_dir, base_state) = make_test_state(vec![]);
+        let make_router_with = |inline_max: usize| {
+            let st = Arc::new(AppState {
+                engine: base_state.engine.clone(),
+                batcher: base_state.batcher.clone(),
+                default_orders: 2,
+                orders_margin: 100.0, // forces pass-2 when deferred
+                orders_inline_max_tokens: inline_max,
+                max_seq_len: 256,
+                standard_max_seq_len: None,
+                long_context_max_seq_len: Some(256),
+                on_overflow: OverflowPolicy::Truncate,
+                api_keys: vec![],
+                device_label: "cpu".into(),
+            });
+            build_router(st)
+        };
+        let app_inline = make_router_with(512);
+        let app_defer = make_router_with(0);
+        let payload = serde_json::json!({
+            "model": "herb-150m",
+            "state": "invoice paid via wire transfer",
+            "questions": {
+                "method": {
+                    "type": "choice",
+                    "instructions": "Select payment method",
+                    "criteria": {
+                        "wire": "wire transfer",
+                        "ach": "ACH bank transfer",
+                        "card": "credit card"
+                    }
+                }
+            }
+        });
+        let req_a = Request::builder()
+            .method("POST")
+            .uri("/v1/systemone")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let req_b = Request::builder()
+            .method("POST")
+            .uri("/v1/systemone")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let (st_a, body_a) = call_json(&app_inline, req_a).await;
+        let (st_b, body_b) = call_json(&app_defer, req_b).await;
+        assert_eq!(st_a, StatusCode::OK);
+        assert_eq!(st_b, StatusCode::OK);
+        assert_eq!(body_a["answers"]["method"]["choice"], body_b["answers"]["method"]["choice"]);
+        let ca = body_a["answers"]["method"]["confidence"].as_f64().unwrap();
+        let cb = body_b["answers"]["method"]["confidence"].as_f64().unwrap();
+        assert!((ca - cb).abs() < 1e-5, "inline={ca} vs defer={cb}");
     }
 }

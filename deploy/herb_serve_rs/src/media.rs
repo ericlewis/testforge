@@ -97,7 +97,69 @@ fn compute_pil_bilinear_coeffs(src_size: usize, dst_size: usize) -> Vec<(usize, 
     table
 }
 
+fn resize_horizontal_rows(
+    rgb: &[u8],
+    src_w: usize,
+    dst_w: usize,
+    y_start: usize,
+    h_coeffs: &[(usize, Vec<f64>)],
+    tmp_chunk: &mut [u8],
+) {
+    let dst_row_bytes = dst_w * 3;
+    let rows = tmp_chunk.len() / dst_row_bytes;
+    for local_y in 0..rows {
+        let src_row = (y_start + local_y) * src_w * 3;
+        let dst_row = &mut tmp_chunk[local_y * dst_row_bytes..(local_y + 1) * dst_row_bytes];
+        for (x, (xmin, weights)) in h_coeffs.iter().enumerate() {
+            let mut r = 0.0_f64;
+            let mut g = 0.0_f64;
+            let mut b = 0.0_f64;
+            for (k, &w) in weights.iter().enumerate() {
+                let off = src_row + (*xmin + k) * 3;
+                r += (rgb[off] as f64) * w;
+                g += (rgb[off + 1] as f64) * w;
+                b += (rgb[off + 2] as f64) * w;
+            }
+            let out_off = x * 3;
+            dst_row[out_off] = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst_row[out_off + 1] = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst_row[out_off + 2] = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn resize_vertical_rows(
+    tmp: &[u8],
+    dst_w: usize,
+    y_start: usize,
+    v_coeffs: &[(usize, Vec<f64>)],
+    out_chunk: &mut [u8],
+) {
+    let dst_row_bytes = dst_w * 3;
+    let rows = out_chunk.len() / dst_row_bytes;
+    for local_y in 0..rows {
+        let (ymin, ref weights) = v_coeffs[y_start + local_y];
+        let dst_row = &mut out_chunk[local_y * dst_row_bytes..(local_y + 1) * dst_row_bytes];
+        for x in 0..dst_w {
+            let mut r = 0.0_f64;
+            let mut g = 0.0_f64;
+            let mut b = 0.0_f64;
+            let x3 = x * 3;
+            for (k, &w) in weights.iter().enumerate() {
+                let off = (ymin + k) * dst_row_bytes + x3;
+                r += (tmp[off] as f64) * w;
+                g += (tmp[off + 1] as f64) * w;
+                b += (tmp[off + 2] as f64) * w;
+            }
+            dst_row[x3] = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst_row[x3 + 1] = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
+            dst_row[x3 + 2] = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// Exact 2-pass separable antialiased triangle resize matching Pillow `Image.Resampling.BILINEAR`.
+/// Parallelizes row stripes across CPU cores for large images (`>= 256` rows) with bit-identical output.
 pub fn resize_rgb_pil_bilinear(
     rgb: &[u8],
     src_w: usize,
@@ -109,49 +171,48 @@ pub fn resize_rgb_pil_bilinear(
         return rgb.to_vec();
     }
 
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+
     // Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3]
     let h_coeffs = compute_pil_bilinear_coeffs(src_w, dst_w);
     let mut tmp = vec![0u8; src_h * dst_w * 3];
-    for y in 0..src_h {
-        let src_row = y * src_w * 3;
-        let dst_row = y * dst_w * 3;
-        for (x, (xmin, weights)) in h_coeffs.iter().enumerate() {
-            let mut r = 0.0_f64;
-            let mut g = 0.0_f64;
-            let mut b = 0.0_f64;
-            for (k, &w) in weights.iter().enumerate() {
-                let off = src_row + (*xmin + k) * 3;
-                r += (rgb[off] as f64) * w;
-                g += (rgb[off + 1] as f64) * w;
-                b += (rgb[off + 2] as f64) * w;
+    if n_threads > 1 && src_h >= 256 {
+        let rows_per_chunk = src_h.div_ceil(n_threads).max(32);
+        let chunk_bytes = rows_per_chunk * dst_w * 3;
+        let h_ref = &h_coeffs;
+        std::thread::scope(|s| {
+            for (idx, chunk) in tmp.chunks_mut(chunk_bytes).enumerate() {
+                let y_start = idx * rows_per_chunk;
+                s.spawn(move || {
+                    resize_horizontal_rows(rgb, src_w, dst_w, y_start, h_ref, chunk);
+                });
             }
-            let out_off = dst_row + x * 3;
-            tmp[out_off] = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
-            tmp[out_off + 1] = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
-            tmp[out_off + 2] = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
-        }
+        });
+    } else {
+        resize_horizontal_rows(rgb, src_w, dst_w, 0, &h_coeffs, &mut tmp);
     }
 
     // Vertical pass: [src_h, dst_w, 3] -> [dst_h, dst_w, 3]
     let v_coeffs = compute_pil_bilinear_coeffs(src_h, dst_h);
     let mut out = vec![0u8; dst_h * dst_w * 3];
-    for (y, (ymin, weights)) in v_coeffs.iter().enumerate() {
-        let dst_row = y * dst_w * 3;
-        for x in 0..dst_w {
-            let mut r = 0.0_f64;
-            let mut g = 0.0_f64;
-            let mut b = 0.0_f64;
-            for (k, &w) in weights.iter().enumerate() {
-                let off = (*ymin + k) * dst_w * 3 + x * 3;
-                r += (tmp[off] as f64) * w;
-                g += (tmp[off + 1] as f64) * w;
-                b += (tmp[off + 2] as f64) * w;
+    if n_threads > 1 && dst_h >= 256 {
+        let rows_per_chunk = dst_h.div_ceil(n_threads).max(32);
+        let chunk_bytes = rows_per_chunk * dst_w * 3;
+        let tmp_ref = &tmp;
+        let v_ref = &v_coeffs;
+        std::thread::scope(|s| {
+            for (idx, chunk) in out.chunks_mut(chunk_bytes).enumerate() {
+                let y_start = idx * rows_per_chunk;
+                s.spawn(move || {
+                    resize_vertical_rows(tmp_ref, dst_w, y_start, v_ref, chunk);
+                });
             }
-            let out_off = dst_row + x * 3;
-            out[out_off] = (r + 0.5).floor().clamp(0.0, 255.0) as u8;
-            out[out_off + 1] = (g + 0.5).floor().clamp(0.0, 255.0) as u8;
-            out[out_off + 2] = (b + 0.5).floor().clamp(0.0, 255.0) as u8;
-        }
+        });
+    } else {
+        resize_vertical_rows(&tmp, dst_w, 0, &v_coeffs, &mut out);
     }
     out
 }
@@ -542,5 +603,25 @@ mod tests {
         let dec = decode_audio_bytes_to_16k_mono(&wav, 16000).unwrap();
         assert_eq!(dec.samples_16k.len(), 1600);
         assert!(dec.samples_16k[10].abs() > 0.1);
+    }
+
+    #[test]
+    fn test_parallel_resize_matches_sequential_bit_exact() {
+        let (src_w, src_h, dst_w, dst_h) = (320, 288, 160, 144);
+        let rgb: Vec<u8> = (0..(src_w * src_h * 3))
+            .map(|i| ((i * 37 + (i / 13) * 19) % 256) as u8)
+            .collect();
+
+        let par_out = resize_rgb_pil_bilinear(&rgb, src_w, src_h, dst_w, dst_h);
+
+        let h_coeffs = compute_pil_bilinear_coeffs(src_w, dst_w);
+        let mut tmp = vec![0u8; src_h * dst_w * 3];
+        resize_horizontal_rows(&rgb, src_w, dst_w, 0, &h_coeffs, &mut tmp);
+        let v_coeffs = compute_pil_bilinear_coeffs(src_h, dst_h);
+        let mut seq_out = vec![0u8; dst_h * dst_w * 3];
+        resize_vertical_rows(&tmp, dst_w, 0, &v_coeffs, &mut seq_out);
+
+        assert_eq!(par_out.len(), dst_w * dst_h * 3);
+        assert_eq!(par_out, seq_out, "parallel resize must match sequential bit-for-bit");
     }
 }

@@ -37,7 +37,9 @@ impl Default for BatcherConfig {
 struct BatchItem {
     pass: SequencePass,
     calibrate: bool,
-    reply: oneshot::Sender<Result<Vec<f32>>>,
+    /// Reply carries `(logits, pure_gpu_batch_ms)` so `Server-Timing` can report
+    /// `queue;dur` (channel + coalesce wait) separately from `infer;dur` (GPU `score_batch`).
+    reply: oneshot::Sender<Result<(Vec<f32>, f64)>>,
 }
 
 struct MediaEncodeJob {
@@ -54,10 +56,19 @@ struct BoxJob {
     reply: oneshot::Sender<Result<BoxPrediction>>,
 }
 
+struct BoxMediaJob {
+    state: Value,
+    question: Value,
+    media: Arc<MediaContext>,
+    parse_json_state: bool,
+    reply: oneshot::Sender<Result<(BoxPrediction, f64)>>,
+}
+
 enum WorkerMsg {
     ScoreMany(Vec<BatchItem>),
     EncodeMedia(MediaEncodeJob),
     Box(BoxJob),
+    BoxWithMedia(BoxMediaJob),
 }
 
 #[derive(Clone)]
@@ -129,6 +140,29 @@ impl DynamicBatcher {
             .map_err(|_| anyhow!("inference batcher dropped response channel"))?
     }
 
+    pub async fn submit_box_with_media(
+        &self,
+        state: Value,
+        question: Value,
+        media: Arc<MediaContext>,
+        parse_json_state: bool,
+    ) -> Result<(BoxPrediction, f64)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMsg::BoxWithMedia(BoxMediaJob {
+                state,
+                question,
+                media,
+                parse_json_state,
+                reply: reply_tx,
+            }))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("inference batcher dropped response channel"))?
+    }
+
     /// Submit all passes for a request atomically as a single channel message so a
     /// multi-question request is never split across GPU batches by wakeup races.
     pub async fn submit_many(
@@ -136,8 +170,19 @@ impl DynamicBatcher {
         passes: Vec<SequencePass>,
         calibrate: bool,
     ) -> Result<Vec<Vec<f32>>> {
+        let (logits, _gpu_ms) = self.submit_many_timed(passes, calibrate).await?;
+        Ok(logits)
+    }
+
+    /// Like `submit_many`, also returning the pure GPU `score_batch` duration (ms) measured
+    /// inside the batcher worker thread (excluding channel + coalescing queue time).
+    pub async fn submit_many_timed(
+        &self,
+        passes: Vec<SequencePass>,
+        calibrate: bool,
+    ) -> Result<(Vec<Vec<f32>>, f64)> {
         if passes.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0.0));
         }
         let mut items = Vec::with_capacity(passes.len());
         let mut receivers = Vec::with_capacity(passes.len());
@@ -157,13 +202,18 @@ impl DynamicBatcher {
             .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
 
         let mut results = Vec::with_capacity(receivers.len());
+        let mut gpu_ms: f64 = 0.0;
         for rx in receivers {
-            let logits = rx
+            let (logits, batch_gpu_ms) = rx
                 .await
                 .map_err(|_| anyhow!("inference batcher dropped response channel"))??;
+            // All items in a single-batch request share the same batch_gpu_ms; take max across items.
+            if batch_gpu_ms > gpu_ms {
+                gpu_ms = batch_gpu_ms;
+            }
             results.push(logits);
         }
-        Ok(results)
+        Ok((results, gpu_ms))
     }
 }
 
@@ -369,6 +419,21 @@ fn worker_loop(
                 }
                 continue;
             }
+            WorkerMsg::BoxWithMedia(job) => {
+                let t_gpu = Instant::now();
+                let res = engine.predict_box_with_media(
+                    &job.state,
+                    &job.question,
+                    &job.media,
+                    job.parse_json_state,
+                );
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                let _ = job.reply.send(res.map(|p| (p, gpu_ms)));
+                if !rx.is_empty() {
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                }
+                continue;
+            }
             WorkerMsg::ScoreMany(items) => {
                 score_backlog.extend(items);
             }
@@ -477,17 +542,24 @@ fn worker_loop(
                 continue;
             }
             group.sort_by_key(|it| it.pass.total_len());
-            let passes: Vec<SequencePass> = group.iter().map(|it| it.pass.clone()).collect();
+            let mut passes: Vec<SequencePass> = Vec::with_capacity(group.len());
+            let mut replies = Vec::with_capacity(group.len());
+            for item in group {
+                passes.push(item.pass);
+                replies.push(item.reply);
+            }
+            let t_gpu = Instant::now();
             match engine.score_batch(&passes, calibrate) {
                 Ok(all_logits) => {
-                    for (item, logits) in group.into_iter().zip(all_logits.into_iter()) {
-                        let _ = item.reply.send(Ok(logits));
+                    let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                    for (reply, logits) in replies.into_iter().zip(all_logits.into_iter()) {
+                        let _ = reply.send(Ok((logits, gpu_ms)));
                     }
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    for item in group {
-                        let _ = item.reply.send(Err(anyhow!("{msg}")));
+                    for reply in replies {
+                        let _ = reply.send(Err(anyhow!("{msg}")));
                     }
                 }
             }

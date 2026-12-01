@@ -514,3 +514,148 @@ def test_compare_mode_diff_math_and_markdown(tmp_path: Path, capsys: pytest.Capt
     assert row0["e2e_p50"]["delta_pct"] == pytest.approx(-50.0)
     assert row0["e2e_p50"]["speedup_x"] == pytest.approx(2.0)
     assert row0["qps"]["speedup_x"] == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. Skewed-option, CUDA BF16 suite, & queue+coalesce vs gpu_infer breakdown
+# ---------------------------------------------------------------------------
+
+
+def test_skewed_and_cuda_bf16_suites_schemas() -> None:
+    skewed = bp.build_suite_cases(["skewed"], model="herb-omni-340m")
+    assert [c.name for c in skewed] == ["skewed_options_200_3"]
+    crit = skewed[0].payload["questions"]["policy_match"]["criteria"]
+    word_counts = sorted(len(v.split()) for v in crit.values())
+    assert word_counts[:3] == [3, 3, 3]
+    assert word_counts[3] >= 140
+
+    bf16_cases = bp.build_suite_cases(["cuda_bf16"], model="herb-omni-340m")
+    assert [c.name for c in bf16_cases] == [
+        "short_1q_noul",
+        "mixed_32pass",
+        "skewed_options_200_3",
+        "multi_box_2q",
+    ]
+    by_name = {c.name: c for c in bf16_cases}
+    assert len(by_name["mixed_32pass"].payload["questions"]) == 32
+    box_case = by_name["multi_box_2q"]
+    assert box_case.headers.get("TypeSafe-Danger-Zone-Images") == "true"
+    assert list(box_case.payload["questions"].keys()) == ["box_primary", "box_secondary"]
+    assert all(q["type"] == "box" for q in box_case.payload["questions"].values())
+    assert box_case.payload["assets"]["img"]["format"] == "png"
+
+
+def test_server_timing_queue_coalesce_vs_gpu_infer() -> None:
+    case = bp.build_suite_cases(["skewed"], model="herb-omni-340m")[0]
+    samples = [
+        bp.SampleResult(
+            ok=True,
+            status=200,
+            e2e_ms=6.5,
+            server_timing=bp.parse_server_timing(
+                "parse;dur=0.20, decode;dur=0.05, queue;dur=0.80, coalesce;dur=0.40, infer;dur=4.20, total;dur=5.65"
+            ),
+        ),
+        bp.SampleResult(
+            ok=True,
+            status=200,
+            e2e_ms=8.0,
+            server_timing=bp.parse_server_timing(
+                "parse;dur=0.25, decode;dur=0.05, queue;dur=1.20, coalesce;dur=0.60, infer;dur=5.00, total;dur=7.10"
+            ),
+        ),
+    ]
+    agg = bp.aggregate_samples(case, samples, wall_elapsed_s=0.1, concurrency=4, warmup=0)
+    st = agg["server_timing"]
+    assert st["queue_coalesce"]["p50"] == pytest.approx(1.5)
+    assert st["gpu_infer"]["p50"] == pytest.approx(3.1)
+    md = bp.format_report_markdown({"meta": {"mode": "local_binary", "model": "herb-omni"}, "results": [agg]})
+    assert "queue+coalesce" in md
+    assert "gpu_infer" in md
+
+
+def test_cuda_bf16_rejects_parity_fixture_and_forwards_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture_dir = tmp_path / "fixture"
+    fixture_dir.mkdir()
+    (fixture_dir / "config.json").write_text(json.dumps({"num_hidden_layers": 4, "hidden_size": 64}), encoding="utf-8")
+    with pytest.raises(ValueError, match="parity fixture"):
+        bp.main(["--binary", "/bin/true", "--model-dir", str(fixture_dir), "--cuda-bf16"])
+
+    prod_dir = tmp_path / "prod_ckpt"
+    prod_dir.mkdir()
+    (prod_dir / "config.json").write_text(json.dumps({"num_hidden_layers": 24, "hidden_size": 1024}), encoding="utf-8")
+
+    fake_bin = tmp_path / "fake_cuda_serve.py"
+    args_log = tmp_path / "args.json"
+    fake_bin.write_text(
+        f"""#!/usr/bin/env python3
+import argparse, http.server, json, sys
+Path = __import__("pathlib").Path
+Path({str(args_log)!r}).write_text(json.dumps(sys.argv[1:]))
+p = argparse.ArgumentParser()
+p.add_argument("--host", default="127.0.0.1")
+p.add_argument("--port", type=int, required=True)
+args, _ = p.parse_known_args()
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): return
+    def do_GET(self):
+        b = b'{{"status":"ok"}}'
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode())
+        ans = {{}}
+        for k, q in body.get("questions", {{}}).items():
+            qt = q["type"]
+            if qt == "box":
+                ans[k] = {{"type": "box", "box": {{"top": 0.1, "bottom": 0.9, "left": 0.1, "right": 0.9}}, "confidence": 0.9}}
+            elif qt == "choice":
+                first = next(iter(q["criteria"].keys()))
+                ans[k] = {{"type": "choice", "choice": first, "confidence": 0.9, "probabilities": {{first: 0.9}}}}
+            else:
+                ans[k] = {{"type": "noul", "noul": 0.8}}
+        b = json.dumps({{"model": body.get("model", "herb-omni"), "answers": ans, "usage": {{"input_tokens": 32, "output_tokens": 0}}}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Server-Timing", "parse;dur=0.10, decode;dur=0.05, media_pre;dur=0.20, media_enc;dur=0.50, queue;dur=0.30, coalesce;dur=0.20, infer;dur=2.50, total;dur=3.35")
+        self.end_headers(); self.wfile.write(b)
+http.server.ThreadingHTTPServer((args.host, args.port), H).serve_forever()
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(bp, "collect_gpu_vram", lambda pid=None: None)
+
+    out_file = tmp_path / "bf16_receipt.json"
+    rc = bp.main(
+        [
+            "--binary",
+            str(fake_bin),
+            "--model-dir",
+            str(prod_dir),
+            "--cuda-bf16",
+            "--requests",
+            "2",
+            "--warmup",
+            "0",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    cli_args = json.loads(args_log.read_text(encoding="utf-8"))
+    assert "--device" in cli_args and cli_args[cli_args.index("--device") + 1] == "cuda"
+    assert "--dtype" in cli_args and cli_args[cli_args.index("--dtype") + 1] == "bf16"
+
+    receipt = json.loads(out_file.read_text(encoding="utf-8"))
+    assert receipt["meta"]["cuda_bf16"] is True
+    assert receipt["meta"]["device"] == "cuda"
+    assert receipt["meta"]["dtype"] == "bf16"
+    assert [r["name"] for r in receipt["results"]] == [
+        "short_1q_noul",
+        "mixed_32pass",
+        "skewed_options_200_3",
+        "multi_box_2q",
+    ]
+    assert all(r["error_count"] == 0 for r in receipt["results"])

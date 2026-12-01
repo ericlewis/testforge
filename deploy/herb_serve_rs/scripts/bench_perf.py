@@ -12,6 +12,7 @@ Uses Python 3.11+ standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import dataclasses
 import datetime
@@ -22,19 +23,34 @@ import os
 import re
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 DEFAULT_URL = "https://herb.ericlewis.ai/v1/systemone"
 DEFAULT_MODEL = "herb-150m"
 PARSE_SPIKE_THRESHOLD_MS = 20.0
-SERVER_TIMING_COMPONENTS = ("parse", "decode", "media_pre", "media_enc", "infer", "total")
+SERVER_TIMING_COMPONENTS = (
+    "parse",
+    "decode",
+    "media_pre",
+    "media_enc",
+    "queue",
+    "coalesce",
+    "queue_coalesce",
+    "gpu_infer",
+    "infer",
+    "total",
+)
 ALL_SUITES = ("short", "multi_q", "long_ctx", "orders_ab", "burst")
+EXTRA_SUITES = ("skewed", "cuda_bf16")
+VALID_SUITES = ALL_SUITES + EXTRA_SUITES
 SCHEMA_VERSION = "1.0"
 
 _ST_TOKEN_RE = re.compile(r"^\s*([A-Za-z0-9_.\-]+)")
@@ -297,6 +313,67 @@ def _build_mixed_questions(count: int) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _make_minimal_png_b64(width: int = 64, height: int = 64) -> str:
+    """Deterministically build a valid RGB PNG image encoded as base64 using stdlib only."""
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + (b"\x20\x60\xc0" * width)
+    idat = zlib.compress(row * height, level=6)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    return base64.b64encode(png_bytes).decode("ascii")
+
+
+def _build_skewed_options_case(model: str, suite: str = "skewed") -> WorkloadCase:
+    """Build a choice case with 1 ~200-token option alongside 3 ~3-token options."""
+    long_opt = _make_filler_text(200, "extended enterprise SLA and multi-region failover terms")
+    return WorkloadCase(
+        suite=suite,
+        name="skewed_options_200_3",
+        approx_tokens=280,
+        tags={"option_tokens": [200, 3, 3, 3]},
+        payload={
+            "model": model,
+            "state": (
+                "Customer asks whether their enterprise agreement covers automatic multi-region "
+                "failover credits after a 45-minute regional outage."
+            ),
+            "questions": {
+                "policy_match": {
+                    "type": "choice",
+                    "instructions": "Select the best matching policy resolution.",
+                    "criteria": {
+                        "full_enterprise_sla": long_opt,
+                        "approve_now": "Approve credit now.",
+                        "deny_claim": "Deny claim now.",
+                        "escalate_sre": "Escalate to SRE.",
+                    },
+                }
+            },
+        },
+    )
+
+
+def _build_short_1q_case(model: str, suite: str = "short") -> WorkloadCase:
+    return WorkloadCase(
+        suite=suite,
+        name="short_1q_noul",
+        approx_tokens=40,
+        payload={
+            "model": model,
+            "state": "Hi team, I was double-charged $49 on my October invoice and need a refund to my card.",
+            "questions": {
+                "is_billing": {
+                    "type": "noul",
+                    "instructions": "Is the customer asking about a billing or refund issue?",
+                    "criteria": {"true": None, "false": "Not about billing"},
+                }
+            },
+        },
+    )
+
+
 def build_suite_cases(
     suites: Sequence[str],
     model: str,
@@ -310,31 +387,14 @@ def build_suite_cases(
             for item in ALL_SUITES:
                 if item not in expanded:
                     expanded.append(item)
-        elif s in ALL_SUITES:
+        elif s in VALID_SUITES:
             if s not in expanded:
                 expanded.append(s)
         else:
-            raise ValueError(f"Unknown suite {s!r}. Valid suites: {', '.join(('all',) + ALL_SUITES)}")
+            raise ValueError(f"Unknown suite {s!r}. Valid suites: {', '.join(('all',) + VALID_SUITES)}")
 
     if "short" in expanded:
-        cases.append(
-            WorkloadCase(
-                suite="short",
-                name="short_1q_noul",
-                approx_tokens=40,
-                payload={
-                    "model": model,
-                    "state": "Hi team, I was double-charged $49 on my October invoice and need a refund to my card.",
-                    "questions": {
-                        "is_billing": {
-                            "type": "noul",
-                            "instructions": "Is the customer asking about a billing or refund issue?",
-                            "criteria": {"true": None, "false": "Not about billing"},
-                        }
-                    },
-                },
-            )
-        )
+        cases.append(_build_short_1q_case(model, suite="short"))
         cases.append(
             WorkloadCase(
                 suite="short",
@@ -523,6 +583,45 @@ def build_suite_cases(
                     payload=burst_payload,
                 )
             )
+
+    if "skewed" in expanded:
+        cases.append(_build_skewed_options_case(model, suite="skewed"))
+
+    if "cuda_bf16" in expanded:
+        cases.append(_build_short_1q_case(model, suite="cuda_bf16"))
+        cases.append(
+            WorkloadCase(
+                suite="cuda_bf16",
+                name="mixed_32pass",
+                approx_tokens=320,
+                tags={"passes": 32, "batch_kind": "mixed_32pass"},
+                payload={
+                    "model": model,
+                    "state": _make_filler_text(280, "Q4 billing, webhook reliability, and SLA failover"),
+                    "questions": _build_mixed_questions(32),
+                },
+            )
+        )
+        cases.append(_build_skewed_options_case(model, suite="cuda_bf16"))
+        png_b64 = _make_minimal_png_b64(64, 64)
+        cases.append(
+            WorkloadCase(
+                suite="cuda_bf16",
+                name="multi_box_2q",
+                approx_tokens=160,
+                headers={"TypeSafe-Danger-Zone-Images": "true"},
+                tags={"box_questions": 2, "multimodal": True},
+                payload={
+                    "model": model,
+                    "state": "Inspect the attached warehouse shelf image `img`.",
+                    "assets": {"img": {"type": "image", "format": "png", "data_base64": png_b64}},
+                    "questions": {
+                        "box_primary": {"type": "box", "instructions": "Locate the blue square in `img`."},
+                        "box_secondary": {"type": "box", "instructions": "Locate the center region in `img`."},
+                    },
+                },
+            )
+        )
 
     return cases
 
@@ -903,10 +1002,23 @@ def aggregate_samples(
     upstream_values = [s.upstream_ms for s in ok_samples if s.upstream_ms is not None]
 
     st_by_comp: dict[str, list[float]] = {comp: [] for comp in SERVER_TIMING_COMPONENTS}
+    qc_vals: list[float] = []
+    gpu_infer_vals: list[float] = []
     for s in ok_samples:
         for comp in SERVER_TIMING_COMPONENTS:
             if comp in s.server_timing:
                 st_by_comp[comp].append(s.server_timing[comp])
+        qc: float | None = None
+        if "queue_coalesce" in s.server_timing:
+            qc = s.server_timing["queue_coalesce"]
+        elif "queue" in s.server_timing or "coalesce" in s.server_timing:
+            qc = s.server_timing.get("queue", 0.0) + s.server_timing.get("coalesce", 0.0)
+        if qc is not None:
+            qc_vals.append(qc)
+        if "gpu_infer" in s.server_timing:
+            gpu_infer_vals.append(s.server_timing["gpu_infer"])
+        elif "infer" in s.server_timing and qc is not None:
+            gpu_infer_vals.append(max(0.0, s.server_timing["infer"] - qc))
 
     server_timing_summary: dict[str, Any] = {}
     for comp, vals in st_by_comp.items():
@@ -916,6 +1028,18 @@ def aggregate_samples(
                 "p95": round(percentile(vals, 95.0) or 0.0, 3),
                 "max": round(max(vals), 3),
             }
+    if qc_vals and "queue_coalesce" not in server_timing_summary:
+        server_timing_summary["queue_coalesce"] = {
+            "p50": round(percentile(qc_vals, 50.0) or 0.0, 3),
+            "p95": round(percentile(qc_vals, 95.0) or 0.0, 3),
+            "max": round(max(qc_vals), 3),
+        }
+    if gpu_infer_vals and "gpu_infer" not in server_timing_summary:
+        server_timing_summary["gpu_infer"] = {
+            "p50": round(percentile(gpu_infer_vals, 50.0) or 0.0, 3),
+            "p95": round(percentile(gpu_infer_vals, 95.0) or 0.0, 3),
+            "max": round(max(gpu_infer_vals), 3),
+        }
     parse_vals = st_by_comp["parse"]
     if parse_vals:
         spike_count = sum(1 for v in parse_vals if v > PARSE_SPIKE_THRESHOLD_MS)
@@ -1025,7 +1149,9 @@ def format_report_markdown(receipt: dict[str, Any]) -> str:
     lines.append(f"## Herb Performance Benchmark ({meta.get('mode', 'live')})")
     lines.append("")
     lines.append(f"- **Endpoint:** `{meta.get('url', '-')}`")
-    lines.append(f"- **Model:** `{meta.get('model', '-')}` | **No-Store:** `{meta.get('no_store', False)}`")
+    device_str = f" | **Device:** `{meta['device']}`" if meta.get("device") else ""
+    dtype_str = f" | **DType:** `{meta['dtype']}`" if meta.get("dtype") else ""
+    lines.append(f"- **Model:** `{meta.get('model', '-')}`{device_str}{dtype_str} | **No-Store:** `{meta.get('no_store', False)}`")
     if meta.get("cold_start_ms") is not None:
         lines.append(f"- **Cold Start (`/health` 200):** `{meta['cold_start_ms']:.1f} ms`")
     gpu_vram = meta.get("gpu_vram")
@@ -1092,13 +1218,23 @@ def format_report_markdown(receipt: dict[str, Any]) -> str:
         for r in results
     )
     if has_st:
+        has_qc = any(
+            "queue_coalesce" in (r.get("server_timing") or {}) or "gpu_infer" in (r.get("server_timing") or {})
+            for r in results
+        )
         lines.append("")
         lines.append("### Server-Timing Breakdown (p50 / p95 / max ms)")
         lines.append("")
-        lines.append(
-            "| Case | parse (p50/p95/max) | parse>20ms | decode (p50/p95/max) | media_pre | media_enc | infer (p50/p95/max) | total (p50/p95/max) |"
-        )
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        if has_qc:
+            lines.append(
+                "| Case | parse (p50/p95/max) | parse>20ms | decode (p50/p95/max) | media_pre | media_enc | queue+coalesce | gpu_infer | infer (p50/p95/max) | total (p50/p95/max) |"
+            )
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        else:
+            lines.append(
+                "| Case | parse (p50/p95/max) | parse>20ms | decode (p50/p95/max) | media_pre | media_enc | infer (p50/p95/max) | total (p50/p95/max) |"
+            )
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for r in results:
             st = r.get("server_timing") or {}
 
@@ -1109,22 +1245,18 @@ def format_report_markdown(receipt: dict[str, Any]) -> str:
                 return f"{c['p50']:.2f}/{c['p95']:.2f}/{c['max']:.2f}"
 
             spike = _fmt_pct(st.get("parse_spike_rate"), 1)
-            lines.append(
-                "| "
-                + " | ".join(
-                    [
-                        r["name"],
-                        _tri("parse"),
-                        spike,
-                        _tri("decode"),
-                        _tri("media_pre"),
-                        _tri("media_enc"),
-                        _tri("infer"),
-                        _tri("total"),
-                    ]
-                )
-                + " |"
-            )
+            cols = [
+                r["name"],
+                _tri("parse"),
+                spike,
+                _tri("decode"),
+                _tri("media_pre"),
+                _tri("media_enc"),
+            ]
+            if has_qc:
+                cols.extend([_tri("queue_coalesce"), _tri("gpu_infer")])
+            cols.extend([_tri("infer"), _tri("total")])
+            lines.append("| " + " | ".join(cols) + " |")
 
     # Table 3: orders_ab crossover summary (when present)
     ab_map = {r["name"]: r for r in results if r.get("suite") == "orders_ab"}
@@ -1285,8 +1417,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Model name (default: {DEFAULT_MODEL}).")
     parser.add_argument(
         "--suite",
-        default="short",
-        help="Workload suite(s): all|short|multi_q|long_ctx|orders_ab|burst (comma-separated allowed).",
+        default=None,
+        help="Workload suite(s): all|short|multi_q|long_ctx|orders_ab|burst|skewed|cuda_bf16 (comma-separated allowed).",
+    )
+    parser.add_argument(
+        "--cuda-bf16",
+        action="store_true",
+        help="Production CUDA BF16 trace preset (sets --device cuda --dtype bf16 and defaults --suite to cuda_bf16).",
+    )
+    parser.add_argument("--device", default=None, help="Forward --device (e.g. cuda, cpu) to local herb-serve.")
+    parser.add_argument("--dtype", default=None, help="Forward --dtype (e.g. bf16, fp16, fp32, auto) to local herb-serve.")
+    parser.add_argument(
+        "--allow-fixture",
+        action="store_true",
+        help="Allow --cuda-bf16 with small synthetic parity fixtures (off by default).",
     )
     parser.add_argument("--no-store", action="store_true", help="Send Cache-Control: no-store to bypass edge cache.")
     parser.add_argument("--concurrency", type=int, default=1, help="Default client concurrency (default: 1).")
@@ -1321,9 +1465,37 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _validate_production_checkpoint(model_dir: str | None, allow_fixture: bool) -> None:
+    """Reject verify_parity.py's tiny 4-layer FP32 test fixture when --cuda-bf16 is active."""
+    if allow_fixture or not model_dir:
+        return
+    cfg_path = Path(model_dir) / "config.json"
+    if not cfg_path.is_file():
+        return
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    n_layers = cfg.get("num_hidden_layers")
+    hidden_size = cfg.get("hidden_size")
+    if isinstance(n_layers, int) and isinstance(hidden_size, int) and n_layers <= 4 and hidden_size <= 128:
+        raise ValueError(
+            f"Refusing --cuda-bf16 against synthetic parity fixture ({cfg_path}: "
+            f"num_hidden_layers={n_layers}, hidden_size={hidden_size}). "
+            "Pass a real CUDA BF16 checkpoint or --allow-fixture to override."
+        )
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the configured benchmark suites and return the JSON receipt dict."""
-    suites = [s.strip() for s in args.suite.split(",") if s.strip()]
+    cuda_bf16 = bool(getattr(args, "cuda_bf16", False))
+    suite_spec = args.suite if args.suite is not None else ("cuda_bf16" if cuda_bf16 else "short")
+    device_arg = args.device if getattr(args, "device", None) is not None else ("cuda" if cuda_bf16 else None)
+    dtype_arg = args.dtype if getattr(args, "dtype", None) is not None else ("bf16" if cuda_bf16 else None)
+    if cuda_bf16:
+        _validate_production_checkpoint(args.model_dir, bool(getattr(args, "allow_fixture", False)))
+
+    suites = [s.strip() for s in suite_spec.split(",") if s.strip()]
     burst_concs = [int(x.strip()) for x in args.burst_concurrencies.split(",") if x.strip()]
     cases = build_suite_cases(suites, model=args.model, burst_concurrencies=burst_concs)
 
@@ -1343,6 +1515,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     try:
         if args.binary:
             extra_args = list(args.server_arg or [])
+            if device_arg is not None:
+                extra_args.extend(["--device", str(device_arg)])
+            if dtype_arg is not None:
+                extra_args.extend(["--dtype", str(dtype_arg)])
             if args.default_orders is not None:
                 extra_args.extend(["--default-orders", str(args.default_orders)])
             if args.orders_margin is not None:
@@ -1391,6 +1567,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "url": target_url,
             "model": args.model,
             "suites": suites,
+            "cuda_bf16": cuda_bf16,
+            "device": device_arg,
+            "dtype": dtype_arg,
             "no_store": bool(args.no_store),
             "concurrency": args.concurrency,
             "requests": args.requests,

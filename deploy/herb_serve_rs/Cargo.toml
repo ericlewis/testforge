@@ -46,3 +46,7 @@ http-body-util = "0.1"
 tempfile = "3"
 tower = { version = "0.5.3", features = ["util"] }
 zstd = "0.13"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

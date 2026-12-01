@@ -800,24 +800,8 @@ impl UltrabertBackbone {
         let (pad_mask, band_masks, rope_slices) =
             self.prepare_batched_context(&valid_lens, max_len)?;
 
-        let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
-        let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
-        let last_idx = self.num_layers.saturating_sub(1);
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (cos, sin) = &rope_slices[&layer.rope_key];
-            let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
-            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask)?;
-            if i < last_idx && wanted.contains(&i) {
-                captured.insert(i, hidden.clone());
-            }
-        }
-
-        let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
-        if wanted.contains(&last_idx) {
-            captured.insert(last_idx, last_hidden);
-        }
-
+        // Compute window token indices ONCE up front so each tapped layer immediately gathers
+        // only [total_qo_tokens, D] instead of retaining full [b_sz, max_len, D] activations.
         let mut qo_indices: Vec<u32> = Vec::new();
         let mut item_windows: Vec<(usize, usize, usize)> = Vec::with_capacity(b_sz);
         for (b, pass) in passes.iter().enumerate() {
@@ -832,18 +816,51 @@ impl UltrabertBackbone {
         }
 
         let total_qo_tokens = qo_indices.len();
-        let mut layer_taps = Vec::with_capacity(selected_indices.len());
-        if total_qo_tokens == 0 {
-            for _ in selected_indices {
-                layer_taps.push(Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?);
-            }
+        let qo_idx_t = if total_qo_tokens > 0 {
+            Some(Tensor::from_vec(qo_indices, total_qo_tokens, &self.device)?)
         } else {
-            let qo_idx_t = Tensor::from_vec(qo_indices, total_qo_tokens, &self.device)?;
-            for &idx in selected_indices {
-                let flat = captured[&idx].reshape((b_sz * max_len, self.hidden_size))?;
-                let gathered = flat.index_select(&qo_idx_t, 0)?.to_dtype(DType::F32)?;
-                layer_taps.push(gathered);
+            None
+        };
+
+        let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
+        let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
+        let last_idx = self.num_layers.saturating_sub(1);
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (cos, sin) = &rope_slices[&layer.rope_key];
+            let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
+            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask)?;
+            if i < last_idx && wanted.contains(&i) {
+                let tap = match &qo_idx_t {
+                    Some(idx_t) => hidden
+                        .reshape((b_sz * max_len, self.hidden_size))?
+                        .index_select(idx_t, 0)?
+                        .to_dtype(DType::F32)?,
+                    None => Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?,
+                };
+                captured.insert(i, tap);
             }
+        }
+        drop((pad_mask, band_masks, rope_slices));
+
+        if wanted.contains(&last_idx) {
+            let tap = match &qo_idx_t {
+                Some(idx_t) => {
+                    let gathered_last = hidden
+                        .reshape((b_sz * max_len, self.hidden_size))?
+                        .index_select(idx_t, 0)?;
+                    rms_norm(&gathered_last, &self.norm, self.rms_norm_eps)?
+                        .to_dtype(DType::F32)?
+                }
+                None => Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?,
+            };
+            captured.insert(last_idx, tap);
+        }
+        drop(hidden);
+
+        let mut layer_taps = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            layer_taps.push(captured[&idx].clone());
         }
         Ok(PackedTappedSpans {
             layer_taps,
@@ -940,23 +957,8 @@ impl UltrabertBackbone {
             }
         }
 
-        let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
-        let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
-        let last_idx = self.num_layers.saturating_sub(1);
-
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
-            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen)?;
-            if i < last_idx && wanted.contains(&i) {
-                captured.insert(i, hidden.clone());
-            }
-        }
-
-        let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
-        if wanted.contains(&last_idx) {
-            captured.insert(last_idx, last_hidden);
-        }
-
+        // Compute window token indices ONCE up front so each tapped layer immediately gathers
+        // only [total_qo_tokens, D] instead of retaining full [total_tokens, D] activations.
         let mut qo_indices: Vec<u32> = Vec::new();
         let mut item_windows: Vec<(usize, usize, usize)> = Vec::with_capacity(b_sz);
         for (b, pass) in passes.iter().enumerate() {
@@ -972,28 +974,54 @@ impl UltrabertBackbone {
         }
 
         let total_qo_tokens = qo_indices.len();
-        let mut layer_taps = Vec::with_capacity(selected_indices.len());
-        if total_qo_tokens == 0 {
-            for _ in selected_indices {
-                layer_taps.push(Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?);
-            }
-        } else if b_sz == 1 {
-            let (_, w_start, w_len) = item_windows[0];
-            for &idx in selected_indices {
-                let sliced = captured[&idx]
-                    .narrow(0, w_start, w_len)?
-                    .contiguous()?
-                    .to_dtype(DType::F32)?;
-                layer_taps.push(sliced);
-            }
+        let qo_idx_t = if total_qo_tokens > 0 && b_sz > 1 {
+            Some(Tensor::from_vec(qo_indices, total_qo_tokens, &self.device)?)
         } else {
-            let qo_idx_t = Tensor::from_vec(qo_indices, total_qo_tokens, &self.device)?;
-            for &idx in selected_indices {
-                let gathered = captured[&idx]
-                    .index_select(&qo_idx_t, 0)?
-                    .to_dtype(DType::F32)?;
-                layer_taps.push(gathered);
+            None
+        };
+
+        let gather_varlen_qo_raw = |t: &Tensor| -> candle_core::Result<Tensor> {
+            if total_qo_tokens == 0 {
+                Tensor::zeros((0, self.hidden_size), t.dtype(), &self.device)
+            } else if b_sz == 1 {
+                let (_, w_start, w_len) = item_windows[0];
+                t.narrow(0, w_start, w_len)?.contiguous()
+            } else {
+                let idx_t = qo_idx_t
+                    .as_ref()
+                    .expect("qo_idx_t present when total_qo_tokens > 0 && b_sz > 1");
+                t.index_select(idx_t, 0)
             }
+        };
+
+        let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
+        let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
+        let last_idx = self.num_layers.saturating_sub(1);
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
+            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen)?;
+            if i < last_idx && wanted.contains(&i) {
+                captured.insert(i, gather_varlen_qo_raw(&hidden)?.to_dtype(DType::F32)?);
+            }
+        }
+        drop(cu_seqlens);
+        drop(rope_tok);
+
+        if wanted.contains(&last_idx) {
+            let tap = if total_qo_tokens == 0 {
+                Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
+            } else {
+                let gathered_last = gather_varlen_qo_raw(&hidden)?;
+                rms_norm(&gathered_last, &self.norm, self.rms_norm_eps)?.to_dtype(DType::F32)?
+            };
+            captured.insert(last_idx, tap);
+        }
+        drop(hidden);
+
+        let mut layer_taps = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            layer_taps.push(captured[&idx].clone());
         }
         Ok(PackedTappedSpans {
             layer_taps,

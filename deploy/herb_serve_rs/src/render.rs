@@ -144,7 +144,7 @@ impl TokenizerAdapter {
     pub fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
         let enc = self
             .tokenizer
-            .encode(text, false)
+            .encode_fast(text, false)
             .map_err(|e| anyhow::anyhow!("tokenization error: {e}"))?;
         Ok(enc.get_ids().to_vec())
     }
@@ -152,15 +152,23 @@ impl TokenizerAdapter {
     pub fn encode_text_with_special(&self, text: &str) -> Result<Vec<u32>> {
         let enc = self
             .tokenizer
-            .encode(text, true)
+            .encode_fast(text, true)
             .map_err(|e| anyhow::anyhow!("tokenization error: {e}"))?;
         Ok(enc.get_ids().to_vec())
     }
 
     pub fn encode_state(&self, state: &Value, parse_json_state: bool) -> Result<Vec<u32>> {
-        let parsed = parsed_state(state, parse_json_state);
-        self.encode_text(&render_value(&parsed))
+        self.encode_text(&render_state_text(state, parse_json_state))
     }
+}
+
+/// Render a JSON/string state payload into the canonical text form passed to the tokenizer.
+pub fn render_state_text(state: &Value, parse_json_state: bool) -> String {
+    let parsed = parsed_state(state, parse_json_state);
+    render_value(&parsed)
+}
+
+impl TokenizerAdapter {
 
     pub fn encode_option_pairs(&self, pairs: &[(String, Option<Value>)]) -> Result<Vec<Vec<u32>>> {
         let mut out = Vec::with_capacity(pairs.len());
@@ -217,6 +225,9 @@ pub struct MediaContext {
     pub prefix: Option<Tensor>,
     pub prefix_len: usize,
     pub vis_grids: Option<Vec<(Tensor, usize, usize)>>,
+    /// Projected spatial grid dimensions `(hg, wg, proj_len)` per image so `box` questions
+    /// can reuse cached `MediaContext` without re-running SigLIP2 or `vision_projector`.
+    pub vis_proj_shapes: Option<Vec<(usize, usize, usize)>>,
     /// Pre-pooled `[80, vis_dim]` (or `[16, vis_dim]`) FP32 visual pyramid grids cached once per image
     /// so multi-question & multi-order passes never re-run CPU pooling matrix build + H2D transfer.
     pub vis_pooled: Option<Vec<Tensor>>,
@@ -335,7 +346,7 @@ pub fn assemble_sequence_with_media(
     let dropped_state_tokens = n_state.saturating_sub(room);
     if truncated && on_overflow == OverflowPolicy::Error {
         bail!(
-            "Input ({} tokens) exceeds max_seq_len={max_seq_len} with on_overflow='error'.",
+            "Input ({} tokens) exceeds max_seq_len={max_seq_len} with on_overflow='error' (exceeds maximum context length).",
             media_prefix_len + bos_len + n_state + qo_len
         );
     }

@@ -8,6 +8,7 @@ use crate::render::{softmax_f32, QTYPE_SCORE};
 
 const VECTORIZED_SPAN_MAX_LEN: usize = 128;
 const VECTORIZED_SPAN_MAX_CELLS: usize = 16384;
+const SKEW_PADDING_RATIO: usize = 4;
 
 fn rms_norm_fp32(x: &Tensor, weight: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
     if x.dtype() == DType::F32 {
@@ -207,6 +208,109 @@ impl AttentiveSpanPool {
         Ok(Tensor::stack(&pooled, 0)?)
     }
 
+    fn pool_indexed_spans_dense(
+        &self,
+        mixed: &Tensor,        // [T_qo, H] F32
+        token_scores: &Tensor, // [T_qo] F32
+        spans_abs: &[(usize, usize)],
+        max_len: usize,
+    ) -> Result<Tensor> {
+        let n_spans = spans_abs.len();
+        let dev = mixed.device();
+        let total_cells = n_spans * max_len;
+        let mut gather_idx = vec![0u32; total_cells];
+        let mut add_mask = vec![-1e9_f32; total_cells];
+        let mut valid_span = vec![1.0_f32; n_spans];
+        let mut any_empty = false;
+
+        for (i, &(s, e)) in spans_abs.iter().enumerate() {
+            let len = e.saturating_sub(s);
+            let row_off = i * max_len;
+            if len == 0 {
+                any_empty = true;
+                valid_span[i] = 0.0;
+                // Keep slot 0 unmasked so softmax produces finite weights, then zero the row.
+                add_mask[row_off] = 0.0;
+            } else {
+                for t in 0..len {
+                    gather_idx[row_off + t] = (s + t) as u32;
+                    add_mask[row_off + t] = 0.0;
+                }
+            }
+        }
+
+        let idx_t = Tensor::from_vec(gather_idx, total_cells, dev)?;
+        let mask_t = Tensor::from_vec(add_mask, (n_spans, max_len), dev)?;
+        let gathered_scores = token_scores
+            .index_select(&idx_t, 0)?
+            .reshape((n_spans, max_len))?;
+        let attn = ops::softmax_last_dim(&(gathered_scores + mask_t)?)?.unsqueeze(1)?; // [N, 1, L]
+        let gathered_h = mixed
+            .index_select(&idx_t, 0)?
+            .reshape((n_spans, max_len, self.hidden_size))?;
+        let mut pooled = attn.matmul(&gathered_h)?.squeeze(1)?; // [N, H]
+        if any_empty {
+            let vm = Tensor::from_vec(valid_span, (n_spans, 1), dev)?;
+            pooled = pooled.broadcast_mul(&vm)?;
+        }
+        Ok(pooled)
+    }
+
+    fn pool_indexed_spans_chunked(
+        &self,
+        mixed: &Tensor,
+        token_scores: &Tensor,
+        spans_abs: &[(usize, usize)],
+        max_len: usize,
+    ) -> Result<Tensor> {
+        let dev = mixed.device();
+        if spans_abs.is_empty() {
+            return Ok(Tensor::zeros((0, self.hidden_size), DType::F32, dev)?);
+        }
+        if max_len == 0 {
+            return Ok(Tensor::zeros((spans_abs.len(), self.hidden_size), DType::F32, dev)?);
+        }
+        if spans_abs.len() * max_len <= VECTORIZED_SPAN_MAX_CELLS {
+            return self.pool_indexed_spans_dense(mixed, token_scores, spans_abs, max_len);
+        }
+        let chunk_size = (VECTORIZED_SPAN_MAX_CELLS / max_len).max(1);
+        let mut chunks = Vec::new();
+        for chunk in spans_abs.chunks(chunk_size) {
+            let c_max = chunk
+                .iter()
+                .map(|&(s, e)| e.saturating_sub(s))
+                .max()
+                .unwrap_or(0);
+            if c_max == 0 {
+                chunks.push(Tensor::zeros((chunk.len(), self.hidden_size), DType::F32, dev)?);
+            } else {
+                chunks.push(self.pool_indexed_spans_dense(mixed, token_scores, chunk, c_max)?);
+            }
+        }
+        Ok(Tensor::cat(&chunks, 0)?)
+    }
+
+    fn pool_indexed_spans_serial(
+        &self,
+        mixed: &Tensor,
+        token_scores: &Tensor,
+        spans_abs: &[(usize, usize)],
+    ) -> Result<Tensor> {
+        let dev = mixed.device();
+        let mut pooled: Vec<Tensor> = Vec::with_capacity(spans_abs.len());
+        for &(s, e) in spans_abs {
+            if e <= s {
+                pooled.push(Tensor::zeros(self.hidden_size, DType::F32, dev)?);
+                continue;
+            }
+            let sc = token_scores.narrow(0, s, e - s)?;
+            let attn = ops::softmax_last_dim(&sc)?.unsqueeze(0)?; // [1, S]
+            let seg = mixed.narrow(0, s, e - s)?.contiguous()?; // [S, H]
+            pooled.push(attn.matmul(&seg)?.squeeze(0)?);
+        }
+        Ok(Tensor::stack(&pooled, 0)?)
+    }
+
     fn pool_indexed_spans(
         &self,
         mixed: &Tensor,        // [T_qo, H] F32
@@ -219,68 +323,75 @@ impl AttentiveSpanPool {
             return Ok(Tensor::zeros((0, self.hidden_size), DType::F32, dev)?);
         }
         let t_qo = mixed.dim(0)?;
-        let max_len = spans_abs
-            .iter()
-            .map(|&(s, e)| e.saturating_sub(s))
-            .max()
-            .unwrap_or(0);
+        let mut max_len = 0usize;
+        let mut sum_len = 0usize;
+        for &(s, e) in spans_abs {
+            let len = e.saturating_sub(s);
+            max_len = max_len.max(len);
+            sum_len += len;
+        }
         if max_len == 0 || t_qo == 0 {
             return Ok(Tensor::zeros((n_spans, self.hidden_size), DType::F32, dev)?);
         }
 
-        if max_len <= VECTORIZED_SPAN_MAX_LEN && n_spans * max_len <= VECTORIZED_SPAN_MAX_CELLS {
-            let total_cells = n_spans * max_len;
-            let mut gather_idx = vec![0u32; total_cells];
-            let mut add_mask = vec![-1e9_f32; total_cells];
-            let mut valid_span = vec![1.0_f32; n_spans];
-            let mut any_empty = false;
-
-            for (i, &(s, e)) in spans_abs.iter().enumerate() {
-                let len = e.saturating_sub(s);
-                let row_off = i * max_len;
-                if len == 0 {
-                    any_empty = true;
-                    valid_span[i] = 0.0;
-                    // Keep slot 0 unmasked so softmax produces finite weights, then zero the row.
-                    add_mask[row_off] = 0.0;
-                } else {
-                    for t in 0..len {
-                        gather_idx[row_off + t] = (s + t) as u32;
-                        add_mask[row_off + t] = 0.0;
-                    }
-                }
-            }
-
-            let idx_t = Tensor::from_vec(gather_idx, total_cells, dev)?;
-            let mask_t = Tensor::from_vec(add_mask, (n_spans, max_len), dev)?;
-            let gathered_scores = token_scores
-                .index_select(&idx_t, 0)?
-                .reshape((n_spans, max_len))?;
-            let attn = ops::softmax_last_dim(&(gathered_scores + mask_t)?)?.unsqueeze(1)?; // [N, 1, L]
-            let gathered_h = mixed
-                .index_select(&idx_t, 0)?
-                .reshape((n_spans, max_len, self.hidden_size))?;
-            let mut pooled = attn.matmul(&gathered_h)?.squeeze(1)?; // [N, H]
-            if any_empty {
-                let vm = Tensor::from_vec(valid_span, (n_spans, 1), dev)?;
-                pooled = pooled.broadcast_mul(&vm)?;
-            }
-            return Ok(pooled);
+        let is_skewed = n_spans > 1 && (n_spans * max_len) > SKEW_PADDING_RATIO * sum_len.max(1);
+        if !is_skewed
+            && max_len <= VECTORIZED_SPAN_MAX_LEN
+            && n_spans * max_len <= VECTORIZED_SPAN_MAX_CELLS
+        {
+            return self.pool_indexed_spans_dense(mixed, token_scores, spans_abs, max_len);
         }
 
-        // Outlier long-span fallback: still reuses precomputed token_scores.
-        let mut pooled: Vec<Tensor> = Vec::with_capacity(n_spans);
+        // Bucketed / outlier-split pooling: separate short spans from 1-2 giant outlier spans
+        // so one unusually long option never forces tiny options into large padding or serial loops.
+        let mean_len = (sum_len / n_spans).max(1);
+        let short_cap = (mean_len * 2).clamp(8, VECTORIZED_SPAN_MAX_LEN);
+
+        let mut short_spans = Vec::with_capacity(n_spans);
+        let mut outlier_spans = Vec::new();
+        let mut slot_map: Vec<(bool, usize)> = Vec::with_capacity(n_spans);
+        let mut max_short_len = 0usize;
+
         for &(s, e) in spans_abs {
-            if e <= s {
-                pooled.push(Tensor::zeros(self.hidden_size, DType::F32, dev)?);
-                continue;
+            let len = e.saturating_sub(s);
+            if len <= short_cap {
+                let idx = short_spans.len();
+                short_spans.push((s, e));
+                max_short_len = max_short_len.max(len);
+                slot_map.push((true, idx));
+            } else {
+                let idx = outlier_spans.len();
+                outlier_spans.push((s, e));
+                slot_map.push((false, idx));
             }
-            let sc = token_scores.narrow(0, s, e - s)?;
-            let attn = ops::softmax_last_dim(&sc)?.unsqueeze(0)?; // [1, S]
-            let seg = mixed.narrow(0, s, e - s)?.contiguous()?; // [S, H]
-            pooled.push(attn.matmul(&seg)?.squeeze(0)?);
         }
-        Ok(Tensor::stack(&pooled, 0)?)
+
+        if outlier_spans.is_empty() {
+            return self.pool_indexed_spans_chunked(mixed, token_scores, &short_spans, max_short_len);
+        }
+        if short_spans.is_empty() {
+            return self.pool_indexed_spans_serial(mixed, token_scores, &outlier_spans);
+        }
+
+        let short_pooled =
+            self.pool_indexed_spans_chunked(mixed, token_scores, &short_spans, max_short_len)?;
+        let outlier_pooled =
+            self.pool_indexed_spans_serial(mixed, token_scores, &outlier_spans)?;
+
+        let n_short = short_spans.len();
+        let combined = Tensor::cat(&[short_pooled, outlier_pooled], 0)?;
+        let perm: Vec<u32> = slot_map
+            .into_iter()
+            .map(|(is_short, idx)| {
+                if is_short {
+                    idx as u32
+                } else {
+                    (n_short + idx) as u32
+                }
+            })
+            .collect();
+        let perm_t = Tensor::from_vec(perm, n_spans, dev)?;
+        Ok(combined.index_select(&perm_t, 0)?)
     }
 
     fn pool_packed_batch(
@@ -814,6 +925,74 @@ mod tests {
         assert_eq!(mask_vals[0], vec![1.0, 1.0, 0.0, 0.0]);
         assert_eq!(mask_vals[1], vec![1.0, 1.0, 1.0, 1.0]);
         assert_eq!(mask_vals[2], vec![1.0, 1.0, 1.0, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn skewed_option_span_pooling_matches_reference() -> Result<()> {
+        let dev = Device::Cpu;
+        let h = 16usize;
+        let q_query = Tensor::from_vec(make_vec(h, 0.7), (h, 1), &dev)?;
+        let o_query = Tensor::from_vec(make_vec(h, 1.9), (h, 1), &dev)?;
+        let qo_query = Tensor::cat(&[&q_query, &o_query], 1)?.contiguous()?;
+        let pool = AttentiveSpanPool {
+            q_query,
+            o_query,
+            qo_query,
+            hidden_size: h,
+            scale: 1.0 / (h as f64).sqrt(),
+        };
+
+        // Case 1: 1 giant 200-token option + 3 tiny 3-token options, plus a second batch item
+        // with 4-token options and a >4x skew case under VECTORIZED_SPAN_MAX_LEN (120 vs 3).
+        let item_lens = [215usize, 136usize];
+        let w_starts = [10usize, 0usize];
+        let q_spans = [(10, 14), (0, 3)];
+        let o_spans_list = vec![
+            vec![(14, 17), (17, 217), (217, 220), (220, 223)],
+            vec![(3, 6), (6, 126), (126, 129), (129, 132)],
+        ];
+
+        let mut item_mixed = Vec::new();
+        let mut item_windows = Vec::new();
+        let mut offset = 0usize;
+        for b in 0..2 {
+            let t = Tensor::from_vec(
+                make_vec(item_lens[b] * h, (b * 17 + 3) as f32),
+                (item_lens[b], h),
+                &dev,
+            )?;
+            item_mixed.push(t);
+            item_windows.push((offset, w_starts[b], item_lens[b]));
+            offset += item_lens[b];
+        }
+        let mixed_packed = Tensor::cat(&item_mixed, 0)?;
+
+        let (q_batched, o_batched, mask_batched, k_list) =
+            pool.pool_packed_batch(&mixed_packed, &item_windows, &q_spans, &o_spans_list)?;
+        assert_eq!(k_list, vec![4, 4]);
+
+        let mut q_ref_list = Vec::new();
+        let mut o_ref_list = Vec::new();
+        for b in 0..2 {
+            let qv = pool
+                .pool_spans(&item_mixed[b], &[q_spans[b]], true, w_starts[b])?
+                .squeeze(0)?;
+            let ov = pool.pool_spans(&item_mixed[b], &o_spans_list[b], false, w_starts[b])?;
+            q_ref_list.push(qv);
+            o_ref_list.push(ov);
+        }
+        let q_ref = Tensor::stack(&q_ref_list, 0)?;
+        let o_ref = Tensor::stack(&o_ref_list, 0)?;
+
+        let q_diff: f32 = (&q_batched - &q_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        let o_diff: f32 = (&o_batched - &o_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        assert!(q_diff < 1e-5, "skewed q_vecs max diff {q_diff} >= 1e-5");
+        assert!(o_diff < 1e-5, "skewed o_vecs max diff {o_diff} >= 1e-5");
+
+        let mask_vals: Vec<Vec<f32>> = mask_batched.to_vec2()?;
+        assert_eq!(mask_vals[0], vec![1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(mask_vals[1], vec![1.0, 1.0, 1.0, 1.0]);
         Ok(())
     }
 }

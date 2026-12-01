@@ -193,6 +193,13 @@ struct Args {
     #[arg(long, env = "HERB_ORDERS_MARGIN", default_value_t = 0.0)]
     orders_margin: f32,
 
+    /// Maximum total pass tokens for batching multi-order choice permutations inline in a single
+    /// GPU call even when `HERB_ORDERS_MARGIN > 0` (eliminates 2nd sequential GPU round-trip on
+    /// short prompts: ~1.9x faster on low-margin prompts for ~+0.5ms on high-margin prompts).
+    /// 0 disables inline batching and always defers extra permutations behind margin gating.
+    #[arg(long, env = "HERB_ORDERS_INLINE_MAX_TOKENS", default_value_t = 512)]
+    orders_inline_max_tokens: usize,
+
     #[arg(long, env = "HERB_MAX_SEQ_LEN")]
     max_seq_len: Option<usize>,
 
@@ -422,6 +429,7 @@ async fn main() -> Result<()> {
         batcher,
         default_orders: args.default_orders.clamp(1, 4),
         orders_margin: args.orders_margin.max(0.0),
+        orders_inline_max_tokens: args.orders_inline_max_tokens,
         max_seq_len,
         standard_max_seq_len: args.standard_max_seq_len,
         long_context_max_seq_len,
