@@ -191,7 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--stage05-steps", type=int, default=800, help="Stage-0.5 Backbone-Through Symmetric InfoNCE steps")
     ap.add_argument("--stage05-batch", type=int, default=64, help="Stage-0.5 InfoNCE batch size")
     ap.add_argument("--stage05-proj-lr", type=float, default=3.5e-4)
-    ap.add_argument("--stage05-lora-lr", type=float, default=6.0e-5, help="Gentle Stage-0.5 LoRA LR (#444 prevents lora_B blowup)")
+    ap.add_argument("--stage05-lora-lr", type=float, default=1.5e-4, help="Two-regime optimum (#456): 1.5e-4 in Stage-0.5 InfoNCE -> 3e-5 in Stage-2")
     ap.add_argument("--stage2-steps", type=int, default=1400)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--stage2-lr", type=float, default=3.0e-5, help="Gentle Stage-2 LoRA LR (#444 <= 3e-5 prevents overwriting [Q]/[O])")
@@ -283,10 +283,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         has_box_head=True,
     )
     model = HerbOmniV3(
+        cfg_v3,
         backbone=m114.model if hasattr(m114, "model") else m114.backbone,
-        config=cfg_v3,
         vision_encoder=m21.vision_encoder,
         audio_encoder=m21.audio_encoder,
+        decision_head=m114.head,
+        attach_lora=use_lora,
     ).to(device)
     model.vision_encoder.eval()
     model.audio_encoder.eval()
