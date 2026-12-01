@@ -262,14 +262,13 @@ def save_portable_herb_380m_checkpoint(
         if item.is_file() and item.name not in ("model.safetensors", "joint_head.safetensors"):
             shutil.copy2(item, out_dir / item.name)
 
+    from testforge.modeling.herb_380m_surgery import normalize_portable_head_state_dict
+
     backbone_sd = {
         k: v.detach().to(dtype=torch.bfloat16).cpu().contiguous()
         for k, v in model.backbone.state_dict().items()  # type: ignore[union-attr]
     }
-    head_sd = {
-        k: v.detach().float().cpu().contiguous()
-        for k, v in model.head.state_dict().items()  # type: ignore[union-attr]
-    }
+    head_sd = normalize_portable_head_state_dict(model.head.state_dict())  # type: ignore[union-attr]
     save_file(backbone_sd, str(out_dir / "model.safetensors"))
     save_file(head_sd, str(out_dir / "joint_head.safetensors"))
     if metrics is not None:
@@ -297,6 +296,8 @@ def soup_herb_380m_checkpoints(
         if item.is_file() and item.name not in ("model.safetensors", "joint_head.safetensors"):
             shutil.copy2(item, out_dir / item.name)
 
+    from testforge.modeling.herb_380m_surgery import normalize_portable_head_state_dict
+
     for fname, out_dtype in (("model.safetensors", torch.bfloat16), ("joint_head.safetensors", torch.float32)):
         acc: dict[str, torch.Tensor] = {}
         for ckpt, w in zip(ckpt_dirs, ws):
@@ -304,6 +305,8 @@ def soup_herb_380m_checkpoints(
             for k, v in sd.items():
                 term = v.float() * float(w)
                 acc[k] = term if k not in acc else (acc[k] + term)
+        if fname == "joint_head.safetensors":
+            acc = normalize_portable_head_state_dict(acc)
         save_file({k: v.to(dtype=out_dtype).contiguous() for k, v in acc.items()}, str(out_dir / fname))
     return out_dir
 

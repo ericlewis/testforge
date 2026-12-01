@@ -292,6 +292,25 @@ def test_build_herb_380m_init_cli_bundle_smoke(tmp_path: Path, monkeypatch: pyte
     assert (out_dir / "decision_config.json").is_file()
     assert (out_dir / "tokenizer.json").is_file()
     assert (out_dir / "surgery_report.json").is_file()
+    assert saved_bundles["joint_head.safetensors"]["rank_gate"].shape == ()
     assert report["forward_sanity"]["ok"] is True
     del saved_bundles, vela_sd
     gc.collect()
+
+
+def test_normalize_portable_head_state_dict_enforces_scalar_rank_gate() -> None:
+    from testforge.modeling.herb_380m_surgery import normalize_portable_head_state_dict
+
+    out = normalize_portable_head_state_dict(
+        {
+            "rank_gate": torch.tensor([0.25], dtype=torch.bfloat16),
+            "log_scale": torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32),
+        }
+    )
+    assert out["rank_gate"].shape == ()
+    assert out["rank_gate"].dtype == torch.float32
+    assert float(out["rank_gate"].item()) == pytest.approx(0.25)
+    assert out["log_scale"].shape == (3,)
+
+    with pytest.raises(ValueError, match="1-element scalar tensor"):
+        normalize_portable_head_state_dict({"rank_gate": torch.tensor([0.25, 0.5])})

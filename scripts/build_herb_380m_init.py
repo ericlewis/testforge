@@ -25,6 +25,7 @@ from testforge.modeling.herb_380m_surgery import (
     build_herb_380m_head,
     build_herb_380m_joint_head_config,
     convert_vela3_fast_state_dict,
+    normalize_portable_head_state_dict,
 )
 
 _PORTABLE_FILES_TO_COPY: tuple[str, ...] = (
@@ -153,7 +154,7 @@ def build_herb_380m_init_bundle(
         num_sab_layers=1,
         num_sab_heads=8,
     )
-    head_sd = {k: v.detach().float().contiguous() for k, v in head.state_dict().items()}
+    head_sd = normalize_portable_head_state_dict(head.state_dict())
     _save_safetensors(head_sd, out_dir / "joint_head.safetensors")
 
     base_v114_cfg = json.loads(template_cfg_path.read_text(encoding="utf-8"))

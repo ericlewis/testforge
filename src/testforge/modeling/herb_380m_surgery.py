@@ -249,6 +249,26 @@ def build_herb_380m_config_json(
     return cfg
 
 
+def normalize_portable_head_state_dict(
+    head_sd: Mapping[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Normalize FP32 portable ``joint_head.safetensors`` shapes for Candle Rust parity (`#599`/`#601`).
+
+    Guarantees scalar ``rank_gate`` is ALWAYS saved with shape ``()`` (0-D FP32) even if a
+    training/souping wrapper produced a 1-element ``(1,)`` tensor that would otherwise crash
+    ``herb_serve_rs::model::head`` (``expected: [], got: [1]``).
+    """
+    out: dict[str, torch.Tensor] = {}
+    for k, v in head_sd.items():
+        t = v.detach().float().cpu()
+        if k == "rank_gate" or k.endswith(".rank_gate"):
+            if t.numel() != 1:
+                raise ValueError(f"Expected 1-element scalar tensor for {k!r}, got shape {tuple(t.shape)}")
+            t = t.reshape(())
+        out[k] = t.contiguous()
+    return out
+
+
 def build_herb_380m_joint_head_config(
     *,
     hidden_size: int = 1024,

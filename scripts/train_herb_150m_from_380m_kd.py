@@ -364,11 +364,15 @@ def export_student_zero_overhead(
         for k, v in student_model.backbone.state_dict().items()  # type: ignore[union-attr]
         if "projector" not in k.lower()
     }
-    head_sd = {
-        k: v.detach().float().cpu().contiguous()
-        for k, v in student_model.head.state_dict().items()  # type: ignore[union-attr]
-        if "projector" not in k.lower()
-    }
+    from testforge.modeling.herb_380m_surgery import normalize_portable_head_state_dict
+
+    head_sd = normalize_portable_head_state_dict(
+        {
+            k: v
+            for k, v in student_model.head.state_dict().items()  # type: ignore[union-attr]
+            if "projector" not in k.lower()
+        }
+    )
 
     save_file(backbone_sd, str(out_path / "model.safetensors"))
     save_file(head_sd, str(out_path / "joint_head.safetensors"))
