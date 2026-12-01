@@ -10,7 +10,7 @@
 
 | HF Repository | Visibility | Target Tag / Revision | Staged Card Path | SHA-256 (first 12) | Verified Receipt Sources |
 | :--- | :---: | :--- | :--- | :--- | :--- |
-| `ericlewis/herb-150m` | **Public** | `v1.1.4` (`6bff1d3c`, adapters `407debc6`) | [`herb-150m/README.md`](herb-150m/README.md) | `9ae9e6e17697` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`42.94` official DI `0.3`, `41`-split `router-signal-suite`), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md), `live_l4_track2_router_and_span_herb_sha_1f3163d.json` (`3.97ms` router, `6.74–6.82ms` span), `blossom_wave5_sub5ms_span_and_router_receipt.json` (`3.17–4.67ms` GB10) |
+| `ericlewis/herb-150m` | **Public** | `v1.1.4` (`6bff1d3c`, adapters `407debc6`) | [`herb-150m/README.md`](herb-150m/README.md) | `4dc73be1d017` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`42.94` official DI `0.3`, `41`-split `router-signal-suite`), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md), `live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15` live L4: `3.75ms` router, `3.79–3.92ms` span), `blossom_wave5_sub5ms_span_and_router_receipt.json` (`3.17–4.67ms` GB10) |
 | `ericlewis/herb-omni-fp8` | **Private** | `v2.1.1` (`fd40d134`, weights `560e03ad`) | [`herb-omni-fp8/README.md`](herb-omni-fp8/README.md) | `41b40a24e72e` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`MMStar` ECE `1.45×`, `ADB-v0` ECE `2.05×`), [HERB_PROVENANCE.md](../HERB_PROVENANCE.md) (`92.09%` audio, `0.84 GiB` VRAM), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md) (`MediaContextCache` `4.08×`: `39.23ms -> 9.61ms`, `2.53s` cold start) |
 | `ericlewis/herb-240m-vl` | **Private** | `v2.1.1` (`f72575f0`, weights `7a7707ff`) | [`herb-240m-vl/README.md`](herb-240m-vl/README.md) | `0f09a4b78ff0` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`MMStar` ECE `0.0930 -> 0.0505`, `1.84×`), [HERB_PROVENANCE.md](../HERB_PROVENANCE.md) (`42.94` DI `0.3`, `53.61%` `@256` zero-shortcut VL, `62.93%` RefCOCO / `91.22%` Synth box, `1.3%` ScreenSpot scope note) |
 
@@ -71,6 +71,6 @@ echo DRY-RUN: .venv/bin/hf upload ericlewis/herb-240m-vl \
 
 ---
 
-## 4. Post-Wave-5 Live L4 Refresh Note
+## 4. Wave 5 Live L4 Refresh Status (Complete)
 
-Once `ghcr.io/ericlewis/herb-serve:rust-sha-19a35e6` (`SpanLabelProtoCache` + sparse candidate `SpanBilinearHead`) rolls onto `herb-150m-rs` and `@vp-perf` archives the live L4 receipt, update the Live L4 `span` line in [`herb-150m/README.md`](herb-150m/README.md) (currently showing live Track 2 `6.74–6.82ms` + Wave 5 GB10 `3.17–4.67ms`) before pushing `ericlewis/herb-150m/README.md`.
+`ghcr.io/ericlewis/herb-serve:rust-sha-19a35e6` (`herb-sha-5909b25`, `SpanLabelProtoCache` + sparse candidate `SpanBilinearHead`) is now **LIVE** on `herb-150m-rs` and archived in `~/bucket/perf/live_adapters_20261201/live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15`, `no-store`: `router_1q = 3.75ms`, `span_pii = 3.92ms`, `span_ner = 3.89ms`, `span_hallucination = 3.79ms`). [`herb-150m/README.md`](herb-150m/README.md) and [`SYSTEM_ONE_VS_GENERATIVE_EXTRACTORS.md`](../SYSTEM_ONE_VS_GENERATIVE_EXTRACTORS.md) are refreshed and ready for Founder publish sign-off.

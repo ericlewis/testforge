@@ -65,14 +65,13 @@ Source: `docs/EXTERNAL_BENCHMARK_SCORECARD.md` (`herb-150m v1.1.4` + `router_lor
 
 ### 3. Production & Pre-Merged Serving Latency (`herb-serve` Rust/Candle)
 
-Sources: `docs/HERB_PERF_REPORT.md`, `~/bucket/perf/live_adapters_20261201/live_l4_track2_router_and_span_herb_sha_1f3163d.json` (`n=15`, `no-store`), `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`, and `~/bucket/perf/wave5_sub5ms_span_20261201/blossom_wave5_sub5ms_span_and_router_receipt.json` (`rust-sha-19a35e6`).
+Sources: `docs/HERB_PERF_REPORT.md`, `~/bucket/perf/live_adapters_20261201/live_l4_wave5_sub5ms_span_and_router_herb_sha_5909b25.json` (`n=15`, `no-store`, live Wave 5), `~/bucket/perf/wave5_sub5ms_span_20261201/blossom_wave5_sub5ms_span_and_router_receipt.json`, and `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`.
 
-- **Live L4 (`herb-150m v1.1.4`, `herb-sha-1f3163d`, `n=15`):**
+- **Live L4 (`herb-150m v1.1.4`, `herb-sha-5909b25` / `rust-sha-19a35e6`, `n=15`, sub-4ms across ALL primitives):**
   - `short_1q_noul`: `infer p50 = 3.64ms`, `parse p50 = 0.01ms`.
-  - **Router (`adapter: "router"`, `router_1q` `61` tok):** **`infer p50 = 3.97ms`** (`p95 = 4.26ms`, `total = 4.19ms` — sub-4ms live!); `router_2q` `4.36ms` p50 vs `base_2q` `4.21ms`.
-  - **Pre-Merged Span (`type: "span"`, `0` violations):** `span_pii` **`6.82ms`** (`p95 = 7.14ms`, `1.51×`), `span_ner` **`6.80ms`** (`p95 = 7.21ms`, `1.58×`), `span_hallucination` **`6.74ms`** (`p95 = 7.11ms`, `1.53×`).
-- **Wave 5 Sub-5ms `span` (`rust-sha-19a35e6`, GB10 certified — rolling to L4):** `SpanLabelProtoCache` + sparse candidate `SpanBilinearHead` drops GB10 `span` to **`3.17ms` (`span_ner`, `3.01×`)**, **`3.23ms` (`span_pii`, `2.85×`)**, and **`4.67ms` (`span_hallucination`, `2.01×`)** with `0` contract violations and `off_adapter_max_abs_diff = 0.0`.
-- **GB10 Baseline (`blossom`):** `router_1q` **`infer p50 = 3.47ms`** (`p95 = 3.48ms`, `off_adapter_max_abs_diff = 0.0`), `short_1q_noul` `5.04ms` (`197.1 QPS`), `burst_c16` `23.68ms` (`593.5 QPS`).
+  - **Router (`adapter: "router"`, `router_1q` `61` tok):** **`infer p50 = 3.75ms`** (`p95 = 4.22ms`, `total = 4.13ms`); `router_2q` `3.96ms` p50 vs `base_2q` `4.04ms` (`0.00ms` adapter tax).
+  - **Wave 5 Span (`type: "span"`, `SpanLabelProtoCache` + sparse `SpanBilinearHead`, `0` violations):** `span_pii` **`3.92ms`** (`p95 = 4.42ms`, `total = 4.25ms`, `2.63×` vs Track 1), `span_ner` **`3.89ms`** (`p95 = 4.35ms`, `total = 4.20ms`, `2.77×`), `span_hallucination` **`3.79ms`** (`p95 = 4.65ms`, `total = 4.12ms`, `2.72×`).
+- **GB10 (`blossom`):** Wave 5 `span` `3.17ms` (`ner`), `3.23ms` (`pii`), `4.67ms` (`hallucination`); `router_1q` `3.47ms` (`p95 = 3.48ms`, `off_adapter_max_abs_diff = 0.0`); `short_1q_noul` `5.04ms` (`197.1 QPS`), `burst_c16` `23.68ms` (`593.5 QPS`).
 
 ---
 

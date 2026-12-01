@@ -13,8 +13,8 @@ export HERB_API_KEY="your-api-key"                  # optional for local unauthe
 
 | Cookbook | Primitive / Feature | Latency Target | Files |
 | :--- | :--- | :--- | :--- |
-| **10-Signal Agent Router** | `adapter: "router"` (`choice` + `noul` across 10 router signals) | `<5ms` GPU infer (`3.47ms` p50) | [`router.sh`](router_10_signal/router.sh) · [`router.py`](router_10_signal/router.py) · [`router.ts`](router_10_signal/router.ts) |
-| **PII & Hallucination Span Guard** | `type: "span"` (`mode: "pii"` + `mode: "hallucination"`) | `~10ms` GPU infer (`8.54–9.02ms` p50) | [`span_guard.sh`](span_pii_hallucination_guard/span_guard.sh) · [`span_guard.py`](span_pii_hallucination_guard/span_guard.py) · [`span_guard.ts`](span_pii_hallucination_guard/span_guard.ts) |
+| **10-Signal Agent Router** | `adapter: "router"` (`choice` + `noul` across 10 router signals) | `<4ms` live L4 (`3.75ms` p50) | [`router.sh`](router_10_signal/router.sh) · [`router.py`](router_10_signal/router.py) · [`router.ts`](router_10_signal/router.ts) |
+| **PII & Hallucination Span Guard** | `type: "span"` (`mode: "pii"` + `mode: "hallucination"`) | `<4ms` live L4 (`3.79–3.92ms` p50) | [`span_guard.sh`](span_pii_hallucination_guard/span_guard.sh) · [`span_guard.py`](span_pii_hallucination_guard/span_guard.py) · [`span_guard.ts`](span_pii_hallucination_guard/span_guard.ts) |
 | **Multimodal Image QA & Bounding Box** | `herb-omni` (`ericlewis/herb-omni-fp8`) + `assets` dict + backticked ref + `type: "box"` | `~10–20ms` GPU infer | [`multimodal_box.sh`](multimodal_image_qa_box/multimodal_box.sh) · [`multimodal_box.py`](multimodal_image_qa_box/multimodal_box.py) · [`multimodal_box.ts`](multimodal_image_qa_box/multimodal_box.ts) |
 | **Multimodal Audio QA (Multipart)** | `herb-omni` + `multipart/form-data` binary audio `part` (`Dasheng-Base`) | `~10–20ms` GPU infer | [`audio_qa.sh`](multimodal_audio_qa/audio_qa.sh) · [`audio_qa.py`](multimodal_audio_qa/audio_qa.py) · [`audio_qa.ts`](multimodal_audio_qa/audio_qa.ts) |
 
