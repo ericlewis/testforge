@@ -1,6 +1,6 @@
 # Herb Model Family Provenance
 
-Complete provenance graph for all models in the **Herb** family—from upstream pretrained foundations and the pre-rebrand **Tern** waves (`W4–W35`), through **Herb-380M**, the **Herb-150M** DSBM and continual-update releases (`v1.0` → `v1.1.3`), quantized/ONNX companions, the multimodal **Herb-240M-VL** and **Herb-Omni** (`v1.0` & `v2.0`) lines, and active next-gen research branches.
+Complete provenance graph for all models in the **Herb** family—from upstream pretrained foundations and the pre-rebrand **Tern** waves (`W4–W35`), through **Herb-380M**, the **Herb-150M** DSBM and continual-update releases (`v1.0` → `v1.1.4` staged), quantized/ONNX companions, the multimodal **Herb-240M-VL** and **Herb-Omni** (`v1.0` → `v2.1`) lines, and active next-gen research branches.
 
 > **Edge legend:** Solid arrows (`-->`) denote weight inheritance, continual training, merging/souping, or quantization export; dashed arrows (`-.->`) denote offline knowledge distillation (KD) or teacher supervision.
 
@@ -91,13 +91,17 @@ flowchart TB
     subgraph RELEASES["6. Herb-150M Continual Releases & Quantized/Edge Companions"]
         V112["Herb-150M v1.1.2 (465d909f)\nLwF + negation_noul_v1 + a=0.50 WiSE-FT\nDI: 42.71 o1 · 99.06% sealed neg · pipeline('decision')"]
         V113["Herb-150M v1.1.3 (999b8f30 · HF main)\n16K switch_dual_t + a=0.50 WiSE-FT w/ v1.1.1\nDI: 42.92 o1 / 43.21 o2 (m=2.0) / 43.18 o4"]
-        FP8_150["ericlewis/herb-150m-fp8 (public)\n168-layer W8A16 FP8 + FP32 head (188 MiB)\nv1.1 DI: 42.78 o1 / 42.97 o4 · synced to v1.1.3"]
-        INT8_150["ericlewis/herb-150m-int8 (public)\n168-layer W8A16 INT8 + FP32 head\nv1.1 DI: 42.82 o1 / 42.96 o4 · synced to v1.1.3\n+ CPU ONNX INT8 / INT4 backbones"]
+        V114["Herb-150M v1.1.4 (staged · s1_o4_all_pk0_lwf15_32k)\no4->o1 self-KD + LwF 15% + 32K ctx + cal_a/cal_b\nDI: 43.03 o1 / 43.33 o2 (m=2.0 SDPA) / 43.28 flex\n99.06% sealed neg · 0/20x6 flips · awaiting HF push"]
+        FP8_150["ericlewis/herb-150m-fp8 (public)\n168-layer W8A16 FP8 + FP32 head (188 MiB)\nv1.1 DI: 42.78 o1 / 42.97 o4 · synced to v1.1.3 (v1.1.4 val 86.11%)"]
+        INT8_150["ericlewis/herb-150m-int8 (public)\n168-layer W8A16 INT8 + FP32 head\nv1.1 DI: 42.82 o1 / 42.96 o4 · synced to v1.1.3 (v1.1.4 val 86.15%)\n+ CPU ONNX INT8 / INT4 backbones"]
 
         QUAD -->|"LwF + WiSE-FT 0.50"| V112
         QUAD -->|"16K switch_dual_t + WiSE-FT 0.50"| V113
+        V113 -->|"Stage 1 o4->o1 self-KD + LwF"| V114
         V113 -->|"Per-channel FP8 export"| FP8_150
         V113 -->|"Per-channel INT8 + ONNX export"| INT8_150
+        V114 -.->|"Staged FP8/INT8 verified"| FP8_150
+        V114 -.->|"Staged FP8/INT8 verified"| INT8_150
     end
 
     %% ── 7. MULTIMODAL HERB FAMILY ──
@@ -107,10 +111,12 @@ flowchart TB
         OMNI1["ericlewis/herb-omni v1.0 (2ed38a12)\n270.2M · Herb-240M-VL v1.0 + Whisper-Base\n+ AvgPool1d(16) + r=12 audio_lora\n0.0 text/vis diff · 90.45% Audio · 33.58% ADB-v0"]
         OMNI1_FP8["ericlewis/herb-omni-fp8 v1.0\n90.73% Audio · 0.69 GiB VRAM"]
 
-        VL2["ericlewis/herb-240m-vl v2.0 (34ef7516 · main)\n244.6M · Zero-LoRA · SigLIP2-NaFlex\n+ VisionCrossAttnBridge (348k multimodal)\nDI: 42.86 o1 · Zero-Shortcut Vis: 48.71% @256 / 49.39% @512"]
-        VL2_FP8["ericlewis/herb-240m-vl-fp8 v2.0 (bde82817)\nW8A16 FP8 · 48.45% @256 · 0.66 GiB VRAM"]
-        OMNI2["ericlewis/herb-omni v2.0 (0f61ec95 · main)\n331.8M · Zero-LoRA · SigLIP2-NaFlex + Dasheng-Base\nJoint Text + Vision + Audio + Image+Audio\nDI: 42.21 o1 · 93.05% Aud · 54.92% Vis@512 · 80.27% Joint AV"]
-        OMNI2_FP8["ericlewis/herb-omni-fp8 v2.0 (bf9db387)\nW8A16 FP8 · 93.03% Aud · 0.76 GiB VRAM"]
+        VL2["ericlewis/herb-240m-vl v2.0 (34ef7516)\n244.6M · Zero-LoRA · SigLIP2-NaFlex\n+ VisionCrossAttnBridge (348k multimodal)\nDI: 42.86 o1 · Zero-Shortcut Vis: 48.71% @256 / 49.39% @512"]
+        VL21["ericlewis/herb-240m-vl v2.1 (7a7707ff · main)\n251.5M · Herb-150M v1.1.3 + SigLIP2-NaFlex + SpatialBoxHead v2\nDI: 42.94 o1 · VL@256: 53.61% (+17.90pp) · Box: 62.93% ref / 91.22% synth"]
+        VL21_FP8["ericlewis/herb-240m-vl-fp8 v2.1 (b1a5ab2b)\nW8A16 FP8 · 53.37% VL@256 (-0.24pp) · 0.72 GiB VRAM"]
+        OMNI2["ericlewis/herb-omni v2.0 (0f61ec95)\n331.8M · Zero-LoRA · SigLIP2-NaFlex + Dasheng-Base\nDI: 42.21 o1 · 93.05% Aud · 54.92% Vis@512 · 80.27% Joint AV"]
+        OMNI21["ericlewis/herb-omni v2.1 (c9a286e3 · main · live L4)\n343.4M · + SpatialBoxHead v2 + Co-Adapt Soup\nDI: 42.29 o1 · 92.21% Aud · 39.32% ADB-v0 · 80.53% True AV\nVL@256: 55.85% (+18.12pp) · Box: 65.07% ref / 93.08% synth"]
+        OMNI21_FP8["ericlewis/herb-omni-fp8 v2.1 (560e03ad)\nW8A16 FP8 · 92.09% Aud (-0.12pp) · 0.84 GiB VRAM"]
 
         QUAD -->|"Frozen v1.1.1"| VL1
         SIG384 --> VL1
@@ -121,21 +127,26 @@ flowchart TB
 
         QUAD -->|"Init from v1.1.1"| VL2
         SIGNAF --> VL2
-        VL2 --> VL2_FP8
+        V113 -->|"v1.1.3 backbone + box v2"| VL21
+        VL2 --> VL21
+        VL21 --> VL21_FP8
 
         QUAD -->|"Init from v1.1.1"| OMNI2
         SIGNAF --> OMNI2
         DASH --> OMNI2
-        OMNI2 --> OMNI2_FP8
+        OMNI2 --> OMNI21
+        OMNI21 --> OMNI21_FP8
     end
 
-    %% ── 8. NEXT-GEN RESEARCH BRANCHES (NOV 29) ──
-    subgraph NEXTGEN["8. Active Next-Gen Research Branches (Nov 29)"]
+    %% ── 8. NEXT-GEN RESEARCH BRANCHES (NOV 29-30) ──
+    subgraph NEXTGEN["8. Active Next-Gen Research Branches (Nov 29-30)"]
         UBRER["ericlewis/ultrabert-150m-reranker-lr3e-05\nNov 21 Full-Epoch Cross-Encoder"]
-        PHB["Phase B Reranker Base (pb_ub_rerank_lr3e5_s2)\nFresh 46-min S1+S2 Karpo KD\nDI: 40.09 Full o1 (44.83 Lang)"]
-        AUTO["Autoresearch Lab (pilot_v2 / scaled_1k)\nJev high-KL slices from v1.1.1\nDI: 42.76 full (unpromoted diagnostic)"]
+        PHB["Phase B Reranker Bases (R5)\npb_ub_rerank_lr3e5_s2: 40.09 Full o1\npb_ettin150m_rerank_s2: 37.26 Full o1"]
+        S3B["Stage 3b & Born-Again Reranker (R3/R5)\nStage 3b R5: 41.42 o1 / 41.95 o4\nBorn-Again R3 step3_s3b_warm: 41.33 o1 / 41.63 o4 (NO-GO)\nBorn-Again R5 (63106434): active 8-GPU training"]
+        AUTO["Autoresearch Lab (pilot_v2 / scaled_1k / goal)\nJev high-KL slices from v1.1.1\nDI: 42.76-42.98 full (fed v1.1.4 campaign)"]
+        MM3O["MiniMind-3o Decision Ablations (Nov 30)\nbidir_flat / causal_tree / frozen500\nfixed1k DI: 7.19-7.42 (early research NO-GO)"]
 
-        UB150 --> UBRER --> PHB
+        UB150 --> UBRER --> PHB --> S3B
         T_EXT -.->|"Karpo-31B KD"| PHB
         QUAD --> AUTO
         T_EXT -.->|"Jev high-KL KD"| AUTO
@@ -156,27 +167,41 @@ flowchart TB
     class T_EXT,H380,T380_10 teacher;
     class W4,W14,W15_NEG,W31,Z23A,Z30C,V17EMB tern;
     class W36,CB8,W37BC,Z37M,W39,Z37AF,Z38C,Z41B,W51B,W53,W54S,TRI,V112 herb;
-    class QUAD,V113 hero;
-    class FP8_150,INT8_150,VL1_FP8,OMNI1_FP8,VL2_FP8,OMNI2_FP8 quant;
-    class VL2,OMNI2 mm;
+    class QUAD,V113,V114 hero;
+    class FP8_150,INT8_150,VL1_FP8,OMNI1_FP8,VL21_FP8,OMNI21_FP8 quant;
+    class VL2,VL21,OMNI2,OMNI21 mm;
     class VL1,OMNI1 mmv1;
-    class UBRER,PHB,AUTO exp;
+    class UBRER,PHB,S3B,AUTO,MM3O exp;
 ```
 
 ---
 
-## Published Herb Model Registry (Snapshot as of 2026-11-29)
+## Published & Staged Herb Model Registry (Snapshot as of 2026-12-01)
 
 | Model / HF Repo | Visibility | Latest Rev / Tag | Params | Direct Weight Parent(s) | Key Verified Metrics |
 | :--- | :--- | :--- | ---: | :--- | :--- |
-| `ericlewis/herb-150m` | Public | `v1.1.3` (`999b8f30`) | 152.9M | `v1.1.1` (`z54c` Quad-DSBM) + 16K `switch_dual_t` WiSE-FT (`α=0.50`) | **42.92** DI `o1` / **43.21** `o2 (m=2.0)` / **43.18** `o4`; 99.06% sealed neg (`v1.1.1`: **43.01 `o1` / 43.14 `o4`**) |
+| `ericlewis/herb-150m` *(staged)* | Staged (`~/bucket`) | `v1.1.4` *(awaiting HF push)* | 152.9M | `ericlewis/herb-150m@999b8f30` (`v1.1.3`) + Stage 1 `o4->o1` self-KD (`s1_o4_all_pk0_lwf15_32k`) + `cal_a`/`cal_b` | **43.03** DI `o1` / **43.33** `o2 (m=2.0 SDPA)` / **43.28** `o2 (flex)`; **99.06%** sealed neg; `0` 20x6 flips; FP8/INT8 val parity (`86.11%` / `86.15%` vs `86.01%` BF16) |
+| `ericlewis/herb-150m` | Public | `v1.1.3` (`999b8f30` · `main`) | 152.9M | `v1.1.1` (`z54c` Quad-DSBM) + 16K `switch_dual_t` WiSE-FT (`α=0.50`) | **42.92** DI `o1` / **43.21** `o2 (m=2.0)` / **43.18** `o4`; 99.06% sealed neg (`v1.1.1`: **43.01 `o1` / 43.14 `o4`**) |
 | `ericlewis/herb-150m-fp8` | Public | `main` (`094dcfb1`) | 152.9M | `ericlewis/herb-150m@999b8f30` (168-layer W8A16 FP8 + FP32 head) | `v1.1`: **42.78** `o1` / **42.97** `o4` (`187.7 MiB` total weights) |
 | `ericlewis/herb-150m-int8` | Public | `main` (`1912945f`) | 152.9M | `ericlewis/herb-150m@999b8f30` (168-layer W8A16 INT8 + FP32 head + ONNX INT8/INT4) | `v1.1`: **42.82** `o1` / **42.96** `o4`; includes `onnx/herb_backbone_{int8,int4}.onnx` |
-| `ericlewis/herb-240m-vl` | Private | `v2.0` (`34ef7516`) | 244.6M | `herb-150m v1.1.1` + `siglip2-base-patch16-naflex` + `VisionCrossAttnBridge` *(v1.0: frozen + SigLIP2-384 + vision LoRA)* | **42.86** DI `o1`; Zero-Shortcut Vision **48.71% @256 / 49.39% @512** (`+14.66pp` vs blank) |
-| `ericlewis/herb-240m-vl-fp8` | Private | `v2.0` (`bde82817`) | 244.6M | `ericlewis/herb-240m-vl` `v2.0` (W8A16 FP8) | **48.45% @256** Zero-Shortcut Vision; `0.66 GiB` peak VRAM |
-| `ericlewis/herb-omni` | Private | `v2.0` (`0f61ec95`) | 331.8M | `herb-150m v1.1.1` + `siglip2-base-patch16-naflex` + `mispeech/dasheng-base` *(v1.0: `herb-240m-vl v1.0` + `whisper-base` + audio LoRA)* | **42.21** DI `o1`; **93.05%** Audio; **54.92%** Vis `@512`; **80.27%** Joint Image+Audio |
-| `ericlewis/herb-omni-fp8` | Private | `v2.0` (`bf9db387`) | 331.8M | `ericlewis/herb-omni` `v2.0` (W8A16 FP8) | **93.03%** Audio; `0.76 GiB` peak VRAM |
+| `ericlewis/herb-240m-vl` | Private | `v2.1` (`7a7707ff` · `main`) | 251.5M | `herb-150m v1.1.3` + `siglip2-base-patch16-naflex` + `VisionCrossAttnBridge` + Dense `SpatialBoxHead v2` *(archived `~/bucket/r1_vl_archive_20261130/`)* | **42.94** DI `o1`; Zero-Shortcut VL (4,270-row v2.1 panel) **53.61% @256** (`+17.90pp` vs blank) / **53.04% @512** (`+15.64pp`); Box **62.93%** RefCOCO / **91.22%** Synth (`1.3%` zero-shot ScreenSpot — NO-GO GUI) |
+| `ericlewis/herb-240m-vl-fp8` | Private | `v2.1` (`b1a5ab2b` · `main`) | 251.5M | `ericlewis/herb-240m-vl@7a7707ff` (`v2.1`, W8A16 FP8) | **53.37% @256** VL (`-0.24pp` vs BF16); `0.72 GiB` peak VRAM (incl. box@512) |
+| `ericlewis/herb-omni` | Private | `v2.1` (`c9a286e3` · `main`) | 343.4M | `herb-omni v2.0` (`0f61ec95`) + Dense `SpatialBoxHead v2` + Co-Adapt Soup *(archived `~/bucket/r3_omni_archive_20261130/`; live on L4 as `herb-omni-340m`)* | **42.29** DI `o1`; **92.21%** Audio; **39.32%** ADB-v0; **80.53%** True AV 3-way (`+27.73pp` img / `+27.46pp` aud); VL **55.85% @256** (`+18.12pp`) / **55.97% @512**; Box **65.07%** RefCOCO / **93.08%** Synth (`0.9%` zero-shot ScreenSpot) |
+| `ericlewis/herb-omni-fp8` | Private | `v2.1` (`560e03ad` · `main`) | 343.4M | `ericlewis/herb-omni@c9a286e3` (`v2.1`, W8A16 FP8) | **92.09%** Audio (`-0.12pp` vs BF16); `0.84 GiB` peak VRAM (incl. box@512) |
 | `Herb-380M` *(legacy scale ref)* | Private / local | `v11_1_380m_anchor_5050` | ~380M | `dmis-lab/UltraBERT-380M` (`ericlewis/tern-ultrabert-380m-decisions` `v10`: `43.22`) | **44.83** DI `o1` (scale ref & allowlisted binary/factual teacher for `W51b`) |
+
+> **Eval-Panel Versioning Note:** `v2.1` multimodal vision metrics (`53.61%` VL / `55.85%` Omni `@256`) are scored on the expanded **4,270-row** zero-shortcut vision panel (`verify_vl_v21_release.json` / `verify_omni_v21_release.json`, with blank-image delta controls) and are not directly apples-to-apples with the smaller `v2.0` (`48.71%`) or `v1.0` (`67.68%`) eval splits.
+
+## Archived & Active Research Lineages (Non-Production)
+
+| Branch / Run | Bucket / Local Archive | Direct Parent | Verified Metrics & Gate Status |
+| :--- | :--- | :--- | :--- |
+| UltraBERT Reranker Phase B (`pb_ub_rerank_lr3e5_s2`) | `~/bucket/ablation_20261129/phase_b_full_r5/pb_ub_rerank_lr3e5_s2` | `ericlewis/ultrabert-150m-reranker-lr3e-05` | DI 0.3 `40.09 o1` (`54.63 raw`) — Research base |
+| Ettin-150M Reranker Phase B (`pb_ettin150m_rerank_s2`) | `~/bucket/ablation_20261129/phase_b_full_r5/pb_ettin150m_rerank_s2` | Ettin-150M reranker | DI 0.3 `37.26 o1` (`52.63 raw`, 320 unsupported) — NO-GO |
+| UltraBERT Reranker Stage 3b (`ub_rerank_stage3b_r5` & DSBM) | `~/bucket/ablation_20261129/ub_rerank_stage3b_r5`, `ub_rerank_stage3b_dsbm_r5` | Phase B `pb_ub_rerank_lr3e5_s2` | Stage 3b: `41.42 o1 / 41.95 o4`; DSBM: `41.47 o1 / 41.64 o4` — NO-GO vs `herb-150m` |
+| Born-Again Reranker R3 (`step3_s3b_warm`) | `~/bucket/ablation_20261129/ub_rerank_born_again_r5/step3_s3b_warm` | Stage 3b R5 warm start | DI 0.3 `41.33 o1 / 41.63 o4` (`sgd=0.0`, `sb=0.0`, `router=15.94`) — **NO-GO** |
+| Born-Again Reranker R5 (`ub_rerank_born_again_r5`) | Active on Vast R5 (`63106434`) -> `~/bucket/ablation_20261129/ub_rerank_born_again_r5/` | Phase B / Stage 3b | Training in progress (pending DI 0.3 `full o1/o4` & QA grading) |
+| MiniMind-3o Decision Ablations | `runs/minimind_3o_decision_20261130/text/` | MiniMind-3o | `fixed1k` DI 0.3 `7.19–7.42` (`bidir_flat`, `causal_tree`, `frozen500`) — **NO-GO** (early research) |
 
 ## Primary Provenance Sources
 
@@ -187,4 +212,8 @@ flowchart TB
 - [MISSION.md](MISSION.md)
 - [cf_proxy/README.md](../deploy/cf_proxy/README.md)
 - [report.md](../runs/spark_nandi_minilm_ablation_20261129/report.md)
+- `~/bucket/ablation_20261129/herb150m_v114_campaign_r2/v114_campaign/stage4_v114_release_report.json`
+- `~/bucket/ablation_20261129/herb150m_v114_campaign_r2/qa_certification_v114/certification_report.json`
+- `~/bucket/r1_vl_archive_20261130/verify_vl_v21_release.json`
+- `~/bucket/r3_omni_archive_20261130/verify_omni_v21_release.json`
 - `ericlewis/herb-*` and `ericlewis/tern-*` Hugging Face Hub model cards and commit logs
