@@ -43,12 +43,13 @@ def _write_mock_bundle(dst: Path, enc_bias: float, head_bias: float) -> Path:
 
 
 def test_default_grid_weights_valid() -> None:
-    assert len(DEFAULT_3DONOR_GRID) == 6
+    assert len(DEFAULT_3DONOR_GRID) == 8
     for rec in DEFAULT_3DONOR_GRID:
         tot = rec.w_h1 + rec.w_h2a + rec.w_h2b
         assert 0.5 <= tot <= 0.95
         assert 0.0 <= rec.lo_alpha <= 0.5
         assert 0.5 <= rec.trim_density <= 1.0
+        assert 0.0 <= rec.w_r5_enc <= 0.25
 
 
 def test_resolve_donor_weights_partial_and_full(tmp_path: Path) -> None:
@@ -105,6 +106,37 @@ def test_3donor_ties_dsbm_layer_split_invariants(tmp_path: Path) -> None:
     # Head uses separate head_anchor_weight=0.50 -> donor sum rescaled from 0.80 -> 0.50 (factor 0.625)
     expected_head = 0.5 + 1.55 * (0.50 / 0.80)
     assert np.allclose(merged_head["proj.weight"], expected_head, atol=1e-4)
+
+
+def test_r5_asymmetric_encoder_blend_tolerates_stride1_head(tmp_path: Path) -> None:
+    """Verifies R5's stride-1 head ([3, 24]) never collides with v1.1.4's stride-2 head ([3, 12])."""
+    anchor = _write_mock_bundle(tmp_path / "anchor", enc_bias=0.0, head_bias=0.0)
+    h1 = _write_mock_bundle(tmp_path / "h1", enc_bias=0.0, head_bias=0.0)
+    r5 = _write_mock_bundle(tmp_path / "r5", enc_bias=10.0, head_bias=99.0)
+    # Overwrite R5's joint_head with mismatched stride-1 shape [3, 24]
+    r5_head_mismatched = {"scalar_mix.layer_logits": np.ones((3, 24), dtype=np.float32)}
+    _save_safetensors_np_pure(r5_head_mismatched, r5 / "joint_head.safetensors", {"scalar_mix.layer_logits": "F32"})
+
+    rec = MergeRecipe(
+        name="test_asymcb_r5_10",
+        w_h1=0.50,
+        w_h2a=0.0,
+        w_h2b=0.0,
+        split_layer=6,
+        w_r5_enc=0.10,
+    )
+    out_root = tmp_path / "merged_r5"
+    manifest = run_merge_grid(anchor, {"h1": h1, "h2a": None, "h2b": None, "r5": r5}, out_root, recipes=(rec,))
+    cand_dir = Path(manifest["candidates"][0]["out_dir"])
+
+    enc, _ = _load_safetensors_np_pure(cand_dir / "model.safetensors")
+    head, _ = _load_safetensors_np_pure(cand_dir / "joint_head.safetensors")
+
+    # 10% R5 encoder (+10.0 delta) => +1.0 shift on all encoder tensors; head untouched from anchor (0.5)!
+    assert np.allclose(enc["layers.10.attn.weight"], 3.0 + 1.0, atol=1e-4)
+    assert np.allclose(enc["layers.2.attn.weight"], 2.0 + 1.0, atol=1e-4)
+    assert np.allclose(head["proj.weight"], 0.5, atol=1e-5)
+    assert "scalar_mix.layer_logits" not in head
 
 
 def test_dry_run_writes_nothing(tmp_path: Path) -> None:

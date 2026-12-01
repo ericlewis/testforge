@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
-"""3-Donor Layer-Split TIES-DSBM Merge Driver for Herb-150M v1.1.5.
+"""3+1 Donor Layer-Split TIES-DSBM Merge Driver for Herb-150M v1.1.5.
 
-Fuses up to three orthogonal v1.1.5 specialist donors into the published v1.1.4 anchor
-(`ericlewis/herb-150m@6bff1d3c`):
+Fuses up to three same-head v1.1.5 specialist donors + an optional 4th cross-basin
+encoder-only donor (Vast R5 Born-Again Reranker) into published v1.1.4 (`6bff1d3c`):
   - H1  (`--h1`):  Entity-Binding + Anti-'other' Sink donor (`buttercup` Pilot 1)
   - H2a (`--h2a`): Knowledge / Code (`v38_pyexec`) + Causal (`v41`/`v45`) donor (`bubbles`)
   - H2b (`--h2b`): Broad STEM / Coref / NLI / Arts (`v26`/`v42`/`v43`) donor (`banana`)
-
-Uses pure-NumPy FP64 task-vector TIES sign-consensus trimming + DSBM lower-layer protection
-(`testforge.training.lwf_lab.ties_dsbm_merge`), optionally refits `LogCardinalityTemperatureCalibrator`
-on `v11_val_balanced.parquet`, and emits `merge_manifest.json` ready for `@vp-evals`'s
-`scripts/grade_v115_candidate.py`.
+  - R5  (`--r5`):  Optional Cross-Basin Knowledge donor (`ub_rerank_born_again_r5`, `know=19.2%`).
+                   Verified `218/218` exact encoder match with `v1.1.4`, but stride-1 head (`[3, 24]`)
+                   vs `v1.1.4` stride-2 head (`[3, 12]`), so `--r5` is merged **asymmetrically into
+                   `model.safetensors` ONLY** (AsymCB mechanism from `z37af`) while `joint_head`
+                   stays strictly on stride-2 `v1.1.4 + H1 + H2a + H2b`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import numpy as np
+
+from testforge.training.dsbm_tournament import _load_safetensors_np_pure, _save_safetensors_np_pure
 from testforge.training.lwf_lab import fit_bundle_calibrator_on_val, ties_dsbm_merge
+from testforge.training.task_vector_merge import merge_tensor_dicts_fp64
 
 
 @dataclass(frozen=True)
@@ -38,6 +43,7 @@ class MergeRecipe:
     trim_density: float = 0.80
     sign_consensus: bool = True
     head_anchor_weight: float = 0.30
+    w_r5_enc: float = 0.0
     rationale: str = ""
 
 
@@ -103,7 +109,68 @@ DEFAULT_3DONOR_GRID: tuple[MergeRecipe, ...] = (
         head_anchor_weight=0.25,
         rationale="Soft lower-layer blend (lo_alpha=0.15 on L0..5) + TIES on L6..23.",
     ),
+    MergeRecipe(
+        name="v115_asymcb_r5_08_s6",
+        w_h1=0.35,
+        w_h2a=0.22,
+        w_h2b=0.23,
+        split_layer=6,
+        trim_density=0.80,
+        head_anchor_weight=0.25,
+        w_r5_enc=0.08,
+        rationale="AsymCB Cross-Basin 8% R5 encoder injection (model.safetensors only; stride-2 head untouched).",
+    ),
+    MergeRecipe(
+        name="v115_asymcb_r5_12_s6",
+        w_h1=0.35,
+        w_h2a=0.22,
+        w_h2b=0.23,
+        split_layer=6,
+        trim_density=0.80,
+        head_anchor_weight=0.25,
+        w_r5_enc=0.12,
+        rationale="AsymCB Cross-Basin 12% R5 encoder injection (z37af ratio; model.safetensors only).",
+    ),
 )
+
+
+def apply_asymmetric_encoder_blend(
+    base_dir: Path,
+    r5_donor_dir: Path,
+    alpha_enc: float,
+) -> dict[str, Any]:
+    """Blends `alpha_enc` of a cross-basin donor's `model.safetensors` ONLY (leaving `joint_head` untouched).
+
+    Validates exact `key` & `shape` parity on `model.safetensors` before FP64 linear interpolation.
+    """
+    a = float(alpha_enc)
+    if a <= 0.0:
+        return {"applied": False, "alpha_enc": 0.0}
+    if a >= 1.0:
+        raise ValueError(f"alpha_enc must lie in (0, 1), got {a}")
+
+    base_enc, base_dtypes = _load_safetensors_np_pure(base_dir / "model.safetensors")
+    r5_enc, _ = _load_safetensors_np_pure(r5_donor_dir / "model.safetensors")
+
+    if set(base_enc.keys()) != set(r5_enc.keys()):
+        raise ValueError("Encoder safetensors key mismatch between base and R5 donor.")
+    for k, arr in base_enc.items():
+        if arr.shape != r5_enc[k].shape:
+            raise ValueError(f"Encoder shape mismatch on {k}: {arr.shape} vs {r5_enc[k].shape}")
+
+    merged_enc, stats = merge_tensor_dicts_fp64(
+        base_enc,
+        [r5_enc],
+        [a],
+        trim_density=1.0,
+        sign_consensus=False,
+    )
+    out_enc = {
+        k: (np.asarray(merged_enc[k], dtype=base_enc[k].dtype) if np.issubdtype(base_enc[k].dtype, np.floating) else base_enc[k].copy())
+        for k in base_enc
+    }
+    _save_safetensors_np_pure(out_enc, base_dir / "model.safetensors", base_dtypes)
+    return {"applied": True, "alpha_enc": a, "n_enc_tensors": len(out_enc), "stats": stats}
 
 
 def resolve_donor_weights(
@@ -151,6 +218,9 @@ def run_merge_grid(
         out_root.mkdir(parents=True, exist_ok=True)
 
     for rec in recipes:
+        r5_path = donor_paths.get("r5")
+        if rec.w_r5_enc > 0.0 and r5_path is None:
+            continue
         donors = resolve_donor_weights(rec, donor_paths)
         cand_dir = out_root / rec.name
         item: dict[str, Any] = {
@@ -158,6 +228,7 @@ def run_merge_grid(
             "out_dir": str(cand_dir),
             "recipe": asdict(rec),
             "resolved_donors": [{"path": str(p), "weight": w} for p, w in donors],
+            "r5_asym_enc": ({"path": str(r5_path), "alpha_enc": rec.w_r5_enc} if (rec.w_r5_enc > 0.0 and r5_path is not None) else None),
             "anchor_weight_upper": round(1.0 - sum(w for _, w in donors), 6),
             "dry_run": bool(dry_run),
         }
@@ -173,6 +244,8 @@ def run_merge_grid(
                 head_anchor_weight=rec.head_anchor_weight,
                 out_dir=cand_dir,
             )
+            if rec.w_r5_enc > 0.0 and r5_path is not None:
+                item["r5_asym_enc_result"] = apply_asymmetric_encoder_blend(cand_dir, Path(r5_path), rec.w_r5_enc)
             item["merge_elapsed_s"] = round(time.perf_counter() - t_m, 2)
             if calibrate_val_pq is not None:
                 cal = fit_bundle_calibrator_on_val(cand_dir, calibrate_val_pq, device_spec=device_spec)
@@ -202,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--h1", type=Path, default=None, help="H1 entity_other_v1 donor dir")
     ap.add_argument("--h2a", type=Path, default=None, help="H2a Code/Causal/Math donor dir (bubbles)")
     ap.add_argument("--h2b", type=Path, default=None, help="H2b Broad STEM/Coref/NLI donor dir (banana)")
+    ap.add_argument("--r5", type=Path, default=None, help="Optional R5 Born-Again Cross-Basin encoder-only donor dir")
     ap.add_argument("--out-root", type=Path, required=True)
     ap.add_argument("--only", type=str, default="", help="Comma-separated subset of recipe names")
     ap.add_argument("--calibrate-val", type=Path, default=None, help="Optional v11_val_balanced.parquet for cal refit")
@@ -209,7 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
-    donor_paths: dict[str, Path | None] = {"h1": args.h1, "h2a": args.h2a, "h2b": args.h2b}
+    donor_paths: dict[str, Path | None] = {"h1": args.h1, "h2a": args.h2a, "h2b": args.h2b, "r5": args.r5}
     recipes = DEFAULT_3DONOR_GRID
     if args.only.strip():
         want = {x.strip() for x in args.only.split(",") if x.strip()}
