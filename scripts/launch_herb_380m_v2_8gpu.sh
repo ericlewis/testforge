@@ -95,11 +95,10 @@ for item in cfg.get("shards", cfg.get("selected_shards", [])):
     subprocess.run([hf_bin, "buckets", "cp", f"{bucket_uri}/{rel}", str(dst)], check=True)
 print(f"[h380-v2] Staged {len(seen)} v2 shards into {data_dir}")
 PYEOF
-    if [ -f "$REPO_DIR/scripts/build_cluster_h_clean_slate_pack.py" ]; then
-      "$PY_BIN" "$REPO_DIR/scripts/build_cluster_h_clean_slate_pack.py" \
+    if [ -f "$REPO_DIR/scripts/build_herb_380m_v2_pack.py" ]; then
+      "$PY_BIN" "$REPO_DIR/scripts/build_herb_380m_v2_pack.py" \
         --bucket-root "$DATA_DIR" \
         --firewall "$FIREWALL_JSON" \
-        --total-rows "${HERB_380M_V2_TOTAL_ROWS:-450000}" \
         --out-dir "$PACK_DIR"
     fi
   fi
