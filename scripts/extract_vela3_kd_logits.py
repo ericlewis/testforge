@@ -14,6 +14,9 @@ import numpy as np
 LEAK_RE = re.compile(r"(dev|val|test|hold|sealed|eval)", re.I)
 _TOK = re.compile(r"[^a-z0-9]+")
 _LEAK_TOKENS = {"dev", "val", "test", "hold", "sealed", "eval", "valid", "validation", "holdout"}
+# Empirical #227 bubbles head-to-head guardrail: vela3-fast scores 39%/37%/60%/57% on these
+# (far below v1.1.4 & H2a), whereas it beats v1.1.4 on v45_real (+8pp) & repair_triage (92.5%).
+VELA3_WEAK_SLICE_PATTERNS = ("v38_pyexec", "v39_arts_math", "v41_causal", "v41_cladder", "invoice_matching")
 MODES = ("vela_only", "ensemble_50_50", "gold_gated_ensemble")
 
 
@@ -159,6 +162,22 @@ def write_parquet(recs, path):
     pq.write_table(pa.Table.from_pylist(recs), path)
 
 
+def assert_no_weak_vela3_slices(path=None, rows=None, allow_weak_slices=False):
+    """Block distilling vela3-fast onto slices where it trails Herb-150M v1.1.4 (#227 bubbles audit)."""
+    if allow_weak_slices:
+        return
+    if path is not None:
+        low = Path(path).name.lower()
+        for pat in VELA3_WEAK_SLICE_PATTERNS:
+            if pat in low:
+                raise ValueError(f"vela3 weak-slice guard (#227): {path} matches {pat!r} (pass --allow-weak-slices to override)")
+    for r in rows or []:
+        s = str(r.get("source_slice", "") or r.get("workflow", "") or "").lower()
+        for pat in VELA3_WEAK_SLICE_PATTERNS:
+            if pat in s:
+                raise ValueError(f"vela3 weak-slice guard (#227): row slice {s!r} matches {pat!r}")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--inputs", nargs="+", required=True)
@@ -169,13 +188,16 @@ def main(argv=None):
     ap.add_argument("--mode", choices=MODES, default="gold_gated_ensemble")
     ap.add_argument("--min-gold-prob", type=float, default=0.5)
     ap.add_argument("--allow-eval-probe", action="store_true")
+    ap.add_argument("--allow-weak-slices", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     rows = []
     for f in a.inputs:
         assert_no_eval_split_leakage(path=f, allow_eval_probe=a.allow_eval_probe)
+        assert_no_weak_vela3_slices(path=f, allow_weak_slices=a.allow_weak_slices)
         rs = read_rows(f)
         assert_no_eval_split_leakage(rows=rs, allow_eval_probe=a.allow_eval_probe)
+        assert_no_weak_vela3_slices(rows=rs, allow_weak_slices=a.allow_weak_slices)
         rows += rs
     teacher = MockTeacher() if a.dry_run else Vela3Teacher(a.model_path, a.dtype)
     recs = extract(rows, teacher, a.t_vela, a.mode, a.min_gold_prob)

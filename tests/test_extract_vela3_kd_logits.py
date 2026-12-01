@@ -69,3 +69,15 @@ def test_dry_run_rejects_leak(tmp_path):
     p = tmp_path / "data" / "dev.jsonl"; p.write_text("{}")
     with pytest.raises(ValueError):
         E.main(["--inputs", str(p), "--output", str(tmp_path / "o.parquet"), "--dry-run"])
+
+
+def test_weak_vela3_slice_guard():
+    for bad in ("v38_pyexec_karpo_kd.parquet", "v39_arts_math_karpo_kd.parquet", "v41_causal_karpo_kd.parquet"):
+        with pytest.raises(ValueError):
+            E.assert_no_weak_vela3_slices(path=f"stage3_ready/{bad}")
+    with pytest.raises(ValueError):
+        E.assert_no_weak_vela3_slices(rows=[{"workflow": "invoice_matching"}])
+    # Allowed strong slices
+    E.assert_no_weak_vela3_slices(path="stage3_ready/v45_real_causal_math_karpo_kd.parquet", rows=[{"workflow": "repair_triage"}])
+    # Explicit override works
+    E.assert_no_weak_vela3_slices(path="stage3_ready/v38_pyexec_karpo_kd.parquet", allow_weak_slices=True)
