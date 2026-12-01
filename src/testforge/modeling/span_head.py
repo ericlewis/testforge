@@ -73,11 +73,12 @@ class TaskLoRALinear(nn.Module):
         self.adapter_names = tuple(adapter_names)
         self.lora_A = nn.ParameterDict()
         self.lora_B = nn.ParameterDict()
+        dev = base_linear.weight.device
         for name in self.adapter_names:
-            a = torch.empty(self.rank, self.in_features)
+            a = torch.empty(self.rank, self.in_features, device=dev)
             nn.init.kaiming_uniform_(a, a=math.sqrt(5))
             self.lora_A[name] = nn.Parameter(a)
-            self.lora_B[name] = nn.Parameter(torch.zeros(self.out_features, self.rank))
+            self.lora_B[name] = nn.Parameter(torch.zeros(self.out_features, self.rank, device=dev))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         name = _ACTIVE_TASK_LORA.get()

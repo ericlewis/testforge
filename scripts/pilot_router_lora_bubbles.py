@@ -326,7 +326,7 @@ def _eval_hold_splits(
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Spark Pilot: Gated router_lora.safetensors on Herb-150M v1.1.4")
     ap.add_argument("--model-ref", type=str, default="ericlewis/herb-150m", help="HF repo or local path to Herb-150M v1.1.4")
-    ap.add_argument("--revision", type=str, default="6bff1d3c61164c958b8fb79771b16278b862b41")
+    ap.add_argument("--revision", type=str, default="6bff1d3c61164c958b8fb79771b16278b7862b41")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory (e.g. ~/bucket/research/router_lora_v1)")
     ap.add_argument("--suite-repo", type=str, default="vllm-sr/router-signal-suite")
     ap.add_argument("--rank", type=int, default=32)
