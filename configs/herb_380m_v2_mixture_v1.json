@@ -1,0 +1,418 @@
+{
+  "schema_version": "herb_380m_v2_mixture_v1",
+  "generated_at_utc": "2026-12-01T16:15:00Z",
+  "owner": "vp-research",
+  "seed": 20261221,
+  "target_total_rows": 450000,
+  "description": "Herb-380M v2 Two-Tier Hierarchical (0.72 Broad Core / 0.28 Specialist & #343 Protected Replay) mixture integrating commercial_clean_broad_qa_v1 (89,817 certified rows, 0 firewall + 0 6-gram collisions) and raising noul supervision from 8.1% -> 20-25% with canonical true=0/false=1 polarity & active noul/score soft KD.",
+  "two_tier_summary": {
+    "tier1_broad_core_rows": 324000,
+    "tier2_specialist_replay_rows": 126000,
+    "tier_fractions": {
+      "tier1_broad_core": 0.72,
+      "tier2_specialist_replay": 0.28
+    }
+  },
+  "task_type_targets": {
+    "noul_min_frac": 0.20,
+    "noul_target_frac": 0.22,
+    "noul_max_frac": 0.25,
+    "noul_true_false_balance_tol": 0.02,
+    "noul_canonical_index": {
+      "true": 0,
+      "false": 1
+    },
+    "score_min_frac": 0.05,
+    "score_target_frac": 0.06,
+    "choice_max_frac": 0.75,
+    "choice_target_frac": 0.72
+  },
+  "protected_replay_summary": {
+    "rows": {
+      "state_machine_16k": 31500,
+      "high_k_intent": 27000,
+      "tool_calling": 22500,
+      "calibration_hallucination": 27000
+    },
+    "fractions": {
+      "state_machine_16k": 0.07,
+      "high_k_intent": 0.06,
+      "tool_calling": 0.05,
+      "calibration_hallucination": 0.06
+    },
+    "floors": {
+      "state_machine_16k": 0.06,
+      "high_k_intent": 0.05,
+      "tool_calling": 0.04,
+      "calibration_hallucination": 0.03
+    },
+    "all_floors_met": true
+  },
+  "eval_firewall_policy": {
+    "firewall_rel_path": "eval_harness/eval_firewall_v1.json",
+    "max_violations": 0,
+    "require_six_gram_decontamination": true,
+    "max_six_gram_collisions": 0,
+    "blocked_shards": [
+      "data_packs/vela3_gold_gated_32k_cluster_e.parquet",
+      "stage2/",
+      "stage3_pending/",
+      "stage3_unscored/",
+      "eval_only"
+    ]
+  },
+  "buckets": [
+    {
+      "name": "broad_commercial_clean_qa_v1",
+      "tier": "tier1_broad_core",
+      "weight": 0.18,
+      "target_rows": 81000,
+      "protected_replay_bucket": null,
+      "license_tier": "commercial_clean",
+      "notes": "Certified MIT/Apache-2.0/CC-BY-4.0 pack (89,817 rows, 0 firewall + 0 6-gram collisions): MMLU 40k, PubMedQA 15k, CommonsenseQA 9.4k, GSM8K 7.2k, HelpSteer2 6.9k, Capybara 4.7k, router-signal-suite 6.7k incl. RAGTruth/When2Call.",
+      "shards": [
+        {
+          "id": "commercial_clean_broad_qa_v1",
+          "rel_path": "data_packs/commercial_clean_broad_qa_v1/commercial_clean_broad_qa_v1.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Apache-2.0+MIT+CC-BY-4.0",
+          "license_tier": "commercial_clean",
+          "available_rows": 89817,
+          "target_rows": 81000,
+          "sha256": "80d1feacba68e1936feb53d5a42dec2c89fe775dd8ac6e5ce1718e1203d97fc1"
+        }
+      ]
+    },
+    {
+      "name": "broad_v19_stage1",
+      "tier": "tier1_broad_core",
+      "weight": 0.20,
+      "target_rows": 90000,
+      "protected_replay_bucket": null,
+      "license_tier": "research_kd",
+      "notes": "Broad Karpo soft-KD foundation across choice + noul + score; upsample balanced noul rows toward 22% global target.",
+      "shards": [
+        {
+          "id": "p1_stage1_v19_820k",
+          "rel_path": "stage1/v19_stage1_820k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 820207,
+          "target_rows": 90000
+        }
+      ]
+    },
+    {
+      "name": "broad_v20_stage2",
+      "tier": "tier1_broad_core",
+      "weight": 0.11,
+      "target_rows": 49500,
+      "protected_replay_bucket": null,
+      "license_tier": "research_kd",
+      "notes": "Stage-2 broad multi-domain KD with rich noul & ordinal score soft teacher targets.",
+      "shards": [
+        {
+          "id": "p1_stage2_v20_260k",
+          "rel_path": "stage2_ready/v20_stage2_260k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 260000,
+          "target_rows": 49500
+        }
+      ]
+    },
+    {
+      "name": "broad_v11_1_kd",
+      "tier": "tier1_broad_core",
+      "weight": 0.05,
+      "target_rows": 22500,
+      "protected_replay_bucket": null,
+      "license_tier": "research_kd",
+      "notes": "v1.1.x production distribution replay anchoring v11_val and broad multi-type calibration.",
+      "shards": [
+        {
+          "id": "p1_stage3_v11_1_stage1_kd",
+          "rel_path": "stage3_ready/v11_1_stage1_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 863732,
+          "target_rows": 18000
+        },
+        {
+          "id": "p1_stage3_v11_1_stage2_kd",
+          "rel_path": "stage3_ready/v11_1_stage2_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 105000,
+          "target_rows": 4500
+        }
+      ]
+    },
+    {
+      "name": "broad_stage3_alltypes_headroom",
+      "tier": "tier1_broad_core",
+      "weight": 0.18,
+      "target_rows": 81000,
+      "protected_replay_bucket": null,
+      "license_tier": "research_kd",
+      "notes": "Knowledge, arts, code execution, causal/clinical/sarcasm, and alltypes allow380 Karpo-KD headroom shards with noul & score teacher_probs active.",
+      "shards": [
+        {
+          "id": "p1_stage3_v26_knowledge_arts_120k_karpo_kd",
+          "rel_path": "stage3_ready/v26_knowledge_arts_120k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 120000,
+          "target_rows": 6500
+        },
+        {
+          "id": "p1_stage3_v37_arts_knowledge_prog_80k",
+          "rel_path": "stage3_ready/v37_arts_knowledge_prog_80k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 80000,
+          "target_rows": 4500
+        },
+        {
+          "id": "p1_stage3_v38_pyexec_32k_karpo_kd",
+          "rel_path": "stage3_ready/v38_pyexec_32k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 32000,
+          "target_rows": 4500
+        },
+        {
+          "id": "p1_stage3_v39_arts_math_60k_karpo_kd",
+          "rel_path": "stage3_ready/v39_arts_math_60k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 60000,
+          "target_rows": 4500
+        },
+        {
+          "id": "p1_stage3_v41_causal_clinical_sarcasm_musr_60k_karpo_kd",
+          "rel_path": "stage3_ready/v41_causal_clinical_sarcasm_musr_60k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 60000,
+          "target_rows": 6000
+        },
+        {
+          "id": "p1_stage3_v47c_born_again_4x2ord_120k",
+          "rel_path": "stage3_ready/v47c_born_again_4x2ord_120k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 120000,
+          "target_rows": 6000
+        },
+        {
+          "id": "p1_stage3_v52_alltypes_allow380_320k",
+          "rel_path": "stage3_ready/v52_alltypes_allow380_320k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 320000,
+          "target_rows": 10000
+        },
+        {
+          "id": "p1_stage3_v53_gen2_alltypes_allow380_440k",
+          "rel_path": "stage3_ready/v53_gen2_alltypes_allow380_440k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 440000,
+          "target_rows": 12500
+        },
+        {
+          "id": "p1_stage3_v54_gen3_v46_alltypes_allow380_460k",
+          "rel_path": "stage3_ready/v54_gen3_v46_alltypes_allow380_460k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 460000,
+          "target_rows": 13000
+        },
+        {
+          "id": "p1_stage3_v55_gen4_v47_alltypes_allow380_500k",
+          "rel_path": "stage3_ready/v55_gen4_v47_alltypes_allow380_500k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 500000,
+          "target_rows": 13500
+        }
+      ]
+    },
+    {
+      "name": "protected_state_machine_16k",
+      "tier": "tier2_specialist_replay",
+      "weight": 0.07,
+      "target_rows": 31500,
+      "protected_replay_bucket": "state_machine_16k",
+      "license_tier": "research_kd",
+      "shards": [
+        {
+          "id": "p1_stage3_v34_statemachine_policy_48k",
+          "rel_path": "stage3_ready/v34_statemachine_policy_48k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 48000,
+          "target_rows": 5500
+        },
+        {
+          "id": "p1_stage3_v35_statemachine_policy_96k",
+          "rel_path": "stage3_ready/v35_statemachine_policy_96k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 96000,
+          "target_rows": 10500
+        },
+        {
+          "id": "p1_stage3_v36_universal_statemachine_96k",
+          "rel_path": "stage3_ready/v36_universal_statemachine_96k.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 96000,
+          "target_rows": 10500
+        },
+        {
+          "id": "p1_stage3_v21_longctx_16k_32k_karpo_kd",
+          "rel_path": "stage3_ready/v21_longctx_16k_32k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 16000,
+          "target_rows": 2500
+        },
+        {
+          "id": "p1_stage3_v21_stage3_longctx_mix",
+          "rel_path": "stage3_ready/v21_stage3_longctx_mix.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 107689,
+          "target_rows": 2500
+        }
+      ]
+    },
+    {
+      "name": "protected_high_k_intent",
+      "tier": "tier2_specialist_replay",
+      "weight": 0.06,
+      "target_rows": 27000,
+      "protected_replay_bucket": "high_k_intent",
+      "license_tier": "research_kd",
+      "shards": [
+        {
+          "id": "p1_stage3_v51_tr_o4_part1",
+          "rel_path": "stage3_ready/v51_tr_o4_part1.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 220000,
+          "target_rows": 13500
+        },
+        {
+          "id": "p1_stage3_v51_tr_o4_part2",
+          "rel_path": "stage3_ready/v51_tr_o4_part2.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 220000,
+          "target_rows": 13500
+        }
+      ]
+    },
+    {
+      "name": "protected_tool_calling",
+      "tier": "tier2_specialist_replay",
+      "weight": 0.05,
+      "target_rows": 22500,
+      "protected_replay_bucket": "tool_calling",
+      "license_tier": "research_kd",
+      "shards": [
+        {
+          "id": "p1_stage3_v21_tsj_clean_204_karpo_kd",
+          "rel_path": "stage3_ready/v21_tsj_clean_204_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 203525,
+          "target_rows": 16000
+        },
+        {
+          "id": "p1_stage3_v42_tools_retrieval_arts_60k_karpo_kd",
+          "rel_path": "stage3_ready/v42_tools_retrieval_arts_60k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 60000,
+          "target_rows": 6500
+        }
+      ]
+    },
+    {
+      "name": "protected_calibration_hallucination_noul",
+      "tier": "tier2_specialist_replay",
+      "weight": 0.06,
+      "target_rows": 27000,
+      "protected_replay_bucket": "calibration_hallucination",
+      "license_tier": "research_kd",
+      "notes": "Raised from 0.045 -> 0.060 to directly close RAGTruth, NLI4CT, and v11_val noul/calibration gaps.",
+      "shards": [
+        {
+          "id": "p1_stage3_v43_real_esci_anli_hella_wino_arts_60k_karpo_kd",
+          "rel_path": "stage3_ready/v43_real_esci_anli_hella_wino_arts_60k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 60000,
+          "target_rows": 13500
+        },
+        {
+          "id": "p1_stage3_v45_real_causal_halluc_math_irony_pref_60k_karpo_kd",
+          "rel_path": "stage3_ready/v45_real_causal_halluc_math_irony_pref_60k_karpo_kd.parquet",
+          "schema_adapter": "stage_decision_v1",
+          "license": "Karpo-31B-KD",
+          "license_tier": "research_kd",
+          "available_rows": 60000,
+          "target_rows": 13500
+        }
+      ]
+    },
+    {
+      "name": "specialist_negation_entity_noul",
+      "tier": "tier2_specialist_replay",
+      "weight": 0.04,
+      "target_rows": 18000,
+      "protected_replay_bucket": null,
+      "license_tier": "commercial_clean",
+      "procedural_negation_rows": 13620,
+      "notes": "Entity-binding other-sink guard (entity_other_v1 4,380 rows) + 13,620 balanced procedural negation_noul_v1 true/false rows.",
+      "shards": [
+        {
+          "id": "p1_entity_other_v1_train",
+          "rel_path": "data_packs/entity_other_v1/train.jsonl",
+          "schema_adapter": "entity_other_v1",
+          "license": "synthetic-internal",
+          "license_tier": "commercial_clean",
+          "available_rows": 4380,
+          "target_rows": 4380
+        }
+      ]
+    }
+  ]
+}
