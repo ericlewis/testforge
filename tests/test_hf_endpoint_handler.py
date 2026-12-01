@@ -1360,6 +1360,28 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
                     )
                     self.assertEqual(r_z_bad.status_code, 400)
 
+                # 5. Cross-reference box (`state: "<shelf_liquids>"`, `instructions: "Where is <water_molecule>?"`)
+                #    preserves state scene (`png_a`) as target canvas AND accepts drop-in `jev-latest` alias.
+                m.calls.clear()
+                r_xref = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "true"},
+                    json={
+                        "model": "jev-latest",
+                        "state": "<shelf_liquids>",
+                        "assets": {
+                            "shelf_liquids": {"type": "image", "format": "png", "data_base64": b64_a},
+                            "water_molecule": {"type": "image", "format": "png", "data_base64": b64_b},
+                        },
+                        "questions": {
+                            "locate": {"type": "box", "instructions": "Where is <water_molecule>?"},
+                        },
+                    },
+                )
+                self.assertEqual(r_xref.status_code, 200, r_xref.text)
+                self.assertEqual(m.calls[-1][0], "box")
+                self.assertEqual(m.calls[-1][2]["images"], [png_a])
+
 
 if __name__ == "__main__":
     unittest.main()
