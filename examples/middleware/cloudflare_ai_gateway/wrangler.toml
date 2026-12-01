@@ -1,0 +1,13 @@
+name = "herb-cf-ai-gateway-guard"
+main = "worker.ts"
+compatibility_date = "2025-11-01"
+
+[vars]
+HERB_BASE_URL = "https://herb.ericlewis.ai"
+REDACT_PII = "true"
+JAILBREAK_THRESHOLD = "0.5"
+HAZARD_THRESHOLD = "0.7"
+# Set secrets via `wrangler secret put`:
+#   wrangler secret put CF_ACCOUNT_ID
+#   wrangler secret put CF_GATEWAY_ID
+#   wrangler secret put HERB_API_KEY

@@ -2,18 +2,35 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{embedding, linear_no_bias, ops, rotary_emb, Embedding, Module, VarBuilder};
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
-use crate::config::UltrabertConfig;
+use crate::config::{AccelConfig, UltrabertConfig};
 use crate::model::nn_ops::key_pad_to_additive_mask;
+use crate::model::quant::cuda_graph::{
+    disable_single_stream_event_tracking, is_capture_safe_device, CudaGraphBucketCache,
+    GraphBucketKey,
+};
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+use crate::model::quant::cuda_graph::{select_strict_seq_bucket, DEFAULT_SEQ_BUCKETS};
+#[cfg(feature = "cuda")]
+use crate::model::quant::fp8_gemm::{
+    cast_bf16_to_fp8_with_scale_buf_into, copy_bf16_into_view, qkv_scale_split_bf16,
+    quantize_bf16_to_fp8_dynamic_masked_into, residual_scale_add_bf16, rmsnorm_amax_bf16_into,
+    swiglu_scale_amax_bf16, CuBlasLtFp8Context, Fp8DynamicScaleBuf, NativeFp8Linear,
+};
 use crate::model::span_head::{SpanAdapterWeights, TaskLoRALinear};
 use crate::render::SequencePass;
+use std::sync::Arc;
 
 /// Packed `[total_qo_tokens, hidden_size]` FP32 taps across all items in a micro-batch.
 /// Allows `LayerScalarMix` and `AttentiveSpanPool` to run in O(n_taps) batched CUDA kernels
 /// instead of O(batch_size * (n_taps + num_options)) serial launches.
 pub struct PackedTappedSpans {
     pub layer_taps: Vec<Tensor>,
+    /// Optional zero-copy `[n_taps, seq_bucket, hidden_size]` BF16 tensor produced by the
+    /// B=1 CUDA Graph fast path so `LayerScalarMix` can fuse window slicing, per-tap RMSNorm,
+    /// weighted sum, and BF16->F32 cast into a single CUDA kernel.
+    pub stacked_bf16_taps: Option<Tensor>,
     /// Per-item `(packed_token_offset, qo_window_start, qo_window_len)`.
     pub item_windows: Vec<(usize, usize, usize)>,
     pub total_qo_tokens: usize,
@@ -22,6 +39,18 @@ pub struct PackedTappedSpans {
 const DENSE_WINDOW_SEQ_LIMIT: usize = 512;
 
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda() && x.dtype() == DType::BF16 && x.rank() == 2 {
+        if let Ok((rows, hidden)) = x.dims2() {
+            if hidden % 8 == 0 && x.is_contiguous() {
+                if let Ok(out) = Tensor::zeros((rows, hidden), DType::BF16, x.device()) {
+                    if rmsnorm_amax_bf16_into(x, weight, &out, None, eps, None).is_ok() {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
     ops::rms_norm(x, weight, eps)
 }
 
@@ -52,6 +81,71 @@ impl RopeCache {
     }
 }
 
+#[cfg(feature = "cuda")]
+struct LayerFp8Weights {
+    qkv_proj: NativeFp8Linear,
+    /// `None` on wide-head backbones (`head_dim >= 128`, e.g. `herb-380m`) where keeping
+    /// unnormalized FA2 `o_proj` (~8% of layer weights) in BF16 cuts probability drift 2x.
+    o_proj: Option<NativeFp8Linear>,
+    gate_up_proj: NativeFp8Linear,
+    down_proj: NativeFp8Linear,
+}
+
+#[cfg(feature = "cuda")]
+struct Fp8LayerScratch {
+    buf_norm: Tensor,
+    buf_h_fp8: Tensor,
+    buf_i_fp8: Tensor,
+    scale_buf: Fp8DynamicScaleBuf,
+    buf_qkv: Tensor,
+    buf_q: Tensor,
+    buf_k: Tensor,
+    buf_v: Tensor,
+    buf_o: Tensor,
+    buf_gate_up: Tensor,
+    buf_act: Tensor,
+    buf_dn: Tensor,
+    buf_h_mid: Tensor,
+    buf_h_ping: Tensor,
+    buf_h_pong: Tensor,
+}
+
+// SAFETY: Access to Fp8LayerScratch is serialized on the single GPU worker stream.
+#[cfg(feature = "cuda")]
+unsafe impl Send for Fp8LayerScratch {}
+#[cfg(feature = "cuda")]
+unsafe impl Sync for Fp8LayerScratch {}
+
+#[cfg(feature = "cuda")]
+impl Fp8LayerScratch {
+    fn new(
+        total_tokens: usize,
+        hidden_size: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        inter_size: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        Ok(Self {
+            buf_norm: Tensor::zeros((total_tokens, hidden_size), DType::BF16, device)?,
+            buf_h_fp8: Tensor::zeros((total_tokens, hidden_size), DType::U8, device)?,
+            buf_i_fp8: Tensor::zeros((total_tokens, inter_size), DType::U8, device)?,
+            scale_buf: Fp8DynamicScaleBuf::new(device)?,
+            buf_qkv: Tensor::zeros((total_tokens, q_dim + 2 * kv_dim), DType::BF16, device)?,
+            buf_q: Tensor::zeros((total_tokens, q_dim), DType::BF16, device)?,
+            buf_k: Tensor::zeros((total_tokens, kv_dim), DType::BF16, device)?,
+            buf_v: Tensor::zeros((total_tokens, kv_dim), DType::BF16, device)?,
+            buf_o: Tensor::zeros((total_tokens, hidden_size), DType::BF16, device)?,
+            buf_gate_up: Tensor::zeros((total_tokens, 2 * inter_size), DType::BF16, device)?,
+            buf_act: Tensor::zeros((total_tokens, inter_size), DType::BF16, device)?,
+            buf_dn: Tensor::zeros((total_tokens, hidden_size), DType::BF16, device)?,
+            buf_h_mid: Tensor::zeros((total_tokens, hidden_size), DType::BF16, device)?,
+            buf_h_ping: Tensor::zeros((total_tokens, hidden_size), DType::BF16, device)?,
+            buf_h_pong: Tensor::zeros((total_tokens, hidden_size), DType::BF16, device)?,
+        })
+    }
+}
+
 struct UltrabertLayer {
     input_layernorm: Tensor,
     post_attention_layernorm: Tensor,
@@ -62,9 +156,13 @@ struct UltrabertLayer {
     gate_proj: TaskLoRALinear,
     up_proj: TaskLoRALinear,
     down_proj: TaskLoRALinear,
+    #[cfg(feature = "cuda")]
+    fp8_weights: Option<LayerFp8Weights>,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    #[allow(dead_code)]
+    intermediate_size: usize,
     rms_norm_eps: f32,
     local_window: Option<usize>,
     rope_key: u64,
@@ -130,13 +228,44 @@ impl UltrabertLayer {
             gate_proj,
             up_proj,
             down_proj,
+            #[cfg(feature = "cuda")]
+            fp8_weights: None,
             num_heads,
             num_kv_heads,
             head_dim,
+            intermediate_size: cfg.intermediate_size,
             rms_norm_eps: cfg.rms_norm_eps as f32,
             local_window: cfg.window_for_layer(layer_idx),
             rope_key: rope_theta.to_bits(),
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn init_fp8_weights(&mut self) -> Result<()> {
+        let qkv_w = Tensor::cat(
+            &[
+                self.q_proj.base.weight(),
+                self.k_proj.base.weight(),
+                self.v_proj.base.weight(),
+            ],
+            0,
+        )?;
+        let gate_up_w = Tensor::cat(
+            &[self.gate_proj.base.weight(), self.up_proj.base.weight()],
+            0,
+        )?;
+        let o_proj = if self.intermediate_size >= 2048 {
+            None
+        } else {
+            Some(NativeFp8Linear::from_float_tensor(self.o_proj.base.weight(), true)?)
+        };
+        self.fp8_weights = Some(LayerFp8Weights {
+            qkv_proj: NativeFp8Linear::from_float_tensor(&qkv_w, true)?,
+            o_proj,
+            gate_up_proj: NativeFp8Linear::from_float_tensor(&gate_up_w, true)?,
+            down_proj: NativeFp8Linear::from_float_tensor(self.down_proj.base.weight(), true)?,
+        });
+        Ok(())
     }
 
     fn mlp(&self, x: &Tensor, adapter_name: Option<&str>) -> Result<Tensor> {
@@ -276,6 +405,181 @@ impl UltrabertLayer {
         let mlp_out = self.mlp(&normed, adapter_name)?;
         Ok((residual + mlp_out)?)
     }
+
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_varlen_fp8(
+        &self,
+        layer_idx: usize,
+        hidden_states: &Tensor,
+        cos_tok: &Tensor,
+        sin_tok: &Tensor,
+        cu_seqlens: &Tensor,
+        amax_cu: Option<&Tensor>,
+        max_seqlen: usize,
+        fp8_ctx: &CuBlasLtFp8Context,
+        scratch: &Fp8LayerScratch,
+        direct_out: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let fp8 = self
+            .fp8_weights
+            .as_ref()
+            .context("forward_varlen_fp8 called without initialized fp8_weights")?;
+        let (total_tokens, hidden) = hidden_states.dims2()?;
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+
+        // Fused vectorized RMSNorm + valid-row amax (1.8 us vs 11.8 + 1.7 us) -> vec4 FP8 cast.
+        rmsnorm_amax_bf16_into(
+            hidden_states,
+            &self.input_layernorm,
+            &scratch.buf_norm,
+            amax_cu,
+            self.rms_norm_eps,
+            Some(&scratch.scale_buf),
+        )?;
+        cast_bf16_to_fp8_with_scale_buf_into(&scratch.buf_norm, &scratch.buf_h_fp8, &scratch.scale_buf)?;
+        fp8.qkv_proj.matmul_fp8_into(
+            fp8_ctx,
+            &scratch.buf_h_fp8,
+            Some(&scratch.scale_buf.scale_pair),
+            &scratch.buf_qkv,
+        )?;
+        let qkv_rel = fp8
+            .qkv_proj
+            .channel_rel_scale()
+            .context("qkv_proj missing per-channel rel_scale")?;
+        qkv_scale_split_bf16(
+            &scratch.buf_qkv,
+            qkv_rel,
+            &scratch.buf_q,
+            &scratch.buf_k,
+            &scratch.buf_v,
+            total_tokens,
+            q_dim,
+            kv_dim,
+        )?;
+
+        let q = scratch
+            .buf_q
+            .reshape((1, total_tokens, self.num_heads, self.head_dim))?;
+        let k = scratch
+            .buf_k
+            .reshape((1, total_tokens, self.num_kv_heads, self.head_dim))?;
+        let v = scratch
+            .buf_v
+            .reshape((total_tokens, self.num_kv_heads, self.head_dim))?;
+
+        let q = rotary_emb::rope_thd(&q, cos_tok, sin_tok)?.squeeze(0)?;
+        let k = rotary_emb::rope_thd(&k, cos_tok, sin_tok)?.squeeze(0)?;
+
+        let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+        let attn_out = candle_flash_attn::flash_attn_varlen_windowed(
+            &q,
+            &k,
+            &v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            scale,
+            self.local_window,
+            self.local_window,
+        )?;
+        let attn_out = attn_out.reshape((total_tokens, q_dim))?;
+
+        let h_mid = if let Some(ref fp8_o) = fp8.o_proj {
+            quantize_bf16_to_fp8_dynamic_masked_into(
+                &attn_out,
+                &scratch.buf_h_fp8,
+                &scratch.scale_buf,
+                amax_cu,
+            )?;
+            fp8_o.matmul_fp8_into(
+                fp8_ctx,
+                &scratch.buf_h_fp8,
+                Some(&scratch.scale_buf.scale_pair),
+                &scratch.buf_o,
+            )?;
+            let o_rel = fp8_o
+                .channel_rel_scale()
+                .context("o_proj missing per-channel rel_scale")?;
+            residual_scale_add_bf16(
+                hidden_states,
+                &scratch.buf_o,
+                o_rel,
+                &scratch.buf_h_mid,
+                total_tokens,
+                hidden,
+            )?;
+            scratch.buf_h_mid.clone()
+        } else {
+            let o_out = self.o_proj.base.forward(&attn_out)?;
+            (hidden_states + o_out)?
+        };
+
+        // Fused vectorized post-attn RMSNorm + valid-row amax -> vec4 FP8 cast.
+        rmsnorm_amax_bf16_into(
+            &h_mid,
+            &self.post_attention_layernorm,
+            &scratch.buf_norm,
+            amax_cu,
+            self.rms_norm_eps,
+            Some(&scratch.scale_buf),
+        )?;
+        cast_bf16_to_fp8_with_scale_buf_into(&scratch.buf_norm, &scratch.buf_h_fp8, &scratch.scale_buf)?;
+        fp8.gate_up_proj.matmul_fp8_into(
+            fp8_ctx,
+            &scratch.buf_h_fp8,
+            Some(&scratch.scale_buf.scale_pair),
+            &scratch.buf_gate_up,
+        )?;
+        let gu_rel = fp8
+            .gate_up_proj
+            .channel_rel_scale()
+            .context("gate_up_proj missing per-channel rel_scale")?;
+        // Fused per-channel scale + SwiGLU + valid-row amax -> vec4 FP8 cast.
+        swiglu_scale_amax_bf16(
+            &scratch.buf_gate_up,
+            gu_rel,
+            &scratch.buf_act,
+            amax_cu,
+            total_tokens,
+            self.intermediate_size,
+            &scratch.scale_buf,
+        )?;
+        cast_bf16_to_fp8_with_scale_buf_into(
+            &scratch.buf_act,
+            &scratch.buf_i_fp8,
+            &scratch.scale_buf,
+        )?;
+        fp8.down_proj.matmul_fp8_into(
+            fp8_ctx,
+            &scratch.buf_i_fp8,
+            Some(&scratch.scale_buf.scale_pair),
+            &scratch.buf_dn,
+        )?;
+        let dn_rel = fp8
+            .down_proj
+            .channel_rel_scale()
+            .context("down_proj missing per-channel rel_scale")?;
+        let out_buf = if let Some(target) = direct_out {
+            target
+        } else if (layer_idx & 1) == 0 {
+            &scratch.buf_h_ping
+        } else {
+            &scratch.buf_h_pong
+        };
+        residual_scale_add_bf16(
+            &h_mid,
+            &scratch.buf_dn,
+            dn_rel,
+            out_buf,
+            total_tokens,
+            hidden,
+        )?;
+        Ok(out_buf.clone())
+    }
 }
 
 fn dense_attention(
@@ -399,8 +703,22 @@ pub struct UltrabertBackbone {
     layers: Vec<UltrabertLayer>,
     norm: Tensor,
     rope_caches: HashMap<u64, RopeCache>,
+    #[allow(dead_code)]
+    rope_bucket_cache: RwLock<HashMap<usize, Arc<HashMap<u64, (Tensor, Tensor)>>>>,
     dense_band_masks: RwLock<HashMap<usize, Tensor>>,
     blocked_band_masks: RwLock<HashMap<usize, Tensor>>,
+    #[cfg(feature = "cuda")]
+    fp8_ctx: Option<Arc<CuBlasLtFp8Context>>,
+    #[cfg(feature = "cuda")]
+    fp8_scratch_cache: Mutex<HashMap<usize, Arc<Fp8LayerScratch>>>,
+    #[cfg(feature = "cuda")]
+    taps_arena_cache: Mutex<HashMap<(usize, usize), Tensor>>,
+    #[allow(dead_code)]
+    graph_cache: Mutex<CudaGraphBucketCache<GraphBucketKey>>,
+    #[allow(dead_code)]
+    cuda_graph_enabled: bool,
+    #[allow(dead_code)]
+    native_fp8_enabled: bool,
     rms_norm_eps: f32,
     pub hidden_size: usize,
     pub num_layers: usize,
@@ -417,6 +735,14 @@ impl UltrabertBackbone {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
+        let accel = AccelConfig::from_env();
+        if accel.cuda_graph && device.is_cuda() {
+            // SAFETY: herb-serve executes all CUDA work on a single dedicated stream/worker.
+            unsafe {
+                let _ = disable_single_stream_event_tracking(device);
+            }
+        }
+
         let root_vb = if vb.contains_tensor("embed_tokens.weight") {
             vb
         } else if vb.contains_tensor("backbone.embed_tokens.weight") {
@@ -436,6 +762,50 @@ impl UltrabertBackbone {
                     .with_context(|| format!("loading layer {i}"))?,
             );
         }
+
+        #[cfg(feature = "cuda")]
+        let (fp8_ctx, native_fp8_enabled) = if accel.native_fp8
+            && device.is_cuda()
+            && dtype == DType::BF16
+        {
+            let ctx = CuBlasLtFp8Context::new(device)?;
+            let n_layers = layers.len();
+            // Pre-Blackwell FP8 Tensor Cores (Ada sm_89 / Hopper sm_90) accumulate partial sums
+            // in reduced 14-bit mantissa precision before periodic FP32 promotion, so keep 2
+            // boundary layers at each end (0,1 and N-2,N-1) in BF16 on sm_89/sm_90 vs 1 at each
+            // end on Blackwell (sm_100+/sm_121 full FP32 FP8 MMA accumulators).
+            let boundary = if ctx.compute_cap_major() < 10 {
+                2usize
+            } else {
+                1usize
+            };
+            let mut quantized_layers = 0usize;
+            for (idx, layer) in layers.iter_mut().enumerate() {
+                if n_layers <= 2 * boundary || (idx >= boundary && idx + boundary < n_layers) {
+                    layer.init_fp8_weights()?;
+                    quantized_layers += 1;
+                }
+            }
+            tracing::info!(
+                quantized_layers,
+                total_layers = n_layers,
+                cc_major = ctx.compute_cap_major(),
+                boundary_bf16 = boundary,
+                "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on UltraBERT backbone"
+            );
+            (Some(ctx), true)
+        } else {
+            (None, false)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let native_fp8_enabled = false;
+
+        let cuda_graph_enabled =
+            accel.cuda_graph && device.is_cuda() && dtype == DType::BF16 && is_capture_safe_device(device);
+        if cuda_graph_enabled {
+            tracing::info!("Enabled CUDA Graph bucket capture on UltraBERT backbone");
+        }
+
         let norm = root_vb
             .get(cfg.hidden_size, "norm.weight")
             .context("loading final norm.weight")?;
@@ -454,8 +824,18 @@ impl UltrabertBackbone {
             layers,
             norm,
             rope_caches,
+            rope_bucket_cache: RwLock::new(HashMap::new()),
             dense_band_masks: RwLock::new(HashMap::new()),
             blocked_band_masks: RwLock::new(HashMap::new()),
+            #[cfg(feature = "cuda")]
+            fp8_ctx,
+            #[cfg(feature = "cuda")]
+            fp8_scratch_cache: Mutex::new(HashMap::new()),
+            #[cfg(feature = "cuda")]
+            taps_arena_cache: Mutex::new(HashMap::new()),
+            graph_cache: Mutex::new(CudaGraphBucketCache::new(32)),
+            cuda_graph_enabled,
+            native_fp8_enabled,
             rms_norm_eps: cfg.rms_norm_eps as f32,
             hidden_size: cfg.hidden_size,
             num_layers: cfg.num_hidden_layers,
@@ -463,6 +843,69 @@ impl UltrabertBackbone {
             dtype,
             device: device.clone(),
         })
+    }
+
+    #[cfg(feature = "flash-attn")]
+    fn cached_rope_for_bucket(&self, seq_bucket: usize) -> Result<Arc<HashMap<u64, (Tensor, Tensor)>>> {
+        if let Ok(cache) = self.rope_bucket_cache.read() {
+            if let Some(hit) = cache.get(&seq_bucket) {
+                return Ok(hit.clone());
+            }
+        }
+        let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
+        for (&key, cache) in &self.rope_caches {
+            let cos_t = cache.cos.narrow(0, 0, seq_bucket)?.contiguous()?;
+            let sin_t = cache.sin.narrow(0, 0, seq_bucket)?.contiguous()?;
+            rope_tok.insert(key, (cos_t, sin_t));
+        }
+        let arc = Arc::new(rope_tok);
+        if let Ok(mut cache) = self.rope_bucket_cache.write() {
+            cache.insert(seq_bucket, arc.clone());
+        }
+        Ok(arc)
+    }
+
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    fn fp8_scratch_for_tokens(
+        &self,
+        total_tokens: usize,
+        persist: bool,
+    ) -> Result<Option<(Arc<CuBlasLtFp8Context>, Arc<Fp8LayerScratch>)>> {
+        let Some(ref ctx) = self.fp8_ctx else {
+            return Ok(None);
+        };
+        let Some(l0) = self.layers.first() else {
+            return Ok(None);
+        };
+        if persist {
+            let mut guard = self
+                .fp8_scratch_cache
+                .lock()
+                .map_err(|e| anyhow::anyhow!("fp8_scratch_cache lock poisoned: {e}"))?;
+            if let Some(hit) = guard.get(&total_tokens) {
+                return Ok(Some((ctx.clone(), hit.clone())));
+            }
+            let scratch = Arc::new(Fp8LayerScratch::new(
+                total_tokens,
+                self.hidden_size,
+                l0.num_heads * l0.head_dim,
+                l0.num_kv_heads * l0.head_dim,
+                l0.intermediate_size,
+                &self.device,
+            )?);
+            guard.insert(total_tokens, scratch.clone());
+            Ok(Some((ctx.clone(), scratch)))
+        } else {
+            let scratch = Arc::new(Fp8LayerScratch::new(
+                total_tokens,
+                self.hidden_size,
+                l0.num_heads * l0.head_dim,
+                l0.num_kv_heads * l0.head_dim,
+                l0.intermediate_size,
+                &self.device,
+            )?);
+            Ok(Some((ctx.clone(), scratch)))
+        }
     }
 
     fn dense_band_mask(&self, window: usize, seq_len: usize) -> Result<Option<Tensor>> {
@@ -591,6 +1034,7 @@ impl UltrabertBackbone {
         if passes.is_empty() {
             return Ok(PackedTappedSpans {
                 layer_taps: Vec::new(),
+                stacked_bf16_taps: None,
                 item_windows: Vec::new(),
                 total_qo_tokens: 0,
             });
@@ -603,7 +1047,7 @@ impl UltrabertBackbone {
 
         #[cfg(feature = "flash-attn")]
         if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
-            return self.forward_varlen_tapped_spans_packed(passes, selected_indices, adapter);
+            return self.forward_varlen_tapped_spans_packed(passes, selected_indices, pad_id, adapter);
         }
 
         self.forward_batched_tapped_spans_packed(passes, selected_indices, pad_id, adapter)
@@ -622,14 +1066,29 @@ impl UltrabertBackbone {
         let packed = self.forward_tapped_spans_packed(passes, selected_indices, pad_id)?;
         let mut per_item = Vec::with_capacity(passes.len());
         for &(offset, w_start, w_len) in &packed.item_windows {
-            let mut taps = Vec::with_capacity(packed.layer_taps.len());
-            for layer_t in &packed.layer_taps {
-                let sliced = if w_len > 0 {
-                    layer_t.narrow(0, offset, w_len)?
-                } else {
-                    Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
-                };
-                taps.push(sliced);
+            let mut taps = Vec::with_capacity(selected_indices.len());
+            if !packed.layer_taps.is_empty() {
+                for layer_t in &packed.layer_taps {
+                    let sliced = if w_len > 0 {
+                        layer_t.narrow(0, offset, w_len)?
+                    } else {
+                        Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
+                    };
+                    taps.push(sliced);
+                }
+            } else if let Some(ref stacked) = packed.stacked_bf16_taps {
+                for tap_i in 0..selected_indices.len() {
+                    let sliced = if w_len > 0 {
+                        stacked
+                            .i(tap_i)?
+                            .narrow(0, w_start, w_len)?
+                            .contiguous()?
+                            .to_dtype(DType::F32)?
+                    } else {
+                        Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
+                    };
+                    taps.push(sliced);
+                }
             }
             per_item.push((w_start, taps));
         }
@@ -964,6 +1423,7 @@ impl UltrabertBackbone {
         }
         Ok(PackedTappedSpans {
             layer_taps,
+            stacked_bf16_taps: None,
             item_windows,
             total_qo_tokens,
         })
@@ -974,12 +1434,150 @@ impl UltrabertBackbone {
         &self,
         passes: &[SequencePass],
         selected_indices: &[usize],
+        pad_id: u32,
         adapter_name: Option<&str>,
     ) -> Result<PackedTappedSpans> {
         let b_sz = passes.len();
         let has_media = passes
             .iter()
             .any(|p| p.media.as_ref().and_then(|m| m.prefix.as_ref()).is_some());
+
+        // Fast path: CUDA Graph bucket capture (B=1, text-only, unpadded_len < max bucket).
+        // Pads input_ids -> seq_bucket and passes cu_seqlens = [0, unpadded_len, seq_bucket]
+        // directly HtoD into captured Vars, writing tapped layers zero-copy into a persistent
+        // `[n_taps, seq_bucket, hidden]` BF16 arena in a single cuGraphLaunch!
+        #[cfg(feature = "cuda")]
+        if self.cuda_graph_enabled
+            && b_sz == 1
+            && !has_media
+            && self.dtype == DType::BF16
+            && is_capture_safe_device(&self.device)
+        {
+            let pass = &passes[0];
+            let unpadded_len = pass.unpadded_len;
+            if unpadded_len > 0 && !selected_indices.is_empty() {
+                if let Some(seq_bucket) = select_strict_seq_bucket(unpadded_len, DEFAULT_SEQ_BUCKETS)
+                {
+                    if seq_bucket <= self.max_pos {
+                        let (w_start, w_end) = pass.qo_window();
+                        let w_len = w_end.saturating_sub(w_start);
+                        let mut padded_ids = Vec::with_capacity(seq_bucket);
+                        padded_ids.extend_from_slice(&pass.input_ids[..unpadded_len]);
+                        padded_ids.resize(seq_bucket, pad_id);
+                        let cu_arr = [0u32, unpadded_len as u32, seq_bucket as u32];
+
+                        let rope_tok = self.cached_rope_for_bucket(seq_bucket)?;
+                        let fp8_bundle = if self.native_fp8_enabled && adapter_name.is_none() {
+                            self.fp8_scratch_for_tokens(seq_bucket, true)?
+                        } else {
+                            None
+                        };
+
+                        let n_taps = selected_indices.len();
+                        let taps_arena = {
+                            let mut guard = self
+                                .taps_arena_cache
+                                .lock()
+                                .map_err(|e| anyhow::anyhow!("taps_arena_cache poisoned: {e}"))?;
+                            if let Some(hit) = guard.get(&(n_taps, seq_bucket)) {
+                                hit.clone()
+                            } else {
+                                let t = Tensor::zeros(
+                                    (n_taps, seq_bucket, self.hidden_size),
+                                    DType::BF16,
+                                    &self.device,
+                                )?;
+                                guard.insert((n_taps, seq_bucket), t.clone());
+                                t
+                            }
+                        };
+
+                        let mut layer_to_tap_slot: HashMap<usize, usize> =
+                            HashMap::with_capacity(n_taps);
+                        for (slot, &idx) in selected_indices.iter().enumerate() {
+                            layer_to_tap_slot.insert(idx, slot);
+                        }
+                        let last_idx = self.num_layers.saturating_sub(1);
+                        let key = GraphBucketKey::new(adapter_name, 1, seq_bucket);
+
+                        {
+                            let mut cache = self
+                                .graph_cache
+                                .lock()
+                                .map_err(|e| anyhow::anyhow!("graph_cache lock poisoned: {e}"))?;
+                            cache.run_or_capture_u32_slices_static_out(
+                                key,
+                                &self.device,
+                                &padded_ids,
+                                &cu_arr,
+                                &taps_arena,
+                                |ids_v, cu_v| {
+                                    let mut h = self.embed_tokens.forward(ids_v)?;
+                                    for (i, layer) in self.layers.iter().enumerate() {
+                                        let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
+                                        let tap_slot_view = if i < last_idx {
+                                            match layer_to_tap_slot.get(&i) {
+                                                Some(&slot) => Some(taps_arena.i(slot)?),
+                                                None => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        if let (Some((ref fp8_ctx, ref scratch)), true) =
+                                            (&fp8_bundle, layer.fp8_weights.is_some())
+                                        {
+                                            h = layer.forward_varlen_fp8(
+                                                i,
+                                                &h,
+                                                cos_t,
+                                                sin_t,
+                                                cu_v,
+                                                Some(cu_v),
+                                                seq_bucket,
+                                                fp8_ctx,
+                                                scratch,
+                                                tap_slot_view.as_ref(),
+                                            )?;
+                                        } else {
+                                            h = layer.forward_varlen(
+                                                &h,
+                                                cos_t,
+                                                sin_t,
+                                                cu_v,
+                                                seq_bucket,
+                                                adapter_name,
+                                            )?;
+                                            if let Some(ref slot_v) = tap_slot_view {
+                                                copy_bf16_into_view(&h, slot_v)?;
+                                            }
+                                        }
+                                    }
+                                    if let Some(&last_slot) = layer_to_tap_slot.get(&last_idx) {
+                                        let slot_v = taps_arena.i(last_slot)?;
+                                        rmsnorm_amax_bf16_into(
+                                            &h,
+                                            &self.norm,
+                                            &slot_v,
+                                            None,
+                                            self.rms_norm_eps,
+                                            None,
+                                        )?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        }
+
+                        return Ok(PackedTappedSpans {
+                            layer_taps: Vec::new(),
+                            stacked_bf16_taps: Some(taps_arena),
+                            item_windows: vec![(0, w_start, w_len)],
+                            total_qo_tokens: w_len,
+                        });
+                    }
+                }
+            }
+        }
         let mut flat_pos: Vec<u32> = Vec::new();
         let mut cu_seqlens_vec: Vec<u32> = Vec::with_capacity(b_sz + 1);
         cu_seqlens_vec.push(0);
@@ -1099,9 +1697,56 @@ impl UltrabertBackbone {
         let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
         let last_idx = self.num_layers.saturating_sub(1);
 
+        #[cfg(feature = "cuda")]
+        let eager_fp8_bundle = if self.native_fp8_enabled
+            && adapter_name.is_none()
+            && self.dtype == DType::BF16
+            && total_tokens > 0
+        {
+            self.fp8_scratch_for_tokens(total_tokens, false)?
+        } else {
+            None
+        };
+
         for (i, layer) in self.layers.iter().enumerate() {
             let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
-            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen, adapter_name)?;
+            #[cfg(feature = "cuda")]
+            if let (Some((ref fp8_ctx, ref scratch)), true) =
+                (&eager_fp8_bundle, layer.fp8_weights.is_some())
+            {
+                hidden = layer.forward_varlen_fp8(
+                    i,
+                    &hidden,
+                    cos_t,
+                    sin_t,
+                    &cu_seqlens,
+                    None,
+                    max_seqlen,
+                    fp8_ctx,
+                    scratch,
+                    None,
+                )?;
+            } else {
+                hidden = layer.forward_varlen(
+                    &hidden,
+                    cos_t,
+                    sin_t,
+                    &cu_seqlens,
+                    max_seqlen,
+                    adapter_name,
+                )?;
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                hidden = layer.forward_varlen(
+                    &hidden,
+                    cos_t,
+                    sin_t,
+                    &cu_seqlens,
+                    max_seqlen,
+                    adapter_name,
+                )?;
+            }
             if i < last_idx && wanted.contains(&i) {
                 captured.insert(i, gather_varlen_qo_raw(&hidden)?.to_dtype(DType::F32)?);
             }
@@ -1126,6 +1771,7 @@ impl UltrabertBackbone {
         }
         Ok(PackedTappedSpans {
             layer_taps,
+            stacked_bf16_taps: None,
             item_windows,
             total_qo_tokens,
         })

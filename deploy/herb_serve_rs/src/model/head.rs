@@ -1,8 +1,13 @@
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor, D};
 use candle_nn::{linear, linear_no_bias, ops, Linear, Module, VarBuilder};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use crate::config::JointHeadConfig;
+use crate::config::{AccelConfig, JointHeadConfig};
+use crate::model::quant::cuda_graph::{is_capture_safe_device, CudaGraphBucketCache};
+#[cfg(feature = "cuda")]
+use crate::model::quant::fp8_gemm::scalar_mix_rmsnorm_bf16_to_f32;
 use crate::model::ultrabert::PackedTappedSpans;
 use crate::render::{softmax_f32, QTYPE_SCORE};
 
@@ -39,6 +44,12 @@ struct LayerScalarMix {
     /// Precomputed gamma scalars: `[3]` if `per_type`, else `[1]`.
     gamma: Vec<f32>,
     norms: Vec<Tensor>,
+    /// Pre-stacked `[n_sel, H]` F32 norm weights for fused GPU scalar mix kernel.
+    #[allow(dead_code)]
+    norms_stacked: Tensor,
+    /// Pre-uploaded `[n_sel]` F32 `weights[r][k] * gamma[r]` per row for fused GPU scalar mix.
+    #[allow(dead_code)]
+    weights_gpu: Vec<Tensor>,
 }
 
 impl LayerScalarMix {
@@ -70,11 +81,22 @@ impl LayerScalarMix {
             (vec![w], gamma)
         };
 
+        let dev = norms[0].device();
+        let norms_stacked = Tensor::stack(&norms, 0)?.to_dtype(DType::F32)?.contiguous()?;
+        let mut weights_gpu = Vec::with_capacity(weights.len());
+        for (r, wrow) in weights.iter().enumerate() {
+            let g = gamma[r];
+            let scaled: Vec<f32> = wrow.iter().map(|&w| w * g).collect();
+            weights_gpu.push(Tensor::from_vec(scaled, n_sel, dev)?);
+        }
+
         Ok(Self {
             per_type: cfg.per_type_scalar_mix,
             weights,
             gamma,
             norms,
+            norms_stacked,
+            weights_gpu,
         })
     }
 
@@ -97,6 +119,25 @@ impl LayerScalarMix {
     /// Vectorized mix over packed `[total_qo_tokens, H]` FP32 taps for all items in a batch.
     /// Runs `O(n_sel)` fused kernels instead of `O(B * n_sel)`.
     fn mix_packed(&self, packed: &PackedTappedSpans, q_types: &[usize]) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref stacked_bf16) = packed.stacked_bf16_taps {
+            if packed.item_windows.len() == 1 && stacked_bf16.device().is_cuda() {
+                let (_, w_start, w_len) = packed.item_windows[0];
+                let row_idx = if self.per_type {
+                    q_types.first().copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                return scalar_mix_rmsnorm_bf16_to_f32(
+                    stacked_bf16,
+                    &self.norms_stacked,
+                    &self.weights_gpu[row_idx],
+                    w_start,
+                    w_len,
+                    1e-6,
+                );
+            }
+        }
         let n_sel = packed.layer_taps.len();
         if n_sel == 0 {
             bail!("LayerScalarMix received zero taps");
@@ -431,6 +472,44 @@ impl AttentiveSpanPool {
         let q_scores = qo_scores.i((.., 0))?.contiguous()?;
         let o_scores = qo_scores.i((.., 1))?.contiguous()?;
 
+        if q_cnt == 1 {
+            let (packed_off, w_start, w_len) = item_windows[0];
+            let (qs_raw, qe_raw) = q_spans[0];
+            let qs = qs_raw.saturating_sub(w_start).min(w_len);
+            let qe = qe_raw.saturating_sub(w_start).min(w_len);
+            let q_vecs = if qe > qs {
+                let s = packed_off + qs;
+                let len = qe - qs;
+                let seg = mixed.narrow(0, s, len)?;
+                let sc = q_scores.narrow(0, s, len)?;
+                let attn = ops::softmax_last_dim(&sc)?.unsqueeze(0)?;
+                attn.matmul(&seg)?
+            } else {
+                Tensor::zeros((1, self.hidden_size), DType::F32, dev)?
+            };
+            let k_i = k_list[0];
+            let mut o_spans_abs = Vec::with_capacity(max_k);
+            for j in 0..max_k {
+                if j < k_i {
+                    let (os_raw, oe_raw) = o_spans_list[0][j];
+                    let os = os_raw.saturating_sub(w_start).min(w_len);
+                    let oe = oe_raw.saturating_sub(w_start).min(w_len);
+                    if oe > os {
+                        o_spans_abs.push((packed_off + os, packed_off + oe));
+                    } else {
+                        o_spans_abs.push((0, 0));
+                    }
+                } else {
+                    o_spans_abs.push((0, 0));
+                }
+            }
+            let o_vecs = self
+                .pool_indexed_spans(mixed, &o_scores, &o_spans_abs)?
+                .reshape((1, max_k, self.hidden_size))?;
+            let opt_mask = Tensor::ones((1, max_k), DType::F32, dev)?;
+            return Ok((q_vecs, o_vecs, opt_mask, k_list));
+        }
+
         let mut q_spans_abs = Vec::with_capacity(q_cnt);
         let mut o_spans_abs = Vec::with_capacity(q_cnt * max_k);
         let mut opt_mask_vals = vec![0.0f32; q_cnt * max_k];
@@ -544,6 +623,13 @@ impl SetAttentionBlock {
     }
 }
 
+struct HeadGraphStatic {
+    opt_mask: Tensor,
+    rank_emb: Option<Tensor>,
+    scale_t: Tensor,
+    gate_t: Tensor,
+}
+
 pub struct HybridSetAttentionHead {
     scalar_mix: Option<LayerScalarMix>,
     span_pool: AttentiveSpanPool,
@@ -558,6 +644,9 @@ pub struct HybridSetAttentionHead {
     log_scale: Vec<f32>,
     card_slope: Vec<f32>,
     lin_gate: Vec<f32>,
+    head_graph_cache: Mutex<CudaGraphBucketCache<(usize, usize)>>,
+    head_static_cache: Mutex<HashMap<(usize, usize), Arc<HeadGraphStatic>>>,
+    cuda_graph_enabled: bool,
     pub selected_indices: Vec<usize>,
     pub hidden_size: usize,
     pub device: Device,
@@ -606,6 +695,9 @@ impl HybridSetAttentionHead {
         let card_slope: Vec<f32> = vb.get(3, "card_slope")?.to_vec1()?;
         let lin_gate: Vec<f32> = vb.get(3, "lin_gate")?.to_vec1()?;
 
+        let accel = AccelConfig::from_env();
+        let cuda_graph_enabled = accel.cuda_graph && device.is_cuda() && is_capture_safe_device(device);
+
         Ok(Self {
             scalar_mix,
             span_pool,
@@ -620,10 +712,54 @@ impl HybridSetAttentionHead {
             log_scale,
             card_slope,
             lin_gate,
+            head_graph_cache: Mutex::new(CudaGraphBucketCache::new(32)),
+            head_static_cache: Mutex::new(HashMap::new()),
+            cuda_graph_enabled,
             selected_indices,
             hidden_size: cfg.hidden_size,
             device: device.clone(),
         })
+    }
+
+    fn head_static_for(&self, q_type: usize, max_k: usize) -> Result<Arc<HeadGraphStatic>> {
+        let mut guard = self
+            .head_static_cache
+            .lock()
+            .map_err(|e| anyhow::anyhow!("head_static_cache poisoned: {e}"))?;
+        if let Some(hit) = guard.get(&(q_type, max_k)) {
+            return Ok(hit.clone());
+        }
+        let opt_mask = Tensor::ones((1, max_k), DType::F32, &self.device)?;
+        let rank_emb = if q_type == QTYPE_SCORE {
+            let k_f = max_k.max(1) as f32;
+            let denom = (k_f - 1.0).max(1.0);
+            let inv_k = 1.0 / k_f;
+            let mut rf = Vec::with_capacity(max_k * 2);
+            for j in 0..max_k {
+                rf.push(((j as f32) / denom).clamp(0.0, 1.0));
+                rf.push(inv_k);
+            }
+            let rf_t = Tensor::from_vec(rf, (1, max_k, 2), &self.device)?;
+            let rank_h = self.rank_l0.forward(&rf_t)?.gelu_erf()?;
+            Some((self.rank_l2.forward(&rank_h)? * self.rank_gate)?.contiguous()?)
+        } else {
+            None
+        };
+        let max_log_s = 100.0f32.ln();
+        let k_f = max_k.max(2) as f32;
+        let log_k_ratio = (k_f / 2.0).ln();
+        let raw_log_s =
+            (self.log_scale[q_type] + self.card_slope[q_type] * log_k_ratio).clamp(0.0, max_log_s);
+        let scale_t = Tensor::from_vec(vec![raw_log_s.exp()], (1, 1), &self.device)?;
+        let gate_t = Tensor::from_vec(vec![self.lin_gate[q_type]], (1, 1), &self.device)?;
+        let arc = Arc::new(HeadGraphStatic {
+            opt_mask,
+            rank_emb,
+            scale_t,
+            gate_t,
+        });
+        guard.insert((q_type, max_k), arc.clone());
+        Ok(arc)
     }
 
     pub fn score_tapped_batch(
@@ -655,11 +791,23 @@ impl HybridSetAttentionHead {
     ) -> Result<HeadBatchOutputs> {
         let mixed = match &self.scalar_mix {
             Some(sm) => sm.mix_packed(packed, q_types)?,
-            None => packed
-                .layer_taps
-                .last()
-                .context("missing last hidden tap")?
-                .to_dtype(DType::F32)?,
+            None => {
+                if let Some(ref stacked) = packed.stacked_bf16_taps {
+                    let (_, w_start, w_len) = packed.item_windows[0];
+                    let n_taps = stacked.dim(0)?;
+                    stacked
+                        .i(n_taps - 1)?
+                        .narrow(0, w_start, w_len)?
+                        .contiguous()?
+                        .to_dtype(DType::F32)?
+                } else {
+                    packed
+                        .layer_taps
+                        .last()
+                        .context("missing last hidden tap")?
+                        .to_dtype(DType::F32)?
+                }
+            }
         };
         let (q_vecs, o_vecs, opt_mask, k_list) =
             self.span_pool
@@ -733,6 +881,40 @@ impl HybridSetAttentionHead {
     ) -> Result<HeadBatchOutputs> {
         let q_cnt = k_list.len();
         let max_k = o_vecs.dim(1)?;
+
+        if self.cuda_graph_enabled && q_cnt == 1 && k_list[0] == max_k && max_k > 0 {
+            let qt = q_types[0];
+            let st = self.head_static_for(qt, max_k)?;
+            let logits_2d = {
+                let mut cache = self
+                    .head_graph_cache
+                    .lock()
+                    .map_err(|e| anyhow::anyhow!("head_graph_cache poisoned: {e}"))?;
+                cache.run_or_capture_pair((qt, max_k), &q_vecs, &o_vecs, |qv, ov| {
+                    let qf = self.q_proj.forward(qv)?;
+                    let mut of = self.o_proj.forward(ov)?;
+                    if let Some(ref remb) = st.rank_emb {
+                        of = (of + remb)?;
+                    }
+                    let o_tilde = self.sab.forward(&of, &st.opt_mask)?;
+                    let q_hat = l2_normalize_last_dim(&qf, 1e-6)?;
+                    let o_hat = l2_normalize_last_dim(&o_tilde, 1e-6)?;
+                    let cos_sim = q_hat.unsqueeze(1)?.broadcast_mul(&o_hat)?.sum(D::Minus1)?;
+                    let lin_term = self
+                        .lin_readout
+                        .forward(&rms_norm_fp32(&o_tilde, &self.lin_norm, 1e-6)?)?
+                        .squeeze(D::Minus1)?;
+                    Ok((cos_sim.broadcast_mul(&st.scale_t)? + lin_term.broadcast_mul(&st.gate_t)?)?)
+                })?
+            };
+            return Ok(HeadBatchOutputs {
+                logits_2d,
+                q_vecs,
+                o_vecs,
+                opt_mask,
+                k_list,
+            });
+        }
 
         let qf = self.q_proj.forward(&q_vecs)?; // [Q, W]
         let mut of = self.o_proj.forward(&o_vecs)?; // [Q, max_k, W]
@@ -835,11 +1017,22 @@ mod tests {
             vec![0.25, 0.25, 0.25, 0.25],
         ];
         let gamma = vec![1.15f32, 0.85, 1.35];
+        let norms_stacked = Tensor::stack(&norms, 0)?.contiguous()?;
+        let weights_gpu: Vec<Tensor> = weights
+            .iter()
+            .enumerate()
+            .map(|(r, wr)| {
+                let g = gamma[r];
+                Tensor::from_vec(wr.iter().map(|&w| w * g).collect(), n_sel, &dev)
+            })
+            .collect::<candle_core::Result<_>>()?;
         let sm = LayerScalarMix {
             per_type: true,
             weights,
             gamma,
             norms,
+            norms_stacked,
+            weights_gpu,
         };
 
         let q_query = Tensor::from_vec(make_vec(h, 0.5), (h, 1), &dev)?;
@@ -891,6 +1084,7 @@ mod tests {
             .collect::<candle_core::Result<_>>()?;
         let packed = PackedTappedSpans {
             layer_taps,
+            stacked_bf16_taps: None,
             item_windows,
             total_qo_tokens: offset,
         };

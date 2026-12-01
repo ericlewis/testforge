@@ -132,6 +132,20 @@ Implemented in `src/testforge/training/herb_optim.py` and benchmarked live on NV
   - `herb_50m_proxy` (80 steps @ `seq=1024`): `wsd_cosine` (`0.0077`) and `wsd_1sqrt` (`0.0087`) cut final loss ~2× vs immediate `cosine` (`0.0151`); `fp8_qat` and `fp8_scaled_mm` both converge cleanly (`0.0088`, `>31.5 dB` SNR).
 - **Precision Policy:** Because eager `torch._scaled_mm` without fused TransformerEngine kernels incurs a `~2.1×` Python launch tax on GB10 (`2,803` vs `5,921.5 tok/s`), default training uses **BF16 autocast + FP32 master/head** (or `fp8_qat` at `3.3%` overhead) and exports per-channel `float8_e4m3fn` for Rust serving.
 
+### 5.2 Live From-Scratch Pretraining & Transfer Proof (`buttercup` GB10, `from_scratch_pretrain_spark_20261201.json`)
+
+Implemented in `scripts/build_from_scratch_pretrain_corpus.py` and `scripts/train_from_scratch_herb_spark.py` over a strictly `commercial_clean` corpus (`5,999,616` packed `seq_len=512` MLM+span-corruption tokens across `HuggingFaceFW/fineweb-edu`, `HuggingFaceTB/finemath`, `qasper`, `quac`, `cuad_qa`, `ragtruth`, and `broad_qa_prose` + `20,000` train / `1,600` val `lean_start` System One `[STATE]/[Q]/[O]` examples with exact `1,905 / 1,918` `noul` balance, `0` Karpo KD rows, `0` `eval_firewall_v1` violations, and `0` `SixGramFirewall` leaks after dropping `3,410` prose + `115` decision 6-gram collisions):
+
+| Arm / Tier (`init_backbone_sha256: 8949f643737ac409`, `0` NaNs, `0` WD Violations) | Tokens (`Steps`) | `tok/s` (`VRAM MiB`) | `val_mlm_loss` | `val_sys1_loss` | `val_sys1_acc` (`noul_bal`) | FP8 Mean SNR (`rank_gate`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`herb_50m_proxy` `adamw_joint`** (`AdamW`) | `3,803,798` (`280`) | `9,721.4` (`10,075.9`) | `10.8063 -> 7.6204` | `1.2675 -> 1.1622` | `31.25% -> 40.81%` (`56.25%`) | `31.59 dB` (`[]`) |
+| **`herb_50m_proxy` `muon_joint`** (`MuonAdamWHybrid`) | `3,803,798` (`280`) | `9,523.7` (`9,951.7`) | `10.8063 ->` **`7.1299`** | `1.2675 ->` **`1.1513`** | `31.25% ->` **`43.19%`** (**`64.58%`**) | `31.59 dB` (`[]`) |
+| **`herb_50m_proxy` `muon_mlm_transfer`** (`MLM -> Head Transfer`) | `2,293,760` (`280` + `105` xfer) | `7,903.6` (`9,719.7`) | `10.8063 -> 6.9985` | `1.2590 -> 1.1448` | `35.31% ->` **`42.31%`** (`59.03%`) | `31.59 dB` (`[]`) |
+| **`herb_150m` `muon_joint`** (`151.03M` backbone, grad-ckpt) | `676,553` (`100`) | `2,991.1` (`6,005.7`) | `10.8021 -> 7.7316` | `1.2685 -> 1.1642` | `32.94% -> 40.25%` (`63.89%`) | `31.57 dB` (`[]`) |
+
+- **Equal-Token `MuonAdamWHybrid` Speedup (`2.52×` MLM / `1.16×` System One):** From identical random weights (`8949f643737ac409`), `MuonAdamWHybrid` reaches `AdamW`'s `280`-step `val_mlm_loss` (`7.6204`) at **`1.51M` tokens / step `140`** (**`2.5159×`** token speedup) and `val_sys1_loss` (`1.1622`) at **`3.27M` tokens / step `245`** (**`1.1635×`**), gaining **`+2.38 pp`** System One accuracy (`+8.33 pp` `noul_balanced`, `+9.37 pp` `entity_other` `21.88% -> 31.25%`).
+- **MLM -> `PortableHybridSetAttentionHead` Transfer & Parity:** Downstream transfer lifts held-out `val_sys1_acc` `+7.00 pp` (`35.31% -> 42.31%`, `negation 52.59% -> 63.79%`, `arc_c 52.63% -> 67.11%`) in `105` steps; `export_herb_bundle` -> `load_herb_bundle` roundtrip (`110` backbone tensors) passes at `0.002058` max abs diff (BF16) with strict `0-D` `rank_gate []` and `min_fp8_snr_db = 31.5488 dB >= 28 dB`.
+
 ---
 
 ## 6. Scaling Laws, `$0/hr` DGX Spark Proxy Ladder & Distributed Streaming
@@ -197,5 +211,6 @@ Generated via read-only `vastai search offers` discovery (`configs/pretrain_vast
 2. **Pre-Launch Checklist (All Passing Today):**
    - Data & Firewall: `29/29` pytest (`@vp-data`) + `20/20` independent `UNCONDITIONAL GO` (`@vp-evals`).
    - Architecture & Optimizer: `40/41` (`1` `flash_attn` skip on `bunny`) + `INTEGRATED_E2E_OK` + `herb_optim_spark_20261201.json` (`buttercup`).
+   - Live From-Scratch Pretraining Proof (`buttercup` GB10): `from_scratch_pretrain_spark_20261201.json` + `from_scratch_pretrain_corpus_firewall_receipt_20261201.json` (`2.52×` Muon vs AdamW MLM speedup, `31.55 dB` min FP8 SNR, `0` firewall/zero-WD/NaN violations, `10/10` Pod 3 `unittest` PASS).
    - Scaling & Proxy: `9/9` scaling pytest (`@vp-scaling`) + `6/6` Spark proxy pytest (`banana`, `pretrain_proxy_spark_20261201.json`) + `plan_pretrain_vast_tiers.py --check --live`.
    - Docs Drift Guard: `scripts/verify_docs_drift.py --strict` (`0` errors, `0` warnings).
