@@ -1,13 +1,21 @@
 use anyhow::{bail, Context, Result};
-use candle_core::{DType, Device, Tensor, D};
+use candle_core::{DType, Device, IndexOp, Tensor, D};
 use candle_nn::{linear, linear_no_bias, ops, Linear, Module, VarBuilder};
 
 use crate::config::JointHeadConfig;
+use crate::model::ultrabert::PackedTappedSpans;
 use crate::render::{softmax_f32, QTYPE_SCORE};
 
+const VECTORIZED_SPAN_MAX_LEN: usize = 128;
+const VECTORIZED_SPAN_MAX_CELLS: usize = 16384;
+
 fn rms_norm_fp32(x: &Tensor, weight: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
-    let xf = x.to_dtype(DType::F32)?;
-    ops::rms_norm(&xf, weight, eps)
+    if x.dtype() == DType::F32 {
+        ops::rms_norm(x, weight, eps)
+    } else {
+        let xf = x.to_dtype(DType::F32)?;
+        ops::rms_norm(&xf, weight, eps)
+    }
 }
 
 fn l2_normalize_last_dim(x: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
@@ -70,20 +78,84 @@ impl LayerScalarMix {
         let mut acc: Option<Tensor> = None;
         for (i, tap) in taps.iter().enumerate() {
             let normed = rms_norm_fp32(tap, &self.norms[i], 1e-6)?;
-            let scaled = (normed * (w[i] as f64))?;
+            let scaled = (normed * ((w[i] * g) as f64))?;
             acc = Some(match acc {
                 None => scaled,
                 Some(prev) => (prev + scaled)?,
             });
         }
-        let sum = acc.context("LayerScalarMix received zero taps")?;
-        Ok((sum * (g as f64))?)
+        acc.context("LayerScalarMix received zero taps")
+    }
+
+    /// Vectorized mix over packed `[total_qo_tokens, H]` FP32 taps for all items in a batch.
+    /// Runs `O(n_sel)` fused kernels instead of `O(B * n_sel)`.
+    fn mix_packed(&self, packed: &PackedTappedSpans, q_types: &[usize]) -> Result<Tensor> {
+        let n_sel = packed.layer_taps.len();
+        if n_sel == 0 {
+            bail!("LayerScalarMix received zero taps");
+        }
+        if packed.total_qo_tokens == 0 {
+            return Ok(packed.layer_taps[0].clone());
+        }
+
+        let uniform_row = if !self.per_type {
+            Some(0usize)
+        } else if let Some(&first_qt) = q_types.first() {
+            if q_types.iter().all(|&qt| qt == first_qt) {
+                Some(first_qt)
+            } else {
+                None
+            }
+        } else {
+            Some(0usize)
+        };
+
+        if let Some(row_idx) = uniform_row {
+            let w = &self.weights[row_idx];
+            let g = self.gamma[row_idx];
+            let mut acc: Option<Tensor> = None;
+            for (i, tap) in packed.layer_taps.iter().enumerate() {
+                let normed = rms_norm_fp32(tap, &self.norms[i], 1e-6)?;
+                let scaled = (normed * ((w[i] * g) as f64))?;
+                acc = Some(match acc {
+                    None => scaled,
+                    Some(prev) => (prev + scaled)?,
+                });
+            }
+            return acc.context("LayerScalarMix received zero taps");
+        }
+
+        // Mixed q_types across the batch: upload [n_sel, total_qo_tokens] per-token weights once.
+        let t_qo = packed.total_qo_tokens;
+        let dev = packed.layer_taps[0].device();
+        let mut wg_all = Vec::with_capacity(n_sel * t_qo);
+        for i in 0..n_sel {
+            for (b, &(_, _, w_len)) in packed.item_windows.iter().enumerate() {
+                let row_idx = q_types[b];
+                let val = self.weights[row_idx][i] * self.gamma[row_idx];
+                wg_all.resize(wg_all.len() + w_len, val);
+            }
+        }
+        let wg_t = Tensor::from_vec(wg_all, (n_sel, t_qo), dev)?;
+
+        let mut acc: Option<Tensor> = None;
+        for (i, tap) in packed.layer_taps.iter().enumerate() {
+            let normed = rms_norm_fp32(tap, &self.norms[i], 1e-6)?;
+            let wi = wg_t.i(i)?.unsqueeze(1)?;
+            let scaled = normed.broadcast_mul(&wi)?;
+            acc = Some(match acc {
+                None => scaled,
+                Some(prev) => (prev + scaled)?,
+            });
+        }
+        acc.context("LayerScalarMix received zero taps")
     }
 }
 
 struct AttentiveSpanPool {
-    q_query: Tensor, // [H, 1]
-    o_query: Tensor, // [H, 1]
+    q_query: Tensor,  // [H, 1]
+    o_query: Tensor,  // [H, 1]
+    qo_query: Tensor, // [H, 2] fused query matrix for batched packed scoring
     hidden_size: usize,
     scale: f64,
 }
@@ -92,9 +164,11 @@ impl AttentiveSpanPool {
     fn load(hidden_size: usize, vb: VarBuilder) -> Result<Self> {
         let q_query = vb.get(hidden_size, "q_query")?.unsqueeze(1)?;
         let o_query = vb.get(hidden_size, "o_query")?.unsqueeze(1)?;
+        let qo_query = Tensor::cat(&[&q_query, &o_query], 1)?.contiguous()?;
         Ok(Self {
             q_query,
             o_query,
+            qo_query,
             hidden_size,
             scale: 1.0 / (hidden_size as f64).sqrt(),
         })
@@ -131,6 +205,155 @@ impl AttentiveSpanPool {
             pooled.push(vec);
         }
         Ok(Tensor::stack(&pooled, 0)?)
+    }
+
+    fn pool_indexed_spans(
+        &self,
+        mixed: &Tensor,        // [T_qo, H] F32
+        token_scores: &Tensor, // [T_qo] F32
+        spans_abs: &[(usize, usize)],
+    ) -> Result<Tensor> {
+        let n_spans = spans_abs.len();
+        let dev = mixed.device();
+        if n_spans == 0 {
+            return Ok(Tensor::zeros((0, self.hidden_size), DType::F32, dev)?);
+        }
+        let t_qo = mixed.dim(0)?;
+        let max_len = spans_abs
+            .iter()
+            .map(|&(s, e)| e.saturating_sub(s))
+            .max()
+            .unwrap_or(0);
+        if max_len == 0 || t_qo == 0 {
+            return Ok(Tensor::zeros((n_spans, self.hidden_size), DType::F32, dev)?);
+        }
+
+        if max_len <= VECTORIZED_SPAN_MAX_LEN && n_spans * max_len <= VECTORIZED_SPAN_MAX_CELLS {
+            let total_cells = n_spans * max_len;
+            let mut gather_idx = vec![0u32; total_cells];
+            let mut add_mask = vec![-1e9_f32; total_cells];
+            let mut valid_span = vec![1.0_f32; n_spans];
+            let mut any_empty = false;
+
+            for (i, &(s, e)) in spans_abs.iter().enumerate() {
+                let len = e.saturating_sub(s);
+                let row_off = i * max_len;
+                if len == 0 {
+                    any_empty = true;
+                    valid_span[i] = 0.0;
+                    // Keep slot 0 unmasked so softmax produces finite weights, then zero the row.
+                    add_mask[row_off] = 0.0;
+                } else {
+                    for t in 0..len {
+                        gather_idx[row_off + t] = (s + t) as u32;
+                        add_mask[row_off + t] = 0.0;
+                    }
+                }
+            }
+
+            let idx_t = Tensor::from_vec(gather_idx, total_cells, dev)?;
+            let mask_t = Tensor::from_vec(add_mask, (n_spans, max_len), dev)?;
+            let gathered_scores = token_scores
+                .index_select(&idx_t, 0)?
+                .reshape((n_spans, max_len))?;
+            let attn = ops::softmax_last_dim(&(gathered_scores + mask_t)?)?.unsqueeze(1)?; // [N, 1, L]
+            let gathered_h = mixed
+                .index_select(&idx_t, 0)?
+                .reshape((n_spans, max_len, self.hidden_size))?;
+            let mut pooled = attn.matmul(&gathered_h)?.squeeze(1)?; // [N, H]
+            if any_empty {
+                let vm = Tensor::from_vec(valid_span, (n_spans, 1), dev)?;
+                pooled = pooled.broadcast_mul(&vm)?;
+            }
+            return Ok(pooled);
+        }
+
+        // Outlier long-span fallback: still reuses precomputed token_scores.
+        let mut pooled: Vec<Tensor> = Vec::with_capacity(n_spans);
+        for &(s, e) in spans_abs {
+            if e <= s {
+                pooled.push(Tensor::zeros(self.hidden_size, DType::F32, dev)?);
+                continue;
+            }
+            let sc = token_scores.narrow(0, s, e - s)?;
+            let attn = ops::softmax_last_dim(&sc)?.unsqueeze(0)?; // [1, S]
+            let seg = mixed.narrow(0, s, e - s)?.contiguous()?; // [S, H]
+            pooled.push(attn.matmul(&seg)?.squeeze(0)?);
+        }
+        Ok(Tensor::stack(&pooled, 0)?)
+    }
+
+    fn pool_packed_batch(
+        &self,
+        mixed: &Tensor,
+        item_windows: &[(usize, usize, usize)],
+        q_spans: &[(usize, usize)],
+        o_spans_list: &[Vec<(usize, usize)>],
+    ) -> Result<(Tensor, Tensor, Tensor, Vec<usize>)> {
+        let q_cnt = item_windows.len();
+        let dev = mixed.device();
+        let k_list: Vec<usize> = o_spans_list.iter().map(|v| v.len()).collect();
+        let max_k = k_list.iter().copied().max().unwrap_or(1).max(1);
+
+        let t_qo = mixed.dim(0)?;
+        if t_qo == 0 {
+            let q_vecs = Tensor::zeros((q_cnt, self.hidden_size), DType::F32, dev)?;
+            let o_vecs = Tensor::zeros((q_cnt, max_k, self.hidden_size), DType::F32, dev)?;
+            let mut opt_mask_vals = vec![0.0f32; q_cnt * max_k];
+            for (b, &k_i) in k_list.iter().enumerate() {
+                for j in 0..k_i {
+                    opt_mask_vals[b * max_k + j] = 1.0;
+                }
+            }
+            let opt_mask = Tensor::from_vec(opt_mask_vals, (q_cnt, max_k), dev)?;
+            return Ok((q_vecs, o_vecs, opt_mask, k_list));
+        }
+
+        // Single fused GEMM computes both Q and O token attention scores for the entire batch
+        let qo_scores = (mixed.matmul(&self.qo_query)? * self.scale)?; // [T_qo, 2]
+        let q_scores = qo_scores.i((.., 0))?.contiguous()?;
+        let o_scores = qo_scores.i((.., 1))?.contiguous()?;
+
+        let mut q_spans_abs = Vec::with_capacity(q_cnt);
+        let mut o_spans_abs = Vec::with_capacity(q_cnt * max_k);
+        let mut opt_mask_vals = vec![0.0f32; q_cnt * max_k];
+
+        for b in 0..q_cnt {
+            let (packed_off, w_start, w_len) = item_windows[b];
+            let (qs_raw, qe_raw) = q_spans[b];
+            let qs = qs_raw.saturating_sub(w_start).min(w_len);
+            let qe = qe_raw.saturating_sub(w_start).min(w_len);
+            if qe > qs {
+                q_spans_abs.push((packed_off + qs, packed_off + qe));
+            } else {
+                q_spans_abs.push((0, 0));
+            }
+
+            let k_i = k_list[b];
+            for j in 0..max_k {
+                if j < k_i {
+                    opt_mask_vals[b * max_k + j] = 1.0;
+                    let (os_raw, oe_raw) = o_spans_list[b][j];
+                    let os = os_raw.saturating_sub(w_start).min(w_len);
+                    let oe = oe_raw.saturating_sub(w_start).min(w_len);
+                    if oe > os {
+                        o_spans_abs.push((packed_off + os, packed_off + oe));
+                    } else {
+                        o_spans_abs.push((0, 0));
+                    }
+                } else {
+                    o_spans_abs.push((0, 0));
+                }
+            }
+        }
+
+        let q_vecs = self.pool_indexed_spans(mixed, &q_scores, &q_spans_abs)?; // [Q, H]
+        let o_vecs = self
+            .pool_indexed_spans(mixed, &o_scores, &o_spans_abs)?
+            .reshape((q_cnt, max_k, self.hidden_size))?; // [Q, max_k, H]
+        let opt_mask = Tensor::from_vec(opt_mask_vals, (q_cnt, max_k), dev)?;
+
+        Ok((q_vecs, o_vecs, opt_mask, k_list))
     }
 }
 
@@ -306,6 +529,28 @@ impl HybridSetAttentionHead {
         Ok(out)
     }
 
+    /// Batched hot-path scoring directly from `PackedTappedSpans`.
+    pub fn score_packed_batch_with_vecs(
+        &self,
+        packed: &PackedTappedSpans,
+        q_spans: &[(usize, usize)],
+        o_spans_list: &[Vec<(usize, usize)>],
+        q_types: &[usize],
+    ) -> Result<HeadBatchOutputs> {
+        let mixed = match &self.scalar_mix {
+            Some(sm) => sm.mix_packed(packed, q_types)?,
+            None => packed
+                .layer_taps
+                .last()
+                .context("missing last hidden tap")?
+                .to_dtype(DType::F32)?,
+        };
+        let (q_vecs, o_vecs, opt_mask, k_list) =
+            self.span_pool
+                .pool_packed_batch(&mixed, &packed.item_windows, q_spans, o_spans_list)?;
+        self.score_pooled_vecs(q_vecs, o_vecs, opt_mask, k_list, q_types)
+    }
+
     pub fn score_tapped_batch_with_vecs(
         &self,
         item_taps: &[(usize, Vec<Tensor>)],
@@ -358,6 +603,20 @@ impl HybridSetAttentionHead {
         }
         let o_vecs = Tensor::stack(&padded_o, 0)?; // [Q, max_k, H]
         let opt_mask = Tensor::from_vec(opt_mask_vals, (q_cnt, max_k), &self.device)?;
+
+        self.score_pooled_vecs(q_vecs, o_vecs, opt_mask, k_list, q_types)
+    }
+
+    fn score_pooled_vecs(
+        &self,
+        q_vecs: Tensor,
+        o_vecs: Tensor,
+        opt_mask: Tensor,
+        k_list: Vec<usize>,
+        q_types: &[usize],
+    ) -> Result<HeadBatchOutputs> {
+        let q_cnt = k_list.len();
+        let max_k = o_vecs.dim(1)?;
 
         let qf = self.q_proj.forward(&q_vecs)?; // [Q, W]
         let mut of = self.o_proj.forward(&o_vecs)?; // [Q, max_k, W]
@@ -425,5 +684,136 @@ impl HybridSetAttentionHead {
             opt_mask,
             k_list,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{QTYPE_CHOICE, QTYPE_NOUL, QTYPE_SCORE};
+
+    fn make_vec(n: usize, seed: f32) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i as f32) * 0.37 + seed) * 1.13).sin() * 0.7)
+            .collect()
+    }
+
+    #[test]
+    fn packed_scalar_mix_and_span_pool_match_reference() -> Result<()> {
+        let dev = Device::Cpu;
+        let h = 16usize;
+        let n_sel = 4usize;
+
+        let norms: Vec<Tensor> = (0..n_sel)
+            .map(|i| {
+                Tensor::from_vec(
+                    (0..h).map(|j| 0.8 + 0.05 * ((i + j) as f32)).collect(),
+                    h,
+                    &dev,
+                )
+            })
+            .collect::<candle_core::Result<_>>()?;
+        let weights = vec![
+            vec![0.10, 0.20, 0.30, 0.40],
+            vec![0.40, 0.30, 0.20, 0.10],
+            vec![0.25, 0.25, 0.25, 0.25],
+        ];
+        let gamma = vec![1.15f32, 0.85, 1.35];
+        let sm = LayerScalarMix {
+            per_type: true,
+            weights,
+            gamma,
+            norms,
+        };
+
+        let q_query = Tensor::from_vec(make_vec(h, 0.5), (h, 1), &dev)?;
+        let o_query = Tensor::from_vec(make_vec(h, 2.3), (h, 1), &dev)?;
+        let qo_query = Tensor::cat(&[&q_query, &o_query], 1)?.contiguous()?;
+        let pool = AttentiveSpanPool {
+            q_query,
+            o_query,
+            qo_query,
+            hidden_size: h,
+            scale: 1.0 / (h as f64).sqrt(),
+        };
+
+        // 3 items with mixed q_types, variable window offsets, variable K, and an empty option span
+        let item_lens = [10usize, 14, 7];
+        let w_starts = [5usize, 20, 0];
+        let q_types = [QTYPE_NOUL, QTYPE_CHOICE, QTYPE_SCORE];
+        let q_spans = [(5, 8), (21, 26), (0, 3)];
+        let o_spans_list = vec![
+            vec![(8, 11), (11, 15)],
+            vec![(26, 29), (29, 31), (31, 34), (34, 34)], // includes empty span
+            vec![(3, 5), (5, 7), (2, 4)],
+        ];
+
+        let mut item_taps: Vec<(usize, Vec<Tensor>)> = Vec::new();
+        let mut packed_per_layer: Vec<Vec<Tensor>> = vec![Vec::new(); n_sel];
+        let mut item_windows: Vec<(usize, usize, usize)> = Vec::new();
+        let mut offset = 0usize;
+
+        for b in 0..3 {
+            let mut taps_b = Vec::with_capacity(n_sel);
+            for l in 0..n_sel {
+                let t = Tensor::from_vec(
+                    make_vec(item_lens[b] * h, (b * 10 + l) as f32),
+                    (item_lens[b], h),
+                    &dev,
+                )?;
+                packed_per_layer[l].push(t.clone());
+                taps_b.push(t);
+            }
+            item_taps.push((w_starts[b], taps_b));
+            item_windows.push((offset, w_starts[b], item_lens[b]));
+            offset += item_lens[b];
+        }
+
+        let layer_taps: Vec<Tensor> = packed_per_layer
+            .into_iter()
+            .map(|parts| Tensor::cat(&parts, 0))
+            .collect::<candle_core::Result<_>>()?;
+        let packed = PackedTappedSpans {
+            layer_taps,
+            item_windows,
+            total_qo_tokens: offset,
+        };
+
+        // Packed vectorized path
+        let mixed_packed = sm.mix_packed(&packed, &q_types)?;
+        let (q_batched, o_batched, mask_batched, k_list) =
+            pool.pool_packed_batch(&mixed_packed, &packed.item_windows, &q_spans, &o_spans_list)?;
+
+        // Reference per-item path
+        let max_k = 4usize;
+        let mut q_ref_list = Vec::new();
+        let mut o_ref_list = Vec::new();
+        for b in 0..3 {
+            let hid = sm.mix_item(&item_taps[b].1, q_types[b])?;
+            let qv = pool.pool_spans(&hid, &[q_spans[b]], true, w_starts[b])?.squeeze(0)?;
+            let ov = pool.pool_spans(&hid, &o_spans_list[b], false, w_starts[b])?;
+            q_ref_list.push(qv);
+            let k_i = o_spans_list[b].len();
+            if k_i < max_k {
+                let pad = Tensor::zeros((max_k - k_i, h), DType::F32, &dev)?;
+                o_ref_list.push(Tensor::cat(&[ov, pad], 0)?);
+            } else {
+                o_ref_list.push(ov);
+            }
+        }
+        let q_ref = Tensor::stack(&q_ref_list, 0)?;
+        let o_ref = Tensor::stack(&o_ref_list, 0)?;
+
+        assert_eq!(k_list, vec![2, 4, 3]);
+        let q_diff: f32 = (&q_batched - &q_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        let o_diff: f32 = (&o_batched - &o_ref)?.abs()?.flatten_all()?.max(0)?.to_scalar()?;
+        assert!(q_diff < 1e-5, "q_vecs max diff {q_diff} >= 1e-5");
+        assert!(o_diff < 1e-5, "o_vecs max diff {o_diff} >= 1e-5");
+
+        let mask_vals: Vec<Vec<f32>> = mask_batched.to_vec2()?;
+        assert_eq!(mask_vals[0], vec![1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(mask_vals[1], vec![1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(mask_vals[2], vec![1.0, 1.0, 1.0, 0.0]);
+        Ok(())
     }
 }

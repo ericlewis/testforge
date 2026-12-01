@@ -1,14 +1,167 @@
 use anyhow::{bail, Result};
 use candle_core::{DType, Device};
 use clap::Parser;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tracing::info;
 
 use herb_serve::api::{build_router, AppState};
 use herb_serve::batcher::{BatcherConfig, DynamicBatcher};
 use herb_serve::model::HerbEngine;
-use herb_serve::render::OverflowPolicy;
+use herb_serve::render::{OverflowPolicy, SequencePass, QTYPE_NOUL};
+
+#[cfg(target_os = "linux")]
+fn enable_tcp_quickack(stream: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_QUICKACK: i32 = 12;
+    extern "C" {
+        fn setsockopt(
+            sockfd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const std::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+    let val: i32 = 1;
+    unsafe {
+        let _ = setsockopt(
+            stream.as_raw_fd(),
+            IPPROTO_TCP,
+            TCP_QUICKACK,
+            (&val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enable_tcp_quickack(_stream: &TcpStream) {}
+
+/// `TcpStream` wrapper that sets `TCP_NODELAY` and re-arms Linux `TCP_QUICKACK`
+/// whenever a read transitions to `Poll::Pending` mid-request (e.g. split HTTP/1.1
+/// headers + body from ingress proxies), eliminating 40ms `TCP_DELACK_MIN` stalls
+/// on both fresh and keep-alive connections.
+struct QuickAckStream {
+    inner: TcpStream,
+    saw_read: bool,
+}
+
+impl QuickAckStream {
+    fn new(inner: TcpStream) -> Self {
+        let _ = inner.set_nodelay(true);
+        enable_tcp_quickack(&inner);
+        Self {
+            inner,
+            saw_read: false,
+        }
+    }
+}
+
+impl AsyncRead for QuickAckStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &res {
+            Poll::Ready(Ok(())) if buf.filled().len() > before => {
+                self.saw_read = true;
+            }
+            Poll::Pending if self.saw_read => {
+                self.saw_read = false;
+                enable_tcp_quickack(&self.inner);
+            }
+            _ => {}
+        }
+        res
+    }
+}
+
+impl AsyncWrite for QuickAckStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.saw_read = false;
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.saw_read = false;
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+struct QuickAckTcpListener(TcpListener);
+
+impl axum::serve::Listener for QuickAckTcpListener {
+    type Io = QuickAckStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.0.accept().await {
+                Ok((stream, addr)) => return (QuickAckStream::new(stream), addr),
+                Err(err) => {
+                    tracing::warn!(error = %err, "TCP accept error; backing off briefly");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+fn run_startup_warmup(engine: &HerbEngine) -> Result<()> {
+    let sep = engine.tokenizer.sep_id.unwrap_or(1);
+    let bos = engine.tokenizer.bos_id.unwrap_or(sep);
+    let ids = vec![
+        bos, 1, 1, sep, 1, 1, 1, sep, 1, 1, sep, 1, 1, sep, 1, 1,
+    ];
+    let pass = SequencePass {
+        unpadded_len: ids.len(),
+        input_ids: ids,
+        q_span: (4, 7),
+        o_spans: vec![(8, 10), (11, 13)],
+        q_type_id: QTYPE_NOUL,
+        truncated: false,
+        dropped_state_tokens: 0,
+        media: None,
+        raw_q_ids: None,
+        raw_o_ids: None,
+    };
+    let _ = engine.score_batch(&[pass], true)?;
+    Ok(())
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "herb-serve", about = "Zero-Python Rust inference server for Herb typed decision models")]
@@ -76,6 +229,10 @@ struct Args {
 
     #[arg(long, env = "HERB_ALLOW_ANY_MODEL", default_value_t = false)]
     allow_any_model: bool,
+
+    /// Run a tiny dummy forward pass at startup to warm CUDA/cuBLAS/FA2 kernels before serving
+    #[arg(long, env = "HERB_WARMUP", default_value_t = true, action = clap::ArgAction::Set)]
+    warmup: bool,
 
     #[arg(long, env = "HERB_API_KEY")]
     api_key: Option<String>,
@@ -219,6 +376,15 @@ async fn main() -> Result<()> {
         "Model loaded"
     );
 
+    if args.warmup {
+        let tw = std::time::Instant::now();
+        if let Err(err) = run_startup_warmup(&engine) {
+            tracing::warn!(error = %err, "Startup warmup pass failed (continuing)");
+        } else {
+            info!(warmup_ms = tw.elapsed().as_millis(), "Startup kernel warmup complete");
+        }
+    }
+
     let max_seq_len = args
         .max_seq_len
         .or(engine.decision_config.max_seq_len)
@@ -267,7 +433,7 @@ async fn main() -> Result<()> {
     let app = build_router(state);
     let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
     info!(%addr, "Listening for TypeSafe /v1/systemone requests");
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = QuickAckTcpListener(TcpListener::bind(addr).await?);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
