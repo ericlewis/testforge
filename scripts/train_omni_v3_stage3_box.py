@@ -49,6 +49,7 @@ from testforge.modeling.herb_omni_v3 import (  # noqa: E402
     compute_spatial_box_v3_loss,
     modality_lora_context,
 )
+from testforge.training.losses import is_zero_wd_param  # noqa: E402
 from run_omni_v3_spark_gpu import (  # noqa: E402
     _load_media_preprocessors,
     encode_image_to_span,
@@ -183,27 +184,33 @@ def main(argv: list[str] | None = None) -> int:
     for p in model.parameters():
         p.requires_grad_(False)
     box_lora_params: list[torch.nn.Parameter] = []
-    box_head_params: list[torch.nn.Parameter] = []
+    box_head_decay: list[torch.nn.Parameter] = []
+    box_head_nodecay: list[torch.nn.Parameter] = []
     for name, p in model.named_parameters():
         if name.endswith(".box_lora_A") or name.endswith(".box_lora_B"):
             p.requires_grad_(True)
             box_lora_params.append(p)
         elif name.startswith("box_head."):
             p.requires_grad_(True)
-            box_head_params.append(p)
+            if is_zero_wd_param(name, ndim=p.ndim):
+                box_head_nodecay.append(p)
+            else:
+                box_head_decay.append(p)
 
+    box_head_params = box_head_decay + box_head_nodecay
     print(
         f"[stage3-box-lora] Trainable params: box_lora={sum(p.numel() for p in box_lora_params):,} "
-        f"box_head={sum(p.numel() for p in box_head_params):,}",
+        f"box_head={sum(p.numel() for p in box_head_params):,} (zero_wd={len(box_head_nodecay)})",
         flush=True,
     )
 
     pgs = [
-        {"params": box_lora_params, "lr": float(args.lr_box_lora), "base_lr": float(args.lr_box_lora)},
-        {"params": box_head_params, "lr": float(args.lr_box_head), "base_lr": float(args.lr_box_head)},
+        {"params": box_lora_params, "lr": float(args.lr_box_lora), "base_lr": float(args.lr_box_lora), "weight_decay": 0.01},
+        {"params": box_head_decay, "lr": float(args.lr_box_head), "base_lr": float(args.lr_box_head), "weight_decay": 0.01},
+        {"params": box_head_nodecay, "lr": float(args.lr_box_head), "base_lr": float(args.lr_box_head), "weight_decay": 0.0},
     ]
     all_trainable = box_lora_params + box_head_params
-    opt = torch.optim.AdamW(pgs, weight_decay=0.01)
+    opt = torch.optim.AdamW(pgs)
     warmup = max(20, int(0.08 * args.steps))
     rng = random.Random(int(args.seed))
 
