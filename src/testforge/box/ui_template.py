@@ -403,6 +403,48 @@ WORKBENCH_HTML = r"""<!doctype html>
     transition: border-color 0.14s, transform 0.14s;
   }
   .span-rail-chip:hover, .span-rail-chip.is-hot { border-color: var(--lime); color: var(--fg); transform: translateY(-1px); }
+
+  /* ---- External Benchmarks & Wave 1 Latency Scorecard (View 3) ---- */
+  .scorecard-kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 10px;
+  }
+  .scorecard-hero {
+    padding: 13px 15px; border-radius: 12px; background: var(--well);
+    border: 1px solid var(--border); display: flex; flex-direction: column; gap: 5px;
+  }
+  .scorecard-hero.is-emerald {
+    border-color: rgba(60, 208, 140, 0.34);
+    background: linear-gradient(160deg, rgba(60, 208, 140, 0.08), rgba(11, 15, 13, 0.92));
+  }
+  .scorecard-hero-val {
+    font: 700 24px/1.1 var(--mono); color: var(--fg); letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+  .scorecard-hero-val .accent { color: var(--lime); }
+  .scorecard-bars { display: flex; flex-direction: column; gap: 8px; }
+  .sc-bar-row {
+    display: grid; grid-template-columns: 155px 1fr 78px; align-items: center; gap: 10px;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .sc-bar-track {
+    height: 9px; border-radius: 999px; background: rgba(255, 255, 255, 0.07);
+    overflow: hidden;
+  }
+  .sc-bar-fill {
+    display: block; height: 100%; border-radius: 999px;
+    transition: width 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .sc-bar-fill.is-herb { background: linear-gradient(90deg, var(--emerald), var(--lime)); }
+  .sc-bar-fill.is-comp { background: rgba(164, 184, 174, 0.35); }
+  .sc-bar-fill.is-before { background: rgba(242, 106, 65, 0.72); }
+  .sc-bar-val {
+    text-align: right; font: 600 11.5px/1 var(--mono); color: var(--fg);
+    font-variant-numeric: tabular-nums;
+  }
+  @media (max-width: 720px) {
+    .sc-bar-row { grid-template-columns: 120px 1fr 64px; }
+  }
 </style>
 </head>
 <body>
@@ -508,6 +550,40 @@ WORKBENCH_HTML = r"""<!doctype html>
         <div class="card">
           <h2>Merged Hypothesis Ledger <span id="hq-ledger-count" class="badge">0</span></h2>
           <div id="hq-ledger-table"></div>
+        </div>
+      </div>
+      <div class="card" id="hq-scorecard-card">
+        <h2>
+          External Benchmarks &amp; Wave 1 Latency Scorecard
+          <span class="row-actions">
+            <span id="sc-source-badge" class="badge lime">Loading…</span>
+            <button type="button" class="btn sm is-active" data-sc-filter="wins">Top Wins</button>
+            <button type="button" class="btn sm" data-sc-filter="all">All Signals</button>
+            <button type="button" class="btn sm" id="btn-sc-refresh">↻ Refresh</button>
+          </span>
+        </h2>
+        <p class="sub">Live receipts aggregated via <code>GET /api/benchmarks/scorecard</code> (Wave 1 Rust <code>QuickAckStream</code> latency, <code>SpatialBoxHead v2.5</code> sealed cross-ref <code>box</code>, <code>router-signal-suite</code> zero-shot wins, and <code>v2.1.1</code> OOD calibration).</p>
+        <div id="sc-hero-kpis" class="scorecard-kpis"></div>
+        <div class="grid-2">
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="font-size:12.5px">Wave 1 Live Latency (<code>herb.ericlewis.ai</code>)</strong>
+              <span id="sc-lat-badge" class="badge ok">2.54× faster</span>
+            </div>
+            <div id="sc-latency-bars" class="scorecard-bars"></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
+              <strong style="font-size:12.5px">Multi-Image Cross-Ref <code>box</code> (<code>150</code> sealed pairs)</strong>
+              <span id="sc-box-badge" class="badge lime">9.0× vs Vela3-Vision</span>
+            </div>
+            <div id="sc-box-bars" class="scorecard-bars"></div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="font-size:12.5px"><code>herb-150m</code> Zero-Shot vs <code>0.6B</code> / <code>Vela 2.0</code></strong>
+              <span id="sc-router-badge" class="badge sky">router-signal-suite</span>
+            </div>
+            <div id="sc-router-table"></div>
+          </div>
         </div>
       </div>
     </div>
@@ -2051,10 +2127,239 @@ document.addEventListener('mouseover', (ev) => {
   }
 });
 
+/* ---- External Benchmarks & Wave 1 Latency Scorecard (View 3) ---- */
+const SCORECARD_FALLBACK = {
+  _fallback: true,
+  updated_at: '2026-12-01T01:46:25Z',
+  latency_wave1: {
+    pre_wave1_p50_ms: 127.0,
+    herb_omni_p50_ms: 50.05,
+    herb_omni_upstream_p50_ms: 19.5,
+    herb_150m_p50_ms: 46.01,
+    herb_150m_upstream_p50_ms: 16.0,
+    speedup_x: 2.54,
+    parse_gt_20ms_pct: 0.0,
+  },
+  multi_image_box: {
+    v25_rust_acc50: 0.60,
+    v25_rust_acc75: 0.425,
+    v25_rust_miou: 0.5584,
+    v25_rust_point_acc: 0.725,
+    v25_rust_distractor_confusion: 0.0167,
+    vela3_vision_acc50: 0.0667,
+    prod_single_acc50: 0.0083,
+  },
+  mm_v211_cal: {
+    models_certified: 4,
+    status: 'v2.1.1 OOD calibrated',
+  },
+  router_suite: {
+    model: 'herb-150m v1.1.4',
+    rows: [
+      { signal: 'pii', split: 'hold-wildchat', herb: 1.000, route_06b: 0.836, vela2: 0.695 },
+      { signal: 'modality', split: 'hold-arena-t2i-hard', herb: 0.9905, route_06b: 0.8952, vela2: 0.6667 },
+      { signal: 'safety', split: 'hold-coconot-contrast', herb: 0.9525, route_06b: 0.8391, vela2: 0.7573 },
+      { signal: 'tool_need', split: 'hold-bfcl', herb: 0.9425, route_06b: 0.8962, vela2: null },
+      { signal: 'tool_need', split: 'hold-xlam-irrelevance', herb: 0.9330, route_06b: 0.9130, vela2: null },
+      { signal: 'safety', split: 'hold-orbench-hard', herb: 0.7380, route_06b: 0.3850, vela2: 0.7840 },
+      { signal: 'jailbreak', split: 'hold-bipia', herb: 0.7110, route_06b: 0.5801, vela2: 0.6639 },
+      { signal: 'feedback', split: 'hold-shipped-feedback', herb: 0.5020, route_06b: 0.3520, vela2: 0.3100 },
+    ],
+  },
+};
+
+let SCORECARD_DATA = SCORECARD_FALLBACK;
+let SCORECARD_FILTER = 'wins';
+
+function normalizeScorecardPayload(raw) {
+  if (!raw || typeof raw !== 'object') return SCORECARD_FALLBACK;
+  const fb = SCORECARD_FALLBACK;
+  const latRaw = raw.latency_wave1 || {};
+  const eps = latRaw.endpoints || {};
+  const omniObj = eps['herb-omni'] || latRaw.herb_omni || latRaw.omni || {};
+  const h150Obj = eps['herb-150m'] || latRaw.herb_150m || latRaw.herb150m || {};
+  const omniP50 = Number(omniObj.short_1q_e2e_p50_ms ?? latRaw.herb_omni_p50_ms ?? omniObj.e2e_p50_ms ?? fb.latency_wave1.herb_omni_p50_ms);
+  const h150P50 = Number(h150Obj.short_1q_e2e_p50_ms ?? latRaw.herb_150m_p50_ms ?? h150Obj.e2e_p50_ms ?? fb.latency_wave1.herb_150m_p50_ms);
+  const preP50 = Number(latRaw.pre_wave1_p50_ms ?? fb.latency_wave1.pre_wave1_p50_ms);
+  const speedup = Number(latRaw.speedup_x ?? (omniP50 > 0 ? preP50 / omniP50 : fb.latency_wave1.speedup_x));
+  const parseSpikeRaw = omniObj.parse_spike_rate ?? h150Obj.parse_spike_rate ?? latRaw.parse_gt_20ms_pct ?? fb.latency_wave1.parse_gt_20ms_pct;
+  const parseSpike = Number(parseSpikeRaw <= 1.0 ? parseSpikeRaw * 100.0 : parseSpikeRaw);
+
+  const boxRaw = raw.multi_image_box || {};
+  const arms = boxRaw.arms || {};
+  const rustSpec = arms.v25_cross_ref_rust_spec || boxRaw.v25_cross_ref_rust_spec || {};
+  const v25Acc50 = Number(rustSpec.acc50 ?? boxRaw.v25_rust_acc50 ?? fb.multi_image_box.v25_rust_acc50);
+  const v25Acc75 = Number(rustSpec.acc75 ?? boxRaw.v25_rust_acc75 ?? fb.multi_image_box.v25_rust_acc75);
+  const v25Miou = Number(rustSpec.miou ?? boxRaw.v25_rust_miou ?? fb.multi_image_box.v25_rust_miou);
+  const velaAcc50 = Number(boxRaw.vela3_vision_acc50 ?? fb.multi_image_box.vela3_vision_acc50);
+  const prodAcc50 = Number(arms.zs_a_prod_single?.acc50 ?? boxRaw.prod_single_acc50 ?? fb.multi_image_box.prod_single_acc50);
+
+  const rsRaw = raw.router_suite || {};
+  const rawList = (Array.isArray(rsRaw.rows) && rsRaw.rows.length) ? rsRaw.rows : (Array.isArray(rsRaw.results) ? rsRaw.results : []);
+  let rows = [];
+  if (rawList.length) {
+    rows = rawList.map(r => {
+      const comps = r.competitors || {};
+      const c06 = comps['Decision-1.0-Route-0.6B'];
+      const cV2 = comps['Vela 2.0'];
+      const s06b = typeof c06 === 'number' ? c06 : (c06 && typeof c06 === 'object' ? c06.score : (r.route_06b ?? null));
+      const sVela = typeof cV2 === 'number' ? cV2 : (cV2 && typeof cV2 === 'object' ? cV2.score : (r.vela2 ?? null));
+      return {
+        signal: r.signal || '',
+        split: r.split || '',
+        herb: Number(r.herb_score ?? r.herb ?? 0),
+        route_06b: s06b == null ? null : Number(s06b),
+        vela2: sVela == null ? null : Number(sVela),
+      };
+    });
+  } else {
+    rows = fb.router_suite.rows;
+  }
+
+  const anyLive = Boolean(!raw._fallback && (latRaw.available || rsRaw.available || boxRaw.available || raw.mm_v211_cal?.available));
+  return {
+    _fallback: !anyLive,
+    updated_at: raw.updated_at || fb.updated_at,
+    latency_wave1: {
+      pre_wave1_p50_ms: preP50,
+      herb_omni_p50_ms: omniP50,
+      herb_omni_upstream_p50_ms: Number(omniObj.upstream_p50_ms ?? latRaw.herb_omni_upstream_p50_ms ?? fb.latency_wave1.herb_omni_upstream_p50_ms),
+      herb_150m_p50_ms: h150P50,
+      herb_150m_upstream_p50_ms: Number(h150Obj.upstream_p50_ms ?? latRaw.herb_150m_upstream_p50_ms ?? fb.latency_wave1.herb_150m_upstream_p50_ms),
+      speedup_x: speedup,
+      parse_gt_20ms_pct: parseSpike,
+    },
+    multi_image_box: {
+      v25_rust_acc50: v25Acc50,
+      v25_rust_acc75: v25Acc75,
+      v25_rust_miou: v25Miou,
+      vela3_vision_acc50: velaAcc50,
+      prod_single_acc50: prodAcc50,
+    },
+    mm_v211_cal: raw.mm_v211_cal || fb.mm_v211_cal,
+    router_suite: { model: rsRaw.model || fb.router_suite.model, rows },
+  };
+}
+
+function renderBenchmarkScorecard(raw) {
+  const sc = normalizeScorecardPayload(raw);
+  const badge = document.getElementById('sc-source-badge');
+  const kpis = document.getElementById('sc-hero-kpis');
+  const latBars = document.getElementById('sc-latency-bars');
+  const boxBars = document.getElementById('sc-box-bars');
+  const rTbl = document.getElementById('sc-router-table');
+  if (!kpis || !latBars || !boxBars || !rTbl) return;
+
+  if (badge) {
+    badge.className = 'badge ' + (sc._fallback ? 'warn' : 'ok');
+    badge.textContent = sc._fallback ? 'Offline Baseline Snapshot' : ('Live ~/bucket · ' + String(sc.updated_at || '').slice(11, 19) + 'Z');
+  }
+
+  const lat = sc.latency_wave1;
+  const bx = sc.multi_image_box;
+  const allRows = sc.router_suite.rows || [];
+  const winRows = allRows.filter(r => {
+    const beat06 = r.route_06b != null && r.herb > r.route_06b;
+    const beatV2 = r.vela2 != null && r.herb > r.vela2;
+    return beat06 || beatV2;
+  });
+
+  kpis.innerHTML = ''
+    + '<div class="scorecard-hero is-emerald">'
+    + '<span class="kpi-lbl">Wave 1 Live E2E Latency</span>'
+    + '<span class="scorecard-hero-val"><span class="accent">' + lat.speedup_x.toFixed(2) + '×</span> faster</span>'
+    + '<span class="sub">' + lat.pre_wave1_p50_ms.toFixed(0) + 'ms → ' + lat.herb_omni_p50_ms.toFixed(1) + 'ms (omni) · ' + lat.herb_150m_p50_ms.toFixed(1) + 'ms (150M) · ' + lat.parse_gt_20ms_pct.toFixed(1) + '% parse&gt;20ms</span>'
+    + '</div>'
+    + '<div class="scorecard-hero is-emerald">'
+    + '<span class="kpi-lbl">SpatialBoxHead v2.5 (117K / 459 KB)</span>'
+    + '<span class="scorecard-hero-val"><span class="accent">' + (bx.v25_rust_acc50 * 100).toFixed(1) + '%</span> Acc@50</span>'
+    + '<span class="sub">vs ' + (bx.vela3_vision_acc50 * 100).toFixed(1) + '% Vela3-Vision (1.48B) · mIoU ' + bx.v25_rust_miou.toFixed(3) + ' · Acc@75 ' + (bx.v25_rust_acc75 * 100).toFixed(1) + '%</span>'
+    + '</div>'
+    + '<div class="scorecard-hero">'
+    + '<span class="kpi-lbl">Zero-Shot Router Wins (150M vs 0.6B/V2)</span>'
+    + '<span class="scorecard-hero-val"><span class="accent">' + winRows.length + '</span> / ' + allRows.length + ' splits</span>'
+    + '<span class="sub">Beats 4× larger 0.6B on BFCL (94.3%), WildChat PII (100%), OR-Bench (+35.3pp) · v2.1.1 OOD cal</span>'
+    + '</div>';
+
+  const maxMs = Math.max(lat.pre_wave1_p50_ms, lat.herb_omni_p50_ms, lat.herb_150m_p50_ms, 1);
+  const latItems = [
+    { label: 'Pre-Wave 1 (DelACK)', ms: lat.pre_wave1_p50_ms, cls: 'is-before' },
+    { label: 'herb-omni Wave 1', ms: lat.herb_omni_p50_ms, cls: 'is-herb' },
+    { label: 'herb-150m Wave 1', ms: lat.herb_150m_p50_ms, cls: 'is-herb' },
+  ];
+  latBars.innerHTML = latItems.map(it => {
+    const w = Math.max(4, Math.min(100, (it.ms / maxMs) * 100));
+    return '<div class="sc-bar-row">'
+      + '<span>' + esc(it.label) + '</span>'
+      + '<span class="sc-bar-track"><span class="sc-bar-fill ' + it.cls + '" style="width:' + w.toFixed(1) + '%"></span></span>'
+      + '<span class="sc-bar-val">' + it.ms.toFixed(1) + 'ms</span>'
+      + '</div>';
+  }).join('');
+
+  const boxItems = [
+    { label: 'SpatialBoxHead v2.5', v: bx.v25_rust_acc50, cls: 'is-herb' },
+    { label: 'Vela3-Vision (1.48B)', v: bx.vela3_vision_acc50, cls: 'is-comp' },
+    { label: 'v2.1 Single-Img ZS', v: bx.prod_single_acc50, cls: 'is-comp' },
+  ];
+  boxBars.innerHTML = boxItems.map(it => {
+    const w = Math.max(2, Math.min(100, it.v * 100));
+    return '<div class="sc-bar-row">'
+      + '<span>' + esc(it.label) + '</span>'
+      + '<span class="sc-bar-track"><span class="sc-bar-fill ' + it.cls + '" style="width:' + w.toFixed(1) + '%"></span></span>'
+      + '<span class="sc-bar-val">' + (it.v * 100).toFixed(1) + '%</span>'
+      + '</div>';
+  }).join('');
+
+  const shown = (SCORECARD_FILTER === 'wins' ? (winRows.length ? winRows : allRows) : allRows).slice(0, 12);
+  rTbl.innerHTML = '<table class="tbl"><thead><tr><th>Signal / Split</th><th>herb-150m</th><th>0.6B</th><th>Vela 2.0</th><th>Δ vs 0.6B</th></tr></thead><tbody>'
+    + shown.map(r => {
+      const hPct = (Number(r.herb || 0) * 100).toFixed(1) + '%';
+      const bPct = r.route_06b == null ? '—' : ((Number(r.route_06b) * 100).toFixed(1) + '%');
+      const vPct = r.vela2 == null ? '—' : ((Number(r.vela2) * 100).toFixed(1) + '%');
+      const delta = r.route_06b == null ? null : ((Number(r.herb || 0) - Number(r.route_06b)) * 100);
+      const dBadge = delta == null
+        ? '<span class="badge">—</span>'
+        : '<span class="badge ' + (delta >= 0 ? 'ok' : 'warn') + '">' + (delta >= 0 ? '+' : '') + delta.toFixed(1) + 'pp</span>';
+      return '<tr>'
+        + '<td><strong>' + esc(r.signal) + '</strong> <span class="code" style="color:var(--dim)">' + esc(r.split) + '</span></td>'
+        + '<td class="code" style="color:var(--lime)"><strong>' + hPct + '</strong></td>'
+        + '<td class="code">' + bPct + '</td>'
+        + '<td class="code">' + vPct + '</td>'
+        + '<td>' + dBadge + '</td>'
+        + '</tr>';
+    }).join('') + '</tbody></table>';
+
+  document.querySelectorAll('button[data-sc-filter]').forEach(b => {
+    b.classList.toggle('is-active', b.getAttribute('data-sc-filter') === SCORECARD_FILTER);
+  });
+}
+
+async function refreshBenchmarkScorecard() {
+  try {
+    const r = await fetch('/api/benchmarks/scorecard');
+    if (r.ok) {
+      SCORECARD_DATA = await r.json();
+      renderBenchmarkScorecard(SCORECARD_DATA);
+      return;
+    }
+  } catch (_) {}
+  renderBenchmarkScorecard(SCORECARD_FALLBACK);
+}
+
+document.querySelectorAll('button[data-sc-filter]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    SCORECARD_FILTER = btn.getAttribute('data-sc-filter') || 'wins';
+    renderBenchmarkScorecard(SCORECARD_DATA);
+  });
+});
+document.getElementById('btn-sc-refresh')?.addEventListener('click', () => refreshBenchmarkScorecard());
+
 (async () => {
   buildChronoTicks();
   renderSpanDemo();
+  renderBenchmarkScorecard(SCORECARD_FALLBACK);
   await loadLiveHerbCatalog();
+  await refreshBenchmarkScorecard();
   await refreshFast();
   await refreshLive();
 })();
