@@ -140,9 +140,58 @@ def remap_bucket_path(path: str | Path, *, home_dir: Path | None = None) -> str:
 
 
 def is_omni_v3_trainable_dir(model_id_or_path: str | Path, *, home_dir: Path | None = None) -> bool:
-    """Return True if `model_id_or_path` is a local Omni v3 delta checkpoint (`omni_v3_trainable.safetensors` + `config.json`)."""
+    """Return True if `model_id_or_path` is a local Omni v3 delta dir (`omni_v3_trainable.safetensors`) or file."""
     p = Path(remap_bucket_path(model_id_or_path, home_dir=home_dir))
-    return p.is_dir() and (p / "omni_v3_trainable.safetensors").is_file() and (p / "config.json").is_file()
+    if p.is_file() and p.name == "omni_v3_trainable.safetensors":
+        return True
+    return p.is_dir() and (p / "omni_v3_trainable.safetensors").is_file()
+
+
+def _resolve_omni_v3_config_dict(
+    cand_path: Path,
+    sd: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Resolve `HerbOmniV3Config` dict from `config.json`, `omni_v3_wave2_report.json`, or tensor shapes."""
+    cdir = cand_path.parent if cand_path.is_file() else cand_path
+    cfg_p = cdir / "config.json"
+    if cfg_p.is_file():
+        return json.loads(cfg_p.read_text(encoding="utf-8"))
+
+    # Infer rank from lora_A tensor shapes as ground truth
+    lora_a_keys = [k for k in sd.keys() if k.endswith(".lora_A")]
+    inferred_rank = int(sd[lora_a_keys[0]].shape[0]) if lora_a_keys else 0
+    lora_alpha = float(inferred_rank) if inferred_rank > 0 else 32.0
+    default_img_toks = 64
+    highres_toks = 144
+
+    for rep_name in ("omni_v3_wave2_report.json", "omni_v3_pilot_report.json"):
+        rp = cdir / rep_name
+        if rp.is_file():
+            rep = json.loads(rp.read_text(encoding="utf-8"))
+            rcfg = rep.get("config") or {}
+            if "modality_lora" in rcfg and "hidden_size" in rcfg:
+                return dict(rcfg)
+            if "lora_rank" in rcfg:
+                inferred_rank = int(rcfg["lora_rank"])
+            if "lora_alpha" in rcfg:
+                lora_alpha = float(rcfg["lora_alpha"])
+            if "default_image_tokens" in rcfg:
+                default_img_toks = int(rcfg["default_image_tokens"])
+            if "highres_image_tokens" in rcfg:
+                highres_toks = int(rcfg["highres_image_tokens"])
+            elif "highres_box_tokens" in rcfg:
+                highres_toks = int(rcfg["highres_box_tokens"])
+            break
+
+    return {
+        "fusion_mode": "early_inline",
+        "hidden_size": 768,
+        "num_hidden_layers": 24,
+        "default_image_tokens": default_img_toks,
+        "highres_box_tokens": highres_toks,
+        "shared_state_dense_sdpa_max_len": 1024,
+        "modality_lora": {"rank": inferred_rank, "alpha": lora_alpha},
+    }
 
 
 def _resolve_default_asset_ref(
@@ -621,8 +670,10 @@ def load_omni_v3_trainable_candidate(
 
     from testforge.modeling.herb_omni_v3 import HerbOmniV3, HerbOmniV3Config
 
-    cdir = Path(remap_bucket_path(cand_dir))
-    cfg_dict = json.loads((cdir / "config.json").read_text(encoding="utf-8"))
+    cpath = Path(remap_bucket_path(cand_dir))
+    ckpt_file = cpath if cpath.is_file() else (cpath / "omni_v3_trainable.safetensors")
+    sd = load_file(str(ckpt_file), device="cpu")
+    cfg_dict = _resolve_omni_v3_config_dict(cpath, sd)
     cfg_v3 = HerbOmniV3Config.from_dict(cfg_dict)
     use_lora = cfg_v3.modality_lora.rank > 0
 
@@ -660,10 +711,9 @@ def load_omni_v3_trainable_candidate(
         attach_lora=use_lora,
     ).to(device)
 
-    sd = load_file(str(cdir / "omni_v3_trainable.safetensors"), device="cpu")
     _, unexpected = model.load_state_dict(sd, strict=False)
     if unexpected:
-        raise ValueError(f"Unexpected keys loading {cdir / 'omni_v3_trainable.safetensors'}: {unexpected[:10]}")
+        raise ValueError(f"Unexpected keys loading {ckpt_file}: {unexpected[:10]}")
     model.eval()
     return HerbOmniV3EvalAdapter(
         model,

@@ -941,7 +941,23 @@ def test_is_omni_v3_trainable_dir_detection(tmp_path: Path) -> None:
     assert not ev.is_omni_v3_trainable_dir(d)
     (d / "omni_v3_trainable.safetensors").write_bytes(b"stub")
     assert ev.is_omni_v3_trainable_dir(d)
+    assert ev.is_omni_v3_trainable_dir(d / "omni_v3_trainable.safetensors")
     assert not ev.is_omni_v3_trainable_dir("ericlewis/herb-omni")
+
+    # Wave 2 compact adapter dir (no config.json, only omni_v3_wave2_report.json + safetensors)
+    d2 = tmp_path / "w2_cont_r64_hi256_noul15"
+    d2.mkdir()
+    (d2 / "omni_v3_trainable.safetensors").write_bytes(b"stub")
+    (d2 / "omni_v3_wave2_report.json").write_text(
+        json.dumps({"config": {"lora_rank": 64, "lora_alpha": 64.0, "highres_image_tokens": 256}}),
+        encoding="utf-8",
+    )
+    assert ev.is_omni_v3_trainable_dir(d2)
+    cfg = ev._resolve_omni_v3_config_dict(d2, {"backbone.layers.0.q_proj.lora_A": np.zeros((64, 768))})
+    assert cfg["fusion_mode"] == "early_inline"
+    assert cfg["modality_lora"]["rank"] == 64
+    assert cfg["modality_lora"]["alpha"] == 64.0
+    assert cfg["highres_box_tokens"] == 256
 
 
 def test_omni_v3_adapter_media_normalization_and_resample() -> None:
