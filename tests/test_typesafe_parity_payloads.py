@@ -62,6 +62,26 @@ class TypeSafeParityPayloadTests(unittest.TestCase):
         self.assertLess(gt_box[0], gt_box[2])
         self.assertLess(gt_box[1], gt_box[3])
 
+        scored_dict = self.mod.evaluate_payload2_response(
+            {
+                "status": 200,
+                "ms": 40.0,
+                "x_herb_upstream": "herb-omni",
+                "body": {
+                    "answers": {
+                        "locate_water": {
+                            "box": {"top": gt_box[0], "left": gt_box[1], "bottom": gt_box[2], "right": gt_box[3]},
+                            "confidence": 0.95,
+                        },
+                        "has_water_bottle": {"noul": 0.91},
+                    }
+                },
+            },
+            gt_box,
+        )
+        self.assertTrue(scored_dict["acc50"])
+        self.assertEqual(scored_dict["iou"], 1.0)
+
         scored = self.mod.evaluate_payload2_response(
             {
                 "status": 200,

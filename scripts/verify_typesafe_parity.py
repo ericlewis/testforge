@@ -227,8 +227,11 @@ def evaluate_payload2_response(resp: dict[str, Any], gt_box: list[float]) -> dic
     loc = ans.get("locate_water", {})
     has_w = ans.get("has_water_bottle", {})
     box = None
-    if isinstance(loc.get("box"), list) and len(loc["box"]) == 4:
-        box = [float(x) for x in loc["box"]]
+    raw_box = loc.get("box")
+    if isinstance(raw_box, list) and len(raw_box) == 4:
+        box = [float(x) for x in raw_box]
+    elif isinstance(raw_box, dict) and all(k in raw_box for k in ("top", "left", "bottom", "right")):
+        box = [float(raw_box["top"]), float(raw_box["left"]), float(raw_box["bottom"]), float(raw_box["right"])]
     elif all(k in loc for k in ("top", "left", "bottom", "right")):
         box = [float(loc["top"]), float(loc["left"]), float(loc["bottom"]), float(loc["right"])]
     iou = round(compute_box_iou(box, gt_box), 4) if box else 0.0
