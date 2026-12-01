@@ -1,0 +1,27 @@
+# Herb `/v1/systemone` Multi-Language Cookbooks
+
+Zero-dependency, copy-pasteable `curl`, Python (stdlib `urllib`), and TypeScript (`fetch`) recipes for `POST /v1/systemone`.
+
+## Environment Variables
+
+```bash
+export HERB_BASE_URL="https://herb.ericlewis.ai"   # or http://localhost:8000 for local herb-serve
+export HERB_API_KEY="your-api-key"                  # optional for local unauthenticated servers
+```
+
+## Recipes
+
+| Cookbook | Primitive / Feature | Latency Target | Files |
+| :--- | :--- | :--- | :--- |
+| **10-Signal Agent Router** | `adapter: "router"` (`choice` + `noul` across 10 router signals) | `<5ms` GPU infer (`3.47ms` p50) | [`router.sh`](router_10_signal/router.sh) · [`router.py`](router_10_signal/router.py) · [`router.ts`](router_10_signal/router.ts) |
+| **PII & Hallucination Span Guard** | `type: "span"` (`mode: "pii"` + `mode: "hallucination"`) | `~10ms` GPU infer (`8.54–9.02ms` p50) | [`span_guard.sh`](span_pii_hallucination_guard/span_guard.sh) · [`span_guard.py`](span_pii_hallucination_guard/span_guard.py) · [`span_guard.ts`](span_pii_hallucination_guard/span_guard.ts) |
+| **Multimodal Image QA & Bounding Box** | `herb-omni` (`ericlewis/herb-omni-fp8`) + `assets` dict + backticked ref + `type: "box"` | `~10–20ms` GPU infer | [`multimodal_box.sh`](multimodal_image_qa_box/multimodal_box.sh) · [`multimodal_box.py`](multimodal_image_qa_box/multimodal_box.py) · [`multimodal_box.ts`](multimodal_image_qa_box/multimodal_box.ts) |
+
+## Thin Typed Clients (Zero-Dependency)
+
+Drop-in typed wrappers covering `/v1/systemone`, `/v1/models`, `/health`, all 5 question primitives, `adapter: "router"`, object-map `assets`, and `Server-Timing` telemetry parsing:
+
+- **Python (`stdlib` only):** [`clients/herb_client.py`](clients/herb_client.py)
+- **TypeScript (`fetch` only):** [`clients/herb_client.ts`](clients/herb_client.ts)
+
+> **Response Contract:** Every `/v1/systemone` response returns `Server-Timing` in headers and `usage: {"input_tokens": <int>}` in the JSON body (`output_tokens` is never emitted). See [`docs/openapi_systemone.yaml`](../docs/openapi_systemone.yaml).
