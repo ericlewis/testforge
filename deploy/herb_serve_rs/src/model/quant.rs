@@ -1118,6 +1118,7 @@ $L__BB0_8:
         handle: lt_sys::cublasLtHandle_t,
         workspace: CudaSlice<u8>,
         workspace_size: usize,
+        cc_major: i32,
         stream: Arc<CudaStream>,
         algo_cache: Mutex<HashMap<(usize, usize, usize), lt_sys::cublasLtMatmulAlgo_t>>,
     }
@@ -1166,9 +1167,14 @@ $L__BB0_8:
                 handle,
                 workspace,
                 workspace_size,
+                cc_major: major,
                 stream,
                 algo_cache: Mutex::new(HashMap::new()),
             }))
+        }
+
+        pub fn compute_cap_major(&self) -> i32 {
+            self.cc_major
         }
 
         /// Queries or retrieves the cached fastest FP8 E4M3FN Tensor Core algorithm for `(m, n, k)`.
@@ -1469,6 +1475,14 @@ $L__BB0_8:
                         std::mem::size_of_val(&trans_b),
                     )
                     .map_err(|e| anyhow::anyhow!("set TRANSB failed: {e:?}"))?;
+                    let fast_accum: i8 = 0;
+                    lt_res::set_matmul_desc_attribute(
+                        op_desc,
+                        lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                        (&fast_accum as *const i8).cast::<c_void>(),
+                        std::mem::size_of_val(&fast_accum),
+                    )
+                    .map_err(|e| anyhow::anyhow!("set FAST_ACCUM=0 failed: {e:?}"))?;
                     lt_res::set_matmul_desc_attribute(
                         op_desc,
                         lt_sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,

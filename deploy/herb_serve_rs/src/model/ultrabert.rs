@@ -770,13 +770,18 @@ impl UltrabertBackbone {
         {
             let ctx = CuBlasLtFp8Context::new(device)?;
             let n_layers = layers.len();
+            // Pre-Blackwell FP8 Tensor Cores (Ada sm_89 / Hopper sm_90) accumulate partial sums
+            // in reduced 14-bit mantissa precision before periodic FP32 promotion, so keep 2
+            // boundary layers at each end (0,1 and N-2,N-1) in BF16 on sm_89/sm_90 vs 1 at each
+            // end on Blackwell (sm_100+/sm_121 full FP32 FP8 MMA accumulators).
+            let boundary = if ctx.compute_cap_major() < 10 {
+                2usize
+            } else {
+                1usize
+            };
             let mut quantized_layers = 0usize;
             for (idx, layer) in layers.iter_mut().enumerate() {
-                // Keep boundary layers (0 and last) in BF16 and interior `o_proj` in BF16
-                // while quantizing interior `qkv_proj`, `gate_up_proj`, and `down_proj` (22/24
-                // layers) to native 1-byte cuBLASLt FP8 Tensor Cores for <2ms 150M / <3.5ms 380M
-                // with <=0.015 probability parity.
-                if n_layers <= 2 || (idx > 0 && idx + 1 < n_layers) {
+                if n_layers <= 2 * boundary || (idx >= boundary && idx + boundary < n_layers) {
                     layer.init_fp8_weights()?;
                     quantized_layers += 1;
                 }
@@ -784,6 +789,8 @@ impl UltrabertBackbone {
             tracing::info!(
                 quantized_layers,
                 total_layers = n_layers,
+                cc_major = ctx.compute_cap_major(),
+                boundary_bf16 = boundary,
                 "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on UltraBERT backbone"
             );
             (Some(ctx), true)
