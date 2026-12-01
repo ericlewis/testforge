@@ -1318,6 +1318,81 @@ class SpatialBoxHeadV3(nn.Module):
             nn.Linear(self.hidden_dim, 1),
         )
 
+        # Optional 4-channel border-suppressed SigLIP2 cross-image similarity shortcut (#274/#275):
+        # Active ONLY when `ref_vis_patches` is provided (exact 0.000000 single-image passthrough!).
+        # Warm-starts mask_logits channel 3 (z-scored interior-minus-border similarity) so cross-ref
+        # localization starts near ~59% PointAcc zero-shot on step 0 of Omni v3 training!
+        self.cross_ref_fpn_proj = nn.Conv2d(4, self.hidden_dim, kernel_size=1)
+        self.cross_ref_mask_proj = nn.Conv2d(4, 1, kernel_size=1)
+        self.cross_ref_conf_proj = nn.Linear(4, 1)
+        nn.init.zeros_(self.cross_ref_fpn_proj.weight)
+        nn.init.zeros_(self.cross_ref_fpn_proj.bias)
+        nn.init.zeros_(self.cross_ref_mask_proj.weight)
+        nn.init.zeros_(self.cross_ref_mask_proj.bias)
+        with torch.no_grad():
+            self.cross_ref_mask_proj.weight[0, 3, 0, 0] = 0.6
+        nn.init.zeros_(self.cross_ref_conf_proj.weight)
+        nn.init.zeros_(self.cross_ref_conf_proj.bias)
+
+    @staticmethod
+    def _compute_cross_ref_sim_maps(
+        scene_patches: torch.Tensor,  # [hp * wp, D]
+        hp: int,
+        wp: int,
+        ref_vis_patches: torch.Tensor | Sequence[torch.Tensor],
+        ref_grids: Sequence[tuple[int, int]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute 4-channel border-suppressed SigLIP2 similarity maps `[1, 4, hp, wp]` + `[4]` stats."""
+        from testforge.modeling.cross_image_box import compute_cross_image_similarity_maps
+
+        refs = [ref_vis_patches] if isinstance(ref_vis_patches, torch.Tensor) else list(ref_vis_patches)
+        refs = [r for r in refs if r is not None and int(r.numel()) > 0]
+        if not refs:
+            z_map = torch.zeros((1, 4, hp, wp), device=scene_patches.device, dtype=torch.float32)
+            z_stat = torch.zeros((4,), device=scene_patches.device, dtype=torch.float32)
+            return z_map, z_stat
+
+        # Compute border-suppressed interior-minus-border similarity when ref_grids available,
+        # else exact cosine [sim_max, sim_top3, sim_mean, sim_z] from cross_image_box.py
+        if ref_grids is not None and len(ref_grids) == len(refs):
+            scene_n = F.normalize(scene_patches[: hp * wp].float(), dim=-1)
+            per_ref_maps: list[torch.Tensor] = []
+            for r_p, (rh, rw) in zip(refs, ref_grids):
+                rn = F.normalize(r_p[: rh * rw].float(), dim=-1)
+                sim = scene_n @ rn.transpose(0, 1)  # [N_s, rh*rw]
+                if rh >= 3 and rw >= 3:
+                    grid_idx = torch.arange(rh * rw, device=sim.device).view(rh, rw)
+                    interior = grid_idx[1:-1, 1:-1].reshape(-1)
+                    border_mask = torch.ones(rh * rw, dtype=torch.bool, device=sim.device)
+                    border_mask[interior] = False
+                    border = torch.nonzero(border_mask, as_tuple=False).squeeze(-1)
+                    s_int = sim[:, interior]
+                    s_brd = sim[:, border]
+                    s_max = s_int.amax(dim=1) - 0.5 * s_brd.mean(dim=1)
+                    k3 = min(3, int(s_int.shape[1]))
+                    s_top3 = s_int.topk(k3, dim=1).values.mean(dim=1) - 0.5 * s_brd.mean(dim=1)
+                    s_mean = s_int.mean(dim=1) - 0.5 * s_brd.mean(dim=1)
+                else:
+                    s_max = sim.amax(dim=1)
+                    k3 = min(3, int(sim.shape[1]))
+                    s_top3 = sim.topk(k3, dim=1).values.mean(dim=1)
+                    s_mean = sim.mean(dim=1)
+                s_z = (s_max - s_max.mean()) / s_max.std(unbiased=False).clamp(min=1e-4)
+                per_ref_maps.append(torch.stack([s_max, s_top3, s_mean, s_z], dim=0).view(4, hp, wp))
+            sim_4 = torch.stack(per_ref_maps, dim=0).amax(dim=0)  # [4, hp, wp]
+        else:
+            sim_4 = compute_cross_image_similarity_maps(scene_patches[: hp * wp].float(), refs, hp, wp)
+
+        s_max_f = sim_4[0].reshape(-1)
+        s_top3_f = sim_4[1].reshape(-1)
+        s_mean_f = sim_4[2].reshape(-1)
+        s_z_f = sim_4[3].reshape(-1)
+        stats = torch.stack(
+            [s_max_f.max(), s_top3_f.max(), s_mean_f.mean(), s_z_f.max()],
+            dim=0,
+        )
+        return sim_4.unsqueeze(0), stats
+
     @staticmethod
     def _make_2d_coords(h: int, w: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ys = (torch.arange(h, device=device, dtype=torch.float32) + 0.5) / float(h)
@@ -1335,6 +1410,8 @@ class SpatialBoxHeadV3(nn.Module):
         hp: int,
         wp: int,
         query_summary: torch.Tensor | None = None,  # optional [text_dim] or [L_q, text_dim]
+        ref_vis_patches: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        ref_grids: Sequence[tuple[int, int]] | None = None,
     ) -> dict[str, torch.Tensor]:
         if hg <= 0 or wg <= 0 or hp <= 0 or wp <= 0:
             raise ValueError(f"Grid dimensions must be > 0, got coarse=({hg},{wg}), hi=({hp},{wp})")
@@ -1372,8 +1449,21 @@ class SpatialBoxHeadV3(nn.Module):
         fused = self.fpn_fuse(torch.cat([coarse_up, hi_skip], dim=1))
         f_2d = self.fpn_conv2(self.fpn_conv1(fused)).squeeze(0)  # [D, hp, wp]
 
+        # Optional cross-image SigLIP2 similarity shortcut (exact 0.0 single-image passthrough when None)
+        cross_ref_mask_delta: torch.Tensor | None = None
+        cross_ref_conf_delta: torch.Tensor | None = None
+        if ref_vis_patches is not None:
+            sim_map_4, sim_stats_4 = self._compute_cross_ref_sim_maps(
+                vp, hp, wp, ref_vis_patches, ref_grids=ref_grids
+            )
+            f_2d = f_2d + self.cross_ref_fpn_proj(sim_map_4).squeeze(0)
+            cross_ref_mask_delta = self.cross_ref_mask_proj(sim_map_4).squeeze(0).squeeze(0)
+            cross_ref_conf_delta = self.cross_ref_conf_proj(sim_stats_4).squeeze(-1)
+
         # Dense 2D foreground mask prediction
         mask_logits = self.mask_head(f_2d.unsqueeze(0)).squeeze(0).squeeze(0)  # [hp, wp]
+        if cross_ref_mask_delta is not None:
+            mask_logits = mask_logits + cross_ref_mask_delta
         mask_prob = torch.sigmoid(mask_logits)
         f_masked = f_2d * mask_prob.unsqueeze(0)
 
@@ -1455,6 +1545,8 @@ class SpatialBoxHeadV3(nn.Module):
         m_in = (mask_prob * box_w).sum()
         stats = torch.stack([s_t, e_t, s_b, e_b, s_l, e_l, s_r, e_r, m_max, m_in], dim=0)
         conf_logit = self.conf_head(torch.cat([region_feat, ctx_summary, stats], dim=0)).squeeze(-1)
+        if cross_ref_conf_delta is not None:
+            conf_logit = conf_logit + cross_ref_conf_delta
         confidence = torch.sigmoid(conf_logit)
 
         return {
@@ -1483,6 +1575,8 @@ class SpatialBoxHeadV3(nn.Module):
         hp: int,
         wp: int,
         query_summary: torch.Tensor | None = None,
+        ref_vis_patches: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        ref_grids: Sequence[tuple[int, int]] | None = None,
     ) -> dict[str, torch.Tensor]:
         return self.forward_single(
             ctx_vis=ctx_vis,
@@ -1492,6 +1586,8 @@ class SpatialBoxHeadV3(nn.Module):
             hp=hp,
             wp=wp,
             query_summary=query_summary,
+            ref_vis_patches=ref_vis_patches,
+            ref_grids=ref_grids,
         )
 
     def forward_from_sequence(
@@ -1500,6 +1596,8 @@ class SpatialBoxHeadV3(nn.Module):
         target_coord: SplicedMediaCoord,
         vis_patches: torch.Tensor,  # [hp * wp, vis_dim]
         query_summary: torch.Tensor | None = None,
+        ref_vis_patches: torch.Tensor | Sequence[torch.Tensor] | None = None,
+        ref_grids: Sequence[tuple[int, int]] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Slice `[content_start : content_end]` from `UltraBERT` output and predict box."""
         if target_coord.modality != "image":
@@ -1522,6 +1620,8 @@ class SpatialBoxHeadV3(nn.Module):
             hp=target_coord.hp,
             wp=target_coord.wp,
             query_summary=query_summary,
+            ref_vis_patches=ref_vis_patches,
+            ref_grids=ref_grids,
         )
 
 
@@ -1961,10 +2061,25 @@ class HerbOmniV3(nn.Module):
                     f"Missing pre-shuffle high-res SigLIP2 skip tensor in raw_vision_skips for {target_box_key!r}."
                 )
             coord = spliced.coord_for(target_box_key)
+            ref_patches: list[torch.Tensor] = []
+            ref_grids: list[tuple[int, int]] = []
+            seen_refs: set[str] = set()
+            for mc in spliced.media_coords:
+                if (
+                    mc.modality == "image"
+                    and mc.key != target_box_key
+                    and mc.key not in seen_refs
+                    and mc.key in raw_vision_skips
+                ):
+                    seen_refs.add(mc.key)
+                    ref_patches.append(raw_vision_skips[mc.key])
+                    ref_grids.append((mc.hp, mc.wp))
             box_out = self.box_head.forward_from_sequence(
                 last_hidden_state=last_hidden,
                 target_coord=coord,
                 vis_patches=raw_vision_skips[target_box_key],
+                ref_vis_patches=ref_patches if ref_patches else None,
+                ref_grids=ref_grids if ref_grids else None,
             )
 
         return {

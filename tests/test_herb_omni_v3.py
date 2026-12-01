@@ -630,9 +630,9 @@ def test_spatial_box_head_v3_forward_invariants_and_gradients() -> None:
 
         assert ctx_vis.grad is not None and torch.isfinite(ctx_vis.grad).all() and ctx_vis.grad.abs().sum() > 0
         assert vis_patches.grad is not None and torch.isfinite(vis_patches.grad).all() and vis_patches.grad.abs().sum() > 0
-        # Every parameter except unused optional `summary_proj` receives finite gradients
+        # Every parameter except unused optional `summary_proj` & `cross_ref_*` receives finite gradients
         for name, param in head.named_parameters():
-            if name.startswith("summary_proj."):
+            if name.startswith("summary_proj.") or name.startswith("cross_ref_"):
                 continue
             assert param.grad is not None, f"Missing gradient on {name}"
             assert torch.isfinite(param.grad).all(), f"Non-finite gradient on {name}"
@@ -934,5 +934,54 @@ def test_spatial_box_head_v3_with_query_summary_and_duplicate_placeholder_splici
     loss.backward()
     assert q_sum.grad is not None and torch.isfinite(q_sum.grad).all() and q_sum.grad.abs().sum() > 0
     for name, param in head.named_parameters():
+        if name.startswith("cross_ref_"):
+            continue
         assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad grad on {name}"
+
+
+def test_spatial_box_head_v3_cross_ref_shortcut_parity_and_border_suppression() -> None:
+    torch.manual_seed(274)
+    head = SpatialBoxHeadV3(vis_dim=32, text_dim=48, hidden_dim=32)
+    ctx_vis = torch.randn(16, 48)
+    # Build an 8x8 scene with an embedded 2x2 exemplar signature at rows 5..7, cols 5..7
+    bg = torch.randn(1, 32)
+    fg = torch.randn(1, 32)
+    fg = fg - (fg @ bg.T) / (bg.norm() ** 2 + 1e-6) * bg
+    scene = bg.repeat(64, 1) + 0.05 * torch.randn(64, 32)
+    scene_grid = scene.view(8, 8, 32)
+    scene_grid[5:7, 5:7] = fg.view(1, 1, 32)
+    vis_patches = scene_grid.reshape(64, 32).clone().requires_grad_(True)
+
+    # 1. Exact 0.000000 single-image parity when ref_vis_patches=None
+    out_single_a = head(ctx_vis=ctx_vis, hg=4, wg=4, vis_patches=vis_patches, hp=8, wp=8)
+    out_single_b = head(ctx_vis=ctx_vis, hg=4, wg=4, vis_patches=vis_patches, hp=8, wp=8, ref_vis_patches=None)
+    assert (out_single_a["box"] - out_single_b["box"]).abs().max().item() == 0.0
+    assert (out_single_a["mask_logits"] - out_single_b["mask_logits"]).abs().max().item() == 0.0
+    assert (out_single_a["conf_logit"] - out_single_b["conf_logit"]).abs().max().item() == 0.0
+
+    # 2. Border-suppressed 4x4 exemplar (border = bg, interior = fg) activates mask peak at [5:7, 5:7]
+    ref_grid = bg.repeat(16, 1).view(4, 4, 32)
+    ref_grid[1:3, 1:3] = fg.view(1, 1, 32)
+    ref_patches = ref_grid.reshape(16, 32)
+    out_ref = head(
+        ctx_vis=ctx_vis,
+        hg=4,
+        wg=4,
+        vis_patches=vis_patches,
+        hp=8,
+        wp=8,
+        ref_vis_patches=[ref_patches],
+        ref_grids=[(4, 4)],
+    )
+    delta_mask = out_ref["mask_logits"] - out_single_a["mask_logits"]
+    assert delta_mask[5:7, 5:7].mean().item() > delta_mask[0:4, 0:4].mean().item() + 0.5
+
+    # 3. Full gradient flow into all cross_ref_* shortcut params
+    head.zero_grad()
+    loss = out_ref["box"].sum() + out_ref["conf_logit"] + out_ref["mask_logits"].mean()
+    loss.backward()
+    for name, param in head.named_parameters():
+        if name.startswith("summary_proj."):
+            continue
+        assert param.grad is not None and torch.isfinite(param.grad).all(), f"Missing/NaN grad on {name}"
 
