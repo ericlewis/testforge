@@ -12,6 +12,7 @@ const CORS_ALLOW_HEADERS = [
   "TypeSafe-Danger-Zone-Audio",
   "TypeSafe-Danger-Zone-Long-Context",
   "X-Herb-Model",
+  "X-TypeSafe-API-Key",
   "X-Scale-Up-Timeout",
 ].join(", ");
 const CORS_EXPOSE_HEADERS =
@@ -23,6 +24,8 @@ const FORWARDED_HEADER_NAMES = [
   "typesafe-danger-zone-images",
   "typesafe-danger-zone-audio",
   "typesafe-danger-zone-long-context",
+  "x-herb-model",
+  "x-typesafe-api-key",
   "x-scale-up-timeout",
 ];
 
@@ -769,10 +772,15 @@ export default {
         validJson = false;
       }
 
-      const modelHint =
+      const bodyModel =
         parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string"
-          ? parsed.model
-          : headerModel;
+          ? parsed.model.trim()
+          : "";
+      const isDefaultAlias = /^(?:herb-latest|jev-latest|jev)$/i.test(bodyModel);
+      const modelHint =
+        isDefaultAlias && headerModel && headerModel.trim()
+          ? headerModel.trim()
+          : bodyModel || headerModel;
       const isMultimodal = validJson && hasMultimodalPayload(parsed);
       const selected = resolveUpstream(modelHint, env, { multimodal: isMultimodal });
 
@@ -971,7 +979,9 @@ export default {
       });
     }
 
-    const selected = resolveUpstream(headerModel, env);
+    // Non-inference routes (Next.js playground pages, static assets, and /api/* handlers)
+    // always target the primary playground origin; /api/* forwards X-Herb-Model to serverJevTransport.
+    const selected = resolveUpstream(null, env);
     const forwardBody =
       request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
     return passthrough({
