@@ -1318,6 +1318,23 @@ class SpatialBoxHeadV3(nn.Module):
             nn.Linear(self.hidden_dim, 1),
         )
 
+        # Direct 1D mask-to-edge residual shortcut (`[mask_amax, mask_mean]` -> `[top/left, bot/right]`):
+        # Prevents `y_head`/`x_head` from collapsing to uniform center-box `[0.5, 0.5, 0.5, 0.5]`
+        # under short training budgets (#344/#345) and propagates cross-ref peaks cleanly from step 0!
+        self.mask_to_y_edges = nn.Conv1d(2, 2, kernel_size=5, padding=2)
+        self.mask_to_x_edges = nn.Conv1d(2, 2, kernel_size=5, padding=2)
+        nn.init.zeros_(self.mask_to_y_edges.weight)
+        nn.init.zeros_(self.mask_to_y_edges.bias)
+        nn.init.zeros_(self.mask_to_x_edges.weight)
+        nn.init.zeros_(self.mask_to_x_edges.bias)
+        with torch.no_grad():
+            top_k = torch.tensor([-0.45, -0.20, 0.90, 0.55, 0.20], dtype=torch.float32)
+            bot_k = torch.tensor([0.20, 0.55, 0.90, -0.20, -0.45], dtype=torch.float32)
+            self.mask_to_y_edges.weight[0, 0].copy_(top_k)
+            self.mask_to_y_edges.weight[1, 0].copy_(bot_k)
+            self.mask_to_x_edges.weight[0, 0].copy_(top_k)
+            self.mask_to_x_edges.weight[1, 0].copy_(bot_k)
+
         # Optional 4-channel border-suppressed SigLIP2 cross-image similarity shortcut (#274/#275):
         # Active ONLY when `ref_vis_patches` is provided (exact 0.000000 single-image passthrough!).
         # Warm-starts mask_logits channel 3 (z-scored interior-minus-border similarity) so cross-ref
@@ -1330,7 +1347,7 @@ class SpatialBoxHeadV3(nn.Module):
         nn.init.zeros_(self.cross_ref_mask_proj.weight)
         nn.init.zeros_(self.cross_ref_mask_proj.bias)
         with torch.no_grad():
-            self.cross_ref_mask_proj.weight[0, 3, 0, 0] = 0.6
+            self.cross_ref_mask_proj.weight[0, 3, 0, 0] = 1.5
         nn.init.zeros_(self.cross_ref_conf_proj.weight)
         nn.init.zeros_(self.cross_ref_conf_proj.bias)
 
@@ -1492,10 +1509,16 @@ class SpatialBoxHeadV3(nn.Module):
         y_out = self.y_head(y_feat)  # [hp, 4]
         x_out = self.x_head(x_feat)  # [wp, 4]
 
-        y_top_logits = y_out[:, 0]
-        y_bot_logits = y_out[:, 1]
-        x_left_logits = x_out[:, 0]
-        x_right_logits = x_out[:, 1]
+        # Direct 1D mask-to-edge residual shortcut (`[1, 2, hp/wp]` -> `[2, hp/wp]`)
+        y_m_in = torch.stack([mask_logits.amax(dim=1), mask_prob.mean(dim=1)], dim=0).unsqueeze(0)
+        x_m_in = torch.stack([mask_logits.amax(dim=0), mask_prob.mean(dim=0)], dim=0).unsqueeze(0)
+        y_m_edge = self.mask_to_y_edges(y_m_in).squeeze(0)  # [2, hp]
+        x_m_edge = self.mask_to_x_edges(x_m_in).squeeze(0)  # [2, wp]
+
+        y_top_logits = y_out[:, 0] + y_m_edge[0]
+        y_bot_logits = y_out[:, 1] + y_m_edge[1]
+        x_left_logits = x_out[:, 0] + x_m_edge[0]
+        x_right_logits = x_out[:, 1] + x_m_edge[1]
 
         p_top = F.softmax(y_top_logits, dim=0)
         p_bot = F.softmax(y_bot_logits, dim=0)
@@ -1628,6 +1651,82 @@ class SpatialBoxHeadV3(nn.Module):
 # ---------------------------------------------------------------------------
 # Shared-State Block-Diagonal Multi-Question Packing (`6q` Requests)
 # ---------------------------------------------------------------------------
+
+
+def compute_spatial_box_v3_loss(
+    box_out: Mapping[str, torch.Tensor],
+    gt_box: Sequence[float] | torch.Tensor | None,
+    *,
+    present: bool = True,
+    mask_pos_weight: float = 8.0,
+    edge_sigma: float = 0.75,
+    conf_weight: float = 1.5,
+) -> dict[str, torch.Tensor]:
+    """Composite `SpatialBoxHeadV3` loss fixing center-collapse & absent-FP (`#344`/`#345`).
+
+    Combines:
+      1. GIoU + 2*L1 on `box` (present only)
+      2. 1D Gaussian-smoothed marginal KL loss on `y_top/y_bot/x_left/x_right_logits`
+         (gives direct O(1) gradients to edge distributions from step 1!)
+      3. Pos-weighted 2D foreground mask BCE (`pos_weight=8.0`) on present rows AND
+         all-zero negative mask supervision on absent rows!
+      4. Balanced binary confidence BCE (`conf_weight=1.5`) on both present and absent rows.
+    """
+    mask_logits = box_out["mask_logits"].float()
+    hp, wp = int(mask_logits.shape[0]), int(mask_logits.shape[1])
+    dev = mask_logits.device
+
+    conf_logit = box_out["conf_logit"].float()
+    conf_target = torch.tensor(1.0 if present else 0.0, device=dev, dtype=torch.float32)
+    conf_loss = F.binary_cross_entropy_with_logits(conf_logit, conf_target)
+    zero = conf_loss.new_zeros(())
+
+    if not present or gt_box is None:
+        gt_mask = torch.zeros((hp, wp), device=dev, dtype=torch.float32)
+        mask_loss = F.binary_cross_entropy_with_logits(mask_logits, gt_mask)
+        total = conf_weight * conf_loss + mask_loss
+        return {"loss": total, "box": zero, "edge": zero, "mask": mask_loss, "conf": conf_loss}
+
+    gt = (
+        gt_box.to(device=dev, dtype=torch.float32)
+        if isinstance(gt_box, torch.Tensor)
+        else torch.tensor(list(gt_box), device=dev, dtype=torch.float32)
+    )
+    pred = box_out["box"].float()
+    _iou, giou = box_iou_and_giou(pred, gt)
+    box_loss = (1.0 - giou) + 2.0 * F.l1_loss(pred, gt)
+
+    # 1D Gaussian-smoothed marginal edge targets (direct O(1) edge gradients)
+    def _edge_ce(logits: torch.Tensor, coord_norm: torch.Tensor) -> torch.Tensor:
+        n = int(logits.shape[0])
+        centers = (torch.arange(n, device=dev, dtype=torch.float32) + 0.5) / float(n)
+        dist = (centers - coord_norm) * float(n)
+        target = F.softmax(-0.5 * (dist / float(edge_sigma)).pow(2), dim=0)
+        return -(target * F.log_softmax(logits.float(), dim=0)).sum()
+
+    edge_loss = 0.25 * (
+        _edge_ce(box_out["y_top_logits"], gt[0])
+        + _edge_ce(box_out["y_bot_logits"], gt[2])
+        + _edge_ce(box_out["x_left_logits"], gt[1])
+        + _edge_ce(box_out["x_right_logits"], gt[3])
+    )
+
+    # Pos-weighted 2D foreground mask BCE
+    ys = (torch.arange(hp, device=dev, dtype=torch.float32) + 0.5) / float(hp)
+    xs = (torch.arange(wp, device=dev, dtype=torch.float32) + 0.5) / float(wp)
+    gt_mask = (
+        ((ys >= gt[0]) & (ys <= gt[2])).float()[:, None]
+        * ((xs >= gt[1]) & (xs <= gt[3])).float()[None, :]
+    )
+    if gt_mask.sum() < 0.5:
+        cy_i = int(torch.clamp(((gt[0] + gt[2]) * 0.5 * hp).long(), 0, hp - 1).item())
+        cx_i = int(torch.clamp(((gt[1] + gt[3]) * 0.5 * wp).long(), 0, wp - 1).item())
+        gt_mask[cy_i, cx_i] = 1.0
+    pw = torch.tensor(float(mask_pos_weight), device=dev, dtype=torch.float32)
+    mask_loss = F.binary_cross_entropy_with_logits(mask_logits, gt_mask, pos_weight=pw)
+
+    total = box_loss + edge_loss + mask_loss + conf_weight * conf_loss
+    return {"loss": total, "box": box_loss, "edge": edge_loss, "mask": mask_loss, "conf": conf_loss}
 
 
 def build_shared_state_block_diag_mask(
@@ -2174,6 +2273,7 @@ __all__ = [
     "splice_inline_media_embeds",
     "box_iou_and_giou",
     "SpatialBoxHeadV3",
+    "compute_spatial_box_v3_loss",
     "build_shared_state_block_diag_mask",
     "build_shared_state_position_ids",
     "apply_sliding_window_to_mask",

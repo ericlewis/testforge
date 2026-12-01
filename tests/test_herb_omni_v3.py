@@ -985,3 +985,62 @@ def test_spatial_box_head_v3_cross_ref_shortcut_parity_and_border_suppression() 
             continue
         assert param.grad is not None and torch.isfinite(param.grad).all(), f"Missing/NaN grad on {name}"
 
+
+def test_spatial_box_head_v3_escapes_center_collapse_and_converges_present_absent() -> None:
+    from testforge.modeling.herb_omni_v3 import box_iou_and_giou, compute_spatial_box_v3_loss
+
+    torch.manual_seed(345)
+    head = SpatialBoxHeadV3(vis_dim=64, text_dim=64, hidden_dim=32)
+    hp, wp, hg, wg = 16, 16, 8, 8
+    bg = torch.randn(1, 64)
+    fg = torch.randn(1, 64)
+    fg = fg - (fg @ bg.T) / (bg.norm() ** 2 + 1e-6) * bg
+    scene = (bg.repeat(hp * wp, 1) + 0.05 * torch.randn(hp * wp, 64)).view(hp, wp, 64)
+    scene[11:15, 11:15] = fg.view(1, 1, 64) + 0.02 * torch.randn(4, 4, 64)
+    ref = bg.repeat(36, 1).view(6, 6, 64)
+    ref[1:5, 1:5] = fg.view(1, 1, 64)
+    neg_ref = bg.repeat(36, 1) + 0.05 * torch.randn(36, 64)
+    ctx = torch.randn(hg * wg, 64) * 0.1
+    gt = torch.tensor([11 / 16, 11 / 16, 15 / 16, 15 / 16], dtype=torch.float32)
+
+    # 1. Step-0 zero-shot box escapes center collapse [0.5, 0.5] toward bottom-right corner!
+    head.eval()
+    with torch.no_grad():
+        out0 = head.forward_single(
+            ctx, hg, wg, scene.reshape(hp * wp, 64), hp, wp, ref_vis_patches=[ref.reshape(36, 64)], ref_grids=[(6, 6)]
+        )
+    cy0 = 0.5 * (float(out0["box"][0]) + float(out0["box"][2]))
+    cx0 = 0.5 * (float(out0["box"][1]) + float(out0["box"][3]))
+    assert cy0 > 0.65 and cx0 > 0.65, f"Center-collapsed at step 0: box={out0['box'].tolist()}"
+
+    # 2. Fast 45-step convergence on BOTH present IoU AND absent confidence separation!
+    head.train()
+    opt = torch.optim.AdamW(head.parameters(), lr=1.5e-3)
+    for _ in range(45):
+        opt.zero_grad()
+        op = head.forward_single(
+            ctx, hg, wg, scene.reshape(hp * wp, 64), hp, wp, ref_vis_patches=[ref.reshape(36, 64)], ref_grids=[(6, 6)]
+        )
+        oa = head.forward_single(
+            ctx, hg, wg, scene.reshape(hp * wp, 64), hp, wp, ref_vis_patches=[neg_ref], ref_grids=[(6, 6)]
+        )
+        loss = (
+            compute_spatial_box_v3_loss(op, gt, present=True)["loss"]
+            + compute_spatial_box_v3_loss(oa, None, present=False)["loss"]
+        )
+        loss.backward()
+        opt.step()
+
+    head.eval()
+    with torch.no_grad():
+        op = head.forward_single(
+            ctx, hg, wg, scene.reshape(hp * wp, 64), hp, wp, ref_vis_patches=[ref.reshape(36, 64)], ref_grids=[(6, 6)]
+        )
+        oa = head.forward_single(
+            ctx, hg, wg, scene.reshape(hp * wp, 64), hp, wp, ref_vis_patches=[neg_ref], ref_grids=[(6, 6)]
+        )
+        iou1, _ = box_iou_and_giou(op["box"], gt)
+    assert float(iou1.item()) >= 0.75, f"Low IoU after 45 steps: {iou1.item():.4f}"
+    assert float(op["confidence"].item()) >= 0.80
+    assert float(oa["confidence"].item()) <= 0.20
+

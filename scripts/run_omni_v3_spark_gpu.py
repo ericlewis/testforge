@@ -1148,26 +1148,16 @@ def main() -> None:
             return loss, {"av": float(loss.item())}
 
         if stream == "box":
-            samp = generate_multi_image_box_sample(rng, bg_imgs, absent_prob=0.25)
+            from testforge.modeling.herb_omni_v3 import compute_spatial_box_v3_loss
+
+            samp = generate_multi_image_box_sample(rng, bg_imgs, absent_prob=0.30)
             bout = forward_multi_image_box_inline(
                 model, preproc_mod, tokenizer, samp["scene"], samp["exemplar"], device=device
             )
-            conf_logit = bout["conf_logit"]
-            conf_target = torch.tensor(1.0 if samp["present"] else 0.0, device=device, dtype=torch.float32)
-            conf_loss = F.binary_cross_entropy_with_logits(conf_logit.float(), conf_target)
-            if samp["present"]:
-                gt = torch.tensor(samp["gt_box"], device=device, dtype=torch.float32)
-                pred = bout["box"].float()
-                _iou, giou = box_iou_and_giou(pred, gt)
-                box_loss = (1.0 - giou) + 2.0 * F.l1_loss(pred, gt)
-                mask_logits = bout["mask_logits"].float()
-                hp, wp = mask_logits.shape
-                gt_mask = _make_gt_mask(samp["gt_box"], hp, wp, device)
-                mask_loss = F.binary_cross_entropy_with_logits(mask_logits, gt_mask)
-                loss = box_loss + mask_loss + 0.5 * conf_loss
-            else:
-                loss = conf_loss
-            return loss, {"box": float(loss.item())}
+            ld = compute_spatial_box_v3_loss(
+                bout, samp.get("gt_box") if samp["present"] else None, present=bool(samp["present"])
+            )
+            return ld["loss"], {"box": float(ld["loss"].item())}
 
         # stream == "text_replay" (Arm B only, with replay-only LwF KL anchor!)
         row = text_replay[rng.randrange(len(text_replay))]
