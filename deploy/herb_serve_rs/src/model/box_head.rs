@@ -119,13 +119,16 @@ impl FfnBlock {
 }
 
 struct SepConv2dBlock {
-    dw_w: Tensor,  // [D, 1, 3, 3]
-    dw_b: Tensor,  // [1, D, 1, 1]
-    gn: GroupNorm, // GroupNorm(8, D)
-    pw1_w: Tensor, // [2D, D, 1, 1]
-    pw1_b: Tensor, // [1, 2D, 1, 1]
-    pw2_w: Tensor, // [D, 2D, 1, 1]
-    pw2_b: Tensor, // [1, D, 1, 1]
+    /// Pre-extracted 9 spatial taps (`[1, D, 1, 1]`) for 3×3 depthwise conv.
+    /// Avoids Candle's non-cuDNN `conv2d(..., groups=D)` Rust loop that launches
+    /// `D` (`256`) separate `narrow` + `im2col` + `SGEMM` CUDA kernels per block!
+    dw_taps: [Tensor; 9],
+    dw_b: Tensor,    // [1, D, 1, 1]
+    gn: GroupNorm,   // GroupNorm(8, D)
+    pw1_w: Tensor,   // [2D, D] for zero-permute CHW pointwise GEMM
+    pw1_b: Tensor,   // [1, 2D, 1]
+    pw2_w: Tensor,   // [D, 2D] for zero-permute CHW pointwise GEMM
+    pw2_b: Tensor,   // [1, D, 1]
     dim: usize,
     dilation: usize,
 }
@@ -133,14 +136,34 @@ struct SepConv2dBlock {
 impl SepConv2dBlock {
     fn load(dim: usize, dilation: usize, vb: VarBuilder) -> Result<Self> {
         let dw_w = vb.get((dim, 1, 3, 3), "dw.weight")?;
+        let mut taps_vec = Vec::with_capacity(9);
+        for kh in 0..3 {
+            for kw in 0..3 {
+                let tap = dw_w
+                    .narrow(2, kh, 1)?
+                    .narrow(3, kw, 1)?
+                    .reshape((1, dim, 1, 1))?
+                    .contiguous()?;
+                taps_vec.push(tap);
+            }
+        }
+        let dw_taps: [Tensor; 9] = taps_vec
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected 9 depthwise 3x3 taps"))?;
         let dw_b = vb.get(dim, "dw.bias")?.reshape((1, dim, 1, 1))?;
         let gn = GroupNorm::load(8, dim, 1e-5, vb.pp("gn"))?;
-        let pw1_w = vb.get((dim * 2, dim, 1, 1), "pw1.weight")?;
-        let pw1_b = vb.get(dim * 2, "pw1.bias")?.reshape((1, dim * 2, 1, 1))?;
-        let pw2_w = vb.get((dim, dim * 2, 1, 1), "pw2.weight")?;
-        let pw2_b = vb.get(dim, "pw2.bias")?.reshape((1, dim, 1, 1))?;
+        let pw1_w = vb
+            .get((dim * 2, dim, 1, 1), "pw1.weight")?
+            .reshape((dim * 2, dim))?
+            .contiguous()?;
+        let pw1_b = vb.get(dim * 2, "pw1.bias")?.reshape((1, dim * 2, 1))?;
+        let pw2_w = vb
+            .get((dim, dim * 2, 1, 1), "pw2.weight")?
+            .reshape((dim, dim * 2))?
+            .contiguous()?;
+        let pw2_b = vb.get(dim, "pw2.bias")?.reshape((1, dim, 1))?;
         Ok(Self {
-            dw_w,
+            dw_taps,
             dw_b,
             gn,
             pw1_w,
@@ -153,18 +176,51 @@ impl SepConv2dBlock {
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = x
-            .conv2d(&self.dw_w, self.dilation, 1, self.dilation, self.dim)?
-            .broadcast_add(&self.dw_b)?;
+        let (b, c, h_dim, w_dim) = x.dims4()?;
+        debug_assert_eq!(c, self.dim);
+        let d = self.dilation;
+        let x_pad = x.pad_with_zeros(2, d, d)?.pad_with_zeros(3, d, d)?;
+        let mut acc: Option<Tensor> = None;
+        for kh in 0..3 {
+            let row = x_pad.narrow(2, kh * d, h_dim)?;
+            for kw in 0..3 {
+                let patch = row.narrow(3, kw * d, w_dim)?;
+                let term = patch.broadcast_mul(&self.dw_taps[kh * 3 + kw])?;
+                acc = Some(match acc {
+                    None => term,
+                    Some(prev) => (prev + term)?,
+                });
+            }
+        }
+        let h = acc.unwrap().broadcast_add(&self.dw_b)?;
         let h = self.gn.forward(&h)?;
-        let h = h
-            .conv2d(&self.pw1_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.pw1_b)?
-            .gelu_erf()?;
-        let h = h
-            .conv2d(&self.pw2_w, 0, 1, 1, 1)?
-            .broadcast_add(&self.pw2_b)?;
-        Ok((x + h)?)
+        // Zero-permute 1×1 pointwise conv via CHW matmul: [2D, D] @ [B, D, H*W] -> [B, 2D, H*W]
+        let hw = h_dim * w_dim;
+        let h_flat = h.reshape((b, c, hw))?;
+        let h1 = if b == 1 {
+            self.pw1_w
+                .matmul(&h_flat.squeeze(0)?)?
+                .unsqueeze(0)?
+                .broadcast_add(&self.pw1_b)?
+                .gelu_erf()?
+        } else {
+            self.pw1_w
+                .broadcast_matmul(&h_flat)?
+                .broadcast_add(&self.pw1_b)?
+                .gelu_erf()?
+        };
+        let h2 = if b == 1 {
+            self.pw2_w
+                .matmul(&h1.squeeze(0)?)?
+                .unsqueeze(0)?
+                .broadcast_add(&self.pw2_b)?
+        } else {
+            self.pw2_w
+                .broadcast_matmul(&h1)?
+                .broadcast_add(&self.pw2_b)?
+        };
+        let h_out = h2.reshape((b, c, h_dim, w_dim))?;
+        Ok((x + h_out)?)
     }
 }
 
@@ -1641,6 +1697,63 @@ mod tests {
             assert!((bp.bottom - sp.bottom).abs() < 1e-5, "bot: {} vs {}", bp.bottom, sp.bottom);
             assert!((bp.right - sp.right).abs() < 1e-5, "right: {} vs {}", bp.right, sp.right);
             assert!((bp.confidence - sp.confidence).abs() < 1e-5, "conf: {} vs {}", bp.confidence, sp.confidence);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sep_conv2d_matches_grouped_conv_reference() -> Result<()> {
+        let dev = Device::Cpu;
+        let dim = 16usize;
+        let det = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i as f32) * 0.29 + seed).sin()) * 0.4)
+                .collect()
+        };
+        for dilation in [1usize, 2usize] {
+            let dw_w = Tensor::from_vec(det(dim * 9, 1.0 + dilation as f32), (dim, 1, 3, 3), &dev)?;
+            let dw_b = Tensor::from_vec(det(dim, 2.0), dim, &dev)?;
+            let gn_w = Tensor::from_vec(det(dim, 3.0), dim, &dev)?;
+            let gn_b = Tensor::from_vec(det(dim, 4.0), dim, &dev)?;
+            let pw1_w = Tensor::from_vec(det(dim * 2 * dim, 5.0), (dim * 2, dim, 1, 1), &dev)?;
+            let pw1_b = Tensor::from_vec(det(dim * 2, 6.0), dim * 2, &dev)?;
+            let pw2_w = Tensor::from_vec(det(dim * dim * 2, 7.0), (dim, dim * 2, 1, 1), &dev)?;
+            let pw2_b = Tensor::from_vec(det(dim, 8.0), dim, &dev)?;
+
+            let mut tensors = HashMap::new();
+            tensors.insert("dw.weight".to_string(), dw_w.clone());
+            tensors.insert("dw.bias".to_string(), dw_b.clone());
+            tensors.insert("gn.weight".to_string(), gn_w.clone());
+            tensors.insert("gn.bias".to_string(), gn_b.clone());
+            tensors.insert("pw1.weight".to_string(), pw1_w.clone());
+            tensors.insert("pw1.bias".to_string(), pw1_b.clone());
+            tensors.insert("pw2.weight".to_string(), pw2_w.clone());
+            tensors.insert("pw2.bias".to_string(), pw2_b.clone());
+            let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+            let block = SepConv2dBlock::load(dim, dilation, vb.clone())?;
+            let gn_ref = GroupNorm::load(8, dim, 1e-5, vb.pp("gn"))?;
+
+            for b in [1usize, 3usize] {
+                let x = Tensor::from_vec(det(b * dim * 7 * 9, 9.0 + b as f32), (b, dim, 7, 9), &dev)?;
+                let fast = block.forward(&x)?;
+                let h_ref = x
+                    .conv2d(&dw_w, dilation, 1, dilation, dim)?
+                    .broadcast_add(&dw_b.reshape((1, dim, 1, 1))?)?;
+                let h_ref = gn_ref.forward(&h_ref)?;
+                let h_ref = h_ref
+                    .conv2d(&pw1_w, 0, 1, 1, 1)?
+                    .broadcast_add(&pw1_b.reshape((1, dim * 2, 1, 1))?)?
+                    .gelu_erf()?;
+                let h_ref = h_ref
+                    .conv2d(&pw2_w, 0, 1, 1, 1)?
+                    .broadcast_add(&pw2_b.reshape((1, dim, 1, 1))?)?;
+                let expected = (&x + &h_ref)?;
+                let max_diff = (&fast - &expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                assert!(
+                    max_diff < 1e-5,
+                    "SepConv2dBlock parity failed (dilation={dilation}, b={b}): max_diff={max_diff}"
+                );
+            }
         }
         Ok(())
     }
