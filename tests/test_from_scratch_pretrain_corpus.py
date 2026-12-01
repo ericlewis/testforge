@@ -163,7 +163,7 @@ class TestBuildFromScratchPretrainCorpus(unittest.TestCase):
             self.assertEqual(plan["mode"], "plan_only")
             self.assertEqual(plan["firewall_text_hash_count"], 1)
 
-            # 2. Full offline synthetic build
+            # 2. Full offline synthetic build (multi-shard via shard_rows=8)
             receipt = corpus_mod.build_from_scratch_pretrain_corpus(
                 out_dir=out_dir,
                 firewall_path=fw_path,
@@ -172,8 +172,9 @@ class TestBuildFromScratchPretrainCorpus(unittest.TestCase):
                 seq_len=512,
                 mlm_train_tokens=8192,
                 mlm_val_tokens=1024,
-                decision_train_rows=100,
-                decision_val_rows=20,
+                decision_train_rows=40,
+                decision_val_rows=10,
+                shard_rows=8,
                 seed=7,
                 offline_synthetic=True,
             )
@@ -186,9 +187,15 @@ class TestBuildFromScratchPretrainCorpus(unittest.TestCase):
             self.assertEqual(manifest["vocab_size"], 49152)
             self.assertEqual(manifest["special_tokens"]["sep_token_id"], 15)
             self.assertEqual(manifest["special_tokens"]["mask_token_id"], 16)
+            mlm_shards = manifest["files"]["mlm_train_shards"]
+            dec_shards = manifest["files"]["decision_train_shards"]
+            self.assertEqual(len(mlm_shards), 2)  # 16 blocks / shard_rows=8
+            self.assertGreaterEqual(len(dec_shards), 2)
+            self.assertEqual(manifest["files"]["mlm_train"]["filename"], "mlm_train_000.parquet")
+            self.assertEqual(manifest["files"]["decision_train"]["filename"], "decision_train_000.parquet")
 
-            mlm_train = pq.read_table(out_dir / "mlm_train.parquet").to_pylist()
-            mlm_val = pq.read_table(out_dir / "mlm_val.parquet").to_pylist()
+            mlm_train = [r for s in mlm_shards for r in pq.read_table(s["path"]).to_pylist()]
+            mlm_val = pq.read_table(manifest["files"]["mlm_val"]["path"]).to_pylist()
             self.assertTrue(mlm_train and mlm_val)
             self.assertTrue({r["doc_id"] for r in mlm_train}.isdisjoint({r["doc_id"] for r in mlm_val}))
             for blk in mlm_train + mlm_val:
@@ -196,8 +203,8 @@ class TestBuildFromScratchPretrainCorpus(unittest.TestCase):
                 self.assertEqual(len(blk["labels"]), 512)
                 self.assertTrue(any(lbl != -100 for lbl in blk["labels"]))
 
-            dec_train = pq.read_table(out_dir / "decision_train.parquet").to_pylist()
-            dec_val = pq.read_table(out_dir / "decision_val.parquet").to_pylist()
+            dec_train = [r for s in dec_shards for r in pq.read_table(s["path"]).to_pylist()]
+            dec_val = pq.read_table(manifest["files"]["decision_val"]["path"]).to_pylist()
             self.assertTrue(dec_train and dec_val)
             self.assertTrue({r["doc_id"] for r in dec_train}.isdisjoint({r["doc_id"] for r in dec_val}))
             task_types = {r["task_type"] for r in dec_train + dec_val}
@@ -217,6 +224,82 @@ class TestBuildFromScratchPretrainCorpus(unittest.TestCase):
                 if r["task_type"] == "noul":
                     self.assertEqual(r["option_keys"], ["true", "false"])
                     self.assertIn(r["gold_index"], (0, 1))
+
+    def test_stage2_reasoning_v2_domain_buckets_and_python_code_fallback(self) -> None:
+        import pyarrow as pa
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            r2_path = tmp_p / "commercial_clean_reasoning_v2.parquet"
+            buckets = (
+                "causal_dag",
+                "python_exec_trace",
+                "sci_clinical_nli",
+                "irony_sarcasm",
+                "ragtruth_long_ctx_noul",
+            )
+            rows = []
+            for i in range(40):
+                b = buckets[i % len(buckets)]
+                is_noul = b == "ragtruth_long_ctx_noul" or (i % 3 == 0)
+                if is_noul:
+                    is_t = (i % 2) == 0
+                    q_obj = {
+                        "q0": {
+                            "type": "noul",
+                            "instructions": f"Verify reasoning claim #{i} under {b}.",
+                            "criteria": {"false": "No", "true": "Yes"},
+                        }
+                    }
+                    g_obj = {"q0": {"type": "noul", "noul": 1.0 if is_t else 0.0}}
+                else:
+                    q_obj = {
+                        "q0": {
+                            "type": "choice",
+                            "instructions": f"Pick trace outcome #{i}.",
+                            "criteria": {"opt_0": "Result A", "opt_1": "Result B"},
+                        }
+                    }
+                    g_obj = {"q0": {"type": "choice", "choice": "opt_0"}}
+                state_txt = (
+                    f"def trace_fn_{i}(x):\n    acc = x + {i}\n    return acc * 2\n# call trace_fn_{i}(3)\n"
+                    + " " * 30
+                    if b == "python_exec_trace"
+                    else f"Structured {b} scenario #{i} verifying commercial-clean reasoning consistency."
+                )
+                rows.append(
+                    {
+                        "id": f"r2_test_{i:03d}",
+                        "source_family": f"reasoning_v2_{b}",
+                        "source": f"synthetic-internal/{b}",
+                        "domain_bucket": b,
+                        "state": json.dumps({"context": state_txt}),
+                        "questions": json.dumps(q_obj),
+                        "gold": json.dumps(g_obj),
+                        "license": "synthetic-internal",
+                        "license_tier": "commercial_clean",
+                        "split": "train",
+                    }
+                )
+            pq.write_table(pa.Table.from_pylist(rows), r2_path)
+
+            cands = corpus_mod.load_decision_candidates(
+                target_rows=40,
+                seed=11,
+                offline_synthetic=False,
+                broad_qa_path=tmp_p / "none_broad.parquet",
+                v2_comm_path=tmp_p / "none_v2.parquet",
+                stage2_reasoning_path=r2_path,
+            )
+            self.assertEqual(set(c.slice_tag for c in cands), set(buckets))
+            code_docs = corpus_mod._load_code_prose_docs(
+                max_chars=2000,
+                seed=11,
+                allow_stream=False,
+                strict_osi_only=False,
+                stage2_reasoning_path=r2_path,
+            )
+            self.assertTrue(any(d.source == "reasoning_v2_code" for d in code_docs))
 
 
 if __name__ == "__main__":
