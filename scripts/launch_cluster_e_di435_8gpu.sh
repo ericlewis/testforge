@@ -59,108 +59,126 @@ done
 
 SUITE_DIR="$WORK_ROOT/suite-0.3"
 KIT_DIR="$WORK_ROOT/decision-index"
-mkdir -p "$SUITE_DIR"
+VELA_DIR="$WORK_ROOT/vela3_fast"
+VELA_PQ="$DATA_DIR/vela3_gold_gated_32k.parquet"
+mkdir -p "$SUITE_DIR" "$VELA_DIR"
 "$HF_BIN" download ericlewis/decision-index-suite-0.3 --repo-type dataset --local-dir "$SUITE_DIR"
 [ -d "$KIT_DIR/.git" ] || git clone --depth 1 https://github.com/apolinario/decision-index.git "$KIT_DIR"
 
+echo "[cluster-e] Stage 0.5 (Phase 5A): Downloading Apache-2.0 vllm-sr/vela3-fast (50.36 DI 0.3) & extracting 32k gold-gated 2-order KD logits across 8 GPUs..."
+"$HF_BIN" download vllm-sr/vela3-fast --local-dir "$VELA_DIR" \
+  --include "model.safetensors" "config.json" "vela3_config.json" "tokenizer*" "*.py"
+if [ ! -f "$VELA_PQ" ]; then
+  "$PY_BIN" "$REPO_DIR/scripts/extract_vela3_parallel_8gpu.py" \
+    --data-dir "$DATA_DIR" --vela-dir "$VELA_DIR" --out-parquet "$VELA_PQ" \
+    --gpus 8 --scale 0.5 --t-vela 1.2 --seed 5501
+  "$HF_BIN" buckets cp "$VELA_PQ" "$B/data_packs/vela3_gold_gated_32k_cluster_e.parquet" || true
+fi
+
 RUNNER="$REPO_DIR/scripts/run_cluster_e_di435.py"
-echo "[cluster-e] Stage 1: Launching 8 Parallel DI 43.5+ Targeted Arms across GPUs 0..7 at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "[cluster-e] Stage 1: Launching 8 Parallel DI 44-45+ Arms (4x Phase 5A Vela3 Super-Teacher + 4x Domain-Routed 3-Teacher) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PIDS=()
 
-# GPU 0: v1.1.4 init, Domain-Routed 3-Teacher (0.70*v1.1.4+0.30*s3b on protected, 0.70*cdwin+0.30*v1.1.4 on H2/Ent), f0, s1200
+# GPU 0 (Phase 5A Vela3): v1.1.4 init + 32k Vela3 (50.36) gold-gated soft targets (beta_ba=0.35 -> 65% Vela+Karpo KD!), f0, s1200
 CUDA_VISIBLE_DEVICES=0 "$PY_BIN" "$RUNNER" \
+  --arm-name ce_vela_v114_f0_s1200 --data-dir "$DATA_DIR" \
+  --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
+  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
+  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_vela_v114_f0_s1200" \
+  --vela-parquet "$VELA_PQ" --vela-rows 32000 \
+  --teacher-a-weight 0.70 --teacher-c-weight 0.75 --beta-ba 0.35 --freeze-below-layer 0 \
+  --stage1-rows 20000 --stage2-rows 24000 --v55-rows 20000 --v36-rows 12000 --v37-rows 12000 \
+  --max-steps 1200 --encoder-lr 8.0e-6 --seed 4450 \
+  > "$OUT_DIR/ce_vela_v114_f0_s1200.log" 2>&1 &
+PIDS+=($!)
+
+# GPU 1 (Phase 5A Vela3): v1.1.4 init + 32k Vela3 (50.36) gold-gated soft targets, f4, beta_ba=0.35, s1200
+CUDA_VISIBLE_DEVICES=1 "$PY_BIN" "$RUNNER" \
+  --arm-name ce_vela_v114_f4_s1200 --data-dir "$DATA_DIR" \
+  --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
+  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
+  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_vela_v114_f4_s1200" \
+  --vela-parquet "$VELA_PQ" --vela-rows 32000 \
+  --teacher-a-weight 0.70 --teacher-c-weight 0.75 --beta-ba 0.35 --freeze-below-layer 4 \
+  --stage1-rows 20000 --stage2-rows 24000 --v55-rows 20000 --v36-rows 12000 --v37-rows 12000 \
+  --max-steps 1200 --encoder-lr 1.0e-5 --seed 4451 \
+  > "$OUT_DIR/ce_vela_v114_f4_s1200.log" 2>&1 &
+PIDS+=($!)
+
+# GPU 2 (Phase 5A Vela3): Cluster D #1 init (95.45% Demo01, 79.25% H2!) + 32k Vela3 (50.36) gold-gated repair, f0, s1000
+CUDA_VISIBLE_DEVICES=2 "$PY_BIN" "$RUNNER" \
+  --arm-name ce_vela_cdwin_f0_s1000 --data-dir "$DATA_DIR" \
+  --init-dir "$DATA_DIR/cd_winner" --teacher-a-dir "$DATA_DIR/base_v114" \
+  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
+  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_vela_cdwin_f0_s1000" \
+  --vela-parquet "$VELA_PQ" --vela-rows 32000 \
+  --teacher-a-weight 0.75 --teacher-c-weight 0.85 --beta-ba 0.45 --freeze-below-layer 0 \
+  --stage1-rows 20000 --stage2-rows 24000 --v55-rows 20000 --v36-rows 12000 --v37-rows 12000 \
+  --stage3-per-file 3000 --entity-mult 2 --max-steps 1000 --encoder-lr 6.5e-6 --seed 4452 \
+  > "$OUT_DIR/ce_vela_cdwin_f0_s1000.log" 2>&1 &
+PIDS+=($!)
+
+# GPU 3 (Phase 5A Vela3 High-KD): v1.1.4 init + 32k Vela3 (50.36) w/ beta_ba=0.25 (75% Vela+Karpo super-teacher!), f0, s1300
+CUDA_VISIBLE_DEVICES=3 "$PY_BIN" "$RUNNER" \
+  --arm-name ce_vela_v114_highkd_f0 --data-dir "$DATA_DIR" \
+  --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
+  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
+  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_vela_v114_highkd_f0" \
+  --vela-parquet "$VELA_PQ" --vela-rows 32000 \
+  --teacher-a-weight 0.70 --teacher-c-weight 0.75 --beta-ba 0.25 --freeze-below-layer 0 \
+  --stage1-rows 20000 --stage2-rows 24000 --v55-rows 20000 --v36-rows 12000 --v37-rows 12000 \
+  --max-steps 1300 --encoder-lr 9.0e-6 --seed 4453 \
+  > "$OUT_DIR/ce_vela_v114_highkd_f0.log" 2>&1 &
+PIDS+=($!)
+
+# GPU 4 (Control Domain-Routed): v1.1.4 init, Domain-Routed 3-Teacher + heavy API-Bank 52k + v55/v36/v37, f0, s1200
+CUDA_VISIBLE_DEVICES=4 "$PY_BIN" "$RUNNER" \
   --arm-name ce_v114_routed_f0_s1200 --data-dir "$DATA_DIR" \
   --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
   --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
   --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_v114_routed_f0_s1200" \
-  --teacher-a-weight 0.70 --teacher-c-weight 0.70 --beta-ba 0.75 --freeze-below-layer 0 \
-  --stage1-rows 24000 --stage2-rows 44000 --v55-rows 32000 --v36-rows 12000 --v37-rows 12000 \
-  --max-steps 1200 --encoder-lr 7.0e-6 --seed 4450 \
+  --teacher-a-weight 0.75 --teacher-c-weight 0.75 --beta-ba 0.75 --freeze-below-layer 0 \
+  --stage1-rows 28000 --stage2-rows 52000 --v55-rows 36000 --v36-rows 14000 --v37-rows 14000 \
+  --max-steps 1200 --encoder-lr 7.0e-6 --seed 4454 \
   > "$OUT_DIR/ce_v114_routed_f0_s1200.log" 2>&1 &
 PIDS+=($!)
 
-# GPU 1: v1.1.4 init, Domain-Routed 3-Teacher, f4 (frozen low layers -> max preservation!), s1200
-CUDA_VISIBLE_DEVICES=1 "$PY_BIN" "$RUNNER" \
-  --arm-name ce_v114_routed_f4_s1200 --data-dir "$DATA_DIR" \
-  --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
-  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
-  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_v114_routed_f4_s1200" \
-  --teacher-a-weight 0.70 --teacher-c-weight 0.75 --beta-ba 0.75 --freeze-below-layer 4 \
-  --stage1-rows 24000 --stage2-rows 44000 --v55-rows 32000 --v36-rows 12000 --v37-rows 12000 \
-  --max-steps 1200 --encoder-lr 9.0e-6 --seed 4451 \
-  > "$OUT_DIR/ce_v114_routed_f4_s1200.log" 2>&1 &
-PIDS+=($!)
-
-# GPU 2: v1.1.4 init, Pure v1.1.4 anchor on protected (w_a=0.85), heavy API-Bank 56k + v55 36k, f0, s1100
-CUDA_VISIBLE_DEVICES=2 "$PY_BIN" "$RUNNER" \
-  --arm-name ce_v114_apibank56k_f0 --data-dir "$DATA_DIR" \
-  --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
-  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
-  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_v114_apibank56k_f0" \
-  --teacher-a-weight 0.85 --teacher-c-weight 0.80 --beta-ba 0.75 --freeze-below-layer 0 \
-  --stage1-rows 28000 --stage2-rows 56000 --v55-rows 36000 --v36-rows 14000 --v37-rows 14000 \
-  --max-steps 1100 --encoder-lr 7.0e-6 --seed 4452 \
-  > "$OUT_DIR/ce_v114_apibank56k_f0.log" 2>&1 &
-PIDS+=($!)
-
-# GPU 3: Cluster D #1 winner init (95.45% Demo01, 79.25% H2!), surgical protected repair (API-Bank/v55/v36/v37), f0, lr=5e-6, s900
-CUDA_VISIBLE_DEVICES=3 "$PY_BIN" "$RUNNER" \
+# GPU 5 (Control Surgical Repair): Cluster D #1 init, surgical protected repair (API-Bank/v55/v36/v37), f0, lr=5.5e-6, s900
+CUDA_VISIBLE_DEVICES=5 "$PY_BIN" "$RUNNER" \
   --arm-name ce_cdwin_repair_f0_s900 --data-dir "$DATA_DIR" \
   --init-dir "$DATA_DIR/cd_winner" --teacher-a-dir "$DATA_DIR/base_v114" \
   --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
   --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_cdwin_repair_f0_s900" \
   --teacher-a-weight 0.75 --teacher-c-weight 0.85 --beta-ba 0.80 --freeze-below-layer 0 \
   --stage1-rows 28000 --stage2-rows 52000 --v55-rows 36000 --v36-rows 14000 --v37-rows 14000 \
-  --stage3-per-file 3000 --entity-mult 2 --max-steps 900 --encoder-lr 5.5e-6 --seed 4453 \
+  --stage3-per-file 3000 --entity-mult 2 --max-steps 900 --encoder-lr 5.5e-6 --seed 4455 \
   > "$OUT_DIR/ce_cdwin_repair_f0_s900.log" 2>&1 &
 PIDS+=($!)
 
-# GPU 4: Cluster D #1 winner init, surgical protected repair, f4, lr=6.5e-6, s900
-CUDA_VISIBLE_DEVICES=4 "$PY_BIN" "$RUNNER" \
-  --arm-name ce_cdwin_repair_f4_s900 --data-dir "$DATA_DIR" \
-  --init-dir "$DATA_DIR/cd_winner" --teacher-a-dir "$DATA_DIR/base_v114" \
-  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
-  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_cdwin_repair_f4_s900" \
-  --teacher-a-weight 0.70 --teacher-c-weight 0.80 --beta-ba 0.80 --freeze-below-layer 4 \
-  --stage1-rows 28000 --stage2-rows 52000 --v55-rows 36000 --v36-rows 14000 --v37-rows 14000 \
-  --stage3-per-file 3000 --entity-mult 2 --max-steps 900 --encoder-lr 6.5e-6 --seed 4454 \
-  > "$OUT_DIR/ce_cdwin_repair_f4_s900.log" 2>&1 &
-PIDS+=($!)
-
-# GPU 5: v1.1.4 init, stronger cross-basin s3b weight (0.55*v1.1.4+0.45*s3b), lower beta_ba=0.60 (more Karpo-31B KD!), f0, s1200
-CUDA_VISIBLE_DEVICES=5 "$PY_BIN" "$RUNNER" \
-  --arm-name ce_v114_xbasin45_b60_f0 --data-dir "$DATA_DIR" \
-  --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
-  --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
-  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_v114_xbasin45_b60_f0" \
-  --teacher-a-weight 0.55 --teacher-c-weight 0.70 --beta-ba 0.60 --freeze-below-layer 0 \
-  --stage1-rows 24000 --stage2-rows 44000 --v55-rows 36000 --v36-rows 14000 --v37-rows 14000 \
-  --max-steps 1200 --encoder-lr 8.5e-6 --seed 4455 \
-  > "$OUT_DIR/ce_v114_xbasin45_b60_f0.log" 2>&1 &
-PIDS+=($!)
-
-# GPU 6: v1.1.4 init, 8K long-context (max_seq_len=8192) + v36_statemachine + v55 + API-Bank, f4, s900
+# GPU 6 (Control 8K LongCtx + Vela3): v1.1.4 init, max_seq_len=8192 + 16k Vela3 + v36_statemachine + v55, f4, s900
 CUDA_VISIBLE_DEVICES=6 "$PY_BIN" "$RUNNER" \
-  --arm-name ce_v114_8k_routed_f4 --data-dir "$DATA_DIR" \
+  --arm-name ce_vela_8k_routed_f4 --data-dir "$DATA_DIR" \
   --init-dir "$DATA_DIR/base_v114" --teacher-a-dir "$DATA_DIR/base_v114" \
   --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
-  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_v114_8k_routed_f4" \
-  --teacher-a-weight 0.70 --teacher-c-weight 0.75 --beta-ba 0.72 --freeze-below-layer 4 \
-  --stage1-rows 20000 --stage2-rows 40000 --v55-rows 28000 --v36-rows 14000 --v37-rows 12000 \
+  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_vela_8k_routed_f4" \
+  --vela-parquet "$VELA_PQ" --vela-rows 16000 \
+  --teacher-a-weight 0.70 --teacher-c-weight 0.75 --beta-ba 0.45 --freeze-below-layer 4 \
+  --stage1-rows 20000 --stage2-rows 24000 --v55-rows 20000 --v36-rows 14000 --v37-rows 12000 \
   --max-steps 900 --max-seq-len 8192 --encoder-lr 8.0e-6 --seed 4456 \
-  > "$OUT_DIR/ce_v114_8k_routed_f4.log" 2>&1 &
+  > "$OUT_DIR/ce_vela_8k_routed_f4.log" 2>&1 &
 PIDS+=($!)
 
-# GPU 7: s3b cross-basin init, distilled from Domain-Routed (v1.1.4+s3b on prot, cdwin+v1.1.4 on H2/Ent), f0, s1300
+# GPU 7 (Cross-Basin s3b + Vela3): s3b init + 32k Vela3 (50.36) + Domain-Routed teachers, f0, s1300
 CUDA_VISIBLE_DEVICES=7 "$PY_BIN" "$RUNNER" \
-  --arm-name ce_s3b_routed_f0_s1300 --data-dir "$DATA_DIR" \
+  --arm-name ce_s3b_vela_f0_s1300 --data-dir "$DATA_DIR" \
   --init-dir "$DATA_DIR/s3b_best_ema" --teacher-a-dir "$DATA_DIR/base_v114" \
   --teacher-b-dir "$DATA_DIR/s3b_best_ema" --teacher-c-dir "$DATA_DIR/cd_winner" --domain-routed-teachers \
-  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_s3b_routed_f0_s1300" \
-  --teacher-a-weight 0.65 --teacher-c-weight 0.65 --beta-ba 0.72 --freeze-below-layer 0 \
-  --stage1-rows 24000 --stage2-rows 44000 --v55-rows 32000 --v36-rows 12000 --v37-rows 12000 \
+  --base-v114-dir "$DATA_DIR/base_v114" --out-dir "$OUT_DIR/ce_s3b_vela_f0_s1300" \
+  --vela-parquet "$VELA_PQ" --vela-rows 32000 \
+  --teacher-a-weight 0.65 --teacher-c-weight 0.70 --beta-ba 0.40 --freeze-below-layer 0 \
+  --stage1-rows 20000 --stage2-rows 24000 --v55-rows 20000 --v36-rows 12000 --v37-rows 12000 \
   --max-steps 1300 --encoder-lr 1.0e-5 --seed 4457 \
-  > "$OUT_DIR/ce_s3b_routed_f0_s1300.log" 2>&1 &
+  > "$OUT_DIR/ce_s3b_vela_f0_s1300.log" 2>&1 &
 PIDS+=($!)
 
 FAILS=0

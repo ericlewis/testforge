@@ -257,6 +257,8 @@ def main() -> None:
     ap.add_argument("--v55-rows", type=int, default=28000)
     ap.add_argument("--v36-rows", type=int, default=12000)
     ap.add_argument("--v37-rows", type=int, default=12000)
+    ap.add_argument("--vela-parquet", type=Path, default=None, help="Phase 5A gold-gated Vela3 (50.36) soft-target parquet")
+    ap.add_argument("--vela-rows", type=int, default=0, help="Number of Vela3 gold-gated rows to include in protected pillar")
     ap.add_argument("--stage3-per-file", type=int, default=4000)
     ap.add_argument("--replay-rows", type=int, default=18000)
     ap.add_argument("--entity-mult", type=int, default=2)
@@ -291,6 +293,10 @@ def main() -> None:
     _add_pq("stage3_ready/v55_gen4_v47_alltypes_allow380_500k.parquet", args.v55_rows, prot_rows, "v55_gen4_alltypes")
     _add_pq("stage3_ready/v36_universal_statemachine_96k.parquet", args.v36_rows, prot_rows, "v36_statemachine (HomeAppliance)")
     _add_pq("stage3_ready/v37_arts_knowledge_prog_80k.parquet", args.v37_rows, prot_rows, "v37_arts_know_prog (CRUXEval/POP909)")
+    if args.vela_parquet is not None and args.vela_parquet.is_file() and args.vela_rows > 0:
+        v_take = _sample_parquet_rows(args.vela_parquet, args.vela_rows, rng)
+        prot_rows.extend(v_take)
+        print(f"[{args.arm_name}] Phase 5A vela3_gold_gated (50.36 super-teacher): {len(v_take)}", flush=True)
 
     for tag, fname in STAGE3_FILES:
         p = args.data_dir / "stage3_ready" / fname
