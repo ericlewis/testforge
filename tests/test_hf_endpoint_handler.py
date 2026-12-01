@@ -1472,6 +1472,13 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
                 self.assertEqual(m.calls[-1][0], "box")
                 self.assertEqual(m.calls[-1][2]["images"], [png_a])
 
+    def test_overflow_value_error_includes_capacity_marker_for_decision_index(self) -> None:
+        server_mod = _load_server_module()
+        detail = server_mod._format_bad_request_detail(ValueError("Input (40000 tokens) exceeds max_seq_len=32768"))
+        self.assertIn("exceeds maximum context length", detail)
+        other = server_mod._format_bad_request_detail(ValueError("Unknown model 'bad'"))
+        self.assertEqual(other, "Unknown model 'bad'")
+
 
 if __name__ == "__main__":
     unittest.main()

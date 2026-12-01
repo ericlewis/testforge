@@ -451,7 +451,7 @@ async def _handle_systemone_multipart(request: Request, call_next):
             except ValueError as exc:
                 return JSONResponse(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    content={"detail": str(exc)},
+                    content={"detail": _format_bad_request_detail(exc)},
                 )
             return JSONResponse(content=result)
         finally:
@@ -459,6 +459,14 @@ async def _handle_systemone_multipart(request: Request, call_next):
                 await form.close()
 
     return await call_next(request)
+
+
+def _format_bad_request_detail(exc: ValueError) -> str:
+    """Normalize context-overflow errors so external HTTP runners (e.g. decision_index) classify them as capacity limits."""
+    msg = str(exc)
+    if "exceeds max_seq_len" in msg and "maximum context length" not in msg.lower():
+        return f"{msg} (exceeds maximum context length)"
+    return msg
 
 
 def _get_ready_handler() -> EndpointHandler:
@@ -476,7 +484,7 @@ def _invoke(payload: dict[str, Any], *, default_kind: str | None = None) -> dict
     try:
         return handler(req)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_format_bad_request_detail(exc)) from exc
 
 
 @app.get("/health")
@@ -520,7 +528,7 @@ def v1_systemone(
             danger_zone_images=(typesafe_danger_zone_images == "true"),
         )
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_format_bad_request_detail(exc)) from exc
 
 
 @app.post("/", dependencies=[Depends(_require_bearer_auth)])
