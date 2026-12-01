@@ -248,6 +248,7 @@ pub struct SequencePass {
     pub media: Option<Arc<MediaContext>>,
     pub raw_q_ids: Option<Vec<u32>>,
     pub raw_o_ids: Option<Vec<Vec<u32>>>,
+    pub adapter: Option<String>,
 }
 
 impl SequencePass {
@@ -392,6 +393,7 @@ pub fn assemble_sequence_with_media(
         media,
         raw_q_ids,
         raw_o_ids,
+        adapter: None,
     })
 }
 

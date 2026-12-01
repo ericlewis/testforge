@@ -596,12 +596,17 @@ impl UltrabertBackbone {
             });
         }
 
-        #[cfg(feature = "flash-attn")]
-        if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
-            return self.forward_varlen_tapped_spans_packed(passes, selected_indices);
+        let adapter = passes[0].adapter.as_deref();
+        if passes.iter().any(|p| p.adapter.as_deref() != adapter) {
+            bail!("Mixed adapters in forward_tapped_spans_packed; group passes by adapter first");
         }
 
-        self.forward_batched_tapped_spans_packed(passes, selected_indices, pad_id)
+        #[cfg(feature = "flash-attn")]
+        if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
+            return self.forward_varlen_tapped_spans_packed(passes, selected_indices, adapter);
+        }
+
+        self.forward_batched_tapped_spans_packed(passes, selected_indices, pad_id, adapter)
     }
 
     /// Runs the backbone for a micro-batch of `SequencePass` items (with optional media prefixes)
@@ -833,6 +838,7 @@ impl UltrabertBackbone {
         passes: &[SequencePass],
         selected_indices: &[usize],
         pad_id: u32,
+        adapter_name: Option<&str>,
     ) -> Result<PackedTappedSpans> {
         let b_sz = passes.len();
         let has_media = passes
@@ -923,7 +929,7 @@ impl UltrabertBackbone {
         for (i, layer) in self.layers.iter().enumerate() {
             let (cos, sin) = &rope_slices[&layer.rope_key];
             let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
-            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask, None)?;
+            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask, adapter_name)?;
             if i < last_idx && wanted.contains(&i) {
                 let tap = match &qo_idx_t {
                     Some(idx_t) => hidden
@@ -968,6 +974,7 @@ impl UltrabertBackbone {
         &self,
         passes: &[SequencePass],
         selected_indices: &[usize],
+        adapter_name: Option<&str>,
     ) -> Result<PackedTappedSpans> {
         let b_sz = passes.len();
         let has_media = passes
@@ -1094,7 +1101,7 @@ impl UltrabertBackbone {
 
         for (i, layer) in self.layers.iter().enumerate() {
             let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
-            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen, None)?;
+            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen, adapter_name)?;
             if i < last_idx && wanted.contains(&i) {
                 captured.insert(i, gather_varlen_qo_raw(&hidden)?.to_dtype(DType::F32)?);
             }

@@ -247,8 +247,10 @@ fn build_span_context(
 
 struct ValidatedSystemOne {
     model: Option<String>,
+    adapter: Option<String>,
     state: Value,
     questions: IndexMap<String, ParsedQuestion>,
+    question_adapters: IndexMap<String, Option<String>>,
     raw_questions: IndexMap<String, Value>,
     orders_override: Option<usize>,
     calibrate_override: Option<bool>,
@@ -295,6 +297,28 @@ fn validate_systemone_request(
             errs.push(ValidationErrorItem {
                 loc: loc_strs(&["body", "model"]),
                 msg: "Input should be a valid string".into(),
+                err_type: "string_type".into(),
+            });
+            None
+        }
+    };
+
+    // adapter (optional top-level LoRA adapter name, e.g. "router")
+    let adapter = match obj.get("adapter") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::String(_)) => {
+            errs.push(ValidationErrorItem {
+                loc: loc_strs(&["body", "adapter"]),
+                msg: "String should have at least 1 character".into(),
+                err_type: "string_too_short".into(),
+            });
+            None
+        }
+        Some(_) => {
+            errs.push(ValidationErrorItem {
+                loc: loc_strs(&["body", "adapter"]),
+                msg: "Input should be a valid string or null".into(),
                 err_type: "string_type".into(),
             });
             None
@@ -395,6 +419,7 @@ fn validate_systemone_request(
 
     // questions
     let mut parsed_questions: IndexMap<String, ParsedQuestion> = IndexMap::new();
+    let mut question_adapters: IndexMap<String, Option<String>> = IndexMap::new();
     let mut raw_questions: IndexMap<String, Value> = IndexMap::new();
     match obj.get("questions") {
         None => errs.push(ValidationErrorItem {
@@ -429,6 +454,38 @@ fn validate_systemone_request(
                 } else {
                     raw_type
                 };
+
+                let q_adapter = match qobj.get("adapter") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Some(Value::String(_)) => {
+                        errs.push(ValidationErrorItem {
+                            loc: vec![
+                                Value::String("body".into()),
+                                Value::String("questions".into()),
+                                Value::String(qid.clone()),
+                                Value::String("adapter".into()),
+                            ],
+                            msg: "String should have at least 1 character".into(),
+                            err_type: "string_too_short".into(),
+                        });
+                        None
+                    }
+                    Some(_) => {
+                        errs.push(ValidationErrorItem {
+                            loc: vec![
+                                Value::String("body".into()),
+                                Value::String("questions".into()),
+                                Value::String(qid.clone()),
+                                Value::String("adapter".into()),
+                            ],
+                            msg: "Input should be a valid string or null".into(),
+                            err_type: "string_type".into(),
+                        });
+                        None
+                    }
+                };
+                question_adapters.insert(qid.clone(), q_adapter);
 
                 let instructions = match qobj.get("instructions").or_else(|| {
                     if !strict {
@@ -984,8 +1041,10 @@ fn validate_systemone_request(
 
     Ok(ValidatedSystemOne {
         model,
+        adapter,
         state,
         questions: parsed_questions,
+        question_adapters,
         raw_questions,
         orders_override,
         calibrate_override,
@@ -1408,6 +1467,32 @@ async fn handle_keyed_eval_parsed(
         }
     }
 
+    let validate_adapter_name = |name: &str| -> Result<(), Response> {
+        if !state.engine.text_adapters.contains(name) {
+            let mut available: Vec<&str> = state
+                .engine
+                .text_adapters
+                .iter()
+                .map(String::as_str)
+                .collect();
+            available.sort_unstable();
+            return Err(bad_request(format!(
+                "Requested adapter {name:?} is not loaded. Available adapters: {available:?}"
+            )));
+        }
+        Ok(())
+    };
+    if let Some(name) = validated.adapter.as_deref() {
+        if let Err(resp) = validate_adapter_name(name) {
+            return resp;
+        }
+    }
+    for q_adapter in validated.question_adapters.values().flatten() {
+        if let Err(resp) = validate_adapter_name(q_adapter) {
+            return resp;
+        }
+    }
+
     let caps = state.engine.capabilities;
     let payload_obj = parsed_json.as_object().unwrap();
     let t_dec = Instant::now();
@@ -1672,10 +1757,21 @@ async fn handle_keyed_eval_parsed(
                     }
                     ParsedQuestion::Box { .. } | ParsedQuestion::Span { .. } => unreachable!(),
                 };
-                let (meta, q_passes) = match prep {
+                let (meta, mut q_passes) = match prep {
                     Ok(p) => p,
                     Err(e) => return bad_request(e.to_string()),
                 };
+                let eff_adapter = validated
+                    .question_adapters
+                    .get(&qid)
+                    .and_then(|a| a.as_ref())
+                    .or(validated.adapter.as_ref())
+                    .cloned();
+                if eff_adapter.is_some() {
+                    for p in &mut q_passes {
+                        p.adapter = eff_adapter.clone();
+                    }
+                }
                 for p in &q_passes {
                     total_staged_tokens = total_staged_tokens.saturating_add(p.total_len());
                 }
@@ -4095,6 +4191,44 @@ mod tests {
         safetensors::serialize_to_file(&views, None, &adapters_dir.join(format!("span_{mode}.safetensors"))).unwrap();
     }
 
+    fn write_synthetic_router_adapter(adapters_dir: &std::path::Path) {
+        std::fs::create_dir_all(adapters_dir).unwrap();
+        let hidden = 32usize;
+        let inter = 48usize;
+        let layers = 4usize;
+        let rank = 2usize;
+
+        let mut bufs: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
+        let add_val = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, name: String, shape: Vec<usize>, v: f32| {
+            let n: usize = shape.iter().product();
+            m.insert(name, (shape, bytes_of_f32(&vec![v; n])));
+        };
+
+        for l in 0..layers {
+            for proj in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+            ] {
+                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_A"), vec![rank, hidden], 0.15);
+                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_B"), vec![hidden, rank], 0.15);
+            }
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_A"), vec![rank, hidden], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_B"), vec![inter, rank], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_A"), vec![rank, hidden], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_B"), vec![inter, rank], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_A"), vec![rank, inter], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_B"), vec![hidden, rank], 0.15);
+        }
+
+        let views: HashMap<&str, TensorView<'_>> = bufs
+            .iter()
+            .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(&views, None, &adapters_dir.join("router_lora.safetensors")).unwrap();
+    }
+
     #[tokio::test]
     async fn test_span_400_disabled_and_422_target_validation() {
         let (_dir, state) = make_test_state(vec![]);
@@ -4292,5 +4426,279 @@ mod tests {
                 assert_eq!(sp["utf16_end"].as_u64().unwrap() as usize, e + 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_router_adapter_capabilities_validation_isolation_and_zero_base_diff() {
+        // 1. Without router_lora.safetensors: capabilities.router == false, adapter: "router" -> 400
+        let (_dir_base, state_base) = make_test_state(vec![]);
+        assert!(!state_base.engine.capabilities.router);
+        assert!(!state_base.engine.text_adapters.contains("router"));
+        let app_base = build_router(state_base);
+
+        let (st_health_base, health_base) = call_json(
+            &app_base,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st_health_base, StatusCode::OK);
+        assert_eq!(health_base["capabilities"]["router"], false);
+
+        let base_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok1 tok2 tok3",
+            "questions": {
+                "q_noul": {
+                    "type": "noul",
+                    "instructions": "tok4",
+                    "criteria": { "true": null, "false": "tok5" }
+                },
+                "q_choice": {
+                    "type": "choice",
+                    "instructions": "tok6",
+                    "criteria": { "a": null, "b": "tok7" }
+                },
+                "q_score": {
+                    "type": "score",
+                    "instructions": "tok8",
+                    "criteria": ["low", "high"]
+                }
+            }
+        });
+        let (st_base_ok, body_base_ok) = call_json(
+            &app_base,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(base_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_base_ok, StatusCode::OK, "base req failed: {body_base_ok}");
+
+        let bad_router_req = serde_json::json!({
+            "model": "herb-150m",
+            "adapter": "router",
+            "state": "tok1 tok2 tok3",
+            "questions": {
+                "q": { "type": "noul", "instructions": "tok4" }
+            }
+        });
+        let (st_400, body_400) = call_json(
+            &app_base,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(bad_router_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_400, StatusCode::BAD_REQUEST, "expected 400: {body_400}");
+        assert!(body_400["detail"].as_str().unwrap().contains("router"));
+
+        // 2. With router_lora.safetensors present in <model_dir>/adapters/: capabilities.router == true
+        let dir_router = make_synthetic_model_dir();
+        write_synthetic_router_adapter(&dir_router.path().join("adapters"));
+        let engine_router = Arc::new(
+            HerbEngine::load(
+                dir_router.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(engine_router.capabilities.router);
+        assert!(!engine_router.capabilities.span);
+        assert!(engine_router.text_adapters.contains("router"));
+
+        let batcher_router = DynamicBatcher::spawn(
+            engine_router.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state_router = Arc::new(AppState {
+            engine: engine_router,
+            batcher: batcher_router,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+        });
+        let app_router = build_router(state_router);
+
+        let (st_health_router, health_router) = call_json(
+            &app_router,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st_health_router, StatusCode::OK);
+        assert_eq!(health_router["capabilities"]["router"], true);
+
+        // Unknown adapter still returns 400
+        let unknown_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok1 tok2 tok3",
+            "questions": {
+                "q": { "type": "noul", "instructions": "tok4", "adapter": "nonexistent" }
+            }
+        });
+        let (st_unknown, body_unknown) = call_json(
+            &app_router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(unknown_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_unknown, StatusCode::BAD_REQUEST);
+        assert!(body_unknown["detail"].as_str().unwrap().contains("nonexistent"));
+
+        // 3. adapter: None with router_lora loaded is bit-identical (0.00000000 diff) to model without router_lora
+        let (st_off, body_off) = call_json(
+            &app_router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(base_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_off, StatusCode::OK);
+        assert_eq!(
+            body_off["answers"]["q_noul"]["noul"].as_f64().unwrap(),
+            body_base_ok["answers"]["q_noul"]["noul"].as_f64().unwrap()
+        );
+        assert_eq!(
+            body_off["answers"]["q_choice"]["probabilities"]["a"].as_f64().unwrap(),
+            body_base_ok["answers"]["q_choice"]["probabilities"]["a"].as_f64().unwrap()
+        );
+        assert_eq!(
+            body_off["answers"]["q_score"]["expected_score"].as_f64().unwrap(),
+            body_base_ok["answers"]["q_score"]["expected_score"].as_f64().unwrap()
+        );
+
+        // 4. Top-level adapter: "router" shifts logits vs adapter: None
+        let mut router_req = base_req.clone();
+        router_req["adapter"] = serde_json::json!("router");
+        let (st_on, body_on) = call_json(
+            &app_router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(router_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_on, StatusCode::OK);
+        let p_noul_off = body_off["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        let p_noul_on = body_on["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        assert!(
+            (p_noul_on - p_noul_off).abs() > 1e-6,
+            "expected router adapter to shift noul output: off={p_noul_off} on={p_noul_on}"
+        );
+        let p_choice_off = body_off["answers"]["q_choice"]["probabilities"]["a"].as_f64().unwrap();
+        let p_choice_on = body_on["answers"]["q_choice"]["probabilities"]["a"].as_f64().unwrap();
+        assert!(
+            (p_choice_on - p_choice_off).abs() > 1e-6,
+            "expected router adapter to shift choice output: off={p_choice_off} on={p_choice_on}"
+        );
+
+        // 5. Mixed single-request batch (adapter: None + per-question adapter: "router") stays isolated
+        let mixed_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok1 tok2 tok3",
+            "questions": {
+                "q_noul_off": {
+                    "type": "noul",
+                    "instructions": "tok4",
+                    "criteria": { "true": null, "false": "tok5" }
+                },
+                "q_noul_on": {
+                    "type": "noul",
+                    "adapter": "router",
+                    "instructions": "tok4",
+                    "criteria": { "true": null, "false": "tok5" }
+                },
+                "q_choice_off": {
+                    "type": "choice",
+                    "instructions": "tok6",
+                    "criteria": { "a": null, "b": "tok7" }
+                },
+                "q_choice_on": {
+                    "type": "choice",
+                    "adapter": "router",
+                    "instructions": "tok6",
+                    "criteria": { "a": null, "b": "tok7" }
+                }
+            }
+        });
+        let (st_mix, body_mix) = call_json(
+            &app_router,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(mixed_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_mix, StatusCode::OK);
+        assert_eq!(body_mix["answers"]["q_noul_off"]["noul"].as_f64().unwrap(), p_noul_off);
+        assert_eq!(body_mix["answers"]["q_noul_on"]["noul"].as_f64().unwrap(), p_noul_on);
+        assert_eq!(
+            body_mix["answers"]["q_choice_off"]["probabilities"]["a"].as_f64().unwrap(),
+            p_choice_off
+        );
+        assert_eq!(
+            body_mix["answers"]["q_choice_on"]["probabilities"]["a"].as_f64().unwrap(),
+            p_choice_on
+        );
+
+        // 6. Concurrent requests (adapter: None vs adapter: "router") coalesced through batcher stay isolated
+        let (res_off, res_on) = tokio::join!(
+            call_json(
+                &app_router,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(base_req.to_string()))
+                    .unwrap(),
+            ),
+            call_json(
+                &app_router,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(router_req.to_string()))
+                    .unwrap(),
+            )
+        );
+        assert_eq!(res_off.0, StatusCode::OK);
+        assert_eq!(res_on.0, StatusCode::OK);
+        assert_eq!(res_off.1["answers"]["q_noul"]["noul"].as_f64().unwrap(), p_noul_off);
+        assert_eq!(res_on.1["answers"]["q_noul"]["noul"].as_f64().unwrap(), p_noul_on);
     }
 }

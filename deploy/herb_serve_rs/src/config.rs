@@ -221,6 +221,8 @@ pub struct ModelCapabilities {
     pub box_head: bool,
     #[serde(default)]
     pub span: bool,
+    #[serde(default)]
+    pub router: bool,
 }
 
 fn default_siglip_hidden() -> usize {

@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -132,6 +132,52 @@ fn load_span_adapters(
     Ok(registry)
 }
 
+fn load_router_adapter(
+    model_ref: &str,
+    router_adapter_path: Option<&Path>,
+    backbone: &mut UltrabertBackbone,
+    device: &Device,
+    dtype: DType,
+) -> Result<bool> {
+    let path: Option<PathBuf> = match router_adapter_path {
+        Some(p) => {
+            if !p.is_file() {
+                bail!("Router adapter file does not exist: {}", p.display());
+            }
+            Some(p.to_path_buf())
+        }
+        None => {
+            let local_model = Path::new(model_ref);
+            if local_model.is_dir() {
+                let candidate = local_model.join("adapters").join("router_lora.safetensors");
+                candidate.is_file().then_some(candidate)
+            } else {
+                None
+            }
+        }
+    };
+    let Some(path) = path else {
+        return Ok(false);
+    };
+
+    let weights = SpanAdapterWeights::load_safetensors(
+        "router",
+        &path,
+        &SpanHeadConfig::default(),
+        None,
+        device,
+        dtype,
+    )?;
+    backbone.attach_span_adapter(&weights)?;
+    tracing::info!(
+        adapter = "router",
+        path = %path.display(),
+        lora_layers = weights.lora_layers.len(),
+        "Loaded router LoRA adapter"
+    );
+    Ok(true)
+}
+
 pub struct HerbEngine {
     pub backbone: UltrabertBackbone,
     pub head: HybridSetAttentionHead,
@@ -143,6 +189,7 @@ pub struct HerbEngine {
     pub audio_fusion: Option<AudioCrossAttnBridge>,
     pub box_head: Option<SpatialBoxHead>,
     pub span_registry: TaskLoRARegistry,
+    pub text_adapters: HashSet<String>,
 
     pub vision_max_num_patches: usize,
     pub vision_global_prefix: bool,
@@ -205,6 +252,36 @@ impl HerbEngine {
         cli_model_release_date: Option<&str>,
         allow_any_model: bool,
         span_adapters_dir: Option<&Path>,
+        router_adapter_path: Option<&Path>,
+    ) -> Result<Self> {
+        Self::load_with_adapters(
+            model_ref,
+            device,
+            dtype,
+            max_pos_override,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+            span_adapters_dir,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_adapters(
+        model_ref: &str,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+        span_adapters_dir: Option<&Path>,
+        router_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
         if files.is_multimodal {
@@ -220,6 +297,7 @@ impl HerbEngine {
                 cli_model_release_date,
                 allow_any_model,
                 span_adapters_dir,
+                router_adapter_path,
             );
         }
 
@@ -272,9 +350,14 @@ impl HerbEngine {
         let mut backbone = UltrabertBackbone::load(&ub_cfg, backbone_vb, max_pos, dtype, &device)?;
         let span_registry =
             load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
+        let mut text_adapters = HashSet::new();
+        if load_router_adapter(model_ref, router_adapter_path, &mut backbone, &device, dtype)? {
+            text_adapters.insert("router".to_string());
+        }
 
         let mut capabilities = ModelCapabilities::default();
         capabilities.span = !span_registry.is_empty();
+        capabilities.router = text_adapters.contains("router");
         let catalog = ModelCatalog::from_config_and_env_with_caps(
             model_ref,
             &decision_config,
@@ -312,6 +395,7 @@ impl HerbEngine {
             audio_fusion: None,
             box_head: None,
             span_registry,
+            text_adapters,
             vision_max_num_patches: 256,
             vision_global_prefix: false,
             vision_fusion_tok_attn: false,
@@ -347,6 +431,7 @@ impl HerbEngine {
         cli_model_release_date: Option<&str>,
         allow_any_model: bool,
         span_adapters_dir: Option<&Path>,
+        router_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
@@ -389,12 +474,17 @@ impl HerbEngine {
 
         let span_registry =
             load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
+        let mut text_adapters = HashSet::new();
+        if load_router_adapter(model_ref, router_adapter_path, &mut backbone, &device, dtype)? {
+            text_adapters.insert("router".to_string());
+        }
 
         let capabilities = ModelCapabilities {
             vision: true,
             audio: has_audio,
             box_head: mm_cfg.has_box_head,
             span: !span_registry.is_empty(),
+            router: text_adapters.contains("router"),
         };
         let catalog = ModelCatalog::from_config_and_env_with_caps(
             model_ref,
@@ -521,6 +611,7 @@ impl HerbEngine {
             audio_fusion,
             box_head,
             span_registry,
+            text_adapters,
             vision_max_num_patches: mm_cfg.vision_max_num_patches,
             vision_global_prefix: mm_cfg.vision_global_prefix,
             vision_fusion_tok_attn: mm_cfg.vision_fusion_tok_attn,
@@ -771,14 +862,17 @@ impl HerbEngine {
 
         let first_vis = passes[0].use_vision();
         let first_aud = passes[0].use_audio();
-        if passes
-            .iter()
-            .any(|p| p.use_vision() != first_vis || p.use_audio() != first_aud)
-        {
-            let mut groups: HashMap<(bool, bool), Vec<(usize, SequencePass)>> = HashMap::new();
+        let first_adapter = passes[0].adapter.as_deref();
+        if passes.iter().any(|p| {
+            p.use_vision() != first_vis
+                || p.use_audio() != first_aud
+                || p.adapter.as_deref() != first_adapter
+        }) {
+            let mut groups: HashMap<(bool, bool, Option<&str>), Vec<(usize, SequencePass)>> =
+                HashMap::new();
             for (idx, p) in passes.iter().enumerate() {
                 groups
-                    .entry((p.use_vision(), p.use_audio()))
+                    .entry((p.use_vision(), p.use_audio(), p.adapter.as_deref()))
                     .or_default()
                     .push((idx, p.clone()));
             }

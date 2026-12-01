@@ -158,6 +158,7 @@ fn run_startup_warmup(engine: &HerbEngine) -> Result<()> {
         media: None,
         raw_q_ids: None,
         raw_o_ids: None,
+        adapter: None,
     };
     let _ = engine.score_batch(&[pass], true)?;
     Ok(())
@@ -250,6 +251,10 @@ struct Args {
     /// Optional directory containing `span_{mode}.safetensors` adapters (defaults to `<model_dir>/adapters` if present)
     #[arg(long, env = "HERB_SPAN_ADAPTERS_DIR")]
     span_adapters_dir: Option<std::path::PathBuf>,
+
+    /// Optional path to `router_lora.safetensors` adapter (defaults to `<model_dir>/adapters/router_lora.safetensors` if present)
+    #[arg(long, env = "HERB_ROUTER_ADAPTER_PATH")]
+    router_adapter_path: Option<std::path::PathBuf>,
 }
 
 fn select_device(spec: &str) -> Result<(Device, String)> {
@@ -369,7 +374,7 @@ async fn main() -> Result<()> {
         "Loading Herb decision model..."
     );
     let t0 = std::time::Instant::now();
-    let engine = Arc::new(HerbEngine::load_with_span_adapters(
+    let engine = Arc::new(HerbEngine::load_with_adapters(
         &args.model_dir,
         device,
         dtype,
@@ -380,12 +385,14 @@ async fn main() -> Result<()> {
         args.model_release_date.as_deref(),
         args.allow_any_model,
         args.span_adapters_dir.as_deref(),
+        args.router_adapter_path.as_deref(),
     )?);
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
         model = %engine.catalog.model_name,
         layers = engine.backbone.num_layers,
         span_modes = ?engine.span_registry.modes(),
+        router = engine.capabilities.router,
         "Model loaded"
     );
 
