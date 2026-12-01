@@ -224,16 +224,26 @@ class OfflineByteTokenizer:
 
 
 def load_herb_tokenizer(tokenizer_id: str = DEFAULT_TOKENIZER_ID, *, offline_synthetic: bool = False) -> Any:
-    """Load `ericlewis/herb-150m` tokenizer, preferring local cache to avoid HF API 429s."""
+    """Load `ericlewis/herb-150m` tokenizer non-interactively, preferring local cache."""
     try:
-        from transformers import AutoTokenizer
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-        try:
-            tok = AutoTokenizer.from_pretrained(tokenizer_id, local_files_only=True)
-        except Exception:
-            if offline_synthetic:
-                raise
-            tok = AutoTokenizer.from_pretrained(tokenizer_id, local_files_only=False)
+        tok = None
+        for loader, kwargs in (
+            (PreTrainedTokenizerFast.from_pretrained, {"local_files_only": True}),
+            (AutoTokenizer.from_pretrained, {"local_files_only": True, "trust_remote_code": True}),
+            (AutoTokenizer.from_pretrained, {"local_files_only": False, "trust_remote_code": True}),
+        ):
+            if not kwargs["local_files_only"] and offline_synthetic:
+                continue
+            try:
+                tok = loader(tokenizer_id, **kwargs)
+                if len(tok) == VOCAB_SIZE:
+                    break
+            except Exception:
+                tok = None
+        if tok is None:
+            raise RuntimeError(f"Failed to load tokenizer {tokenizer_id!r}")
         if len(tok) != VOCAB_SIZE:
             raise ValueError(f"Expected vocab_size={VOCAB_SIZE}, got {len(tok)} for {tokenizer_id}")
         sep_id, mask_id = tok.convert_tokens_to_ids(["<|sep|>", "<|mask|>"])
