@@ -173,7 +173,12 @@ class HerbEngine(_BaseEngine):
             if _is_capacity_overflow(exc):
                 raise Unsupported(str(exc)) from exc
             raise
-        return {
-            "model": self.model_id,
-            "answers": {str(qid): ans for qid, ans in zip(qids, results)},
-        }, None
+        answers: dict[str, Any] = {}
+        for qid, ans in zip(qids, results):
+            out = dict(ans) if isinstance(ans, Mapping) else ans
+            if isinstance(out, dict) and out.get("type") == "noul" and "noul" not in out:
+                probs = out.get("probabilities")
+                if isinstance(probs, Mapping) and "true" in probs:
+                    out["noul"] = float(probs["true"])
+            answers[str(qid)] = out
+        return {"model": self.model_id, "answers": answers}, None
