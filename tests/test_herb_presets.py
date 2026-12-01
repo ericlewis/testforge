@@ -16,7 +16,7 @@ def test_build_herb_presets_contains_all_canonical_presets_and_snippets() -> Non
     bundle = build_herb_presets()
     assert bundle["endpoint"] == HERB_SYSTEMONE_URL
     ids = {p["id"] for p in bundle["presets"]}
-    assert {"support-triage", "jev-dropin-nested", "omni-vision-box", "invoice-matching", "driving-maneuver", "span-pii-ner"} <= ids
+    assert {"support-triage", "jev-dropin-nested", "omni-vision-box", "invoice-matching", "driving-maneuver", "span-pii-ner", "router-10-signals"} <= ids
 
     by_id = {p["id"]: p for p in bundle["presets"]}
     # Verify span-pii-ner preset
@@ -24,6 +24,11 @@ def test_build_herb_presets_contains_all_canonical_presets_and_snippets() -> Non
     assert span_p["payload"]["questions"]["sensitive_pii"]["type"] == "span"
     assert span_p["payload"]["questions"]["sensitive_pii"]["mode"] == "pii"
     assert span_p["payload"]["questions"]["entities"]["mode"] == "ner"
+
+    # Verify router-10-signals preset
+    router_p = by_id["router-10-signals"]
+    assert router_p["payload"]["adapter"] == "router"
+    assert {"hazard", "jailbreak", "tool_need", "domain"} <= set(router_p["payload"]["questions"].keys())
     # Verify jev-latest drop-in nested criteria preset
     jev = by_id["jev-dropin-nested"]
     assert jev["model"] == "jev-latest"
