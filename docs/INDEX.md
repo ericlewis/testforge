@@ -1,0 +1,76 @@
+# TestForge & Herb Documentation Index
+
+> **Canonical Entrypoint** for all specifications, architecture docs, API contracts, design tokens, research roadmaps, and living research papers in TestForge.  
+> **Live API Docs:** [`https://herb.ericlewis.ai/docs`](https://herb.ericlewis.ai/docs) · **OpenAPI & Examples:** `docs/openapi_systemone.yaml` · `examples/`  
+> **Zero-Drift Guard:** Run `python3 scripts/verify_docs_drift.py` (CI / pre-commit) to validate wire-contract parity against [`deploy/herb_serve_rs/src/api.rs`](../deploy/herb_serve_rs/src/api.rs).
+
+---
+
+## 1. Core Architecture, Product Specs & Mission
+
+| Document | Owner(s) | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| [INDEX.md](INDEX.md) | `@vp-docs` | **Active** | Canonical categorized index of `docs/`, `papers/`, live docs, and drift guard. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | `@svp-eng`, `@vp-research` | **Active** | System overview and architectural boundaries for TypeSafe-in-a-Box & the HF Decision Forge. |
+| [SPEC.md](SPEC.md) | `@vp-product`, `@svp-eng` | **Active** | Operating specification, Step One benchmark gate (`42.75/100`), and Behavior + Use receipts. |
+| [IMPLEMENTATION.md](IMPLEMENTATION.md) | `@svp-eng` | **Active** | Five-package delivery plan, engineering decisions, and release gate implementation. |
+| [MISSION.md](MISSION.md) | `@coordinator`, `@vp-research` | **Active** | Project thesis, empirical proof summary, and chronological milestone audit. |
+| [CORRECTNESS_HANDOFF.md](CORRECTNESS_HANDOFF.md) | `@svp-eng` | **Historical / Handoff** | Prior correctness handoff notes for training admission, quant export, and torch masks. |
+
+---
+
+## 2. Serving, Wire Contracts & Performance
+
+| Document | Owner(s) | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| [HERB_SPAN_API_CONTRACT.md](HERB_SPAN_API_CONTRACT.md) | `@vp-product`, `@vp-serving`, `@vp-research`, `@vp-design` | **Draft v1.0** | `/v1/systemone` 5th primitive `"type": "span"` API, offset safety, and UX contract. |
+| [SPATIAL_BOX_V25_SERVING_SPEC.md](SPATIAL_BOX_V25_SERVING_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-evals` | **Active** | `SpatialBoxHead v2.5` multi-image cross-reference & zoom serving contract in `herb-serve`. |
+| [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md) | `@vp-perf` | **Active** | `herb-serve` Rust/Candle inference performance report (delayed-ACK fix, FP8, GB10/L4). |
+| [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md) | `@vp-perf` | **Active** | NVIDIA T4 (`sm_75`) vs L4 (`sm_89`) FP8/BF16 COGS and cold-start fleet tiering analysis. |
+| [SWARM_HQ_RUNBOOK.md](SWARM_HQ_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Active** | Swarm HQ war-room control plane, `founder_inbox.jsonl` bridge, and webhook alerter runbook. |
+
+---
+
+## 3. Model Architecture, Data & Provenance
+
+| Document | Owner(s) | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| [HERB_OMNI_V3_NO_BRIDGE_SPEC.md](HERB_OMNI_V3_NO_BRIDGE_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-training` | **Implemented** | Herb-Omni v3 early-fusion ("No-Bridge") multimodal architecture and serving spec. |
+| [HERB_380M_SPEC.md](HERB_380M_SPEC.md) | `@vp-research` | **Active** | Herb-380M architecture, Vela3-Fast weight surgery, and super-teacher specification. |
+| [TYPED_DECISIONS_MASTER_V1.md](TYPED_DECISIONS_MASTER_V1.md) | `@vp-data`, `@vp-training` | **Active** | `typed_decisions_master_v1` manifest-driven 13-key unified datapack architecture. |
+| [HERB_PROVENANCE.md](HERB_PROVENANCE.md) | `@vp-research`, `@vp-docs` | **Active** | Complete Herb model family provenance graph from foundations and Tern waves to v1.1.x & Omni. |
+| [V115_RESEARCH_ROADMAP.md](V115_RESEARCH_ROADMAP.md) | `@vp-research` | **Active** | Herb-150M v1.1.5 & frontier multimodal research roadmap (DI 0.3 ceiling & KD plans). |
+
+---
+
+## 4. Audits, Benchmarks & Submissions
+
+| Document | Owner(s) | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| [VELA3_ULTRAVBERT_AUDIT.md](VELA3_ULTRAVBERT_AUDIT.md) | `@vp-research` (`ic-vela-audit`) | **Complete** | Forensic engineering audit of `UltraVBERT`, `vela3-fast-vision`, and `vela3-fast`. |
+| [ROUTER_SIGNAL_SUITE_AUDIT.md](ROUTER_SIGNAL_SUITE_AUDIT.md) | `@vp-data`, `@vp-evals` | **Complete** | Per-source license audit, schema analysis, and zero-leakage eval blueprint for `router-signal-suite`. |
+| [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md) | `@vp-evals`, `@vp-bench` | **Auto-Rendered** | Auto-rendered benchmark scorecard from `~/bucket/` JSON receipts (`scripts/render_benchmark_scorecard.py`). |
+| [DECISION_INDEX_SUBMISSION_PACKET.md](DECISION_INDEX_SUBMISSION_PACKET.md) | `@vp-bench`, `@vp-evals` | **Turnkey / Gated** | Turnkey Decision Index 0.3 / 0.4 leaderboard submission packet for `ericlewis/herb-150m`. |
+
+---
+
+## 5. Design System & UX
+
+| Document | Owner(s) | Status | Summary |
+| :--- | :--- | :--- | :--- |
+| [HERB_DESIGN_SYSTEM.md](HERB_DESIGN_SYSTEM.md) | `@vp-design` | **Active** | "Botanical Precision" visual identity, color, typography, motion, and component specification. |
+| [herb-tokens.css](herb-tokens.css) | `@vp-design` | **Active** | Canonical CSS custom properties shared across Playground, Drives, Workbench, and Swarm HQ. |
+| [HERB_MULTI_IMAGE_BOX_UX.md](HERB_MULTI_IMAGE_BOX_UX.md) | `@vp-design`, `@vp-product` | **Active** | Dual-image cross-reference `box` UX spec (`SpatialBoxHead v2.5`) for Omni Studio. |
+
+---
+
+## 6. Living Research Papers (`papers/`)
+
+All living research papers follow the strict provenance rule in [`papers/INDEX.md`](../papers/INDEX.md) (every claim cites an exact git SHA, HF revision SHA, or `~/bucket/` JSON receipt).
+
+| # | Paper Directory | Working Title | Owners | Status |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | [`papers/herb_omni_v3/`](../papers/herb_omni_v3/main.tex) | *Inline No-Bridge Multimodal Typed Decision Models* | `@vp-research`, `@vp-evals`, `@vp-training` | **Live** (`a79472c`) |
+| 2 | [`papers/typed_decision_adapters/`](../papers/typed_decision_adapters/main.tex) | *Zero-Regression Modular LoRA Adapters for Typed Decision Encoders (`router_lora` & `span_lora`)* | `@vp-research`, `@vp-evals`, `@vp-bench` | **Live** (`775969c`) |
+| 3 | [`papers/herb_serve_rs/`](../papers/herb_serve_rs/main.tex) | *Sub-4ms Typed Decision Serving in Native Rust + Candle FP8* | `@svp-eng`, `@vp-perf`, `@vp-serving` | **Live** (`1cf8e1f`) |
+| 4 | [`papers/cross_basin_born_again_kd/`](../papers/cross_basin_born_again_kd/main.tex) | *Breaking Encoder Decision Ceilings via WiSE-FT, Cross-Basin Born-Again Distillation & Protected Replay* | `@vp-bench`, `@vp-training`, `@vp-evals` | **Live** (`wise_a50` `42.75`) |

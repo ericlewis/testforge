@@ -130,7 +130,7 @@ Adding **`"type": "span"`** brings **calibrated token-level extraction and attri
       ]
     }
   },
-  "usage": { "input_tokens": 184, "output_tokens": 0 }
+  "usage": { "input_tokens": 184 }
 }
 ```
 
