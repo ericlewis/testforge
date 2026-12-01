@@ -165,17 +165,17 @@ function buildStaticModelEntries(env) {
       {
         name: "herb-omni-340m",
         description: "herb-omni-340m multimodal decision model (text, vision, audio; noul, choice, score, box).",
-        release_date: "2026-11-30",
+        release_date: "2026-12-01",
       },
       {
         name: "herb-omni",
         description: "Alias for herb-omni-340m.",
-        release_date: "2026-11-30",
+        release_date: "2026-12-01",
       },
       {
         name: "herb-omni-latest",
         description: "Alias for herb-omni-340m.",
-        release_date: "2026-11-30",
+        release_date: "2026-12-01",
       }
     );
   }
@@ -588,17 +588,17 @@ async function handleModelsRequest({ request, env, ctx, url, cacheVersion, bypas
       {
         name: "herb-150m",
         description: "herb-150m typed decision model (noul, choice, score).",
-        release_date: "2026-11-29",
+        release_date: "2026-12-01",
       },
       {
         name: "ericlewis/herb-150m",
         description: "Alias for herb-150m.",
-        release_date: "2026-11-29",
+        release_date: "2026-12-01",
       },
       {
         name: "herb-latest",
         description: "Alias for herb-150m.",
-        release_date: "2026-11-29",
+        release_date: "2026-12-01",
       },
     ];
   }
