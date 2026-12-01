@@ -35,7 +35,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: docker-serve-rs-${{ github.ref }}
+  group: docker-serve-rs-${{ github.ref }}-${{ github.event.inputs.target || 'default' }}-${{ github.event.inputs.cuda_compute_cap || '89' }}
   cancel-in-progress: true
 
 jobs:
