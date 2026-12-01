@@ -90,3 +90,34 @@ Because `Herb-380M` and `Herb-150M` share the **exact same `49152` vocabulary, e
 3. **`SetAttentionBlock` Option-Relation Alignment (`alpha_rel = 0.15`):**
    - Align the `[K × K]` pairwise option-comparison attention matrix & normalized post-SAB option similarity matrix `S_student = O_norm @ O_norm^T` directly to `S_teacher` (`Herb-380M`), transferring `380M`'s fine-grained distractor discrimination directly into `150M`!
 4. **Target Gate:** **`Herb-150M v1.2` >= `45.0–47.0` Official 140k DI 0.3** at unchanged `150M` latency (`< 5ms` on L4) and zero Candle Rust changes.
+
+---
+
+## 5. Cluster H Phase A Empirical Receipts & `Herb-380M v2` Recipe (`49–52+` DI 0.3)
+
+### 5.1 Cluster H Phase A Forensic Findings (`soup_ch_380m_top3` -> `soup_ch_380m_noul_repaired`)
+
+Cluster H Phase A trained `8` parallel `Herb-380M` arms (`256k–384k` rows/arm on `cluster_h_clean_slate_v1`, `0` firewall violations) and yielded four causal laws plus one critical bug fix:
+
+1. **Schedule & Unfreeze Laws (`di_fixed1k`):**
+   - **`wsd_1sqrt` beat `cosine` by `+2.48 pts`** (`44.54` vs `42.06` at identical `lr=2e-5, f0`).
+   - **Full unfreeze (`f0`) beat `f4` by `+3.36 pts`** (`44.54` vs `41.18`), and **Top-3 uniform soup added `+0.74` free** (`soup_ch_380m_top3 = 45.28 di_fixed1k`: `tools=63.55, retrieval=57.48, language=43.76, arts=41.10, knowledge=26.04` — `+2.54` above `v1.1.4` `42.74`).
+   - **Day-zero Rust Serving Verified:** `5.24ms` BF16 / `5.29ms` FP8 `1q_noul` on GB10 (`+0.20ms` vs `Herb-150M`), `1,010–1,042 MiB` VRAM, `31.57 dB` FP8 SNR (`168` layers), `2.09e-6` FP32 Rust parity.
+2. **Pretrained `soup_X2` Forgetting & `384k` Drift:**
+   - Flat `lr=2e-5` across layers `0..23` erased lower-layer `soup_X2` facts on `MMLU-Pro` (`25.0% head_only / 31.3% f4 -> 12.5% soup`), `HLE` (`26.9% -> 7.0%`), `ChessBench` (`17.6% -> 5.9%`), and `New Yorker` (`58.3% f4 -> 44.5%`), and caused `384k` (`43.60`) to regress `-0.94` vs `256k` (`44.54`) with overconfidence (`NLI4CT mean_maxp=0.907`).
+3. **`noul` Polarity Bug Fix (`45ba610`) & `$0/hr` Head-Only Repair:**
+   - Cluster H trained with inverted `noul` indexing (`true->1, false->0` vs `modeling_herb.py`/`render.rs` `["true", "false"]`) and dropped `noul`/`score` `teacher_probs` — now permanently fixed and regression-tested (`tests/test_train_herb_380m_noul_parity.py`).
+   - A `$0/hr` frozen-backbone `head_only_s400` repair archived to `~/bucket/research/cluster_h_clean_slate_campaign/phase_a_380m/soup_ch_380m_noul_repaired/` (`44.70 di_fixed1k`) passed **`5/6` `grade_v115` gates** (`ex418_unpaid=0.0013` [`165×` cleaner than `v1.1.4`], `paid=1.0000`, `repair_triage=93.33%`, `invoice_matching=70.00%`, `other_sink o1=100.00%`, `paired_transfer=48.33%`, `H2=70.25%`); only `v11_val=80.39%` trailed `86.01%` due to the frozen backbone's `8k` inverted-`noul` steps.
+
+### 5.2 `Herb-380M v2` Training Recipe (`--campaign herb_380m_v2`, Target `49–52+` DI 0.3 & `6/6` `grade_v115`)
+
+Implemented in `scripts/train_herb_380m_8gpu.py` (`herb_380m_v2_arms()`) and `configs/herb_380m_v2_mixture_v1.json`:
+
+1. **Fixed Canonical `noul` (`true=0, false=1`) & Full-Type Soft KD:** Active across `choice`, `noul`, and ordinal `score` from Step 1 (no post-hoc repair required).
+2. **Aggressive Layer-Wise LR Decay (`--llrd 0.88–0.92`):** Protects `soup_X2` lower-layer world knowledge (`L0` gets `0.053×–0.147×` peak backbone LR) while keeping full `f0` upper-layer adaptability.
+3. **Light L2-SP Backbone Elastic Anchor (`--l2sp-lambda 1e-4`, sweep `{0.0, 1e-4, 3e-4}`):** Applies `0.5 * lambda * sum(||w - w_init||_2^2)` once per optimizer step on trainable non-zero-WD backbone weights toward `herb_380m_init` (`soup_X2`), preventing `MMLU-Pro`/`HLE`/`ChessBench` forgetting and `384k` plateau drift while preserving the strict `#715` zero-WD invariant (`audit_zero_wd_names == []`).
+4. **Longer WSD `1-sqrt` Cooldown (`--stable-frac 0.65` = `30%` cooldown):** Stabilizes calibration and eliminates late-stage confidence inflation.
+5. **Upgraded Two-Tier Mixture (`configs/herb_380m_v2_mixture_v1.json`, `450k` rows, `0.72` Broad / `0.28` Specialist & `#343` Replay):**
+   - Integrates `81k` rows (`18%` share) from `@vp-data`'s certified `89,817`-row `commercial_clean_broad_qa_v1` (`MIT`/`Apache-2.0`/`CC-BY-4.0`, `0` firewall + `0` 6-gram collisions: `MMLU`, `PubMedQA`, `CommonsenseQA`, `GSM8K`, `HelpSteer2`, `Capybara`, `router-signal-suite` CLEAR incl. `RAGTruth`/`When2Call`).
+   - Raises `noul` task share from Cluster H's `8.1%` -> **`20–25%`** (`50/50 ± 2%` `true/false` balanced) and raises `calibration_hallucination` replay from `4.5%` -> **`6.0%`** (above `#343`'s `3.0%` floor).
+   - Preserves all `#343` protected replay floors (`state_machine_16k=7.0%`, `high_k_intent=6.0%`, `tool_calling=5.0%`, `calibration_hallucination=6.0%`) and explicitly blocks `vela3_gold_gated_32k_cluster_e.parquet` and unscored/eval shards.
