@@ -40,6 +40,7 @@ from testforge.box.interventions import InterventionBench
 from testforge.box.live_telemetry import LiveClusterPoller, scan_official_di03_leaderboard
 from testforge.box.releases import ShadowModeRunner, compute_company_metrics
 from testforge.box.sealed_eval import check_promotion_gates
+from testforge.box.swarm_hq import SwarmHQService
 from testforge.box.ui_template import WORKBENCH_HTML
 from testforge.box.workflows import WorkflowPackage, list_workflows, run_workflow
 from testforge.flywheel.orchestrator import HypothesisLedger
@@ -58,6 +59,7 @@ class WorkbenchApp:
         box_data_dir: str | Path,
         engine_registry: EngineRegistry | None = None,
         runs_dir: str | Path | None = None,
+        swarm_hq: SwarmHQService | None = None,
     ):
         self.workflows_dir = Path(workflows_dir).resolve()
         self.runs_dir = Path(runs_dir).resolve() if runs_dir else (self.workflows_dir.parent / "runs").resolve()
@@ -75,6 +77,7 @@ class WorkbenchApp:
             for w in list_workflows(auto_wf_root):
                 self.workflows[w.workflow_id] = w
         self.autopilot = CompanyAutopilot(self)
+        self.swarm_hq = swarm_hq or SwarmHQService(self.store.root)
 
     def _load_step_one_status(self) -> dict[str, Any]:
         custom = self.store.root / "step_one_status.json"
@@ -361,6 +364,81 @@ class WorkbenchApp:
         )
         return runner.run_batch(states, persist=False)
 
+    def get_swarm_state(self, *, since: int = 0, agent: str | None = None, limit: int = 100) -> dict[str, Any]:
+        return self.swarm_hq.snapshot(since=since, agent=agent, limit=limit)
+
+    def get_swarm_inbox(
+        self, *, status: str | None = None, to: str | None = None, limit: int = 50
+    ) -> dict[str, Any]:
+        items = self.swarm_hq.inbox.list_messages(status=status, to=to, limit=limit)
+        return {
+            "inbox": items,
+            "pending_count": self.swarm_hq.inbox.pending_count(),
+            "inbox_path": str(self.swarm_hq.inbox.path),
+        }
+
+    def post_swarm_inbox(self, payload: dict[str, Any]) -> dict[str, Any]:
+        rec = self.swarm_hq.inbox.append(
+            str(payload.get("message", "")),
+            to=str(payload.get("to", "coordinator")),
+            priority=str(payload.get("priority", "normal")),
+            sender=str(payload.get("from", "founder")),
+            tags=payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+            metadata=payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None,
+        )
+        alert = None
+        should_notify = bool(payload.get("notify", False)) or rec["priority"] in ("high", "urgent")
+        if should_notify:
+            sev = "critical" if rec["priority"] == "urgent" else "alert"
+            alert = self.swarm_hq.alerter.dispatch(
+                title=f"Founder Directive -> @{rec['to']}",
+                message=rec["message"],
+                severity=sev,
+                agent=rec["from"],
+                tags=["founder-inbox", rec["priority"]] + rec["tags"],
+                dedup_key=f"founder-inbox-{rec['id']}",
+            )
+        return {"entry": rec, "alert": alert, "pending_count": self.swarm_hq.inbox.pending_count()}
+
+    def ack_swarm_inbox(self, payload: dict[str, Any]) -> dict[str, Any]:
+        updated = self.swarm_hq.inbox.acknowledge(
+            str(payload.get("id", "")),
+            status=str(payload.get("status", "acknowledged")),
+            actor=str(payload.get("actor", "coordinator")),
+            note=str(payload.get("note", "")),
+        )
+        return {"entry": updated, "pending_count": self.swarm_hq.inbox.pending_count()}
+
+    def record_swarm_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.swarm_hq.record_event(
+            agent=str(payload.get("agent", "")),
+            text=str(payload.get("text", "")),
+            seq=payload.get("seq") if isinstance(payload.get("seq"), int) else None,
+            timestamp=str(payload["timestamp"]) if payload.get("timestamp") else None,
+            state=str(payload["state"]) if payload.get("state") else None,
+            model=str(payload["model"]) if payload.get("model") else None,
+            focus=str(payload["focus"]) if payload.get("focus") else None,
+            severity=str(payload["severity"]) if payload.get("severity") else None,
+            tags=payload.get("tags") if isinstance(payload.get("tags"), list) else None,
+            notify_webhooks=bool(payload.get("notify_webhooks", True)),
+        )
+
+    def test_swarm_alert(self, payload: dict[str, Any]) -> dict[str, Any]:
+        configured_any = any(w["configured"] for w in self.swarm_hq.alerter.channel_status())
+        raw_dry = payload.get("dry_run")
+        dry_run = (not configured_any) if raw_dry is None else bool(raw_dry)
+        channels = payload.get("channels") if isinstance(payload.get("channels"), list) else None
+        return self.swarm_hq.alerter.dispatch(
+            title=str(payload.get("title") or "TestForge Swarm HQ Test Alert"),
+            message=str(payload.get("message") or "Live webhook health check from TestForge Swarm HQ."),
+            severity=str(payload.get("severity") or "info"),
+            agent=str(payload.get("agent") or "vp-product"),
+            tags=["test-alert"],
+            channels=channels,
+            dry_run=dry_run,
+            dedup_key="",
+        )
+
 
 MAX_BODY_BYTES = 1024 * 1024
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -494,6 +572,28 @@ def create_workbench_server(
                 force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 self._send_json(app.get_live_telemetry(force=force))
                 return
+            if parsed.path == "/api/swarm/state":
+                qs = parse_qs(parsed.query)
+                try:
+                    since = max(0, int(qs.get("since", ["0"])[0]))
+                    limit = max(1, min(500, int(qs.get("limit", ["100"])[0])))
+                except ValueError:
+                    self._send_json({"error": "invalid since or limit parameter"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                agent_filter = qs.get("agent", [""])[0].strip() or None
+                self._send_json(app.get_swarm_state(since=since, agent=agent_filter, limit=limit))
+                return
+            if parsed.path == "/api/swarm/inbox":
+                qs = parse_qs(parsed.query)
+                try:
+                    limit = max(1, min(200, int(qs.get("limit", ["50"])[0])))
+                except ValueError:
+                    self._send_json({"error": "invalid limit parameter"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                status_filter = qs.get("status", [""])[0].strip() or None
+                to_filter = qs.get("to", [""])[0].strip() or None
+                self._send_json(app.get_swarm_inbox(status=status_filter, to=to_filter, limit=limit))
+                return
             if parsed.path.startswith("/api/lineage/"):
                 inc_id = parsed.path.split("/api/lineage/", 1)[1]
                 try:
@@ -613,6 +713,21 @@ def create_workbench_server(
                         worker = FlywheelWorker(box_data_dir=app.store.root, eval_root=app.workflows_dir)
                         synced = worker.sync_queue_from_ledger(persist=True)
                     self._send_json({"synced_job_ids": synced, "worker_summary": app._read_worker_summary_readonly()})
+                    return
+                if parsed.path == "/api/swarm/inbox":
+                    self._send_json(app.post_swarm_inbox(body), status=HTTPStatus.CREATED)
+                    return
+                if parsed.path == "/api/swarm/inbox/ack":
+                    try:
+                        self._send_json(app.ack_swarm_inbox(body))
+                    except KeyError as exc:
+                        self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
+                    return
+                if parsed.path == "/api/swarm/events":
+                    self._send_json(app.record_swarm_event(body), status=HTTPStatus.CREATED)
+                    return
+                if parsed.path == "/api/swarm/test-alert":
+                    self._send_json(app.test_swarm_alert(body))
                     return
                 self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
             except _RequestRejected as exc:
