@@ -298,13 +298,39 @@ def _draw_token_sprite(
     return im
 
 
+_DISJOINT_BOX_GEN = None
+try:
+    import sys as _sys
+    _scripts_dir = str(Path(__file__).resolve().parent)
+    if _scripts_dir not in _sys.path:
+        _sys.path.insert(0, _scripts_dir)
+    from research_multi_image_box_pilot import generate_disjoint_training_pair as _DISJOINT_BOX_GEN  # type: ignore
+except Exception:
+    _DISJOINT_BOX_GEN = None
+
+
 def generate_multi_image_box_sample(
     rng: random.Random,
     bg_images: Sequence[Image.Image] | None = None,
     *,
     absent_prob: float = 0.25,
 ) -> dict[str, Any]:
-    """Generates a disjoint `(scene_img, exemplar_img, gt_box_norm, present)` sample."""
+    """Generates a disjoint `(scene_img, exemplar_img, gt_box_norm, present)` sample.
+
+    Uses `research_multi_image_box_pilot.generate_disjoint_training_pair` 75% of the
+    time for rich multi-domain textured/badge/card/hard-distractor coverage (matching
+    SpatialBoxHead v2.5 while strictly disjoint from `multi_image_box_sealed_v1`),
+    and real A-OKVQA photo backgrounds 25% of the time.
+    """
+    if _DISJOINT_BOX_GEN is not None and rng.random() < 0.75:
+        pair = _DISJOINT_BOX_GEN(rng)
+        return {
+            "scene": pair["scene"],
+            "exemplar": pair["exemplar"],
+            "present": bool(pair["present"]),
+            "gt_box": list(pair["gt_box"]),
+        }
+
     w, h = 448, 336
     if bg_images and rng.random() < 0.65:
         bg = bg_images[rng.randrange(len(bg_images))].convert("RGB").resize((w, h), Image.Resampling.BILINEAR)

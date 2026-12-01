@@ -18,9 +18,22 @@ export TOKENIZERS_PARALLELISM=false
 export TORCH_DISABLE_NATIVE_JIT=1
 
 PY_BIN="${PY_BIN:-/venv/main/bin/python}"
+[ -x "$PY_BIN" ] || PY_BIN="$(command -v python3)"
 HF_BIN="${HF_BIN:-/venv/main/bin/hf}"
 REPO_DIR="${REPO_DIR:-/workspace/testforge}"
-export PYTHONPATH="$REPO_DIR/src"
+export PYTHONPATH="$REPO_DIR/src:$REPO_DIR/scripts"
+
+echo "[cluster-a] Waiting for pip bootstrap (if still running)..."
+for _i in $(seq 1 90); do
+  [ -f /tmp/pip_onstart.done ] && break
+  if ! pgrep -f "pip install" >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+[ -x "$HF_BIN" ] || HF_BIN="$(command -v hf || echo /venv/main/bin/hf)"
+if ! "$PY_BIN" -c "import huggingface_hub, transformers, datasets, soundfile, safetensors, pyarrow" 2>/dev/null; then
+  "$PY_BIN" -m pip install -q --no-cache-dir "huggingface_hub[hf_xet]>=0.36" transformers safetensors pyarrow datasets soundfile scipy pillow accelerate peft timm einops librosa
+fi
+[ -x "$HF_BIN" ] || HF_BIN="$(dirname "$PY_BIN")/hf"
 
 B="hf://buckets/ericlewis/tern-decisions-master-v20-bucket"
 OUT_B="$B/research/omni_v3_8gpu_campaign"
