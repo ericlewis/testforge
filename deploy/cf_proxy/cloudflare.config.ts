@@ -20,7 +20,7 @@ export default {
   vars: {
     UPSTREAM_URL: "https://6b0c764581550df2d53e491b.endpoints.huggingface.cloud",
     OMNI_UPSTREAM_URL: "https://6b0ce5d8938ee8479c2356b9.endpoints.huggingface.cloud",
-    CACHE_VERSION: "herb-multi-999b8f3-ce89d53-7a7707f",
+    CACHE_VERSION: "herb-multi-6bff1d3-c9a286e-v114",
     CACHE_TTL_SECONDS: "86400",
   },
 };
