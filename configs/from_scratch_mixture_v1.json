@@ -25,7 +25,7 @@
   },
   "tracks": {
     "commercial_clean": {
-      "description": "Strict commercial-clean lineage (Apache-2.0, MIT, CC-BY-4.0, CC-BY-3.0, CC0, BSD, ODC-BY, synthetic-internal, Cloudflare/clairic Apache-2.0 KD). Zero research_kd/Karpo shards.",
+      "description": "Strict commercial-clean lineage (Apache-2.0, MIT, CC-BY-4.0, CC-BY-3.0, CC0, BSD, synthetic-internal, Cloudflare/clairic Apache-2.0 KD; external upstream ODC-BY pretraining corpora allowed only after permissive-license review, whereas local typed_decisions shards require eval_firewall.classify_license_tier=='commercial_clean'). Zero research_kd/Karpo shards.",
       "allowed_license_tiers": [
         "commercial_clean"
       ],
@@ -49,6 +49,12 @@
     "zero_eval_collision_tolerance": 0.0,
     "require_quarantine_zero_mass": true,
     "forbid_uniform_fallback": true,
+    "row_level_firewall_filter_required_for_kd": true,
+    "boilerplate_metadata_hashes": [
+      "5effc7557e1881155843a711f863da4b",
+      "baffce4732a95986346a079b18d14721",
+      "5a82b1d1ba11fa0409f458431056ad26"
+    ],
     "explicit_blocklist_paths": [
       "data_packs/vela3_gold_gated_32k_cluster_e.parquet",
       "vela3_gold_gated_32k_cluster_e.parquet",
@@ -397,6 +403,8 @@
             "p1_stage3_v11_1_stage1_kd",
             "p1_stage3_v11_1_stage2_kd",
             "p1_stage3_v26_knowledge_arts_120k_karpo_kd",
+            "p1_stage3_v39_arts_math_60k_karpo_kd",
+            "p1_stage3_v41_causal_clinical_sarcasm_musr_60k_karpo_kd",
             "p1_stage3_v43_real_esci_anli_hella_wino_arts_60k_karpo_kd",
             "p1_stage3_v47c_born_again_4x2ord_120k",
             "p1_stage3_v51_tr_o4_part1",

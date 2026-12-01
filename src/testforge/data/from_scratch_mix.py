@@ -169,6 +169,8 @@ def validate_from_scratch_mixture_config(cfg: Mapping[str, Any]) -> dict[str, An
         errors.append("firewall.explicit_blocklist_roles must block 'eval_only'.")
     if float(fw.get("zero_eval_collision_tolerance", 1.0)) != 0.0:
         errors.append("firewall.zero_eval_collision_tolerance must be 0.0.")
+    if fw.get("row_level_firewall_filter_required_for_kd") is not True:
+        errors.append("firewall.row_level_firewall_filter_required_for_kd must be true (#697 audit guard).")
 
     g2a = cfg.get("gate2a_sampling") or {}
     if abs(float(g2a.get("sampling_alpha", -1.0)) - 0.40) > 1e-9:
@@ -357,6 +359,108 @@ def verify_rows_against_firewall(
         "total_violations": total_violations,
         "details": fw_report,
     }
+
+
+def _row_has_zero_mass_or_incomplete_gold(row: Mapping[str, Any]) -> bool:
+    """Return True if a row carries zero-mass probabilities or `score_complete=False`."""
+    raw_gold = row.get("gold")
+    if isinstance(raw_gold, str) and raw_gold.strip().startswith("{"):
+        try:
+            raw_gold = json.loads(raw_gold)
+        except Exception:
+            raw_gold = None
+    if not isinstance(raw_gold, Mapping):
+        return False
+    # Check both canonical (`gold: {...}`) and raw Tern (`gold: {qid: {...}}`)
+    candidates: list[Mapping[str, Any]] = [raw_gold]
+    for v in raw_gold.values():
+        if isinstance(v, Mapping):
+            candidates.append(v)
+    for g in candidates:
+        if g.get("score_complete") is False or g.get("quarantined") is True:
+            return True
+        probs = g.get("probabilities")
+        if isinstance(probs, Mapping) and probs:
+            total = 0.0
+            for pv in probs.values():
+                if pv is None or isinstance(pv, bool):
+                    return True
+                fv = float(pv)
+                if fv < 0.0:
+                    return True
+                total += fv
+            if total <= 1e-12:
+                return True
+    return False
+
+
+def filter_admitted_rows_with_firewall(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    firewall_index: EvalFirewallIndex | None = None,
+    six_gram_fw: SixGramFirewall | None = None,
+    license_tier: Literal["commercial_clean", "all"] = "commercial_clean",
+    cfg: Mapping[str, Any] | None = None,
+    dedup_train_exact: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Filter rows one-by-one through eval_firewall_v1, SixGramFirewall, and zero-mass quarantine.
+
+    Enforces #697's row-level guard for `research_kd` shards (dropping genuine eval collisions
+    such as `w9_hs:wikihow~8146` before training while guaranteeing 0.00% leaked rows).
+    """
+    idx = firewall_index or EvalFirewallIndex()
+    req_tier: Literal["commercial_clean", "research_kd"] = (
+        "commercial_clean" if license_tier == "commercial_clean" else "research_kd"
+    )
+    admitted: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    stats: dict[str, int] = {
+        "rows_seen": len(rows),
+        "rows_admitted": 0,
+        "dropped_blocked_path": 0,
+        "dropped_zero_mass": 0,
+        "dropped_eval_firewall": 0,
+        "dropped_six_gram": 0,
+        "dropped_exact_dup": 0,
+    }
+
+    for row in rows:
+        src = row.get("source_path") or row.get("source_repo") or row.get("source")
+        sp = row.get("split")
+        if cfg is not None and src is not None:
+            blocked, _ = is_path_explicitly_blocked(str(src), cfg, split=str(sp) if sp is not None else None)
+            if blocked:
+                stats["dropped_blocked_path"] += 1
+                continue
+
+        if _row_has_zero_mass_or_incomplete_gold(row):
+            stats["dropped_zero_mass"] += 1
+            continue
+
+        fw_res = audit_training_rows([row], idx, required_license_tier=req_tier)
+        if int(fw_res["total_violations"]) > 0:
+            stats["dropped_eval_firewall"] += 1
+            continue
+
+        if six_gram_fw is not None:
+            leaked, _ = six_gram_fw.check_contaminated(dict(row), dedup_train=False)
+            if leaked:
+                stats["dropped_six_gram"] += 1
+                continue
+
+        if dedup_train_exact:
+            state_txt = str(row.get("state") or "")
+            q_txt = str(row.get("question") or row.get("questions") or "")
+            row_h = hashlib.blake2b(f"{state_txt}||{q_txt}".encode("utf-8"), digest_size=16).hexdigest()
+            if row_h in seen_hashes:
+                stats["dropped_exact_dup"] += 1
+                continue
+            seen_hashes.add(row_h)
+
+        admitted.append(dict(row))
+        stats["rows_admitted"] += 1
+
+    return admitted, stats
 
 
 def _normalize_options_from_canonical(canon: Mapping[str, Any]) -> list[OptionSpec]:
