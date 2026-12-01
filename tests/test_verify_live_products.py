@@ -1,0 +1,97 @@
+"""Offline unit tests for scripts/verify_live_products.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _load_verifier() -> Any:
+    path = Path(__file__).resolve().parent.parent / "scripts" / "verify_live_products.py"
+    spec = importlib.util.spec_from_file_location("verify_live_products", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_verify_drive_and_herb_sites_pass_on_clean_responses() -> None:
+    mod = _load_verifier()
+
+    def fake_http(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if method == "OPTIONS":
+            return (
+                204,
+                {
+                    "access-control-allow-origin": "*",
+                    "access-control-allow-headers": "Content-Type, X-Herb-Model",
+                },
+                b"",
+            )
+        if method == "HEAD" and url.endswith("/"):
+            return 200, {}, b""
+        if url.endswith("/decision-lab"):
+            return 301, {"location": "https://drive.ericlewis.ai/decision-lab/"}, b""
+        if url.endswith("/driving-lab"):
+            return 301, {"location": "https://drive.ericlewis.ai/driving-lab/"}, b""
+        if url.endswith("/fable"):
+            return 301, {"location": "https://drive.ericlewis.ai/fable/"}, b""
+        if url.endswith("drive.ericlewis.ai/"):
+            return 200, {}, b'<html><title>Herb Drives</title><select id="modelSel"></select></html>'
+        if url.endswith("/decision-lab/"):
+            return 200, {}, b'<html><title>Decision Lab</title><select id="model"></select></html>'
+        if url.endswith("/driving-lab/"):
+            return 200, {}, b'<html><title>Herb / Driving Lab</title><select id="modelSel"></select></html>'
+        if url.endswith("/fable/"):
+            return 200, {}, b'<html><title>Herb Drives Fable</title><select id="modelSel"></select></html>'
+        if url.endswith("/driving-lab/api/config"):
+            return (
+                200,
+                {},
+                json.dumps({"questions": {"lane": {}, "left_speed": {}, "right_speed": {}, "collision_risk": {}, "attention": {}}}).encode(),
+            )
+        if url.endswith("/decision-lab/api/evaluate"):
+            return (
+                200,
+                {"x-herb-upstream": "herb-150m", "x-herb-upstream-ms": "18"},
+                json.dumps({"answers": {"team": {"choice": "billing"}}, "telemetry": {"upstream": "herb-150m"}}).encode(),
+            )
+        if url.endswith("/api/health"):
+            return 200, {}, json.dumps({"ok": True, "configured": True}).encode()
+        if url.endswith("herb.ericlewis.ai/"):
+            return 200, {}, b"<html><title>Herb Playground</title></html>"
+        if url.endswith("/language/omni-studio"):
+            return 200, {}, b"<html><h1>Herb Omni Studio</h1></html>"
+        if url.endswith("/v1/systemone"):
+            return (
+                200,
+                {"x-herb-upstream": "herb-150m", "x-herb-upstream-ms": "22"},
+                json.dumps({"answers": {"is_clear": {"type": "noul", "noul": 0.98}}}).encode(),
+            )
+        return 404, {}, b"not found"
+
+    drive_res = mod.verify_drive_site(http_fn=fake_http)
+    assert len(drive_res) == 12
+    assert all(r.passed for r in drive_res), [r for r in drive_res if not r.passed]
+
+    herb_res = mod.verify_herb_site(http_fn=fake_http)
+    assert len(herb_res) == 5
+    assert all(r.passed for r in herb_res), [r for r in herb_res if not r.passed]
+
+
+def test_verify_drive_flags_stale_brand_text() -> None:
+    mod = _load_verifier()
+
+    def stale_http(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, dict[str, str], bytes]:
+        if url.endswith("drive.ericlewis.ai/"):
+            return 200, {}, b'<html><title>Herb Drives</title><select id="modelSel"></select><p>Powered by Jev</p></html>'
+        return 404, {}, b""
+
+    res = mod.verify_drive_site(include_staged_demos=False, http_fn=stale_http)
+    home = next(r for r in res if r.name == "drive_home_demo04")
+    assert not home.passed
+    assert "stale brand text" in home.detail

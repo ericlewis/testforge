@@ -6,16 +6,25 @@ import json
 import math
 import re
 import time
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
 from testforge.box.workflows import WorkflowQuestionSpec
 from testforge.core.types import DecisionQuestion, softmax_np
 
+HERB_SYSTEMONE_URL = "https://herb.ericlewis.ai/v1/systemone"
+ALLOWED_HERB_MODELS: tuple[str, ...] = (
+    "herb-latest",
+    "herb-150m",
+    "herb-omni",
+    "herb-omni-340m",
+    "herb-omni-latest",
+)
 _SERIAL_RE = re.compile(r"\b(?:SN|DEV|UNIT|PO|INV)-[A-Z0-9-]{3,16}\b", re.IGNORECASE)
 
 
@@ -32,6 +41,181 @@ class DecisionEngine(Protocol):
         drop_label_names: bool = False,
         grouped_mode: bool = True,
     ) -> dict[str, dict[str, Any]]: ...
+
+
+class HerbSystemOneEngineAdapter:
+    """Canonical HTTP DecisionEngine adapter targeting `https://herb.ericlewis.ai/v1/systemone`."""
+
+    backend_kind = "herb_systemone"
+
+    def __init__(
+        self,
+        release_id: str = "herb-latest",
+        *,
+        model: str | None = None,
+        endpoint_url: str = HERB_SYSTEMONE_URL,
+        orders: int = 1,
+        timeout_sec: float = 15.0,
+        no_store: bool = False,
+        transport: Callable[[str, dict[str, str], bytes, float], tuple[int, dict[str, str], bytes]] | None = None,
+    ):
+        chosen_model = (model or release_id or "herb-latest").strip().lower()
+        if chosen_model not in ALLOWED_HERB_MODELS:
+            raise ValueError(
+                f"Unsupported Herb model {chosen_model!r}; expected one of {list(ALLOWED_HERB_MODELS)}."
+            )
+        self.release_id = release_id
+        self.model = chosen_model
+        self.endpoint_url = endpoint_url.strip() or HERB_SYSTEMONE_URL
+        self.orders = max(1, min(4, int(orders)))
+        self.timeout_sec = float(timeout_sec)
+        self.no_store = bool(no_store)
+        self._transport = transport
+        self.last_telemetry: dict[str, Any] = {}
+
+    def build_payload(
+        self,
+        *,
+        state: dict[str, Any],
+        state_text: str,
+        questions: Sequence[WorkflowQuestionSpec],
+        drop_label_names: bool = False,
+    ) -> dict[str, Any]:
+        q_map: dict[str, Any] = {}
+        for q in questions:
+            if q.kind == "noul":
+                q_map[q.qid] = {"type": "noul", "instructions": q.prompt}
+            elif q.kind == "choice":
+                criteria: dict[str, str] = {}
+                for i, opt in enumerate(q.options):
+                    desc = opt.description.strip()
+                    if drop_label_names:
+                        criteria[opt.id] = desc or f"Option {i + 1}"
+                    else:
+                        criteria[opt.id] = f"{opt.label}: {desc}" if desc and desc != opt.label else (desc or opt.label)
+                q_map[q.qid] = {"type": "choice", "instructions": q.prompt, "criteria": criteria}
+            elif q.kind == "score":
+                levels = [
+                    (opt.description.strip() or (f"Level {i}" if drop_label_names else opt.label))
+                    for i, opt in enumerate(q.options)
+                ]
+                q_map[q.qid] = {"type": "score", "instructions": q.prompt, "criteria": levels}
+            else:
+                raise ValueError(f"Unsupported question kind: {q.kind!r}")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "state": state if state else state_text,
+            "questions": q_map,
+        }
+        if self.orders > 1:
+            payload["orders"] = self.orders
+        return payload
+
+    @staticmethod
+    def _parse_answers(
+        data: dict[str, Any], questions: Sequence[WorkflowQuestionSpec]
+    ) -> dict[str, dict[str, Any]]:
+        raw_answers = data.get("answers")
+        if not isinstance(raw_answers, dict):
+            raise RuntimeError("Herb /v1/systemone response missing 'answers' object.")
+        out: dict[str, dict[str, Any]] = {}
+        for q in questions:
+            ans = raw_answers.get(q.qid)
+            if not isinstance(ans, dict):
+                raise RuntimeError(f"Herb /v1/systemone response missing answer for {q.qid!r}.")
+            if q.kind == "noul":
+                p_true = max(0.0, min(1.0, float(ans["noul"])))
+                p_false = max(0.0, 1.0 - p_true)
+                first_id = q.options[0].id.strip().lower() if q.options else "true"
+                if first_id in ("false", "no", "0"):
+                    probs = [p_false, p_true]
+                else:
+                    probs = [p_true, p_false]
+                out[q.qid] = {"probs": probs, "noul": p_true}
+            elif q.kind == "choice":
+                prob_map = ans.get("probabilities") or {}
+                probs = [max(0.0, float(prob_map.get(opt.id, 0.0))) for opt in q.options]
+                total = sum(probs)
+                if total > 0:
+                    probs = [p / total for p in probs]
+                out[q.qid] = {
+                    "probs": probs,
+                    "choice": ans.get("choice"),
+                    "confidence": ans.get("confidence"),
+                }
+            elif q.kind == "score":
+                prob_map = ans.get("probabilities") or {}
+                probs = [max(0.0, float(prob_map.get(str(i), 0.0))) for i in range(len(q.options))]
+                total = sum(probs)
+                if total > 0:
+                    probs = [p / total for p in probs]
+                out[q.qid] = {
+                    "probs": probs,
+                    "score": ans.get("score"),
+                    "confidence": ans.get("confidence"),
+                }
+        return out
+
+    def _default_transport(
+        self, url: str, headers: dict[str, str], body: bytes, timeout: float
+    ) -> tuple[int, dict[str, str], bytes]:
+        req = urllib.request.Request(url=url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return int(getattr(resp, "status", 200)), resp_headers, resp.read()
+        except urllib.error.HTTPError as exc:
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            err_body = exc.read() if exc.fp else b""
+            return int(exc.code), resp_headers, err_body
+
+    def predict_workflow(
+        self,
+        *,
+        state: dict[str, Any],
+        state_text: str,
+        questions: Sequence[WorkflowQuestionSpec],
+        drop_label_names: bool = False,
+        grouped_mode: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        payload = self.build_payload(
+            state=state,
+            state_text=state_text,
+            questions=questions,
+            drop_label_names=drop_label_names,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Herb-Model": self.model,
+        }
+        if self.no_store:
+            headers["Cache-Control"] = "no-store"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        started = time.perf_counter()
+        fn = self._transport or self._default_transport
+        status, resp_headers, raw = fn(self.endpoint_url, headers, body, self.timeout_sec)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if status < 200 or status >= 300:
+            snippet = raw[:200].decode("utf-8", errors="replace")
+            raise RuntimeError(f"Herb /v1/systemone returned HTTP {status}: {snippet}")
+        data = json.loads(raw.decode("utf-8"))
+        upstream_ms_raw = resp_headers.get("x-herb-upstream-ms")
+        upstream_ms = float(upstream_ms_raw) if upstream_ms_raw and upstream_ms_raw.replace(".", "", 1).isdigit() else None
+        self.last_telemetry = {
+            "endpoint": self.endpoint_url,
+            "requested_model": self.model,
+            "resolved_model": data.get("model"),
+            "orders": self.orders,
+            "e2e_ms": elapsed_ms,
+            "upstream": resp_headers.get("x-herb-upstream"),
+            "upstream_ms": upstream_ms,
+            "cache": resp_headers.get("x-herb-cache"),
+            "cache_key": resp_headers.get("x-herb-cache-key"),
+            "server_timing": resp_headers.get("server-timing"),
+            "usage": data.get("usage") or {},
+        }
+        return self._parse_answers(data, questions)
 
 
 class TernRuntimeAdapter:
