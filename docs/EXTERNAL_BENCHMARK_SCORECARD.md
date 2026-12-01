@@ -26,3 +26,20 @@
 ## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts
 
 - *Pending `eval_harness/router_signal_suite_v114.json` (currently executing on `bubbles`).*
+
+## 5. Multimodal `v2.1.1` OOD Calibration Cross-Grade (`mm_v211_ood_crossgrade.json`)
+
+| Model | Benchmark | `v2.1` Prod ECE | `v2.1.1` Staged ECE | ECE Reduction |
+| :--- | :--- | :---: | :---: | :---: |
+| `vl_bf16` | `mmstar_ood_vision_choice` | 0.0930 | **0.0505** | **1.84x** |
+| `vl_fp8` | `mmstar_ood_vision_choice` | 0.0951 | **0.0585** | **1.62x** |
+| `omni_bf16` | `mmstar_ood_vision_choice` | 0.1224 | **0.0800** | **1.53x** |
+| `omni_bf16` | `adb_v0_full_audio` | 0.3220 | **0.1604** | **2.01x** |
+| `omni_fp8` | `mmstar_ood_vision_choice` | 0.1224 | **0.0842** | **1.45x** |
+| `omni_fp8` | `adb_v0_full_audio` | 0.3126 | **0.1524** | **2.05x** |
+
+## 6. `Herb-150M v1.1.5` Pilot (`merge_c_dsbm6_w75_cal_receipt.json`)
+
+| Candidate | `v11_val` Acc | `w2c_val` Acc | `sealed_160` Paired Δ | 95% CI | Behavior Gate | Sentinel Gate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `merge_c_dsbm6_w75_cal` | 86.15% | 93.08% | **+12.50pp** | [+8.12pp, +17.50pp] | `True` | `3/7` |

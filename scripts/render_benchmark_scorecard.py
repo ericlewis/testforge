@@ -38,11 +38,15 @@ def render_scorecard(bucket_dir: Path) -> str:
     pilot2_path = bucket_dir / "research" / "multi_image_box_pilot_20261201" / "pilot2_report.json"
     di_v114_path = bucket_dir / "decision_index_submissions" / "herb150m_v114" / "scores.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
+    mm_cal_path = bucket_dir / "calibration" / "mm_v21_evals_crosscheck_20261201" / "mm_v211_ood_crossgrade.json"
+    v115_pilot_path = bucket_dir / "research" / "v115_pilot_20261201" / "merge_c_dsbm6_w75_cal_receipt.json"
 
     vela = _load_json(vela_path)
     pilot2 = _load_json(pilot2_path)
     di_v114 = _load_json(di_v114_path)
     router = _load_json(router_path)
+    mm_cal = _load_json(mm_cal_path)
+    v115_pilot = _load_json(v115_pilot_path)
 
     lines: list[str] = [
         "# External Benchmark Scorecard (Auto-Rendered)",
@@ -132,6 +136,56 @@ def render_scorecard(bucket_dir: Path) -> str:
         lines.append(f"- Loaded `router_signal_suite_v114.json` (`{len(router)}` top-level keys).")
     else:
         lines.append("- *Pending `eval_harness/router_signal_suite_v114.json` (currently executing on `bubbles`).*")
+
+    lines.extend(
+        [
+            "",
+            "## 5. Multimodal `v2.1.1` OOD Calibration Cross-Grade (`mm_v211_ood_crossgrade.json`)",
+            "",
+            "| Model | Benchmark | `v2.1` Prod ECE | `v2.1.1` Staged ECE | ECE Reduction |",
+            "| :--- | :--- | :---: | :---: | :---: |",
+        ]
+    )
+    if mm_cal and isinstance(mm_cal.get("models"), dict):
+        for model_key, mdata in mm_cal["models"].items():
+            evals = mdata.get("evals") or {}
+            for bench in ("mmstar_ood_vision_choice", "adb_v0_full_audio"):
+                if bench not in evals:
+                    continue
+                ev = evals[bench]
+                v21_ece = (ev.get("v21_prod_inherited_text") or {}).get("ece")
+                v211_ece = (ev.get("v211_staged") or {}).get("ece")
+                ratio = f"{v21_ece / v211_ece:.2f}x" if (v21_ece and v211_ece and v211_ece > 0) else "—"
+                lines.append(
+                    f"| `{model_key}` | `{bench}` | {_f4(v21_ece)} | **{_f4(v211_ece)}** | **{ratio}** |"
+                )
+    else:
+        lines.append("| *Pending `mm_v211_ood_crossgrade.json`* | — | — | — | — |")
+
+    lines.extend(
+        [
+            "",
+            "## 6. `Herb-150M v1.1.5` Pilot (`merge_c_dsbm6_w75_cal_receipt.json`)",
+            "",
+            "| Candidate | `v11_val` Acc | `w2c_val` Acc | `sealed_160` Paired Δ | 95% CI | Behavior Gate | Sentinel Gate |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
+    if v115_pilot:
+        s160 = v115_pilot.get("sealed_160") or {}
+        gates = s160.get("gates") or {}
+        beh = s160.get("behavior_receipt") or {}
+        paired = beh.get("paired_vs_comparator") or {}
+        delta = paired.get("delta")
+        ci_lo = paired.get("ci_lo")
+        ci_hi = paired.get("ci_hi")
+        ci_str = f"[{ci_lo * 100.0:+.2f}pp, {ci_hi * 100.0:+.2f}pp]" if (ci_lo is not None and ci_hi is not None) else "—"
+        delta_str = f"**{delta * 100.0:+.2f}pp**" if delta is not None else "—"
+        lines.append(
+            f"| `{v115_pilot.get('winner', 'v115_pilot')}` | {_pct(v115_pilot.get('v11_val_full_acc'))} | {_pct(v115_pilot.get('w2c_val_full_acc'))} | {delta_str} | {ci_str} | `{gates.get('behavior_gate_passed')}` | `{s160.get('sentinel_permanent_passed')}` |"
+        )
+    else:
+        lines.append("| *Pending `merge_c_dsbm6_w75_cal_receipt.json`* | — | — | — | — | — | — |")
 
     lines.append("")
     return "\n".join(lines)
