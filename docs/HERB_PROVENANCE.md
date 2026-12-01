@@ -1,6 +1,6 @@
 # Herb Model Family Provenance
 
-Complete provenance graph for all models in the **Herb** family—from upstream pretrained foundations and the pre-rebrand **Tern** waves (`W4–W35`), through **Herb-380M**, the **Herb-150M** DSBM and continual-update releases (`v1.0` → `v1.1.4` staged), quantized/ONNX companions, the multimodal **Herb-240M-VL** and **Herb-Omni** (`v1.0` → `v2.1`) lines, and active next-gen research branches.
+Complete provenance graph for all models in the **Herb** family—from upstream pretrained foundations and the pre-rebrand **Tern** waves (`W4–W35`), through **Herb-380M**, the **Herb-150M** DSBM and continual-update releases (`v1.0` → `v1.1.4`), quantized/ONNX companions, the multimodal **Herb-240M-VL** and **Herb-Omni** (`v1.0` → `v2.1`) lines, and active next-gen research branches.
 
 > **Edge legend:** Solid arrows (`-->`) denote weight inheritance, continual training, merging/souping, or quantization export; dashed arrows (`-.->`) denote offline knowledge distillation (KD) or teacher supervision.
 
@@ -90,18 +90,16 @@ flowchart TB
     %% ── 6. HERB-150M CONTINUAL RELEASES & QUANTIZED EXPORTS ──
     subgraph RELEASES["6. Herb-150M Continual Releases & Quantized/Edge Companions"]
         V112["Herb-150M v1.1.2 (465d909f)\nLwF + negation_noul_v1 + a=0.50 WiSE-FT\nDI: 42.71 o1 · 99.06% sealed neg · pipeline('decision')"]
-        V113["Herb-150M v1.1.3 (999b8f30 · HF main)\n16K switch_dual_t + a=0.50 WiSE-FT w/ v1.1.1\nDI: 42.92 o1 / 43.21 o2 (m=2.0) / 43.18 o4"]
-        V114["Herb-150M v1.1.4 (staged · s1_o4_all_pk0_lwf15_32k)\no4->o1 self-KD + LwF 15% + 32K ctx + cal_a/cal_b\nDI: 43.03 o1 / 43.33 o2 (m=2.0 SDPA) / 43.28 flex\n99.06% sealed neg · 0/20x6 flips · awaiting HF push"]
-        FP8_150["ericlewis/herb-150m-fp8 (public)\n168-layer W8A16 FP8 + FP32 head (188 MiB)\nv1.1 DI: 42.78 o1 / 42.97 o4 · synced to v1.1.3 (v1.1.4 val 86.11%)"]
-        INT8_150["ericlewis/herb-150m-int8 (public)\n168-layer W8A16 INT8 + FP32 head\nv1.1 DI: 42.82 o1 / 42.96 o4 · synced to v1.1.3 (v1.1.4 val 86.15%)\n+ CPU ONNX INT8 / INT4 backbones"]
+        V113["Herb-150M v1.1.3 (999b8f30)\n16K switch_dual_t + a=0.50 WiSE-FT w/ v1.1.1\nDI: 42.92 o1 / 43.21 o2 (m=2.0) / 43.18 o4"]
+        V114["Herb-150M v1.1.4 (6bff1d3c · HF main)\no4->o1 self-KD + LwF 15% + 32K ctx + cal_a/cal_b\nDI: 43.03 o1 / 43.33 o2 (m=2.0 SDPA) / 43.28 flex\n99.06% sealed neg · 0/20x6 flips · 302 MiB BF16"]
+        FP8_150["ericlewis/herb-150m-fp8 (public · d93e47ff)\n168-layer W8A16 FP8 + FP32 head (189.4 MiB)\nv1.1.4 tag pushed (val parity 85.0% / 99.0% argmax)"]
+        INT8_150["ericlewis/herb-150m-int8 (public · aa0eb9ce)\n168-layer W8A16 INT8 + FP32 head (189.4 MiB)\nv1.1.4 tag pushed (99.67% argmax) + CPU ONNX INT8/INT4"]
 
         QUAD -->|"LwF + WiSE-FT 0.50"| V112
         QUAD -->|"16K switch_dual_t + WiSE-FT 0.50"| V113
         V113 -->|"Stage 1 o4->o1 self-KD + LwF"| V114
-        V113 -->|"Per-channel FP8 export"| FP8_150
-        V113 -->|"Per-channel INT8 + ONNX export"| INT8_150
-        V114 -.->|"Staged FP8/INT8 verified"| FP8_150
-        V114 -.->|"Staged FP8/INT8 verified"| INT8_150
+        V114 -->|"Per-channel FP8 export"| FP8_150
+        V114 -->|"Per-channel INT8 export"| INT8_150
     end
 
     %% ── 7. MULTIMODAL HERB FAMILY ──
@@ -180,10 +178,9 @@ flowchart TB
 
 | Model / HF Repo | Visibility | Latest Rev / Tag | Params | Direct Weight Parent(s) | Key Verified Metrics |
 | :--- | :--- | :--- | ---: | :--- | :--- |
-| `ericlewis/herb-150m` *(staged)* | Staged (`~/bucket`) | `v1.1.4` *(awaiting HF push)* | 152.9M | `ericlewis/herb-150m@999b8f30` (`v1.1.3`) + Stage 1 `o4->o1` self-KD (`s1_o4_all_pk0_lwf15_32k`) + `cal_a`/`cal_b` | **43.03** DI `o1` / **43.33** `o2 (m=2.0 SDPA)` / **43.28** `o2 (flex)`; **99.06%** sealed neg; `0` 20x6 flips; FP8/INT8 val parity (`86.11%` / `86.15%` vs `86.01%` BF16) |
-| `ericlewis/herb-150m` | Public | `v1.1.3` (`999b8f30` · `main`) | 152.9M | `v1.1.1` (`z54c` Quad-DSBM) + 16K `switch_dual_t` WiSE-FT (`α=0.50`) | **42.92** DI `o1` / **43.21** `o2 (m=2.0)` / **43.18** `o4`; 99.06% sealed neg (`v1.1.1`: **43.01 `o1` / 43.14 `o4`**) |
-| `ericlewis/herb-150m-fp8` | Public | `main` (`094dcfb1`) | 152.9M | `ericlewis/herb-150m@999b8f30` (168-layer W8A16 FP8 + FP32 head) | `v1.1`: **42.78** `o1` / **42.97** `o4` (`187.7 MiB` total weights) |
-| `ericlewis/herb-150m-int8` | Public | `main` (`1912945f`) | 152.9M | `ericlewis/herb-150m@999b8f30` (168-layer W8A16 INT8 + FP32 head + ONNX INT8/INT4) | `v1.1`: **42.82** `o1` / **42.96** `o4`; includes `onnx/herb_backbone_{int8,int4}.onnx` |
+| `ericlewis/herb-150m` | Public | `v1.1.4` (`6bff1d3c` · `main`) | 152.9M | `ericlewis/herb-150m@999b8f30` (`v1.1.3`) + Stage 1 `o4->o1` self-KD (`s1_o4_all_pk0_lwf15_32k`) + `cal_a`/`cal_b` | **43.03** DI `o1` / **43.33** `o2 (m=2.0 SDPA)` / **43.28** `o2 (flex)`; **99.06%** sealed neg (`-29%` Brier); `0` 20x6 flips; `302.1 MiB` BF16 + `32K` ctx (`v1.1.3` `999b8f30`: `42.92 o1 / 43.21 o2`) |
+| `ericlewis/herb-150m-fp8` | Public | `v1.1.4` (`d93e47ff` · `main`) | 152.9M | `ericlewis/herb-150m@6bff1d3c` (168-layer W8A16 FP8 + FP32 head) | `v1.1.4`: `189.4 MiB`, `99.0%` argmax parity vs FP32 (`v1.1` DI: `42.78 o1 / 42.97 o4`) |
+| `ericlewis/herb-150m-int8` | Public | `v1.1.4` (`aa0eb9ce` · `main`) | 152.9M | `ericlewis/herb-150m@6bff1d3c` (168-layer W8A16 INT8 + FP32 head + ONNX INT8/INT4) | `v1.1.4`: `189.4 MiB`, `99.67%` argmax parity vs FP32; retains `v1.1.3` `onnx/herb_backbone_{int8,int4}.onnx` |
 | `ericlewis/herb-240m-vl` | Private | `v2.1` (`7a7707ff` · `main`) | 251.5M | `herb-150m v1.1.3` + `siglip2-base-patch16-naflex` + `VisionCrossAttnBridge` + Dense `SpatialBoxHead v2` *(archived `~/bucket/r1_vl_archive_20261130/`)* | **42.94** DI `o1`; Zero-Shortcut VL (4,270-row v2.1 panel) **53.61% @256** (`+17.90pp` vs blank) / **53.04% @512** (`+15.64pp`); Box **62.93%** RefCOCO / **91.22%** Synth (`1.3%` zero-shot ScreenSpot — NO-GO GUI) |
 | `ericlewis/herb-240m-vl-fp8` | Private | `v2.1` (`b1a5ab2b` · `main`) | 251.5M | `ericlewis/herb-240m-vl@7a7707ff` (`v2.1`, W8A16 FP8) | **53.37% @256** VL (`-0.24pp` vs BF16); `0.72 GiB` peak VRAM (incl. box@512) |
 | `ericlewis/herb-omni` | Private | `v2.1` (`c9a286e3` · `main`) | 343.4M | `herb-omni v2.0` (`0f61ec95`) + Dense `SpatialBoxHead v2` + Co-Adapt Soup *(archived `~/bucket/r3_omni_archive_20261130/`; live on L4 as `herb-omni-340m`)* | **42.29** DI `o1`; **92.21%** Audio; **39.32%** ADB-v0; **80.53%** True AV 3-way (`+27.73pp` img / `+27.46pp` aud); VL **55.85% @256** (`+18.12pp`) / **55.97% @512**; Box **65.07%** RefCOCO / **93.08%** Synth (`0.9%` zero-shot ScreenSpot) |
