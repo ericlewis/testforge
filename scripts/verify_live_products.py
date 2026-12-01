@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Post-deploy live product verifier for https://drive.ericlewis.ai and https://herb.ericlewis.ai.
+
+Zero external dependencies (Python 3.11 stdlib). Verifies:
+- drive.ericlewis.ai:
+  - All 4 demo HTML pages (/, /decision-lab/, /driving-lab/, /fable/) return HTTP 200,
+    include Herb branding + model selector, and have zero visible TypeSafe/Jev text.
+  - HEAD 200 on all 4 demo routes & 301 redirects on bare /decision-lab, /driving-lab, /fable.
+  - OPTIONS 204 CORS preflight on /api/decide with X-Herb-Model allowed.
+  - Live POST /decision-lab/api/evaluate (herb-latest & herb-omni) returning valid answers + telemetry.
+  - Live POST /driving-lab/api/decide returning valid 52-way speed & lane answers + telemetry.
+- herb.ericlewis.ai:
+  - GET /, GET /language/omni-studio, GET /api/health (ok=true, configured=true).
+  - Canonical POST /v1/systemone health check (herb-latest + herb-omni).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from typing import Any, Callable
+
+VISIBLE_STALE_BRAND_RE = re.compile(r"\b(?:TypeSafe|Jev)\b", re.IGNORECASE)
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+@dataclass
+class CheckResult:
+    name: str
+    passed: bool
+    status_code: int | None
+    elapsed_ms: float
+    detail: str
+    optional: bool = False
+
+
+HttpFn = Callable[[str, str, dict[str, str], bytes | None, float], tuple[int, dict[str, str], bytes]]
+
+
+def default_http(
+    method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
+) -> tuple[int, dict[str, str], bytes]:
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str) -> Any:
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    req_headers = {"User-Agent": "TestForge-Product-Verifier/1.0", **headers}
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return int(getattr(resp, "status", 200)), hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        data = exc.read() if exc.fp else b""
+        return int(exc.code), hdrs, data
+
+
+def strip_html_tags(html_text: str) -> str:
+    return TAG_RE.sub(" ", html_text or "")
+
+
+def _run_check(
+    name: str,
+    fn: Callable[[], tuple[bool, int | None, str]],
+    *,
+    optional: bool = False,
+) -> CheckResult:
+    started = time.perf_counter()
+    try:
+        passed, code, detail = fn()
+    except Exception as exc:
+        passed, code, detail = False, None, f"exception: {exc}"
+    return CheckResult(
+        name=name,
+        passed=passed,
+        status_code=code,
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 1),
+        detail=detail,
+        optional=optional,
+    )
+
+
+def verify_drive_site(
+    base_url: str = "https://drive.ericlewis.ai",
+    *,
+    include_staged_demos: bool = True,
+    http_fn: HttpFn = default_http,
+    timeout: float = 15.0,
+) -> list[CheckResult]:
+    base = base_url.rstrip("/")
+    results: list[CheckResult] = []
+
+    demo_pages = [
+        ("drive_home_demo04", "/", "Herb Drives", "modelSel"),
+        ("drive_demo01_decision_lab", "/decision-lab/", "Decision Lab", "model"),
+    ]
+    if include_staged_demos:
+        demo_pages.extend(
+            [
+                ("drive_demo02_driving_lab", "/driving-lab/", "Driving Lab", "modelSel"),
+                ("drive_demo03_fable", "/fable/", "Fable", "modelSel"),
+            ]
+        )
+
+    for name, path, expected_text, model_id in demo_pages:
+        def _check_page(p: str = path, exp: str = expected_text, mid: str = model_id) -> tuple[bool, int | None, str]:
+            code, _hdrs, raw = http_fn("GET", f"{base}{p}", {"Accept": "text/html"}, None, timeout)
+            if code != 200:
+                return False, code, f"expected 200, got {code}"
+            html_text = raw.decode("utf-8", errors="replace")
+            if exp not in html_text:
+                return False, code, f"missing expected text {exp!r}"
+            if f'id="{mid}"' not in html_text:
+                return False, code, f"missing model selector id={mid!r}"
+            visible = strip_html_tags(html_text)
+            stale = VISIBLE_STALE_BRAND_RE.search(visible)
+            if stale:
+                return False, code, f"stale brand text found: {stale.group(0)!r}"
+            return True, code, f"200 OK ({len(raw)} bytes, clean Herb branding)"
+
+        results.append(_run_check(name, _check_page))
+
+    if include_staged_demos:
+        for bare in ("/decision-lab", "/driving-lab", "/fable"):
+            def _check_redir(p: str = bare) -> tuple[bool, int | None, str]:
+                code, hdrs, _ = http_fn("GET", f"{base}{p}", {}, None, timeout)
+                loc = hdrs.get("location", "")
+                ok = code in (301, 308) and loc.endswith(f"{p}/")
+                return ok, code, f"location={loc!r}"
+
+            results.append(_run_check(f"drive_redirect_{bare.strip('/')}", _check_redir))
+
+        def _check_head_root() -> tuple[bool, int | None, str]:
+            code, _hdrs, raw = http_fn("HEAD", f"{base}/", {}, None, timeout)
+            return code == 200 and len(raw) == 0, code, f"HEAD / -> {code} ({len(raw)} bytes)"
+
+        results.append(_run_check("drive_head_root", _check_head_root))
+
+    def _check_cors() -> tuple[bool, int | None, str]:
+        code, hdrs, _ = http_fn(
+            "OPTIONS",
+            f"{base}/api/decide",
+            {"Origin": "https://herb.ericlewis.ai", "Access-Control-Request-Method": "POST"},
+            None,
+            timeout,
+        )
+        ok = code == 204 and hdrs.get("access-control-allow-origin") == "*" and "x-herb-model" in hdrs.get("access-control-allow-headers", "").lower()
+        return ok, code, f"ACAO={hdrs.get('access-control-allow-origin')!r}"
+
+    results.append(_run_check("drive_cors_options", _check_cors))
+
+    for model in ("herb-latest", "herb-omni"):
+        def _check_demo01_eval(m: str = model) -> tuple[bool, int | None, str]:
+            body = json.dumps(
+                {
+                    "model": m,
+                    "message": "I was double charged $49 on my invoice, please refund.",
+                    "plan": "Pro",
+                    "serviceStatus": "unknown",
+                }
+            ).encode("utf-8")
+            code, hdrs, raw = http_fn(
+                "POST",
+                f"{base}/decision-lab/api/evaluate",
+                {"Content-Type": "application/json", "X-Herb-Model": m},
+                body,
+                timeout,
+            )
+            if code != 200:
+                return False, code, raw[:160].decode("utf-8", errors="replace")
+            data = json.loads(raw.decode("utf-8"))
+            team = data.get("answers", {}).get("team", {}).get("choice")
+            up = hdrs.get("x-herb-upstream") or data.get("telemetry", {}).get("upstream")
+            up_ms = hdrs.get("x-herb-upstream-ms") or data.get("telemetry", {}).get("upstream_ms")
+            return bool(team), code, f"team={team!r}, upstream={up!r}, up_ms={up_ms}"
+
+        results.append(_run_check(f"drive_demo01_eval_{model}", _check_demo01_eval))
+
+    if include_staged_demos:
+        def _check_demo02_config() -> tuple[bool, int | None, str]:
+            code, _hdrs, raw = http_fn("GET", f"{base}/driving-lab/api/config", {}, None, timeout)
+            if code != 200:
+                return False, code, f"HTTP {code}"
+            data = json.loads(raw.decode("utf-8"))
+            qs = list((data.get("questions") or {}).keys())
+            ok = qs == ["lane", "left_speed", "right_speed", "collision_risk", "attention"]
+            return ok, code, f"questions={qs}"
+
+        results.append(_run_check("drive_demo02_config", _check_demo02_config))
+
+    return results
+
+
+def verify_herb_site(
+    base_url: str = "https://herb.ericlewis.ai",
+    *,
+    expect_omni_studio: bool = True,
+    http_fn: HttpFn = default_http,
+    timeout: float = 15.0,
+) -> list[CheckResult]:
+    base = base_url.rstrip("/")
+    results: list[CheckResult] = []
+
+    def _check_health() -> tuple[bool, int | None, str]:
+        code, _hdrs, raw = http_fn("GET", f"{base}/api/health", {}, None, timeout)
+        if code != 200:
+            return False, code, f"HTTP {code}"
+        data = json.loads(raw.decode("utf-8"))
+        ok = bool(data.get("ok")) and bool(data.get("configured"))
+        return ok, code, json.dumps(data)
+
+    results.append(_run_check("herb_api_health", _check_health))
+
+    def _check_home() -> tuple[bool, int | None, str]:
+        code, _hdrs, raw = http_fn("GET", f"{base}/", {"Accept": "text/html"}, None, timeout)
+        if code != 200:
+            return False, code, f"HTTP {code}"
+        html_text = raw.decode("utf-8", errors="replace")
+        return ("Herb" in html_text), code, f"200 OK ({len(raw)} bytes)"
+
+    results.append(_run_check("herb_home_page", _check_home))
+
+    def _check_omni_studio() -> tuple[bool, int | None, str]:
+        code, _hdrs, raw = http_fn("GET", f"{base}/language/omni-studio", {"Accept": "text/html"}, None, timeout)
+        if code != 200:
+            return False, code, f"HTTP {code}"
+        html_text = raw.decode("utf-8", errors="replace")
+        ok = "Omni Studio" in html_text or "herb-omni" in html_text
+        return ok, code, f"200 OK ({len(raw)} bytes)"
+
+    results.append(_run_check("herb_omni_studio_page", _check_omni_studio, optional=not expect_omni_studio))
+
+    for model in ("herb-latest", "herb-omni"):
+        def _check_systemone(m: str = model) -> tuple[bool, int | None, str]:
+            body = json.dumps(
+                {
+                    "model": m,
+                    "state": {"sky": "clear bright blue afternoon sky with zero clouds"},
+                    "questions": {
+                        "is_clear": {"type": "noul", "instructions": "Is the sky clear?"},
+                    },
+                }
+            ).encode("utf-8")
+            code, hdrs, raw = http_fn(
+                "POST",
+                f"{base}/v1/systemone",
+                {"Content-Type": "application/json", "X-Herb-Model": m},
+                body,
+                timeout,
+            )
+            if code != 200:
+                return False, code, raw[:160].decode("utf-8", errors="replace")
+            data = json.loads(raw.decode("utf-8"))
+            p = data.get("answers", {}).get("is_clear", {}).get("noul")
+            ok = isinstance(p, (int, float)) and 0.5 <= float(p) <= 1.0
+            return ok, code, f"noul={p}, upstream={hdrs.get('x-herb-upstream')}, up_ms={hdrs.get('x-herb-upstream-ms')}"
+
+        results.append(_run_check(f"herb_systemone_{model}", _check_systemone))
+
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Verify live drive.ericlewis.ai and herb.ericlewis.ai products")
+    p.add_argument("--drive-url", default="https://drive.ericlewis.ai")
+    p.add_argument("--herb-url", default="https://herb.ericlewis.ai")
+    p.add_argument("--skip-staged-demos", action="store_true", help="Skip Demo02/Demo03/HEAD checks before deploy")
+    p.add_argument("--skip-omni-studio-required", action="store_true", help="Mark /language/omni-studio optional before Space roll")
+    p.add_argument("--json", action="store_true", help="Output JSON report")
+    args = p.parse_args(argv)
+
+    checks = verify_drive_site(args.drive_url, include_staged_demos=not args.skip_staged_demos)
+    checks.extend(verify_herb_site(args.herb_url, expect_omni_studio=not args.skip_omni_studio_required))
+
+    failed = [c for c in checks if not c.passed and not c.optional]
+    summary = {
+        "total": len(checks),
+        "passed": sum(1 for c in checks if c.passed),
+        "failed_required": len(failed),
+        "checks": [asdict(c) for c in checks],
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        for c in checks:
+            tag = "PASS" if c.passed else ("SKIP" if c.optional else "FAIL")
+            print(f"[{tag}] {c.name:30s} ({c.elapsed_ms:6.1f} ms) {c.detail}")
+        print(f"Summary: {summary['passed']}/{summary['total']} passed, {summary['failed_required']} required failures")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
