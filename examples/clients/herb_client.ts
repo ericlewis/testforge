@@ -240,6 +240,56 @@ export function parseServerTiming(headerValue: string | null): Record<string, nu
 }
 
 /**
+ * Build an `AudioAsset` from normalized float PCM samples (`[-1.0, 1.0]`).
+ */
+export function audioAssetFromPcm(
+  samples: number[] | number[][],
+  samplingRate = 16000
+): AudioAsset {
+  if (samplingRate <= 0) {
+    throw new RangeError("`samplingRate` must be a positive integer.");
+  }
+  return {
+    type: "audio",
+    sampling_rate: samplingRate,
+    array: samples,
+  };
+}
+
+/**
+ * Build an `AudioAsset` from a local audio file (Node.js / Bun / Deno).
+ */
+export async function audioAssetFromFile(
+  filePath: string,
+  format?: string | null,
+  samplingRate?: number
+): Promise<AudioAsset> {
+  const [{ readFile }, path] = await Promise.all([
+    import("node:fs/promises"),
+    import("node:path"),
+  ]);
+  const raw = await readFile(filePath);
+  const inferred = format ?? (path.extname(filePath).replace(/^\./, "").toLowerCase() || undefined);
+  const asset: AudioAsset = {
+    type: "audio",
+    data_base64: raw.toString("base64"),
+  };
+  if (inferred) {
+    asset.format = inferred;
+  }
+  if (samplingRate !== undefined) {
+    asset.sampling_rate = samplingRate;
+  }
+  return asset;
+}
+
+export interface MultipartFile {
+  filename: string;
+  data: Blob | Uint8Array | ArrayBuffer;
+  mimeType?: string;
+}
+
+/**
  * Safely slice a span from a JavaScript string using `utf16_start`/`utf16_end` when present
  * (required when the target string contains non-BMP characters like emoji).
  */
@@ -338,18 +388,21 @@ export class HerbClient {
     return parsed.models ?? [];
   }
 
-  async evaluate<Q extends Record<string, Question>>(
+  private buildEvaluateHeaders<Q extends Record<string, Question>>(
     request: SystemOneRequest<Q>,
-    options: EvaluateOptions = {}
-  ): Promise<SystemOneResult<Q>> {
+    options: EvaluateOptions,
+    contentType?: string
+  ): Record<string, string> {
     if (request.assets && Array.isArray(request.assets)) {
       throw new TypeError("`assets` must be an object map `{ key: Asset }`, never an array.");
     }
 
     const reqHeaders: Record<string, string> = {
-      "Content-Type": "application/json",
       "X-Herb-Model": request.model,
     };
+    if (contentType) {
+      reqHeaders["Content-Type"] = contentType;
+    }
 
     if (request.assets) {
       const vals = Object.values(request.assets);
@@ -369,14 +422,12 @@ export class HerbClient {
     if (options.headers) {
       Object.assign(reqHeaders, options.headers);
     }
+    return reqHeaders;
+  }
 
-    const res = await this.fetchImpl(`${this.baseUrl}/v1/systemone`, {
-      method: "POST",
-      headers: this.buildHeaders(reqHeaders),
-      body: JSON.stringify(request),
-      signal: options.signal,
-    });
-
+  private async parseSystemOneResponse<Q extends Record<string, Question>>(
+    res: Response
+  ): Promise<SystemOneResult<Q>> {
     const raw = await res.text();
     if (!res.ok) {
       let detail: unknown = raw;
@@ -405,5 +456,48 @@ export class HerbClient {
       cache: res.headers.get("x-herb-cache"),
       status: res.status,
     };
+  }
+
+  async evaluate<Q extends Record<string, Question>>(
+    request: SystemOneRequest<Q>,
+    options: EvaluateOptions = {}
+  ): Promise<SystemOneResult<Q>> {
+    const reqHeaders = this.buildEvaluateHeaders(request, options, "application/json");
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/systemone`, {
+      method: "POST",
+      headers: this.buildHeaders(reqHeaders),
+      body: JSON.stringify(request),
+      signal: options.signal,
+    });
+    return this.parseSystemOneResponse<Q>(res);
+  }
+
+  async evaluateMultipart<Q extends Record<string, Question>>(
+    request: SystemOneRequest<Q>,
+    files: Record<string, MultipartFile>,
+    options: EvaluateOptions = {}
+  ): Promise<SystemOneResult<Q>> {
+    const reqHeaders = this.buildEvaluateHeaders(request, options);
+    const form = new FormData();
+    form.append(
+      "request",
+      new Blob([JSON.stringify(request)], { type: "application/json" }),
+      "request.json"
+    );
+    for (const [partName, file] of Object.entries(files)) {
+      const blob =
+        file.data instanceof Blob
+          ? file.data
+          : new Blob([file.data], { type: file.mimeType ?? "application/octet-stream" });
+      form.append(partName, blob, file.filename);
+    }
+
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/systemone`, {
+      method: "POST",
+      headers: this.buildHeaders(reqHeaders),
+      body: form,
+      signal: options.signal,
+    });
+    return this.parseSystemOneResponse<Q>(res);
   }
 }

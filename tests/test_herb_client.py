@@ -8,6 +8,8 @@ import sys
 import tempfile
 import threading
 import unittest
+from email.parser import BytesParser
+from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -72,11 +74,25 @@ class _MockHerbServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                raw_body = self.rfile.read(length)
+                ctype = self.headers.get("Content-Type", "")
+                parts: dict[str, bytes] = {}
+                if ctype.lower().startswith("multipart/form-data"):
+                    msg = BytesParser(policy=email_default).parsebytes(
+                        f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
+                    )
+                    for part in msg.iter_parts():
+                        name = part.get_param("name", header="content-disposition")
+                        if name:
+                            parts[name] = part.get_payload(decode=True) or b""
+                    payload = json.loads(parts["request"].decode("utf-8"))
+                else:
+                    payload = json.loads(raw_body.decode("utf-8"))
                 parent.last_request = {
                     "path": self.path,
                     "headers": {k.lower(): v for k, v in self.headers.items()},
                     "payload": payload,
+                    "parts": parts,
                 }
                 if payload.get("adapter") == "unknown":
                     raw = json.dumps(
@@ -221,6 +237,48 @@ class HerbClientTests(unittest.TestCase):
                 )
             self.assertEqual(ctx.exception.status, 400)
             self.assertIn("not loaded", str(ctx.exception.detail))
+
+    def test_audio_helpers_and_evaluate_multipart(self) -> None:
+        pcm_asset = self.mod.audio_asset_from_pcm([0.0, 0.25, -0.25], sampling_rate=16000)
+        self.assertEqual(pcm_asset["type"], "audio")
+        self.assertEqual(pcm_asset["sampling_rate"], 16000)
+        self.assertEqual(pcm_asset["array"], [0.0, 0.25, -0.25])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "clip.wav"
+            wav_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            file_asset = self.mod.audio_asset_from_file(wav_path, sampling_rate=16000)
+            self.assertEqual(file_asset["type"], "audio")
+            self.assertEqual(file_asset["format"], "wav")
+            self.assertEqual(file_asset["sampling_rate"], 16000)
+            self.assertTrue(len(file_asset["data_base64"]) > 0)
+
+        with _MockHerbServer() as srv:
+            client = self.mod.HerbClient(srv.base_url, api_key="mp-token")
+            png_bytes = b"\x89PNG\r\n\x1a\n"
+            wav_bytes = b"RIFF\x00\x00\x00\x00WAVE"
+            res = client.evaluate_multipart(
+                model="herb-omni",
+                state={"photo": "<img_a>", "clip": "<aud_a>"},
+                assets={
+                    "img_a": {"type": "image", "format": "png", "part": "img_part"},
+                    "aud_a": {"type": "audio", "format": "wav", "sampling_rate": 16000, "part": "aud_part"},
+                },
+                files={
+                    "img_part": ("frame.png", png_bytes, "image/png"),
+                    "aud_part": ("clip.wav", wav_bytes, "audio/wav"),
+                },
+                questions={"hazard": {"type": "noul", "instructions": "Hazardous?"}},
+            )
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.usage, {"input_tokens": 61})
+            self.assertNotIn("output_tokens", res.usage)
+            sent_headers = srv.last_request["headers"]
+            self.assertTrue(sent_headers["content-type"].startswith("multipart/form-data; boundary="))
+            self.assertEqual(sent_headers["typesafe-danger-zone-images"], "true")
+            self.assertEqual(sent_headers["typesafe-danger-zone-audio"], "true")
+            self.assertEqual(srv.last_request["parts"]["img_part"], png_bytes)
+            self.assertEqual(srv.last_request["parts"]["aud_part"], wav_bytes)
 
 
 if __name__ == "__main__":

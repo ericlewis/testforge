@@ -17,6 +17,8 @@ import json
 import re
 import urllib.error
 import urllib.request
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -214,6 +216,87 @@ def image_asset_from_file(path: str | Path, fmt: ImageFormat | None = None) -> I
     return asset
 
 
+def audio_asset_from_file(
+    path: str | Path,
+    fmt: str | None = None,
+    sampling_rate: int | None = None,
+) -> AudioAsset:
+    """Build an `AudioAsset` dict from a local audio file (e.g. WAV, MP3, FLAC, OGG)."""
+    p = Path(path)
+    raw = p.read_bytes()
+    inferred = fmt
+    if inferred is None:
+        ext = p.suffix.lstrip(".").lower()
+        if ext:
+            inferred = ext
+    asset: AudioAsset = {
+        "type": "audio",
+        "data_base64": base64.b64encode(raw).decode("ascii"),
+    }
+    if inferred is not None:
+        asset["format"] = inferred
+    if sampling_rate is not None:
+        asset["sampling_rate"] = sampling_rate
+    return asset
+
+
+def audio_asset_from_pcm(
+    samples: Sequence[float] | Sequence[Sequence[float]],
+    sampling_rate: int = 16000,
+) -> AudioAsset:
+    """Build an `AudioAsset` dict from normalized float PCM samples (`[-1.0, 1.0]`)."""
+    if sampling_rate <= 0:
+        raise ValueError("`sampling_rate` must be a positive integer.")
+    if samples and isinstance(samples[0], Sequence) and not isinstance(samples[0], (str, bytes)):
+        array: list[float] | list[list[float]] = [
+            [float(x) for x in ch] for ch in samples  # type: ignore[union-attr]
+        ]
+    else:
+        array = [float(x) for x in samples]  # type: ignore[arg-type]
+    return {
+        "type": "audio",
+        "sampling_rate": sampling_rate,
+        "array": array,
+    }
+
+
+def _encode_multipart_form_data(
+    request_payload: dict[str, Any],
+    files: dict[str, tuple[str, bytes, str]],
+) -> tuple[str, bytes]:
+    """Encode a `request` JSON part + binary parts into RFC 7578 `multipart/form-data`."""
+    boundary = f"----herb-boundary-{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+
+    req_json = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="request"; filename="request.json"\r\n'
+            "Content-Type: application/json; charset=utf-8\r\n\r\n"
+        ).encode("utf-8")
+        + req_json
+        + b"\r\n"
+    )
+
+    for part_name, (filename, raw_bytes, mime) in files.items():
+        safe_part = part_name.replace('"', "")
+        safe_file = filename.replace('"', "")
+        content_type = mime or "application/octet-stream"
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{safe_part}"; filename="{safe_file}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+            + raw_bytes
+            + b"\r\n"
+        )
+
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+
+
 class HerbAPIError(RuntimeError):
     """Raised on non-2xx HTTP responses from the Herb System One API."""
 
@@ -276,20 +359,19 @@ class HerbClient:
             headers.update(extra)
         return headers
 
-    def _request_json(
+    def _send_request(
         self,
         method: str,
         path: str,
         *,
-        payload: dict[str, Any] | None = None,
+        data: bytes | None = None,
+        content_type: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, str], dict[str, Any]]:
         url = f"{self.base_url}{path}"
         headers = self._headers(extra_headers)
-        data: bytes | None = None
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if content_type is not None:
+            headers["Content-Type"] = content_type
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -307,31 +389,41 @@ class HerbClient:
                 detail = raw or exc.reason
             raise HerbAPIError(exc.code, detail, raw) from exc
 
-    def health(self) -> HealthBody:
-        """Query `GET /health` for backend status and loaded capabilities."""
-        _, _, body = self._request_json("GET", "/health")
-        return body  # type: ignore[return-value]
-
-    def models(self) -> list[dict[str, str]]:
-        """Query `GET /v1/models` for available model names and aliases."""
-        _, _, body = self._request_json("GET", "/v1/models")
-        return list(body.get("models", []))
-
-    def evaluate(
+    def _request_json(
         self,
+        method: str,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], dict[str, Any]]:
+        data: bytes | None = None
+        content_type: str | None = None
+        if payload is not None:
+            content_type = "application/json"
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return self._send_request(
+            method,
+            path,
+            data=data,
+            content_type=content_type,
+            extra_headers=extra_headers,
+        )
+
+    @staticmethod
+    def _build_evaluate_payload_and_headers(
         *,
         model: str,
         state: ContentValue,
         questions: dict[str, Question],
-        adapter: str | None = None,
-        assets: dict[str, Asset] | None = None,
-        high_res: bool | None = None,
-        max_patches: int | None = None,
-        long_context: bool = False,
-        no_cache: bool = False,
-        extra_headers: dict[str, str] | None = None,
-    ) -> SystemOneResult:
-        """Call `POST /v1/systemone` and return typed answers + `Server-Timing` telemetry."""
+        adapter: str | None,
+        assets: dict[str, Asset] | None,
+        high_res: bool | None,
+        max_patches: int | None,
+        long_context: bool,
+        no_cache: bool,
+        extra_headers: dict[str, str] | None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
         if assets is not None and not isinstance(assets, dict):
             raise TypeError("`assets` must be a dictionary mapping asset keys to asset objects (never a list).")
 
@@ -363,16 +455,16 @@ class HerbClient:
             req_headers["Cache-Control"] = "no-store"
         if extra_headers:
             req_headers.update(extra_headers)
+        return payload, req_headers
 
-        status, resp_headers, body = self._request_json(
-            "POST",
-            "/v1/systemone",
-            payload=payload,
-            extra_headers=req_headers,
-        )
+    @staticmethod
+    def _to_systemone_result(
+        status: int,
+        resp_headers: dict[str, str],
+        body: dict[str, Any],
+    ) -> SystemOneResult:
         upstream_ms_raw = resp_headers.get("x-herb-upstream-ms")
         upstream_ms = float(upstream_ms_raw) if upstream_ms_raw and upstream_ms_raw.replace(".", "", 1).isdigit() else None
-
         return SystemOneResult(
             model=body["model"],
             answers=body["answers"],
@@ -383,3 +475,86 @@ class HerbClient:
             cache=resp_headers.get("x-herb-cache"),
             status=status,
         )
+
+    def health(self) -> HealthBody:
+        """Query `GET /health` for backend status and loaded capabilities."""
+        _, _, body = self._request_json("GET", "/health")
+        return body  # type: ignore[return-value]
+
+    def models(self) -> list[dict[str, str]]:
+        """Query `GET /v1/models` for available model names and aliases."""
+        _, _, body = self._request_json("GET", "/v1/models")
+        return list(body.get("models", []))
+
+    def evaluate(
+        self,
+        *,
+        model: str,
+        state: ContentValue,
+        questions: dict[str, Question],
+        adapter: str | None = None,
+        assets: dict[str, Asset] | None = None,
+        high_res: bool | None = None,
+        max_patches: int | None = None,
+        long_context: bool = False,
+        no_cache: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> SystemOneResult:
+        """Call `POST /v1/systemone` with JSON body and return typed answers + `Server-Timing` telemetry."""
+        payload, req_headers = self._build_evaluate_payload_and_headers(
+            model=model,
+            state=state,
+            questions=questions,
+            adapter=adapter,
+            assets=assets,
+            high_res=high_res,
+            max_patches=max_patches,
+            long_context=long_context,
+            no_cache=no_cache,
+            extra_headers=extra_headers,
+        )
+        status, resp_headers, body = self._request_json(
+            "POST",
+            "/v1/systemone",
+            payload=payload,
+            extra_headers=req_headers,
+        )
+        return self._to_systemone_result(status, resp_headers, body)
+
+    def evaluate_multipart(
+        self,
+        *,
+        model: str,
+        state: ContentValue,
+        questions: dict[str, Question],
+        files: dict[str, tuple[str, bytes, str]],
+        assets: dict[str, Asset] | None = None,
+        adapter: str | None = None,
+        high_res: bool | None = None,
+        max_patches: int | None = None,
+        long_context: bool = False,
+        no_cache: bool = False,
+        extra_headers: dict[str, str] | None = None,
+    ) -> SystemOneResult:
+        """Call `POST /v1/systemone` using `multipart/form-data` (`request` JSON + binary parts referenced via `assets.<k>.part`)."""
+        payload, req_headers = self._build_evaluate_payload_and_headers(
+            model=model,
+            state=state,
+            questions=questions,
+            adapter=adapter,
+            assets=assets,
+            high_res=high_res,
+            max_patches=max_patches,
+            long_context=long_context,
+            no_cache=no_cache,
+            extra_headers=extra_headers,
+        )
+        content_type, body_bytes = _encode_multipart_form_data(payload, files)
+        status, resp_headers, body = self._send_request(
+            "POST",
+            "/v1/systemone",
+            data=body_bytes,
+            content_type=content_type,
+            extra_headers=req_headers,
+        )
+        return self._to_systemone_result(status, resp_headers, body)
