@@ -927,3 +927,123 @@ def test_main_cli_all_4_suites_end_to_end(tmp_path: Path, monkeypatch: pytest.Mo
     md_text = out_md.read_text(encoding="utf-8")
     assert "## Suite D: Unified Single-Temperature vs Modality-Specific Calibration" in md_text
 
+
+# ---------------------------------------------------------------------------
+# 7. Native `omni_v3_trainable.safetensors` Adapter & Arm C Gate Coverage
+# ---------------------------------------------------------------------------
+
+
+def test_is_omni_v3_trainable_dir_detection(tmp_path: Path) -> None:
+    d = tmp_path / "armA_gated_lora_r32"
+    d.mkdir()
+    assert not ev.is_omni_v3_trainable_dir(d)
+    (d / "config.json").write_text("{}", encoding="utf-8")
+    assert not ev.is_omni_v3_trainable_dir(d)
+    (d / "omni_v3_trainable.safetensors").write_bytes(b"stub")
+    assert ev.is_omni_v3_trainable_dir(d)
+    assert not ev.is_omni_v3_trainable_dir("ericlewis/herb-omni")
+
+
+def test_omni_v3_adapter_media_normalization_and_resample() -> None:
+    adapter = ev.HerbOmniV3EvalAdapter(
+        model=None,
+        base_model=type("B", (), {"config": {}})(),
+        tokenizer=None,
+        preproc_mod=None,
+        device="cpu",
+    )
+    # Existing placeholders bound in order (Payload 2 style)
+    st, imgs, auds = adapter._normalize_media_inputs(
+        "<shelf_liquids>",
+        "Does <shelf_liquids> contain <water_molecule>?",
+        images=[_dummy_img(), _dummy_img()],
+    )
+    assert st == "<shelf_liquids>"
+    assert [k for k, _ in imgs] == ["shelf_liquids", "water_molecule"]
+    assert auds == []
+
+    # Missing placeholders auto-prepended + audio resampling 48kHz -> 16kHz
+    wav_48k = np.linspace(-1.0, 1.0, 480, dtype=np.float32)
+    st2, imgs2, auds2 = adapter._normalize_media_inputs(
+        "Listen carefully.",
+        "What sound is heard?",
+        images=_dummy_img(),
+        audio=wav_48k,
+        sampling_rate=48000,
+    )
+    assert "<image>" in st2 and "<audio>" in st2
+    assert [k for k, _ in imgs2] == ["image"]
+    assert len(auds2) == 1 and auds2[0][0] == "audio"
+    resamp = ev._resample_audio_16k(auds2[0][1], auds2[0][2])
+    assert resamp.shape == (160,)
+
+
+def test_omni_v3_adapter_box_wires_all_raw_vision_skips_and_full_bidir() -> None:
+    import torch
+
+    captured: dict[str, Any] = {}
+
+    class _FakeSpan:
+        def __init__(self, key: str) -> None:
+            self.key = key
+
+    class _FakeModel:
+        def forward_inline(self, **kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "box_output": {
+                    "box": torch.tensor([0.1, 0.2, 0.5, 0.8]),
+                    "confidence": torch.tensor(0.91),
+                }
+            }
+
+    class _FakeTok:
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return list(range(1, min(32, len(text.split()) + 3)))
+
+    adapter = ev.HerbOmniV3EvalAdapter(
+        model=_FakeModel(),
+        base_model=type("B", (), {"config": {}})(),
+        tokenizer=_FakeTok(),
+        preproc_mod=None,
+        device=torch.device("cpu"),
+    )
+
+    encoded_calls: list[tuple[str, bool]] = []
+
+    def _fake_encode(img: Any, key: str, *, high_res: bool) -> tuple[Any, Any]:
+        encoded_calls.append((key, high_res))
+        return _FakeSpan(key), torch.zeros(4, 8)
+
+    adapter._encode_image = _fake_encode  # type: ignore[method-assign]
+
+    fixture = ev.build_payload2_canary_fixture()
+    out = adapter.box(
+        fixture["state"],
+        fixture["locate_instructions"],
+        assets=fixture["assets"],
+    )
+    assert out["box"] == pytest.approx([0.1, 0.2, 0.5, 0.8])
+    assert out["confidence"] == pytest.approx(0.91)
+    # Target is high_res=True, referenced exemplar is high_res=False, unreferenced distractors excluded
+    assert encoded_calls == [("shelf_liquids", True), ("water_molecule", False)]
+    # CRITICAL (#282): BOTH target AND exemplar raw_vision_skips passed + full-bidirectional attention_mask=None
+    assert set(captured["raw_vision_skips"].keys()) == {"shelf_liquids", "water_molecule"}
+    assert captured["target_box_key"] == "shelf_liquids"
+    assert captured["attention_mask"] is None
+
+
+def test_evaluate_omni_v3_gates_supports_ultravbert_warmstart() -> None:
+    v3, v21 = _make_passing_reports()
+    g_pass = ev.evaluate_omni_v3_gates(v3, v21, arm="ultravbert_warmstart")
+    assert g_pass["verdict"] == "GO"
+    text_gate = next(c for c in g_pass["checks"] if c["name"] == "text_zero_regression")
+    assert text_gate["passed"] is True
+    assert text_gate["arm"] == "ultravbert_warmstart"
+
+    v3_fail, v21_fail = _make_passing_reports()
+    v3_fail["suites"]["text_zero_regression"]["max_abs_logit_diff"] = 1e-3
+    g_fail = ev.evaluate_omni_v3_gates(v3_fail, v21_fail, arm="ultravbert_warmstart")
+    assert g_fail["verdict"] == "NO-GO"
+
+

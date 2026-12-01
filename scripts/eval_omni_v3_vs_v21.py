@@ -61,8 +61,12 @@ DEFAULT_V21_ZERO_SHOT_BOX_ACC50 = 0.2833
 DEFAULT_SEED = 20261201
 HUB_BUCKET_PREFIX = "/home/ericlewis777_gmail_com/bucket/"
 
-VALID_ARMS = ("gated_lora", "full_unfreeze")
+VALID_ARMS = ("gated_lora", "full_unfreeze", "ultravbert_warmstart")
 VALID_SUITE_TOKENS = ("all", "text", "box", "mm", "cal")
+
+DEFAULT_BASE_V114_BUCKET = "~/bucket/ablation_20261129/herb150m_v114_campaign_r2/release_v114_staged"
+DEFAULT_OMNI_V21_BUCKET = "~/bucket/r3_omni_archive_20261130/stage_omni_v21_bf16"
+DEFAULT_OMNI_V21_HF_REF = "ericlewis/herb-omni"
 
 # GO / NO-GO thresholds (Founder Charter #132 / Eval Brief #135)
 GATE_GATED_LORA_MAX_LOGIT_DIFF = 1e-5
@@ -135,13 +139,561 @@ def remap_bucket_path(path: str | Path, *, home_dir: Path | None = None) -> str:
     return raw
 
 
+def is_omni_v3_trainable_dir(model_id_or_path: str | Path, *, home_dir: Path | None = None) -> bool:
+    """Return True if `model_id_or_path` is a local Omni v3 delta checkpoint (`omni_v3_trainable.safetensors` + `config.json`)."""
+    p = Path(remap_bucket_path(model_id_or_path, home_dir=home_dir))
+    return p.is_dir() and (p / "omni_v3_trainable.safetensors").is_file() and (p / "config.json").is_file()
+
+
+def _resolve_default_asset_ref(
+    explicit: str | Path | None,
+    bucket_default: str,
+    fallback_ref: str,
+    *,
+    home_dir: Path | None = None,
+) -> str:
+    if explicit is not None and str(explicit).strip():
+        return remap_bucket_path(explicit, home_dir=home_dir)
+    bucket_path = Path(remap_bucket_path(bucket_default, home_dir=home_dir))
+    if bucket_path.exists():
+        return str(bucket_path)
+    return fallback_ref
+
+
+def _resample_audio_16k(wav: np.ndarray, sampling_rate: int) -> np.ndarray:
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=-1)
+    if int(sampling_rate) == 16000 or arr.size == 0:
+        return arr
+    new_len = max(1, int(round(arr.shape[0] * 16000.0 / float(sampling_rate))))
+    x_old = np.linspace(0.0, 1.0, num=arr.shape[0], endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+    return np.interp(x_new, x_old, arr).astype(np.float32)
+
+
+def _coerce_pil_rgb(img: Any) -> Image.Image:
+    if isinstance(img, Image.Image):
+        return img.convert("RGB")
+    if isinstance(img, (str, Path)):
+        return Image.open(remap_bucket_path(img)).convert("RGB")
+    raise TypeError(f"Unsupported image input type: {type(img).__name__}")
+
+
+def _extract_placeholder_keys(text: str) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for k in re.findall(r"<([A-Za-z0-9_]+)>", text):
+        if k not in seen:
+            seen.add(k)
+            ordered.append(k)
+    return ordered
+
+
+@dataclass
+class _InlineSpanQuestion:
+    question_type: int
+    question_span: tuple[int, int]
+    option_spans: tuple[tuple[int, int], ...]
+
+
+@dataclass
+class _InlineSpanRecord:
+    questions: tuple[_InlineSpanQuestion, ...]
+
+
+_HERB_TO_CLEF_TYPE = {0: 1, 1: 2, 2: 0}
+
+
+def _find_placeholder_token_spans(
+    tokenizer: Any,
+    input_ids: Sequence[int],
+    asset_keys: Sequence[str],
+) -> list[tuple[str, int, int]]:
+    """Find non-overlapping `(key, start, end)` token spans for `<key>` placeholders inside `input_ids`."""
+    spans: list[tuple[str, int, int]] = []
+    ids_list = list(input_ids)
+    n = len(ids_list)
+    for key in asset_keys:
+        tag = f"<{key}>"
+        candidates = [
+            tokenizer.encode(tag, add_special_tokens=False),
+            tokenizer.encode(" " + tag, add_special_tokens=False),
+        ]
+        found = False
+        for pat in candidates:
+            plen = len(pat)
+            if plen == 0:
+                continue
+            for idx in range(0, n - plen + 1):
+                if ids_list[idx : idx + plen] == pat:
+                    spans.append((key, idx, idx + plen))
+                    found = True
+                    break
+            if found:
+                break
+    spans.sort(key=lambda s: s[1])
+    clean: list[tuple[str, int, int]] = []
+    last_end = -1
+    for sp in spans:
+        if sp[1] >= last_end:
+            clean.append(sp)
+            last_end = sp[2]
+    return clean
+
+
+def _build_decision_tokens_and_spans(
+    base_model: Any,
+    tokenizer: Any,
+    state: Any,
+    question: str,
+    options: Mapping[str, Any],
+    *,
+    kind: str = "choice",
+    max_seq_len: int = 1536,
+) -> tuple[list[int], tuple[int, int], list[tuple[int, int]], list[str], int]:
+    """Build exact v1.1.4 `lean_start` token sequence and `(q_span, opt_spans)`."""
+    opt_keys = list(options.keys())
+    opt_pairs = [(k, options[k]) for k in opt_keys]
+    raw_state_ids = base_model._tokenize_state(state, tokenizer=tokenizer)
+    q_ids, o_ids = base_model._tokenize_question_and_options(question, opt_pairs, tokenizer=tokenizer)
+    input_ids, q_span, o_spans, *_ = base_model._assemble_sequence(
+        raw_state_ids,
+        q_ids,
+        o_ids,
+        tokenizer=tokenizer,
+        max_seq_len=max_seq_len,
+        on_overflow="truncate",
+        warn_on_truncate=False,
+    )
+    herb_type = 0 if kind == "choice" else (1 if kind == "score" else 2)
+    return input_ids, q_span, list(o_spans), opt_keys, herb_type
+
+
+def _score_decision_from_backbone_out(
+    decision_head: Any,
+    backbone_out: Any,
+    q_span: tuple[int, int],
+    o_spans: Sequence[tuple[int, int]],
+    herb_type: int,
+) -> Any:
+    """Score `[K]` decision logits via `PortableHybridSetAttentionHead`."""
+    import torch
+
+    all_hs = backbone_out.hidden_states
+    device = all_hs[-1].device
+    qt_t = torch.tensor([herb_type], dtype=torch.long, device=device)
+    if getattr(decision_head, "scalar_mix", None) is not None:
+        mixed = decision_head.scalar_mix(all_hs, q_types=qt_t)
+    else:
+        mixed = all_hs[-1]
+    clef_type = _HERB_TO_CLEF_TYPE[herb_type]
+    rec = _InlineSpanRecord(
+        questions=(
+            _InlineSpanQuestion(
+                question_type=clef_type,
+                question_span=q_span,
+                option_spans=tuple(o_spans),
+            ),
+        )
+    )
+    logits = decision_head.score_from_spans(mixed, [rec])
+    return logits[0]
+
+
+class HerbOmniV3EvalAdapter:
+    """Evaluation adapter wrapping `HerbOmniV3` (`omni_v3_trainable.safetensors`) with `.decide()` / `.box()` / `.config`.
+
+    Exposes the exact interface consumed by Suites A-D of `eval_omni_v3_vs_v21.py`:
+      - `.config`: carries `cal_a`/`cal_b` from the base `v1.1.4` text anchor (plus optional modality cal params)
+      - `.decide(...)`: returns exact FP32 raw `logits` + `probabilities` (`noul` key for `kind=='noul'`)
+      - `.box(...)`: runs full-bidirectional (`attention_mask=None`) inline fusion with ALL target + exemplar
+        `raw_vision_skips` wired into `SpatialBoxHeadV3`'s 4-ch border-suppressed cross-ref shortcut.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        base_model: Any,
+        tokenizer: Any,
+        preproc_mod: Any,
+        device: Any,
+        v3_config_dict: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.model = model
+        self.base_model = base_model
+        self.tokenizer = tokenizer
+        self.preproc_mod = preproc_mod
+        self.device = device
+        self.v3_config_dict = dict(v3_config_dict or {})
+        self.config = getattr(base_model, "config", None)
+
+    def _encode_image(self, img: Image.Image, key: str, *, high_res: bool) -> tuple[Any, Any]:
+        import torch
+
+        vdtype = next(self.model.vision_encoder.parameters()).dtype
+        p_cap = 512 if high_res else 256
+        pv, pm, shapes = self.preproc_mod.preprocess_siglip2_naflex_images(
+            [img], patch_size=16, max_num_patches=p_cap, device=self.device, dtype=vdtype
+        )
+        with torch.no_grad():
+            vis_out = self.model.vision_encoder(
+                pixel_values=pv, pixel_attention_mask=pm, spatial_shapes=shapes
+            ).last_hidden_state
+        hp, wp = int(shapes[0, 0].item()), int(shapes[0, 1].item())
+        proj_dtype = next(self.model.vision_projector.parameters()).dtype
+        vis_patches = vis_out[0].to(dtype=proj_dtype)
+        return self.model.prepare_vision_span(key, vis_patches, (hp, wp), high_res=high_res)
+
+    def _encode_audio(self, wav: np.ndarray, key: str, *, sampling_rate: int = 16000) -> Any:
+        import torch
+
+        wav_16k = _resample_audio_16k(wav, sampling_rate)
+        adtype = next(self.model.audio_encoder.parameters()).dtype
+        mels, actual_frames = self.preproc_mod.dasheng_log_mel_spectrogram(
+            [wav_16k], sampling_rate=16000, device=self.device, dtype=adtype
+        )
+        with torch.no_grad():
+            enc_hidden = self.model.audio_encoder(mels)
+        proj_dtype = next(self.model.audio_projector.parameters()).dtype
+        return self.model.prepare_audio_span(
+            key, enc_hidden[0].to(dtype=proj_dtype), actual_mel_frames=actual_frames[0]
+        )
+
+    @staticmethod
+    def _prepend_placeholders(state: Any, missing_keys: Sequence[str]) -> Any:
+        if not missing_keys:
+            return state
+        prefix = " ".join(f"<{k}>" for k in missing_keys)
+        if state is None or state == "":
+            return prefix
+        if isinstance(state, str):
+            return f"{prefix}\n{state}"
+        if isinstance(state, Mapping):
+            out = dict(state)
+            out["_media"] = prefix
+            return out
+        return f"{prefix}\n{state}"
+
+    def _normalize_media_inputs(
+        self,
+        state: Any,
+        question: str,
+        *,
+        images: Any = None,
+        audio: Any = None,
+        sampling_rate: int = 16000,
+    ) -> tuple[Any, list[tuple[str, Image.Image]], list[tuple[str, np.ndarray, int]]]:
+        combined_text = f"{state if isinstance(state, str) else json.dumps(state, default=str)}\n{question}"
+        existing_keys = _extract_placeholder_keys(combined_text)
+        used_keys: set[str] = set()
+        missing_keys: list[str] = []
+
+        img_items: list[tuple[str, Image.Image]] = []
+        if images is not None:
+            if isinstance(images, Mapping):
+                for k, v in images.items():
+                    key = str(k)
+                    img_items.append((key, _coerce_pil_rgb(v)))
+                    used_keys.add(key)
+                    if key not in existing_keys:
+                        missing_keys.append(key)
+            else:
+                raw_list = list(images) if isinstance(images, (list, tuple)) else [images]
+                avail_keys = [k for k in existing_keys if k not in used_keys]
+                for idx, v in enumerate(raw_list):
+                    if idx < len(avail_keys):
+                        key = avail_keys[idx]
+                    else:
+                        key = "image" if len(raw_list) == 1 and "image" not in used_keys else f"img_{idx}"
+                        missing_keys.append(key)
+                    img_items.append((key, _coerce_pil_rgb(v)))
+                    used_keys.add(key)
+
+        aud_items: list[tuple[str, np.ndarray, int]] = []
+        if audio is not None:
+            if isinstance(audio, Mapping) and "array" not in audio:
+                for k, v in audio.items():
+                    key = str(k)
+                    if isinstance(v, tuple) and len(v) == 2:
+                        wav, sr = np.asarray(v[0], dtype=np.float32), int(v[1])
+                    else:
+                        wav, sr = np.asarray(v, dtype=np.float32), int(sampling_rate)
+                    aud_items.append((key, wav, sr))
+                    used_keys.add(key)
+                    if key not in existing_keys:
+                        missing_keys.append(key)
+            else:
+                if isinstance(audio, Mapping) and "array" in audio:
+                    raw_aud = [(np.asarray(audio["array"], dtype=np.float32), int(audio.get("sampling_rate", sampling_rate)))]
+                elif isinstance(audio, tuple) and len(audio) == 2 and not isinstance(audio[0], (tuple, list)):
+                    raw_aud = [(np.asarray(audio[0], dtype=np.float32), int(audio[1]))]
+                elif isinstance(audio, list) and audio and isinstance(audio[0], (np.ndarray, list, tuple)):
+                    raw_aud = [
+                        (np.asarray(a[0], dtype=np.float32), int(a[1]))
+                        if isinstance(a, tuple) and len(a) == 2
+                        else (np.asarray(a, dtype=np.float32), int(sampling_rate))
+                        for a in audio
+                    ]
+                else:
+                    raw_aud = [(np.asarray(audio, dtype=np.float32), int(sampling_rate))]
+                avail_keys = [k for k in existing_keys if k not in used_keys]
+                for idx, (wav, sr) in enumerate(raw_aud):
+                    if idx < len(avail_keys):
+                        key = avail_keys[idx]
+                    else:
+                        key = "audio" if len(raw_aud) == 1 and "audio" not in used_keys else f"aud_{idx}"
+                        missing_keys.append(key)
+                    aud_items.append((key, wav, sr))
+                    used_keys.add(key)
+
+        updated_state = self._prepend_placeholders(state, missing_keys)
+        return updated_state, img_items, aud_items
+
+    def _calibrate_logits(self, logits_np: np.ndarray, kind: str) -> np.ndarray:
+        params = extract_model_calibration_params(self.config)
+        cal_a = params.get("cal_a") or [0.0, 0.0, 0.0]
+        cal_b = params.get("cal_b") or [0.0, 0.0, 0.0]
+        type_id = KIND_TO_TYPE_ID.get(kind, 0)
+        a = float(cal_a[type_id]) if type_id < len(cal_a) else 0.0
+        b = float(cal_b[type_id]) if type_id < len(cal_b) else 0.0
+        if a == 0.0 and b == 0.0:
+            return softmax_np(logits_np)
+        cal = LogCardinalityTemperatureCalibrator(a=np.array(cal_a, dtype=np.float64), b=np.array(cal_b, dtype=np.float64))
+        return cal.calibrate_single(logits_np.astype(np.float64), type_id=type_id)
+
+    def decide(
+        self,
+        state: Any,
+        question: str,
+        options: Any = None,
+        *,
+        kind: str = "choice",
+        orders: int = 1,
+        calibrate: bool = False,
+        images: Any = None,
+        audio: Any = None,
+        sampling_rate: int = 16000,
+        high_res: bool = False,
+    ) -> dict[str, Any]:
+        import torch
+
+        del orders  # single-order canonical inline pass
+        updated_state, img_items, aud_items = self._normalize_media_inputs(
+            state, question, images=images, audio=audio, sampling_rate=sampling_rate
+        )
+        media_spans: list[Any] = []
+        for k, im in img_items:
+            span, _ = self._encode_image(im, k, high_res=high_res)
+            media_spans.append(span)
+        for k, wav, sr in aud_items:
+            media_spans.append(self._encode_audio(wav, k, sampling_rate=sr))
+
+        if kind == "noul" and options is None:
+            opts_norm: Any = {"true": "Yes", "false": "No"}
+        elif isinstance(options, list):
+            opts_norm = {str(i): opt for i, opt in enumerate(options)}
+        else:
+            opts_norm = options if options is not None else {}
+
+        input_ids, q_span, o_spans, opt_keys, herb_type = _build_decision_tokens_and_spans(
+            self.base_model, self.tokenizer, updated_state, question, opts_norm, kind=kind
+        )
+        asset_keys = [ms.key for ms in media_spans]
+        placeholders = _find_placeholder_token_spans(self.tokenizer, input_ids, asset_keys) if asset_keys else []
+        ids_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+        with torch.inference_mode():
+            out = self.model.forward_inline(
+                input_ids=ids_t,
+                placeholder_spans=placeholders,
+                media_spans=media_spans,
+                output_hidden_states=True,
+            )
+            if out["spliced"] is not None:
+                q_span_s = out["spliced"].remap_span(*q_span)
+                o_spans_s = [out["spliced"].remap_span(*sp) for sp in o_spans]
+            else:
+                q_span_s, o_spans_s = q_span, o_spans
+            logits_t = _score_decision_from_backbone_out(
+                self.model.decision_head, out["backbone_output"], q_span_s, o_spans_s, herb_type
+            )
+        logits_np = logits_t.detach().float().cpu().numpy().astype(np.float64)
+        probs_np = self._calibrate_logits(logits_np, kind) if calibrate else softmax_np(logits_np)
+
+        logits_map = {str(k): float(v) for k, v in zip(opt_keys, logits_np.tolist())}
+        probs_map = {str(k): float(v) for k, v in zip(opt_keys, probs_np.tolist())}
+        res: dict[str, Any] = {"probabilities": probs_map, "logits": logits_map}
+        if kind == "noul" and "true" in probs_map:
+            res["noul"] = float(probs_map["true"])
+        return res
+
+    def box(
+        self,
+        state: Any,
+        instructions: str,
+        *,
+        images: Sequence[Any] | None = None,
+        assets: Mapping[str, Any] | None = None,
+        high_res: bool = True,
+    ) -> dict[str, Any]:
+        import torch
+
+        asset_map: dict[str, Image.Image] = {}
+        if assets is not None:
+            for k, v in assets.items():
+                asset_map[str(k)] = _coerce_pil_rgb(v)
+        elif images is not None:
+            raw_imgs = list(images)
+            default_keys = ["scene", "exemplar"] + [f"ref_{i}" for i in range(2, len(raw_imgs))]
+            for k, v in zip(default_keys, raw_imgs):
+                asset_map[k] = _coerce_pil_rgb(v)
+        if not asset_map:
+            raise ValueError("HerbOmniV3EvalAdapter.box requires at least one image in `assets` or `images`.")
+
+        state_str = state if isinstance(state, str) else json.dumps(state, default=str)
+        state_keys = [k for k in _extract_placeholder_keys(state_str) if k in asset_map]
+        if state_keys:
+            target_key = state_keys[0]
+        else:
+            for preferred in ("scene", "scene_image", "shelf_liquids"):
+                if preferred in asset_map:
+                    target_key = preferred
+                    break
+            else:
+                target_key = next(iter(asset_map.keys()))
+
+        instr_keys = [k for k in _extract_placeholder_keys(str(instructions)) if k in asset_map and k != target_key]
+        exemplar_keys = instr_keys if instr_keys else [k for k in asset_map.keys() if k != target_key]
+        ordered_keys = [target_key, *exemplar_keys]
+
+        media_spans: list[Any] = []
+        raw_vision_skips: dict[str, Any] = {}
+        for idx, k in enumerate(ordered_keys):
+            span, raw_skip = self._encode_image(asset_map[k], k, high_res=(True if idx == 0 else False))
+            media_spans.append(span)
+            raw_vision_skips[k] = raw_skip
+
+        prompt_parts: list[str] = []
+        if f"<{target_key}>" not in state_str:
+            prompt_parts.append(f"SCENE: <{target_key}>")
+        prompt_parts.append(state_str)
+        instr_str = str(instructions)
+        for ek in exemplar_keys:
+            if f"<{ek}>" not in instr_str and f"<{ek}>" not in state_str:
+                instr_str = f"<{ek}> {instr_str}"
+        prompt_parts.append(f"QUERY: {instr_str}")
+        prompt = "\n".join(p for p in prompt_parts if p)
+
+        input_ids = self.tokenizer.encode(prompt, add_special_tokens=True)
+        placeholders = _find_placeholder_token_spans(self.tokenizer, input_ids, ordered_keys)
+        ids_t = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+        with torch.inference_mode():
+            out = self.model.forward_inline(
+                input_ids=ids_t,
+                placeholder_spans=placeholders,
+                media_spans=media_spans,
+                raw_vision_skips=raw_vision_skips,
+                target_box_key=target_key,
+                attention_mask=None,  # Full-bidirectional attention (#175)
+            )
+        bout = out["box_output"]
+        pred_box = bout["box"].detach().float().cpu().tolist()
+        conf = float(bout["confidence"].detach().float().cpu().item())
+        return {"box": [float(x) for x in pred_box], "confidence": max(0.0, min(1.0, conf))}
+
+
+def load_omni_v3_trainable_candidate(
+    cand_dir: str | Path,
+    *,
+    base_v114: str | Path | None = None,
+    base_v114_rev: str | None = None,
+    omni_v21: str | Path | None = None,
+    device: str = "cuda",
+) -> HerbOmniV3EvalAdapter:
+    """Reconstruct `HerbOmniV3` from an `omni_v3_trainable.safetensors` delta directory and wrap in `HerbOmniV3EvalAdapter`."""
+    apply_spark_triton_guard()
+    import importlib.util
+    import sys
+    import torch
+    from safetensors.torch import load_file
+    from transformers import AutoModel, AutoModelForMultipleChoice, AutoTokenizer
+
+    from testforge.modeling.herb_omni_v3 import HerbOmniV3, HerbOmniV3Config
+
+    cdir = Path(remap_bucket_path(cand_dir))
+    cfg_dict = json.loads((cdir / "config.json").read_text(encoding="utf-8"))
+    cfg_v3 = HerbOmniV3Config.from_dict(cfg_dict)
+    use_lora = cfg_v3.modality_lora.rank > 0
+
+    base_ref = _resolve_default_asset_ref(base_v114, DEFAULT_BASE_V114_BUCKET, DEFAULT_TEXT_ANCHOR_REF)
+    omni_ref = _resolve_default_asset_ref(omni_v21, DEFAULT_OMNI_V21_BUCKET, DEFAULT_OMNI_V21_HF_REF)
+
+    base_kw: dict[str, Any] = {"trust_remote_code": True, "attn_implementation": "sdpa"}
+    if base_v114_rev and not Path(base_ref).exists():
+        base_kw["revision"] = base_v114_rev
+
+    tokenizer = AutoTokenizer.from_pretrained(base_ref)
+    m114 = AutoModelForMultipleChoice.from_pretrained(base_ref, **base_kw).to(device).eval()
+    m21 = AutoModel.from_pretrained(omni_ref, trust_remote_code=True).to(device).eval()
+    m21.vision_encoder.eval()
+    m21.audio_encoder.eval()
+
+    # Load SigLIP2 / Dasheng media preprocessors from omni_v21 modeling module
+    preproc_mod: Any = None
+    omni_path = Path(omni_ref)
+    if (omni_path / "modeling_herb_mm.py").is_file():
+        spec = importlib.util.spec_from_file_location("herb_mm_preproc_eval", str(omni_path / "modeling_herb_mm.py"))
+        assert spec and spec.loader
+        preproc_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preproc_mod)
+    else:
+        preproc_mod = sys.modules.get(m21.__class__.__module__)
+        if preproc_mod is None:
+            raise RuntimeError(f"Could not locate media preprocessor module for {omni_ref}")
+
+    model = HerbOmniV3(
+        cfg_v3,
+        backbone=m114.backbone,
+        vision_encoder=m21.vision_encoder,
+        audio_encoder=m21.audio_encoder,
+        decision_head=m114.head,
+        attach_lora=use_lora,
+    ).to(device)
+
+    sd = load_file(str(cdir / "omni_v3_trainable.safetensors"), device="cpu")
+    _, unexpected = model.load_state_dict(sd, strict=False)
+    if unexpected:
+        raise ValueError(f"Unexpected keys loading {cdir / 'omni_v3_trainable.safetensors'}: {unexpected[:10]}")
+    model.eval()
+    return HerbOmniV3EvalAdapter(
+        model,
+        base_model=m114,
+        tokenizer=tokenizer,
+        preproc_mod=preproc_mod,
+        device=torch.device(device),
+        v3_config_dict=cfg_dict,
+    )
+
+
 def load_herb_model(
     model_id_or_path: str,
     *,
     revision: str | None = None,
     device: str = "cuda",
+    base_v114: str | Path | None = None,
+    base_v114_rev: str | None = None,
+    omni_v21: str | Path | None = None,
 ) -> Any:
-    """Load a Herb/Herb-Omni AutoModelForMultipleChoice with Spark Triton guard + bf16."""
+    """Load a Herb/Herb-Omni AutoModelForMultipleChoice or native `omni_v3_trainable.safetensors` candidate."""
+    if is_omni_v3_trainable_dir(model_id_or_path):
+        return load_omni_v3_trainable_candidate(
+            model_id_or_path,
+            base_v114=base_v114,
+            base_v114_rev=base_v114_rev,
+            omni_v21=omni_v21,
+            device=device,
+        )
     apply_spark_triton_guard()
     import torch
     from transformers import AutoModelForMultipleChoice
@@ -2152,16 +2704,16 @@ def evaluate_omni_v3_gates(
     # ------------------------------------------------------------------
     s_text = suites.get("text_zero_regression")
     if isinstance(s_text, Mapping):
-        if arm == "gated_lora":
+        if arm in ("gated_lora", "ultravbert_warmstart"):
             max_lg_diff = s_text.get("max_abs_logit_diff")
             if max_lg_diff is None:
                 passed = False
-                detail = "max_abs_logit_diff missing (text anchor comparison required for gated_lora)"
+                detail = f"max_abs_logit_diff missing (text anchor comparison required for {arm})"
             else:
                 val = float(max_lg_diff)
                 passed = val <= GATE_GATED_LORA_MAX_LOGIT_DIFF + eps
                 detail = (
-                    f"arm=gated_lora: max_abs_logit_diff={val:.8f} "
+                    f"arm={arm}: max_abs_logit_diff={val:.8f} "
                     f"(threshold <= {GATE_GATED_LORA_MAX_LOGIT_DIFF:.1e}), "
                     f"max_abs_prob_diff={s_text.get('max_abs_prob_diff')}"
                 )
@@ -2615,6 +3167,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--candidate", type=str, required=True, help="Path or HF ref for Herb-Omni v3 candidate.")
     ap.add_argument("--candidate-rev", type=str, default=None, help="Optional HF revision for candidate.")
     ap.add_argument(
+        "--base-v114",
+        type=str,
+        default=None,
+        help="Optional local path or HF ref for base herb-150m v1.1.4 when loading an omni_v3_trainable.safetensors dir.",
+    )
+    ap.add_argument(
+        "--omni-v21",
+        type=str,
+        default=None,
+        help="Optional local path or HF ref for omni v2.1 vision/audio encoders when loading an omni_v3_trainable.safetensors dir.",
+    )
+    ap.add_argument(
         "--text-anchor",
         type=str,
         default=DEFAULT_TEXT_ANCHOR_REF,
@@ -2700,7 +3264,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     cand_ref = _format_ref(args.candidate, args.candidate_rev)
     anchor_ref = _format_ref(args.text_anchor, args.text_anchor_rev)
     print(f"[eval_omni_v3] loading candidate {cand_ref} on {args.device} ...", flush=True)
-    cand_model = load_herb_model(args.candidate, revision=args.candidate_rev, device=args.device)
+    load_kw: dict[str, Any] = {"revision": args.candidate_rev, "device": args.device}
+    if args.base_v114 is not None or args.omni_v21 is not None or is_omni_v3_trainable_dir(args.candidate):
+        load_kw["base_v114"] = args.base_v114
+        load_kw["base_v114_rev"] = args.text_anchor_rev
+        load_kw["omni_v21"] = args.omni_v21
+    cand_model = load_herb_model(args.candidate, **load_kw)
     cal_params = extract_model_calibration_params(cand_model)
 
     suites_out: dict[str, Any] = {}
