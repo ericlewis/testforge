@@ -23,9 +23,20 @@
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | `ericlewis/herb-150m` (`v1.1.4` `6bff1d3c`) | *running on `bliss`* | *pending* | — | — | — | `decision_index_submissions/herb150m_v114/scores.json` |
 
-## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts
+## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)
 
-- *Pending `eval_harness/router_signal_suite_v114.json` (currently executing on `bubbles`).*
+| Signal | Splits | Herb-150M v1.1.4 (Zero-Shot Mean) | Decision-1.0-Route-0.6B Mean | Vela 2.0 Mean | Wins vs 0.6B |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `domain` | 5 | **0.4904** | 0.6515 | 0.6350 | 0/5 |
+| `fact_check` | 4 | **0.8095** | 0.9123 | 0.8644 | 0/4 |
+| `feedback` | 1 | **0.5020** | 0.3520 | 0.3100 | 1/1 |
+| `hallucination` | 4 | **0.7332** | 0.7436 | 0.7132 | 2/4 |
+| `hazard` | 4 | **0.6445** | 0.9021 | 0.8520 | 0/4 |
+| `jailbreak` | 6 | **0.8412** | 0.8215 | 0.8167 | 3/6 |
+| `modality` | 5 | **0.8497** | 0.9408 | 0.6503 | 1/5 |
+| `pii` | 3 | **0.8710** | 0.9360 | 0.8920 | 1/3 |
+| `safety` | 7 | **0.8208** | 0.8415 | 0.8367 | 2/7 |
+| `tool_need` | 2 | **0.9377** | 0.9046 | — | 2/2 |
 
 ## 5. Multimodal `v2.1.1` OOD Calibration Cross-Grade (`mm_v211_ood_crossgrade.json`)
 

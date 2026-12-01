@@ -128,12 +128,45 @@ def render_scorecard(bucket_dir: Path) -> str:
     lines.extend(
         [
             "",
-            "## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts",
+            "## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)",
             "",
         ]
     )
-    if router:
-        lines.append(f"- Loaded `router_signal_suite_v114.json` (`{len(router)}` top-level keys).")
+    if router and isinstance(router.get("results"), list) and router["results"]:
+        lines.extend(
+            [
+                "| Signal | Splits | Herb-150M v1.1.4 (Zero-Shot Mean) | Decision-1.0-Route-0.6B Mean | Vela 2.0 Mean | Wins vs 0.6B |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            ]
+        )
+        by_sig: dict[str, list[dict[str, Any]]] = {}
+        for r in router["results"]:
+            by_sig.setdefault(str(r.get("signal", "unknown")), []).append(r)
+        for sig in sorted(by_sig):
+            items = by_sig[sig]
+            h_vals = [float(x["herb_score"]) for x in items if x.get("herb_score") is not None]
+            d_vals = []
+            v_vals = []
+            wins_06b = 0
+            total_06b = 0
+            for x in items:
+                comps = x.get("competitors") or {}
+                d_score = (comps.get("Decision-1.0-Route-0.6B") or {}).get("score")
+                v_score = (comps.get("Vela 2.0") or {}).get("score")
+                if d_score is not None:
+                    d_vals.append(float(d_score))
+                    total_06b += 1
+                    if x.get("herb_score") is not None and float(x["herb_score"]) > float(d_score):
+                        wins_06b += 1
+                if v_score is not None:
+                    v_vals.append(float(v_score))
+            h_mean = sum(h_vals) / len(h_vals) if h_vals else None
+            d_mean = sum(d_vals) / len(d_vals) if d_vals else None
+            v_mean = sum(v_vals) / len(v_vals) if v_vals else None
+            win_str = f"{wins_06b}/{total_06b}" if total_06b else "—"
+            lines.append(
+                f"| `{sig}` | {len(items)} | **{_f4(h_mean)}** | {_f4(d_mean)} | {_f4(v_mean)} | {win_str} |"
+            )
     else:
         lines.append("- *Pending `eval_harness/router_signal_suite_v114.json` (currently executing on `bubbles`).*")
 
