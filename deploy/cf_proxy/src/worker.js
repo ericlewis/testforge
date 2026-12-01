@@ -33,6 +33,7 @@ const OMNI_MODEL_NAMES = new Set([
   "herb-omni-latest",
 ]);
 const VL_MODEL_NAMES = new Set(["herb-240m-vl", "ericlewis/herb-240m-vl", "herb-vl-latest"]);
+const DROPIN_ALIAS_NAMES = new Set(["jev-latest", "jev"]);
 
 const DIRECT_POST_PATHS = new Set([
   "/",
@@ -45,17 +46,89 @@ const DIRECT_POST_PATHS = new Set([
   "/v1/decide_batch",
 ]);
 
+/**
+ * Returns true if a parsed JSON decision payload carries multimodal inputs (assets/images/audio)
+ * or a `box` localization question that requires a multimodal upstream (`herb-omni`).
+ * @param {unknown} payload
+ * @returns {boolean}
+ */
+export function hasMultimodalPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return false;
+  }
+  const obj = /** @type {Record<string, unknown>} */ (payload);
+
+  const assets = obj.assets;
+  if (assets && typeof assets === "object") {
+    if (Array.isArray(assets) ? assets.length > 0 : Object.keys(assets).length > 0) {
+      return true;
+    }
+  }
+
+  for (const field of ["images", "image", "audio", "audios"]) {
+    const v = obj[field];
+    if (Array.isArray(v) && v.length > 0) return true;
+    if (typeof v === "string" && v.trim().length > 0) return true;
+    if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0) return true;
+  }
+
+  if (obj.type === "box" || obj.kind === "box") {
+    return true;
+  }
+
+  const questions = obj.questions;
+  if (questions && typeof questions === "object") {
+    const items = Array.isArray(questions) ? questions : Object.values(questions);
+    for (const q of items) {
+      if (q && typeof q === "object" && (q.type === "box" || q.kind === "box")) {
+        return true;
+      }
+    }
+  }
+
+  if (Array.isArray(obj.requests)) {
+    for (const req of obj.requests) {
+      if (hasMultimodalPayload(req)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes the upstream model name if a drop-in alias (`jev-latest`) or auto-routed multimodal
+ * request (`herb-latest` -> `herb-omni`) requires model-name normalization for strict validation.
+ * Returns `null` when the existing `model` string can be forwarded unchanged.
+ * @param {unknown} rawModel
+ * @param {{ target: string }} selected
+ * @returns {string | null}
+ */
+function rewrittenUpstreamModel(rawModel, selected) {
+  if (typeof rawModel !== "string") return null;
+  const norm = rawModel.trim().toLowerCase();
+  if (!norm) return null;
+  if (selected.target === "herb-omni") {
+    return OMNI_MODEL_NAMES.has(norm) ? null : "herb-omni";
+  }
+  if (selected.target === "herb-150m" && DROPIN_ALIAS_NAMES.has(norm)) {
+    return "herb-150m";
+  }
+  return null;
+}
+
 function cleanBaseUrl(raw) {
   return typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "";
 }
 
 /**
  * Selects the upstream HF Dedicated Endpoint base URL and label for a model name.
+ * Auto-routes multimodal payloads (`assets`/`images`/`audio`/`box`) to `OMNI_UPSTREAM_URL`
+ * even when the caller specifies `herb-latest`, `herb-150m`, or `jev-latest`.
  * @param {string | null | undefined} modelName
  * @param {Record<string, string | undefined>} env
+ * @param {{ multimodal?: boolean }} [opts]
  * @returns {{ base: string, target: string }}
  */
-export function resolveUpstream(modelName, env) {
+export function resolveUpstream(modelName, env, opts = {}) {
   const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
   const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
   const vlBase = cleanBaseUrl(env.VL_UPSTREAM_URL);
@@ -66,6 +139,9 @@ export function resolveUpstream(modelName, env) {
   }
   if (VL_MODEL_NAMES.has(norm) && vlBase) {
     return { base: vlBase, target: "herb-240m-vl" };
+  }
+  if (opts.multimodal && omniBase) {
+    return { base: omniBase, target: "herb-omni" };
   }
   return { base: primaryBase, target: "herb-150m" };
 }
@@ -183,13 +259,21 @@ function applyCorsHeaders(headers) {
  * @param {Record<string, string | undefined>} env
  * @returns {Headers}
  */
-function buildUpstreamHeaders(reqHeaders, env) {
+function buildUpstreamHeaders(reqHeaders, env, body) {
   const out = new Headers();
   for (const name of FORWARDED_HEADER_NAMES) {
     const val = reqHeaders.get(name);
     if (val !== null) {
       out.set(name, val);
     }
+  }
+  // Explicit Content-Length for buffered binary bodies avoids chunked HTTP/1.1 framing
+  // and Linux's 40ms TCP_DELACK_MIN stall on HF ingress.
+  if (typeof FormData !== "undefined" && body instanceof FormData) {
+    out.delete("content-type");
+    out.delete("content-length");
+  } else if (body instanceof Uint8Array || body instanceof ArrayBuffer) {
+    out.set("content-length", String(body.byteLength));
   }
   const hfToken = typeof env.HF_TOKEN === "string" ? env.HF_TOKEN.trim() : "";
   if (hfToken) {
@@ -314,7 +398,7 @@ async function handleCachedRequest({
     targetUrl,
     {
       method: request.method,
-      headers: buildUpstreamHeaders(request.headers, env),
+      headers: buildUpstreamHeaders(request.headers, env, forwardBody),
       ...(forwardBody !== undefined ? { body: forwardBody } : {}),
     },
     request.method,
@@ -391,7 +475,7 @@ async function passthrough({
     targetUrl,
     {
       method: request.method,
-      headers: buildUpstreamHeaders(request.headers, env),
+      headers: buildUpstreamHeaders(request.headers, env, body),
       ...(body !== undefined ? { body } : {}),
     },
     request.method,
@@ -647,7 +731,8 @@ export default {
         parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string"
           ? parsed.model
           : headerModel;
-      const selected = resolveUpstream(modelHint, env);
+      const isMultimodal = validJson && hasMultimodalPayload(parsed);
+      const selected = resolveUpstream(modelHint, env, { multimodal: isMultimodal });
 
       if (!validJson) {
         return passthrough({
@@ -663,6 +748,11 @@ export default {
         });
       }
 
+      const rewrittenModel = rewrittenUpstreamModel(parsed?.model, selected);
+      const forwardBytes = rewrittenModel
+        ? new TextEncoder().encode(JSON.stringify({ ...parsed, model: rewrittenModel }))
+        : bodyBytes;
+
       if (bodyBytes.byteLength > MAX_CACHE_BODY_BYTES) {
         return passthrough({
           request,
@@ -670,7 +760,7 @@ export default {
           url,
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
-          body: bodyBytes,
+          body: forwardBytes,
           cacheLabel: "PASS",
           forceNoStore: false,
           startMs,
@@ -703,7 +793,7 @@ export default {
         cacheReq,
         cacheKeyShort: hash.slice(0, 16),
         ttlSeconds,
-        forwardBody: bodyBytes,
+        forwardBody: forwardBytes,
         bypassRead,
         noStore,
         startMs,
@@ -720,7 +810,7 @@ export default {
         reqContentEncoding ||
         (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
       ) {
-        const selected = resolveUpstream(headerModel, env);
+        const selected = resolveUpstream(headerModel, env, { multimodal: true });
         return passthrough({
           request,
           env,
@@ -736,32 +826,45 @@ export default {
 
       const buf = await request.arrayBuffer();
       let modelHint = null;
+      let parsedReq = null;
+      let parsedForm = null;
       try {
-        const form = await new Response(buf, { headers: request.headers }).formData();
-        const reqPart = form.get("request");
+        parsedForm = await new Response(buf, { headers: request.headers }).formData();
+        const reqPart = parsedForm.get("request");
         if (typeof reqPart === "string") {
-          const parsedReq = JSON.parse(reqPart);
-          if (parsedReq && typeof parsedReq.model === "string") {
-            modelHint = parsedReq.model;
-          }
+          parsedReq = JSON.parse(reqPart);
         } else if (reqPart && typeof reqPart.text === "function") {
-          const parsedReq = JSON.parse(await reqPart.text());
-          if (parsedReq && typeof parsedReq.model === "string") {
-            modelHint = parsedReq.model;
-          }
+          parsedReq = JSON.parse(await reqPart.text());
+        }
+        if (parsedReq && typeof parsedReq.model === "string") {
+          modelHint = parsedReq.model;
         }
       } catch {
         modelHint = null;
+        parsedReq = null;
+        parsedForm = null;
       }
 
-      const selected = resolveUpstream(modelHint, env);
+      const selected = resolveUpstream(modelHint, env, { multimodal: true });
+      let forwardBody = buf;
+      const rewrittenModel = rewrittenUpstreamModel(parsedReq?.model, selected);
+      if (rewrittenModel && parsedForm && parsedReq) {
+        const rebuilt = new FormData();
+        rebuilt.append("request", JSON.stringify({ ...parsedReq, model: rewrittenModel }));
+        for (const [k, v] of parsedForm.entries()) {
+          if (k !== "request") {
+            rebuilt.append(k, v);
+          }
+        }
+        forwardBody = rebuilt;
+      }
       return passthrough({
         request,
         env,
         url,
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
-        body: buf,
+        body: forwardBody,
         cacheLabel: "PASS",
         forceNoStore: false,
         startMs,
@@ -794,22 +897,30 @@ export default {
 
       const buf = await request.arrayBuffer();
       let modelHint = null;
+      let parsed = null;
       try {
-        const parsed = JSON.parse(new TextDecoder().decode(buf));
+        parsed = JSON.parse(new TextDecoder().decode(buf));
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string") {
           modelHint = parsed.model;
         }
       } catch {
         modelHint = null;
+        parsed = null;
       }
-      const selected = resolveUpstream(modelHint, env);
+      const isMultimodal = hasMultimodalPayload(parsed);
+      const selected = resolveUpstream(modelHint, env, { multimodal: isMultimodal });
+      const rewrittenModel = rewrittenUpstreamModel(parsed?.model, selected);
+      const forwardBody =
+        rewrittenModel && parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? new TextEncoder().encode(JSON.stringify({ ...parsed, model: rewrittenModel }))
+          : buf;
       return passthrough({
         request,
         env,
         url,
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
-        body: buf,
+        body: forwardBody,
         cacheLabel: "PASS",
         forceNoStore: false,
         startMs,

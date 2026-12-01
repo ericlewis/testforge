@@ -707,6 +707,66 @@ fn logit_top2_margin(logits: &[f32]) -> Option<f32> {
     }
 }
 
+/// Select the target scene image key (the coordinate canvas to localize in) and any distinct
+/// visual query exemplar keys referenced in `instructions` (e.g. `state: "<shelf_liquids>"`,
+/// `instructions: "Where is <water_molecule>?"` -> target `"shelf_liquids"`, exemplars `["water_molecule"]`).
+fn select_box_target_and_exemplars(
+    raw_instr: &Value,
+    img_keys: &[String],
+    state_img_keys: &[String],
+    shared_img_keys: &[String],
+    state_path_to_img_keys: &HashMap<String, Vec<String>>,
+    leaf_to_img_paths: &HashMap<String, Vec<String>>,
+) -> (String, Vec<String>) {
+    let direct_hits = find_referenced_asset_keys(raw_instr, img_keys);
+    let state_set: HashSet<&str> = state_img_keys.iter().map(String::as_str).collect();
+
+    // 1. If instructions explicitly reference a key that is ALSO in `state` (e.g. "Locate dog in <img2>"
+    //    when state has both <img1> and <img2>), that key selects which scene canvas to localize in.
+    let mut target_key: Option<String> = direct_hits
+        .iter()
+        .find(|k| state_set.contains(k.as_str()))
+        .cloned();
+
+    // 2. Otherwise check backtick state-path references (e.g. "Locate cat in `photo`").
+    if target_key.is_none() {
+        for b_ref in extract_backtick_paths(raw_instr) {
+            if let Some(hits) = state_path_to_img_keys.get(&b_ref) {
+                if let Some(first) = hits.first() {
+                    target_key = Some(first.clone());
+                    break;
+                }
+            }
+            if let Some(matches) = leaf_to_img_paths.get(&b_ref) {
+                if matches.len() == 1 {
+                    if let Some(first) =
+                        state_path_to_img_keys.get(&matches[0]).and_then(|v| v.first())
+                    {
+                        target_key = Some(first.clone());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. If `state` contains scene image(s) and `instructions` only mentions distinct asset(s)
+    //    (e.g. `state: "<shelf_liquids>"`, `instructions: "Where is <water_molecule>?"`),
+    //    keep the `state` image as the target canvas and treat distinct instruction images as exemplars.
+    let chosen_key = target_key
+        .or_else(|| state_img_keys.first().cloned())
+        .or_else(|| direct_hits.first().cloned())
+        .or_else(|| shared_img_keys.first().cloned())
+        .or_else(|| img_keys.first().cloned())
+        .unwrap();
+
+    let exemplars: Vec<String> = direct_hits
+        .into_iter()
+        .filter(|k| k != &chosen_key)
+        .collect();
+    (chosen_key, exemplars)
+}
+
 fn attach_server_timing(mut resp: Response, req_start: Instant, t: &RequestTimings) -> Response {
     let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
     let val = format!(
@@ -1314,34 +1374,14 @@ async fn handle_keyed_eval_parsed(
             };
 
             let target_bytes: Vec<u8> = if !extracted.named_images.is_empty() {
-                let mut target_key: Option<String> = None;
-                let direct_hits = find_referenced_asset_keys(&raw_instr, &img_keys);
-                if let Some(first) = direct_hits.first() {
-                    target_key = Some(first.clone());
-                } else {
-                    for b_ref in extract_backtick_paths(&raw_instr) {
-                        if let Some(hits) = state_path_to_img_keys.get(&b_ref) {
-                            if let Some(first) = hits.first() {
-                                target_key = Some(first.clone());
-                                break;
-                            }
-                        }
-                        if let Some(matches) = leaf_to_img_paths.get(&b_ref) {
-                            if matches.len() == 1 {
-                                if let Some(first) =
-                                    state_path_to_img_keys.get(&matches[0]).and_then(|v| v.first())
-                                {
-                                    target_key = Some(first.clone());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                let chosen_key = target_key
-                    .or_else(|| shared_img_keys.first().cloned())
-                    .or_else(|| img_keys.first().cloned())
-                    .unwrap();
+                let (chosen_key, _exemplar_keys) = select_box_target_and_exemplars(
+                    &raw_instr,
+                    &img_keys,
+                    &state_img_keys,
+                    &shared_img_keys,
+                    &state_path_to_img_keys,
+                    &leaf_to_img_paths,
+                );
                 extracted.named_images[&chosen_key].clone()
             } else {
                 extracted.extra_images[0].clone()
@@ -3248,5 +3288,39 @@ mod tests {
         assert!((logit_top2_margin(&[3.5, 1.0, 2.0]).unwrap() - 1.5).abs() < 1e-6);
         assert!((logit_top2_margin(&[-1.0, -1.0, -2.0]).unwrap() - 0.0).abs() < 1e-6);
         assert!((logit_top2_margin(&[0.5, 4.0]).unwrap() - 3.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_select_box_target_and_exemplars_preserves_state_scene() {
+        let img_keys = vec!["shelf_liquids".to_string(), "water_molecule".to_string()];
+        let state_img_keys = vec!["shelf_liquids".to_string()];
+        let shared_img_keys = state_img_keys.clone();
+        let state_paths = HashMap::new();
+        let leaf_paths = HashMap::new();
+
+        // Cross-reference box: state holds scene, instructions reference exemplar -> keep state as target!
+        let (target, exemplars) = select_box_target_and_exemplars(
+            &Value::String("Where is <water_molecule>?".into()),
+            &img_keys,
+            &state_img_keys,
+            &shared_img_keys,
+            &state_paths,
+            &leaf_paths,
+        );
+        assert_eq!(target, "shelf_liquids");
+        assert_eq!(exemplars, vec!["water_molecule".to_string()]);
+
+        // Multi-scene selection: both images in state, instructions pick <img2> -> target is img2!
+        let two_keys = vec!["img1".to_string(), "img2".to_string()];
+        let (target2, exemplars2) = select_box_target_and_exemplars(
+            &Value::String("Locate the dog in <img2>".into()),
+            &two_keys,
+            &two_keys,
+            &two_keys,
+            &state_paths,
+            &leaf_paths,
+        );
+        assert_eq!(target2, "img2");
+        assert!(exemplars2.is_empty());
     }
 }

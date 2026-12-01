@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
-import worker, { resolveUpstream } from "./src/worker.js";
+import worker, { hasMultimodalPayload, resolveUpstream } from "./src/worker.js";
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -241,6 +241,127 @@ test("POST /v1/systemone routes small JSON, large JSON (>512 KiB), and multipart
         "https://omni.example/v1/systemone",
       ],
     );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("TypeSafe /v1/systemone parity: jev-latest alias, multimodal auto-routing, and explicit Content-Length", async () => {
+  installMockCaches();
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const headers = new Headers(init.headers);
+    let bodyText = null;
+    let formReq = null;
+    let hasFile = false;
+    if (init.body instanceof Uint8Array || init.body instanceof ArrayBuffer) {
+      bodyText = new TextDecoder().decode(init.body);
+    } else if (init.body instanceof FormData) {
+      const rp = init.body.get("request");
+      formReq = typeof rp === "string" ? JSON.parse(rp) : null;
+      hasFile = init.body.get("scene") !== null;
+    }
+    seen.push({ url, headers, bodyText, formReq, hasFile });
+    return new Response(
+      JSON.stringify({ model: "ok", answers: {}, usage: { input_tokens: 1, output_tokens: 0 } }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  try {
+    assert.equal(hasMultimodalPayload({ model: "jev-latest", state: "hi", questions: { q: { type: "noul" } } }), false);
+    assert.equal(
+      hasMultimodalPayload({ model: "jev-latest", state: "<img1>", assets: { img1: { type: "image" } }, questions: {} }),
+      true,
+    );
+    assert.equal(
+      hasMultimodalPayload({ model: "herb-latest", state: "s", questions: { b: { type: "box" } } }),
+      true,
+    );
+
+    // 1. Payload 1: model="jev-latest", text-only rich criteria -> herb-150m with rewritten model + explicit Content-Length
+    const p1 = {
+      model: "jev-latest",
+      state: { observation: "clear noon sky" },
+      questions: {
+        sky_color: {
+          type: "choice",
+          instructions: "Sky color?",
+          criteria: { blue: { rgb: [0, 100, 255] }, gray: { rgb: [128, 128, 128] } },
+        },
+      },
+    };
+    const r1 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(p1),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(r1.headers.get("X-Herb-Upstream"), "herb-150m");
+    assert.equal(r1.headers.get("X-Herb-Cache"), "MISS");
+    assert.equal(seen[0].url, "https://primary.example/v1/systemone");
+    assert.equal(JSON.parse(seen[0].bodyText).model, "herb-150m");
+    assert.equal(
+      seen[0].headers.get("content-length"),
+      String(new TextEncoder().encode(seen[0].bodyText).byteLength),
+    );
+
+    // 2. Payload 2 (JSON): model="jev-latest" with assets + box -> auto-routes to herb-omni & rewrites model
+    const p2 = {
+      model: "jev-latest",
+      state: "<shelf_liquids>",
+      assets: {
+        shelf_liquids: { type: "image", format: "png", data_base64: "AAAA" },
+        water_molecule: { type: "image", format: "png", data_base64: "BBBB" },
+      },
+      questions: {
+        locate: { type: "box", instructions: "Where is <water_molecule>?" },
+      },
+    };
+    const r2 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "TypeSafe-Danger-Zone-Images": "true" },
+        body: JSON.stringify(p2),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(r2.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(seen[1].url, "https://omni.example/v1/systemone");
+    assert.equal(JSON.parse(seen[1].bodyText).model, "herb-omni");
+    assert.equal(
+      seen[1].headers.get("content-length"),
+      String(new TextEncoder().encode(seen[1].bodyText).byteLength),
+    );
+
+    // 3. Payload 2 (multipart): model="herb-latest" -> auto-routes to herb-omni & rewrites request part while keeping file parts
+    const fd = new FormData();
+    fd.append(
+      "request",
+      JSON.stringify({
+        model: "herb-latest",
+        state: "<scene>",
+        assets: { scene: { type: "image", format: "png", part: "scene" } },
+        questions: { q: { type: "box", instructions: "Find bottle" } },
+      }),
+    );
+    fd.append("scene", new Blob(["fake-png"], { type: "image/png" }), "scene.png");
+    const r3 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        body: fd,
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(r3.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(seen[2].url, "https://omni.example/v1/systemone");
+    assert.equal(seen[2].formReq.model, "herb-omni");
+    assert.equal(seen[2].hasFile, true);
   } finally {
     globalThis.fetch = origFetch;
   }

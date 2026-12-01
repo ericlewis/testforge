@@ -608,10 +608,19 @@ impl ModelCatalog {
             }
         }
 
+        // Silent drop-in compatibility aliases accepted on /v1/systemone without polluting /v1/models.
+        let mut accepted_names = seen;
+        accepted_names.insert("jev-latest".to_string());
+        accepted_names.insert("jev".to_string());
+        if caps.vision || caps.audio {
+            accepted_names.insert("herb-latest".to_string());
+            accepted_names.insert("herb-150m".to_string());
+        }
+
         Self {
             model_name,
             entries,
-            accepted_names: seen,
+            accepted_names,
             allow_any_model,
         }
     }
