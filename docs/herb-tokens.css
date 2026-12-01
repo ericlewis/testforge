@@ -1,0 +1,112 @@
+/* ==========================================================================
+   Herb Visual Identity & Design System — "Botanical Precision" Tokens
+   Canonical CSS custom properties shared across:
+     - Herb Playground        (https://herb.ericlewis.ai/)
+     - Herb Drives & Labs     (https://drive.ericlewis.ai/)
+     - TestForge Workbench    (src/testforge/box/ui_template.py)
+     - Live Swarm HQ War Room (View 6)
+   ========================================================================== */
+
+:root,
+[data-herb-theme="light"] {
+  color-scheme: light;
+
+  /* Editorial Paper surfaces */
+  --herb-bg: #f5f4ee;
+  --herb-panel: #fcfbf7;
+  --herb-soft: #ecece3;
+  --herb-sidebar: #efefe7;
+
+  /* Botanical Ink & Hairlines */
+  --herb-ink: #1f2d27;
+  --herb-muted: #5e6d64;
+  --herb-dim: #7f8d84;
+  --herb-line: #dce0d5;
+  --herb-frame: #c8cfc0;
+
+  /* Brand Signature Accents */
+  --herb-forest: #1a5c48;
+  --herb-forest-soft: #e5f1ec;
+  --herb-terracotta: #d4522a;
+  --herb-terracotta-soft: #f9e8e1;
+  --herb-lime: #cbeb86;
+
+  /* Status Semantics */
+  --herb-ok: #1d6b52;
+  --herb-warn: #c47a27;
+  --herb-bad: #b83b32;
+  --herb-sky: #2f5c91;
+
+  /* System One Primitive Palette (Universal) */
+  --herb-noul-fg: #1d6b52;
+  --herb-noul-bg: #e6f4ee;
+  --herb-choice-fg: #2f5c91;
+  --herb-choice-bg: #e8f0fa;
+  --herb-score-fg: #a86318;
+  --herb-score-bg: #fbf0e2;
+  --herb-box-fg: #c44520;
+  --herb-box-bg: #fcece6;
+
+  /* Typography */
+  --herb-font-serif: "Instrument Serif", Georgia, "Times New Roman", serif;
+  --herb-font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --herb-font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Geometry & Motion */
+  --herb-radius-sm: 6px;
+  --herb-radius-md: 10px;
+  --herb-radius-lg: 14px;
+  --herb-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+[data-herb-theme="dark"],
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Instrument Obsidian surfaces */
+  --herb-bg: #0b0f0d;
+  --herb-panel: #121916;
+  --herb-soft: #1a231f;
+  --herb-sidebar: #0e1411;
+
+  /* Luminous Ink & Glass Hairlines */
+  --herb-ink: #eef4f0;
+  --herb-muted: #8ea398;
+  --herb-dim: rgba(196, 218, 204, 0.44);
+  --herb-line: rgba(214, 234, 222, 0.12);
+  --herb-frame: rgba(214, 234, 222, 0.22);
+
+  /* Brand Signature Accents (Dark Register) */
+  --herb-forest: #3cd08c;
+  --herb-forest-soft: #142d22;
+  --herb-terracotta: #f26a41;
+  --herb-terracotta-soft: rgba(242, 106, 65, 0.16);
+  --herb-lime: #cbeb86;
+
+  /* Status Semantics */
+  --herb-ok: #3cd08c;
+  --herb-warn: #ffb020;
+  --herb-bad: #ff5c52;
+  --herb-sky: #5ac8fa;
+
+  /* System One Primitive Palette (Dark Register) */
+  --herb-noul-fg: #4ce0a0;
+  --herb-noul-bg: rgba(76, 224, 160, 0.15);
+  --herb-choice-fg: #6eb4ff;
+  --herb-choice-bg: rgba(110, 180, 255, 0.15);
+  --herb-score-fg: #ffb347;
+  --herb-score-bg: rgba(255, 179, 71, 0.16);
+  --herb-box-fg: #ff7a52;
+  --herb-box-bg: rgba(255, 122, 82, 0.18);
+}
+
+.herb-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .herb-motion {
+    animation: none !important;
+    transition: none !important;
+  }
+}

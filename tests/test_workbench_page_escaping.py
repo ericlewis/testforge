@@ -44,6 +44,8 @@ class TestWorkbenchPage(unittest.TestCase):
             "/api/swarm/inbox",
             "/api/swarm/inbox/ack",
             "/api/swarm/test-alert",
+            "/api/herb/models",
+            "/api/herb/live",
             "/api/lineage/",
             "/api/auto-workflow",
             "/api/compare",
