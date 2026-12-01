@@ -1004,41 +1004,59 @@ impl HerbEngine {
         }
         let flat_q_raw = self.backbone.embed_ids(&flat_q_ids)?.to_dtype(DType::F32)?;
 
-        // Deduplicate image-only BoxImageStaticFeats per unique Arc<MediaContext>
-        let mut static_cache: HashMap<usize, crate::model::box_head::BoxImageStaticFeats> =
-            HashMap::new();
-        let mut preds = Vec::with_capacity(n);
+        // Group box questions by unique Arc<MediaContext> so all questions sharing the same image
+        // execute SpatialBoxHead (`ctx_proj`, `xattn1`, `v_sattn`, `xattn2`, `conv1/2`, mask, edges,
+        // confidence) in ONE batched GPU pass instead of B sequential B=1 passes.
+        let mut group_order: Vec<usize> = Vec::new();
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
         for i in 0..n {
-            let (vis_out, hp, wp, hg, wg, proj_len, m_len) = media_meta[i];
-            let (q_s, q_e) = q_spans[i];
-            let (q_off, q_len) = q_raw_ranges[i];
             let media_ptr = Arc::as_ptr(&medias[i]) as usize;
-            if !static_cache.contains_key(&media_ptr) {
-                let sf = box_head.prepare_image_static_feats(vis_out, hp, wp)?;
-                static_cache.insert(media_ptr, sf);
-            }
-            let sf = &static_cache[&media_ptr];
-            let last_h = &last_h_vec[i];
+            groups
+                .entry(media_ptr)
+                .or_insert_with(|| {
+                    group_order.push(media_ptr);
+                    Vec::new()
+                })
+                .push(i);
+        }
+
+        let mut preds: Vec<Option<BoxPrediction>> = vec![None; n];
+        for media_ptr in group_order {
+            let idxs = &groups[&media_ptr];
+            let first = idxs[0];
+            let (vis_out, hp, wp, hg, wg, proj_len, m_len) = media_meta[first];
+            let sf = box_head.prepare_image_static_feats(vis_out, hp, wp)?;
             let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
             let vis_off = if has_glob { 2 } else { 1 };
-            let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
-            let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
-            let q_raw_toks = flat_q_raw.narrow(0, q_off, q_len)?;
-            let seq_len = m_len + txt_ids_list[i].len();
-            let pred = box_head.forward_single_with_static_feats(
-                sf,
-                &ctx_vis,
+
+            let mut ctx_vis_list = Vec::with_capacity(idxs.len());
+            let mut q_tokens_list = Vec::with_capacity(idxs.len());
+            let mut q_raw_list = Vec::with_capacity(idxs.len());
+            let mut seq_lens = Vec::with_capacity(idxs.len());
+            for &i in idxs {
+                let (q_s, q_e) = q_spans[i];
+                let (q_off, q_len) = q_raw_ranges[i];
+                let last_h = &last_h_vec[i];
+                ctx_vis_list.push(last_h.narrow(0, vis_off, hg * wg)?);
+                q_tokens_list.push(last_h.narrow(0, m_len + q_s, q_e - q_s)?);
+                q_raw_list.push(Some(flat_q_raw.narrow(0, q_off, q_len)?));
+                seq_lens.push(m_len + txt_ids_list[i].len());
+            }
+
+            let group_preds = box_head.forward_batch_with_static_feats(
+                &sf,
+                &ctx_vis_list,
                 hg,
                 wg,
-                &q_toks,
-                Some(&q_raw_toks),
-                None,
-                0,
-                seq_len,
+                &q_tokens_list,
+                &q_raw_list,
+                &seq_lens,
             )?;
-            preds.push(pred);
+            for (&i, pred) in idxs.iter().zip(group_preds.into_iter()) {
+                preds[i] = Some(pred);
+            }
         }
-        Ok(preds)
+        Ok(preds.into_iter().map(|p| p.unwrap()).collect())
     }
 
     /// Run bounding-box grounding reusing an already-encoded single-image `MediaContext`

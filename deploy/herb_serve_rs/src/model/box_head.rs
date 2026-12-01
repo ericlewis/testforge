@@ -60,6 +60,16 @@ impl PyTorchMha {
     }
 
     fn forward(&self, q_in: &Tensor, k_in: &Tensor, v_in: &Tensor) -> Result<Tensor> {
+        self.forward_masked(q_in, k_in, v_in, None)
+    }
+
+    fn forward_masked(
+        &self,
+        q_in: &Tensor,
+        k_in: &Tensor,
+        v_in: &Tensor,
+        mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (b, lq, d) = q_in.dims3()?;
         let lk = k_in.dim(1)?;
         let q = q_in
@@ -80,7 +90,7 @@ impl PyTorchMha {
             .broadcast_add(&self.b_v)?
             .reshape((b, lk, self.num_heads, self.head_dim))?
             .transpose(1, 2)?;
-        let attn = sdpa_dense(&q, &k, &v, None, self.scale)?;
+        let attn = sdpa_dense(&q, &k, &v, mask, self.scale)?;
         let out = attn.transpose(1, 2)?.contiguous()?.reshape((b, lq, d))?;
         Ok(self.out_proj.forward(&out)?)
     }
@@ -937,6 +947,329 @@ impl SpatialBoxHead {
             input_tokens,
         })
     }
+
+    /// Batched `SpatialBoxHead` forward pass for `B` box questions targeting the same image
+    /// (`BoxImageStaticFeats`), executing `ctx_proj`, bilinear upsample, `xattn1`, `v_sattn`,
+    /// `xattn2`, `conv1`/`conv2`, mask head, edge heads, and confidence head in batched GPU calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch_with_static_feats(
+        &self,
+        static_feats: &BoxImageStaticFeats,
+        ctx_vis_list: &[Tensor],
+        hg: usize,
+        wg: usize,
+        q_tokens_list: &[Tensor],
+        q_raw_tokens_list: &[Option<Tensor>],
+        input_tokens_list: &[usize],
+    ) -> Result<Vec<BoxPrediction>> {
+        let b = ctx_vis_list.len();
+        if b == 0 {
+            return Ok(Vec::new());
+        }
+        if b == 1 {
+            let p = self.forward_single_with_static_feats(
+                static_feats,
+                &ctx_vis_list[0],
+                hg,
+                wg,
+                &q_tokens_list[0],
+                q_raw_tokens_list[0].as_ref(),
+                None,
+                0,
+                input_tokens_list[0],
+            )?;
+            return Ok(vec![p]);
+        }
+
+        let hp = static_feats.hp;
+        let wp = static_feats.wp;
+        let n_p = hp * wp;
+        let d = self.hidden_dim;
+        let ys = &static_feats.ys;
+        let xs = &static_feats.xs;
+
+        // 1. Batched contextualized visual upsample: [B, hg*wg, text_dim] -> [B, n_p, D]
+        let mut cv_rows = Vec::with_capacity(b);
+        for cv in ctx_vis_list {
+            cv_rows.push(cv.narrow(0, 0, hg * wg)?.to_dtype(DType::F32)?);
+        }
+        let cv_batch = Tensor::stack(&cv_rows, 0)?; // [B, hg*wg, text_dim]
+        let cv_2d = self
+            .ctx_proj
+            .forward(&cv_batch)?
+            .reshape((b, hg, wg, d))?
+            .permute((0, 3, 1, 2))?
+            .contiguous()?
+            .reshape((b * d, hg, wg))?;
+        let cv_up = interpolate_bilinear_2d_chw(&cv_2d, hp, wp)?
+            .reshape((b, d, hp, wp))?
+            .permute((0, 2, 3, 1))?
+            .contiguous()?
+            .reshape((b, n_p, d))?;
+
+        let f_vis = static_feats.base_vis.unsqueeze(0)?.broadcast_add(&cv_up)?; // [B, n_p, D]
+        let f = f_vis.broadcast_add(&static_feats.coord_emb.unsqueeze(0)?)?; // [B, n_p, D]
+
+        // 2. Project queries, compute per-item q_pool, and right-pad qf to max_lq with k_mask
+        let mut qf_items = Vec::with_capacity(b);
+        let mut q_pool_rows = Vec::with_capacity(b);
+        let mut q_lens = Vec::with_capacity(b);
+        let mut max_lq = 0usize;
+        for i in 0..b {
+            let qt = q_tokens_list[i].to_dtype(DType::F32)?;
+            let mut qf = self.q_proj.forward(&qt)?;
+            if let Some(ref qraw) = q_raw_tokens_list[i] {
+                if qraw.dim(0)? == qt.dim(0)? {
+                    qf = (qf + self.q_raw_proj.forward(&qraw.to_dtype(DType::F32)?)?)?;
+                }
+            }
+            let lq = qf.dim(0)?;
+            max_lq = max_lq.max(lq);
+            q_lens.push(lq);
+            q_pool_rows.push(qf.mean(0)?);
+            qf_items.push(qf);
+        }
+        let q_pool = Tensor::stack(&q_pool_rows, 0)?; // [B, D]
+
+        let all_same_lq = q_lens.iter().all(|&l| l == max_lq);
+        let (qf_batch, k_mask) = if all_same_lq {
+            (Tensor::stack(&qf_items, 0)?, None)
+        } else {
+            let mut padded = Vec::with_capacity(b);
+            let mut mask_vals = vec![0.0_f32; b * max_lq];
+            for (i, qf) in qf_items.into_iter().enumerate() {
+                let lq = q_lens[i];
+                if lq < max_lq {
+                    let pad = Tensor::zeros((max_lq - lq, d), DType::F32, &self.device)?;
+                    padded.push(Tensor::cat(&[&qf, &pad], 0)?);
+                    for j in lq..max_lq {
+                        mask_vals[i * max_lq + j] = -1e9_f32;
+                    }
+                } else {
+                    padded.push(qf);
+                }
+            }
+            let mask_t = Tensor::from_vec(mask_vals, (b, 1, 1, max_lq), &self.device)?;
+            (Tensor::stack(&padded, 0)?, Some(mask_t))
+        };
+
+        // 3. Batched direct vision-text alignment similarity map [B, hp, wp]
+        let va = l2_normalize_last_dim(&self.align_v.forward(&f_vis)?, 1e-12)?; // [B, n_p, D]
+        let qa = l2_normalize_last_dim(&self.align_q.forward(&q_pool)?, 1e-12)?; // [B, D]
+        let align_logits =
+            ((va.matmul(&qa.unsqueeze(2)?)?.squeeze(2)? * 10.0)? + self.align_bias)?
+                .reshape((b, hp, wp))?;
+
+        // 4. Batched Cross-attn 1 -> Visual self-attn -> Cross-attn 2
+        let mut f_seq = f; // [B, n_p, D]
+        let a1 = self.xattn1.forward_masked(
+            &self.xnorm1.forward(&f_seq)?,
+            &qf_batch,
+            &qf_batch,
+            k_mask.as_ref(),
+        )?;
+        f_seq = (f_seq + a1)?;
+        f_seq = (&f_seq + self.xffn1.forward(&f_seq)?)?;
+
+        let vs_in = self.v_snorm.forward(&f_seq)?;
+        let sa = self.v_sattn.forward(&vs_in, &vs_in, &vs_in)?;
+        f_seq = (f_seq + sa)?;
+        f_seq = (&f_seq + self.v_sffn.forward(&f_seq)?)?;
+
+        let a2 = self.xattn2.forward_masked(
+            &self.xnorm2.forward(&f_seq)?,
+            &qf_batch,
+            &qf_batch,
+            k_mask.as_ref(),
+        )?;
+        f_seq = (f_seq + a2)?;
+        f_seq = (&f_seq + self.xffn2.forward(&f_seq)?)?;
+
+        // 5. Batched FiLM conditioning + 2D spatial conv refinement [B, D, hp, wp]
+        let film = self.q_film.forward(&q_pool)?; // [B, 2D]
+        let gamma = film.narrow(1, 0, d)?.unsqueeze(1)?; // [B, 1, D]
+        let beta = film.narrow(1, d, d)?.unsqueeze(1)?; // [B, 1, D]
+        let scale_f = ((gamma.tanh()? * 0.2)? + 1.0)?;
+        f_seq = f_seq
+            .broadcast_mul(&scale_f)?
+            .broadcast_add(&(beta * 0.2)?)?;
+
+        let f_2d = f_seq
+            .reshape((b, hp, wp, d))?
+            .permute((0, 3, 1, 2))?
+            .contiguous()?; // [B, D, hp, wp]
+        let f_2d = self.conv2.forward(&self.conv1.forward(&f_2d)?)?; // [B, D, hp, wp]
+
+        // 6. Batched dense 2D foreground mask prediction [B, hp, wp]
+        let mask_in = Tensor::cat(&[&f_2d, &align_logits.unsqueeze(1)?], 1)?; // [B, D+1, hp, wp]
+        let m_h = mask_in
+            .conv2d(&self.mask_c0_w, 1, 1, 1, 1)?
+            .broadcast_add(&self.mask_c0_b)?;
+        let m_h = self.mask_gn.forward(&m_h)?.gelu_erf()?;
+        let mask_logits = m_h
+            .conv2d(&self.mask_c3_w, 0, 1, 1, 1)?
+            .broadcast_add(&self.mask_c3_b)?
+            .squeeze(1)?; // [B, hp, wp]
+        let mask_prob = ops::sigmoid(&mask_logits)?; // [B, hp, wp]
+        let f_masked = f_2d.broadcast_mul(&mask_prob.unsqueeze(1)?)?; // [B, D, hp, wp]
+
+        // 7. Batched mask-gated marginal 1D edge pooling
+        let y_feat = Tensor::cat(
+            &[
+                f_2d.mean(3)?,
+                f_2d.max(3)?,
+                f_masked.mean(3)?,
+                mask_prob.mean(2)?.unsqueeze(1)?,
+                mask_prob.max(2)?.unsqueeze(1)?,
+            ],
+            1,
+        )?
+        .transpose(1, 2)?
+        .contiguous()?; // [B, hp, 3D+2]
+
+        let x_feat = Tensor::cat(
+            &[
+                f_2d.mean(2)?,
+                f_2d.max(2)?,
+                f_masked.mean(2)?,
+                mask_prob.mean(1)?.unsqueeze(1)?,
+                mask_prob.max(1)?.unsqueeze(1)?,
+            ],
+            1,
+        )?
+        .transpose(1, 2)?
+        .contiguous()?; // [B, wp, 3D+2]
+
+        let y_out_all: Vec<Vec<Vec<f32>>> = self.y_head.forward(&y_feat)?.to_vec3()?; // [B][hp][4]
+        let x_out_all: Vec<Vec<Vec<f32>>> = self.x_head.forward(&x_feat)?.to_vec3()?; // [B][wp][4]
+        let mask_all: Vec<Vec<Vec<f32>>> = mask_prob.to_vec3()?; // [B][hp][wp]
+
+        let softmax_1d = |vals: &[f32]| -> Vec<f64> {
+            let mx = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let exps: Vec<f64> = vals.iter().map(|&v| ((v as f64) - mx).exp()).collect();
+            let s: f64 = exps.iter().sum();
+            exps.into_iter().map(|e| e / s).collect()
+        };
+        let sigmoid64 = |z: f64| 1.0 / (1.0 + (-z).exp());
+        let sharp = |p: &[f64]| -> (f32, f32) {
+            let denom = (p.len() as f64).ln().max(1e-6);
+            let ent: f64 = -p.iter().map(|&v| v * v.max(1e-8).ln()).sum::<f64>() / denom;
+            let mx = p.iter().copied().fold(0.0_f64, f64::max);
+            (mx as f32, (1.0 - ent) as f32)
+        };
+
+        let dy = 0.5 / (hp as f64);
+        let dx = 0.5 / (wp as f64);
+        let mut boxes = Vec::with_capacity(b);
+        let mut box_w_flat = Vec::with_capacity(b * n_p);
+        let mut stats_flat = Vec::with_capacity(b * 10);
+
+        for bi in 0..b {
+            let y_out = &y_out_all[bi];
+            let x_out = &x_out_all[bi];
+            let y_top_l: Vec<f32> = y_out.iter().map(|r| r[0]).collect();
+            let y_bot_l: Vec<f32> = y_out.iter().map(|r| r[1]).collect();
+            let x_left_l: Vec<f32> = x_out.iter().map(|r| r[0]).collect();
+            let x_right_l: Vec<f32> = x_out.iter().map(|r| r[1]).collect();
+
+            let p_top = softmax_1d(&y_top_l);
+            let p_bot = softmax_1d(&y_bot_l);
+            let p_left = softmax_1d(&x_left_l);
+            let p_right = softmax_1d(&x_right_l);
+
+            let top_raw: f64 = (0..hp)
+                .map(|i| p_top[i] * ((ys[i] as f64) + dy * (y_out[i][2] as f64).tanh()))
+                .sum();
+            let bot_raw: f64 = (0..hp)
+                .map(|i| p_bot[i] * ((ys[i] as f64) + dy * (y_out[i][3] as f64).tanh()))
+                .sum();
+            let left_raw: f64 = (0..wp)
+                .map(|j| p_left[j] * ((xs[j] as f64) + dx * (x_out[j][2] as f64).tanh()))
+                .sum();
+            let right_raw: f64 = (0..wp)
+                .map(|j| p_right[j] * ((xs[j] as f64) + dx * (x_out[j][3] as f64).tanh()))
+                .sum();
+
+            let top = top_raw.min(bot_raw).clamp(0.0, 0.995);
+            let bottom = top_raw.max(bot_raw).clamp(0.005, 1.0);
+            let left = left_raw.min(right_raw).clamp(0.0, 0.995);
+            let right = left_raw.max(right_raw).clamp(0.005, 1.0);
+            boxes.push((top, left, bottom, right));
+
+            let in_y: Vec<f64> = ys
+                .iter()
+                .map(|&y| {
+                    sigmoid64(((y as f64) - top) * (hp as f64 * 2.0))
+                        * sigmoid64((bottom - (y as f64)) * (hp as f64 * 2.0))
+                })
+                .collect();
+            let in_x: Vec<f64> = xs
+                .iter()
+                .map(|&x| {
+                    sigmoid64(((x as f64) - left) * (wp as f64 * 2.0))
+                        * sigmoid64((right - (x as f64)) * (wp as f64 * 2.0))
+                })
+                .collect();
+
+            let mut bw_sum = 0.0_f64;
+            let start_off = box_w_flat.len();
+            for &iy in &in_y {
+                for &ix in &in_x {
+                    let v = iy * ix;
+                    box_w_flat.push(v as f32);
+                    bw_sum += v;
+                }
+            }
+            let inv_bw = (1.0 / bw_sum.max(1e-6)) as f32;
+            for w in &mut box_w_flat[start_off..] {
+                *w *= inv_bw;
+            }
+
+            let mut m_max = 0.0_f32;
+            let mut m_in = 0.0_f32;
+            for r in 0..hp {
+                for c in 0..wp {
+                    let mv = mask_all[bi][r][c];
+                    if mv > m_max {
+                        m_max = mv;
+                    }
+                    m_in += mv * box_w_flat[start_off + r * wp + c];
+                }
+            }
+            let (s_t, e_t) = sharp(&p_top);
+            let (s_b, e_b) = sharp(&p_bot);
+            let (s_l, e_l) = sharp(&p_left);
+            let (s_r, e_r) = sharp(&p_right);
+            stats_flat.extend_from_slice(&[s_t, e_t, s_b, e_b, s_l, e_l, s_r, e_r, m_max, m_in]);
+        }
+
+        // 8. Batched confidence MLP [B, 2D+10] -> [B]
+        let box_w_t = Tensor::from_vec(box_w_flat, (b, 1, hp, wp), &self.device)?;
+        let region_feat = f_2d.broadcast_mul(&box_w_t)?.sum((2, 3))?; // [B, D]
+        let stats_t = Tensor::from_vec(stats_flat, (b, 10), &self.device)?;
+        let conf_in = Tensor::cat(&[&region_feat, &q_pool, &stats_t], 1)?; // [B, 2D+10]
+        let conf_logits: Vec<f32> = self
+            .conf_fc2
+            .forward(&self.conf_fc1.forward(&self.conf_ln.forward(&conf_in)?)?.gelu_erf()?)?
+            .squeeze(1)?
+            .to_vec1()?;
+
+        let round4 = |v: f64| (v * 10000.0).round() / 10000.0;
+        let mut out = Vec::with_capacity(b);
+        for bi in 0..b {
+            let (top, left, bottom, right) = boxes[bi];
+            let conf = sigmoid64(conf_logits[bi] as f64);
+            out.push(BoxPrediction {
+                top: round4(top),
+                left: round4(left),
+                bottom: round4(bottom),
+                right: round4(right),
+                confidence: round4(conf),
+                input_tokens: input_tokens_list[bi],
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1289,6 +1622,26 @@ mod tests {
         assert!((p1_sf.confidence - p1_direct.confidence).abs() < 1e-6);
         assert!((p2_sf.left - p2_direct.left).abs() < 1e-6);
         assert!((p2_sf.confidence - p2_direct.confidence).abs() < 1e-6);
+
+        // Verify batched forward_batch_with_static_feats with unequal query lengths (Lq=2 vs Lq=3)
+        // matches individual forward_single calls within 1e-5.
+        let batch_preds = head.forward_batch_with_static_feats(
+            &sf,
+            &[ctx_vis.clone(), ctx_vis],
+            2,
+            2,
+            &[q1.clone(), q2.clone()],
+            &[Some(q1), Some(q2)],
+            &[10, 11],
+        )?;
+        assert_eq!(batch_preds.len(), 2);
+        for (bp, sp) in batch_preds.iter().zip([p1_direct, p2_direct].iter()) {
+            assert!((bp.top - sp.top).abs() < 1e-5, "top: {} vs {}", bp.top, sp.top);
+            assert!((bp.left - sp.left).abs() < 1e-5, "left: {} vs {}", bp.left, sp.left);
+            assert!((bp.bottom - sp.bottom).abs() < 1e-5, "bot: {} vs {}", bp.bottom, sp.bottom);
+            assert!((bp.right - sp.right).abs() < 1e-5, "right: {} vs {}", bp.right, sp.right);
+            assert!((bp.confidence - sp.confidence).abs() < 1e-5, "conf: {} vs {}", bp.confidence, sp.confidence);
+        }
         Ok(())
     }
 }
