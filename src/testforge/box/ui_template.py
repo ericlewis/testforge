@@ -1,19 +1,21 @@
-"""Purely Observational, Monumental, Symbolic Single-Screen Instrument for Tern / TestForge."""
+"""5-View Herb / TestForge Decision Lab & Live Fleet Chronograph Instrument."""
 
 WORKBENCH_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>TestForge — TypeSafe-in-a-Box Decision Lab</title>
+<title>Herb / TestForge — TypeSafe-in-a-Box Decision Lab</title>
 <style>
   :root {
     --bg: #000000;
-    --surface: rgba(28, 28, 30, 0.72);
-    --well: #141416;
+    --surface: rgba(28, 28, 30, 0.78);
+    --surface-solid: #161618;
+    --well: #101012;
+    --border: rgba(255, 255, 255, 0.09);
     --fg: #ffffff;
-    --muted: rgba(235, 235, 245, 0.64);
-    --dim: rgba(235, 235, 245, 0.38);
+    --muted: rgba(235, 235, 245, 0.66);
+    --dim: rgba(235, 235, 245, 0.40);
     --cyan: #0A84FF;
     --sky: #5AC8FA;
     --violet: #BF5AF2;
@@ -27,46 +29,68 @@ WORKBENCH_HTML = r"""<!doctype html>
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0;
-    width: 100%; height: 100%;
-    overflow: hidden;
+    width: 100%; min-height: 100%;
     background:
-      radial-gradient(620px 620px at 50% 40%, rgba(255, 255, 255, 0.032), transparent 70%),
+      radial-gradient(620px 620px at 50% 35%, rgba(255, 255, 255, 0.032), transparent 70%),
       var(--bg);
     color: var(--fg);
     font-family: var(--sans);
-    user-select: none;
     -webkit-font-smoothing: antialiased;
   }
   .mono { font-family: var(--rounded); font-variant-numeric: tabular-nums; }
+  .code { font-family: var(--mono); }
 
-  /* ---- Cupertino Minimal Corner Marks ---- */
-  .corner-tl, .corner-tr {
-    position: fixed; top: 14px; z-index: 20;
-    display: flex; align-items: center; gap: 8px;
-    font-size: 12.5px; color: var(--muted);
+  /* ---- Top Navigation Bar ---- */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 10px 20px;
+    background: rgba(12, 12, 14, 0.86);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--border);
   }
-  .corner-tl { left: 20px; }
-  .corner-tr {
-    right: 20px;
+  .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .logo {
+    width: 24px; height: 24px; border-radius: 6px;
+    background: linear-gradient(145deg, #0A84FF, #5E5CE6);
+    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.35);
+    display: grid; place-items: center;
+    font-weight: 700; font-size: 12px; color: #ffffff;
+    font-family: var(--rounded);
+  }
+  .brand { font-weight: 600; letter-spacing: -0.02em; color: rgba(255, 255, 255, 0.92); font-size: 14px; }
+
+  .tabs {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+  }
+  .tab-btn {
+    border: 0; background: transparent; color: var(--muted);
+    font: 500 12px var(--sans); padding: 5px 11px; border-radius: 999px;
+    cursor: pointer; transition: background 0.15s, color 0.15s;
+  }
+  .tab-btn:hover { color: #ffffff; }
+  .tab-btn.active { background: rgba(10, 132, 255, 0.24); color: #ffffff; border: 1px solid rgba(90, 200, 250, 0.35); }
+
+  .ext-link {
+    font-size: 11.5px; color: var(--muted); text-decoration: none;
+    padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border);
+  }
+  .ext-link:hover { color: #ffffff; border-color: rgba(255,255,255,0.28); }
+
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 7px;
     background: var(--surface);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--border);
     border-radius: 999px;
     padding: 5px 11px;
     font-size: 11.5px;
     color: var(--muted);
   }
 
-  .logo {
-    width: 22px; height: 22px; border-radius: 6px;
-    background: linear-gradient(145deg, #0A84FF, #5E5CE6);
-    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.35);
-    display: grid; place-items: center;
-    font-weight: 700; font-size: 11px; color: #ffffff;
-    font-family: var(--rounded);
-  }
-  .brand { font-weight: 600; letter-spacing: -0.02em; color: rgba(255, 255, 255, 0.88); font-size: 13.5px; }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); display: inline-block; flex-shrink: 0; }
   .dot.alert { background: var(--bad); animation: pulse-bad 1.4s infinite; }
   .dot.eval { background: var(--sky); }
@@ -81,149 +105,300 @@ WORKBENCH_HTML = r"""<!doctype html>
     100% { box-shadow: 0 0 0 0 rgba(255, 69, 58, 0); }
   }
 
-  /* ---- Centered Void Stage ---- */
+  /* ---- Toast / Error Banner ---- */
+  .toast {
+    position: fixed; bottom: 16px; right: 20px; z-index: 40;
+    max-width: 440px; padding: 10px 14px; border-radius: 12px;
+    background: rgba(28, 28, 30, 0.94); border: 1px solid var(--border);
+    font-size: 12.5px; color: #ffffff; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  }
+  .toast.error { border-color: rgba(255, 69, 58, 0.6); color: #ffb3ae; }
+  .toast.ok { border-color: rgba(48, 209, 88, 0.5); color: #b7f5c6; }
+
+  /* ---- View Containers ---- */
+  .view { display: none; }
+  .view.active { display: block; }
+
+  /* ---- View 5: Centered Fleet Dial Stage ---- */
   .stage {
-    width: 100%; height: 100vh;
+    width: 100%; min-height: calc(100vh - 58px);
     display: flex; flex-direction: column;
     align-items: center; justify-content: center;
     gap: 10px;
-    padding: 36px 20px 14px;
+    padding: 18px 20px 24px;
   }
-
-  /* ---- Monumental Chronograph Dial ---- */
-  .dial-wrap {
-    width: min(440px, 82vw, 50vh);
-    aspect-ratio: 488 / 412;
-  }
-
-  /* ---- Integrated Bicompax Chronograph Complications ---- */
+  .dial-wrap { width: min(440px, 82vw, 50vh); aspect-ratio: 488 / 412; }
   .subdial-val { fill: #ffffff; font-size: 14.5px; font-weight: 600; font-family: var(--rounded); font-variant-numeric: tabular-nums; }
   .subdial-val.alert { fill: var(--bad); }
   .subdial-lbl { fill: rgba(235, 235, 245, 0.48); font-size: 7.5px; font-weight: 600; font-family: var(--sans); letter-spacing: 0.07em; }
   .seg-idle { animation: pulse-bar 1.5s infinite; }
   @keyframes pulse-bar { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-
-  /* ---- Live Telemetry & Suite Strips ---- */
-  .cluster-strip {
-    display: flex; flex-wrap: wrap; justify-content: center; gap: 7px;
-    max-width: 980px; width: 100%;
-  }
+  .cluster-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px; max-width: 980px; width: 100%; }
   .cluster-pill {
     display: flex; align-items: center; gap: 7px;
-    padding: 5px 10px;
-    border-radius: 11px;
+    padding: 5px 10px; border-radius: 11px;
     background: rgba(28, 28, 30, 0.56);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    font-size: 11.2px;
-    color: var(--muted);
+    border: 1px solid var(--border);
+    font-size: 11.2px; color: var(--muted);
   }
   .cluster-pill strong { color: #ffffff; font-weight: 600; }
   .cluster-pill .cp-phase { color: var(--sky); font-weight: 600; }
   .suite-pill { background: rgba(20, 20, 24, 0.72); border-color: rgba(255, 255, 255, 0.10); }
   .suite-pill .sp-det { color: rgba(235, 235, 245, 0.46); font-size: 10.5px; }
-
-  /* ---- Minimalist Observational Update Blurb ---- */
   .update-blurb {
-    max-width: 680px;
-    padding: 11px 18px;
-    border-radius: 16px;
-    background: rgba(28, 28, 30, 0.66);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    text-align: center;
-    font-size: 12.5px;
-    line-height: 1.48;
-    letter-spacing: -0.01em;
-    color: var(--muted);
+    max-width: 680px; padding: 11px 18px; border-radius: 16px;
+    background: rgba(28, 28, 30, 0.66); border: 1px solid var(--border);
+    text-align: center; font-size: 12.5px; line-height: 1.48; color: var(--muted);
   }
   .update-blurb strong { color: #ffffff; font-weight: 600; }
   .blurb-alert { color: #FF453A; font-weight: 600; }
+
+  /* ---- Interactive Views 1–4 Grid & Panels ---- */
+  .panel-wrap { max-width: 1240px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 900px) { .grid-2, .grid-4 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface-solid); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card h2 { margin: 0; font-size: 14px; font-weight: 600; color: #ffffff; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card p.sub { margin: 0; font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 24px; font-weight: 600; font-family: var(--rounded); color: #ffffff; }
+  .kpi-lbl { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; }
+
+  .row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn {
+    border: 1px solid var(--border); background: rgba(255, 255, 255, 0.06);
+    color: #ffffff; font: 500 12px var(--sans); padding: 6px 12px; border-radius: 8px;
+    cursor: pointer;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .btn.primary { background: var(--cyan); border-color: var(--cyan); color: #ffffff; }
+  .btn.warn { border-color: rgba(255, 159, 10, 0.5); color: #ffd180; }
+  .btn.danger { border-color: rgba(255, 69, 58, 0.5); color: #ff9c96; }
+
+  label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  input[type="text"], select, textarea {
+    width: 100%; background: var(--well); color: #ffffff;
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;
+    font: 12px var(--mono);
+  }
+  textarea { min-height: 96px; resize: vertical; }
+
+  table.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.tbl th, table.tbl td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.tbl th { color: var(--dim); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+    background: rgba(255,255,255,0.08); color: var(--muted);
+  }
+  .badge.ok { background: rgba(48, 209, 88, 0.16); color: #7ef09b; }
+  .badge.warn { background: rgba(255, 159, 10, 0.18); color: #ffd180; }
+  .badge.bad { background: rgba(255, 69, 58, 0.18); color: #ff9c96; }
+  pre.out {
+    margin: 0; padding: 10px; border-radius: 10px; background: var(--well);
+    border: 1px solid var(--border); font: 11px/1.5 var(--mono);
+    color: rgba(235, 235, 245, 0.86); max-height: 320px; overflow: auto; white-space: pre-wrap;
+  }
 </style>
 </head>
 <body>
-  <div class="corner-tl">
-    <div class="logo">H</div>
-    <span class="brand">Herb</span>
-  </div>
-
-  <div class="corner-tr">
-    <span id="hdr-dot" class="dot"></span>
-    <span class="loop-mark">Fleet</span>
-    <span id="hdr-gpu-ratio" class="mono">--/--</span>
-    <span id="hdr-clock" class="mono"></span>
-  </div>
-
-  <main class="stage">
-    <!-- CENTERPIECE: MULTI-RING CHRONOGRAPH DIAL -->
-    <div class="dial-wrap">
-      <svg id="flywheel-svg" viewBox="-24 14 488 412" style="width:100%;height:100%;display:block;overflow:visible;">
-        <defs>
-          <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="1.8" result="b"/>
-            <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-          </filter>
-          <linearGradient id="gradBlue" gradientUnits="userSpaceOnUse" x1="34" y1="34" x2="406" y2="406">
-            <stop offset="0%" stop-color="#0A84FF"/>
-            <stop offset="100%" stop-color="#5AC8FA"/>
-          </linearGradient>
-          <linearGradient id="gradGreen" gradientUnits="userSpaceOnUse" x1="220" y1="54" x2="220" y2="386">
-            <stop offset="0%" stop-color="#30D158"/>
-            <stop offset="100%" stop-color="#8CE964"/>
-          </linearGradient>
-          <linearGradient id="gradPurple" gradientUnits="userSpaceOnUse" x1="220" y1="72" x2="368" y2="368">
-            <stop offset="0%" stop-color="#BF5AF2"/>
-            <stop offset="100%" stop-color="#5E5CE6"/>
-          </linearGradient>
-        </defs>
-
-        <!-- Ring 1: Outer 270° Benchmark Arc (r = 186, 20.0 -> 48.0, 135° -> 405°) -->
-        <path id="gauge-track" fill="none" stroke="rgba(10, 132, 255, 0.16)" stroke-width="10" stroke-linecap="round" />
-        <path id="gauge-arc" fill="none" stroke="url(#gradBlue)" stroke-width="10" stroke-linecap="round" filter="url(#softGlow)" />
-        <circle id="gauge-cap" cx="220" cy="220" r="4.5" fill="#ffffff" />
-
-        <!-- Golden Target Notch @ 42.75 -->
-        <line id="amber-tick" stroke="#FF9F0A" stroke-width="2.5" stroke-linecap="round" />
-        <text id="amber-lbl" fill="#FF9F0A" font-size="11.5" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif">42.75</text>
-
-        <!-- Ring 2: 60-Tick Chronograph Watch Bezel & Live Primary RTX Cluster Sweep (r = 166) -->
-        <circle cx="220" cy="220" r="166" fill="none" stroke="rgba(48, 209, 88, 0.14)" stroke-width="6.5" />
-        <g id="chrono-ticks"></g>
-        <path id="rtx-ring-arc" fill="none" stroke="url(#gradGreen)" stroke-width="6.5" stroke-linecap="round" />
-        <circle id="rtx-ring-tip" cx="220" cy="54" r="3.2" fill="#ffffff" />
-
-        <!-- Ring 3: Live Spark Karpo-31B v21_v10_s2 Data Ring (r = 148) -->
-        <circle cx="220" cy="220" r="148" fill="none" stroke="rgba(191, 90, 242, 0.14)" stroke-width="4.5" />
-        <path id="spark-ring-arc" fill="none" stroke="url(#gradPurple)" stroke-width="4.5" stroke-linecap="round" />
-        <circle id="spark-ring-tip" cx="220" cy="72" r="2.4" fill="#ffffff" />
-
-        <!-- Inner Dial Plate & Typography -->
-        <circle cx="220" cy="220" r="138" fill="rgba(255,255,255,0.014)" stroke="rgba(255,255,255,0.055)" stroke-width="0.9" />
-        <text x="220" y="114" text-anchor="middle" fill="rgba(235,235,245,0.30)" font-size="8.5" font-weight="600" letter-spacing="1.8">HERB-150M</text>
-
-        <!-- Upper-Center Readout & 6:00 Chronograph Timer -->
-        <text id="hero-score" x="220" y="166" text-anchor="middle" fill="#ffffff" font-size="52" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif" letter-spacing="-1.5">--.--</text>
-        <text id="hero-sub" x="220" y="188" text-anchor="middle" fill="rgba(235,235,245,0.52)" font-size="11.5" font-weight="500" font-family="-apple-system, 'SF Pro Text', sans-serif">Official DI 0.3</text>
-        <text id="pulse-phase" x="220" y="210" text-anchor="middle" fill="#5AC8FA" font-size="10" font-weight="600" font-family="-apple-system, 'SF Pro Text', sans-serif" letter-spacing="0.9">CONNECTING</text>
-        <text id="pulse-eta" x="220" y="335" text-anchor="middle" fill="#30D158" font-size="18.5" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif">--:--</text>
-
-        <!-- Integrated Bicompax Complications (8:00 32x RTX & 4:00 8x Spark) -->
-        <g id="sub-rtx"></g>
-        <g id="sub-spark"></g>
-      </svg>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo">H</div>
+      <span class="brand">Herb Workbench</span>
+      <nav class="tabs" role="tablist" aria-label="Workbench views">
+        <button type="button" class="tab-btn active" data-view="fleet" role="tab" aria-selected="true">Fleet Dial</button>
+        <button type="button" class="tab-btn" data-view="hq" role="tab" aria-selected="false">Company HQ</button>
+        <button type="button" class="tab-btn" data-view="lab" role="tab" aria-selected="false">Auto-Onboard &amp; Lab</button>
+        <button type="button" class="tab-btn" data-view="cases" role="tab" aria-selected="false">Case Factory</button>
+        <button type="button" class="tab-btn" data-view="releases" role="tab" aria-selected="false">Releases &amp; Shadow</button>
+      </nav>
     </div>
+    <div class="topbar-right">
+      <a class="ext-link" href="https://herb.ericlewis.ai/" target="_blank" rel="noopener noreferrer">Herb Playground ↗</a>
+      <a class="ext-link" href="https://drive.ericlewis.ai/" target="_blank" rel="noopener noreferrer">Herb Drives ↗</a>
+      <div class="status-pill">
+        <span id="hdr-dot" class="dot"></span>
+        <span class="loop-mark">Fleet</span>
+        <span id="hdr-gpu-ratio" class="mono">--/--</span>
+        <span id="hdr-clock" class="mono"></span>
+      </div>
+    </div>
+  </header>
 
-    <!-- CLOUD + SPARK LIVE STRIP -->
-    <div id="cluster-strip" class="cluster-strip"></div>
+  <!-- VIEW 5: FLEET DIAL & DI 0.3 CHRONOGRAPH -->
+  <section id="view-fleet" class="view active">
+    <main class="stage">
+      <div class="dial-wrap">
+        <svg id="flywheel-svg" viewBox="-24 14 488 412" style="width:100%;height:100%;display:block;overflow:visible;">
+          <defs>
+            <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="1.8" result="b"/>
+              <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+            </filter>
+            <linearGradient id="gradBlue" gradientUnits="userSpaceOnUse" x1="34" y1="34" x2="406" y2="406">
+              <stop offset="0%" stop-color="#0A84FF"/>
+              <stop offset="100%" stop-color="#5AC8FA"/>
+            </linearGradient>
+            <linearGradient id="gradGreen" gradientUnits="userSpaceOnUse" x1="220" y1="54" x2="220" y2="386">
+              <stop offset="0%" stop-color="#30D158"/>
+              <stop offset="100%" stop-color="#8CE964"/>
+            </linearGradient>
+            <linearGradient id="gradPurple" gradientUnits="userSpaceOnUse" x1="220" y1="72" x2="368" y2="368">
+              <stop offset="0%" stop-color="#BF5AF2"/>
+              <stop offset="100%" stop-color="#5E5CE6"/>
+            </linearGradient>
+          </defs>
+          <path id="gauge-track" fill="none" stroke="rgba(10, 132, 255, 0.16)" stroke-width="10" stroke-linecap="round" />
+          <path id="gauge-arc" fill="none" stroke="url(#gradBlue)" stroke-width="10" stroke-linecap="round" filter="url(#softGlow)" />
+          <circle id="gauge-cap" cx="220" cy="220" r="4.5" fill="#ffffff" />
+          <line id="amber-tick" stroke="#FF9F0A" stroke-width="2.5" stroke-linecap="round" />
+          <text id="amber-lbl" fill="#FF9F0A" font-size="11.5" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif">42.75</text>
+          <circle cx="220" cy="220" r="166" fill="none" stroke="rgba(48, 209, 88, 0.14)" stroke-width="6.5" />
+          <g id="chrono-ticks"></g>
+          <path id="rtx-ring-arc" fill="none" stroke="url(#gradGreen)" stroke-width="6.5" stroke-linecap="round" />
+          <circle id="rtx-ring-tip" cx="220" cy="54" r="3.2" fill="#ffffff" />
+          <circle cx="220" cy="220" r="148" fill="none" stroke="rgba(191, 90, 242, 0.14)" stroke-width="4.5" />
+          <path id="spark-ring-arc" fill="none" stroke="url(#gradPurple)" stroke-width="4.5" stroke-linecap="round" />
+          <circle id="spark-ring-tip" cx="220" cy="72" r="2.4" fill="#ffffff" />
+          <circle cx="220" cy="220" r="138" fill="rgba(255,255,255,0.014)" stroke="rgba(255,255,255,0.055)" stroke-width="0.9" />
+          <text id="dial-model-lbl" x="220" y="114" text-anchor="middle" fill="rgba(235,235,245,0.30)" font-size="8.5" font-weight="600" letter-spacing="1.8">HERB-150M</text>
+          <text id="hero-score" x="220" y="166" text-anchor="middle" fill="#ffffff" font-size="52" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif" letter-spacing="-1.5">--.--</text>
+          <text id="hero-sub" x="220" y="188" text-anchor="middle" fill="rgba(235,235,245,0.52)" font-size="11.5" font-weight="500" font-family="-apple-system, 'SF Pro Text', sans-serif">Official DI 0.3</text>
+          <text id="pulse-phase" x="220" y="210" text-anchor="middle" fill="#5AC8FA" font-size="10" font-weight="600" font-family="-apple-system, 'SF Pro Text', sans-serif" letter-spacing="0.9">CONNECTING</text>
+          <text id="pulse-eta" x="220" y="335" text-anchor="middle" fill="#30D158" font-size="18.5" font-weight="600" font-family="ui-rounded, 'SF Pro Rounded', -apple-system, sans-serif">--:--</text>
+          <g id="sub-rtx"></g>
+          <g id="sub-spark"></g>
+        </svg>
+      </div>
+      <div id="cluster-strip" class="cluster-strip"></div>
+      <div id="suite-strip" class="cluster-strip"></div>
+      <div id="update-blurb" class="update-blurb"></div>
+    </main>
+  </section>
 
-    <!-- HERB SUITE & EXPERIMENT STRIP -->
-    <div id="suite-strip" class="cluster-strip"></div>
+  <!-- VIEW 1: COMPANY HQ & AUTOPILOT -->
+  <section id="view-hq" class="view">
+    <div class="panel-wrap">
+      <div class="grid-4" id="hq-kpis"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h2>Autopilot Control <span id="hq-mode-badge" class="badge">--</span></h2>
+          <p class="sub">Control the autonomous 6-stage loop, trigger a single step or full sealed turn, or sync the Spark worker queue.</p>
+          <div class="row-actions">
+            <select id="hq-mode-sel" aria-label="Autopilot mode" style="width:auto">
+              <option value="manual">manual</option>
+              <option value="supervised">supervised</option>
+              <option value="autonomous">autonomous</option>
+            </select>
+            <button type="button" class="btn" id="btn-hq-mode">Set Mode</button>
+            <button type="button" class="btn primary" id="btn-hq-step">Advance Step</button>
+            <button type="button" class="btn primary" id="btn-hq-turn">Run Full Turn</button>
+            <button type="button" class="btn" id="btn-hq-sync">Sync Worker Queue</button>
+            <button type="button" class="btn warn" id="btn-hq-reset">Reset Baseline</button>
+          </div>
+          <pre id="hq-out" class="out">Load Company HQ to inspect autopilot state and recent events.</pre>
+        </div>
+        <div class="card">
+          <h2>Merged Hypothesis Ledger <span id="hq-ledger-count" class="badge">0</span></h2>
+          <div id="hq-ledger-table"></div>
+        </div>
+      </div>
+    </div>
+  </section>
 
-    <!-- OBSERVATIONAL UPDATE BLURB -->
-    <div id="update-blurb" class="update-blurb"></div>
-  </main>
+  <!-- VIEW 2: AUTO-ONBOARD & 7-PROBE INTERVENTION LAB -->
+  <section id="view-lab" class="view">
+    <div class="panel-wrap">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Auto-Onboard Raw Text → Workflow</h2>
+          <p class="sub">Paste raw ticket/policy text to synthesize a typed workflow package, compare releases, and run the 7-probe diagnosis.</p>
+          <label class="field">Title (optional)<input id="lab-onboard-title" type="text" placeholder="e.g. Refund Escalation Triage" /></label>
+          <label class="field">Raw domain text<textarea id="lab-onboard-text" placeholder="Ticket RMA-88412: Original scanner SN-X10 failed bench verification; loaner SN-LN-22 passed..."></textarea></label>
+          <div class="row-actions">
+            <button type="button" class="btn primary" id="btn-lab-onboard">Build &amp; Register Workflow</button>
+          </div>
+          <pre id="lab-onboard-out" class="out">Awaiting raw text input.</pre>
+        </div>
+        <div class="card">
+          <h2>Compare Releases &amp; 7-Probe Intervention Bench</h2>
+          <div class="grid-2">
+            <label class="field">Workflow<select id="lab-wf-sel"></select></label>
+            <label class="field">Example<select id="lab-ex-sel"></select></label>
+            <label class="field">Release A<select id="lab-rel-a"></select></label>
+            <label class="field">Release B<select id="lab-rel-b"></select></label>
+          </div>
+          <label class="field">State JSON<textarea id="lab-state-json"></textarea></label>
+          <div class="row-actions">
+            <button type="button" class="btn primary" id="btn-lab-compare">Compare A vs B</button>
+            <button type="button" class="btn" id="btn-lab-diagnose">Auto-Diagnose (Release B)</button>
+            <select id="lab-probe-sel" aria-label="Intervention probe" style="width:auto">
+              <option value="menu_rotation">menu_rotation</option>
+              <option value="one_fact_edit">one_fact_edit</option>
+              <option value="evidence_removal">evidence_removal</option>
+              <option value="wording_swap">wording_swap</option>
+              <option value="entity_grouping">entity_grouping</option>
+              <option value="cross_request_independence">cross_request_independence</option>
+              <option value="geometric_rotation_pooling">geometric_rotation_pooling</option>
+            </select>
+            <button type="button" class="btn" id="btn-lab-probe">Run Probe</button>
+          </div>
+          <pre id="lab-out" class="out">Select a workflow and run a comparison, diagnosis, or intervention probe.</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 3: CASE FACTORY & LINEAGE -->
+  <section id="view-cases" class="view">
+    <div class="panel-wrap">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Incidents &amp; Triage <span id="cases-count" class="badge">0</span></h2>
+          <div id="cases-table"></div>
+        </div>
+        <div class="card">
+          <h2>Lineage &amp; Flag New Incident</h2>
+          <p class="sub">Click any incident to inspect full Incident → Case Family → Experiment → Release lineage, or flag a new incident.</p>
+          <div class="grid-2">
+            <label class="field">Workflow<select id="flag-wf-sel"></select></label>
+            <label class="field">Release<select id="flag-rel-sel"></select></label>
+            <label class="field">Question ID<input id="flag-qid" type="text" placeholder="customer_unit_verified" /></label>
+            <label class="field">Expected Option<input id="flag-expected" type="text" placeholder="yes" /></label>
+          </div>
+          <label class="field">State JSON<textarea id="flag-state-json"></textarea></label>
+          <div class="row-actions">
+            <button type="button" class="btn primary" id="btn-flag-incident">Flag Incident</button>
+          </div>
+          <pre id="cases-lineage-out" class="out">Select an incident row to load /api/lineage/&lt;id&gt;.</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- VIEW 4: RELEASES, RECEIPTS & SHADOW MODE -->
+  <section id="view-releases" class="view">
+    <div class="panel-wrap">
+      <div class="card">
+        <h2>Installed Release &amp; CAS Pointer <span id="rel-active-badge" class="badge ok">--</span></h2>
+        <div class="row-actions">
+          <button type="button" class="btn warn" id="btn-rel-rollback">Rollback Installed Release</button>
+          <select id="shadow-wf-sel" aria-label="Shadow workflow" style="width:auto"></select>
+          <select id="shadow-inc-sel" aria-label="Shadow incumbent" style="width:auto"></select>
+          <select id="shadow-cand-sel" aria-label="Shadow candidate" style="width:auto"></select>
+          <button type="button" class="btn primary" id="btn-rel-shadow">Run Shadow Batch</button>
+        </div>
+        <div id="rel-table"></div>
+        <pre id="rel-out" class="out">Inspect releases, install with CAS safety, rollback, or run a shadow comparison batch.</pre>
+      </div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast" hidden></div>
 
 <script>
 const MIN_V = 20.0;
@@ -238,10 +413,33 @@ function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+let toastTimer = null;
+function showToast(msg, kind) {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = String(msg || '');
+  el.className = 'toast ' + (kind || '');
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
+}
+
 async function apiGet(path) {
   const res = await fetch(path);
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function apiPost(path, payload) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
 }
 
 function scoreToDeg(v) {
@@ -340,15 +538,21 @@ function tickTimer() {
   }
 }
 
+function getGoalScore(st) {
+  const target = Number(st?.step_one_status?.target_decision_index ?? st?.step_one_status?.goal_di03 ?? 42.75);
+  return Number.isFinite(target) && target > 0 ? target : 42.75;
+}
+
 function renderDial(lb, st, live, offline) {
   const brief = live?.mission_brief || {};
   const soa = brief.state_of_affairs || {};
-  const s150 = Number(lb?.best_150m?.decision_index ?? soa?.runway?.best_150m ?? 43.14);
-  const goal = 42.75;
-  const gap = s150 - goal;
+  const s150 = Number(lb?.best_150m?.decision_index ?? soa?.runway?.best_150m ?? 0);
+  const goal = getGoalScore(st);
+  const hasScore = Number.isFinite(s150) && s150 > 0;
+  const gap = hasScore ? (s150 - goal) : 0;
 
   document.getElementById('gauge-track').setAttribute('d', arcPath(CX, CY, R_ARC, 135, 405));
-  const deg150 = scoreToDeg(s150);
+  const deg150 = scoreToDeg(hasScore ? s150 : MIN_V);
   document.getElementById('gauge-arc').setAttribute('d', arcPath(CX, CY, R_ARC, 135, deg150));
   document.getElementById('gauge-arc').setAttribute('stroke', gap >= 0 ? 'url(#gradGreen)' : 'url(#gradBlue)');
   const capPt = polar(CX, CY, R_ARC, deg150);
@@ -364,6 +568,7 @@ function renderDial(lb, st, live, offline) {
   tick.setAttribute('x2', a2[0].toFixed(1)); tick.setAttribute('y2', a2[1].toFixed(1));
   const alPt = polar(CX, CY, R_ARC + 21, degAmber);
   const albl = document.getElementById('amber-lbl');
+  albl.textContent = goal.toFixed(2);
   albl.setAttribute('x', alPt[0].toFixed(1));
   albl.setAttribute('y', (alPt[1] + 3.5).toFixed(1));
   albl.setAttribute('text-anchor', 'start');
@@ -378,8 +583,12 @@ function renderDial(lb, st, live, offline) {
   const spPct = Number(spWs?.pct || 0);
   setRingSweep('spark-ring-arc', 'spark-ring-tip', R_SPARK, spPct, Boolean(live) && spPct > 0);
 
-  document.getElementById('hero-score').textContent = s150.toFixed(2);
-  document.getElementById('hero-sub').textContent = (gap >= 0 ? '+' + gap.toFixed(2) + ' past ' : gap.toFixed(2) + ' to ') + goal.toFixed(2);
+  const installedRel = st?.installed_release_id || 'HERB-150M';
+  document.getElementById('dial-model-lbl').textContent = String(installedRel).toUpperCase().slice(0, 22);
+  document.getElementById('hero-score').textContent = hasScore ? s150.toFixed(2) : '--.--';
+  document.getElementById('hero-sub').textContent = hasScore
+    ? ((gap >= 0 ? '+' + gap.toFixed(2) + ' past ' : gap.toFixed(2) + ' to ') + goal.toFixed(2))
+    : 'Official DI 0.3';
 
   const phaseEl = document.getElementById('pulse-phase');
   if (live && cloudActive === 0) {
@@ -453,7 +662,7 @@ function renderSubDials(live) {
   const soa = brief.state_of_affairs || {};
   const alloc = brief.resource_allocation || {};
   const units = alloc.units || [];
-  const cloudTotal = Number(soa.cloud_gpus_total ?? 33);
+  const cloudTotal = Number(soa.cloud_gpus_total ?? 0);
   const cloudActive = Number(soa.cloud_gpus_active ?? 0);
   const cloudIdle = Number(soa.cloud_gpus_idle ?? cloudTotal);
 
@@ -468,8 +677,8 @@ function renderSubDials(live) {
   const rtxActive = rtxUnits.filter(u => u.kind !== 'idle' && u.kind !== 'reserved').length;
   const spActive = sparkUnits.filter(u => u.kind !== 'idle' && u.kind !== 'reserved').length;
 
-  renderSubDial('sub-rtx', 162, 266, rtxUnits.length ? rtxUnits : Array.from({length: 33}, () => ({kind:'reserved'})), avgRtx + '%', (rtxUnits.length || 33) + '× GPU', rtxActive === 0 && rtxUnits.length > 0);
-  renderSubDial('sub-spark', 278, 266, sparkUnits.length ? sparkUnits : Array.from({length: 8}, () => ({kind:'reserved'})), spActive + '/' + (sparkUnits.length || 8), 'SPARK', false);
+  renderSubDial('sub-rtx', 162, 266, rtxUnits.length ? rtxUnits : Array.from({length: 8}, () => ({kind:'reserved'})), avgRtx + '%', (rtxUnits.length || cloudTotal) + '× GPU', rtxActive === 0 && rtxUnits.length > 0);
+  renderSubDial('sub-spark', 278, 266, sparkUnits.length ? sparkUnits : Array.from({length: 7}, () => ({kind:'reserved'})), spActive + '/' + (sparkUnits.length || 7), 'SPARK', false);
 }
 
 function renderClusterStrip(live) {
@@ -478,18 +687,15 @@ function renderClusterStrip(live) {
   const clusters = live?.mission_brief?.clusters || [];
   const aux = live?.mission_brief?.spark_aux || {};
   const sparks = live?.sparks || [];
-  if (!clusters.length) {
+  if (!clusters.length && !sparks.length) {
     el.innerHTML = '';
     return;
   }
   let html = '';
   for (const c of clusters) {
     let dotCls = 'dot ' + esc(c.kind);
-    if (!c.online) {
-      dotCls = 'dot alert';
-    } else if (c.kind === 'idle') {
-      dotCls = 'dot standby';
-    }
+    if (!c.online) dotCls = 'dot alert';
+    else if (c.kind === 'idle') dotCls = 'dot standby';
     let detailTxt = '';
     if (c.kind === 'idle') {
       detailTxt = c.online ? (c.gpus_total + '× free') : 'offline';
@@ -510,7 +716,7 @@ function renderClusterStrip(live) {
   const spTot = Math.max(1, sparks.filter(s => s.host !== 'bolt').length || 7);
   const spTxt = aux.karpo_active > 0
     ? ((aux.spark_chunks_done ?? 0) + '/' + (aux.spark_chunks_total ?? 36) + ' ' + (aux.spark_dataset || 'karpo'))
-    : (spOn + '/' + spTot + ' online · bubbles GB10');
+    : (spOn + '/' + spTot + ' online');
   html += '<div class="cluster-pill">'
     + '<span class="dot ' + (aux.karpo_active > 0 ? 'karpo' : 'published') + '"></span>'
     + '<strong>Sparks</strong>'
@@ -523,10 +729,7 @@ function renderSuiteStrip(live) {
   const el = document.getElementById('suite-strip');
   if (!el) return;
   const suite = live?.mission_brief?.herb_suite || [];
-  if (!suite.length) {
-    el.innerHTML = '';
-    return;
-  }
+  if (!suite.length) { el.innerHTML = ''; return; }
   let html = '';
   for (const s of suite) {
     const st = String(s.status || 'idle');
@@ -544,17 +747,16 @@ function renderSuiteStrip(live) {
 function renderBlurb(lb, st, live) {
   const el = document.getElementById('update-blurb');
   if (!el) return;
-
   const brief = live?.mission_brief || {};
   const soa = brief.state_of_affairs || {};
   const clusters = brief.clusters || [];
   const cloudActive = Number(soa.cloud_gpus_active ?? 0);
-  const cloudTotal = Number(soa.cloud_gpus_total ?? 33);
+  const cloudTotal = Number(soa.cloud_gpus_total ?? 0);
   const pwrKw = Number(soa.total_power_kw || 0).toFixed(1);
 
   let s1Html = '';
   if (!live) {
-    s1Html = 'Connecting to <strong>4× RTX PRO 6000</strong> (32 GPUs), <strong>RunPod 1× H100</strong>, and <strong>DGX Sparks</strong>.';
+    s1Html = 'Connecting to live Vast.ai GPU clusters and DGX Spark fleet telemetry.';
   } else {
     const activeCls = clusters.filter(c => c.kind !== 'idle');
     const standbyCls = clusters.filter(c => c.kind === 'idle' && c.online);
@@ -564,17 +766,150 @@ function renderBlurb(lb, st, live) {
       + (phases || '<span class="blurb-alert">all cloud clusters idle</span>') + stbyTxt + '.';
   }
 
-  const best150Score = Number(lb?.best_150m?.decision_index ?? 43.14);
-  const goal = 42.75;
-  const gap = best150Score - goal;
+  const activeRel = st?.installed_release_id || 'herb-150m';
+  const best150Score = Number(lb?.best_150m?.decision_index ?? 0);
+  const goal = getGoalScore(st);
   const totalRuns = Number(lb?.total_official_runs ?? (lb?.entries || []).length ?? 0);
-  const s2Html = 'Published <strong>Herb-150M v1.1.1</strong> holds <strong>' + best150Score.toFixed(2)
-    + '</strong> DI 0.3 (+' + gap.toFixed(2) + ' past ' + goal.toFixed(2) + (totalRuns > 0 ? ', ' + esc(totalRuns) + ' runs' : '') + ').';
+  const s2Html = best150Score > 0
+    ? ('Active release <strong>' + esc(activeRel) + '</strong> · best 150M DI 0.3: <strong>' + best150Score.toFixed(2)
+      + '</strong> (' + (best150Score >= goal ? '+' : '') + (best150Score - goal).toFixed(2) + ' vs ' + goal.toFixed(2)
+      + (totalRuns > 0 ? ', ' + esc(totalRuns) + ' runs' : '') + ').')
+    : ('Active release <strong>' + esc(activeRel) + '</strong> · Step One status: <strong>' + esc(st?.step_one_status?.status || 'UNKNOWN') + '</strong>.');
 
   el.innerHTML = s1Html + ' ' + s2Html;
 }
 
-let ST = null, LB = null, LIVE = null, LIVE_ERR = false;
+/* ---- Interactive Views 1–4 Renderers ---- */
+function renderHQ(comp) {
+  if (!comp) return;
+  const ap = comp.autopilot || {};
+  const cm = comp.company_metrics || {};
+  const ws = comp.worker_summary || {};
+  const s1 = comp.step_one_status || {};
+  const kpis = [
+    ['Installed Release', comp.installed_release_id || '--'],
+    ['Step One Gate', s1.status || '--'],
+    ['Autopilot Stage', (ap.stage || 'idle') + ' (turn ' + (ap.turns_completed ?? 0) + ')'],
+    ['Worker Jobs', String((ws.jobs || []).length) + ' · ledger ' + String(ws.ledger_total_records ?? 0)],
+  ];
+  document.getElementById('hq-kpis').innerHTML = kpis.map(item =>
+    '<div class="card"><span class="kpi-lbl">' + esc(item[0]) + '</span><span class="kpi-val">' + esc(item[1]) + '</span></div>'
+  ).join('');
+  document.getElementById('hq-mode-badge').textContent = ap.mode || 'manual';
+  const modeSel = document.getElementById('hq-mode-sel');
+  if (modeSel && ap.mode) modeSel.value = ap.mode;
+  document.getElementById('hq-out').textContent = JSON.stringify({
+    autopilot: { mode: ap.mode, stage: ap.stage, turns_completed: ap.turns_completed, recent_events: (ap.events || []).slice(0, 8) },
+    company_metrics: cm,
+    active_pointer: comp.active_pointer,
+  }, null, 2);
+
+  const ledger = comp.merged_ledger || [];
+  document.getElementById('hq-ledger-count').textContent = String(ledger.length);
+  if (!ledger.length) {
+    document.getElementById('hq-ledger-table').innerHTML = '<p class="sub">No hypothesis ledger records yet.</p>';
+    return;
+  }
+  document.getElementById('hq-ledger-table').innerHTML = '<table class="tbl"><thead><tr><th>Hypothesis</th><th>Slice</th><th>Status</th><th>Source</th></tr></thead><tbody>'
+    + ledger.slice(0, 20).map(r =>
+      '<tr><td class="code">' + esc(r.hypothesis_id) + '</td><td>' + esc(r.target_slice) + '</td><td><span class="badge">' + esc(r.status) + '</span></td><td>' + esc(r.source) + '</td></tr>'
+    ).join('') + '</tbody></table>';
+}
+
+let LAB_POPULATED = false;
+function syncSelectOptions(sel, items, getVal, getLbl, keepSelected) {
+  if (!sel) return;
+  const prev = keepSelected ? sel.value : '';
+  sel.innerHTML = items.map(it => '<option value="' + esc(getVal(it)) + '">' + esc(getLbl(it)) + '</option>').join('');
+  if (prev && items.some(it => String(getVal(it)) === prev)) sel.value = prev;
+}
+
+function populateWorkflowExample(st) {
+  const wfId = document.getElementById('lab-wf-sel')?.value;
+  const wf = (st?.workflows || []).find(w => w.workflow_id === wfId);
+  const exSel = document.getElementById('lab-ex-sel');
+  const examples = wf?.examples || [];
+  syncSelectOptions(exSel, examples, (_e, i) => String(i), (e, i) => (e.name || e.id || ('Example ' + (i + 1))), false);
+  const first = examples[0];
+  if (first && first.state) {
+    document.getElementById('lab-state-json').value = JSON.stringify(first.state, null, 2);
+  }
+}
+
+function renderLabAndSelectors(st) {
+  if (!st) return;
+  const wfs = st.workflows || [];
+  const engs = st.available_engines || [];
+  syncSelectOptions(document.getElementById('lab-wf-sel'), wfs, w => w.workflow_id, w => w.title || w.workflow_id, true);
+  syncSelectOptions(document.getElementById('lab-rel-a'), engs, e => e, e => e, true);
+  syncSelectOptions(document.getElementById('lab-rel-b'), engs, e => e, e => e, true);
+  syncSelectOptions(document.getElementById('flag-wf-sel'), wfs, w => w.workflow_id, w => w.title || w.workflow_id, true);
+  syncSelectOptions(document.getElementById('flag-rel-sel'), engs, e => e, e => e, true);
+  syncSelectOptions(document.getElementById('shadow-wf-sel'), wfs, w => w.workflow_id, w => w.title || w.workflow_id, true);
+  syncSelectOptions(document.getElementById('shadow-inc-sel'), engs, e => e, e => e, true);
+  syncSelectOptions(document.getElementById('shadow-cand-sel'), engs, e => e, e => e, true);
+  if (!LAB_POPULATED && wfs.length) {
+    LAB_POPULATED = true;
+    if (engs.length >= 2) {
+      document.getElementById('lab-rel-a').value = engs[0];
+      document.getElementById('lab-rel-b').value = engs[engs.length - 1];
+      document.getElementById('shadow-inc-sel').value = engs[0];
+      document.getElementById('shadow-cand-sel').value = engs[engs.length - 1];
+    }
+    populateWorkflowExample(st);
+    const firstEx = wfs[0]?.examples?.[0]?.state;
+    if (firstEx) document.getElementById('flag-state-json').value = JSON.stringify(firstEx, null, 2);
+  }
+}
+
+function renderCases(st) {
+  if (!st) return;
+  const incs = st.incidents || [];
+  document.getElementById('cases-count').textContent = String(incs.length);
+  if (!incs.length) {
+    document.getElementById('cases-table').innerHTML = '<p class="sub">No incidents recorded yet.</p>';
+    return;
+  }
+  document.getElementById('cases-table').innerHTML = '<table class="tbl"><thead><tr><th>ID</th><th>Workflow / QID</th><th>Disposition</th><th>Actions</th></tr></thead><tbody>'
+    + incs.slice(0, 30).map(inc => {
+      const disp = inc.disposition || 'open';
+      const bcls = disp === 'revoked' ? 'bad' : (disp === 'capability_gap' ? 'warn' : 'ok');
+      return '<tr>'
+        + '<td class="code">' + esc(inc.incident_id) + '</td>'
+        + '<td>' + esc(inc.workflow_id) + '<br><span class="code" style="color:var(--dim)">' + esc(inc.flagged_qid) + '</span></td>'
+        + '<td><span class="badge ' + bcls + '">' + esc(disp) + '</span></td>'
+        + '<td class="row-actions">'
+        + '<button type="button" class="btn" data-action="lineage" data-id="' + esc(inc.incident_id) + '">Lineage</button>'
+        + '<button type="button" class="btn" data-action="triage-gap" data-id="' + esc(inc.incident_id) + '">Mark Gap</button>'
+        + '<button type="button" class="btn danger" data-action="revoke" data-id="' + esc(inc.incident_id) + '">Revoke</button>'
+        + '</td></tr>';
+    }).join('') + '</tbody></table>';
+}
+
+function renderReleases(st) {
+  if (!st) return;
+  const installed = st.installed_release_id || '--';
+  document.getElementById('rel-active-badge').textContent = 'installed: ' + installed;
+  const rels = st.releases || [];
+  if (!rels.length) {
+    document.getElementById('rel-table').innerHTML = '<p class="sub">No releases found in box_data/releases.</p>';
+    return;
+  }
+  document.getElementById('rel-table').innerHTML = '<table class="tbl"><thead><tr><th>Release ID</th><th>Gates</th><th>Simulation</th><th>Action</th></tr></thead><tbody>'
+    + rels.map(r => {
+      const rid = r.release_id || '';
+      const isCur = rid === installed;
+      const gatesOk = Boolean(r.production_gates_passed);
+      return '<tr>'
+        + '<td class="code">' + esc(rid) + (isCur ? ' <span class="badge ok">ACTIVE</span>' : '') + '</td>'
+        + '<td><span class="badge ' + (gatesOk ? 'ok' : 'warn') + '">' + (gatesOk ? 'PASSED' : 'UNVERIFIED') + '</span></td>'
+        + '<td>' + (r.is_simulation ? 'sim' : 'real') + '</td>'
+        + '<td><button type="button" class="btn' + (isCur ? '' : ' primary') + '" data-action="install-rel" data-id="' + esc(rid) + '">Install (CAS)</button></td>'
+        + '</tr>';
+    }).join('') + '</tbody></table>';
+}
+
+let ST = null, LB = null, LIVE = null, COMP = null, LIVE_ERR = false;
 
 function bumpClock() {
   const clk = document.getElementById('hdr-clock');
@@ -587,12 +922,20 @@ function redraw() {
   renderClusterStrip(LIVE);
   renderSuiteStrip(LIVE);
   renderBlurb(LB, ST, LIVE);
+  renderHQ(COMP);
+  renderLabAndSelectors(ST);
+  renderCases(ST);
+  renderReleases(ST);
 }
 
 async function refreshFast() {
   try {
-    const [st, lb] = await Promise.all([apiGet('/api/state'), apiGet('/api/leaderboard')]);
-    ST = st; LB = lb;
+    const [st, lb, comp] = await Promise.all([
+      apiGet('/api/state'),
+      apiGet('/api/leaderboard'),
+      apiGet('/api/company'),
+    ]);
+    ST = st; LB = lb; COMP = comp;
     bumpClock();
     redraw();
   } catch (e) {}
@@ -609,6 +952,192 @@ async function refreshLive() {
     redraw();
   }
 }
+
+/* ---- Tab Switching & Event Wiring (No inline handlers) ---- */
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const target = btn.getAttribute('data-view');
+    document.querySelectorAll('.tab-btn').forEach(b => {
+      const active = b === btn;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', String(active));
+    });
+    document.querySelectorAll('.view').forEach(v => {
+      v.classList.toggle('active', v.id === ('view-' + target));
+    });
+  });
+});
+
+document.getElementById('lab-wf-sel')?.addEventListener('change', () => populateWorkflowExample(ST));
+document.getElementById('lab-ex-sel')?.addEventListener('change', () => {
+  const wfId = document.getElementById('lab-wf-sel').value;
+  const idx = Number(document.getElementById('lab-ex-sel').value || 0);
+  const wf = (ST?.workflows || []).find(w => w.workflow_id === wfId);
+  const ex = wf?.examples?.[idx];
+  if (ex && ex.state) document.getElementById('lab-state-json').value = JSON.stringify(ex.state, null, 2);
+});
+
+document.getElementById('btn-hq-mode')?.addEventListener('click', async () => {
+  try {
+    const mode = document.getElementById('hq-mode-sel').value;
+    const res = await apiPost('/api/autopilot/mode', { mode });
+    showToast('Autopilot mode set to ' + mode, 'ok');
+    document.getElementById('hq-out').textContent = JSON.stringify(res, null, 2);
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-hq-step')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/autopilot/step', {});
+    showToast('Autopilot stage advanced', 'ok');
+    document.getElementById('hq-out').textContent = JSON.stringify(res, null, 2);
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-hq-turn')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/autopilot/run-turn', {});
+    showToast('Completed full autonomous turn', 'ok');
+    document.getElementById('hq-out').textContent = JSON.stringify(res, null, 2);
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-hq-sync')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/worker/sync', {});
+    showToast('Synced worker queue (' + (res.synced_job_ids || []).length + ' jobs)', 'ok');
+    document.getElementById('hq-out').textContent = JSON.stringify(res, null, 2);
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-hq-reset')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/autopilot/reset', { replay: false });
+    showToast('Reset autopilot to baseline', 'ok');
+    document.getElementById('hq-out').textContent = JSON.stringify(res, null, 2);
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-lab-onboard')?.addEventListener('click', async () => {
+  try {
+    const raw_text = document.getElementById('lab-onboard-text').value;
+    const title = document.getElementById('lab-onboard-title').value.trim() || undefined;
+    const res = await apiPost('/api/auto-workflow', { raw_text, title, register: true });
+    document.getElementById('lab-onboard-out').textContent = JSON.stringify(res, null, 2);
+    showToast('Registered workflow ' + (res.workflow?.workflow_id || ''), 'ok');
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+function parseJsonBox(id) {
+  return JSON.parse(document.getElementById(id).value || '{}');
+}
+
+document.getElementById('btn-lab-compare')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/compare', {
+      workflow_id: document.getElementById('lab-wf-sel').value,
+      state: parseJsonBox('lab-state-json'),
+      release_a: document.getElementById('lab-rel-a').value,
+      release_b: document.getElementById('lab-rel-b').value,
+    });
+    document.getElementById('lab-out').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-lab-diagnose')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/auto-diagnose', {
+      workflow_id: document.getElementById('lab-wf-sel').value,
+      release_id: document.getElementById('lab-rel-b').value,
+      state: parseJsonBox('lab-state-json'),
+    });
+    document.getElementById('lab-out').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-lab-probe')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/intervene', {
+      workflow_id: document.getElementById('lab-wf-sel').value,
+      release_id: document.getElementById('lab-rel-b').value,
+      probe: document.getElementById('lab-probe-sel').value,
+      state: parseJsonBox('lab-state-json'),
+    });
+    document.getElementById('lab-out').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-flag-incident')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/flag', {
+      workflow_id: document.getElementById('flag-wf-sel').value,
+      release_id: document.getElementById('flag-rel-sel').value,
+      flagged_qid: document.getElementById('flag-qid').value.trim(),
+      expected_option_id: document.getElementById('flag-expected').value.trim(),
+      state: parseJsonBox('flag-state-json'),
+    });
+    document.getElementById('cases-lineage-out').textContent = JSON.stringify(res, null, 2);
+    showToast('Flagged incident ' + (res.incident_id || ''), 'ok');
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-rel-rollback')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/rollback', { approver: 'workbench-operator' });
+    document.getElementById('rel-out').textContent = JSON.stringify(res, null, 2);
+    showToast('Rolled back release', 'ok');
+    await refreshFast();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-rel-shadow')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/shadow', {
+      workflow_id: document.getElementById('shadow-wf-sel').value,
+      incumbent_id: document.getElementById('shadow-inc-sel').value,
+      candidate_id: document.getElementById('shadow-cand-sel').value,
+    });
+    document.getElementById('rel-out').textContent = JSON.stringify(res, null, 2);
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.addEventListener('click', async (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
+  if (!btn) return;
+  const action = btn.getAttribute('data-action');
+  const id = btn.getAttribute('data-id') || '';
+  try {
+    if (action === 'lineage') {
+      const res = await apiGet('/api/lineage/' + encodeURIComponent(id));
+      document.getElementById('cases-lineage-out').textContent = JSON.stringify(res, null, 2);
+    } else if (action === 'triage-gap') {
+      const res = await apiPost('/api/triage', { incident_id: id, disposition: 'capability_gap', disposition_note: 'Marked via Workbench UI' });
+      document.getElementById('cases-lineage-out').textContent = JSON.stringify(res, null, 2);
+      showToast('Triaged ' + id + ' -> capability_gap', 'ok');
+      await refreshFast();
+    } else if (action === 'revoke') {
+      const res = await apiPost('/api/revoke', { incident_id: id, reason: 'workbench_operator_revoked' });
+      document.getElementById('cases-lineage-out').textContent = JSON.stringify(res, null, 2);
+      showToast('Revoked ' + id, 'ok');
+      await refreshFast();
+    } else if (action === 'install-rel') {
+      const res = await apiPost('/api/install', {
+        release_id: id,
+        expected_current_release_id: ST?.installed_release_id,
+      });
+      document.getElementById('rel-out').textContent = JSON.stringify(res, null, 2);
+      showToast('Installed release ' + id, 'ok');
+      await refreshFast();
+    }
+  } catch (e) { showToast(e.message, 'error'); }
+});
 
 (async () => {
   buildChronoTicks();

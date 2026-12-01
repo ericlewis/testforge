@@ -32,6 +32,33 @@ class TestWorkbenchPage(unittest.TestCase):
         script = _WORKBENCH_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
         self.assertIn("res.ok", script)
 
+    def test_five_views_and_dynamic_telemetry_parity(self) -> None:
+        for view_id in ("view-fleet", "view-hq", "view-lab", "view-cases", "view-releases"):
+            self.assertIn(f'id="{view_id}"', _WORKBENCH_HTML)
+        for endpoint in (
+            "/api/state",
+            "/api/company",
+            "/api/leaderboard",
+            "/api/live",
+            "/api/lineage/",
+            "/api/auto-workflow",
+            "/api/compare",
+            "/api/auto-diagnose",
+            "/api/intervene",
+            "/api/flag",
+            "/api/triage",
+            "/api/revoke",
+            "/api/shadow",
+            "/api/install",
+            "/api/rollback",
+            "/api/worker/sync",
+        ):
+            self.assertIn(endpoint, _WORKBENCH_HTML)
+        self.assertIn("https://herb.ericlewis.ai/", _WORKBENCH_HTML)
+        self.assertIn("https://drive.ericlewis.ai/", _WORKBENCH_HTML)
+        self.assertNotIn("Herb-150M v1.1.1", _WORKBENCH_HTML)
+        self.assertNotIn("4× RTX PRO 6000", _WORKBENCH_HTML)
+
 
 if __name__ == "__main__":
     unittest.main()
