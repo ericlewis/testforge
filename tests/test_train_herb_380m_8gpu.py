@@ -301,6 +301,9 @@ def test_launch_cluster_h_8gpu_sh_safety_rails() -> None:
     assert 'trap \'echo FAIL > "$WORK_ROOT/campaign.done"\' ERR' in text
     assert "cluster_h_clean_slate_campaign/phase_a_380m" in text
     assert "cluster_h_clean_slate_campaign/phase_b_150m" in text
+    assert "dmis-lab/UltraBERT-150M" in text
+    assert "cluster_h_phase_b_arms" in text
+    assert "soup_ch_150m_top3" in text
     assert "di_fixed1k" in text and "48.0" in text
     from train_herb_380m_8gpu import cluster_h_phase_a_arms
     for arm in cluster_h_phase_a_arms():

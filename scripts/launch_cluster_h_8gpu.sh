@@ -250,9 +250,9 @@ echo "[cluster-h] Syncing Phase A (Herb-380M) results directly to HF Bucket..."
 # Stage 2 (Phase B - Herb-150M Clean-Slate + 380M->150M Super-Teacher KD on SAME warm cluster!)
 if [ -n "$WINNER_A" ] && [ -d "$WINNER_A" ] && [ "${SKIP_PHASE_B:-0}" != "1" ]; then
   echo "[cluster-h] Stage 2 (Phase B - Herb-150M Clean-Slate + 380M->150M KD) starting at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  [ -f "$BASE_150M/model.safetensors" ] || "$HF_BIN" download "${BASE_150M_REPO:-ericlewis/herb-150m}" --local-dir "$BASE_150M"
+  [ -f "$BASE_150M/model.safetensors" ] || "$HF_BIN" download "${BASE_150M_REPO:-dmis-lab/UltraBERT-150M}" --local-dir "$BASE_150M"
   if "$PY_BIN" "$PHASE_B_TRAINER" --help 2>&1 | grep -q -- "--arm"; then
-    ARMS_B=$("$PY_BIN" -c 'import sys; sys.path.insert(0, "'"$REPO_DIR/scripts"'"); from train_herb_150m_from_380m_kd import default_phase5c_8gpu_arms; print(" ".join(a.name for a in default_phase5c_8gpu_arms()))')
+    ARMS_B=$("$PY_BIN" -c 'import sys; sys.path.insert(0, "'"$REPO_DIR/scripts"'"); import train_herb_150m_from_380m_kd as m; fn = getattr(m, "cluster_h_phase_b_arms", m.default_phase5c_8gpu_arms); print(" ".join(a.name for a in fn()))')
     BPIDS=()
     gpu=0
     for barm in $ARMS_B; do
@@ -287,6 +287,32 @@ if [ -n "$WINNER_A" ] && [ -d "$WINNER_A" ] && [ "${SKIP_PHASE_B:-0}" != "1" ]; 
       if [ $(((i + 1) % 8)) -eq 0 ]; then wait; fi
     done
     wait
+    TOP3_B=$("$PY_BIN" - "$OUT_B" << 'PYEOF'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+rows = []
+for sd in sorted((out / "di1k").glob("*/summary.json")):
+    tag = sd.parent.name
+    if tag.startswith("soup_"):
+        continue
+    s = json.loads(sd.read_text())
+    rows.append({"tag": tag, "di_fixed1k": float(s.get("balanced_skill", 0.0)), "dir": str(out / tag)})
+rows.sort(key=lambda r: r["di_fixed1k"], reverse=True)
+print(" ".join(r["dir"] for r in rows[:3]))
+PYEOF
+)
+    if [ -n "$TOP3_B" ]; then
+      # shellcheck disable=SC2086
+      "$PY_BIN" "$PHASE_A_TRAINER" --soup-dirs $TOP3_B --soup-out "$OUT_B/soup_ch_150m_top3"
+      CUDA_VISIBLE_DEVICES=0 PYTHONPATH="$REPO_DIR/src:$REPO_DIR:$KIT_DIR" "$PY_BIN" \
+        "$REPO_DIR/src/testforge/eval/native_di03_8gpu.py" \
+        --mode fixed1k --orders 1 --gpus 1 --no-wandb \
+        --model-dir "$OUT_B/soup_ch_150m_top3" --name "ch_b_f1k_soup_ch_150m_top3" \
+        --out-dir "$OUT_B/di1k/soup_ch_150m_top3" \
+        --eval-dir "$WORK_ROOT/eval_dir" --kit-dir "$KIT_DIR" \
+        > "$OUT_B/di1k/soup_ch_150m_top3.log" 2>&1 || true
+    fi
     WINNER_B=$("$PY_BIN" - "$OUT_B" << 'PYEOF'
 import json, sys
 from pathlib import Path
