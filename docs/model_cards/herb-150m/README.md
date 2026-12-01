@@ -16,6 +16,7 @@ tags:
   - ner
   - pii
   - hallucination
+  - evidence
   - ultrabert
 ---
 
@@ -26,9 +27,9 @@ tags:
 **Herb-150M** (`152.9M` parameters, `302.1 MiB` BF16 / `189.4 MiB` FP8, `32K` context, Apache-2.0) is a fast, calibrated **System One Decision Model** built on [`dmis-lab/UltraBERT-150M`](https://huggingface.co/dmis-lab/UltraBERT-150M) and named for Herbert A. Simon's concept of *bounded rationality*. Instead of generating free-form tokens autoregressively, Herb evaluates typed questions (`noul`, `choice`, `score`, and gated-LoRA `span` / `router`) over structured JSON or unstructured text `state` in a **single parallel forward pass** via `POST /v1/systemone`.
 
 - **Interactive API Docs & Live Explorer:** [`https://herb.ericlewis.ai/docs`](https://herb.ericlewis.ai/docs) ([OpenAPI 3.1](https://herb.ericlewis.ai/docs/openapi.json))
-- **Live Browser Labs:** [10-Signal Router](https://herb.ericlewis.ai/language/omni-studio?tab=router) · [PII / NER / Hallucination Span Extraction](https://herb.ericlewis.ai/language/omni-studio?tab=span)
+- **Live Browser Labs:** [10-Signal Router](https://herb.ericlewis.ai/language/omni-studio?tab=router) · [PII / NER / Hallucination / Evidence Span Extraction](https://herb.ericlewis.ai/language/omni-studio?tab=span)
 - **Quantized Companions:** [`ericlewis/herb-150m-fp8`](https://huggingface.co/ericlewis/herb-150m-fp8) (`189.4 MiB`, W8A16 FP8) · [`ericlewis/herb-150m-int8`](https://huggingface.co/ericlewis/herb-150m-int8) (`189.4 MiB`, W8A16 INT8 + CPU ONNX)
-- **Bundled Gated TaskLoRA Adapters (`adapters/`):** `router_lora.safetensors`, `span_pii.safetensors`, `span_ner.safetensors`, `span_hallucination.safetensors` (`0.000000` off-adapter diff on base decisions)
+- **Bundled Gated TaskLoRA Adapters (`adapters/`, `rev=2a4b4ee`):** `router_lora.safetensors`, `span_pii.safetensors`, `span_ner.safetensors`, `span_hallucination.safetensors`, `span_evidence.safetensors` (`17.90 MB`, `351` BF16 tensors; `0.000000` off-adapter diff on base decisions)
 
 ---
 
@@ -78,6 +79,7 @@ Measured live on NVIDIA L4 (`https://herb.ericlewis.ai/v1/systemone`, `n=15`, `C
 | **`short_1q_noul`** | **`3.64 ms`** | — | **`0`** | — | Sub-4 ms binary judgment (`parse = 0.01 ms`) |
 | **Router (`adapter: "router"`, `router_1q`)** | **`3.75 ms`** (`4.22 ms`) | `4.13 ms` | **`0`** | — | `0.00 ms` adapter tax vs base (`router_2q 3.96ms` vs `4.04ms`) |
 | **Span PII (`mode: "pii"`)** | **`3.92 ms`** (`4.42 ms`) | `4.25 ms` | **`0`** | **`1.0000`** | **`5,923×` faster & `+10.34 pp` F1** vs `23,218.3 ms` (`0.8966` F1) |
+| **Span Evidence (`mode: "evidence"`)** | **`3.68 ms`** (`3.93 ms`) | `3.86 ms` | **`0`** | **`0.9123`** | **`1.0000` abstention AUROC**, **`0.00%` absent FP** (`0/10`), `100%` verbatim UTF-16 parity (`span_eval_sealed_v1`, `n=40`) |
 | **Span NER (`mode: "ner"`)** | **`3.89 ms`** (`4.35 ms`) | `4.20 ms` | **`0`** | `0.8667` | **`5,313×` faster** sealed NER / **`280×`** on `INV-4410` |
 | **Span Hallucination (`mode: "hallucination"`)** | **`3.79 ms`** (`4.65 ms`) | `4.12 ms` | **`0`** | **`0.7838`** | **`1,716×` faster & `+70.38 pp` F1** vs `6,505.5 ms` (`0.0800` F1) |
 

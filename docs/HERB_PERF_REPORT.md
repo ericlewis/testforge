@@ -175,3 +175,21 @@ To empirically test the pre-qualification T4 (`$0.50/hr`) vs L4 (`$0.80/hr`, `-3
 | `long_ctx_1q_1500` (`infer`) | `78.96 ms` (`11.45 QPS`) | **`80.92 ms`** (`11.18 QPS`) | **`12.79 ms`** (`herb-omni` L4) | **`6.33×` slower** (no FA2) |
 | `long_ctx_1q_4000` (`infer`) | `297.72 ms` (`3.21 QPS`) | **`303.03 ms`** (`3.16 QPS`) | **`32.71 ms`** (`herb-omni` L4) | **`9.26×` slower** (no FA2) |
 | `burst_c16` (`QPS` / `$/1M req`) | `81.41 QPS` (`26.7%` sp) | **`130.67 QPS` (`$1.06 / 1M req`, `0.0%` sp)** | **`>= 593.5 QPS` (`<= $0.37 / 1M`, GB10 floor)** | **L4 `>= 2.84×` cheaper / 1M req** |
+
+---
+
+## 9. Day-Zero `Herb-380M` Candle Rust & FP8 Certification Receipt (`soup_ch_380m_top3`, `verdict: "GO"`)
+
+Audited and certified `Herb-380M` (`H=1024, I=3072, L=24, V=49152, num_attention_heads=8, head_dim=128, width=512, sab_heads=8, sab_ffn=1024, scalar_mix_stride=4, rank_gate: F32 []`) end-to-end across `deploy/hf_endpoint/export_quants.py`, `deploy/herb_serve_rs/scripts/trim_fa2.py`, `deploy/herb_serve_rs/src/model/{quant.rs,ultrabert.rs,head.rs}`, and `scripts/certify_herb380m_rust.py` on NVIDIA GB10 (`bubbles`, `--features cuda,flash-attn`, Cluster H `soup_ch_380m_top3`, `n=20`):
+
+- **Zero Rust / FA2 / `export_quants.py` Blockers:**
+  1. `export_quants.py`: Exact `168` linear layers (`218` tensors total); FP8 E4M3FN scales `[1024]`/`[3072]` are `128`-aligned, cutting backbone size **`-43.2%`** (`755.1 -> 429.0 MB`; total bundle `768.2 -> 442.2 MB`) with **`min_snr_db = 31.537 dB`**, **`mean_snr_db = 31.574 dB`**, **`nan_count = 0`**.
+  2. `trim_fa2.py` + `quant.rs` + `head.rs`: Already compiles `flash_fwd_hdim128_{bf16,fp16}_sm80.cu` with sliding window, shape-agnostic FP8 LUT dequant (`12.6 MB` peak CPU scratch), `n_sel=6` scalar-mix taps, and 0D `rank_gate: []`.
+  3. **PyTorch vs Candle Rust Parity (`noul` + `choice` + `score`, `0` NaNs, `0` `output_tokens`):** `fp32` **`max_abs_diff = 2.09e-06`** (`<= 1e-5`, `1.02s` cold start), `bf16` **`0.006633`** (`<= 0.01`, `1.25s`), `fp8` **`0.027448`** (`<= 0.05`, `1.50s`).
+  4. **Shocking Empirical Latency Scaling (`+0.20ms` for `2.54×` Parameters!):** On GB10, `Herb-380M` (`5.24ms` BF16 / `5.29ms` FP8 `1q_noul`, `1,010–1,042 MiB` VRAM) adds only **`+0.20 ms` (`+4.0%`)** over `Herb-150M` (`5.04ms` on GB10) because both share the exact same `L=24` depth/kernel-launch count! On NVIDIA L4 (`1.08–1.40×` faster than GB10 on short text), `Herb-380M` projects to **`~4.0–4.8 ms`** at the same `$0.80/hr` replica price (`4.2%` of L4 VRAM).
+
+| Model Tier (`NVIDIA GB10` verified / `L4 $0.80/hr`) | Backbone + Head | BF16 / FP8 Size (`Δ`) | GB10 Peak VRAM | GB10 `1q_noul` `infer p50 / p95` | GB10 `3q_mixed` / `10q_short` `p50` | L4 `1q_noul` / Cost per 1M Req |
+|---|---|---:|---:|---:|---:|---|
+| **`Herb-150M` (`v1.1.4`, verified)** | `150M` (`L=24, H=768`) | `302.1` / `189.4 MB` (`-37.3%`) | `~0.6 GB` | `5.04 / 5.15 ms` (`197.1 QPS`) | `5.58 ms` / `29.16 ms` | **`3.58 ms` live** / **`<= $0.37 / 1M`** |
+| **`Herb-380M` BF16 (`soup_ch_380m_top3`, GB10 `GO`)** | `380.8M` (`L=24, H=1024`) | `768.2 MB` (`755.1` + `13.2`) | **`1,010 MiB`** (`4.2%` L4) | **`5.24 / 5.76 ms`** (`172.99 QPS`) | **`6.99 ms`** / **`12.62 ms`** | `~4.0–4.8 ms` est. / `$0.80/hr` L4 |
+| **`Herb-380M` FP8 (`soup_ch_380m_top3`, GB10 `GO`)** | `380.8M` (`31.57 dB` SNR) | **`442.2 MB`** (**`-43.2%` bb**) | **`1,042 MiB`** (`4.3%` L4) | **`5.29 / 6.07 ms`** (`167.45 QPS`) | **`6.91 ms`** / **`12.82 ms`** | `~4.0–4.8 ms` est. / `$0.80/hr` L4 |

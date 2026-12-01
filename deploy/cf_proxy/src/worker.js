@@ -33,6 +33,7 @@ const OMNI_MODEL_NAMES = new Set([
   "herb-omni-latest",
 ]);
 const VL_MODEL_NAMES = new Set(["herb-240m-vl", "ericlewis/herb-240m-vl", "herb-vl-latest"]);
+const HERB_380M_MODEL_NAMES = new Set(["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]);
 const DROPIN_ALIAS_NAMES = new Set(["jev-latest", "jev"]);
 
 const DIRECT_POST_PATHS = new Set([
@@ -121,6 +122,9 @@ function rewrittenUpstreamModel(rawModel, selected) {
   if (selected.target === "herb-omni") {
     return OMNI_MODEL_NAMES.has(norm) ? null : "herb-omni";
   }
+  if (selected.target === "herb-380m") {
+    return norm === "herb-380m" ? null : "herb-380m";
+  }
   if (selected.target === "herb-150m" && DROPIN_ALIAS_NAMES.has(norm)) {
     return "herb-150m";
   }
@@ -134,7 +138,8 @@ function cleanBaseUrl(raw) {
 /**
  * Selects the upstream HF Dedicated Endpoint base URL and label for a model name.
  * Auto-routes multimodal payloads (`assets`/`images`/`audio`/`box`) to `OMNI_UPSTREAM_URL`
- * even when the caller specifies `herb-latest`, `herb-150m`, or `jev-latest`.
+ * even when the caller specifies `herb-latest`, `herb-150m`, `herb-380m`, or `jev-latest`.
+ * Routes `herb-380m` aliases to `HERB_380M_ENDPOINT_URL` only when bound.
  * @param {string | null | undefined} modelName
  * @param {Record<string, string | undefined>} env
  * @param {{ multimodal?: boolean }} [opts]
@@ -144,6 +149,7 @@ export function resolveUpstream(modelName, env, opts = {}) {
   const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
   const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
   const vlBase = cleanBaseUrl(env.VL_UPSTREAM_URL);
+  const herb380mBase = cleanBaseUrl(env.HERB_380M_ENDPOINT_URL);
   const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
 
   if (OMNI_MODEL_NAMES.has(norm) && omniBase) {
@@ -155,11 +161,33 @@ export function resolveUpstream(modelName, env, opts = {}) {
   if (opts.multimodal && omniBase) {
     return { base: omniBase, target: "herb-omni" };
   }
+  if (HERB_380M_MODEL_NAMES.has(norm) && herb380mBase) {
+    return { base: herb380mBase, target: "herb-380m" };
+  }
   return { base: primaryBase, target: "herb-150m" };
 }
 
 function buildStaticModelEntries(env) {
   const entries = [];
+  if (cleanBaseUrl(env.HERB_380M_ENDPOINT_URL)) {
+    entries.push(
+      {
+        name: "herb-380m",
+        description: "herb-380m frontier text decision model (UltraBERT-380M; noul, choice, score).",
+        release_date: "2026-12-01",
+      },
+      {
+        name: "herb-380m-latest",
+        description: "Alias for herb-380m.",
+        release_date: "2026-12-01",
+      },
+      {
+        name: "ericlewis/herb-380m",
+        description: "Alias for herb-380m.",
+        release_date: "2026-12-01",
+      }
+    );
+  }
   if (cleanBaseUrl(env.OMNI_UPSTREAM_URL)) {
     entries.push(
       {

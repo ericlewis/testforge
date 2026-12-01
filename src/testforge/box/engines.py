@@ -21,6 +21,10 @@ HERB_SYSTEMONE_URL = "https://herb.ericlewis.ai/v1/systemone"
 ALLOWED_HERB_MODELS: tuple[str, ...] = (
     "herb-latest",
     "herb-150m",
+    "ericlewis/herb-150m",
+    "herb-380m",
+    "herb-380m-latest",
+    "ericlewis/herb-380m",
     "herb-omni",
     "herb-omni-340m",
     "herb-omni-latest",

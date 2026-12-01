@@ -21,6 +21,10 @@ export HF_HOME="/dev/shm/work/hf_cache"
 export HF_XET_HIGH_PERFORMANCE=1
 export TOKENIZERS_PARALLELISM=false
 export TORCH_DISABLE_NATIVE_JIT=1
+export OMP_NUM_THREADS=4
+export MKL_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=4
+export NUMEXPR_NUM_THREADS=4
 
 PY_BIN="${PY_BIN:-/venv/main/bin/python}"
 [ -x "$PY_BIN" ] || PY_BIN="$(command -v python3)"
@@ -41,6 +45,7 @@ echo "[wave3-8gpu] Stage 0: Syncing v1.1.4 + omni_v21 + Wave 2 + Wave 3 packs + 
 "$HF_BIN" buckets sync "$B/data_packs/omniv3_vision_wave2" "$DATA_DIR/omniv3_vision_wave2"
 "$HF_BIN" buckets sync "$B/data_packs/omniv3_vision_wave3" "$DATA_DIR/omniv3_vision_wave3"
 "$HF_BIN" buckets sync "$B/eval_harness/multi_image_box_sealed_v1" "$DATA_DIR/eval_harness/multi_image_box_sealed_v1"
+ln -sfn "$DATA_DIR" /root/bucket
 
 echo "[wave3-8gpu] Fail-Closed Eval Firewall Gate (Wave 2 + Wave 3)..."
 "$PY_BIN" - "$DATA_DIR/omniv3_vision_wave2/eval_firewall_receipt.json" "$DATA_DIR/omniv3_vision_wave3/eval_firewall_receipt.json" <<'PY'
@@ -209,7 +214,12 @@ root = Path(sys.argv[1])
 best, best_lift = "", -1e9
 for p in sorted(root.glob("w3_*/vision_ood_gate.json")):
     d = json.loads(p.read_text(encoding="utf-8"))
-    lift = float((d.get("summary") or {}).get("mean_real_vs_blank_lift", -1e9))
+    bms = d.get("benchmarks") or {}
+    if bms:
+        lifts = [float(b["real_vs_blank_lift"]) for b in bms.values() if isinstance(b, dict) and "real_vs_blank_lift" in b]
+        lift = (sum(lifts) / len(lifts)) if lifts else -1e9
+    else:
+        lift = float((d.get("summary") or {}).get("mean_real_vs_blank_lift", -1e9))
     if lift > best_lift:
         best_lift = lift
         best = p.parent.name
