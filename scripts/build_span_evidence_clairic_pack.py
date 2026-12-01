@@ -60,7 +60,7 @@ DEFAULT_NEG_FRAC = 0.35
 DEFAULT_CAL_FRAC = 0.08
 DEFAULT_MAX_SPAN_TOKENS = 48
 DEFAULT_MAX_SPAN_CHARS = 360
-DEFAULT_MAX_CONTEXT_CHARS = 3200
+DEFAULT_MAX_CONTEXT_CHARS = 1800
 DEFAULT_TARGET_ROWS = 24000
 
 SUPPORTED_SOURCES: tuple[dict[str, str], ...] = (
@@ -922,6 +922,129 @@ def _extract_ragtruth_candidates(
     return out
 
 
+def generate_clairic_teacher_candidates(
+    seed_pool: Sequence[RawEvidenceCandidate],
+    *,
+    clairic_model: str = DEFAULT_CLAIRIC_MODEL,
+    max_samples: int = 2000,
+    batch_size: int = 8,
+    seed: int = 42,
+) -> list[RawEvidenceCandidate]:
+    """Run Apache-2.0 `Cloudflare/clairic-flash` GPU inference for verbatim clause + absent-negative distillation."""
+    if max_samples <= 0 or not seed_pool:
+        return []
+    import re as _re
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoTokenizer
+    from testforge.data.clairic_teacher import parse_clairic_json_output
+
+    if (
+        hasattr(torch, "_native")
+        and hasattr(torch._native, "registry")
+        and hasattr(torch._native.registry, "deregister_op_overrides")
+    ):
+        torch._native.registry.deregister_op_overrides(disable_dsl_names=["triton"])
+
+    rng = random.Random(seed + 991)
+    # Sample rich multi-domain documents (preferring cuad_qa, qasper, ragtruth, quac)
+    pool = [c for c in seed_pool if c.source in ("cuad_qa", "qasper", "ragtruth", "quac")]
+    if len(pool) < max_samples:
+        pool = list(seed_pool)
+    rng.shuffle(pool)
+    # Pair ~35% with cross-doc questions so Clairic learns true supported=false abstention
+    prompts_meta: list[tuple[RawEvidenceCandidate, str]] = []
+    for idx, c in enumerate(pool[:max_samples]):
+        if idx % 3 == 0 and len(pool) > 4:
+            donor = pool[(idx + 7) % len(pool)]
+            q_used = donor.question if donor.doc_id != c.doc_id else c.question
+        else:
+            q_used = c.question
+        prompts_meta.append((c, q_used))
+
+    print(f"[clairic-ev] Loading {clairic_model} (bf16 SDPA) for {len(prompts_meta)} prompts...", flush=True)
+    tok = AutoTokenizer.from_pretrained(clairic_model, trust_remote_code=True, token=False)
+    tok.padding_side = "left"
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    model = AutoModelForImageTextToText.from_pretrained(
+        clairic_model,
+        dtype=torch.bfloat16,
+        device_map="auto",
+        attn_implementation="sdpa",
+        trust_remote_code=True,
+        token=False,
+    ).eval()
+
+    sys_instr = (
+        "Read the Document and Instruction. Determine if the Document contains verbatim text "
+        "proving or directly answering the Instruction. Output STRICT JSON only (no markdown): "
+        '{"supported": true/false, "quotes": [{"label": "evidence", "text": "<exact verbatim substring>"}]}. '
+        "Copy the minimal complete verbatim phrase or clause from Document without paraphrasing; "
+        "if unsupported or absent, output {\"supported\": false, \"quotes\": []}."
+    )
+
+    out: list[RawEvidenceCandidate] = []
+    for start in range(0, len(prompts_meta), max(1, batch_size)):
+        chunk = prompts_meta[start : start + max(1, batch_size)]
+        chat_texts: list[str] = []
+        for c, q_used in chunk:
+            user_txt = f"{sys_instr}\n\nInstruction: {q_used}\n\nDocument:\n{c.context}"
+            msgs = [{"role": "user", "content": user_txt}]
+            try:
+                s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+            except TypeError:
+                s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            chat_texts.append(s)
+
+        enc = tok(chat_texts, padding=True, truncation=True, max_length=1024, return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            gen = model.generate(**enc, max_new_tokens=160, do_sample=False)
+        in_len = enc["input_ids"].shape[1]
+        for bi, (c, q_used) in enumerate(chunk):
+            raw_dec = tok.decode(gen[bi, in_len:], skip_special_tokens=True)
+            cleaned = _re.sub(r"<think>.*?</think>", "", raw_dec, flags=_re.S | _re.I).strip()
+            parsed = parse_clairic_json_output(cleaned)
+            if parsed is None:
+                m = _re.search(r"\{.*\}", cleaned, flags=_re.S)
+                if m:
+                    parsed = parse_clairic_json_output(m.group(0))
+            if not isinstance(parsed, Mapping):
+                continue
+            supported = bool(parsed.get("supported", False))
+            raw_quotes = parsed.get("quotes") or []
+            quotes: list[str] = []
+            if supported and isinstance(raw_quotes, Sequence) and not isinstance(raw_quotes, (str, bytes)):
+                for q_item in raw_quotes[:2]:
+                    qt = q_item if isinstance(q_item, str) else (q_item.get("text") if isinstance(q_item, Mapping) else "")
+                    qt = str(qt or "").strip()
+                    if qt and locate_verbatim_span(c.context, qt, allow_whitespace_norm=True) is not None:
+                        quotes.append(qt)
+            if supported and not quotes:
+                continue  # Anti-paraphrase drop!
+            out.append(
+                RawEvidenceCandidate(
+                    doc_id=f"{c.doc_id}_cl{start + bi}",
+                    context=c.context,
+                    question=q_used,
+                    candidate_quotes=tuple(quotes) if supported else (),
+                    expected_present=supported,
+                    source=f"clairic_flash_{c.source}",
+                    source_repo=c.source_repo,
+                    license_name=c.license_name,
+                    split=c.split,
+                    teacher_model=clairic_model,
+                )
+            )
+        if (start // max(1, batch_size) + 1) % 25 == 0 or (start + batch_size) >= len(prompts_meta):
+            n_pos = sum(1 for r in out if r.expected_present)
+            print(f"[clairic-ev] {min(len(prompts_meta), start + batch_size)}/{len(prompts_meta)} -> kept={len(out)} (pos={n_pos}, neg={len(out)-n_pos})", flush=True)
+
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return out
+
+
 def load_raw_evidence_candidates(
     *,
     target_rows: int = DEFAULT_TARGET_ROWS,
@@ -930,6 +1053,9 @@ def load_raw_evidence_candidates(
     local_clairic_jsonl: Path | None = None,
     clairic_model: str = DEFAULT_CLAIRIC_MODEL,
     include_synthetic_stress: bool = True,
+    include_hf_sources: bool = False,
+    clairic_generate: int = 0,
+    clairic_batch_size: int = 8,
 ) -> list[RawEvidenceCandidate]:
     """Load permissive `train`-split evidence candidates from local JSONL, synthetic, or HF Parquet."""
     candidates: list[RawEvidenceCandidate] = []
@@ -949,26 +1075,37 @@ def load_raw_evidence_candidates(
             )
         return candidates
 
-    if not candidates:
+    if not candidates or include_hf_sources:
         per_source = max(400, target_rows)
-        candidates.extend(
+        hf_pool: list[RawEvidenceCandidate] = []
+        hf_pool.extend(
             _extract_qasper_candidates(max_candidates=per_source, teacher_model=clairic_model)
         )
-        candidates.extend(
+        hf_pool.extend(
             _extract_quac_candidates(max_candidates=per_source, teacher_model=clairic_model)
         )
-        candidates.extend(
+        hf_pool.extend(
             _extract_duorc_candidates(max_candidates=per_source, teacher_model=clairic_model)
         )
-        candidates.extend(
+        hf_pool.extend(
             _extract_cuad_candidates(max_candidates=per_source, teacher_model=clairic_model)
         )
-        candidates.extend(
+        hf_pool.extend(
             _extract_ragtruth_candidates(
                 max_candidates=max(200, per_source // 2),
                 teacher_model=clairic_model,
             )
         )
+        if clairic_generate > 0:
+            cl_rows = generate_clairic_teacher_candidates(
+                hf_pool,
+                clairic_model=clairic_model,
+                max_samples=clairic_generate,
+                batch_size=clairic_batch_size,
+                seed=seed,
+            )
+            candidates.extend(cl_rows)
+        candidates.extend(hf_pool)
         if include_synthetic_stress:
             candidates.extend(
                 _build_synthetic_candidates(
@@ -1360,6 +1497,9 @@ def build_span_evidence_clairic_pack(
     synthetic_only: bool = False,
     allow_small: bool = False,
     plan_only: bool = False,
+    include_hf_sources: bool = False,
+    clairic_generate: int = 0,
+    clairic_batch_size: int = 8,
 ) -> dict[str, Any]:
     """Build the fail-closed `span_evidence_clairic_v1` pack and return its receipt."""
     if not (MIN_NEG_FRAC <= neg_frac <= MAX_NEG_FRAC):
@@ -1407,6 +1547,9 @@ def build_span_evidence_clairic_pack(
         synthetic_only=synthetic_only,
         local_clairic_jsonl=local_clairic_jsonl,
         clairic_model=clairic_model,
+        include_hf_sources=include_hf_sources,
+        clairic_generate=clairic_generate,
+        clairic_batch_size=clairic_batch_size,
     )
 
     grounded: list[dict[str, Any]] = []
@@ -1571,6 +1714,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--synthetic-only", action="store_true")
     parser.add_argument("--allow-small", action="store_true")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--include-hf-sources", action="store_true")
+    parser.add_argument("--clairic-generate", type=int, default=0, help="Number of live Cloudflare/clairic-flash teacher samples to generate on GPU")
+    parser.add_argument("--clairic-batch-size", type=int, default=8)
     return parser.parse_args(argv)
 
 
@@ -1590,6 +1736,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         synthetic_only=args.synthetic_only,
         allow_small=args.allow_small,
         plan_only=args.plan_only,
+        include_hf_sources=args.include_hf_sources,
+        clairic_generate=args.clairic_generate,
+        clairic_batch_size=args.clairic_batch_size,
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

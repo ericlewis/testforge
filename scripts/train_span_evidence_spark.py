@@ -275,10 +275,11 @@ def compute_evidence_span_loss(
     *,
     gamma: float = 2.0,
     alpha: float = 0.75,
-    neg_scale: float = 10.0,
-    ignore_iou_threshold: float | None = 0.75,
+    neg_scale: float = 16.0,
+    ignore_iou_threshold: float | None = 0.80,
+    hard_neg_topk: int = 16,
 ) -> dict[str, torch.Tensor]:
-    """Compute focal span loss with optional near-miss boundary IoU ignore masking."""
+    """Compute focal span loss with top-k hard-negative mining preventing L^2 dilution."""
     valid = out["valid_mask"].bool()  # type: ignore[union-attr]
     pair_logits = out["pair_logits"]  # type: ignore[assignment]
     assert pair_logits is not None
@@ -293,7 +294,7 @@ def compute_evidence_span_loss(
         neg_mask = neg_mask & ~near_miss
 
     pos_l = (
-        (alpha * (1.0 - p_sig).pow(gamma) * bce_raw * pos_mask).sum() / pos_mask.sum().clamp(min=1.0)
+        (alpha * (1.0 - p_sig).pow(gamma) * bce_raw * pos_mask).sum() / pos_mask.sum().clamp(min=1.0) * 1.5
         if pos_mask.any()
         else pair_logits.new_zeros(())
     )
@@ -304,7 +305,12 @@ def compute_evidence_span_loss(
         if neg_mask.any()
         else pair_logits.new_zeros(())
     )
-    pair_l = pos_l + neg_l
+    hard_neg_l = pair_logits.new_zeros(())
+    if hard_neg_topk > 0 and neg_mask.any():
+        neg_bce_flat = (bce_raw * neg_mask.float()).flatten(1)
+        k = min(int(hard_neg_topk), neg_bce_flat.shape[1])
+        hard_neg_l = torch.topk(neg_bce_flat, k=k, dim=1).values.mean() * 0.35
+    pair_l = pos_l + neg_l + hard_neg_l
 
     tok = out["start_logits"] > -5e3  # type: ignore[operator]
     g_start = (gold.sum(2) > 0).float()
@@ -699,6 +705,30 @@ def run_dry_run_smoke(out_dir: Path, *, max_steps: int = 3) -> dict[str, Any]:
     }
 
 
+def filter_rows_fitting_window(
+    rows: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    *,
+    max_seq_len: int,
+    max_span_tokens: int,
+) -> list[dict[str, Any]]:
+    """Drop positive rows whose gold span(s) overflow `max_seq_len` or `max_span_tokens`."""
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        if not row.get("spans"):
+            kept.append(row)
+            continue
+        _, _, _, offs_batch = encode_evidence_conditioned_batch(
+            tokenizer, [row], max_seq_len=max_seq_len, device="cpu"
+        )
+        matched = char_spans_to_token_targets(
+            offs_batch[0], row["spans"], max_span_tokens=max_span_tokens
+        )
+        if matched:
+            kept.append(row)
+    return kept
+
+
 def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
     """Train 17 MB `span_evidence.safetensors` on GPU, calibrate, verify 0-diff, emit blind sealed preds."""
     t0 = time.perf_counter()
@@ -714,9 +744,21 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
         torch.cuda.manual_seed_all(args.seed)
 
     train_rows, cal_rows, fw_receipt = load_span_evidence_pack(pack_dir, require_firewall_go=True)
+    excl = {s.strip() for s in str(getattr(args, "exclude_sources", "") or "").split(",") if s.strip()}
+    if excl:
+        train_rows = [r for r in train_rows if str(r.get("source") or "") not in excl]
+        cal_rows = [r for r in cal_rows if str(r.get("source") or "") not in excl]
+    # Upweight high-precision Clairic teacher, RAGTruth, QASPER, and non-BMP stress clauses in train only
+    weighted_train: list[dict[str, Any]] = []
+    for r in train_rows:
+        src = str(r.get("source") or "")
+        rep_n = 4 if src.startswith("clairic_flash_") else (3 if src in ("ragtruth", "synthetic_clairic") else (2 if src == "qasper" else 1))
+        for _ in range(rep_n):
+            weighted_train.append(r)
+    train_rows = weighted_train
     n_pos = sum(1 for r in train_rows if r["spans"])
     n_neg = len(train_rows) - n_pos
-    print(f"[SpanEvidence] Loaded pack={pack_dir}: train={len(train_rows)} (pos={n_pos}, neg={n_neg}), cal={len(cal_rows)}", flush=True)
+    print(f"[SpanEvidence] Loaded pack={pack_dir} (excl={sorted(excl)}): train={len(train_rows)} (pos={n_pos}, neg={n_neg}), cal={len(cal_rows)}", flush=True)
 
     from huggingface_hub import snapshot_download
     from transformers import AutoModelForMultipleChoice
@@ -727,6 +769,15 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
         model_dir = Path(snapshot_download(args.model_ref, revision=args.revision))
 
     tokenizer = _load_tokenizer_safe(model_dir)
+    train_rows = filter_rows_fitting_window(
+        train_rows, tokenizer, max_seq_len=args.max_seq_len, max_span_tokens=args.max_span_tokens
+    )
+    cal_rows = filter_rows_fitting_window(
+        cal_rows, tokenizer, max_seq_len=args.max_seq_len, max_span_tokens=args.max_span_tokens
+    )
+    if not train_rows:
+        raise RuntimeError("No training rows survived token-window length check")
+    print(f"[SpanEvidence] After token-window fit (<={args.max_seq_len} tok, <= {args.max_span_tokens} span tok): train={len(train_rows)}, cal={len(cal_rows)}", flush=True)
     model = AutoModelForMultipleChoice.from_pretrained(
         str(model_dir), trust_remote_code=True, dtype=torch.bfloat16
     ).to(device).eval()
@@ -792,6 +843,7 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
             gold_pairs,
             neg_scale=float(args.neg_scale),
             ignore_iou_threshold=args.ignore_iou,
+            hard_neg_topk=int(args.hard_neg_topk),
         )
         return out, loss_d, gold_pairs
 
@@ -819,8 +871,8 @@ def train_and_export_span_evidence(args: argparse.Namespace) -> dict[str, Any]:
         if (step + 1) % 50 == 0 or step == 0:
             print(
                 f"[SpanEvidence] step {step+1}/{args.max_steps} loss={losses[-1]:.4f} "
-                f"avg50={float(np.mean(losses[-50:])):.4f} (pair={float(loss_d['pair']):.4f} "
-                f"s={float(loss_d['start']):.4f} e={float(loss_d['end']):.4f} pres={float(loss_d['present']):.4f}) "
+                f"avg50={float(np.mean(losses[-50:])):.4f} (pair={float(loss_d['pair'].detach().item()):.4f} "
+                f"s={float(loss_d['start'].detach().item()):.4f} e={float(loss_d['end'].detach().item()):.4f} pres={float(loss_d['present'].detach().item()):.4f}) "
                 f"({time.perf_counter()-t_tr:.1f}s)",
                 flush=True,
             )
@@ -926,14 +978,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--alpha", type=float, default=32.0)
     ap.add_argument("--proj-dim", type=int, default=192)
     ap.add_argument("--max-span-tokens", type=int, default=48)
-    ap.add_argument("--max-seq-len", type=int, default=512)
+    ap.add_argument("--max-seq-len", type=int, default=640)
     ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--max-steps", type=int, default=900)
-    ap.add_argument("--lr-lora", type=float, default=2.5e-4)
-    ap.add_argument("--lr-head", type=float, default=1.0e-3)
+    ap.add_argument("--max-steps", type=int, default=1000)
+    ap.add_argument("--lr-lora", type=float, default=3.0e-4)
+    ap.add_argument("--lr-head", type=float, default=1.2e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--neg-scale", type=float, default=10.0)
-    ap.add_argument("--ignore-iou", type=float, default=0.75)
+    ap.add_argument("--neg-scale", type=float, default=16.0)
+    ap.add_argument("--ignore-iou", type=float, default=0.80)
+    ap.add_argument("--hard-neg-topk", type=int, default=16)
+    ap.add_argument("--exclude-sources", type=str, default="duorc")
     ap.add_argument("--seed", type=int, default=20261201)
     return ap.parse_args(argv)
 
