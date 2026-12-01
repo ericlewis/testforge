@@ -34,6 +34,12 @@ struct Args {
     #[arg(long, env = "HERB_DEFAULT_ORDERS", default_value_t = 1)]
     default_orders: usize,
 
+    /// Adaptive multi-order logit-margin threshold (e.g. 2.0 with HERB_DEFAULT_ORDERS=2):
+    /// only runs reversed/rotated choice permutations when pass-1 (top1 - top2) < orders_margin.
+    /// 0.0 disables adaptive gating and runs all `default_orders` unconditionally.
+    #[arg(long, env = "HERB_ORDERS_MARGIN", default_value_t = 0.0)]
+    orders_margin: f32,
+
     #[arg(long, env = "HERB_MAX_SEQ_LEN")]
     max_seq_len: Option<usize>,
 
@@ -249,6 +255,7 @@ async fn main() -> Result<()> {
         engine,
         batcher,
         default_orders: args.default_orders.clamp(1, 4),
+        orders_margin: args.orders_margin.max(0.0),
         max_seq_len,
         standard_max_seq_len: args.standard_max_seq_len,
         long_context_max_seq_len,

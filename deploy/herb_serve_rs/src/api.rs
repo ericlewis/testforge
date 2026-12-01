@@ -34,6 +34,7 @@ pub struct AppState {
     pub engine: Arc<HerbEngine>,
     pub batcher: DynamicBatcher,
     pub default_orders: usize,
+    pub orders_margin: f32,
     pub max_seq_len: usize,
     pub standard_max_seq_len: Option<usize>,
     pub long_context_max_seq_len: Option<usize>,
@@ -685,6 +686,27 @@ struct RequestTimings {
     infer_ms: f64,
 }
 
+fn logit_top2_margin(logits: &[f32]) -> Option<f32> {
+    if logits.len() < 2 {
+        return None;
+    }
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > top1 {
+            top2 = top1;
+            top1 = v;
+        } else if v > top2 {
+            top2 = v;
+        }
+    }
+    if top1.is_finite() && top2.is_finite() {
+        Some(top1 - top2)
+    } else {
+        None
+    }
+}
+
 fn attach_server_timing(mut resp: Response, req_start: Instant, t: &RequestTimings) -> Response {
     let total_ms = req_start.elapsed().as_secs_f64() * 1000.0;
     let val = format!(
@@ -1068,8 +1090,9 @@ async fn handle_keyed_eval_parsed(
                 .push(qid.clone());
         }
 
+        let adaptive_orders = orders >= 2 && state.orders_margin > 0.0;
         let mut all_passes: Vec<SequencePass> = Vec::new();
-        let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize)> =
+        let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize, Vec<SequencePass>)> =
             Vec::with_capacity(other_qids.len());
 
         for ((eff_img_keys, eff_aud_keys), group_qids) in grouped {
@@ -1182,13 +1205,23 @@ async fn handle_keyed_eval_parsed(
                     }
                     ParsedQuestion::Box { .. } => unreachable!(),
                 };
-                let (meta, q_passes) = match prep {
+                let (meta, mut q_passes) = match prep {
                     Ok(p) => p,
                     Err(e) => return bad_request(e.to_string()),
                 };
                 let start = all_passes.len();
-                all_passes.extend(q_passes);
-                prepared.push((qid, meta, start, all_passes.len()));
+                let deferred = if adaptive_orders
+                    && matches!(meta, PreparedQuestionMeta::Choice { .. })
+                    && q_passes.len() >= 2
+                {
+                    let tail = q_passes.split_off(1);
+                    all_passes.extend(q_passes);
+                    tail
+                } else {
+                    all_passes.extend(q_passes);
+                    Vec::new()
+                };
+                prepared.push((qid, meta, start, all_passes.len(), deferred));
             }
         }
 
@@ -1204,9 +1237,53 @@ async fn handle_keyed_eval_parsed(
         };
         timings.infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
 
-        for (qid, meta, start, end) in prepared {
+        let mut extra_passes: Vec<SequencePass> = Vec::new();
+        let mut extra_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
+        if adaptive_orders {
+            for (idx, (_qid, _meta, start, end, deferred)) in prepared.iter_mut().enumerate() {
+                if deferred.is_empty() || *end <= *start {
+                    continue;
+                }
+                if let Some(margin) = logit_top2_margin(&all_logits[*start]) {
+                    if margin < state.orders_margin {
+                        let e_start = extra_passes.len();
+                        extra_passes.append(deferred);
+                        extra_ranges.insert(idx, (e_start, extra_passes.len()));
+                    }
+                }
+            }
+        }
+
+        let extra_logits = if !extra_passes.is_empty() {
+            let t_inf2 = Instant::now();
+            let res = match state.batcher.submit_many(extra_passes, calibrate).await {
+                Ok(l) => l,
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": format!("Inference error: {e}") }),
+                    );
+                }
+            };
+            timings.infer_ms += t_inf2.elapsed().as_secs_f64() * 1000.0;
+            res
+        } else {
+            Vec::new()
+        };
+
+        for (idx, (qid, meta, start, end, _deferred)) in prepared.into_iter().enumerate() {
             total_input_tokens += meta.input_tokens();
-            match format_systemone_answer(&meta, &all_logits[start..end], strict) {
+            let combined_logits: Vec<Vec<f32>>;
+            let slice_ref: &[Vec<f32>] = if let Some(&(es, ee)) = extra_ranges.get(&idx) {
+                let mut merged = Vec::with_capacity((end - start) + (ee - es));
+                merged.extend_from_slice(&all_logits[start..end]);
+                merged.extend_from_slice(&extra_logits[es..ee]);
+                combined_logits = merged;
+                &combined_logits
+            } else {
+                &all_logits[start..end]
+            };
+            match format_systemone_answer(&meta, slice_ref, strict) {
                 Ok(ans) => {
                     answers_by_qid.insert(qid, ans);
                 }
@@ -2244,6 +2321,7 @@ mod tests {
             engine,
             batcher,
             default_orders: 1,
+            orders_margin: 0.0,
             max_seq_len: 256,
             standard_max_seq_len: None,
             long_context_max_seq_len: Some(256),
@@ -2988,6 +3066,7 @@ mod tests {
             engine,
             batcher,
             default_orders: 1,
+            orders_margin: 0.0,
             max_seq_len: 256,
             standard_max_seq_len: None,
             long_context_max_seq_len: Some(256),
@@ -3160,5 +3239,14 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {err_body}");
+    }
+
+    #[test]
+    fn test_logit_top2_margin() {
+        assert_eq!(logit_top2_margin(&[]), None);
+        assert_eq!(logit_top2_margin(&[1.0]), None);
+        assert!((logit_top2_margin(&[3.5, 1.0, 2.0]).unwrap() - 1.5).abs() < 1e-6);
+        assert!((logit_top2_margin(&[-1.0, -1.0, -2.0]).unwrap() - 0.0).abs() < 1e-6);
+        assert!((logit_top2_margin(&[0.5, 4.0]).unwrap() - 3.5).abs() < 1e-6);
     }
 }

@@ -868,7 +868,7 @@ pub fn format_legacy_answer(
         } => {
             let mut accum: IndexMap<String, f64> =
                 orig_keys.iter().map(|k| (k.clone(), 0.0)).collect();
-            let n_runs = perm_key_lists.len().max(1) as f64;
+            let n_runs = perm_key_lists.len().min(logits_slice.len()).max(1) as f64;
             for (p_keys, logits) in perm_key_lists.iter().zip(logits_slice.iter()) {
                 let probs = softmax_f32(logits);
                 for (k, p) in p_keys.iter().zip(probs.iter()) {
@@ -994,7 +994,7 @@ pub fn format_systemone_answer(
         } => {
             let mut accum: IndexMap<String, f64> =
                 orig_keys.iter().map(|k| (k.clone(), 0.0)).collect();
-            let n_runs = perm_key_lists.len().max(1) as f64;
+            let n_runs = perm_key_lists.len().min(logits_slice.len()).max(1) as f64;
             for (p_keys, logits) in perm_key_lists.iter().zip(logits_slice.iter()) {
                 let probs = softmax_f32(logits);
                 for (k, p) in p_keys.iter().zip(probs.iter()) {
