@@ -59,6 +59,7 @@ def apply_mm_calibration_patch(
     is_omni: bool,
     release_date: str = "2026-12-01",
     enforce_audio_t_ge_1: bool = True,
+    clamp_vision_cal_a_min: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Returns `(patched_config, guardrail_notes)` without mutating `cfg`."""
     out = json.loads(json.dumps(cfg))
@@ -73,8 +74,20 @@ def apply_mm_calibration_patch(
     out["decision_config"] = dc
 
     if "vision_cal_a" in patch and "vision_cal_b" in patch:
-        out["vision_cal_a"] = _validate_cal3(patch["vision_cal_a"], "vision_cal_a")
-        out["vision_cal_b"] = _validate_cal3(patch["vision_cal_b"], "vision_cal_b")
+        va = _validate_cal3(patch["vision_cal_a"], "vision_cal_a")
+        vb = _validate_cal3(patch["vision_cal_b"], "vision_cal_b")
+        if clamp_vision_cal_a_min is not None:
+            floor = float(clamp_vision_cal_a_min)
+            if not math.isfinite(floor):
+                raise ValueError(f"clamp_vision_cal_a_min must be finite, got {clamp_vision_cal_a_min!r}")
+            if any(v < floor - 1e-6 for v in va):
+                clamped = [round(max(floor, v), 6) for v in va]
+                notes.append(
+                    f"Vision guardrail triggered (a={va} < {floor}); clamped to {clamped} to protect OOD vision noul/choice calibration"
+                )
+                va = clamped
+        out["vision_cal_a"] = va
+        out["vision_cal_b"] = vb
 
     if is_omni:
         if "audio_cal_a" in patch and "audio_cal_b" in patch:
@@ -104,6 +117,7 @@ def stage_single_bundle(
     is_omni: bool,
     release_date: str = "2026-12-01",
     enforce_audio_t_ge_1: bool = True,
+    clamp_vision_cal_a_min: float | None = None,
 ) -> dict[str, Any]:
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
@@ -122,6 +136,7 @@ def stage_single_bundle(
         is_omni=is_omni,
         release_date=release_date,
         enforce_audio_t_ge_1=enforce_audio_t_ge_1,
+        clamp_vision_cal_a_min=clamp_vision_cal_a_min,
     )
     cfg_path.write_text(json.dumps(patched_cfg, indent=2) + "\n", encoding="utf-8")
     sums = write_sha256sums(dst_dir)
@@ -160,6 +175,12 @@ def main() -> None:
     )
     ap.add_argument("--release-date", default="2026-12-01")
     ap.add_argument("--no-audio-guardrail", action="store_true")
+    ap.add_argument(
+        "--clamp-vision-cal-a-min",
+        type=float,
+        default=None,
+        help="Optional lower bound on vision_cal_a entries (e.g. 0.0 to enforce T>=1.0 on vision noul/choice).",
+    )
     ap.add_argument("--push", action="store_true", help="Push staged v2.1.1 bundles to private HF repos (requires explicit approval).")
     ap.add_argument("--tag", default="v2.1.1")
     args = ap.parse_args()
@@ -167,6 +188,7 @@ def main() -> None:
     t0 = time.time()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     enforce_audio = not args.no_audio_guardrail
+    clamp_vision = args.clamp_vision_cal_a_min
 
     vl_receipt = json.loads((args.cal_dir / "vl_v21_calibration_receipt.json").read_text(encoding="utf-8"))
     omni_receipt = json.loads((args.cal_dir / "omni_v21_calibration_receipt.json").read_text(encoding="utf-8"))
@@ -179,6 +201,7 @@ def main() -> None:
             is_omni=False,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
         "vl_fp8": stage_single_bundle(
             args.bucket_dir / "r1_vl_archive_20261130/stage_vl_v21_fp8",
@@ -187,6 +210,7 @@ def main() -> None:
             is_omni=False,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
         "omni_bf16": stage_single_bundle(
             args.bucket_dir / "r3_omni_archive_20261130/stage_omni_v21_bf16",
@@ -195,6 +219,7 @@ def main() -> None:
             is_omni=True,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
         "omni_fp8": stage_single_bundle(
             args.bucket_dir / "r3_omni_archive_20261130/stage_omni_v21_fp8",
@@ -203,6 +228,7 @@ def main() -> None:
             is_omni=True,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
     }
 
@@ -244,6 +270,8 @@ def main() -> None:
         "version": args.tag,
         "cal_dir": str(args.cal_dir),
         "out_dir": str(args.out_dir),
+        "enforce_audio_t_ge_1": enforce_audio,
+        "clamp_vision_cal_a_min": clamp_vision,
         "pushed_to_hub": bool(args.push),
         "push_receipts": push_receipts,
         "bundles": bundles,

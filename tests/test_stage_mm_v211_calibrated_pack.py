@@ -79,3 +79,38 @@ def test_stage_single_bundle_non_destructive_and_sha256(tmp_path: Path):
     # Original untouched
     orig_cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
     assert orig_cfg["decision_config"]["cal_a"] == [0, 0, 0]
+
+
+def test_apply_mm_calibration_patch_clamps_vision_cal_a_min():
+    mod = _load_module()
+    base_cfg = {
+        "model_type": "herb_multimodal",
+        "decision_config": {"cal_a": [0.0, 0.0, 0.0], "cal_b": [0.0, 0.0, 0.0]},
+        "vision_cal_a": [0.0, 0.0, 0.0],
+        "vision_cal_b": [0.0, 0.0, 0.0],
+    }
+    patch = {
+        "decision_config.cal_a": [0.40, 0.41, 0.70],
+        "decision_config.cal_b": [0.03, -0.41, 0.0],
+        "vision_cal_a": [0.8914, 0.0, -0.2709],
+        "vision_cal_b": [-0.12, 0.0, 0.05],
+    }
+    patched, notes = mod.apply_mm_calibration_patch(
+        base_cfg,
+        patch,
+        is_omni=False,
+        clamp_vision_cal_a_min=0.0,
+    )
+    assert patched["vision_cal_a"] == [0.8914, 0.0, 0.0]
+    assert patched["vision_cal_b"] == [-0.12, 0.0, 0.05]
+    assert len(notes) == 1
+    assert "Vision guardrail" in notes[0]
+
+    # Non-finite clamp rejected
+    with pytest.raises(ValueError):
+        mod.apply_mm_calibration_patch(
+            base_cfg,
+            patch,
+            is_omni=False,
+            clamp_vision_cal_a_min=float("nan"),
+        )
