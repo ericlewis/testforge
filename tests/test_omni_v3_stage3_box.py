@@ -254,3 +254,108 @@ def test_spatial_box_head_v3_peak_window_focuses_on_cross_ref_and_preserves_sing
     assert out_single["box"].shape == (4,)
 
 
+def test_real_box_grounding_pool_and_cli_flags(tmp_path) -> None:
+    import json
+    import random
+    import sys
+    from pathlib import Path
+    from PIL import Image
+
+    repo = Path(__file__).resolve().parent.parent
+    for p in (str(repo / "src"), str(repo / "scripts")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    from train_omni_v3_stage3_box import (
+        build_stage3_box_arg_parser,
+        load_real_box_grounding_pool,
+        sample_real_or_procedural_box_pair,
+    )
+
+    # Create tiny real_box_grounding_v1 fixture matching #1057 schema
+    img_dir = tmp_path / "images" / "s00"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (200, 50, 50)).save(img_dir / "sc1.jpg")
+    Image.new("RGB", (32, 32), (50, 200, 50)).save(img_dir / "ex1.jpg")
+    Image.new("RGB", (64, 64), (50, 50, 200)).save(img_dir / "sc2.jpg")
+    Image.new("RGB", (32, 32), (200, 200, 50)).save(img_dir / "ex2.jpg")
+
+    rows = [
+        {
+            "id": "rbg_000001",
+            "split": "train",
+            "source": "hao05/refcocoplus_train",
+            "license": "MIT",
+            "license_tier": "commercial_clean",
+            "regime": "full_scene",
+            "present": True,
+            "gt_box": [0.1, 0.2, 0.6, 0.7],
+            "scene_rel": "images/s00/sc1.jpg",
+            "exemplar_rel": "images/s00/ex1.jpg",
+            "scene_path": "/nonexistent/abs/path/sc1.jpg",
+            "exemplar_path": "/nonexistent/abs/path/ex1.jpg",
+            "description": "red square",
+        },
+        {
+            "id": "rbg_000002",
+            "split": "train",
+            "source": "hao05/refcocoplus_train",
+            "license": "MIT",
+            "license_tier": "commercial_clean",
+            "regime": "same_scene_hard_neg",
+            "present": False,
+            "gt_box": None,
+            "scene_rel": "images/s00/sc2.jpg",
+            "exemplar_rel": "images/s00/ex2.jpg",
+            "scene_path": "/nonexistent/abs/path/sc2.jpg",
+            "exemplar_path": "/nonexistent/abs/path/ex2.jpg",
+            "description": "absent item",
+        },
+        {
+            "id": "rbg_leaked_val",
+            "split": "val",
+            "present": True,
+            "gt_box": [0.1, 0.1, 0.5, 0.5],
+            "scene_rel": "images/s00/sc1.jpg",
+            "exemplar_rel": "images/s00/ex1.jpg",
+        },
+    ]
+    (tmp_path / "shard_00.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    (tmp_path / "eval_firewall_receipt.json").write_text(
+        json.dumps({"verdict": "GO", "total_violations": 0}), encoding="utf-8"
+    )
+
+    pres, ab = load_real_box_grounding_pool(tmp_path, require_firewall_go=True)
+    assert len(pres) == 1 and len(ab) == 1  # val split excluded; scene_rel resolved over nonexistent abs path!
+    assert pres[0]["gt_box"] == [0.1, 0.2, 0.6, 0.7]
+
+    rng = random.Random(42)
+    s_p = sample_real_or_procedural_box_pair(
+        rng, absent_prob=0.0, real_present_pool=pres, real_absent_pool=ab, real_box_prob=1.0
+    )
+    assert s_p["present"] is True and s_p["gt_box"] == [0.1, 0.2, 0.6, 0.7]
+    s_a = sample_real_or_procedural_box_pair(
+        rng, absent_prob=1.0, real_present_pool=pres, real_absent_pool=ab, real_box_prob=1.0
+    )
+    assert s_a["present"] is False and s_a["gt_box"] is None
+
+    parser = build_stage3_box_arg_parser()
+    parsed = parser.parse_args(
+        [
+            "--base-v114", "/tmp/b",
+            "--omni-v21", "/tmp/o",
+            "--w25-ckpt", "/tmp/w.safetensors",
+            "--sealed-box-manifest", "/tmp/m.jsonl",
+            "--out-dir", "/tmp/out",
+            "--init-box-head", "/tmp/bh.safetensors",
+            "--init-box-lora", "/tmp/bl.safetensors",
+            "--real-box-dir", str(tmp_path),
+            "--real-box-prob", "0.85",
+        ]
+    )
+    assert parsed.real_box_dir == tmp_path
+    assert parsed.real_box_prob == 0.85
+    assert str(parsed.init_box_head) == "/tmp/bh.safetensors"
+    assert str(parsed.init_box_lora) == "/tmp/bl.safetensors"
+
+
