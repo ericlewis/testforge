@@ -176,7 +176,9 @@ def eval_checkpoint_suite(
     from transformers import AutoModelForMultipleChoice
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    model = AutoModelForMultipleChoice.from_pretrained(str(ckpt_dir), trust_remote_code=True).to(dev).eval()
+    model = AutoModelForMultipleChoice.from_pretrained(
+        str(ckpt_dir), trust_remote_code=True, attn_implementation="sdpa"
+    ).to(dev).eval()
 
     # ex418 canary
     st = {"invoice": {"id": "inv-1", "status": "paid", "method": "ach"}}
@@ -228,8 +230,8 @@ def eval_checkpoint_suite(
             "brier": round(float(np.mean(briers)), 5),
         }
 
-    # Macro-average across the 4 held-out H2 knowledge splits
-    h2_keys = [k for k in ("v38_pyexec", "v39_arts_math", "v41_causal", "v45_real_causal_math") if k in res["splits"]]
+    # Macro-average across the held-out H2 knowledge splits (exclude non-regression splits)
+    h2_keys = [k for k in res["splits"] if k not in ("v11_val_balanced", "nli_144_confirmation")]
     if h2_keys:
         res["h2_probe_macro_acc"] = round(sum(res["splits"][k]["acc"] for k in h2_keys) / len(h2_keys), 5)
         res["h2_probe_macro_nll"] = round(sum(res["splits"][k]["nll"] for k in h2_keys) / len(h2_keys), 5)
@@ -258,15 +260,26 @@ def main() -> None:
     ap.add_argument("--encoder-lr", type=float, default=1.2e-5)
     ap.add_argument("--head-lr", type=float, default=4.0e-5)
     ap.add_argument("--beta-lwf", type=float, default=0.40)
+    ap.add_argument(
+        "--target-files",
+        nargs="+",
+        default=[f"{tag}={fname}" for tag, fname in TARGET_FILES],
+        help="List of tag=filename entries under stage3_ready/.",
+    )
     args = ap.parse_args()
 
     t0 = time.time()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     s3_dir = args.bucket_dir / "stage3_ready"
 
+    parsed_targets = []
+    for spec in args.target_files:
+        tag, fname = spec.split("=", 1)
+        parsed_targets.append((tag.strip(), fname.strip()))
+
     target_train_rows: list[dict[str, Any]] = []
     probe_sets: dict[str, list[dict[str, Any]]] = {}
-    for tag, fname in TARGET_FILES:
+    for tag, fname in parsed_targets:
         p = s3_dir / fname
         rows = pq.read_table(p).to_pylist()
         holdout, tr = split_disjoint_rows(
