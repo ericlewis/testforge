@@ -4,6 +4,7 @@ pub mod box_head;
 pub mod head;
 pub mod media_cache;
 pub mod nn_ops;
+pub mod omni_v3;
 pub mod quant;
 pub mod span_head;
 pub mod ultrabert;
@@ -132,29 +133,31 @@ fn load_span_adapters(
     Ok(registry)
 }
 
-fn load_router_adapter(
+fn load_named_adapter(
+    adapter_name: &str,
+    default_filename: &str,
     model_ref: &str,
     span_adapters_dir: Option<&Path>,
-    router_adapter_path: Option<&Path>,
+    explicit_path: Option<&Path>,
     backbone: &mut UltrabertBackbone,
     device: &Device,
     dtype: DType,
 ) -> Result<bool> {
-    let path: Option<PathBuf> = match router_adapter_path {
+    let path: Option<PathBuf> = match explicit_path {
         Some(p) => {
             if !p.is_file() {
-                bail!("Router adapter file does not exist: {}", p.display());
+                bail!("{adapter_name} adapter file does not exist: {}", p.display());
             }
             Some(p.to_path_buf())
         }
         None => {
             let from_span_dir = span_adapters_dir
-                .map(|d| d.join("router_lora.safetensors"))
+                .map(|d| d.join(default_filename))
                 .filter(|p| p.is_file());
             from_span_dir.or_else(|| {
                 let local_model = Path::new(model_ref);
                 if local_model.is_dir() {
-                    let candidate = local_model.join("adapters").join("router_lora.safetensors");
+                    let candidate = local_model.join("adapters").join(default_filename);
                     candidate.is_file().then_some(candidate)
                 } else {
                     None
@@ -166,20 +169,42 @@ fn load_router_adapter(
         return Ok(false);
     };
 
-    let weights = SpanAdapterWeights::load_safetensors(
-        "router",
-        &path,
-        &SpanHeadConfig::default(),
-        None,
-        device,
-        dtype,
-    )?;
+    let weights = if adapter_name == "box" {
+        let raw = candle_core::safetensors::load(&path, device)
+            .with_context(|| format!("loading box adapter safetensors {}", path.display()))?;
+        let normalized: HashMap<String, Tensor> = raw
+            .into_iter()
+            .map(|(k, v)| {
+                let clean = k
+                    .replace(".box_lora_A", ".lora_A")
+                    .replace(".box_lora_B", ".lora_B");
+                (clean, v)
+            })
+            .collect();
+        SpanAdapterWeights::from_tensors(
+            adapter_name,
+            normalized,
+            &SpanHeadConfig::default(),
+            None,
+            device,
+            dtype,
+        )?
+    } else {
+        SpanAdapterWeights::load_safetensors(
+            adapter_name,
+            &path,
+            &SpanHeadConfig::default(),
+            None,
+            device,
+            dtype,
+        )?
+    };
     backbone.attach_span_adapter(&weights)?;
     tracing::info!(
-        adapter = "router",
+        adapter = adapter_name,
         path = %path.display(),
         lora_layers = weights.lora_layers.len(),
-        "Loaded router LoRA adapter"
+        "Loaded LoRA adapter"
     );
     Ok(true)
 }
@@ -248,6 +273,7 @@ pub struct HerbEngine {
     pub box_head: Option<SpatialBoxHead>,
     pub span_registry: TaskLoRARegistry,
     pub text_adapters: HashSet<String>,
+    pub box_lora_loaded: bool,
 
     pub vision_max_num_patches: usize,
     pub vision_global_prefix: bool,
@@ -341,6 +367,37 @@ impl HerbEngine {
         span_adapters_dir: Option<&Path>,
         router_adapter_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_with_all_adapters(
+            model_ref,
+            device,
+            dtype,
+            max_pos_override,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+            span_adapters_dir,
+            router_adapter_path,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_all_adapters(
+        model_ref: &str,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+        span_adapters_dir: Option<&Path>,
+        router_adapter_path: Option<&Path>,
+        box_adapter_path: Option<&Path>,
+    ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
         if files.is_multimodal {
             return Self::load_multimodal(
@@ -356,6 +413,7 @@ impl HerbEngine {
                 allow_any_model,
                 span_adapters_dir,
                 router_adapter_path,
+                box_adapter_path,
             );
         }
 
@@ -409,7 +467,9 @@ impl HerbEngine {
         let span_registry =
             load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
         let mut text_adapters = HashSet::new();
-        if load_router_adapter(
+        if load_named_adapter(
+            "router",
+            "router_lora.safetensors",
             model_ref,
             span_adapters_dir,
             router_adapter_path,
@@ -461,6 +521,7 @@ impl HerbEngine {
             box_head: None,
             span_registry,
             text_adapters,
+            box_lora_loaded: false,
             vision_max_num_patches: 256,
             vision_global_prefix: false,
             vision_fusion_tok_attn: false,
@@ -498,6 +559,7 @@ impl HerbEngine {
         allow_any_model: bool,
         span_adapters_dir: Option<&Path>,
         router_adapter_path: Option<&Path>,
+        box_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
@@ -541,7 +603,9 @@ impl HerbEngine {
         let span_registry =
             load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
         let mut text_adapters = HashSet::new();
-        if load_router_adapter(
+        if load_named_adapter(
+            "router",
+            "router_lora.safetensors",
             model_ref,
             span_adapters_dir,
             router_adapter_path,
@@ -551,6 +615,16 @@ impl HerbEngine {
         )? {
             text_adapters.insert("router".to_string());
         }
+        let box_lora_loaded = load_named_adapter(
+            "box",
+            "box_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            box_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )?;
 
         let capabilities = ModelCapabilities {
             vision: true,
@@ -685,6 +759,7 @@ impl HerbEngine {
             box_head,
             span_registry,
             text_adapters,
+            box_lora_loaded,
             vision_max_num_patches: mm_cfg.vision_max_num_patches,
             vision_global_prefix: mm_cfg.vision_global_prefix,
             vision_fusion_tok_attn: mm_cfg.vision_fusion_tok_attn,
@@ -1293,10 +1368,12 @@ impl HerbEngine {
 
         // Single packed varlen FA2 (CUDA) or batched (CPU) backbone pass for all N box questions
         let txt_refs: Vec<&[u32]> = txt_ids_list.iter().map(|v| v.as_slice()).collect();
-        let last_h_vec = self.backbone.forward_last_hidden(
+        let box_adapter = self.box_lora_loaded.then_some("box");
+        let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
             &txt_refs,
             Some(&pref_refs),
             self.tokenizer.pad_id,
+            box_adapter,
         )?;
 
         // Embed all query tokens in one contiguous lookup
@@ -1498,10 +1575,12 @@ impl HerbEngine {
             .embed_ids(&txt_ids[q_s..q_e])?
             .to_dtype(DType::F32)?;
 
-        let last_h_vec = self.backbone.forward_last_hidden(
+        let box_adapter = self.box_lora_loaded.then_some("box");
+        let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
             &[txt_ids.as_slice()],
             Some(&[Some(prefix)]),
             self.tokenizer.pad_id,
+            box_adapter,
         )?;
         let last_h = &last_h_vec[0];
 
