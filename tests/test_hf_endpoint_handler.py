@@ -828,7 +828,7 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(plan["container_command"], [])
             self.assertEqual(plan["container_args"], [])
             self.assertEqual(plan["custom_image"]["credentials"]["password"], "<redacted>")
-            self.assertEqual(plan["scaling"], {"min_replica": 1, "max_replica": 8, "scale_to_zero_timeout": 30})
+            self.assertEqual(plan["scaling"], {"min_replica": 1, "max_replica": 8, "scale_to_zero_timeout": None})
             self.assertEqual(plan["env"]["HERB_DTYPE"], "auto")
 
             # 4. --dry-run exits 0 cleanly without instantiating HfApi
@@ -870,7 +870,7 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(plan380["runtime"], "rust")
             self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-cc2b598")
             self.assertEqual(plan380["custom_image"]["port"], 8000)
-            self.assertEqual(plan380["scaling"], {"min_replica": 1, "max_replica": 5, "scale_to_zero_timeout": 15})
+            self.assertEqual(plan380["scaling"], {"min_replica": 1, "max_replica": 5, "scale_to_zero_timeout": None})
             self.assertEqual(plan380["env"]["HERB_WARMUP"], "1")
             self.assertEqual(plan380["env"]["HERB_DTYPE"], "auto")
             preset_args = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--max-replica", "2"])
