@@ -297,6 +297,8 @@ def test_end_to_end_synthetic_build_blocks_vela3_collisions_and_zero_mass(tmp_pa
 
     assert receipt["verdict"] == "GO"
     assert receipt["total_violations"] == 0
+    assert receipt["firewall_text_hash_count"] == 1
+    assert receipt["firewall_case_id_count"] == 1
     assert receipt["post_audit"]["total_violations"] == 0
     assert receipt["rows_emitted"] > 0
     assert receipt["teacher_probs_rows"] > 0
@@ -385,3 +387,58 @@ def test_live_bucket_plan_only_cli_matches_committed_manifest(tmp_path: Path) ->
     # Verify launch_cluster_h_8gpu.sh `--firewall` CLI alias parses cleanly
     parsed = chp.parse_args(["--bucket-root", str(tmp_path), "--firewall", str(tmp_path / "fw.json"), "--out-dir", str(tmp_path / "out")])
     assert parsed.firewall_path == tmp_path / "fw.json"
+
+
+def test_fail_closed_when_firewall_missing_or_empty(tmp_path: Path) -> None:
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(json.dumps({"schema_version": "typed_decisions_master_v1", "shards": []}), encoding="utf-8")
+
+    # 1. Missing --firewall path fails closed with SystemExit
+    with pytest.raises(SystemExit):
+        chp.main(
+            [
+                "--bucket-root",
+                str(tmp_path),
+                "--manifest",
+                str(manifest_file),
+                "--firewall",
+                str(tmp_path / "missing_eval_firewall.json"),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--total-rows",
+                "100",
+                "--allow-small-total",
+            ]
+        )
+
+    # 2. Empty text_hashes firewall index fails closed with SystemExit
+    empty_fw = tmp_path / "empty_fw.json"
+    EvalFirewallIndex().save(empty_fw)
+    with pytest.raises(SystemExit):
+        chp.main(
+            [
+                "--bucket-root",
+                str(tmp_path),
+                "--manifest",
+                str(manifest_file),
+                "--firewall",
+                str(empty_fw),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--total-rows",
+                "100",
+                "--allow-small-total",
+            ]
+        )
+
+    # 3. Direct function call without non-empty firewall fails closed
+    cfg = load_from_scratch_mixture_config(_REPO_ROOT / "configs" / "from_scratch_mixture_v1.json")
+    with pytest.raises(RuntimeError, match="Fail-closed firewall guard"):
+        chp.build_cluster_h_clean_slate_pack(
+            cfg=cfg,
+            manifest={"shards": []},
+            out_dir=tmp_path / "out",
+            total_rows=100,
+            bucket_root=tmp_path,
+            firewall_index=EvalFirewallIndex(),
+        )
