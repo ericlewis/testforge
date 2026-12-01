@@ -77,6 +77,8 @@ def test_cluster_h_manifest_v1_two_tier_floors_and_no_blocked_shards() -> None:
 
     staging_shards = plan["staging_shards"]
     assert len(staging_shards) == 26
+    assert [s["rel_path"] for s in plan["selected_shards"]] == staging_shards
+    assert sum(int(s["target_rows"]) for s in plan["selected_shards"]) > 380_000
     for rel in staging_shards:
         blocked, reason = is_path_explicitly_blocked(rel, cfg, split="train")
         assert not blocked, f"Blocked shard leaked into staging_shards: {rel} ({reason})"
@@ -376,5 +378,10 @@ def test_live_bucket_plan_only_cli_matches_committed_manifest(tmp_path: Path) ->
     assert live_plan["two_tier_summary"] == committed_plan["two_tier_summary"]
     assert live_plan["protected_replay_summary"] == committed_plan["protected_replay_summary"]
     assert live_plan["staging_shards"] == committed_plan["staging_shards"]
+    assert live_plan["selected_shards"] == committed_plan["selected_shards"]
     assert live_plan["staging_shard_target_rows"] == committed_plan["staging_shard_target_rows"]
     assert len(live_plan["blocked_shards_excluded"]) == len(committed_plan["blocked_shards_excluded"])
+
+    # Verify launch_cluster_h_8gpu.sh `--firewall` CLI alias parses cleanly
+    parsed = chp.parse_args(["--bucket-root", str(tmp_path), "--firewall", str(tmp_path / "fw.json"), "--out-dir", str(tmp_path / "out")])
+    assert parsed.firewall_path == tmp_path / "fw.json"

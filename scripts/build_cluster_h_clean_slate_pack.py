@@ -371,6 +371,10 @@ def build_cluster_h_plan(
             ),
         },
         "staging_shards": sorted(shard_rel_paths_needed),
+        "selected_shards": [
+            {"rel_path": rel, "target_rows": int(shard_totals[rel])}
+            for rel in sorted(shard_rel_paths_needed)
+        ],
         "staging_shard_target_rows": dict(sorted(shard_totals.items())),
         "blocked_shards_excluded": blocked_shards,
         "buckets": bucket_plans,
@@ -763,9 +767,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--total-rows", type=int, default=DEFAULT_TOTAL_ROWS, help="Target total rows (250000..500000)")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH)
+    parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--bucket-root", type=Path, default=Path("~/bucket"))
-    parser.add_argument("--firewall-path", type=Path, default=DEFAULT_FIREWALL_PATH)
+    parser.add_argument("--firewall-path", "--firewall", dest="firewall_path", type=Path, default=DEFAULT_FIREWALL_PATH)
     parser.add_argument("--plan-only", action="store_true", help="Emit configs/cluster_h_clean_slate_manifest_v1.json only")
     parser.add_argument("--plan-out", type=Path, default=DEFAULT_PLAN_OUT)
     parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for parquet + manifest.json + receipt")
@@ -781,9 +785,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     cfg = load_from_scratch_mixture_config(args.config)
-    manifest_path = args.manifest.expanduser()
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     bucket_root = args.bucket_root.expanduser()
+    manifest_path = (
+        args.manifest.expanduser()
+        if args.manifest is not None
+        else (bucket_root / "data_packs" / "typed_decisions_master_v1" / "manifest.json")
+    )
+    if not manifest_path.is_file():
+        manifest_path = DEFAULT_MANIFEST_PATH.expanduser()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     if args.plan_only:
         plan = build_cluster_h_plan(
