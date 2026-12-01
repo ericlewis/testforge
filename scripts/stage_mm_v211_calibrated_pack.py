@@ -59,6 +59,10 @@ def apply_mm_calibration_patch(
     is_omni: bool,
     release_date: str = "2026-12-01",
     enforce_audio_t_ge_1: bool = True,
+    enforce_omni_t_ge_1: bool = True,
+    inherit_vision_noul_from_text: bool = True,
+    inherit_score_from_text: bool = True,
+    clamp_vision_cal_a_min: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Returns `(patched_config, guardrail_notes)` without mutating `cfg`."""
     out = json.loads(json.dumps(cfg))
@@ -72,9 +76,40 @@ def apply_mm_calibration_patch(
     dc["release_date"] = str(release_date)
     out["decision_config"] = dc
 
+    text_cal_a = _validate_cal3(dc["cal_a"], "decision_config.cal_a") if "cal_a" in dc else None
+    text_cal_b = _validate_cal3(dc["cal_b"], "decision_config.cal_b") if "cal_b" in dc else None
+
     if "vision_cal_a" in patch and "vision_cal_b" in patch:
-        out["vision_cal_a"] = _validate_cal3(patch["vision_cal_a"], "vision_cal_a")
-        out["vision_cal_b"] = _validate_cal3(patch["vision_cal_b"], "vision_cal_b")
+        va = _validate_cal3(patch["vision_cal_a"], "vision_cal_a")
+        vb = _validate_cal3(patch["vision_cal_b"], "vision_cal_b")
+        # #151 OOD fix 1: inherit text cal_a[2]/cal_b[2] for vision noul (POPE-only fit regresses unseen MME)
+        if inherit_vision_noul_from_text and text_cal_a is not None and text_cal_b is not None:
+            notes.append(
+                f"Vision noul guardrail (#151): inherited text cal_a[2]={text_cal_a[2]} "
+                f"(was POPE-fit {va[2]}) & cal_b[2]={text_cal_b[2]} to protect unseen MME"
+            )
+            va[2] = text_cal_a[2]
+            vb[2] = text_cal_b[2]
+        # #151 OOD fix 2: prevent silent score ([1]) uncalibrated drop when [0] disables text fallback
+        if inherit_score_from_text and text_cal_a is not None and text_cal_b is not None:
+            if abs(va[1]) < 1e-9 and abs(vb[1]) < 1e-9:
+                va[1] = text_cal_a[1]
+                vb[1] = text_cal_b[1]
+                notes.append(
+                    f"Vision score fallback fix (#151): inherited text cal_a[1]={text_cal_a[1]}, cal_b[1]={text_cal_b[1]}"
+                )
+        if clamp_vision_cal_a_min is not None:
+            floor = float(clamp_vision_cal_a_min)
+            if not math.isfinite(floor):
+                raise ValueError(f"clamp_vision_cal_a_min must be finite, got {clamp_vision_cal_a_min!r}")
+            if any(v < floor - 1e-6 for v in va):
+                clamped = [round(max(floor, v), 6) for v in va]
+                notes.append(
+                    f"Vision guardrail triggered (a={va} < {floor}); clamped to {clamped} to protect OOD vision noul/choice calibration"
+                )
+                va = clamped
+        out["vision_cal_a"] = va
+        out["vision_cal_b"] = vb
 
     if is_omni:
         if "audio_cal_a" in patch and "audio_cal_b" in patch:
@@ -86,12 +121,34 @@ def apply_mm_calibration_patch(
                     f"Audio guardrail triggered (a={aa} has T<1); clamping negative entries to 0.0 to protect OOD ADB-v0"
                 )
                 aa = [max(0.0, v) for v in aa]
+            if inherit_score_from_text and text_cal_a is not None and text_cal_b is not None:
+                if abs(aa[1]) < 1e-9 and abs(ab[1]) < 1e-9:
+                    aa[1] = text_cal_a[1]
+                    ab[1] = text_cal_b[1]
+                    notes.append(
+                        f"Audio score fallback fix (#151): inherited text cal_a[1]={text_cal_a[1]}, cal_b[1]={text_cal_b[1]}"
+                    )
             out["audio_cal_a"] = aa
             out["audio_cal_b"] = ab
 
         if "omni_cal_a" in patch and "omni_cal_b" in patch:
-            out["omni_cal_a"] = _validate_cal3(patch["omni_cal_a"], "omni_cal_a")
-            out["omni_cal_b"] = _validate_cal3(patch["omni_cal_b"], "omni_cal_b")
+            oa = _validate_cal3(patch["omni_cal_a"], "omni_cal_a")
+            ob = _validate_cal3(patch["omni_cal_b"], "omni_cal_b")
+            # #151 OOD fix 2: clamp omni_cal_a < 0 (T < 1) -> 0.0
+            if enforce_omni_t_ge_1 and any(v < -1e-6 for v in oa):
+                notes.append(
+                    f"Omni guardrail triggered (#151, a={oa} has T<1); clamping negative entries to 0.0"
+                )
+                oa = [max(0.0, v) for v in oa]
+            if inherit_score_from_text and text_cal_a is not None and text_cal_b is not None:
+                if abs(oa[1]) < 1e-9 and abs(ob[1]) < 1e-9:
+                    oa[1] = text_cal_a[1]
+                    ob[1] = text_cal_b[1]
+                    notes.append(
+                        f"Omni score fallback fix (#151): inherited text cal_a[1]={text_cal_a[1]}, cal_b[1]={text_cal_b[1]}"
+                    )
+            out["omni_cal_a"] = oa
+            out["omni_cal_b"] = ob
 
     return out, notes
 
@@ -104,6 +161,10 @@ def stage_single_bundle(
     is_omni: bool,
     release_date: str = "2026-12-01",
     enforce_audio_t_ge_1: bool = True,
+    enforce_omni_t_ge_1: bool = True,
+    inherit_vision_noul_from_text: bool = True,
+    inherit_score_from_text: bool = True,
+    clamp_vision_cal_a_min: float | None = None,
 ) -> dict[str, Any]:
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
@@ -122,6 +183,10 @@ def stage_single_bundle(
         is_omni=is_omni,
         release_date=release_date,
         enforce_audio_t_ge_1=enforce_audio_t_ge_1,
+        enforce_omni_t_ge_1=enforce_omni_t_ge_1,
+        inherit_vision_noul_from_text=inherit_vision_noul_from_text,
+        inherit_score_from_text=inherit_score_from_text,
+        clamp_vision_cal_a_min=clamp_vision_cal_a_min,
     )
     cfg_path.write_text(json.dumps(patched_cfg, indent=2) + "\n", encoding="utf-8")
     sums = write_sha256sums(dst_dir)
@@ -160,6 +225,15 @@ def main() -> None:
     )
     ap.add_argument("--release-date", default="2026-12-01")
     ap.add_argument("--no-audio-guardrail", action="store_true")
+    ap.add_argument("--no-omni-guardrail", action="store_true")
+    ap.add_argument("--no-inherit-vision-noul", action="store_true")
+    ap.add_argument("--no-inherit-score", action="store_true")
+    ap.add_argument(
+        "--clamp-vision-cal-a-min",
+        type=float,
+        default=None,
+        help="Optional lower bound on vision_cal_a entries (e.g. 0.0 to enforce T>=1.0 on vision noul/choice).",
+    )
     ap.add_argument("--push", action="store_true", help="Push staged v2.1.1 bundles to private HF repos (requires explicit approval).")
     ap.add_argument("--tag", default="v2.1.1")
     args = ap.parse_args()
@@ -167,6 +241,10 @@ def main() -> None:
     t0 = time.time()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     enforce_audio = not args.no_audio_guardrail
+    enforce_omni = not args.no_omni_guardrail
+    inherit_vision_noul = not args.no_inherit_vision_noul
+    inherit_score = not args.no_inherit_score
+    clamp_vision = args.clamp_vision_cal_a_min
 
     vl_receipt = json.loads((args.cal_dir / "vl_v21_calibration_receipt.json").read_text(encoding="utf-8"))
     omni_receipt = json.loads((args.cal_dir / "omni_v21_calibration_receipt.json").read_text(encoding="utf-8"))
@@ -179,6 +257,10 @@ def main() -> None:
             is_omni=False,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            enforce_omni_t_ge_1=enforce_omni,
+            inherit_vision_noul_from_text=inherit_vision_noul,
+            inherit_score_from_text=inherit_score,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
         "vl_fp8": stage_single_bundle(
             args.bucket_dir / "r1_vl_archive_20261130/stage_vl_v21_fp8",
@@ -187,6 +269,10 @@ def main() -> None:
             is_omni=False,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            enforce_omni_t_ge_1=enforce_omni,
+            inherit_vision_noul_from_text=inherit_vision_noul,
+            inherit_score_from_text=inherit_score,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
         "omni_bf16": stage_single_bundle(
             args.bucket_dir / "r3_omni_archive_20261130/stage_omni_v21_bf16",
@@ -195,6 +281,10 @@ def main() -> None:
             is_omni=True,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            enforce_omni_t_ge_1=enforce_omni,
+            inherit_vision_noul_from_text=inherit_vision_noul,
+            inherit_score_from_text=inherit_score,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
         "omni_fp8": stage_single_bundle(
             args.bucket_dir / "r3_omni_archive_20261130/stage_omni_v21_fp8",
@@ -203,6 +293,10 @@ def main() -> None:
             is_omni=True,
             release_date=args.release_date,
             enforce_audio_t_ge_1=enforce_audio,
+            enforce_omni_t_ge_1=enforce_omni,
+            inherit_vision_noul_from_text=inherit_vision_noul,
+            inherit_score_from_text=inherit_score,
+            clamp_vision_cal_a_min=clamp_vision,
         ),
     }
 
@@ -244,6 +338,11 @@ def main() -> None:
         "version": args.tag,
         "cal_dir": str(args.cal_dir),
         "out_dir": str(args.out_dir),
+        "enforce_audio_t_ge_1": enforce_audio,
+        "enforce_omni_t_ge_1": enforce_omni,
+        "inherit_vision_noul_from_text": inherit_vision_noul,
+        "inherit_score_from_text": inherit_score,
+        "clamp_vision_cal_a_min": clamp_vision,
         "pushed_to_hub": bool(args.push),
         "push_receipts": push_receipts,
         "bundles": bundles,
