@@ -864,7 +864,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(
             "start_proj.weight".to_string(),
-            Tensor::ones((proj_dim, hidden_size), DType::F32, &dev)? * 0.01,
+            (Tensor::ones((proj_dim, hidden_size), DType::F32, &dev)? * 0.01)?,
         );
         map.insert(
             "start_proj.bias".to_string(),
@@ -872,7 +872,7 @@ mod tests {
         );
         map.insert(
             "end_proj.weight".to_string(),
-            Tensor::ones((proj_dim, hidden_size), DType::F32, &dev)? * 0.01,
+            (Tensor::ones((proj_dim, hidden_size), DType::F32, &dev)? * 0.01)?,
         );
         map.insert(
             "end_proj.bias".to_string(),
@@ -880,12 +880,12 @@ mod tests {
         );
         map.insert(
             "start_out.weight".to_string(),
-            Tensor::ones((1, proj_dim), DType::F32, &dev)? * 0.05,
+            (Tensor::ones((1, proj_dim), DType::F32, &dev)? * 0.05)?,
         );
         map.insert("start_out.bias".to_string(), Tensor::zeros(1, DType::F32, &dev)?);
         map.insert(
             "end_out.weight".to_string(),
-            Tensor::ones((1, proj_dim), DType::F32, &dev)? * 0.05,
+            (Tensor::ones((1, proj_dim), DType::F32, &dev)? * 0.05)?,
         );
         map.insert("end_out.bias".to_string(), Tensor::zeros(1, DType::F32, &dev)?);
         map.insert(
@@ -902,11 +902,11 @@ mod tests {
         );
         map.insert(
             "label_proj.weight".to_string(),
-            Tensor::ones((proj_dim, hidden_size), DType::F32, &dev)? * 0.02,
+            (Tensor::ones((proj_dim, hidden_size), DType::F32, &dev)? * 0.02)?,
         );
         map.insert(
             "present.weight".to_string(),
-            Tensor::ones((1, hidden_size + 1), DType::F32, &dev)? * 0.1,
+            (Tensor::ones((1, hidden_size + 1), DType::F32, &dev)? * 0.1)?,
         );
         map.insert("present.bias".to_string(), Tensor::zeros(1, DType::F32, &dev)?);
         map.insert(
