@@ -106,6 +106,20 @@ def default_phase5c_8gpu_arms() -> list[Phase5CArmSpec]:
     ]
 
 
+def cluster_h_phase_b_arms() -> list[Phase5CArmSpec]:
+    """Track-1 Cluster H Phase B 8-GPU super-teacher KD arms (`all` lineage matching WINNER_A)."""
+    return [
+        Phase5CArmSpec("ch150_kd_wsd1_s1", gpu_id=0, license_tier="all", steps=2000, head_warmup_steps=200, lr_backbone=2.5e-5, lr_head=2.0e-4, schedule="wsd_1sqrt", tau=1.8, alpha_logit=0.70, alpha_hid=0.15, alpha_rel=0.15, seed=20261211),
+        Phase5CArmSpec("ch150_kd_cos_s2", gpu_id=1, license_tier="all", steps=2000, head_warmup_steps=200, lr_backbone=2.5e-5, lr_head=2.0e-4, schedule="cosine", tau=1.8, alpha_logit=0.70, alpha_hid=0.15, alpha_rel=0.15, seed=20261212),
+        Phase5CArmSpec("ch150_kd_t20_s3", gpu_id=2, license_tier="all", steps=2000, head_warmup_steps=200, lr_backbone=2.0e-5, lr_head=2.0e-4, schedule="wsd_1sqrt", tau=2.0, alpha_logit=0.70, alpha_hid=0.15, alpha_rel=0.15, seed=20261213),
+        Phase5CArmSpec("ch150_kd_hid20_s4", gpu_id=3, license_tier="all", steps=2000, head_warmup_steps=200, lr_backbone=2.5e-5, lr_head=2.0e-4, schedule="wsd_1sqrt", tau=1.8, alpha_logit=0.65, alpha_hid=0.20, alpha_rel=0.15, seed=20261214),
+        Phase5CArmSpec("ch150_kd_rel20_s5", gpu_id=4, license_tier="all", steps=2000, head_warmup_steps=200, lr_backbone=2.5e-5, lr_head=2.0e-4, schedule="wsd_1sqrt", tau=1.8, alpha_logit=0.65, alpha_hid=0.15, alpha_rel=0.20, seed=20261215),
+        Phase5CArmSpec("ch150_kd_lr3e5_s6", gpu_id=5, license_tier="all", steps=2000, head_warmup_steps=200, lr_backbone=3.0e-5, lr_head=2.5e-4, schedule="wsd_1sqrt", tau=1.6, alpha_logit=0.75, alpha_hid=0.15, alpha_rel=0.10, seed=20261216),
+        Phase5CArmSpec("ch150_kd_s2500_cos_s7", gpu_id=6, license_tier="all", steps=2500, head_warmup_steps=200, lr_backbone=2.0e-5, lr_head=2.0e-4, schedule="cosine", tau=1.8, alpha_logit=0.70, alpha_hid=0.15, alpha_rel=0.15, seed=20261217),
+        Phase5CArmSpec("ch150_kd_s3000_wsd1_s8", gpu_id=7, license_tier="all", steps=3000, head_warmup_steps=250, lr_backbone=2.0e-5, lr_head=2.0e-4, schedule="wsd_1sqrt", tau=1.8, alpha_logit=0.70, alpha_hid=0.15, alpha_rel=0.15, seed=20261218),
+    ]
+
+
 def _resolve_tf_type(herb_type: str | int) -> int:
     if isinstance(herb_type, int):
         if 0 <= herb_type <= 2:
@@ -620,7 +634,9 @@ def _load_foundation_config_and_state(
         # Normalize rope_parameters -> rope_theta if HF 5.x saved nested dict
         if "rope_theta" not in raw_cfg and isinstance(raw_cfg.get("rope_parameters"), Mapping):
             raw_cfg["rope_theta"] = raw_cfg["rope_parameters"].get("rope_theta", 10000.0)
-        cfg = HerbFoundationConfig.from_dict(raw_cfg)
+        # Drop null values (e.g. max_position_embeddings: null on HF UltraBERT) so defaults apply
+        clean_cfg = {k: v for k, v in raw_cfg.items() if v is not None}
+        cfg = HerbFoundationConfig.from_dict(clean_cfg)
     else:
         cfg = HerbFoundationConfig.from_tier(default_tier)
 
@@ -1230,19 +1246,20 @@ def run_8gpu_phase5c_campaign(
     unified_pack: Path | None,
     manifest_path: Path,
     out_dir: Path,
+    campaign: str = "phase5c",
     steps_override: int | None = None,
     head_warmup_override: int | None = None,
     grad_accum: int = 16,
     max_seq_len: int = 4096,
 ) -> dict[str, Any]:
-    """Launches all 8 Phase 5C / Phase B arms in parallel across GPUs 0..7 and builds soups."""
+    """Launches all 8 Phase 5C / Cluster H Phase B arms in parallel across GPUs 0..7 and builds soups."""
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    arms = default_phase5c_8gpu_arms()
+    arms = cluster_h_phase_b_arms() if campaign == "cluster_h" else default_phase5c_8gpu_arms()
     n_gpus = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
 
     procs: list[tuple[Phase5CArmSpec, subprocess.Popen[str], Any]] = []
-    for idx, arm in enumerate(arms):
+    for arm in arms:
         env = dict(os.environ)
         if torch.cuda.is_available():
             env["CUDA_VISIBLE_DEVICES"] = str(arm.gpu_id % n_gpus)
@@ -1257,8 +1274,8 @@ def run_8gpu_phase5c_campaign(
             str(manifest_path),
             "--out-dir",
             str(out_root),
-            "--arm-index",
-            str(idx),
+            "--arm",
+            arm.name,
             "--grad-accum",
             str(grad_accum),
             "--max-seq-len",
@@ -1309,9 +1326,10 @@ def build_phase5c_plan(
     student_150m: Path,
     manifest_path: Path,
     out_dir: Path,
+    campaign: str = "phase5c",
 ) -> dict[str, Any]:
-    """Builds the deterministic 8-GPU Phase 5C KD campaign plan without touching GPUs."""
-    arms = default_phase5c_8gpu_arms()
+    """Builds the deterministic 8-GPU Phase 5C / Cluster H KD campaign plan without touching GPUs."""
+    arms = cluster_h_phase_b_arms() if campaign == "cluster_h" else default_phase5c_8gpu_arms()
     shard_counts: dict[str, int] = {"all_text_shards": 0, "commercial_clean_text_shards": 0}
     if manifest_path.is_file():
         all_m = load_master_manifest(manifest_path, license_tier="all", modalities="text", include_eval=False)
@@ -1445,8 +1463,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out-dir", type=Path, default=Path("runs/herb_150m_phase5c_kd"))
     ap.add_argument("--plan-only", action="store_true", help="Emit 8-GPU Phase 5C plan JSON and exit")
     ap.add_argument("--smoke-synthetic", action="store_true", help="Run 3-step synthetic KD + export smoke test")
-    ap.add_argument("--arm-index", type=int, default=None, help="Run a single arm [0..7] from default_phase5c_8gpu_arms()")
-    ap.add_argument("--arm", type=str, default=None, help="Run a single named arm from default_phase5c_8gpu_arms() (e.g. h150_kd_full_s1)")
+    ap.add_argument("--campaign", choices=("phase5c", "cluster_h"), default="phase5c", help="8-GPU arm preset for --plan-only / --run-8gpu / --arm-index")
+    ap.add_argument("--arm-index", type=int, default=None, help="Run a single arm [0..7] from selected --campaign")
+    ap.add_argument("--arm", type=str, default=None, help="Run a single named arm from cluster_h_phase_b_arms() or default_phase5c_8gpu_arms()")
     ap.add_argument("--run-8gpu", action="store_true", help="Launch all 8 arms across GPUs 0..7 and build soups")
     ap.add_argument("--steps", type=int, default=None, help="Override Stage-B full KD step count")
     ap.add_argument("--head-warmup-steps", type=int, default=None, help="Override frozen-backbone head warmup steps")
@@ -1456,19 +1475,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
-def _resolve_arm_spec(arm_name: str | None, arm_index: int | None) -> Phase5CArmSpec | None:
-    arms = default_phase5c_8gpu_arms()
+def _resolve_arm_spec(arm_name: str | None, arm_index: int | None, campaign: str = "phase5c") -> Phase5CArmSpec | None:
+    campaign_arms = cluster_h_phase_b_arms() if campaign == "cluster_h" else default_phase5c_8gpu_arms()
+    all_by_name = {a.name: a for a in (default_phase5c_8gpu_arms() + cluster_h_phase_b_arms())}
     if arm_name is not None:
-        by_name = {a.name: a for a in arms}
-        if arm_name in by_name:
-            return by_name[arm_name]
-        if arm_name.isdigit() and 0 <= int(arm_name) < len(arms):
-            return arms[int(arm_name)]
-        raise ValueError(f"Unknown --arm {arm_name!r}; expected one of {sorted(by_name)}")
+        if arm_name in all_by_name:
+            return all_by_name[arm_name]
+        if arm_name.isdigit() and 0 <= int(arm_name) < len(campaign_arms):
+            return campaign_arms[int(arm_name)]
+        raise ValueError(f"Unknown --arm {arm_name!r}; expected one of {sorted(all_by_name)}")
     if arm_index is not None:
-        if not (0 <= int(arm_index) < len(arms)):
-            raise ValueError(f"--arm-index must be in [0, {len(arms)-1}], got {arm_index}")
-        return arms[int(arm_index)]
+        if not (0 <= int(arm_index) < len(campaign_arms)):
+            raise ValueError(f"--arm-index must be in [0, {len(campaign_arms)-1}], got {arm_index}")
+        return campaign_arms[int(arm_index)]
     return None
 
 
@@ -1480,6 +1499,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             student_150m=Path(args.student_150m).expanduser(),
             manifest_path=args.manifest,
             out_dir=args.out_dir,
+            campaign=args.campaign,
         )
         args.out_dir.mkdir(parents=True, exist_ok=True)
         (args.out_dir / "phase5c_campaign_plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
@@ -1498,6 +1518,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             unified_pack=args.unified_pack,
             manifest_path=args.manifest,
             out_dir=args.out_dir,
+            campaign=args.campaign,
             steps_override=args.steps,
             head_warmup_override=args.head_warmup_steps,
             grad_accum=args.grad_accum,
@@ -1506,7 +1527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    selected_arm = _resolve_arm_spec(args.arm, args.arm_index)
+    selected_arm = _resolve_arm_spec(args.arm, args.arm_index, args.campaign)
     if selected_arm is not None:
         metrics = run_arm_phase5c_kd(
             selected_arm,

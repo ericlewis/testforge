@@ -463,3 +463,68 @@ def test_run_arm_phase5c_kd_real_foundation_models_and_soup(tmp_path: Path, monk
     assert not (cli_arm_dir / "h150_kd_comm_s5").exists()  # no double-nesting when out_dir ends with arm name
 
 
+def test_cluster_h_phase_b_arms_and_ultrabert_null_config_loading(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+    from testforge.modeling.herb_foundation import HerbFoundationConfig, HerbFoundationModel
+    from train_herb_150m_from_380m_kd import (
+        _load_foundation_config_and_state,
+        _resolve_arm_spec,
+        cluster_h_phase_b_arms,
+    )
+
+    arms = cluster_h_phase_b_arms()
+    assert len(arms) == 8
+    assert [a.gpu_id for a in arms] == list(range(8))
+    assert all(a.license_tier == "all" for a in arms)
+    assert {"wsd_1sqrt", "cosine"} <= {a.schedule for a in arms}
+    assert len({a.lr_backbone for a in arms}) >= 3
+    assert len({a.tau for a in arms}) >= 3
+    assert len({(a.alpha_logit, a.alpha_hid, a.alpha_rel) for a in arms}) >= 4
+    assert len({a.steps for a in arms}) >= 3
+
+    # Default --arm resolution must find Cluster H arm names without --campaign flag
+    for arm in arms:
+        assert _resolve_arm_spec(arm.name, None) == arm
+
+    # Plan-only with --campaign cluster_h emits all 8 Cluster H arms
+    plan_dir = tmp_path / "cluster_h_plan"
+    assert main(["--plan-only", "--campaign", "cluster_h", "--manifest", str(tmp_path / "missing.json"), "--out-dir", str(plan_dir)]) == 0
+    plan = json.loads((plan_dir / "phase5c_campaign_plan.json").read_text(encoding="utf-8"))
+    assert [a["name"] for a in plan["arms"]] == [a.name for a in arms]
+
+    # Simulate dmis-lab/UltraBERT-150M config.json (max_position_embeddings: null) + ultrabert.* keys + MLM head
+    ub_dir = tmp_path / "ultrabert_clean_base"
+    ub_dir.mkdir(parents=True)
+    cfg = HerbFoundationConfig(
+        vocab_size=256,
+        hidden_size=48,
+        intermediate_size=96,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=12,
+        attention_windows=[128, None],
+        rope_theta=[10000.0, 2560000.0],
+    )
+    raw_cfg = cfg.to_dict()
+    raw_cfg["max_position_embeddings"] = None
+    (ub_dir / "config.json").write_text(json.dumps(raw_cfg, indent=2) + "\n", encoding="utf-8")
+
+    bb = HerbFoundationModel(cfg)
+    raw_sd = {f"ultrabert.{k}": v for k, v in bb.state_dict().items()}
+    raw_sd["cls.weight"] = torch.zeros(256, 48)
+    raw_sd["head.linear1.weight"] = torch.zeros(48, 48)
+    raw_sd["head.linear2.weight"] = torch.zeros(48, 48)
+    save_file(raw_sd, str(ub_dir / "model.safetensors"))
+
+    loaded_cfg, loaded_bb_sd, loaded_head_sd, _ = _load_foundation_config_and_state(
+        ub_dir, default_tier="herb_150m"
+    )
+    assert loaded_cfg.max_position_embeddings == 32768
+    assert loaded_head_sd is None
+    assert "cls.weight" not in loaded_bb_sd
+    assert "head.linear1.weight" not in loaded_bb_sd
+    assert set(loaded_bb_sd.keys()) == set(bb.state_dict().keys())
+
+
+
