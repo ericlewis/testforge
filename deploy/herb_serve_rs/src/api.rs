@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use crate::assets::{
     extract_assets_from_payload, extract_backtick_paths, find_referenced_asset_keys,
-    inflate_zstd_limited, map_state_paths_to_asset_keys, replace_asset_placeholders,
-    ExtractedAssets, ZstdError, MAX_BODY_BYTES,
+    inflate_zstd_limited, map_state_paths_to_asset_keys, normalize_question_media_refs,
+    replace_asset_placeholders, ExtractedAssets, ZstdError, MAX_BODY_BYTES,
 };
 use crate::batcher::DynamicBatcher;
 use crate::media::{dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio};
@@ -1471,6 +1471,12 @@ async fn handle_keyed_eval_parsed(
         let leaf = path.rsplit('.').next().unwrap_or(path).to_string();
         leaf_to_img_paths.entry(leaf).or_default().push(path.clone());
     }
+    let state_path_to_aud_keys = map_state_paths_to_asset_keys(&validated.state, &aud_keys);
+    let mut leaf_to_aud_paths: HashMap<String, Vec<String>> = HashMap::new();
+    for path in state_path_to_aud_keys.keys() {
+        let leaf = path.rsplit('.').next().unwrap_or(path).to_string();
+        leaf_to_aud_paths.entry(leaf).or_default().push(path.clone());
+    }
 
     let mut q_ref_imgs: HashMap<String, Vec<String>> = HashMap::new();
     let mut q_ref_auds: HashMap<String, Vec<String>> = HashMap::new();
@@ -1528,6 +1534,18 @@ async fn handle_keyed_eval_parsed(
 
     let mut answers_by_qid: HashMap<String, Value> = HashMap::new();
     let mut total_input_tokens: usize = 0;
+
+    let norm_q = |v: &Value| -> Value {
+        normalize_question_media_refs(
+            v,
+            &img_keys,
+            &aud_keys,
+            &state_path_to_img_keys,
+            &leaf_to_img_paths,
+            &state_path_to_aud_keys,
+            &leaf_to_aud_paths,
+        )
+    };
 
     // 1. Non-box questions grouped by effective (img_keys, aud_keys) so media encodes ONCE per group
     if !other_qids.is_empty() {
@@ -1599,15 +1617,9 @@ async fn handle_keyed_eval_parsed(
                         criteria_true,
                         criteria_false,
                     } => {
-                        let ci = instructions
-                            .as_ref()
-                            .map(|v| replace_asset_placeholders(v, &replacements));
-                        let ct = criteria_true
-                            .as_ref()
-                            .map(|v| replace_asset_placeholders(v, &replacements));
-                        let cf = criteria_false
-                            .as_ref()
-                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        let ci = instructions.as_ref().map(&norm_q);
+                        let ct = criteria_true.as_ref().map(&norm_q);
+                        let cf = criteria_false.as_ref().map(&norm_q);
                         prepare_noul_passes_with_media(
                             &state.engine.tokenizer,
                             &raw_state_ids,
@@ -1624,18 +1636,10 @@ async fn handle_keyed_eval_parsed(
                         instructions,
                         criteria,
                     } => {
-                        let ci = instructions
-                            .as_ref()
-                            .map(|v| replace_asset_placeholders(v, &replacements));
+                        let ci = instructions.as_ref().map(&norm_q);
                         let cleaned_crit: IndexMap<String, Option<Value>> = criteria
                             .iter()
-                            .map(|(k, v)| {
-                                (
-                                    k.clone(),
-                                    v.as_ref()
-                                        .map(|val| replace_asset_placeholders(val, &replacements)),
-                                )
-                            })
+                            .map(|(k, v)| (k.clone(), v.as_ref().map(&norm_q)))
                             .collect();
                         prepare_choice_passes_with_media(
                             &state.engine.tokenizer,
@@ -1653,13 +1657,8 @@ async fn handle_keyed_eval_parsed(
                         instructions,
                         criteria,
                     } => {
-                        let ci = instructions
-                            .as_ref()
-                            .map(|v| replace_asset_placeholders(v, &replacements));
-                        let cleaned_crit: Vec<Value> = criteria
-                            .iter()
-                            .map(|v| replace_asset_placeholders(v, &replacements))
-                            .collect();
+                        let ci = instructions.as_ref().map(&norm_q);
+                        let cleaned_crit: Vec<Value> = criteria.iter().map(&norm_q).collect();
                         prepare_score_passes_with_media(
                             &state.engine.tokenizer,
                             &raw_state_ids,
@@ -1844,7 +1843,7 @@ async fn handle_keyed_eval_parsed(
                 encoded
             };
 
-            box_instrs.push(replace_asset_placeholders(&raw_instr, &replacements));
+            box_instrs.push(norm_q(&raw_instr));
             box_medias.push(media_ctx);
         }
 
