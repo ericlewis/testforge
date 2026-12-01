@@ -722,9 +722,18 @@ def iter_training_examples(
                 for i, w in zip(idxs, ws):
                     quotas[i] = max(min_q, int(round(budget * (w / w_sum))))
         else:
-            ws = [math.sqrt(max(1.0, float(sh.get("num_rows") or sh.get("rows") or 10000))) for sh in shard_list]
+            prebalanced_tokens = ("herb_380m_v2", "herb_380m_v3", "cluster_h_clean_slate")
+            is_prebalanced = len(shard_list) <= 4 and all(
+                any(tok in str(sh.get("rel_path") or sh.get("path") or "").lower() for tok in prebalanced_tokens)
+                for sh in shard_list
+            )
+            if is_prebalanced:
+                # Preserve exact proportional tier ratios across pre-balanced v2/v3 packs (#998).
+                ws = [max(1.0, float(sh.get("num_rows") or sh.get("rows") or 10000)) for sh in shard_list]
+            else:
+                ws = [math.sqrt(max(1.0, float(sh.get("num_rows") or sh.get("rows") or 10000))) for sh in shard_list]
             w_sum = sum(ws) or 1.0
-            min_q = max(1, min(16, max_examples // max(1, len(shard_list))))
+            min_q = 1 if is_prebalanced else max(1, min(16, max_examples // max(1, len(shard_list))))
             quotas = [max(min_q, int(round(max_examples * (w / w_sum)))) for w in ws]
 
     def _valid_canon(raw_obj: dict[str, Any], adapter: Any, sh_meta: Mapping[str, Any]) -> dict[str, Any] | None:
