@@ -23,7 +23,7 @@ use crate::batcher::DynamicBatcher;
 use crate::media::{dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio};
 use crate::model::box_head::BoxPrediction;
 use crate::model::media_cache::raw_media_job_key;
-use crate::model::HerbEngine;
+use crate::model::{HerbEngine, SpanRequest};
 use crate::render::{
     format_legacy_answer, format_systemone_answer, prepare_choice_passes_with_media,
     prepare_noul_passes_with_media, prepare_score_passes_from_map_with_media,
@@ -171,6 +171,33 @@ enum ParsedQuestion {
     Box {
         instructions: Option<Value>,
     },
+    Span {
+        mode: String,
+        target: Option<String>,
+        instructions: String,
+        labels: Option<IndexMap<String, String>>,
+        threshold: f64,
+        max_spans: usize,
+        allow_overlap: bool,
+    },
+}
+
+fn resolve_span_target_text(state: &Value, target: Option<&str>) -> Option<(String, String)> {
+    match state {
+        Value::String(s) => match target {
+            None | Some("") => Some((String::new(), s.clone())),
+            Some(_) => None,
+        },
+        Value::Object(_) => {
+            let path = target.filter(|t| !t.is_empty())?;
+            let mut cur = state;
+            for part in path.split('.') {
+                cur = cur.as_object()?.get(part)?;
+            }
+            cur.as_str().map(|s| (path.to_string(), s.to_string()))
+        }
+        _ => None,
+    }
 }
 
 struct ValidatedSystemOne {
@@ -627,6 +654,247 @@ fn validate_systemone_request(
                     Some("box") => {
                         parsed_questions.insert(qid.clone(), ParsedQuestion::Box { instructions });
                     }
+                    Some("span") => {
+                        let mode = match qobj.get("mode") {
+                            None | Some(Value::Null) => "custom".to_string(),
+                            Some(Value::String(m))
+                                if matches!(
+                                    m.as_str(),
+                                    "ner" | "pii" | "evidence" | "hallucination" | "custom"
+                                ) =>
+                            {
+                                m.clone()
+                            }
+                            Some(Value::String(_)) => {
+                                errs.push(ValidationErrorItem {
+                                    loc: vec![
+                                        Value::String("body".into()),
+                                        Value::String("questions".into()),
+                                        Value::String(qid.clone()),
+                                        Value::String("mode".into()),
+                                    ],
+                                    msg: "Input should be 'ner', 'pii', 'evidence', 'hallucination', or 'custom'".into(),
+                                    err_type: "literal_error".into(),
+                                });
+                                "custom".to_string()
+                            }
+                            Some(_) => {
+                                errs.push(ValidationErrorItem {
+                                    loc: vec![
+                                        Value::String("body".into()),
+                                        Value::String("questions".into()),
+                                        Value::String(qid.clone()),
+                                        Value::String("mode".into()),
+                                    ],
+                                    msg: "Input should be a valid string".into(),
+                                    err_type: "string_type".into(),
+                                });
+                                "custom".to_string()
+                            }
+                        };
+
+                        let target = match qobj.get("target") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(t)) => Some(t.clone()),
+                            Some(_) => {
+                                errs.push(ValidationErrorItem {
+                                    loc: vec![
+                                        Value::String("body".into()),
+                                        Value::String("questions".into()),
+                                        Value::String(qid.clone()),
+                                        Value::String("target".into()),
+                                    ],
+                                    msg: "Input should be a valid string".into(),
+                                    err_type: "string_type".into(),
+                                });
+                                None
+                            }
+                        };
+
+                        let span_instructions = match &instructions {
+                            None => {
+                                if strict {
+                                    errs.push(ValidationErrorItem {
+                                        loc: vec![
+                                            Value::String("body".into()),
+                                            Value::String("questions".into()),
+                                            Value::String(qid.clone()),
+                                            Value::String("instructions".into()),
+                                        ],
+                                        msg: "Field required".into(),
+                                        err_type: "missing".into(),
+                                    });
+                                }
+                                String::new()
+                            }
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) => {
+                                if strict {
+                                    errs.push(ValidationErrorItem {
+                                        loc: vec![
+                                            Value::String("body".into()),
+                                            Value::String("questions".into()),
+                                            Value::String(qid.clone()),
+                                            Value::String("instructions".into()),
+                                        ],
+                                        msg: "Input should be a valid string".into(),
+                                        err_type: "string_type".into(),
+                                    });
+                                    String::new()
+                                } else {
+                                    crate::render::render_value(other)
+                                }
+                            }
+                        };
+
+                        let labels = match qobj.get("labels") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Object(lmap)) => {
+                                let mut out = IndexMap::with_capacity(lmap.len());
+                                for (lk, lv) in lmap {
+                                    if let Some(ls) = lv.as_str() {
+                                        out.insert(lk.clone(), ls.to_string());
+                                    } else {
+                                        errs.push(ValidationErrorItem {
+                                            loc: vec![
+                                                Value::String("body".into()),
+                                                Value::String("questions".into()),
+                                                Value::String(qid.clone()),
+                                                Value::String("labels".into()),
+                                                Value::String(lk.clone()),
+                                            ],
+                                            msg: "Input should be a valid string".into(),
+                                            err_type: "string_type".into(),
+                                        });
+                                    }
+                                }
+                                Some(out)
+                            }
+                            Some(_) => {
+                                errs.push(ValidationErrorItem {
+                                    loc: vec![
+                                        Value::String("body".into()),
+                                        Value::String("questions".into()),
+                                        Value::String(qid.clone()),
+                                        Value::String("labels".into()),
+                                    ],
+                                    msg: "Input should be a valid dictionary".into(),
+                                    err_type: "dict_type".into(),
+                                });
+                                None
+                            }
+                        };
+
+                        let threshold = match qobj.get("threshold") {
+                            None | Some(Value::Null) => 0.5,
+                            Some(v) => match v.as_f64() {
+                                Some(t) if (0.05..=0.99).contains(&t) => t,
+                                Some(_) => {
+                                    errs.push(ValidationErrorItem {
+                                        loc: vec![
+                                            Value::String("body".into()),
+                                            Value::String("questions".into()),
+                                            Value::String(qid.clone()),
+                                            Value::String("threshold".into()),
+                                        ],
+                                        msg: "Input should be between 0.05 and 0.99".into(),
+                                        err_type: "value_error".into(),
+                                    });
+                                    0.5
+                                }
+                                None => {
+                                    errs.push(ValidationErrorItem {
+                                        loc: vec![
+                                            Value::String("body".into()),
+                                            Value::String("questions".into()),
+                                            Value::String(qid.clone()),
+                                            Value::String("threshold".into()),
+                                        ],
+                                        msg: "Input should be a valid number".into(),
+                                        err_type: "float_type".into(),
+                                    });
+                                    0.5
+                                }
+                            },
+                        };
+
+                        let max_spans = match qobj.get("max_spans") {
+                            None | Some(Value::Null) => 32,
+                            Some(v) => match v.as_u64() {
+                                Some(n) if (1..=64).contains(&n) => n as usize,
+                                Some(_) => {
+                                    errs.push(ValidationErrorItem {
+                                        loc: vec![
+                                            Value::String("body".into()),
+                                            Value::String("questions".into()),
+                                            Value::String(qid.clone()),
+                                            Value::String("max_spans".into()),
+                                        ],
+                                        msg: "Input should be between 1 and 64".into(),
+                                        err_type: "value_error".into(),
+                                    });
+                                    32
+                                }
+                                None => {
+                                    errs.push(ValidationErrorItem {
+                                        loc: vec![
+                                            Value::String("body".into()),
+                                            Value::String("questions".into()),
+                                            Value::String(qid.clone()),
+                                            Value::String("max_spans".into()),
+                                        ],
+                                        msg: "Input should be a valid integer".into(),
+                                        err_type: "int_type".into(),
+                                    });
+                                    32
+                                }
+                            },
+                        };
+
+                        let allow_overlap = match qobj.get("allow_overlap") {
+                            None | Some(Value::Null) => false,
+                            Some(Value::Bool(b)) => *b,
+                            Some(_) => {
+                                errs.push(ValidationErrorItem {
+                                    loc: vec![
+                                        Value::String("body".into()),
+                                        Value::String("questions".into()),
+                                        Value::String(qid.clone()),
+                                        Value::String("allow_overlap".into()),
+                                    ],
+                                    msg: "Input should be a valid boolean".into(),
+                                    err_type: "bool_type".into(),
+                                });
+                                false
+                            }
+                        };
+
+                        if !state.is_null() && resolve_span_target_text(&state, target.as_deref()).is_none() {
+                            errs.push(ValidationErrorItem {
+                                loc: vec![
+                                    Value::String("body".into()),
+                                    Value::String("questions".into()),
+                                    Value::String(qid.clone()),
+                                    Value::String("target".into()),
+                                ],
+                                msg: "Span 'target' is required when 'state' is an object and must resolve to a string value".into(),
+                                err_type: "value_error".into(),
+                            });
+                        }
+
+                        parsed_questions.insert(
+                            qid.clone(),
+                            ParsedQuestion::Span {
+                                mode,
+                                target,
+                                instructions: span_instructions,
+                                labels,
+                                threshold,
+                                max_spans,
+                                allow_overlap,
+                            },
+                        );
+                    }
                     _ => {
                         errs.push(ValidationErrorItem {
                             loc: vec![
@@ -634,7 +902,7 @@ fn validate_systemone_request(
                                 Value::String("questions".into()),
                                 Value::String(qid.clone()),
                             ],
-                            msg: "Input tag does not match any of 'noul', 'choice', 'score', 'box'"
+                            msg: "Input tag does not match any of 'noul', 'choice', 'score', 'box', 'span'"
                                 .into(),
                             err_type: "union_tag_invalid".into(),
                         });
@@ -1106,6 +1374,7 @@ async fn handle_keyed_eval_parsed(
     timings.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
 
     let mut box_qids: Vec<String> = Vec::new();
+    let mut span_qids: Vec<String> = Vec::new();
     let mut other_qids: Vec<String> = Vec::new();
     for (qid, q) in &validated.questions {
         if matches!(q, ParsedQuestion::Box { .. }) {
@@ -1115,6 +1384,14 @@ async fn handle_keyed_eval_parsed(
                 );
             }
             box_qids.push(qid.clone());
+        } else if matches!(q, ParsedQuestion::Span { .. }) {
+            if !caps.span {
+                return bad_request(format!(
+                    "Model '{}' does not support 'span' questions.",
+                    state.engine.catalog.model_name
+                ));
+            }
+            span_qids.push(qid.clone());
         } else {
             other_qids.push(qid.clone());
         }
@@ -1349,7 +1626,7 @@ async fn handle_keyed_eval_parsed(
                             tok_attn,
                         )
                     }
-                    ParsedQuestion::Box { .. } => unreachable!(),
+                    ParsedQuestion::Box { .. } | ParsedQuestion::Span { .. } => unreachable!(),
                 };
                 let (meta, q_passes) = match prep {
                     Ok(p) => p,
@@ -1547,6 +1824,61 @@ async fn handle_keyed_eval_parsed(
             total_input_tokens += pred.input_tokens;
             answers_by_qid.insert(qid, format_box_answer(&pred, strict));
         }
+    }
+
+    // 3. Span questions (full-bidirectional gated-LoRA extraction over raw unescaped target_text)
+    for qid in span_qids {
+        let ParsedQuestion::Span {
+            mode,
+            target,
+            instructions,
+            labels,
+            threshold,
+            max_spans,
+            allow_overlap,
+        } = &validated.questions[&qid]
+        else {
+            unreachable!();
+        };
+        let Some((resolved_target, target_text)) =
+            resolve_span_target_text(&validated.state, target.as_deref())
+        else {
+            return validation_error(vec![ValidationErrorItem {
+                loc: vec![
+                    Value::String("body".into()),
+                    Value::String("questions".into()),
+                    Value::String(qid),
+                    Value::String("target".into()),
+                ],
+                msg: "Span 'target' must resolve to a string value".into(),
+                err_type: "value_error".into(),
+            }]);
+        };
+        let span_req = SpanRequest {
+            mode: mode.clone(),
+            target: resolved_target,
+            target_text,
+            instructions: instructions.clone(),
+            labels: labels.clone(),
+            threshold: *threshold,
+            max_spans: *max_spans,
+            allow_overlap: *allow_overlap,
+        };
+        let t_sinf = Instant::now();
+        let (ans, in_toks, gpu_ms) = match state.batcher.submit_span(span_req).await {
+            Ok(res) => res,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "detail": format!("Span inference error: {e}") }),
+                );
+            }
+        };
+        let wall_ms = t_sinf.elapsed().as_secs_f64() * 1000.0;
+        timings.infer_ms += gpu_ms;
+        timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
+        total_input_tokens += in_toks;
+        answers_by_qid.insert(qid, serde_json::to_value(&ans).unwrap_or(Value::Null));
     }
 
     let mut answers_map = Map::new();
@@ -3648,6 +3980,266 @@ mod tests {
             let cm = bm["confidence"].as_f64().unwrap();
             let cs = bs["confidence"].as_f64().unwrap();
             assert!((cm - cs).abs() < 1e-4, "{qid}.conf mismatch: {cm} vs {cs}");
+        }
+    }
+
+    fn write_synthetic_span_adapter(adapters_dir: &std::path::Path, mode: &str) {
+        std::fs::create_dir_all(adapters_dir).unwrap();
+        let hidden = 32usize;
+        let inter = 48usize;
+        let layers = 4usize;
+        let rank = 2usize;
+        let proj_dim = 8usize;
+        let max_span_tokens = 8usize;
+
+        let mut bufs: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
+        let add_zeros = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, name: String, shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            m.insert(name, (shape, bytes_of_f32(&vec![0.0f32; n])));
+        };
+        let add_small = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, name: String, shape: Vec<usize>, v: f32| {
+            let n: usize = shape.iter().product();
+            m.insert(name, (shape, bytes_of_f32(&vec![v; n])));
+        };
+
+        for l in 0..layers {
+            for proj in [
+                "self_attn.q_proj",
+                "self_attn.k_proj",
+                "self_attn.v_proj",
+                "self_attn.o_proj",
+            ] {
+                add_small(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_A"), vec![rank, hidden], 0.01);
+                add_small(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_B"), vec![hidden, rank], 0.01);
+            }
+            add_small(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_A"), vec![rank, hidden], 0.01);
+            add_small(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_B"), vec![inter, rank], 0.01);
+            add_small(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_A"), vec![rank, hidden], 0.01);
+            add_small(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_B"), vec![inter, rank], 0.01);
+            add_small(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_A"), vec![rank, inter], 0.01);
+            add_small(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_B"), vec![hidden, rank], 0.01);
+        }
+
+        // SpanBilinearHead weights tuned so valid spans score > 0.5 confidence
+        add_small(&mut bufs, "span_head.start_proj.weight".into(), vec![proj_dim, hidden], 0.05);
+        add_zeros(&mut bufs, "span_head.start_proj.bias".into(), vec![proj_dim]);
+        add_small(&mut bufs, "span_head.end_proj.weight".into(), vec![proj_dim, hidden], 0.05);
+        add_zeros(&mut bufs, "span_head.end_proj.bias".into(), vec![proj_dim]);
+        add_small(&mut bufs, "span_head.start_out.weight".into(), vec![1, proj_dim], 0.05);
+        add_zeros(&mut bufs, "span_head.start_out.bias".into(), vec![1]);
+        add_small(&mut bufs, "span_head.end_out.weight".into(), vec![1, proj_dim], 0.05);
+        add_zeros(&mut bufs, "span_head.end_out.bias".into(), vec![1]);
+        add_small(&mut bufs, "span_head.biaffine".into(), vec![proj_dim, proj_dim], 0.1);
+        add_small(&mut bufs, "span_head.width_emb.weight".into(), vec![max_span_tokens, 1], 2.5);
+        add_small(&mut bufs, "span_head.span_proj.weight".into(), vec![proj_dim, proj_dim], 0.1);
+        add_small(&mut bufs, "span_head.label_proj.weight".into(), vec![proj_dim, hidden], 0.1);
+        add_zeros(&mut bufs, "span_head.present.weight".into(), vec![1, hidden + 1]);
+        add_small(&mut bufs, "span_head.present.bias".into(), vec![1], 2.0);
+        bufs.insert("span_head.cal_span_T".into(), (vec![], bytes_of_f32(&[1.0])));
+
+        let views: HashMap<&str, TensorView<'_>> = bufs
+            .iter()
+            .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(&views, None, &adapters_dir.join(format!("span_{mode}.safetensors"))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_span_400_disabled_and_422_target_validation() {
+        let (_dir, state) = make_test_state(vec![]);
+        assert!(!state.engine.capabilities.span);
+        let app = build_router(state);
+
+        // 1. capabilities.span == false -> HTTP 400
+        let req_400 = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok3 tok4",
+            "questions": {
+                "ents": {
+                    "type": "span",
+                    "mode": "ner",
+                    "instructions": "Extract entities"
+                }
+            }
+        });
+        let (st, body) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(req_400.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["detail"],
+            "Model 'herb-150m' does not support 'span' questions."
+        );
+
+        // 2. Object state without target or non-string target -> HTTP 422
+        for bad_span in [
+            serde_json::json!({
+                "model": "herb-150m",
+                "state": { "document": "tok3 tok4" },
+                "questions": {
+                    "ents": { "type": "span", "mode": "ner", "instructions": "Extract" }
+                }
+            }),
+            serde_json::json!({
+                "model": "herb-150m",
+                "state": { "document": 12345 },
+                "questions": {
+                    "ents": { "type": "span", "mode": "ner", "target": "document", "instructions": "Extract" }
+                }
+            }),
+            serde_json::json!({
+                "model": "herb-150m",
+                "state": { "document": "tok3" },
+                "questions": {
+                    "ents": { "type": "span", "mode": "ner", "target": "missing_key", "instructions": "Extract" }
+                }
+            }),
+        ] {
+            let (st, _) = call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_span.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {bad_span}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_span_end_to_end_unicode_utf16_and_mixed_primitives() {
+        let dir = make_synthetic_model_dir();
+        write_synthetic_span_adapter(&dir.path().join("adapters"), "ner");
+
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(engine.capabilities.span);
+        assert_eq!(engine.span_registry.modes(), vec!["ner"]);
+
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+        });
+        let app = build_router(state);
+
+        // /health advertises span: true
+        let (st, health_body) = call_json(
+            &app,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health_body["capabilities"]["span"], true);
+
+        // Mixed /v1/systemone: span + noul + choice on raw state with quotes, newline, and non-BMP emoji
+        let raw_doc = "🚀 \"tok3\"\ntok4 tok5";
+        let payload = serde_json::json!({
+            "model": "herb-150m",
+            "state": {
+                "nested": { "doc": raw_doc }
+            },
+            "questions": {
+                "entities": {
+                    "type": "span",
+                    "mode": "ner",
+                    "target": "nested.doc",
+                    "instructions": "Extract tokens",
+                    "labels": {
+                        "person": "Named person"
+                    },
+                    "threshold": 0.5,
+                    "max_spans": 8
+                },
+                "is_ok": {
+                    "type": "noul",
+                    "instructions": "tok6",
+                    "criteria": { "true": null, "false": "tok7" }
+                },
+                "route": {
+                    "type": "choice",
+                    "instructions": "tok8",
+                    "criteria": { "a": null, "b": "tok9" }
+                }
+            }
+        });
+        let (st, body) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "unexpected response: {body}");
+        assert!(body["answers"]["is_ok"]["noul"].is_f64());
+        assert_eq!(body["answers"]["route"]["type"], "choice");
+
+        let span_ans = &body["answers"]["entities"];
+        assert_eq!(span_ans["type"], "span");
+        assert_eq!(span_ans["mode"], "ner");
+        assert_eq!(span_ans["target"], "nested.doc");
+        let char_len = raw_doc.chars().count();
+        assert_eq!(span_ans["target_char_len"], char_len);
+        assert!(span_ans["present_prob"].as_f64().unwrap() > 0.5);
+
+        let spans = span_ans["spans"].as_array().unwrap();
+        assert!(!spans.is_empty(), "expected at least one decoded span");
+        let raw_chars: Vec<char> = raw_doc.chars().collect();
+        for sp in spans {
+            let s = sp["start"].as_u64().unwrap() as usize;
+            let e = sp["end"].as_u64().unwrap() as usize;
+            assert!(s < e && e <= char_len);
+            let expected_text: String = raw_chars[s..e].iter().collect();
+            assert_eq!(sp["text"].as_str().unwrap(), expected_text);
+            assert_eq!(sp["label"], "person");
+            assert!(sp["label_probabilities"]["person"].is_f64());
+            if s >= 1 {
+                // Non-BMP '🚀' at index 0 shifts UTF-16 by +1
+                assert_eq!(sp["utf16_start"].as_u64().unwrap() as usize, s + 1);
+                assert_eq!(sp["utf16_end"].as_u64().unwrap() as usize, e + 1);
+            }
         }
     }
 }

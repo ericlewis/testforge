@@ -5,14 +5,17 @@ pub mod head;
 pub mod media_cache;
 pub mod nn_ops;
 pub mod quant;
+pub mod span_head;
 pub mod ultrabert;
 pub mod vision;
 pub mod vision_fusion;
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
+use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{
@@ -27,6 +30,10 @@ use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::media_cache::MediaContextCache;
+use crate::model::span_head::{
+    candidates_from_head, decode_spans, DecodeOptions, OffsetUnit, SpanAdapterWeights, SpanAnswer,
+    SpanHeadConfig, TaskLoRARegistry,
+};
 use crate::model::ultrabert::UltrabertBackbone;
 use crate::model::vision::{NaFlexPixelShuffleProjector, Siglip2VisionEncoder};
 use crate::model::vision_fusion::VisionCrossAttnBridge;
@@ -44,6 +51,86 @@ fn cal_is_nonzero(a: &[f32; 3], b: &[f32; 3]) -> bool {
     a.iter().chain(b.iter()).any(|&v| v.abs() > 1e-9)
 }
 
+#[derive(Debug, Clone)]
+pub struct SpanRequest {
+    pub mode: String,
+    pub target: String,
+    pub target_text: String,
+    pub instructions: String,
+    pub labels: Option<IndexMap<String, String>>,
+    pub threshold: f64,
+    pub max_spans: usize,
+    pub allow_overlap: bool,
+}
+
+fn load_span_adapters(
+    model_ref: &str,
+    span_adapters_dir: Option<&Path>,
+    backbone: &mut UltrabertBackbone,
+    device: &Device,
+    dtype: DType,
+) -> Result<TaskLoRARegistry> {
+    let mut registry = TaskLoRARegistry::new();
+    let dir: Option<PathBuf> = match span_adapters_dir {
+        Some(d) => {
+            if !d.is_dir() {
+                bail!("Span adapters directory does not exist: {}", d.display());
+            }
+            Some(d.to_path_buf())
+        }
+        None => {
+            let local_model = Path::new(model_ref);
+            if local_model.is_dir() {
+                let candidate = local_model.join("adapters");
+                candidate.is_dir().then_some(candidate)
+            } else {
+                None
+            }
+        }
+    };
+    let Some(dir) = dir else {
+        return Ok(registry);
+    };
+
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&dir)
+        .with_context(|| format!("reading span adapters dir {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(stem) = fname.strip_suffix(".safetensors") {
+            if let Some(mode) = stem.strip_prefix("span_") {
+                if !mode.is_empty() {
+                    entries.push((mode.to_string(), path));
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let head_cfg = SpanHeadConfig::default();
+    for (mode, path) in entries {
+        let weights =
+            SpanAdapterWeights::load_safetensors(&mode, &path, &head_cfg, None, device, dtype)?;
+        backbone.attach_span_adapter(&weights)?;
+        tracing::info!(
+            mode = %mode,
+            path = %path.display(),
+            lora_layers = weights.lora_layers.len(),
+            has_head = weights.head.is_some(),
+            "Loaded span LoRA adapter"
+        );
+        registry.register(weights);
+    }
+    Ok(registry)
+}
+
 pub struct HerbEngine {
     pub backbone: UltrabertBackbone,
     pub head: HybridSetAttentionHead,
@@ -54,6 +141,7 @@ pub struct HerbEngine {
     pub audio_projector: Option<DashengAudioProjector>,
     pub audio_fusion: Option<AudioCrossAttnBridge>,
     pub box_head: Option<SpatialBoxHead>,
+    pub span_registry: TaskLoRARegistry,
 
     pub vision_max_num_patches: usize,
     pub vision_global_prefix: bool,
@@ -61,6 +149,7 @@ pub struct HerbEngine {
     pub capabilities: ModelCapabilities,
 
     pub tokenizer: TokenizerAdapter,
+    pub raw_tokenizer: tokenizers::Tokenizer,
     pub catalog: ModelCatalog,
     pub decision_config: DecisionConfig,
     pub cal_a: [f32; 3],
@@ -89,6 +178,33 @@ impl HerbEngine {
         cli_model_release_date: Option<&str>,
         allow_any_model: bool,
     ) -> Result<Self> {
+        Self::load_with_span_adapters(
+            model_ref,
+            device,
+            dtype,
+            max_pos_override,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_span_adapters(
+        model_ref: &str,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+        span_adapters_dir: Option<&Path>,
+    ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
         if files.is_multimodal {
             return Self::load_multimodal(
@@ -102,6 +218,7 @@ impl HerbEngine {
                 cli_model_description,
                 cli_model_release_date,
                 allow_any_model,
+                span_adapters_dir,
             );
         }
 
@@ -136,17 +253,8 @@ impl HerbEngine {
         };
 
         let tokenizer = TokenizerAdapter::from_file(&files.tokenizer_path, &ub_cfg, &tok_cfg)?;
-        let capabilities = ModelCapabilities::default();
-        let catalog = ModelCatalog::from_config_and_env_with_caps(
-            model_ref,
-            &decision_config,
-            capabilities,
-            cli_model_name,
-            cli_model_aliases,
-            cli_model_description,
-            cli_model_release_date,
-            allow_any_model,
-        );
+        let raw_tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer_path)
+            .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", files.tokenizer_path.display()))?;
 
         let max_pos = max_pos_override
             .or(decision_config.max_position_window)
@@ -160,7 +268,22 @@ impl HerbEngine {
         if backbone_quantized {
             tracing::info!("Loaded quantized (FP8/INT8) backbone safetensors with per-channel dequantization");
         }
-        let backbone = UltrabertBackbone::load(&ub_cfg, backbone_vb, max_pos, dtype, &device)?;
+        let mut backbone = UltrabertBackbone::load(&ub_cfg, backbone_vb, max_pos, dtype, &device)?;
+        let span_registry =
+            load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
+
+        let mut capabilities = ModelCapabilities::default();
+        capabilities.span = !span_registry.is_empty();
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            model_ref,
+            &decision_config,
+            capabilities,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        );
 
         let jh_weights_path = files
             .joint_head_safetensors
@@ -187,11 +310,13 @@ impl HerbEngine {
             audio_projector: None,
             audio_fusion: None,
             box_head: None,
+            span_registry,
             vision_max_num_patches: 256,
             vision_global_prefix: false,
             vision_fusion_tok_attn: false,
             capabilities,
             tokenizer,
+            raw_tokenizer,
             catalog,
             decision_config,
             cal_a,
@@ -220,6 +345,7 @@ impl HerbEngine {
         cli_model_description: Option<&str>,
         cli_model_release_date: Option<&str>,
         allow_any_model: bool,
+        span_adapters_dir: Option<&Path>,
     ) -> Result<Self> {
         let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
@@ -233,23 +359,10 @@ impl HerbEngine {
         };
         let tokenizer =
             TokenizerAdapter::from_file(&files.tokenizer_path, &mm_cfg.text_config, &tok_cfg)?;
+        let raw_tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer_path)
+            .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", files.tokenizer_path.display()))?;
 
         let has_audio = mm_cfg.has_audio && mm_cfg.audio_config.is_some();
-        let capabilities = ModelCapabilities {
-            vision: true,
-            audio: has_audio,
-            box_head: mm_cfg.has_box_head,
-        };
-        let catalog = ModelCatalog::from_config_and_env_with_caps(
-            model_ref,
-            &mm_cfg.decision_config,
-            capabilities,
-            cli_model_name,
-            cli_model_aliases,
-            cli_model_description,
-            cli_model_release_date,
-            allow_any_model,
-        );
 
         let max_pos = max_pos_override
             .or(mm_cfg.decision_config.max_position_window)
@@ -264,7 +377,7 @@ impl HerbEngine {
             tracing::info!("Loaded quantized (FP8/INT8) multimodal safetensors with per-channel dequantization");
         }
 
-        let backbone = UltrabertBackbone::load(
+        let mut backbone = UltrabertBackbone::load(
             &mm_cfg.text_config,
             vb.pp("backbone"),
             max_pos,
@@ -272,6 +385,26 @@ impl HerbEngine {
             &device,
         )
         .context("loading multimodal backbone")?;
+
+        let span_registry =
+            load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
+
+        let capabilities = ModelCapabilities {
+            vision: true,
+            audio: has_audio,
+            box_head: mm_cfg.has_box_head,
+            span: !span_registry.is_empty(),
+        };
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            model_ref,
+            &mm_cfg.decision_config,
+            capabilities,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        );
 
         let head = HybridSetAttentionHead::load(&mm_cfg.head_config, vb_f32.pp("head"), &device)
             .context("loading multimodal head")?;
@@ -386,11 +519,13 @@ impl HerbEngine {
             audio_projector,
             audio_fusion,
             box_head,
+            span_registry,
             vision_max_num_patches: mm_cfg.vision_max_num_patches,
             vision_global_prefix: mm_cfg.vision_global_prefix,
             vision_fusion_tok_attn: mm_cfg.vision_fusion_tok_attn,
             capabilities,
             tokenizer,
+            raw_tokenizer,
             catalog,
             decision_config: mm_cfg.decision_config,
             cal_a,
@@ -1207,5 +1342,169 @@ impl HerbEngine {
             Some(&q_raw_toks),
             seq_len,
         )
+    }
+
+    /// Run full-bidirectional gated-LoRA span extraction over raw unescaped `target_text`.
+    pub fn predict_span(&self, req: &SpanRequest) -> Result<(SpanAnswer, usize)> {
+        if self.span_registry.is_empty() {
+            bail!("This model does not have any span adapters loaded.");
+        }
+        let adapter_mode: &str = if self.span_registry.get(&req.mode).is_some() {
+            req.mode.as_str()
+        } else if self.span_registry.get("custom").is_some() {
+            "custom"
+        } else if self.span_registry.get("pii").is_some() {
+            "pii"
+        } else {
+            self.span_registry
+                .modes()
+                .into_iter()
+                .next()
+                .context("No span adapters registered")?
+        };
+        let head = self
+            .span_registry
+            .head_for(adapter_mode)
+            .with_context(|| format!("Span adapter '{adapter_mode}' is missing span_head weights"))?;
+
+        let target_char_len = req.target_text.chars().count();
+        if req.target_text.is_empty() {
+            return Ok((
+                SpanAnswer {
+                    kind: "span".to_string(),
+                    mode: req.mode.clone(),
+                    target: req.target.clone(),
+                    target_char_len,
+                    present_prob: 0.0,
+                    spans: Vec::new(),
+                },
+                0,
+            ));
+        }
+
+        let enc = self
+            .raw_tokenizer
+            .encode_fast(req.target_text.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("span tokenization error: {e}"))?;
+        let full_ids = enc.get_ids();
+        let full_offsets = enc.get_offsets();
+        let seq_len = full_ids.len().min(self.backbone.max_pos);
+        if seq_len == 0 {
+            return Ok((
+                SpanAnswer {
+                    kind: "span".to_string(),
+                    mode: req.mode.clone(),
+                    target: req.target.clone(),
+                    target_char_len,
+                    present_prob: 0.0,
+                    spans: Vec::new(),
+                },
+                0,
+            ));
+        }
+        let ids = &full_ids[..seq_len];
+        let offsets = &full_offsets[..seq_len];
+        let token_valid: Vec<u8> = offsets.iter().map(|&(s, e)| u8::from(e > s)).collect();
+        if !token_valid.iter().any(|&v| v == 1) {
+            return Ok((
+                SpanAnswer {
+                    kind: "span".to_string(),
+                    mode: req.mode.clone(),
+                    target: req.target.clone(),
+                    target_char_len,
+                    present_prob: 0.0,
+                    spans: Vec::new(),
+                },
+                seq_len,
+            ));
+        }
+
+        // Encode inline label prototypes with base backbone (adapter = None, matching training).
+        let mut label_names: Vec<String> = Vec::new();
+        let mut label_texts: Vec<String> = Vec::new();
+        if let Some(ref lmap) = req.labels {
+            for (k, desc) in lmap {
+                label_names.push(k.clone());
+                let trimmed = desc.trim();
+                if trimmed.is_empty() {
+                    label_texts.push(k.clone());
+                } else if trimmed.starts_with(k.as_str()) {
+                    label_texts.push(trimmed.to_string());
+                } else {
+                    label_texts.push(format!("{k}: {trimmed}"));
+                }
+            }
+        }
+        if label_names.is_empty() {
+            label_names.push(req.mode.clone());
+            let instr = req.instructions.trim();
+            if instr.is_empty() {
+                label_texts.push(req.mode.clone());
+            } else {
+                label_texts.push(format!("{}: {instr}", req.mode));
+            }
+        }
+
+        let mut label_id_vecs: Vec<Vec<u32>> = Vec::with_capacity(label_texts.len());
+        let sep_fallback = self.tokenizer.sep_id.unwrap_or(1);
+        for lt in &label_texts {
+            let l_enc = self
+                .raw_tokenizer
+                .encode_fast(lt.as_str(), true)
+                .map_err(|e| anyhow::anyhow!("span label tokenization error: {e}"))?;
+            let mut l_ids: Vec<u32> = l_enc.get_ids().iter().copied().take(48).collect();
+            if l_ids.is_empty() {
+                l_ids.push(sep_fallback);
+            }
+            label_id_vecs.push(l_ids);
+        }
+        let label_slices: Vec<&[u32]> = label_id_vecs.iter().map(|v| v.as_slice()).collect();
+        let proto_h = self.backbone.forward_last_hidden_with_adapter(
+            &label_slices,
+            None,
+            self.tokenizer.pad_id,
+            None,
+        )?;
+        let mut proto_vecs: Vec<Tensor> = Vec::with_capacity(proto_h.len());
+        for h in proto_h {
+            proto_vecs.push(h.mean(0)?);
+        }
+        let e_labels = Tensor::stack(&proto_vecs, 0)?.unsqueeze(0)?; // [1, C, D]
+
+        // Full-bidirectional backbone pass with active mode-scoped TaskLoRA adapter.
+        let h_list = self.backbone.forward_last_hidden_with_adapter(
+            &[ids],
+            None,
+            self.tokenizer.pad_id,
+            Some(adapter_mode),
+        )?;
+        let h_target = h_list.into_iter().next().unwrap().unsqueeze(0)?; // [1, L, D]
+        let attn_mask_t = Tensor::from_vec(token_valid, (1, seq_len), &self.device)?;
+
+        let head_out = head.forward(&h_target, Some(&attn_mask_t), Some(&e_labels))?;
+        let present_prob = head_out.present_prob.first().copied().unwrap_or(0.0);
+        let cands = candidates_from_head(
+            &head_out,
+            offsets,
+            &label_names,
+            0,
+            req.threshold,
+            &req.mode,
+        )?;
+        let ans = decode_spans(
+            &req.target_text,
+            &cands,
+            &DecodeOptions {
+                mode: req.mode.clone(),
+                target: req.target.clone(),
+                threshold: req.threshold,
+                max_spans: req.max_spans,
+                allow_overlap: req.allow_overlap,
+                present_prob,
+                offset_unit: OffsetUnit::Byte,
+                ndigits: Some(4),
+            },
+        );
+        Ok((ans, seq_len))
     }
 }

@@ -1,11 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{embedding, linear_no_bias, ops, rotary_emb, Embedding, Linear, Module, VarBuilder};
+use candle_nn::{embedding, linear_no_bias, ops, rotary_emb, Embedding, Module, VarBuilder};
 use std::collections::{HashMap, HashSet};
 use std::sync::RwLock;
 
 use crate::config::UltrabertConfig;
 use crate::model::nn_ops::key_pad_to_additive_mask;
+use crate::model::span_head::{SpanAdapterWeights, TaskLoRALinear};
 use crate::render::SequencePass;
 
 /// Packed `[total_qo_tokens, hidden_size]` FP32 taps across all items in a micro-batch.
@@ -54,13 +55,13 @@ impl RopeCache {
 struct UltrabertLayer {
     input_layernorm: Tensor,
     post_attention_layernorm: Tensor,
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    q_proj: TaskLoRALinear,
+    k_proj: TaskLoRALinear,
+    v_proj: TaskLoRALinear,
+    o_proj: TaskLoRALinear,
+    gate_proj: TaskLoRALinear,
+    up_proj: TaskLoRALinear,
+    down_proj: TaskLoRALinear,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
@@ -80,15 +81,43 @@ impl UltrabertLayer {
         let post_attention_layernorm = vb.get(h, "post_attention_layernorm.weight")?;
 
         let attn_vb = vb.pp("self_attn");
-        let q_proj = linear_no_bias(h, num_heads * head_dim, attn_vb.pp("q_proj"))?;
-        let k_proj = linear_no_bias(h, num_kv_heads * head_dim, attn_vb.pp("k_proj"))?;
-        let v_proj = linear_no_bias(h, num_kv_heads * head_dim, attn_vb.pp("v_proj"))?;
-        let o_proj = linear_no_bias(num_heads * head_dim, h, attn_vb.pp("o_proj"))?;
+        let q_proj = TaskLoRALinear::new(linear_no_bias(
+            h,
+            num_heads * head_dim,
+            attn_vb.pp("q_proj"),
+        )?);
+        let k_proj = TaskLoRALinear::new(linear_no_bias(
+            h,
+            num_kv_heads * head_dim,
+            attn_vb.pp("k_proj"),
+        )?);
+        let v_proj = TaskLoRALinear::new(linear_no_bias(
+            h,
+            num_kv_heads * head_dim,
+            attn_vb.pp("v_proj"),
+        )?);
+        let o_proj = TaskLoRALinear::new(linear_no_bias(
+            num_heads * head_dim,
+            h,
+            attn_vb.pp("o_proj"),
+        )?);
 
         let mlp_vb = vb.pp("mlp");
-        let gate_proj = linear_no_bias(h, cfg.intermediate_size, mlp_vb.pp("gate_proj"))?;
-        let up_proj = linear_no_bias(h, cfg.intermediate_size, mlp_vb.pp("up_proj"))?;
-        let down_proj = linear_no_bias(cfg.intermediate_size, h, mlp_vb.pp("down_proj"))?;
+        let gate_proj = TaskLoRALinear::new(linear_no_bias(
+            h,
+            cfg.intermediate_size,
+            mlp_vb.pp("gate_proj"),
+        )?);
+        let up_proj = TaskLoRALinear::new(linear_no_bias(
+            h,
+            cfg.intermediate_size,
+            mlp_vb.pp("up_proj"),
+        )?);
+        let down_proj = TaskLoRALinear::new(linear_no_bias(
+            cfg.intermediate_size,
+            h,
+            mlp_vb.pp("down_proj"),
+        )?);
 
         let rope_theta = cfg.rope_theta_for_layer(layer_idx);
         Ok(Self {
@@ -110,10 +139,10 @@ impl UltrabertLayer {
         })
     }
 
-    fn mlp(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let gate = self.gate_proj.forward(x)?.silu()?;
-        let up = self.up_proj.forward(x)?;
-        self.down_proj.forward(&(gate * up)?)
+    fn mlp(&self, x: &Tensor, adapter_name: Option<&str>) -> Result<Tensor> {
+        let gate = self.gate_proj.forward(x, adapter_name)?.silu()?;
+        let up = self.up_proj.forward(x, adapter_name)?;
+        self.down_proj.forward(&(gate * up)?, adapter_name)
     }
 
     fn repeat_kv(&self, x: Tensor) -> candle_core::Result<Tensor> {
@@ -134,6 +163,7 @@ impl UltrabertLayer {
         sin: &Tensor,
         pad_mask: Option<&Tensor>,
         band_mask: Option<&Tensor>,
+        adapter_name: Option<&str>,
     ) -> Result<Tensor> {
         let (b_sz, seq_len, _h) = hidden_states.dims3()?;
         let residual = hidden_states;
@@ -141,19 +171,19 @@ impl UltrabertLayer {
 
         let q = self
             .q_proj
-            .forward(&normed)?
+            .forward(&normed, adapter_name)?
             .reshape((b_sz, seq_len, self.num_heads, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
         let k = self
             .k_proj
-            .forward(&normed)?
+            .forward(&normed, adapter_name)?
             .reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
         let v = self
             .v_proj
-            .forward(&normed)?
+            .forward(&normed, adapter_name)?
             .reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
@@ -182,12 +212,12 @@ impl UltrabertLayer {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b_sz, seq_len, self.num_heads * self.head_dim))?;
-        let attn_out = self.o_proj.forward(&attn_out)?;
+        let attn_out = self.o_proj.forward(&attn_out, adapter_name)?;
         let hidden_states = (residual + attn_out)?;
 
         let residual = &hidden_states;
         let normed = rms_norm(&hidden_states, &self.post_attention_layernorm, self.rms_norm_eps)?;
-        let mlp_out = self.mlp(&normed)?;
+        let mlp_out = self.mlp(&normed, adapter_name)?;
         Ok((residual + mlp_out)?)
     }
 
@@ -199,6 +229,7 @@ impl UltrabertLayer {
         sin_tok: &Tensor,       // [total_tokens, head_dim / 2]
         cu_seqlens: &Tensor,    // [B + 1] U32
         max_seqlen: usize,
+        adapter_name: Option<&str>,
     ) -> Result<Tensor> {
         let (total_tokens, _h) = hidden_states.dims2()?;
         let residual = hidden_states;
@@ -206,17 +237,17 @@ impl UltrabertLayer {
 
         let q = self
             .q_proj
-            .forward(&normed)?
+            .forward(&normed, adapter_name)?
             .reshape((1, total_tokens, self.num_heads, self.head_dim))?
             .contiguous()?;
         let k = self
             .k_proj
-            .forward(&normed)?
+            .forward(&normed, adapter_name)?
             .reshape((1, total_tokens, self.num_kv_heads, self.head_dim))?
             .contiguous()?;
         let v = self
             .v_proj
-            .forward(&normed)?
+            .forward(&normed, adapter_name)?
             .reshape((total_tokens, self.num_kv_heads, self.head_dim))?
             .contiguous()?;
 
@@ -237,12 +268,12 @@ impl UltrabertLayer {
             self.local_window,
         )?;
         let attn_out = attn_out.reshape((total_tokens, self.num_heads * self.head_dim))?;
-        let attn_out = self.o_proj.forward(&attn_out)?;
+        let attn_out = self.o_proj.forward(&attn_out, adapter_name)?;
         let hidden_states = (residual + attn_out)?;
 
         let residual = &hidden_states;
         let normed = rms_norm(&hidden_states, &self.post_attention_layernorm, self.rms_norm_eps)?;
-        let mlp_out = self.mlp(&normed)?;
+        let mlp_out = self.mlp(&normed, adapter_name)?;
         Ok((residual + mlp_out)?)
     }
 }
@@ -505,6 +536,43 @@ impl UltrabertBackbone {
         Ok((pad_mask, band_masks, rope_slices))
     }
 
+    /// Attach a mode-scoped [`SpanAdapterWeights`] onto the 7 linear projections of each matching layer.
+    pub fn attach_span_adapter(&mut self, weights: &SpanAdapterWeights) -> Result<()> {
+        for (mpath, pair) in &weights.lora_layers {
+            let trimmed = mpath
+                .strip_prefix("backbone.")
+                .or_else(|| mpath.strip_prefix("ultrabert."))
+                .unwrap_or(mpath.as_str());
+            let Some(rest) = trimmed.strip_prefix("layers.") else {
+                bail!("Unexpected LoRA module path '{mpath}' in span adapter '{}'", weights.mode);
+            };
+            let Some((idx_str, proj)) = rest.split_once('.') else {
+                bail!("Malformed LoRA module path '{mpath}' in span adapter '{}'", weights.mode);
+            };
+            let layer_idx: usize = idx_str
+                .parse()
+                .with_context(|| format!("Invalid layer index in '{mpath}'"))?;
+            let layer = self
+                .layers
+                .get_mut(layer_idx)
+                .with_context(|| format!("Layer index {layer_idx} out of bounds for '{mpath}'"))?;
+            match proj {
+                "self_attn.q_proj" => layer.q_proj.insert_adapter(&weights.mode, pair.clone()),
+                "self_attn.k_proj" => layer.k_proj.insert_adapter(&weights.mode, pair.clone()),
+                "self_attn.v_proj" => layer.v_proj.insert_adapter(&weights.mode, pair.clone()),
+                "self_attn.o_proj" => layer.o_proj.insert_adapter(&weights.mode, pair.clone()),
+                "mlp.gate_proj" => layer.gate_proj.insert_adapter(&weights.mode, pair.clone()),
+                "mlp.up_proj" => layer.up_proj.insert_adapter(&weights.mode, pair.clone()),
+                "mlp.down_proj" => layer.down_proj.insert_adapter(&weights.mode, pair.clone()),
+                _ => bail!(
+                    "Unsupported LoRA target '{proj}' in span adapter '{}'",
+                    weights.mode
+                ),
+            }
+        }
+        Ok(())
+    }
+
     /// Look up raw `embed_tokens` for a 1D slice of token IDs (`[L, H]` in backbone dtype).
     pub fn embed_ids(&self, ids: &[u32]) -> Result<Tensor> {
         let t = Tensor::from_slice(ids, ids.len(), &self.device)?;
@@ -571,13 +639,24 @@ impl UltrabertBackbone {
         prefixes: Option<&[Option<&Tensor>]>,
         pad_id: u32,
     ) -> Result<Vec<Tensor>> {
+        self.forward_last_hidden_with_adapter(token_ids_batch, prefixes, pad_id, None)
+    }
+
+    /// Runs the full-bidirectional backbone with an optional gated task LoRA adapter (`adapter_name`).
+    pub fn forward_last_hidden_with_adapter(
+        &self,
+        token_ids_batch: &[&[u32]],
+        prefixes: Option<&[Option<&Tensor>]>,
+        pad_id: u32,
+        adapter_name: Option<&str>,
+    ) -> Result<Vec<Tensor>> {
         if token_ids_batch.is_empty() {
             return Ok(Vec::new());
         }
 
         #[cfg(feature = "flash-attn")]
         if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
-            return self.forward_varlen_last_hidden(token_ids_batch, prefixes);
+            return self.forward_varlen_last_hidden(token_ids_batch, prefixes, adapter_name);
         }
 
         let b_sz = token_ids_batch.len();
@@ -642,7 +721,14 @@ impl UltrabertBackbone {
         for layer in &self.layers {
             let (cos, sin) = &rope_slices[&layer.rope_key];
             let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
-            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask)?;
+            hidden = layer.forward_batched(
+                &hidden,
+                cos,
+                sin,
+                pad_mask.as_ref(),
+                b_mask,
+                adapter_name,
+            )?;
         }
 
         let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
@@ -663,6 +749,7 @@ impl UltrabertBackbone {
         &self,
         token_ids_batch: &[&[u32]],
         prefixes: Option<&[Option<&Tensor>]>,
+        adapter_name: Option<&str>,
     ) -> Result<Vec<Tensor>> {
         let b_sz = token_ids_batch.len();
         let mut emb_parts: Vec<Tensor> = Vec::with_capacity(b_sz * 2);
@@ -721,7 +808,14 @@ impl UltrabertBackbone {
 
         for layer in &self.layers {
             let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
-            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen)?;
+            hidden = layer.forward_varlen(
+                &hidden,
+                cos_t,
+                sin_t,
+                &cu_seqlens,
+                max_seqlen,
+                adapter_name,
+            )?;
         }
 
         let last_hidden = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?;
@@ -829,7 +923,7 @@ impl UltrabertBackbone {
         for (i, layer) in self.layers.iter().enumerate() {
             let (cos, sin) = &rope_slices[&layer.rope_key];
             let b_mask = layer.local_window.and_then(|w| band_masks.get(&w));
-            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask)?;
+            hidden = layer.forward_batched(&hidden, cos, sin, pad_mask.as_ref(), b_mask, None)?;
             if i < last_idx && wanted.contains(&i) {
                 let tap = match &qo_idx_t {
                     Some(idx_t) => hidden
@@ -1000,7 +1094,7 @@ impl UltrabertBackbone {
 
         for (i, layer) in self.layers.iter().enumerate() {
             let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
-            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen)?;
+            hidden = layer.forward_varlen(&hidden, cos_t, sin_t, &cu_seqlens, max_seqlen, None)?;
             if i < last_idx && wanted.contains(&i) {
                 captured.insert(i, gather_varlen_qo_raw(&hidden)?.to_dtype(DType::F32)?);
             }

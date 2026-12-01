@@ -246,6 +246,10 @@ struct Args {
 
     #[arg(long, env = "HERB_API_KEYS")]
     api_keys: Option<String>,
+
+    /// Optional directory containing `span_{mode}.safetensors` adapters (defaults to `<model_dir>/adapters` if present)
+    #[arg(long, env = "HERB_SPAN_ADAPTERS_DIR")]
+    span_adapters_dir: Option<std::path::PathBuf>,
 }
 
 fn select_device(spec: &str) -> Result<(Device, String)> {
@@ -365,7 +369,7 @@ async fn main() -> Result<()> {
         "Loading Herb decision model..."
     );
     let t0 = std::time::Instant::now();
-    let engine = Arc::new(HerbEngine::load(
+    let engine = Arc::new(HerbEngine::load_with_span_adapters(
         &args.model_dir,
         device,
         dtype,
@@ -375,11 +379,13 @@ async fn main() -> Result<()> {
         args.model_description.as_deref(),
         args.model_release_date.as_deref(),
         args.allow_any_model,
+        args.span_adapters_dir.as_deref(),
     )?);
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
         model = %engine.catalog.model_name,
         layers = engine.backbone.num_layers,
+        span_modes = ?engine.span_registry.modes(),
         "Model loaded"
     );
 

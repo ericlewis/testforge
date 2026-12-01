@@ -221,8 +221,27 @@ impl SpanAdapterWeights {
         let head = if head_map.is_empty() {
             None
         } else {
+            let inferred_hidden = head_map
+                .get("start_proj.weight")
+                .and_then(|t| t.dim(1).ok())
+                .unwrap_or(head_cfg.hidden_size);
+            let inferred_proj = head_map
+                .get("biaffine")
+                .and_then(|t| t.dim(0).ok())
+                .unwrap_or(head_cfg.proj_dim);
+            let inferred_max_span = head_map
+                .get("width_emb.weight")
+                .and_then(|t| t.dim(0).ok())
+                .unwrap_or(head_cfg.max_span_tokens);
+            let eff_cfg = SpanHeadConfig {
+                hidden_size: inferred_hidden,
+                proj_dim: inferred_proj,
+                max_span_tokens: inferred_max_span,
+                cal_span_t: head_cfg.cal_span_t,
+                label_scale: head_cfg.label_scale,
+            };
             let vb = VarBuilder::from_tensors(head_map, dtype, device);
-            Some(SpanBilinearHead::load(head_cfg, vb)?)
+            Some(SpanBilinearHead::load(&eff_cfg, vb)?)
         };
 
         Ok(Self {

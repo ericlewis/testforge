@@ -219,6 +219,8 @@ pub struct ModelCapabilities {
     pub audio: bool,
     #[serde(rename = "box")]
     pub box_head: bool,
+    #[serde(default)]
+    pub span: bool,
 }
 
 fn default_siglip_hidden() -> usize {
@@ -531,11 +533,14 @@ impl ModelCatalog {
             })
             .unwrap_or_else(|| "herb-150m".to_string());
 
-        let q_types_desc = if caps.box_head {
-            "noul, choice, score, box"
-        } else {
-            "noul, choice, score"
-        };
+        let mut q_types = vec!["noul", "choice", "score"];
+        if caps.box_head {
+            q_types.push("box");
+        }
+        if caps.span {
+            q_types.push("span");
+        }
+        let q_types_desc = q_types.join(", ");
         let description = cli_model_description
             .map(str::trim)
             .filter(|s| !s.is_empty())

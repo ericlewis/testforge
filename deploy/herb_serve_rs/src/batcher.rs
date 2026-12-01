@@ -7,7 +7,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::media::PreprocessedImage;
 use crate::model::box_head::BoxPrediction;
-use crate::model::HerbEngine;
+use crate::model::span_head::SpanAnswer;
+use crate::model::{HerbEngine, SpanRequest};
 use crate::render::{MediaContext, SequencePass};
 
 /// Concurrent-load coalescing window: only armed when true concurrency is observed
@@ -72,12 +73,18 @@ struct BoxMediaBatchJob {
     reply: oneshot::Sender<Result<(Vec<BoxPrediction>, f64)>>,
 }
 
+struct SpanJob {
+    req: SpanRequest,
+    reply: oneshot::Sender<Result<(SpanAnswer, usize, f64)>>,
+}
+
 enum WorkerMsg {
     ScoreMany(Vec<BatchItem>),
     EncodeMedia(MediaEncodeJob),
     Box(BoxJob),
     BoxWithMedia(BoxMediaJob),
     BoxBatchWithMedia(BoxMediaBatchJob),
+    Span(SpanJob),
 }
 
 #[derive(Clone)]
@@ -189,6 +196,20 @@ impl DynamicBatcher {
                 questions,
                 medias,
                 parse_json_state,
+                reply: reply_tx,
+            }))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("inference batcher dropped response channel"))?
+    }
+
+    pub async fn submit_span(&self, req: SpanRequest) -> Result<(SpanAnswer, usize, f64)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMsg::Span(SpanJob {
+                req,
                 reply: reply_tx,
             }))
             .await
@@ -479,6 +500,18 @@ fn worker_loop(
                 );
                 let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                 let _ = job.reply.send(res.map(|ps| (ps, gpu_ms)));
+                if !rx.is_empty() {
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                }
+                continue;
+            }
+            WorkerMsg::Span(job) => {
+                let t_gpu = Instant::now();
+                let res = engine.predict_span(&job.req);
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                let _ = job
+                    .reply
+                    .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
                 if !rx.is_empty() {
                     concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                 }
