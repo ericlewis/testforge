@@ -180,6 +180,199 @@ impl EdgeHead {
     }
 }
 
+/// Optional FP32 residual cross-image adapter (`box_head.cross_ref.*`) for `SpatialBoxHead v2.5`.
+/// See `docs/SPATIAL_BOX_V25_SERVING_SPEC.md` for the PyTorch <-> Candle parity contract.
+pub struct CrossRefAdapter {
+    sim_c0_w: Tensor,  // [hidden_dim, 4, 3, 3]
+    sim_c0_b: Tensor,  // [1, hidden_dim, 1, 1]
+    sim_gn: GroupNorm, // GroupNorm(8, hidden_dim, eps=1e-5)
+    sim_c3_w: Tensor,  // [hidden_dim, hidden_dim, 1, 1]
+    sim_c3_b: Tensor,  // [1, hidden_dim, 1, 1]
+    align_w: Tensor,   // [4, 1, 1]
+    align_b: f64,
+    conf_fc0: Linear, // Linear(4 -> hidden_dim)
+    conf_fc2: Linear, // Linear(hidden_dim -> 1)
+    hidden_dim: usize,
+}
+
+impl CrossRefAdapter {
+    pub fn try_load(hidden_dim: usize, vb: VarBuilder) -> Result<Option<Self>> {
+        if !vb.contains_tensor("sim_proj.0.weight") {
+            return Ok(None);
+        }
+        let sim_c0_w = vb
+            .get((hidden_dim, 4, 3, 3), "sim_proj.0.weight")
+            .context("box_head.cross_ref.sim_proj.0.weight")?
+            .to_dtype(DType::F32)?;
+        let sim_c0_b = vb
+            .get(hidden_dim, "sim_proj.0.bias")
+            .context("box_head.cross_ref.sim_proj.0.bias")?
+            .to_dtype(DType::F32)?
+            .reshape((1, hidden_dim, 1, 1))?;
+        let sim_gn = GroupNorm::load(8, hidden_dim, 1e-5, vb.pp("sim_proj.1"))
+            .context("box_head.cross_ref.sim_proj.1")?;
+        let sim_c3_w = vb
+            .get((hidden_dim, hidden_dim, 1, 1), "sim_proj.3.weight")
+            .context("box_head.cross_ref.sim_proj.3.weight")?
+            .to_dtype(DType::F32)?;
+        let sim_c3_b = vb
+            .get(hidden_dim, "sim_proj.3.bias")
+            .context("box_head.cross_ref.sim_proj.3.bias")?
+            .to_dtype(DType::F32)?
+            .reshape((1, hidden_dim, 1, 1))?;
+        let align_w = vb
+            .get(4, "align_w")
+            .context("box_head.cross_ref.align_w")?
+            .to_dtype(DType::F32)?
+            .reshape((4, 1, 1))?;
+        let align_b: f32 = vb
+            .get((), "align_b")
+            .context("box_head.cross_ref.align_b")?
+            .to_dtype(DType::F32)?
+            .to_scalar()?;
+        let conf_fc0 = linear(4, hidden_dim, vb.pp("conf_delta.0"))
+            .context("box_head.cross_ref.conf_delta.0")?;
+        let conf_fc2 = linear(hidden_dim, 1, vb.pp("conf_delta.2"))
+            .context("box_head.cross_ref.conf_delta.2")?;
+        Ok(Some(Self {
+            sim_c0_w,
+            sim_c0_b,
+            sim_gn,
+            sim_c3_w,
+            sim_c3_b,
+            align_w,
+            align_b: align_b as f64,
+            conf_fc0,
+            conf_fc2,
+            hidden_dim,
+        }))
+    }
+
+    /// Projects `[4, hp, wp]` similarity map into `[hp * wp, hidden_dim]` residual features.
+    pub fn project_sim_map(&self, sim_map_2d: &Tensor) -> Result<Tensor> {
+        let (_, hp, wp) = sim_map_2d.dims3()?;
+        let x = sim_map_2d.unsqueeze(0)?; // [1, 4, hp, wp]
+        let h = x
+            .conv2d(&self.sim_c0_w, 1, 1, 1, 1)?
+            .broadcast_add(&self.sim_c0_b)?;
+        let h = self.sim_gn.forward(&h)?.gelu_erf()?;
+        let out = h
+            .conv2d(&self.sim_c3_w, 0, 1, 1, 1)?
+            .broadcast_add(&self.sim_c3_b)?
+            .squeeze(0)?; // [D, hp, wp]
+        Ok(out.reshape((self.hidden_dim, hp * wp))?.t()?.contiguous()?)
+    }
+
+    /// Computes `[hp, wp]` additive cross-image shift for `align_logits`.
+    pub fn align_shift(&self, sim_map_2d: &Tensor) -> Result<Tensor> {
+        let weighted = sim_map_2d.broadcast_mul(&self.align_w)?.sum(0)?;
+        Ok((weighted + self.align_b)?)
+    }
+
+    /// Computes scalar additive confidence logit adjustment from `[4]` global similarity stats.
+    pub fn conf_delta_scalar(&self, sim_stats: &Tensor) -> Result<f64> {
+        let h = self.conf_fc0.forward(&sim_stats.unsqueeze(0)?)?.gelu_erf()?;
+        let v: f32 = self
+            .conf_fc2
+            .forward(&h)?
+            .squeeze(0)?
+            .squeeze(0)?
+            .to_scalar()?;
+        Ok(v as f64)
+    }
+}
+
+/// Computes dense 4-channel FP32 SigLIP2 cross-image cosine similarity maps (`[4, hp, wp]`)
+/// and global scalar summary (`[4]`) matching `docs/SPATIAL_BOX_V25_SERVING_SPEC.md` Step C.
+pub fn compute_cross_ref_maps(
+    vis_scene: &Tensor,   // [>= hp*wp, vis_dim]
+    vis_ref_all: &Tensor, // [n_ref, vis_dim]
+    hp: usize,
+    wp: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let n_p = hp * wp;
+    let vs = l2_normalize_last_dim(&vis_scene.narrow(0, 0, n_p)?.to_dtype(DType::F32)?, 1e-6)?;
+    let vr = l2_normalize_last_dim(&vis_ref_all.to_dtype(DType::F32)?, 1e-6)?;
+    let n_ref = vr.dim(0)?;
+    anyhow::ensure!(
+        n_p > 0 && n_ref > 0,
+        "compute_cross_ref_maps requires non-empty scene ({n_p}) and exemplar ({n_ref}) patches"
+    );
+
+    let s_mat = vs.matmul(&vr.t()?.contiguous()?)?; // [n_p, n_ref]
+    let s_rows: Vec<Vec<f32>> = s_mat.to_vec2()?;
+
+    let k = n_ref.min(3);
+    let mut sim_max = Vec::with_capacity(n_p);
+    let mut sim_top3 = Vec::with_capacity(n_p);
+    let mut sim_mean = Vec::with_capacity(n_p);
+
+    for row in &s_rows {
+        let mut top = [f32::NEG_INFINITY; 3];
+        let mut sum = 0.0_f64;
+        for &val in row {
+            sum += val as f64;
+            if val > top[0] {
+                top[2] = top[1];
+                top[1] = top[0];
+                top[0] = val;
+            } else if val > top[1] {
+                top[2] = top[1];
+                top[1] = val;
+            } else if val > top[2] {
+                top[2] = val;
+            }
+        }
+        sim_max.push(top[0]);
+        let topk_mean = (top[..k].iter().map(|&v| v as f64).sum::<f64>() / (k as f64)) as f32;
+        sim_top3.push(topk_mean);
+        sim_mean.push((sum / (n_ref as f64)) as f32);
+    }
+
+    let mean_max = sim_max.iter().map(|&v| v as f64).sum::<f64>() / (n_p as f64);
+    let var_max = sim_max
+        .iter()
+        .map(|&v| {
+            let d = (v as f64) - mean_max;
+            d * d
+        })
+        .sum::<f64>()
+        / (n_p as f64); // unbiased=False
+    let std_max = var_max.sqrt().max(1e-4);
+    let sim_z: Vec<f32> = sim_max
+        .iter()
+        .map(|&v| (((v as f64) - mean_max) / std_max) as f32)
+        .collect();
+
+    let max_sim_max = sim_max.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_sim_top3 = sim_top3.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max_sim_z = sim_z.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sorted_max = sim_max.clone();
+    sorted_max.sort_by(f32::total_cmp);
+    // PyTorch `torch.median` returns lower median `sorted[(n - 1) // 2]`.
+    let lower_median_max = sorted_max[(n_p - 1) / 2];
+
+    let mut map_data = Vec::with_capacity(4 * n_p);
+    map_data.extend_from_slice(&sim_max);
+    map_data.extend_from_slice(&sim_top3);
+    map_data.extend_from_slice(&sim_mean);
+    map_data.extend_from_slice(&sim_z);
+
+    let sim_map_2d = Tensor::from_vec(map_data, (4, hp, wp), device)?;
+    let sim_stats = Tensor::from_vec(
+        vec![
+            max_sim_max,
+            max_sim_top3,
+            max_sim_z,
+            max_sim_max - lower_median_max,
+        ],
+        4,
+        device,
+    )?;
+    Ok((sim_map_2d, sim_stats))
+}
+
 pub struct SpatialBoxHead {
     vis_proj: LnLinear,
     vis_raw_proj: Linear,
@@ -222,6 +415,9 @@ pub struct SpatialBoxHead {
     conf_ln: LayerNorm,
     conf_fc1: Linear,
     conf_fc2: Linear,
+
+    cross_ref: Option<CrossRefAdapter>,
+    cross_ref_zeroshot_alpha: f64,
 
     pub hidden_dim: usize,
     pub device: Device,
@@ -290,6 +486,9 @@ impl SpatialBoxHead {
         let conf_fc1 = linear(conf_in, hidden_dim, vb.pp("conf_head.1")).context("box_head.conf_head.1")?;
         let conf_fc2 = linear(hidden_dim, 1, vb.pp("conf_head.3")).context("box_head.conf_head.3")?;
 
+        let cross_ref = CrossRefAdapter::try_load(hidden_dim, vb.pp("cross_ref"))
+            .context("box_head.cross_ref")?;
+
         Ok(Self {
             vis_proj,
             vis_raw_proj,
@@ -324,9 +523,19 @@ impl SpatialBoxHead {
             conf_ln,
             conf_fc1,
             conf_fc2,
+            cross_ref,
+            cross_ref_zeroshot_alpha: 0.0,
             hidden_dim,
             device: device.clone(),
         })
+    }
+
+    pub fn has_cross_ref(&self) -> bool {
+        self.cross_ref.is_some()
+    }
+
+    pub fn set_cross_ref_zeroshot_alpha(&mut self, alpha: f64) {
+        self.cross_ref_zeroshot_alpha = alpha;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -340,6 +549,42 @@ impl SpatialBoxHead {
         wg: usize,
         q_tokens: &Tensor,             // [Lq, text_dim]
         q_raw_tokens: Option<&Tensor>, // [Lq, text_dim]
+        input_tokens: usize,
+    ) -> Result<BoxPrediction> {
+        self.forward_single_with_cross_ref(
+            vis_patches,
+            hp,
+            wp,
+            ctx_vis,
+            hg,
+            wg,
+            q_tokens,
+            q_raw_tokens,
+            None,
+            0,
+            input_tokens,
+        )
+    }
+
+    /// `SpatialBoxHead v2.5` forward pass supporting optional multi-image exemplar cross-reference.
+    ///
+    /// When `vis_ref_all` is `None` (or empty) and `q_ref_len == 0`, executes bit-identically to
+    /// `SpatialBoxHead v2`. When `q_ref_len > 0`, `q_tokens` is `[ctx_ref (q_ref_len); q_text_toks (Lq)]`
+    /// and `q_raw_tokens` (`[Lq, text_dim]`) is projected via `q_raw_proj` and added strictly to the
+    /// `[q_ref_len .. q_ref_len + Lq]` text slice (preventing `LnLinear` bias leak onto `ctx_ref`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single_with_cross_ref(
+        &self,
+        vis_patches: &Tensor,          // [hp*wp, vis_dim]
+        hp: usize,
+        wp: usize,
+        ctx_vis: &Tensor,              // [hg*wg, text_dim]
+        hg: usize,
+        wg: usize,
+        q_tokens: &Tensor,             // [q_ref_len + Lq, text_dim]
+        q_raw_tokens: Option<&Tensor>, // [Lq, text_dim]
+        vis_ref_all: Option<&Tensor>,  // [n_ref, vis_dim]
+        q_ref_len: usize,
         input_tokens: usize,
     ) -> Result<BoxPrediction> {
         let n_p = hp * wp;
@@ -400,25 +645,52 @@ impl SpatialBoxHead {
             .coord_2
             .forward(&self.coord_0.forward(&coords_t)?.gelu_erf()?)?;
 
-        let f_vis = ((self.vis_proj.forward(&vp)? + self.vis_raw_proj.forward(&(&vp * 0.04)?)?)?
+        let cross_ref_data = match vis_ref_all {
+            Some(vref) if vref.dim(0)? > 0 => {
+                Some(compute_cross_ref_maps(&vp, vref, hp, wp, &self.device)?)
+            }
+            _ => None,
+        };
+
+        let mut f_vis = ((self.vis_proj.forward(&vp)? + self.vis_raw_proj.forward(&(&vp * 0.04)?)?)?
             + self.mag_proj.forward(&log_mag_t)?)?;
-        let f_vis = (f_vis + cv_up)?;
+        f_vis = (f_vis + cv_up)?;
+        if let (Some((sim_map_2d, _)), Some(cr)) = (&cross_ref_data, &self.cross_ref) {
+            f_vis = (f_vis + cr.project_sim_map(sim_map_2d)?)?;
+        }
         let f = (&f_vis + coord_emb)?;
 
         let mut qf = self.q_proj.forward(&qt)?;
         if let Some(qraw) = q_raw_tokens {
-            if qraw.dim(0)? == qt.dim(0)? {
+            let l_total = qt.dim(0)?;
+            let l_q = qraw.dim(0)?;
+            if q_ref_len == 0 && l_q == l_total {
                 qf = (qf + self.q_raw_proj.forward(&qraw.to_dtype(DType::F32)?)?)?;
+            } else if q_ref_len > 0 && q_ref_len + l_q == l_total && l_q > 0 {
+                // Bit-exact `q_raw_proj` slicing rule: apply `LnLinear` strictly to `q_text_toks`
+                // so `q_raw_proj` bias never leaks onto the `ctx_ref` exemplar prefix.
+                let qf_ref = qf.narrow(0, 0, q_ref_len)?;
+                let qf_txt = (qf.narrow(0, q_ref_len, l_q)?
+                    + self.q_raw_proj.forward(&qraw.to_dtype(DType::F32)?)?)?;
+                qf = Tensor::cat(&[&qf_ref, &qf_txt], 0)?;
             }
         }
         let qf = qf.unsqueeze(0)?; // [1, Lq, D]
         let q_pool = qf.mean(1)?; // [1, D]
 
-        // Direct vision-text alignment similarity map
+        // Direct vision-text alignment similarity map (+ optional cross-image similarity shift)
         let va = l2_normalize_last_dim(&self.align_v.forward(&f_vis)?, 1e-12)?; // [N, D]
         let qa = l2_normalize_last_dim(&self.align_q.forward(&q_pool)?, 1e-12)?; // [1, D]
-        let align_logits = ((va.matmul(&qa.t()?)?.squeeze(D::Minus1)? * 10.0)? + self.align_bias)?
+        let mut align_logits = ((va.matmul(&qa.t()?)?.squeeze(D::Minus1)? * 10.0)? + self.align_bias)?
             .reshape((hp, wp))?;
+        if let Some((sim_map_2d, _)) = &cross_ref_data {
+            if let Some(cr) = &self.cross_ref {
+                align_logits = (align_logits + cr.align_shift(sim_map_2d)?)?;
+            } else if self.cross_ref_zeroshot_alpha != 0.0 {
+                let sim_z = sim_map_2d.narrow(0, 3, 1)?.squeeze(0)?;
+                align_logits = (align_logits + (sim_z * self.cross_ref_zeroshot_alpha)?)?;
+            }
+        }
 
         // Cross-attn 1 -> Visual self-attn -> Cross-attn 2
         let mut f_seq = f.unsqueeze(0)?;
@@ -590,13 +862,16 @@ impl SpatialBoxHead {
             &self.device,
         )?;
         let conf_in = Tensor::cat(&[&region_feat, &q_pool.squeeze(0)?, &stats], 0)?.unsqueeze(0)?;
-        let conf_logit: f32 = self
+        let mut conf_logit: f64 = self
             .conf_fc2
             .forward(&self.conf_fc1.forward(&self.conf_ln.forward(&conf_in)?)?.gelu_erf()?)?
             .squeeze(0)?
             .squeeze(0)?
-            .to_scalar()?;
-        let conf = sigmoid64(conf_logit as f64);
+            .to_scalar::<f32>()? as f64;
+        if let (Some((_, sim_stats)), Some(cr)) = (&cross_ref_data, &self.cross_ref) {
+            conf_logit += cr.conf_delta_scalar(sim_stats)?;
+        }
+        let conf = sigmoid64(conf_logit);
 
         let round4 = |v: f64| (v * 10000.0).round() / 10000.0;
         Ok(BoxPrediction {
@@ -607,5 +882,325 @@ impl SpatialBoxHead {
             confidence: round4(conf),
             input_tokens,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn insert_ln(map: &mut HashMap<String, Tensor>, prefix: &str, dim: usize, dev: &Device) -> Result<()> {
+        map.insert(format!("{prefix}.weight"), Tensor::ones(dim, DType::F32, dev)?);
+        map.insert(format!("{prefix}.bias"), Tensor::zeros(dim, DType::F32, dev)?);
+        Ok(())
+    }
+
+    fn insert_linear(
+        map: &mut HashMap<String, Tensor>,
+        prefix: &str,
+        in_d: usize,
+        out_d: usize,
+        fill_w: f32,
+        fill_b: f32,
+        dev: &Device,
+    ) -> Result<()> {
+        map.insert(
+            format!("{prefix}.weight"),
+            Tensor::full(fill_w, (out_d, in_d), dev)?,
+        );
+        map.insert(format!("{prefix}.bias"), Tensor::full(fill_b, out_d, dev)?);
+        Ok(())
+    }
+
+    fn insert_ln_linear(
+        map: &mut HashMap<String, Tensor>,
+        prefix: &str,
+        in_d: usize,
+        out_d: usize,
+        fill_w: f32,
+        fill_b: f32,
+        dev: &Device,
+    ) -> Result<()> {
+        insert_ln(map, &format!("{prefix}.0"), in_d, dev)?;
+        insert_linear(map, &format!("{prefix}.1"), in_d, out_d, fill_w, fill_b, dev)?;
+        Ok(())
+    }
+
+    fn insert_mha(map: &mut HashMap<String, Tensor>, prefix: &str, d: usize, dev: &Device) -> Result<()> {
+        map.insert(
+            format!("{prefix}.in_proj_weight"),
+            Tensor::full(0.01_f32, (3 * d, d), dev)?,
+        );
+        map.insert(
+            format!("{prefix}.in_proj_bias"),
+            Tensor::zeros(3 * d, DType::F32, dev)?,
+        );
+        insert_linear(map, &format!("{prefix}.out_proj"), d, d, 0.01, 0.0, dev)?;
+        Ok(())
+    }
+
+    fn insert_ffn(map: &mut HashMap<String, Tensor>, prefix: &str, d: usize, dev: &Device) -> Result<()> {
+        insert_ln(map, &format!("{prefix}.0"), d, dev)?;
+        insert_linear(map, &format!("{prefix}.1"), d, 2 * d, 0.01, 0.0, dev)?;
+        insert_linear(map, &format!("{prefix}.3"), 2 * d, d, 0.01, 0.0, dev)?;
+        Ok(())
+    }
+
+    fn insert_sepconv(map: &mut HashMap<String, Tensor>, prefix: &str, d: usize, dev: &Device) -> Result<()> {
+        map.insert(format!("{prefix}.dw.weight"), Tensor::zeros((d, 1, 3, 3), DType::F32, dev)?);
+        map.insert(format!("{prefix}.dw.bias"), Tensor::zeros(d, DType::F32, dev)?);
+        insert_ln(map, &format!("{prefix}.gn"), d, dev)?;
+        map.insert(format!("{prefix}.pw1.weight"), Tensor::zeros((2 * d, d, 1, 1), DType::F32, dev)?);
+        map.insert(format!("{prefix}.pw1.bias"), Tensor::zeros(2 * d, DType::F32, dev)?);
+        map.insert(format!("{prefix}.pw2.weight"), Tensor::zeros((d, 2 * d, 1, 1), DType::F32, dev)?);
+        map.insert(format!("{prefix}.pw2.bias"), Tensor::zeros(d, DType::F32, dev)?);
+        Ok(())
+    }
+
+    fn build_synthetic_box_tensors(
+        vis_dim: usize,
+        text_dim: usize,
+        d: usize,
+        with_cross_ref: bool,
+        cross_ref_conf_bias: f32,
+        q_raw_bias: f32,
+        dev: &Device,
+    ) -> Result<HashMap<String, Tensor>> {
+        let mut m = HashMap::new();
+        insert_ln_linear(&mut m, "vis_proj", vis_dim, d, 0.02, 0.0, dev)?;
+        m.insert("vis_raw_proj.weight".into(), Tensor::full(0.01_f32, (d, vis_dim), dev)?);
+        insert_linear(&mut m, "mag_proj", 1, d, 0.01, 0.0, dev)?;
+        insert_ln_linear(&mut m, "ctx_proj", text_dim, d, 0.02, 0.0, dev)?;
+        insert_ln_linear(&mut m, "q_proj", text_dim, d, 0.02, 0.0, dev)?;
+        insert_ln_linear(&mut m, "q_raw_proj", text_dim, d, 0.05, q_raw_bias, dev)?;
+        insert_linear(&mut m, "coord_proj.0", 4, d, 0.01, 0.0, dev)?;
+        insert_linear(&mut m, "coord_proj.2", d, d, 0.01, 0.0, dev)?;
+        insert_linear(&mut m, "align_v", d, d, 0.02, 0.0, dev)?;
+        insert_linear(&mut m, "align_q", d, d, 0.02, 0.0, dev)?;
+        m.insert("align_bias".into(), Tensor::new(0.0_f32, dev)?);
+
+        insert_mha(&mut m, "xattn1", d, dev)?;
+        insert_ln(&mut m, "xnorm1", d, dev)?;
+        insert_ffn(&mut m, "xffn1", d, dev)?;
+        insert_mha(&mut m, "v_sattn", d, dev)?;
+        insert_ln(&mut m, "v_snorm", d, dev)?;
+        insert_ffn(&mut m, "v_sffn", d, dev)?;
+        insert_mha(&mut m, "xattn2", d, dev)?;
+        insert_ln(&mut m, "xnorm2", d, dev)?;
+        insert_ffn(&mut m, "xffn2", d, dev)?;
+
+        insert_linear(&mut m, "q_film", d, 2 * d, 0.01, 0.0, dev)?;
+        insert_sepconv(&mut m, "conv1", d, dev)?;
+        insert_sepconv(&mut m, "conv2", d, dev)?;
+
+        let half_d = d / 2;
+        m.insert("mask_head.0.weight".into(), Tensor::zeros((half_d, d + 1, 3, 3), DType::F32, dev)?);
+        m.insert("mask_head.0.bias".into(), Tensor::zeros(half_d, DType::F32, dev)?);
+        insert_ln(&mut m, "mask_head.1", half_d, dev)?;
+        m.insert("mask_head.3.weight".into(), Tensor::zeros((1, half_d, 1, 1), DType::F32, dev)?);
+        m.insert("mask_head.3.bias".into(), Tensor::zeros(1, DType::F32, dev)?);
+
+        let edge_in = 3 * d + 2;
+        insert_ln(&mut m, "y_head.0", edge_in, dev)?;
+        insert_linear(&mut m, "y_head.1", edge_in, d, 0.01, 0.0, dev)?;
+        insert_linear(&mut m, "y_head.3", d, 4, 0.01, 0.0, dev)?;
+        insert_ln(&mut m, "x_head.0", edge_in, dev)?;
+        insert_linear(&mut m, "x_head.1", edge_in, d, 0.01, 0.0, dev)?;
+        insert_linear(&mut m, "x_head.3", d, 4, 0.01, 0.0, dev)?;
+
+        let conf_in = 2 * d + 10;
+        insert_ln(&mut m, "conf_head.0", conf_in, dev)?;
+        insert_linear(&mut m, "conf_head.1", conf_in, d, 0.01, 0.0, dev)?;
+        insert_linear(&mut m, "conf_head.3", d, 1, 0.01, 0.0, dev)?;
+
+        if with_cross_ref {
+            m.insert(
+                "cross_ref.sim_proj.0.weight".into(),
+                Tensor::full(0.05_f32, (d, 4, 3, 3), dev)?,
+            );
+            m.insert("cross_ref.sim_proj.0.bias".into(), Tensor::zeros(d, DType::F32, dev)?);
+            insert_ln(&mut m, "cross_ref.sim_proj.1", d, dev)?;
+            // Zero-initialized residual projections -> exact identity at initialization
+            m.insert(
+                "cross_ref.sim_proj.3.weight".into(),
+                Tensor::zeros((d, d, 1, 1), DType::F32, dev)?,
+            );
+            m.insert("cross_ref.sim_proj.3.bias".into(), Tensor::zeros(d, DType::F32, dev)?);
+            m.insert("cross_ref.align_w".into(), Tensor::zeros(4, DType::F32, dev)?);
+            m.insert("cross_ref.align_b".into(), Tensor::new(0.0_f32, dev)?);
+            insert_linear(&mut m, "cross_ref.conf_delta.0", 4, d, 0.05, 0.0, dev)?;
+            insert_linear(
+                &mut m,
+                "cross_ref.conf_delta.2",
+                d,
+                1,
+                0.0,
+                cross_ref_conf_bias,
+                dev,
+            )?;
+        }
+        Ok(m)
+    }
+
+    #[test]
+    fn cross_ref_maps_exact_math_and_lower_median() -> Result<()> {
+        let dev = Device::Cpu;
+        // 4 scene patches (2x2) in R^2; 4 exemplar patches so top-3 != mean.
+        let vis_scene = Tensor::from_vec(
+            vec![
+                1.0_f32, 0.0, // cos with ref: [1.0, 0.8, 0.6, 0.0] -> max=1.0, top3=0.8, mean=0.6
+                0.0, 1.0, // cos with ref: [0.0, 0.6, 0.8, 1.0] -> max=1.0, top3=0.8, mean=0.6
+                0.6, 0.8, // cos with ref: [0.6, 0.96, 1.0, 0.8] -> max=1.0, top3=0.92, mean=0.84
+                -1.0, 0.0, // cos with ref: [-1.0, -0.8, -0.6, 0.0] -> max=0.0, top3=-0.4666667, mean=-0.6
+            ],
+            (4, 2),
+            &dev,
+        )?;
+        let vis_ref = Tensor::from_vec(
+            vec![1.0_f32, 0.0, 0.8, 0.6, 0.6, 0.8, 0.0, 1.0],
+            (4, 2),
+            &dev,
+        )?;
+
+        let (sim_map, sim_stats) = compute_cross_ref_maps(&vis_scene, &vis_ref, 2, 2, &dev)?;
+        assert_eq!(sim_map.dims(), &[4, 2, 2]);
+        assert_eq!(sim_stats.dims(), &[4]);
+
+        let ch0: Vec<f32> = sim_map.narrow(0, 0, 1)?.flatten_all()?.to_vec1()?; // sim_max
+        let ch1: Vec<f32> = sim_map.narrow(0, 1, 1)?.flatten_all()?.to_vec1()?; // sim_top3
+        let ch2: Vec<f32> = sim_map.narrow(0, 2, 1)?.flatten_all()?.to_vec1()?; // sim_mean
+        let ch3: Vec<f32> = sim_map.narrow(0, 3, 1)?.flatten_all()?.to_vec1()?; // sim_z
+
+        assert!((ch0[0] - 1.0).abs() < 1e-5);
+        assert!((ch0[3] - 0.0).abs() < 1e-5);
+        assert!((ch1[2] - ((1.0 + 0.96 + 0.8) / 3.0)).abs() < 1e-5);
+        assert!((ch2[0] - 0.6).abs() < 1e-5);
+
+        // sim_max = [1, 1, 1, 0] -> mean=0.75, unbiased=False std=sqrt(3/16)=0.4330127
+        let expected_std = (3.0_f64 / 16.0).sqrt() as f32;
+        assert!((ch3[0] - (0.25 / expected_std)).abs() < 1e-4);
+        assert!((ch3[3] - (-0.75 / expected_std)).abs() < 1e-4);
+
+        // sorted sim_max = [0, 1, 1, 1] -> lower_median = sorted[(4-1)/2] = sorted[1] = 1.0
+        let stats: Vec<f32> = sim_stats.to_vec1()?;
+        assert!((stats[0] - 1.0).abs() < 1e-5);
+        assert!((stats[1] - ((1.0 + 0.96 + 0.8) / 3.0)).abs() < 1e-5);
+        assert!((stats[2] - (0.25 / expected_std)).abs() < 1e-4);
+        assert!((stats[3] - 0.0).abs() < 1e-5, "lower median delta should be 0.0, got {}", stats[3]);
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_box_head_v25_zero_init_identity_conf_delta_and_q_raw_slice() -> Result<()> {
+        let dev = Device::Cpu;
+        let (vis_dim, text_dim, d) = (8, 8, 16);
+        let vis_scene = Tensor::full(0.25_f32, (4, vis_dim), &dev)?;
+        let vis_ref = Tensor::full(0.5_f32, (3, vis_dim), &dev)?;
+        let ctx_vis = Tensor::full(0.1_f32, (4, text_dim), &dev)?;
+        let q_text = Tensor::full(0.2_f32, (2, text_dim), &dev)?;
+        let q_raw = Tensor::full(0.3_f32, (2, text_dim), &dev)?;
+
+        // 1. v2 checkpoint (no cross_ref keys) loads cleanly with has_cross_ref() == false
+        let v2_map = build_synthetic_box_tensors(vis_dim, text_dim, d, false, 0.0, 0.0, &dev)?;
+        let v2_head = SpatialBoxHead::load(
+            vis_dim,
+            text_dim,
+            d,
+            2,
+            VarBuilder::from_tensors(v2_map, DType::F32, &dev),
+            &dev,
+        )?;
+        assert!(!v2_head.has_cross_ref());
+        let v2_pred = v2_head.forward_single(&vis_scene, 2, 2, &ctx_vis, 2, 2, &q_text, Some(&q_raw), 10)?;
+
+        // 2. Zero-init v2.5 checkpoint matches v2 bit-identically even when exemplar patches are passed
+        let v25_zero_map = build_synthetic_box_tensors(vis_dim, text_dim, d, true, 0.0, 0.0, &dev)?;
+        let v25_zero_head = SpatialBoxHead::load(
+            vis_dim,
+            text_dim,
+            d,
+            2,
+            VarBuilder::from_tensors(v25_zero_map, DType::F32, &dev),
+            &dev,
+        )?;
+        assert!(v25_zero_head.has_cross_ref());
+        let v25_zero_pred = v25_zero_head.forward_single_with_cross_ref(
+            &vis_scene,
+            2,
+            2,
+            &ctx_vis,
+            2,
+            2,
+            &q_text,
+            Some(&q_raw),
+            Some(&vis_ref),
+            0,
+            10,
+        )?;
+        assert_eq!(v2_pred.top, v25_zero_pred.top);
+        assert_eq!(v2_pred.left, v25_zero_pred.left);
+        assert_eq!(v2_pred.bottom, v25_zero_pred.bottom);
+        assert_eq!(v2_pred.right, v25_zero_pred.right);
+        assert_eq!(v2_pred.confidence, v25_zero_pred.confidence);
+
+        // 3. Negative conf_delta suppresses confidence on exemplar-conditioned forward pass only
+        let v25_neg_map = build_synthetic_box_tensors(vis_dim, text_dim, d, true, -2.5, 0.0, &dev)?;
+        let v25_neg_head = SpatialBoxHead::load(
+            vis_dim,
+            text_dim,
+            d,
+            2,
+            VarBuilder::from_tensors(v25_neg_map, DType::F32, &dev),
+            &dev,
+        )?;
+        let single_no_ref = v25_neg_head.forward_single(&vis_scene, 2, 2, &ctx_vis, 2, 2, &q_text, Some(&q_raw), 10)?;
+        let with_ref_suppressed = v25_neg_head.forward_single_with_cross_ref(
+            &vis_scene,
+            2,
+            2,
+            &ctx_vis,
+            2,
+            2,
+            &q_text,
+            Some(&q_raw),
+            Some(&vis_ref),
+            0,
+            10,
+        )?;
+        assert_eq!(single_no_ref.confidence, v2_pred.confidence);
+        assert!(
+            with_ref_suppressed.confidence < single_no_ref.confidence - 0.2,
+            "expected negative conf_delta to lower confidence: {} vs {}",
+            with_ref_suppressed.confidence,
+            single_no_ref.confidence
+        );
+
+        // 4. q_ref_len > 0 runs cleanly with large q_raw_proj bias strictly on the q_text tail
+        let bias_map = build_synthetic_box_tensors(vis_dim, text_dim, d, true, 0.0, 1.5, &dev)?;
+        let bias_head = SpatialBoxHead::load(
+            vis_dim,
+            text_dim,
+            d,
+            2,
+            VarBuilder::from_tensors(bias_map, DType::F32, &dev),
+            &dev,
+        )?;
+        let q_with_ref = Tensor::full(0.2_f32, (5, text_dim), &dev)?; // 3 ref tokens + 2 text tokens
+        let pred_ref_slice = bias_head.forward_single_with_cross_ref(
+            &vis_scene,
+            2,
+            2,
+            &ctx_vis,
+            2,
+            2,
+            &q_with_ref,
+            Some(&q_raw),
+            Some(&vis_ref),
+            3,
+            15,
+        )?;
+        assert!(pred_ref_slice.top.is_finite() && pred_ref_slice.confidence.is_finite());
+        Ok(())
     }
 }
