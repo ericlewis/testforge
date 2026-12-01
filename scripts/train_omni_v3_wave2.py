@@ -477,9 +477,9 @@ def measure_vision_projector_health(
         r_span, r_raw = encode_image_to_span(model, preproc_mod, red_img, "red", high_res=False, device=device)
         b_span, b_raw = encode_image_to_span(model, preproc_mod, blue_img, "blue", high_res=False, device=device)
         raw_diff = float((r_raw.float() - b_raw.float()).abs().mean().item())
-        proj_diff = float((r_span.embeddings.float() - b_span.embeddings.float()).abs().mean().item())
-        proj_std = float(r_span.embeddings.float().std().item())
-        proj_norm = float(r_span.embeddings.float().norm(dim=-1).mean().item())
+        proj_diff = float((r_span.embeds.float() - b_span.embeds.float()).abs().mean().item())
+        proj_std = float(r_span.embeds.float().std().item())
+        proj_norm = float(r_span.embeds.float().norm(dim=-1).mean().item())
         out_scale = float(model.vision_projector.out_scale.detach().item()) if hasattr(model.vision_projector, "out_scale") else 0.0
     finally:
         if was_training:
