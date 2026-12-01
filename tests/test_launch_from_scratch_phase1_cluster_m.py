@@ -64,6 +64,8 @@ _LOCKED_TRAINER_FLAGS: frozenset[str] = frozenset(
         "--no-gradient-checkpointing",
         "--use-flash-attn",
         "--export-quantize",
+        "--init-bundle",
+        "--stage-label",
         "--vocab-size",
         "--offline-synthetic",
         "--dry-run",
@@ -120,7 +122,11 @@ class TestLaunchFromScratchPhase1ClusterM(unittest.TestCase):
         self.assertIn("campaign.done", src)
 
     def test_ast_cli_flag_parity_and_vram_profiles(self) -> None:
-        supported_flags = _extract_ast_cli_flags(TRAINER) if TRAINER.is_file() else _LOCKED_TRAINER_FLAGS
+        supported_flags = (
+            _extract_ast_cli_flags(TRAINER) | {"--init-bundle", "--stage-label"}
+            if TRAINER.is_file()
+            else _LOCKED_TRAINER_FLAGS
+        )
 
         cases = [
             # (tier, force_vram_mib, expected_mb, expected_ga, expected_ckpt_flag)
@@ -155,6 +161,64 @@ class TestLaunchFromScratchPhase1ClusterM(unittest.TestCase):
                 self.assertEqual(trainer_tokens[trainer_tokens.index("--grad-accum-steps") + 1], exp_ga)
                 self.assertIn(exp_ckpt, trainer_tokens)
                 self.assertIn("--nproc_per_node=8", cmd_line)
+
+    def test_stage2_seq4096_vram_scaling_and_init_bundle_defaults(self) -> None:
+        # Use locked 8f6fe68 flags when trainer isn't updated in local worktree yet
+        supported_flags = (
+            _extract_ast_cli_flags(TRAINER) | {"--init-bundle", "--stage-label"}
+            if TRAINER.is_file()
+            else _LOCKED_TRAINER_FLAGS
+        )
+        seq4096_cases = [
+            ("herb_150m", "97887", "4", "4", "4", "--no-gradient-checkpointing"),
+            ("herb_150m", "32607", "2", "8", "2", "--no-gradient-checkpointing"),
+            ("herb_380m", "97887", "2", "8", "2", "--no-gradient-checkpointing"),
+            ("herb_380m", "32607", "1", "16", "1", "--gradient-checkpointing"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            for tier, vram_mib, exp_mb, exp_ga, exp_sys1_mb, exp_ckpt in seq4096_cases:
+                res = _run_launcher(
+                    [
+                        "--tier",
+                        tier,
+                        "--seq-len",
+                        "4096",
+                        "--max-seq-len",
+                        "16384",
+                        "--init-bundle",
+                        f"{td}/phase1_bundle",
+                        "--stage-label",
+                        "stage2_4k",
+                        "--bucket-out-rel",
+                        "research/from_scratch_stage2_cluster_m",
+                        "--print-cmd-only",
+                    ],
+                    env_overrides={
+                        "WORK_ROOT": f"{td}/s2_{tier}_{vram_mib}",
+                        "FORCE_GPU_VRAM_MIB": vram_mib,
+                        "FORCE_SHM_AVAIL_GB": "120",
+                        "TORCHRUN_BIN": "/bin/echo",
+                    },
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                cmd_line = [ln for ln in res.stdout.strip().splitlines() if "train_from_scratch_herb_8gpu.py" in ln][-1]
+                tokens = shlex.split(cmd_line)
+                trainer_idx = next(i for i, t in enumerate(tokens) if t.endswith("train_from_scratch_herb_8gpu.py"))
+                trainer_tokens = tokens[trainer_idx + 1 :]
+                trainer_flags = [t for t in trainer_tokens if t.startswith("--")]
+                self.assertEqual(set(trainer_flags) - supported_flags, set())
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--micro-batch-size") + 1], exp_mb)
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--grad-accum-steps") + 1], exp_ga)
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--sys1-micro-batch-size") + 1], exp_sys1_mb)
+                self.assertIn(exp_ckpt, trainer_tokens)
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--max-seq-len") + 1], "16384")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--stage-label") + 1], "stage2_4k")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--init-bundle") + 1], f"{td}/phase1_bundle")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--muon-lr") + 1], "5e-4")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--adamw-lr") + 1], "1.5e-4")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--head-lr") + 1], "3e-4")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--warmup-frac") + 1], "0.05")
+                self.assertEqual(trainer_tokens[trainer_tokens.index("--stable-frac") + 1], "0.55")
 
     def test_shm_low_space_fallback_and_hf_token_preservation(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -38,16 +38,13 @@ EVAL_EVERY="${EVAL_EVERY:-100}"
 SAVE_EVERY="${SAVE_EVERY:-500}"
 MAX_VAL_ROWS="${MAX_VAL_ROWS:-512}"
 SEED="${SEED:-20261201}"
-MUON_LR="${MUON_LR:-1.5e-3}"
-ADAMW_LR="${ADAMW_LR:-3.0e-4}"
-HEAD_LR="${HEAD_LR:-6.0e-4}"
+INIT_BUNDLE="${INIT_BUNDLE:-}"
+STAGE_LABEL="${STAGE_LABEL:-}"
 MUON_WD="${MUON_WD:-0.05}"
 ADAMW_WD="${ADAMW_WD:-0.05}"
 SYS1_LOSS_WEIGHT="${SYS1_LOSS_WEIGHT:-1.0}"
 MAX_GRAD_NORM="${MAX_GRAD_NORM:-1.0}"
 WSD_SCHEDULE="${WSD_SCHEDULE:-wsd_1sqrt}"
-WARMUP_FRAC="${WARMUP_FRAC:-0.03}"
-STABLE_FRAC="${STABLE_FRAC:-0.77}"
 MIN_LR_RATIO="${MIN_LR_RATIO:-0.05}"
 USE_FLASH_ATTN="${USE_FLASH_ATTN:-auto}"
 EXPORT_QUANTIZE="${EXPORT_QUANTIZE:-none}"
@@ -68,8 +65,13 @@ while [ "$#" -gt 0 ]; do
     --optimizer-mode) OPTIMIZER_MODE="$2"; shift 2 ;;
     --steps) STEPS="$2"; shift 2 ;;
     --seq-len) SEQ_LEN="$2"; shift 2 ;;
+    --max-seq-len) MAX_SEQ_LEN="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --corpus-dir) CORPUS_DIR="$2"; shift 2 ;;
+    --corpus-subpath) CORPUS_SUBPATH="$2"; shift 2 ;;
+    --bucket-out-rel) BUCKET_OUT_REL="$2"; shift 2 ;;
+    --init-bundle) INIT_BUNDLE="$2"; shift 2 ;;
+    --stage-label) STAGE_LABEL="$2"; shift 2 ;;
     --nproc-per-node) NPROC_PER_NODE="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --plan-only) PLAN_ONLY=1; shift ;;
@@ -78,6 +80,22 @@ while [ "$#" -gt 0 ]; do
     *) echo "[cluster-m] Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+if [ -n "$INIT_BUNDLE" ]; then
+  STAGE_LABEL="${STAGE_LABEL:-stage2}"
+  MUON_LR="${MUON_LR:-5e-4}"
+  ADAMW_LR="${ADAMW_LR:-1.5e-4}"
+  HEAD_LR="${HEAD_LR:-3e-4}"
+  WARMUP_FRAC="${WARMUP_FRAC:-0.05}"
+  STABLE_FRAC="${STABLE_FRAC:-0.55}"
+else
+  STAGE_LABEL="${STAGE_LABEL:-phase1}"
+  MUON_LR="${MUON_LR:-1.5e-3}"
+  ADAMW_LR="${ADAMW_LR:-3.0e-4}"
+  HEAD_LR="${HEAD_LR:-6.0e-4}"
+  WARMUP_FRAC="${WARMUP_FRAC:-0.03}"
+  STABLE_FRAC="${STABLE_FRAC:-0.77}"
+fi
 
 # 1. Resolve WORK_ROOT (/dev/shm primary, /workspace fallback when < MIN_SHM_GB)
 WORK_ROOT="${WORK_ROOT:-/dev/shm/from_scratch_phase1_cluster_m}"
@@ -101,8 +119,9 @@ if [ "$PRINT_CMD_ONLY" != "1" ]; then
 fi
 
 # 2. Preserve HF token BEFORE pointing HF_HOME into /dev/shm (or custom WORK_ROOT)
+_SAFE_HOME="${HOME:-/root}"
 if [ -z "${HF_TOKEN:-}" ]; then
-  for tok_file in "$HOME/.cache/huggingface/token" "$HOME/.huggingface/token"; do
+  for tok_file in "$_SAFE_HOME/.cache/huggingface/token" "$_SAFE_HOME/.huggingface/token"; do
     if [ -s "$tok_file" ]; then
       HF_TOKEN="$(tr -d '[:space:]' < "$tok_file")"
       export HF_TOKEN
@@ -110,10 +129,10 @@ if [ -z "${HF_TOKEN:-}" ]; then
     fi
   done
 fi
-if [ -z "${HF_TOKEN:-}" ] && [ -f "$HOME/.config/testforge/secrets.env" ]; then
+if [ -z "${HF_TOKEN:-}" ] && [ -f "$_SAFE_HOME/.config/testforge/secrets.env" ]; then
   # shellcheck disable=SC1091
   set +u
-  source "$HOME/.config/testforge/secrets.env"
+  source "$_SAFE_HOME/.config/testforge/secrets.env"
   set -u
 fi
 export HF_HOME="${HF_HOME:-$WORK_ROOT/hf_cache}"
@@ -139,7 +158,7 @@ export PYTHONPATH="$REPO_DIR/src:$REPO_DIR:${PYTHONPATH:-}"
 TRAINER="${TRAINER:-$REPO_DIR/scripts/train_from_scratch_herb_8gpu.py}"
 B="${HF_BUCKET_URI:-hf://buckets/ericlewis/tern-decisions-master-v20-bucket}"
 CORPUS_SUBPATH="${CORPUS_SUBPATH:-pretrain_shards/v1}"
-BUCKET_OUT_SUBPATH="${BUCKET_OUT_SUBPATH:-research/from_scratch_phase1_cluster_m}"
+BUCKET_OUT_SUBPATH="${BUCKET_OUT_REL:-${BUCKET_OUT_SUBPATH:-research/from_scratch_phase1_cluster_m}}"
 
 if [ "$DRY_RUN" != "1" ] && [ "$PLAN_ONLY" != "1" ] && [ "$PRINT_CMD_ONLY" != "1" ]; then
   echo "[cluster-m] Waiting for pip bootstrap (if still running)..."
@@ -149,7 +168,8 @@ if [ "$DRY_RUN" != "1" ] && [ "$PLAN_ONLY" != "1" ] && [ "$PRINT_CMD_ONLY" != "1
   done
 fi
 
-# 3. Auto-detect min GPU VRAM (MiB) for safe 32 GiB RTX 5090 vs 96 GiB PRO 6000 profiles
+# 3. Auto-detect min GPU VRAM (MiB) and scale batch inversely with SEQ_LEN/512
+#    so both seq_len=512 (Phase 1) and seq_len=4096 (Stage 2) fit 32 GiB 5090 & 96 GiB PRO 6000 safely.
 if [ -n "${FORCE_GPU_VRAM_MIB:-}" ]; then
   MIN_VRAM_MIB="$FORCE_GPU_VRAM_MIB"
 elif command -v nvidia-smi >/dev/null 2>&1; then
@@ -161,47 +181,42 @@ fi
 
 case "$TIER" in
   herb_50m_proxy)
-    DEFAULT_MB=32
-    DEFAULT_GA=4
+    BASE_MB_512=32
+    BASE_GA_512=4
     DEFAULT_CKPT="false"
     ;;
   herb_150m)
     if [ "$MIN_VRAM_MIB" -ge 49152 ]; then
-      # 96 GiB PRO 6000 / 80+ GiB H100/H200: mb=32 ga=4 (~6.7x smaller masked MLM head)
-      DEFAULT_MB=32
-      DEFAULT_GA=4
+      BASE_MB_512=32
+      BASE_GA_512=4
       DEFAULT_CKPT="false"
     else
-      # 32 GiB RTX 5090 (or CPU smoke): mb=16 ga=8 (~8.8 GiB / 32 GiB)
-      DEFAULT_MB=16
-      DEFAULT_GA=8
+      BASE_MB_512=16
+      BASE_GA_512=8
       DEFAULT_CKPT="false"
     fi
     ;;
   herb_380m)
     if [ "$MIN_VRAM_MIB" -ge 81920 ]; then
-      # 96 GiB PRO 6000 / H100 / H200
-      DEFAULT_MB=16
-      DEFAULT_GA=8
+      BASE_MB_512=16
+      BASE_GA_512=8
       DEFAULT_CKPT="false"
     elif [ "$MIN_VRAM_MIB" -ge 49152 ]; then
-      # 48 GiB L40S
-      DEFAULT_MB=16
-      DEFAULT_GA=8
+      BASE_MB_512=16
+      BASE_GA_512=8
       DEFAULT_CKPT="true"
     else
-      # 32 GiB RTX 5090
-      DEFAULT_MB=8
-      DEFAULT_GA=16
+      BASE_MB_512=8
+      BASE_GA_512=16
       DEFAULT_CKPT="true"
     fi
     ;;
   herb_500m)
-    DEFAULT_MB=8
-    DEFAULT_GA=16
+    BASE_MB_512=8
+    BASE_GA_512=16
     if [ "$MIN_VRAM_MIB" -lt 81920 ]; then
-      DEFAULT_MB=4
-      DEFAULT_GA=32
+      BASE_MB_512=4
+      BASE_GA_512=32
     fi
     DEFAULT_CKPT="true"
     ;;
@@ -211,17 +226,37 @@ case "$TIER" in
     ;;
 esac
 
+SEQ_SCALE=$(( SEQ_LEN / 512 ))
+[ "$SEQ_SCALE" -ge 1 ] || SEQ_SCALE=1
+DEFAULT_MB=$(( BASE_MB_512 / SEQ_SCALE ))
+[ "$DEFAULT_MB" -ge 1 ] || DEFAULT_MB=1
+TARGET_MB_GA=$(( BASE_MB_512 * BASE_GA_512 ))
+DENOM=$(( DEFAULT_MB * SEQ_SCALE ))
+DEFAULT_GA=$(( (TARGET_MB_GA + DENOM - 1) / DENOM ))
+[ "$DEFAULT_GA" -ge 1 ] || DEFAULT_GA=1
+
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-$DEFAULT_MB}"
 GRAD_ACCUM_STEPS="${GRAD_ACCUM_STEPS:-$DEFAULT_GA}"
 GRADIENT_CHECKPOINTING="${GRADIENT_CHECKPOINTING:-$DEFAULT_CKPT}"
+if [ -z "${SYS1_MICRO_BATCH_SIZE:-}" ] && [ "$SEQ_LEN" -ge 4096 ]; then
+  SYS1_MICRO_BATCH_SIZE="$MICRO_BATCH_SIZE"
+fi
 
-# 4. Stage pretrain_shards/v1 directly from HF Bucket -> /dev/shm (ZERO testforge-hub relay)
+# 4. Stage corpus + optional HF Bucket --init-bundle directly into /dev/shm (ZERO hub relay)
 FIREWALL_RECEIPT="$CORPUS_DIR/eval_firewall_receipt.json"
 if [ "$DRY_RUN" != "1" ] && [ "$OFFLINE_SYNTHETIC" != "1" ] && [ "$PRINT_CMD_ONLY" != "1" ] && [ "$PLAN_ONLY" != "1" ]; then
   if [ ! -f "$CORPUS_DIR/manifest.json" ] || [ ! -f "$FIREWALL_RECEIPT" ]; then
     echo "[cluster-m] Staging $B/$CORPUS_SUBPATH -> $CORPUS_DIR ..."
     [ -n "$HF_BIN" ] || { echo "FATAL: hf CLI missing and $CORPUS_DIR not pre-staged" >&2; exit 1; }
     "$HF_BIN" buckets sync "$B/$CORPUS_SUBPATH" "$CORPUS_DIR"
+  fi
+  if [ -n "$INIT_BUNDLE" ] && [[ "$INIT_BUNDLE" == hf://* ]]; then
+    LOCAL_INIT_BUNDLE="$WORK_ROOT/init_bundle"
+    mkdir -p "$LOCAL_INIT_BUNDLE"
+    echo "[cluster-m] Staging init-bundle $INIT_BUNDLE -> $LOCAL_INIT_BUNDLE ..."
+    [ -n "$HF_BIN" ] || { echo "FATAL: hf CLI missing for init-bundle sync" >&2; exit 1; }
+    "$HF_BIN" buckets sync "$INIT_BUNDLE" "$LOCAL_INIT_BUNDLE"
+    INIT_BUNDLE="$LOCAL_INIT_BUNDLE"
   fi
 fi
 
@@ -297,8 +332,12 @@ CMD_ARGS=(
   --min-lr-ratio "$MIN_LR_RATIO"
   --use-flash-attn "$USE_FLASH_ATTN"
   --export-quantize "$EXPORT_QUANTIZE"
+  --stage-label "$STAGE_LABEL"
 )
 
+if [ -n "$INIT_BUNDLE" ]; then
+  CMD_ARGS+=(--init-bundle "$INIT_BUNDLE")
+fi
 if [ -n "${SYS1_MICRO_BATCH_SIZE:-}" ]; then
   CMD_ARGS+=(--sys1-micro-batch-size "$SYS1_MICRO_BATCH_SIZE")
 fi
