@@ -2,7 +2,7 @@
 
 > **Audience:** ML engineers, agent-platform architects, and infrastructure teams choosing between a **System One decision/extraction encoder** (`Herb-150M` / `Herb-Omni`) and **9B–27B autoregressive constrained-decoding extractors** (e.g., `Cloudflare/clairic-flash` 9B, Qwen/Gemma/Llama structured-JSON extractors).  
 > **Wire Contract:** `POST https://herb.ericlewis.ai/v1/systemone` ([openapi_systemone.yaml](openapi_systemone.yaml)) — `usage: {"input_tokens": N}` (**zero `output_tokens`**).  
-> **Receipts:** [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md), [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md), [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md), `~/bucket/perf/live_adapters_20261201/live_l4_track2_router_and_span_herb_sha_1f3163d.json`, `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`, and `~/bucket/eval_harness/clairic_flash_foil_20261201.json` *(partial `blossom` GB10 telemetry confirmed; full table refresh automated via `scripts/render_clairic_vs_herb_card.py`)*.
+> **Receipts:** [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md), [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md), [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md), `~/bucket/perf/live_adapters_20261201/live_l4_track2_router_and_span_herb_sha_1f3163d.json`, `~/bucket/perf/track2_router_lora_20261201/blossom_router_and_span_premerged_receipt.json`, and `~/bucket/eval_harness/clairic_flash_foil_20261201.json` *(full `clairic_flash_foil_v1` receipt archived; automated card rendering via `scripts/render_clairic_vs_herb_card.py`)*.
 
 ---
 
@@ -36,15 +36,15 @@ Measured on the **same NVIDIA GB10 (`blossom`) hardware** plus live NVIDIA L4 pr
 | **Parameters** | **`152.9M`** | `343.4M` | `9.0B` | **`58.9×` smaller** |
 | **License** | Apache-2.0 | Apache-2.0 | Apache-2.0 | Parity |
 | **Weight Footprint** | **`189.4 MB`** FP8 / `302.1 MB` BF16 | `556.8 MB` FP8 | `~18,000 MB` BF16 | **`~60–95×` smaller** |
-| **Idle GPU VRAM** | **`~0.5–0.8 GiB`** | `0.84 GiB` | `17.77 GiB` (`18,198 MiB`) | **`>22×` less VRAM** |
-| **Cold Start (`/health` ready)** | **`0.96–1.81 s`** | **`2.53 s`** (FP8) | `78.34 s` | **`43–82×` faster cold boot** |
-| **Output Tokens (`usage`)** | **`0`** (`input_tokens` only) | **`0`** (`input_tokens` only) | `31 – 301+` tokens | **Zero decode loop** |
+| **Peak GPU VRAM** | **`~0.45–0.80 GiB`** | `0.84 GiB` | `17.93 GiB` (`18,357 MiB` peak) | **`~22–40×` less VRAM** |
+| **Cold Start (`/health` ready)** | **`0.96–1.81 s`** | **`2.53 s`** (FP8) | `78.39 s` | **`43–82×` faster cold boot** |
+| **Output Tokens (`usage`)** | **`0`** (`input_tokens` only) | **`0`** (`input_tokens` only) | `2.9 – 301.0` tokens | **Zero decode loop** |
 | **10-Signal Router (`adapter: "router"`)** | **`3.47 ms`** GB10 / **`3.97 ms`** live L4 (`p95 4.26 ms`) | — | Requires multi-token JSON decode | **Sub-4 ms hot-path routing** |
-| **1:1 NER Extraction (`demo_ner_1to1`)** | **`6.80 ms`** live L4 / `9.16 ms` GB10 | — | `1,088.5 ms` (`31` out tok, `9` passes) | **`119–160×` faster** |
-| **Sealed PII Span Extraction (`span/pii`, `n=10`)** | **`6.82 ms`** live L4 / `8.54 ms` GB10 | — | `23,218.3 ms` p50 / `24,290.5 ms` p95 (`301` mean out tok) | **`>2,700×` faster** |
-| **Sealed PII Exact-Text F1 (`n=10`)** | **`1.0000`** (0 contract violations) | — | `0.8966` (`P=1.00`, `R=0.8125`, `FP=0.0`) | **`+10.34 pp` higher F1** |
-| **Hallucination Span Guard (`span/hallucination`)** | **`6.74 ms`** live L4 / `9.02 ms` GB10 | — | *Pending full `clairic_flash_foil_20261201.json` receipt* | Zero-output-token attribution |
-| **Multimodal 1-Image QA / `box`** | Text-only | **`8.06–12.55 ms`** (`MediaContextCache` HIT/MISS) | *Pending `realworld_vision_demo` receipt* | Native `[0..1]` `SpatialBoxHead` |
+| **1:1 NER Demo (`INV-4410`, `demo_ner_1to1`)** | **`6.80 ms`** live L4 / `9.16 ms` GB10 | — | `1,088.5 ms` (`31` out tok, `9` passes) | **`119–160×` faster** |
+| **Sealed PII (`span/pii`, `n=10`)** | **`6.82 ms`** live L4 / `8.54 ms` GB10 (**`1.0000` F1**) | — | `23,218.3 ms` p50 / `24,290.5 ms` p95 (`301.0` out tok, `0.8966` F1) | **`3,404×` faster & `+10.34 pp` F1** |
+| **Sealed NER (`span/ner`, `n=10`)** | **`6.80 ms`** live L4 / `9.16 ms` GB10 (`0.8667` F1) | — | `20,666.0 ms` p50 / `20,696.1 ms` p95 (`258.1` out tok, `1.0000` F1) | **`3,039×` faster** |
+| **Sealed Hallucination (`span/hallucination`, `n=8`)** | **`6.74 ms`** live L4 / `9.02 ms` GB10 (**`0.7838` F1**) | — | `6,505.5 ms` p50 / `6,718.5 ms` p95 (`85.2` out tok, `0.0800` F1) | **`965×` faster & `+70.38 pp` F1** |
+| **Real-World Vision (`n=11` Real-vs-Blank)** | Text-only | **`8.06–12.55 ms`** (`MediaContextCache` HIT/MISS) | `360.5 ms` p50 / `612.7 ms` p95 (`2.9` out tok, **`90.9%` Real / `+54.5 pp` lift**) | **`~30×` faster serving; elite Apache-2.0 teacher** |
 
 > **Methodology & Fairness Note:** `clairic_flash_foil_20261201.json` ran on `aarch64` NVIDIA GB10 (`blossom`) using PyTorch SDPA eager because `clairic_runtime` requires x86_64 `sgl-deep-gemm`. Even with an idealized `5–10×` x86_64 FP8/SGLang kernel speedup on `clairic-flash`, emitting `31–301` output tokens across `9–17` constrained passes still lands in the **`150 ms – 2,500+ ms`** regime — **15× to 250× slower** than `Herb-150M`'s single-pass `3.5–10 ms` encoder forward pass, while consuming **`>22×` more GPU memory**.
 
