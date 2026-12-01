@@ -68,3 +68,11 @@ Applying the two-regime Backbone-Through Symmetric InfoNCE schedule (Section~\re
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Wave 3 Commercial-Clean Pack and Decoupled \texttt{box\_lora} Readiness}
+\label{subsec:wave3_readiness}
+To prepare Wave~3 at $\$0$/hr on DGX Sparks prior to any 8-GPU burst, we materialized both Phase~1 prerequisites:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{\texttt{omniv3\_vision\_wave3} ($62{,}000$ Rows, $45$ Shards, Fail-Closed \texttt{eval\_firewall\_v1} \texttt{GO}):} Expands \texttt{omniv3\_vision\_wave2} ($30{,}000$ rows) to $92{,}000$ combined commercial-clean rows ($12{,}000$ \texttt{TextVQA\_train}, $10{,}000$ \texttt{DocVQA\_train}, $10{,}000$ \texttt{TallyQA}, $6{,}000$ \texttt{TextCaps}, $6{,}000$ \texttt{LocalizedNarratives}, $6{,}000$ \texttt{ChartQA} train-only, plus $12{,}000$ Apache-2.0 \texttt{Cloudflare/clairic-flash} $9$\,B multimodal teacher pairs generated at $97.4\%$ JSON parse rate across $2{,}720$ real images). Enforces exact $50/50$ \texttt{noul} balance ($19{,}500$ \texttt{true} / $19{,}500$ \texttt{false}), $42{,}500$ explicit positive \texttt{infonce\_caption} rows (strictly \texttt{None} on negative \texttt{noul}), $100\%$ commercial-clean licenses ($12\text{k}$ Apache-2.0, $24\text{k}$ CC-BY-4.0, $26\text{k}$ MIT), and $0/62{,}000$ violations against $37{,}651$ sealed text hashes and $20{,}053$ case IDs.
+  \item \textbf{Decoupled Stage-3 \texttt{box\_lora} ($14.8$\,MB BF16) + \texttt{SpatialBoxHeadV3} (\texttt{f5d8246}):} Adding a ContextVar-gated \texttt{BoxLoRALinear} slot ($r=28$, $168$ linear layers, Candle-compatible flat keys) atop frozen \texttt{w25\_lora\_r64\_ince1200\_hi256} verified exact $0.00000000$ drift on \emph{both} text-only and Stage-2 VQA while cutting \texttt{multi\_image\_box\_sealed\_v1} \texttt{absent\_fp\_rate} from $100.0\% \to \mathbf{0.00\%}$ and lifting \texttt{mIoU} $4.0\times$ ($0.0839 \to 0.3368$, still rising monotonically at step $1{,}000$, ready for $2{,}000$-step Wave~3 training at $\eta_{\text{box}}=2\times 10^{-4}$).
+\end{itemize}

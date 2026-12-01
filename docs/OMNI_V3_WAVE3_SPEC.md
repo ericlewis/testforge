@@ -61,3 +61,16 @@ Cluster F (`8× RTX PRO 6000 S`) established three decisive architectural laws f
 | `MMStar` Real / Lift | `26.4% / -0.4pp` | **`30.6% / +6.8pp`** | **`>= 42% / +15pp`** |
 | `Real-World Demo` (`n=11`) | `45.5% / +0.0pp` | **`54.5% / +18.2pp` (`100%` defect)** | **`>= 82% / +40pp`** |
 | `multi_image_box_sealed_v1` `mIoU` | `0.1077` | `0.0848` | **`>= 0.55` (Stage-3 decoupled)** |
+
+---
+
+## 4. Phase 1 (`$0/hr` DGX Spark) Materialization Receipts
+
+1. **`omniv3_vision_wave3` Commercial-Clean + Apache-2.0 Clairic Pack (`~/bucket/data_packs/omniv3_vision_wave3/`):**
+   - **Total rows:** **`62,000`** across **`45` Zstd Parquet shards** (`42,500` positive `infonce_caption` rows; `19,500` negative `noul` rows strictly have `infonce_caption=None`; combined `Wave 2 + Wave 3 = 92,000` rows!).
+   - **Composition:** `12,000` `TextVQA_train` (`CC-BY-4.0`) + `10,000` `DocVQA_train` (`MIT`) + `10,000` `TallyQA` (`MIT`) + `6,000` `TextCaps` (`CC-BY-4.0`) + `6,000` `LocalizedNarratives` (`CC-BY-4.0`) + `6,000` `ChartQA` train-only (`MIT`) + **`12,000` Apache-2.0 `Cloudflare/clairic-flash` (`9B`) multimodal teacher pairs** (`97.4%` JSON parse rate across `2,720` images on `banana` + `bliss`: `3,942` defect, `3,172` chart, `2,502` count, `1,532` doc OCR, `472` caption, `380` scene OCR).
+   - **Exact Balance & Licenses:** `23,000` `choice` + `39,000` `noul` (`19,500` `true` / `19,500` `false`); `100%` `commercial_clean` (`Apache-2.0: 12,000`, `CC-BY-4.0: 24,000`, `MIT: 26,000`).
+   - **Fail-Closed `eval_firewall_v1` Receipt (`eval_firewall_receipt.json`):** **`verdict: "GO"`**, **`total_violations: 0`** (`firewall_sha256: eb26b906300c745a238625f8f12c06740fe28c91560e04617d234d5c67cb8dbc`, `37,651` text hashes, `20,053` case IDs).
+2. **Decoupled Stage-3 `box_lora` (`14.8 MB` BF16) + `SpatialBoxHeadV3` Proof (`f5d8246`, `buttercup`):**
+   - Verified exact **`0.00000000`** drift on BOTH text-only and Stage-2 VQA (`ModalityLoRA`) while driving `multi_image_box_sealed_v1` `absent_fp_rate` from **`100.0% -> 0.00%`** (`-100.0pp`) and `mIoU` from `0.0839 -> 0.3368` (`4.0×`, `Acc@50 1.67% -> 33.33%`, `point_acc 10.83% -> 51.67%`) at `1,000` steps (`lr_box_lora=5e-5`, still climbing monotonically).
+   - Wired into `scripts/launch_omniv3_wave3_8gpu.sh` (`2,000` steps at `lr_box_lora=2e-4` atop the Stage-2 Wave 3 winner, ready for future `@coordinator` launch approval).

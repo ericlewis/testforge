@@ -274,7 +274,7 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
     bucket = _infer_task_bucket(rec, kind)
     high_res = bool(rec.get("high_res", bucket == "defect_attribute"))
     return {
-        "id": str(rec.get("id") or ""),
+        "id": str(rec.get("id") or rec.get("uid") or ""),
         "kind": kind,
         "bucket": bucket,
         "question": question,
@@ -284,29 +284,37 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
         "image_path": resolved_path,
         "image_bytes": img_bytes,
         "source": str(rec.get("source") or rec.get("dataset") or bucket),
+        "infonce_caption": rec.get("infonce_caption"),
     }
 
 
 def load_wave2_vision_pack(
-    pack_dir: Path,
+    pack_dir: Path | str | Sequence[Path | str],
     *,
     max_per_bucket: int = 25000,
     seed: int = 20261201,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Loads & buckets normalized Wave 2 real-world vision samples from JSONL/Parquet files."""
+    """Loads & buckets normalized Wave 2 / Wave 3 real-world vision samples from one or more pack dirs."""
     buckets: dict[str, list[dict[str, Any]]] = {b: [] for b in CANONICAL_BUCKETS}
-    if not pack_dir.exists():
-        return buckets
+    if isinstance(pack_dir, (str, Path)):
+        raw_parts = [p.strip() for p in str(pack_dir).split(",") if p.strip()]
+        pack_dirs = [Path(p) for p in raw_parts]
+    else:
+        pack_dirs = [Path(p) for p in pack_dir]
 
-    files = sorted(
-        p
-        for p in pack_dir.rglob("*")
-        if p.is_file()
-        and p.suffix.lower() in (".jsonl", ".parquet")
-        and not any(tok in p.name.lower() for tok in ("eval", "sealed", "manifest", "stats", "audit"))
-    )
+    files: list[tuple[Path, Path]] = []
+    for pd in pack_dirs:
+        if not pd.exists():
+            continue
+        for p in sorted(pd.rglob("*")):
+            if (
+                p.is_file()
+                and p.suffix.lower() in (".jsonl", ".parquet")
+                and not any(tok in p.name.lower() for tok in ("eval", "sealed", "manifest", "stats", "audit", "report", "pool"))
+            ):
+                files.append((pd, p))
 
-    for fp in files:
+    for pd, fp in files:
         raw_iter: list[Mapping[str, Any]] = []
         if fp.suffix.lower() == ".jsonl":
             with fp.open("r", encoding="utf-8") as fh:
@@ -324,7 +332,7 @@ def load_wave2_vision_pack(
             raw_iter = pq.read_table(fp).to_pylist()
 
         for rec in raw_iter:
-            norm = normalize_wave2_record(rec, pack_dir=pack_dir)
+            norm = normalize_wave2_record(rec, pack_dir=pd)
             if norm is not None:
                 buckets[norm["bucket"]].append(norm)
 
