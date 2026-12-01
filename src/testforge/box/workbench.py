@@ -45,6 +45,7 @@ from testforge.box.engines import (
 from testforge.box.identities import compute_visible_state_id
 from testforge.box.interventions import InterventionBench
 from testforge.box.live_telemetry import LiveClusterPoller, scan_official_di03_leaderboard
+from testforge.box.presets import build_herb_presets
 from testforge.box.releases import ShadowModeRunner, compute_company_metrics
 from testforge.box.sealed_eval import check_promotion_gates
 from testforge.box.swarm_hq import SwarmHQService
@@ -634,6 +635,9 @@ def create_workbench_server(
                 return
             if parsed.path == "/api/herb/models":
                 self._send_json(app.list_live_herb_models())
+                return
+            if parsed.path == "/api/herb/presets":
+                self._send_json(build_herb_presets())
                 return
             if parsed.path == "/api/swarm/inbox":
                 qs = parse_qs(parsed.query)

@@ -38,6 +38,7 @@ export TESTFORGE_NTFY_TOPIC="testforge-ops-<random-suffix>"
 
 ## 2. Launching Workbench + Live Telemetry Bridge
 
+### Option A: Localhost Only (Safest Default)
 ```bash
 # Terminal 1: Source secrets & launch TestForge Workbench (default http://127.0.0.1:8765)
 set -a && source ~/.config/testforge/secrets.env && set +a
@@ -55,6 +56,31 @@ PYTHONPATH=src .venv/bin/python scripts/swarm_hq_bridge.py --once --dry-run
 PYTHONPATH=src .venv/bin/python scripts/swarm_hq_bridge.py --interval 15
 ```
 
+### Option B: 1-Command Tailscale-Reachable Launch (Recommended on `testforge-hub`)
+Binds ONLY to the `testforge-hub` Tailscale interface (`100.70.127.107`) with an explicit `allowed_hosts` DNS-rebinding allowlist (never binds `0.0.0.0`), and runs the live `swarm_hq_bridge.py` in parallel:
+
+```bash
+set -a && source ~/.config/testforge/secrets.env && set +a
+TS_IP=$(tailscale ip -4 2>/dev/null || echo "100.70.127.107")
+PYTHONPATH=src .venv/bin/python scripts/swarm_hq_bridge.py \
+  --workbench-url "http://${TS_IP}:8765" --interval 15 &
+BRIDGE_PID=$!
+trap "kill $BRIDGE_PID 2>/dev/null || true" EXIT
+PYTHONPATH=src .venv/bin/python -c "
+from pathlib import Path
+from testforge.box.workbench import WorkbenchApp, create_workbench_server
+app = WorkbenchApp(Path('workflows'), Path('.testforge_box'))
+srv = create_workbench_server(
+    app,
+    host='${TS_IP}',
+    port=8765,
+    allowed_hosts=['localhost', '127.0.0.1', '${TS_IP}', 'testforge-hub'],
+)
+print('Swarm HQ Workbench listening on http://${TS_IP}:8765')
+srv.serve_forever()
+"
+```
+
 ---
 
 ## 3. REST API Surface (View 6 Swarm HQ + Live Herb Engine)
@@ -68,6 +94,7 @@ PYTHONPATH=src .venv/bin/python scripts/swarm_hq_bridge.py --interval 15
 | `POST` | `/api/swarm/events` | Ingest a structured board/CI/ops event and auto-dispatch alerts on `alert`/`critical`/`done` |
 | `POST` | `/api/swarm/test-alert` | Test Slack/Discord/Telegram/ntfy (`dry_run: true` returns formatted previews when unconfigured) |
 | `GET` | `/api/herb/models` | List canonical `https://herb.ericlewis.ai/v1/systemone` models |
+| `GET` | `/api/herb/presets` | Canonical `/v1/systemone` presets (`support-triage`, `jev-dropin-nested`, `omni-vision-box`, `invoice-matching`, `driving-maneuver`) + copyable curl/Python/JS snippets |
 | `POST` | `/api/herb/live` | Execute any Workbench workflow live against `https://herb.ericlewis.ai/v1/systemone` |
 
 ---
