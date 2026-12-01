@@ -228,7 +228,7 @@ def _evaluate_candidate(
         ent_o1 = _eval_jsonl_pack(model, entity_eval_rows, orders=1, calibrate=True, group_key="workflow")
         ent_o2 = _eval_jsonl_pack(model, entity_eval_rows, orders=2, calibrate=True, group_key="workflow")
         know_o1 = _eval_jsonl_pack(model, know_probe_rows, orders=1, calibrate=True, group_key="probe_bucket")
-        max_r = None if run_full_val else val_max_rows
+        max_r = 0 if run_full_val else val_max_rows
         v11_cal = eval_parquet_calibration(model, v11_val_pq, calibrate=True, max_rows=max_r)
         w2c_cal = eval_parquet_calibration(model, when2call_pq, calibrate=True, max_rows=max_r)
     finally:
