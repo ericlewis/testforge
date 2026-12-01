@@ -28,16 +28,15 @@ Interpolating \texttt{joint\_f4\_s1100\_lr11e6/raw} back toward the \texttt{v1.1
 \small
 \begin{tabular}{lccccc}
 \toprule
-\textbf{Model} & \textbf{DI-1k} & \textbf{H2} & \textbf{Dec.\ Pair} & \textbf{Demo01} & \textbf{v11\_val} \\
+\textbf{Model} & \textbf{DI 0.3} & \textbf{DI-1k} & \textbf{H2} & \textbf{Dec.\ Pair} & \textbf{v11\_val} \\
 \midrule
-\texttt{v1.1.4} (\texttt{6bff1d3c}) & 42.74 & 66.58\% & 38.3\% & 81.8\% & 86.01\% \\
-\texttt{joint\_f4\_s1100} (raw)     & ---   & \textbf{80.42\%} & \textbf{100.0\%} & \textbf{95.5\%} & \textbf{86.20\%} \\
-\texttt{wise\_a25}                  & 42.55 & ---     & ---     & ---    & ---     \\
-\texttt{wise\_a35}                  & 42.75 & ---     & ---     & ---    & ---     \\
-\textbf{\texttt{wise\_a50}}         & \textbf{43.21} & 77.42\% & \textbf{100.0\%} & 90.9\% & 86.11\% \\
+\texttt{v1.1.4} (\texttt{6bff1d3c}) & \textbf{43.03} & 42.74 & 66.58\% & 38.3\% & 86.01\% \\
+\texttt{joint\_f4\_s1100} (raw)     & 42.38 & ---   & \textbf{80.42\%} & \textbf{100.0\%} & \textbf{86.20\%} \\
+\texttt{dsbm6\_w75}                 & 42.42 & ---   & 79.75\% & \textbf{100.0\%} & ---     \\
+\textbf{\texttt{wise\_a50}}         & \textbf{42.75} & \textbf{43.21} & 77.42\% & \textbf{100.0\%} & 86.11\% \\
 \bottomrule
 \end{tabular}
-\caption{WiSE-FT Pareto sweep between \texttt{v1.1.4} and \texttt{joint\_f4\_s1100\_lr11e6/raw}. Official 140,178-row DI 0.3 verification of \texttt{wise\_a50} is \textit{in-flight} on Cluster C (\texttt{63433535}).}
+\caption{WiSE-FT Pareto sweep between \texttt{v1.1.4} and \texttt{joint\_f4\_s1100\_lr11e6/raw}. Official 140,178-row DI 0.3 (\texttt{o1}, \texttt{complete: true}) confirms \texttt{wise\_a50} recovers $+0.37$ over raw ($42.38 \to 42.75$, raw $57.05$, breadth $38.52$) while keeping 100\% decisive pairs.}
 \label{tab:wiseft}
 \end{table}
 
