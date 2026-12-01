@@ -103,8 +103,7 @@ def _load_latency_wave1(bucket_root: Path) -> dict[str, Any]:
     }
 
 
-def _load_router_suite(bucket_root: Path) -> dict[str, Any]:
-    path = bucket_root / "eval_harness" / "router_signal_suite_v114.json"
+def _load_router_suite_file(path: Path) -> dict[str, Any]:
     raw = _load_json_safe(path)
     if raw is None:
         return {"available": False, "source_path": str(path), "rows": [], "highlights": []}
@@ -160,6 +159,58 @@ def _load_router_suite(bucket_root: Path) -> dict[str, Any]:
         "highlights": highlights[:12],
         "rows": compact_rows,
     }
+
+
+def _load_router_suite(bucket_root: Path) -> dict[str, Any]:
+    return _load_router_suite_file(bucket_root / "eval_harness" / "router_signal_suite_v114.json")
+
+
+def _load_router_lora_v2(bucket_root: Path) -> dict[str, Any]:
+    return _load_router_suite_file(bucket_root / "eval_harness" / "router_signal_suite_router_lora_v2.json")
+
+
+def _load_adapters_live(bucket_root: Path) -> dict[str, Any]:
+    span_cert_path = bucket_root / "eval_harness" / "live_track1_span_cert_20261201.json"
+    l4_span_path = bucket_root / "perf" / "live_adapters_20261201" / "live_l4_track1_span_herb_sha_4059360.json"
+    premerged_path = bucket_root / "perf" / "track2_router_lora_20261201" / "blossom_router_and_span_premerged_receipt.json"
+
+    span_cert = _load_json_safe(span_cert_path)
+    l4_span = _load_json_safe(l4_span_path)
+    premerged = _load_json_safe(premerged_path)
+
+    out: dict[str, Any] = {
+        "available": any(x is not None for x in (span_cert, l4_span, premerged)),
+    }
+    if span_cert is not None:
+        span_track = (span_cert.get("tracks") or {}).get("span") or {}
+        out["track1_span_cert"] = {
+            "url": span_cert.get("url"),
+            "verdict": span_track.get("verdict"),
+            "passed": span_track.get("passed"),
+            "source_path": str(span_cert_path),
+        }
+    if l4_span is not None:
+        span_lat = l4_span.get("span") if isinstance(l4_span.get("span"), dict) else {}
+        out["live_l4_track1_span"] = {
+            "timestamp_utc": l4_span.get("timestamp_utc"),
+            "base_infer_p50_ms": ((l4_span.get("base_off_adapter") or {}).get("infer_ms") or {}).get("p50"),
+            "span_pii_p50_ms": ((span_lat.get("span_pii") or {}).get("infer_ms") or {}).get("p50"),
+            "span_ner_p50_ms": ((span_lat.get("span_ner") or {}).get("infer_ms") or {}).get("p50"),
+            "span_hallucination_p50_ms": ((span_lat.get("span_hallucination") or {}).get("infer_ms") or {}).get("p50"),
+            "source_path": str(l4_span_path),
+        }
+    if premerged is not None:
+        router_lat = premerged.get("router") if isinstance(premerged.get("router"), dict) else {}
+        r1q = router_lat.get("router_1q") if isinstance(router_lat.get("router_1q"), dict) else {}
+        out["track2_premerged_router"] = {
+            "timestamp_utc": premerged.get("timestamp_utc"),
+            "capabilities": premerged.get("capabilities"),
+            "off_adapter_exact_zero": premerged.get("off_adapter_exact_zero"),
+            "off_adapter_max_abs_diff": premerged.get("off_adapter_max_abs_diff"),
+            "router_1q_gpu_infer_p50_ms": (r1q.get("gpu_infer_ms") or r1q.get("infer_ms") or {}).get("p50"),
+            "source_path": str(premerged_path),
+        }
+    return out
 
 
 def _extract_box_metrics(obj: Any) -> dict[str, Any] | None:
@@ -258,6 +309,8 @@ def build_benchmarks_scorecard(bucket_root: str | Path | None = None) -> dict[st
         "bucket_root": str(root),
         "latency_wave1": _load_latency_wave1(root),
         "router_suite": _load_router_suite(root),
+        "router_lora_v2": _load_router_lora_v2(root),
+        "adapters_live": _load_adapters_live(root),
         "multi_image_box": _load_multi_image_box(root),
         "mm_v211_cal": _load_mm_v211_cal(root),
     }

@@ -13,10 +13,46 @@ from testforge.box.workbench import WorkbenchApp, create_workbench_server
 
 def test_scorecard_safe_fallbacks_when_bucket_missing(tmp_path: Path) -> None:
     sc = build_benchmarks_scorecard(bucket_root=tmp_path / "does_not_exist")
-    for key in ("latency_wave1", "router_suite", "multi_image_box", "mm_v211_cal"):
+    for key in ("latency_wave1", "router_suite", "router_lora_v2", "adapters_live", "multi_image_box", "mm_v211_cal"):
         assert key in sc
         assert sc[key]["available"] is False
     assert sc["updated_at"]
+
+
+def test_scorecard_parses_track1_and_track2_adapter_receipts(tmp_path: Path) -> None:
+    b = tmp_path / "bucket"
+    (b / "eval_harness").mkdir(parents=True)
+    (b / "perf" / "live_adapters_20261201").mkdir(parents=True)
+    (b / "perf" / "track2_router_lora_20261201").mkdir(parents=True)
+
+    (b / "eval_harness" / "live_track1_span_cert_20261201.json").write_text(
+        json.dumps({"url": "https://herb.ericlewis.ai/v1/systemone", "tracks": {"span": {"verdict": "GO", "passed": "5/5"}}}),
+        encoding="utf-8",
+    )
+    (b / "perf" / "live_adapters_20261201" / "live_l4_track1_span_herb_sha_4059360.json").write_text(
+        json.dumps({
+            "timestamp_utc": "2026-12-01T05:08:33Z",
+            "base_off_adapter": {"infer_ms": {"p50": 4.76}},
+            "span": {"span_pii": {"infer_ms": {"p50": 10.29}}},
+        }),
+        encoding="utf-8",
+    )
+    (b / "perf" / "track2_router_lora_20261201" / "blossom_router_and_span_premerged_receipt.json").write_text(
+        json.dumps({
+            "timestamp_utc": "2026-12-01T05:12:34Z",
+            "capabilities": {"span": True, "router": True},
+            "off_adapter_exact_zero": True,
+            "off_adapter_max_abs_diff": 0.0,
+            "router": {"router_1q": {"gpu_infer_ms": {"p50": 3.47}}},
+        }),
+        encoding="utf-8",
+    )
+    sc = build_benchmarks_scorecard(bucket_root=b)
+    assert sc["adapters_live"]["available"] is True
+    assert sc["adapters_live"]["track1_span_cert"]["verdict"] == "GO"
+    assert sc["adapters_live"]["live_l4_track1_span"]["span_pii_p50_ms"] == 10.29
+    assert sc["adapters_live"]["track2_premerged_router"]["router_1q_gpu_infer_p50_ms"] == 3.47
+    assert sc["adapters_live"]["track2_premerged_router"]["off_adapter_exact_zero"] is True
 
 
 def test_scorecard_parses_all_four_receipt_types_and_serves_http(
