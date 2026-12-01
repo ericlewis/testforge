@@ -94,6 +94,7 @@ def build_live_span_probes() -> list[dict[str, Any]]:
                 }
             },
             "target": "ticket.message",
+            "instructions": "Extract all personally identifiable information (PII) spans.",
             "labels": {
                 "person": "Named individual",
                 "email": "Email address",
@@ -112,6 +113,7 @@ def build_live_span_probes() -> list[dict[str, Any]]:
                 }
             },
             "target": "ticket.message",
+            "instructions": "Extract all personally identifiable information (PII) spans.",
             "labels": {
                 "person": "Named individual",
                 "email": "Email address",
@@ -128,6 +130,7 @@ def build_live_span_probes() -> list[dict[str, Any]]:
                 "document": "Sofia Alvarez at Vanguard Optics approved invoice INV-4410 for $12,500."
             },
             "target": "document",
+            "instructions": "Extract all named entities and financial identifiers.",
             "labels": {
                 "person": "Person name",
                 "org": "Organization or company",
