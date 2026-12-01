@@ -74,7 +74,8 @@
 | `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, `router` + `span_*`). |
 | `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
 | `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
-| `examples/` (`clients/`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel` | **Active** | Zero-dependency Python/TypeScript clients and copy-pasteable `curl`/Python/TS cookbooks. |
+| `docs/model_cards/PUBLISH_CHECKLIST.md` | `@vp-devrel` | **Staged (Gated)** | Founder HF Hub release packet with SHA-256 inventory, receipts, and dry-run `hf upload` commands. |
+| `examples/` (`clients/`, `benchmark_systemone_latency.py`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel` | **Active** | Zero-dependency Python/TypeScript clients, live latency vs. 9B foil benchmark script, and runnable cookbooks. |
 | `docs/CLAIRIC_TEACHER_RESEARCH_PLAN.md` | `@vp-research` | **Active** | Apache-2.0 `Cloudflare/clairic` teacher distillation plan for verbatim span & contrastive vision pairs. |
 
 ---
