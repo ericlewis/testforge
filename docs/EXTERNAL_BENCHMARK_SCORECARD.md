@@ -25,6 +25,8 @@
 | `v1.1.5 wise_a50` (`o1`, Cluster C) | `True` | **42.75** | 57.05 | 38.52 | `140,178` | `omni_v3_wave2_8gpu_campaign/di03_full_o1_wise_a50/scored/scores.json` |
 | `Cluster D ba_wisea50_f0_s1000` (`o1`) | `True` | **42.50** | 56.81 | 38.22 | `140,178` | `herb150m_cross_basin_kd_campaign/di03_full_o1_winner/scored/scores.json` |
 | `Cluster D ba_wisea50_f0_s1000` (`o4`) | `True` | **42.81** | 57.00 | 38.59 | `140,178` | `herb150m_cross_basin_kd_campaign/di03_full_o4_winner/scored/scores.json` |
+| `Cluster E di435 winner` (`o1`) | `True` | **42.80** | 57.07 | 38.36 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/scores.json` |
+| `Cluster E di435 winner` (`o4`) | `True` | **43.06** | 57.24 | 38.82 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/scores.json` |
 
 ## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)
 
@@ -60,15 +62,85 @@
 
 ## 7. Cluster E Post-Run DI 0.3 Per-Benchmark Diff (`o1` vs `v1.1.4`)
 
-- *Pending `ablation_20261129/herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/`*
+## DI 0.3 Diff Verdict: **NO-GO** (`42.94 -> 42.80`, `-0.14`)
+
+### Area Deltas
+| Area | Baseline | Candidate | Δ |
+| :--- | :---: | :---: | :---: |
+| `arts` | 31.31 | 31.20 | `-0.11` |
+| `knowledge` | 14.18 | 13.89 | `-0.29` |
+| `language` | 45.41 | 45.37 | `-0.04` |
+| `retrieval` | 65.55 | 65.61 | `+0.06` |
+| `tools` | 61.71 | 61.41 | `-0.30` |
+
+### Top 8 Regressions (Target for Replay)
+| ID | Dataset | Baseline | Candidate | Δ (pp) |
+| :-: | :--- | :---: | :---: | :---: |
+| `[25]` | GPQA Diamond | 31.12% | 28.06% | `-3.06pp` |
+| `[3]` | API-Bank | 70.28% | 67.32% | `-2.95pp` |
+| `[22]` | POP909-CL | 18.10% | 16.75% | `-1.35pp` |
+| `[43]` | CRUXEval | 33.51% | 32.46% | `-1.05pp` |
+| `[59]` | RAGTruth response-level hallucination | 66.54% | 65.70% | `-0.85pp` |
+| `[62]` | When2Call MCQ | 82.75% | 82.06% | `-0.68pp` |
+| `[30]` | GSM8K | 18.01% | 17.55% | `-0.45pp` |
+| `[64]` | New Yorker caption matching | 59.66% | 59.28% | `-0.38pp` |
+
+### Top 8 Gains
+| ID | Dataset | Baseline | Candidate | Δ (pp) |
+| :-: | :--- | :---: | :---: | :---: |
+| `[9]` | Home appliance simulator | 15.91% | 18.18% | `+2.27pp` |
+| `[10]` | SGD/SGD-X | 36.23% | 38.34% | `+2.11pp` |
+| `[50]` | Habermas Machine | 42.78% | 43.68% | `+0.89pp` |
+| `[45]` | HLE | 14.97% | 15.77% | `+0.80pp` |
+| `[12]` | ANLI | 50.56% | 50.83% | `+0.28pp` |
+| `[32]` | MuSR | 52.39% | 52.66% | `+0.27pp` |
+| `[1]` | BFCL | 89.85% | 90.08% | `+0.24pp` |
+| `[24]` | MMLU | 38.54% | 38.75% | `+0.21pp` |
+
+### Cluster E (`o4`) vs `v1.1.4`
+
+## DI 0.3 Diff Verdict: **GO** (`42.94 -> 43.06`, `+0.12`)
+
+### Area Deltas
+| Area | Baseline | Candidate | Δ |
+| :--- | :---: | :---: | :---: |
+| `arts` | 31.31 | 31.26 | `-0.05` |
+| `knowledge` | 14.18 | 14.75 | `+0.57` |
+| `language` | 45.41 | 45.26 | `-0.15` |
+| `retrieval` | 65.55 | 65.63 | `+0.08` |
+| `tools` | 61.71 | 61.73 | `+0.02` |
+
+### Top 8 Regressions (Target for Replay)
+| ID | Dataset | Baseline | Candidate | Δ (pp) |
+| :-: | :--- | :---: | :---: | :---: |
+| `[3]` | API-Bank | 70.28% | 68.11% | `-2.17pp` |
+| `[22]` | POP909-CL | 18.10% | 16.10% | `-2.00pp` |
+| `[43]` | CRUXEval | 33.51% | 31.58% | `-1.93pp` |
+| `[59]` | RAGTruth response-level hallucination | 66.54% | 65.70% | `-0.85pp` |
+| `[21]` | Humicroedit | 65.49% | 64.69% | `-0.80pp` |
+| `[39]` | FinEntity | 77.30% | 76.58% | `-0.71pp` |
+| `[5]` | CLINC150+OOS | 89.60% | 89.34% | `-0.26pp` |
+| `[38]` | ACOS | 48.84% | 48.72% | `-0.13pp` |
+
+### Top 8 Gains
+| ID | Dataset | Baseline | Candidate | Δ (pp) |
+| :-: | :--- | :---: | :---: | :---: |
+| `[9]` | Home appliance simulator | 15.91% | 18.18% | `+2.27pp` |
+| `[10]` | SGD/SGD-X | 36.23% | 38.08% | `+1.84pp` |
+| `[32]` | MuSR | 52.39% | 53.72% | `+1.33pp` |
+| `[64]` | New Yorker caption matching | 59.66% | 60.80% | `+1.14pp` |
+| `[26]` | ARC-Easy | 67.13% | 68.06% | `+0.93pp` |
+| `[29]` | HellaSwag | 66.88% | 67.53% | `+0.65pp` |
+| `[58]` | BBH fixed-option tasks | 56.80% | 57.44% | `+0.64pp` |
+| `[27]` | ARC-Challenge | 50.68% | 51.28% | `+0.60pp` |
 
 ## 8. `Cloudflare/clairic-flash` (9B) vs Herb System One
 
 
-| Model | Paradigm | Params | Accuracy | p50 (ms) | p95 (ms) | Output Tokens | Cost / 1M Reqs | Source |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| `Cloudflare/clairic-flash` (9B `xgrammar`) | Autoregressive (`xgrammar`) | `9B` (`1.0x`) | 65.89% | 16796.62 | 17235.03 | `214.8` | $3732.58 | `clairic_flash_foil_20261201.json` |
-| **`Herb-150M`** (System One) | System One (0-tok) | `150M` (`60x smaller`) | 42.94% | 8.54 | 134.10 | `0` | $1.90 | `herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json` |
-| **`Herb-Omni`** (System One) | System One (0-tok) | `340M` (`26.5x smaller`) | 36.36% | — | — | `0` | — | `live_realworld_demo_pre_wave25.json` |
+| Model | Paradigm | Params | 3-Mode Span F1 | DI 0.3 | p50 (ms) | p95 (ms) | Output Tokens | Cost / 1M Reqs | Source |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `Cloudflare/clairic-flash` (9B `xgrammar`) | Autoregressive (`xgrammar`) | `9B` (`1.0x`) | 65.89% | — | 16796.62 | 17235.03 | `214.8` | $3732.58 | `clairic_flash_foil_20261201.json` |
+| **`Herb-150M`** (System One) | System One (0-tok) | `150M` (`60x smaller`) | — | 42.94 | 8.54 | 9.28 | `0` | $1.90 | `herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json` |
+| **`Herb-Omni`** (System One) | System One (0-tok) | `340M` (`26.5x smaller`) | 36.36% (Vision) | — | — | — | `0` | — | `live_realworld_demo_pre_wave25.json` |
 
-> **Params:** `60x smaller` · **p50 Speedup:** `1966.8x` · **Cost Reduction:** `1966.8x` · **Herb `output_tokens`:** `0` (vs autoregressive `N`)
+> **Params:** `60x smaller` · **Official DI 0.3:** `42.94` · **p50 Speedup:** `1966.8x` · **Cost Reduction:** `1966.8x` · **Herb `output_tokens`:** `0` (vs autoregressive `N`)
