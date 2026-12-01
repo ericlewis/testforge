@@ -2040,7 +2040,6 @@ async fn handle_keyed_eval_parsed(
         "answers": Value::Object(answers_map),
         "usage": {
             "input_tokens": total_input_tokens,
-            "output_tokens": 0,
         }
     }))
     .into_response();
@@ -3034,7 +3033,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "unexpected response: {body}");
         assert_eq!(body["model"], "herb-150m");
         assert!(body["usage"]["input_tokens"].as_u64().unwrap() > 0);
-        assert_eq!(body["usage"]["output_tokens"], 0);
+        assert!(body["usage"].get("output_tokens").is_none());
         let ans = body["answers"].as_object().unwrap();
         assert_eq!(ans["billing"].as_object().unwrap().len(), 2); // type, noul
         assert_eq!(ans["tone"].as_object().unwrap().len(), 4); // type, choice, confidence, probabilities
@@ -4593,8 +4592,8 @@ mod tests {
             body_base_ok["answers"]["q_choice"]["probabilities"]["a"].as_f64().unwrap()
         );
         assert_eq!(
-            body_off["answers"]["q_score"]["expected_score"].as_f64().unwrap(),
-            body_base_ok["answers"]["q_score"]["expected_score"].as_f64().unwrap()
+            body_off["answers"]["q_score"]["score"].as_f64().unwrap(),
+            body_base_ok["answers"]["q_score"]["score"].as_f64().unwrap()
         );
 
         // 4. Top-level adapter: "router" shifts logits vs adapter: None

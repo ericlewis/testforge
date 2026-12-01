@@ -134,6 +134,7 @@ fn load_span_adapters(
 
 fn load_router_adapter(
     model_ref: &str,
+    span_adapters_dir: Option<&Path>,
     router_adapter_path: Option<&Path>,
     backbone: &mut UltrabertBackbone,
     device: &Device,
@@ -147,13 +148,18 @@ fn load_router_adapter(
             Some(p.to_path_buf())
         }
         None => {
-            let local_model = Path::new(model_ref);
-            if local_model.is_dir() {
-                let candidate = local_model.join("adapters").join("router_lora.safetensors");
-                candidate.is_file().then_some(candidate)
-            } else {
-                None
-            }
+            let from_span_dir = span_adapters_dir
+                .map(|d| d.join("router_lora.safetensors"))
+                .filter(|p| p.is_file());
+            from_span_dir.or_else(|| {
+                let local_model = Path::new(model_ref);
+                if local_model.is_dir() {
+                    let candidate = local_model.join("adapters").join("router_lora.safetensors");
+                    candidate.is_file().then_some(candidate)
+                } else {
+                    None
+                }
+            })
         }
     };
     let Some(path) = path else {
@@ -252,7 +258,6 @@ impl HerbEngine {
         cli_model_release_date: Option<&str>,
         allow_any_model: bool,
         span_adapters_dir: Option<&Path>,
-        router_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         Self::load_with_adapters(
             model_ref,
@@ -351,7 +356,14 @@ impl HerbEngine {
         let span_registry =
             load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
         let mut text_adapters = HashSet::new();
-        if load_router_adapter(model_ref, router_adapter_path, &mut backbone, &device, dtype)? {
+        if load_router_adapter(
+            model_ref,
+            span_adapters_dir,
+            router_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )? {
             text_adapters.insert("router".to_string());
         }
 
@@ -475,7 +487,14 @@ impl HerbEngine {
         let span_registry =
             load_span_adapters(model_ref, span_adapters_dir, &mut backbone, &device, dtype)?;
         let mut text_adapters = HashSet::new();
-        if load_router_adapter(model_ref, router_adapter_path, &mut backbone, &device, dtype)? {
+        if load_router_adapter(
+            model_ref,
+            span_adapters_dir,
+            router_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )? {
             text_adapters.insert("router".to_string());
         }
 

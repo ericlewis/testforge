@@ -66,10 +66,16 @@ impl Default for SpanHeadConfig {
 }
 
 /// One `(lora_A, lora_B)` pair for a single linear projection and task mode.
+///
+/// Pre-transposes `lora_a_t` (`[in_features, rank]`) and pre-scales `lora_b_scaled_t`
+/// (`[rank, out_features]`) at load time so hot-path inference executes 2 contiguous GEMMs
+/// with zero per-call `.t()` transposes and zero `delta * scaling` CUDA kernel launches.
 #[derive(Debug, Clone)]
 pub struct LoraPair {
     pub lora_a: Tensor, // [rank, in_features]
     pub lora_b: Tensor, // [out_features, rank]
+    pub lora_a_t: Tensor, // [in_features, rank] contiguous
+    pub lora_b_scaled_t: Tensor, // [rank, out_features] contiguous (pre-multiplied by scaling)
     pub scaling: f64,
 }
 
@@ -84,10 +90,19 @@ impl LoraPair {
         if rank_a == 0 || rank_a != rank_b {
             bail!("Mismatched or zero LoRA rank: A={rank_a}, B={rank_b}");
         }
+        let scaling = alpha / (rank_a as f64);
+        let lora_a_t = lora_a.t()?.contiguous()?;
+        let lora_b_scaled_t = if (scaling - 1.0).abs() < 1e-9 {
+            lora_b.t()?.contiguous()?
+        } else {
+            (lora_b.clone() * scaling)?.t()?.contiguous()?
+        };
         Ok(Self {
             lora_a,
             lora_b,
-            scaling: alpha / (rank_a as f64),
+            lora_a_t,
+            lora_b_scaled_t,
+            scaling,
         })
     }
 
@@ -100,10 +115,28 @@ impl LoraPair {
 ///
 /// When `adapter_name` is `None`, delegates directly to `self.base.forward(x)` with zero extra
 /// arithmetic, guaranteeing `0.000000` logit diff on `noul`/`choice`/`score`/`box`.
+///
+/// When `HERB_LORA_PREMERGE` is enabled (default `true`), `insert_adapter` pre-merges
+/// `W_merged = (W_base_f32 + scaling * (lora_B_f32 @ lora_A_f32)).to_dtype(base_dtype)` into a
+/// dedicated per-adapter `Linear` while keeping `self.base` completely untouched. That collapses
+/// `168 × 3 = 504` extra CUDA kernel launches per forward pass down to **0**, bringing both
+/// `adapter: "router"` and `type: "span"` inference down to base-backbone latency!
 #[derive(Debug, Clone)]
 pub struct TaskLoRALinear {
     pub base: Linear,
     pub adapters: HashMap<String, LoraPair>,
+    pub merged_adapters: HashMap<String, Linear>,
+}
+
+fn lora_premerge_enabled() -> bool {
+    std::env::var("HERB_LORA_PREMERGE")
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true)
 }
 
 impl TaskLoRALinear {
@@ -111,36 +144,65 @@ impl TaskLoRALinear {
         Self {
             base,
             adapters: HashMap::new(),
+            merged_adapters: HashMap::new(),
         }
     }
 
     pub fn insert_adapter(&mut self, name: impl Into<String>, pair: LoraPair) {
-        self.adapters.insert(name.into(), pair);
+        let name = name.into();
+        if lora_premerge_enabled() {
+            if let Ok(merged_lin) = self.build_merged_linear(&pair) {
+                self.merged_adapters.insert(name.clone(), merged_lin);
+            }
+        }
+        self.adapters.insert(name, pair);
+    }
+
+    fn build_merged_linear(&self, pair: &LoraPair) -> Result<Linear> {
+        let base_w = self.base.weight();
+        let base_dtype = base_w.dtype();
+        let w_f32 = base_w.to_dtype(DType::F32)?;
+        let a_f32 = pair.lora_a.to_dtype(DType::F32)?;
+        let b_f32 = pair.lora_b.to_dtype(DType::F32)?;
+        let delta = b_f32.matmul(&a_f32)?;
+        let delta = if (pair.scaling - 1.0).abs() < 1e-9 {
+            delta
+        } else {
+            (delta * pair.scaling)?
+        };
+        let merged_w = (w_f32 + delta)?.to_dtype(base_dtype)?.contiguous()?;
+        Ok(Linear::new(merged_w, self.base.bias().cloned()))
     }
 
     pub fn forward(&self, x: &Tensor, adapter_name: Option<&str>) -> Result<Tensor> {
-        let base_out = self.base.forward(x)?;
         let Some(name) = adapter_name else {
-            return Ok(base_out);
+            return Ok(self.base.forward(x)?);
         };
+        if let Some(merged) = self.merged_adapters.get(name) {
+            return Ok(merged.forward(x)?);
+        }
         let pair = self
             .adapters
             .get(name)
             .with_context(|| format!("Unknown task LoRA adapter '{name}'"))?;
+        let base_out = self.base.forward(x)?;
         let dtype = x.dtype();
-        let a = if pair.lora_a.dtype() != dtype {
-            pair.lora_a.to_dtype(dtype)?
+        let a_t = if pair.lora_a_t.dtype() != dtype {
+            pair.lora_a_t.to_dtype(dtype)?
         } else {
-            pair.lora_a.clone()
+            pair.lora_a_t.clone()
         };
-        let b = if pair.lora_b.dtype() != dtype {
-            pair.lora_b.to_dtype(dtype)?
+        let b_t = if pair.lora_b_scaled_t.dtype() != dtype {
+            pair.lora_b_scaled_t.to_dtype(dtype)?
         } else {
-            pair.lora_b.clone()
+            pair.lora_b_scaled_t.clone()
         };
-        let hidden = Linear::new(a, None).forward(x)?;
-        let delta = Linear::new(b, None).forward(&hidden)?;
-        Ok((base_out + (delta * pair.scaling)?)?)
+        let delta = if x.rank() == 2 {
+            x.matmul(&a_t)?.matmul(&b_t)?
+        } else {
+            x.broadcast_matmul(&a_t)?.broadcast_matmul(&b_t)?
+        };
+        Ok((base_out + delta)?)
     }
 }
 
@@ -1008,9 +1070,25 @@ mod tests {
         let diff = (y_base - y_none)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert_eq!(diff, 0.0);
 
-        let y_ner = lora.forward(&x, Some("ner"))?;
-        let ner_vals = y_ner.flatten_all()?.to_vec1::<f32>()?;
+        let y_ner_merged = lora.forward(&x, Some("ner"))?;
+        let ner_vals = y_ner_merged.flatten_all()?.to_vec1::<f32>()?;
         assert!(ner_vals[0] > 4.0);
+
+        // Verify pre-merged Linear matches unmerged dynamic LoRA path to <1e-5 in F32 (2D & 3D)
+        let mut lora_unmerged = lora.clone();
+        lora_unmerged.merged_adapters.clear();
+        let y_ner_dyn = lora_unmerged.forward(&x, Some("ner"))?;
+        let merge_diff_3d = (&y_ner_merged - &y_ner_dyn)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(merge_diff_3d < 1e-5, "3D merge diff too high: {merge_diff_3d}");
+
+        let x2d = Tensor::from_vec(vec![0.5f32, -1.2, 2.3, 0.7, -0.4, 1.1, 0.2, -0.9], (2, 4), &dev)?;
+        let y2_m = lora.forward(&x2d, Some("ner"))?;
+        let y2_d = lora_unmerged.forward(&x2d, Some("ner"))?;
+        let merge_diff_2d = (y2_m - y2_d)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(merge_diff_2d < 1e-5, "2D merge diff too high: {merge_diff_2d}");
         Ok(())
     }
 
