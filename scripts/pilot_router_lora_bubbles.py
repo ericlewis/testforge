@@ -501,13 +501,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             with torch.autocast("cuda", dtype=torch.bfloat16), task_lora_context("router"):
                 out_m = model(batch)
                 logits_m = out_m[0] if isinstance(out_m, tuple) else out_m
-                # Cross-entropy against soft/one-hot target_probs with valid_option_mask
+                # Cross-entropy against soft/one-hot targets with opt_valid mask
                 logits_f = logits_m.float()
-                v_mask = batch["option_valid_mask"].bool()
+                v_mask = batch["opt_valid"].bool()
                 logits_f = logits_f.masked_fill(~v_mask, -1e9)
                 log_p = F.log_softmax(logits_f, dim=-1)
-                tgt = batch["target_probs"].float()
-                # Safe multiply (avoid 0 * -1e9)
+                tgt = batch["targets"].float()
                 loss = -(tgt * log_p.masked_fill(~v_mask, 0.0)).sum(dim=-1).mean() / float(args.grad_accum)
             loss.backward()
             step_loss += float(loss.item())
