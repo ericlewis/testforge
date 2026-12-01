@@ -17,17 +17,53 @@ Zero external dependencies (Python 3.11 stdlib). Verifies:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
+import struct
 import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
 VISIBLE_STALE_BRAND_RE = re.compile(r"\b(?:TypeSafe|Jev)\b", re.IGNORECASE)
 TAG_RE = re.compile(r"<[^>]+>")
+
+
+def encode_zstd_raw(data: bytes) -> bytes:
+    """Encode bytes as a valid RFC 8878 raw (uncompressed) Zstandard frame with zero external deps."""
+    # Magic (0xFD2FB528 LE) + FHD=0x00 + Window_Descriptor=0x70 (16 MiB window)
+    out = bytearray(b"\x28\xb5\x2f\xfd\x00\x70")
+    pos = 0
+    n = len(data)
+    while True:
+        chunk = data[pos : pos + 131072]
+        pos += len(chunk)
+        last = 1 if pos >= n else 0
+        out.extend((last | (0 << 1) | (len(chunk) << 3)).to_bytes(3, "little"))
+        out.extend(chunk)
+        if last:
+            break
+    return bytes(out)
+
+
+def make_tiny_png(width: int = 16, height: int = 16, rgb: tuple[int, int, int] = (26, 92, 72)) -> bytes:
+    """Generate a minimal valid RGB PNG byte string using stdlib zlib."""
+    pixel = bytes(rgb)
+    raw = b"".join(b"\x00" + (pixel * width) for _ in range(height))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(raw))
+        + _chunk(b"IEND", b"")
+    )
 
 
 @dataclass
@@ -264,6 +300,49 @@ def verify_herb_site(
             return ok, code, f"noul={p}, upstream={hdrs.get('x-herb-upstream')}, up_ms={hdrs.get('x-herb-upstream-ms')}"
 
         results.append(_run_check(f"herb_systemone_{model}", _check_systemone))
+
+    def _check_zstd_multimodal_autoroute() -> tuple[bool, int | None, str]:
+        raw_payload = json.dumps(
+            {
+                "model": "herb-omni",
+                "assets": {
+                    "img": {
+                        "type": "image",
+                        "format": "png",
+                        "data_base64": base64.b64encode(make_tiny_png()).decode("ascii"),
+                    }
+                },
+                "state": {"image": "<img>", "note": "zstd-pad-" + ("x" * 1100)},
+                "questions": {
+                    "is_green": {
+                        "type": "noul",
+                        "instructions": "Look at <img>. Is the image predominantly dark forest green?",
+                    }
+                },
+            }
+        ).encode("utf-8")
+        # Intentionally omit X-Herb-Model so cf_proxy must auto-route via TypeSafe-Danger-Zone-Images on zstd body
+        code, hdrs, raw = http_fn(
+            "POST",
+            f"{base}/v1/systemone",
+            {
+                "Content-Type": "application/json",
+                "Content-Encoding": "zstd",
+                "TypeSafe-Danger-Zone-Images": "true",
+            },
+            encode_zstd_raw(raw_payload),
+            timeout,
+        )
+        if code != 200:
+            return False, code, raw[:160].decode("utf-8", errors="replace")
+        data = json.loads(raw.decode("utf-8"))
+        p = data.get("answers", {}).get("is_green", {}).get("noul")
+        up = hdrs.get("x-herb-upstream")
+        cache = hdrs.get("x-herb-cache")
+        ok = isinstance(p, (int, float)) and up == "herb-omni"
+        return ok, code, f"upstream={up!r}, cache={cache!r}, noul={p}, st={hdrs.get('server-timing')}"
+
+    results.append(_run_check("herb_systemone_zstd_multimodal", _check_zstd_multimodal_autoroute))
 
     return results
 

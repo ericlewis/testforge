@@ -830,6 +830,12 @@ def test_serving_path_routing_and_token_budget_table() -> None:
     assert select_serving_attention_path(512) == "dense_sdpa_packed"
     assert select_serving_attention_path(1024) == "dense_sdpa_packed"
     assert select_serving_attention_path(1025) == "media_cache_varlen"
+    # Critical #175 serving/training guard: `type: "box"` MUST run full-bidirectional
+    # (never prefix-isolated shared-state packed) so target-scene visual patches attend to the query!
+    assert select_serving_attention_path(512, question_type="box") == "full_bidirectional_box"
+    assert select_serving_attention_path(2048, question_type="BOX") == "full_bidirectional_box"
+    assert select_serving_attention_path(512, question_type="choice") == "dense_sdpa_packed"
+    assert select_serving_attention_path(1500, question_type="noul") == "media_cache_varlen"
 
     # 4-image 6q Payload 2 stays inside <= 1024 dense SDPA fast-path at 64, 100, and 144 tok/img!
     for tok_per_img in (64, 100, 144):

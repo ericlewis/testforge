@@ -1637,14 +1637,23 @@ def select_serving_attention_path(
     total_len: int,
     *,
     dense_sdpa_max_len: int = SHARED_STATE_DENSE_SDPA_MAX_LEN,
-) -> Literal["dense_sdpa_packed", "media_cache_varlen"]:
-    """Select Candle serving execution path (`#136` pin 4):
+    question_type: str | None = None,
+) -> Literal["dense_sdpa_packed", "media_cache_varlen", "full_bidirectional_box"]:
+    """Select Candle serving execution path (`#136` pin 4 + `#175` box guard):
 
-    - `total_len <= dense_sdpa_max_len` (default `1024`): single packed forward pass
-      with dense SDPA + 2D shared-state block-diagonal mask (encodes media+state ONCE).
-    - `total_len > dense_sdpa_max_len`: fall back to `MediaContextCache` + batched
-      `candle_flash_attn::flash_attn_varlen`.
+    - `question_type == "box"`: ALWAYS dispatch in a **full-bidirectional** pass
+      (reusing `MediaContextCache`, `media_enc ~0.05ms`) so target-scene visual tokens
+      inside the prefix attend directly to the box query and reference exemplar.
+      Running a `box` question under the prefix-isolated shared-state packed mask would
+      mask `Prefix -> q_k` and make `SpatialBoxHeadV3` question-blind!
+    - Non-box (`noul`/`choice`/`score`) with `total_len <= dense_sdpa_max_len` (default
+      `1024`): single packed forward pass with dense SDPA + 2D prefix-isolated
+      shared-state block-diagonal mask (encodes media+state ONCE).
+    - Non-box with `total_len > dense_sdpa_max_len`: fall back to `MediaContextCache` +
+      batched `candle_flash_attn::flash_attn_varlen`.
     """
+    if question_type is not None and str(question_type).strip().lower() == "box":
+        return "full_bidirectional_box"
     if int(total_len) <= int(dense_sdpa_max_len):
         return "dense_sdpa_packed"
     return "media_cache_varlen"
