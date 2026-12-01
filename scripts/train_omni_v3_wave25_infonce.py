@@ -76,12 +76,13 @@ def _load_infonce_module():
 @torch.no_grad()
 def precompute_infonce_cache(
     *,
-    vision_pack_dir: Path,
+    vision_pack_dir: Path | str,
     base_v114_dir: Path,
     omni_v21_dir: Path,
     cache_path: Path,
     max_items: int = 16000,
     max_per_bucket: int = 25000,
+    max_num_patches: int = 256,
     seed: int = 20261202,
     device: torch.device,
 ) -> Path:
@@ -106,7 +107,13 @@ def precompute_infonce_cache(
         for row in buckets.get(bname, []):
             keys = list(row["options"].keys())
             gk = keys[row["gold_idx"]]
-            cap = extract_pos(kind=row["kind"], question=row["question"], options=row["options"], gold_key=gk)
+            cap = extract_pos(
+                kind=row["kind"],
+                question=row["question"],
+                options=row["options"],
+                gold_key=gk,
+                infonce_caption=row.get("infonce_caption"),
+            )
             if cap:
                 candidates.append((row, cap))
     rng.shuffle(candidates)
@@ -146,7 +153,7 @@ def precompute_infonce_cache(
         if not imgs:
             continue
         pv, pm, shapes = preproc_mod.preprocess_siglip2_naflex_images(
-            imgs, patch_size=16, max_num_patches=256, device=device, dtype=vdtype
+            imgs, patch_size=16, max_num_patches=int(max_num_patches), device=device, dtype=vdtype
         )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             vout = m21.vision_encoder(pixel_values=pv, pixel_attention_mask=pm, spatial_shapes=shapes).last_hidden_state
@@ -173,11 +180,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Wave 2.5 Backbone-Through Symmetric InfoNCE Omni v3 Trainer")
     ap.add_argument("--arm", choices=("gated_lora", "ultravbert_warmstart", "topk_unfrozen"), default="gated_lora")
     ap.add_argument("--local-dir", type=Path, required=True)
-    ap.add_argument("--vision-pack-dir", type=Path, required=True)
+    ap.add_argument("--vision-pack-dir", type=str, required=True, help="Single pack dir or comma-separated list (e.g. wave2,wave3)")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--infonce-cache", type=Path, required=True)
     ap.add_argument("--precompute-cache-only", action="store_true")
     ap.add_argument("--infonce-cache-max", type=int, default=16000)
+    ap.add_argument("--infonce-max-patches", type=int, default=256, help="SigLIP2 NaFlex max_num_patches during InfoNCE cache (e.g. 400-576 for Wave 3 hi256)")
     ap.add_argument("--init-omni-v3-ckpt", type=Path, default=None)
     ap.add_argument("--ultravbert-dir", type=Path, default=None)
     ap.add_argument("--ultravbert-init-scale", type=float, default=0.5)
@@ -221,6 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cache_path=args.infonce_cache,
             max_items=args.infonce_cache_max,
             max_per_bucket=args.max_per_bucket,
+            max_num_patches=args.infonce_max_patches,
             seed=args.seed,
             device=device,
         )
