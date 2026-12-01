@@ -55,12 +55,12 @@ class Herb380MArmSpec:
     name: str
     gpu_id: int
     license_tier: str  # "all" | "commercial_clean"
-    stage1_steps: int = 300
-    stage2_steps: int = 2000
+    stage1_steps: int = 600
+    stage2_steps: int = 1600
     lr_head_s1: float = 1.5e-3
-    lr_backbone_s2: float = 2.0e-5
-    lr_head_s2: float = 2.0e-4
-    layer_decay: float = 0.95
+    lr_backbone_s2: float = 8.0e-6
+    lr_head_s2: float = 1.5e-4
+    layer_decay: float = 0.94
     alpha_kd: float = 0.75
     kd_tau: float = 1.8
     perm_weight: float = 0.25
@@ -68,19 +68,33 @@ class Herb380MArmSpec:
     seed: int = 20261201
 
 
+def build_cosine_lr_lambda(total_steps: int, *, warmup_frac: float = 0.08, min_lr_ratio: float = 0.10):
+    """Returns a step-indexed linear-warmup + cosine-decay LR multiplier callable."""
+    warmup_steps = max(1, int(round(float(warmup_frac) * max(1, total_steps))))
+
+    def _lr_lambda(cur_step: int) -> float:
+        if cur_step < warmup_steps:
+            return float(cur_step + 1) / float(warmup_steps)
+        prog = float(cur_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        prog = min(1.0, max(0.0, prog))
+        return float(min_lr_ratio) + (1.0 - float(min_lr_ratio)) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    return _lr_lambda
+
+
 def default_8gpu_campaign_arms() -> list[Herb380MArmSpec]:
-    """Balanced 8-GPU Phase 5B campaign: 4x full super-teacher + 4x commercial_clean flagship."""
+    """Balanced 8-GPU Phase 5B v2 campaign: 4x full super-teacher + 4x commercial_clean flagship."""
     return [
-        # GPUs 0-3: Full `typed_decisions_master_v1` (commercial_clean + research_kd) -> 53-54+ super-teacher
-        Herb380MArmSpec("h380_full_lr20_p25_s1", gpu_id=0, license_tier="all", lr_backbone_s2=2.0e-5, perm_weight=0.25, seed=20261201),
-        Herb380MArmSpec("h380_full_lr15_p30_s2", gpu_id=1, license_tier="all", lr_backbone_s2=1.5e-5, perm_weight=0.30, seed=20261202),
-        Herb380MArmSpec("h380_full_lr25_f4_s3",  gpu_id=2, license_tier="all", lr_backbone_s2=2.5e-5, freeze_below_layer=4, seed=20261203),
-        Herb380MArmSpec("h380_full_highkd_s4",   gpu_id=3, license_tier="all", lr_backbone_s2=2.0e-5, alpha_kd=0.85, kd_tau=2.0, seed=20261204),
+        # GPUs 0-3: Full `typed_decisions_master_v1` (61 stratified shards) -> 52-54+ super-teacher
+        Herb380MArmSpec("h380_full_lr20_p25_s1", gpu_id=0, license_tier="all", lr_backbone_s2=8.0e-6, perm_weight=0.25, freeze_below_layer=0, seed=20261201),
+        Herb380MArmSpec("h380_full_lr15_p30_s2", gpu_id=1, license_tier="all", lr_backbone_s2=5.0e-6, perm_weight=0.30, freeze_below_layer=0, seed=20261202),
+        Herb380MArmSpec("h380_full_lr25_f4_s3",  gpu_id=2, license_tier="all", lr_backbone_s2=1.2e-5, perm_weight=0.25, freeze_below_layer=8, seed=20261203),
+        Herb380MArmSpec("h380_full_highkd_s4",   gpu_id=3, license_tier="all", lr_backbone_s2=1.0e-5, alpha_kd=0.85, kd_tau=2.0, freeze_below_layer=4, seed=20261204),
         # GPUs 4-7: Strictly `commercial_clean` lineage -> Apache-2.0/MIT commercial flagship
-        Herb380MArmSpec("h380_comm_lr20_p25_s5", gpu_id=4, license_tier="commercial_clean", lr_backbone_s2=2.0e-5, perm_weight=0.25, seed=20261205),
-        Herb380MArmSpec("h380_comm_lr15_p35_s6", gpu_id=5, license_tier="commercial_clean", lr_backbone_s2=1.5e-5, perm_weight=0.35, seed=20261206),
-        Herb380MArmSpec("h380_comm_lr25_f4_s7",  gpu_id=6, license_tier="commercial_clean", lr_backbone_s2=2.5e-5, freeze_below_layer=4, seed=20261207),
-        Herb380MArmSpec("h380_comm_s2500_s8",    gpu_id=7, license_tier="commercial_clean", stage2_steps=2500, lr_backbone_s2=1.8e-5, seed=20261208),
+        Herb380MArmSpec("h380_comm_lr20_p25_s5", gpu_id=4, license_tier="commercial_clean", lr_backbone_s2=8.0e-6, perm_weight=0.25, freeze_below_layer=0, seed=20261205),
+        Herb380MArmSpec("h380_comm_lr15_p35_s6", gpu_id=5, license_tier="commercial_clean", lr_backbone_s2=5.0e-6, perm_weight=0.35, freeze_below_layer=0, seed=20261206),
+        Herb380MArmSpec("h380_comm_lr25_f4_s7",  gpu_id=6, license_tier="commercial_clean", lr_backbone_s2=1.2e-5, perm_weight=0.25, freeze_below_layer=8, seed=20261207),
+        Herb380MArmSpec("h380_comm_s2500_s8",    gpu_id=7, license_tier="commercial_clean", stage2_steps=1800, lr_backbone_s2=1.0e-5, freeze_below_layer=4, seed=20261208),
     ]
 
 
@@ -388,62 +402,98 @@ def iter_training_examples(
     max_examples: int,
     seed: int = 20261201,
 ) -> list[dict[str, Any]]:
-    """Streams up to ``max_examples`` canonical text decision examples from Parquet shards."""
+    """Stratified sqrt(N) multi-shard sampler across ALL readable Parquet & JSONL shards."""
     import pyarrow.parquet as pq
 
     rng = random.Random(seed)
     shard_list = [sh for sh in shards if sh.get("path") and Path(str(sh["path"])).is_file()]
     if not shard_list:
         raise FileNotFoundError("No readable training shards found on disk.")
-    rng.shuffle(shard_list)
+
+    # Compute sqrt(num_rows) stratified weights with protected-domain boost (#343/#642)
+    protected_tokens = ("entity_other", "negation_noul", "statemachine", "arts_know_prog", "tool", "calibration", "halluc")
+    weights: list[float] = []
+    for sh in shard_list:
+        n_rows = float(sh.get("num_rows") or sh.get("rows") or 10000)
+        w = math.sqrt(max(1.0, n_rows))
+        name_l = str(sh.get("rel_path") or sh.get("path") or "").lower()
+        if any(tok in name_l for tok in protected_tokens):
+            w *= 1.5
+        weights.append(w)
+    w_sum = sum(weights) or 1.0
+    min_per_shard = max(1, min(16, max_examples // max(1, len(shard_list))))
+    quotas = [max(min_per_shard, int(round(max_examples * (w / w_sum)))) for w in weights]
+
+    def _valid_canon(raw_obj: dict[str, Any], adapter: Any, sh_meta: Mapping[str, Any]) -> dict[str, Any] | None:
+        canon = adapt_row_to_canonical(raw_obj, schema_adapter=adapter, source_meta=sh_meta)
+        tt = str(canon.get("task_type") or "choice").lower()
+        if tt not in ("choice", "score", "noul"):
+            return None
+        opts = canon.get("options")
+        if tt in ("choice", "score") and (not opts or (isinstance(opts, (list, dict)) and len(opts) < 2)):
+            return None
+        return {"canon": canon, "raw": raw_obj}
 
     examples: list[dict[str, Any]] = []
-    for sh in shard_list:
-        if len(examples) >= max_examples:
-            break
+    shards_used = 0
+    for sh, quota in zip(shard_list, quotas):
         sh_path = Path(str(sh["path"]))
         adapter = sh.get("schema_adapter")
-
-        def _append_raw(raw_obj: dict[str, Any]) -> bool:
-            canon = adapt_row_to_canonical(raw_obj, schema_adapter=adapter, source_meta=sh)
-            tt = str(canon.get("task_type") or "choice").lower()
-            if tt not in ("choice", "score", "noul"):
-                return False
-            opts = canon.get("options")
-            if tt in ("choice", "score") and (not opts or (isinstance(opts, (list, dict)) and len(opts) < 2)):
-                return False
-            examples.append({"canon": canon, "raw": raw_obj})
-            return len(examples) >= max_examples
+        sh_rows: list[dict[str, Any]] = []
 
         if sh_path.suffix.lower() in (".jsonl", ".ndjson"):
+            raw_lines: list[dict[str, Any]] = []
             with sh_path.open("r", encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
                     if not line:
                         continue
                     try:
-                        raw = json.loads(line)
+                        obj = json.loads(line)
                     except Exception:
                         continue
-                    if isinstance(raw, dict) and _append_raw(raw):
+                    if isinstance(obj, dict):
+                        raw_lines.append(obj)
+            rng.shuffle(raw_lines)
+            for obj in raw_lines:
+                item = _valid_canon(obj, adapter, sh)
+                if item is not None:
+                    sh_rows.append(item)
+                    if len(sh_rows) >= quota:
                         break
-            continue
-
-        try:
-            pf = pq.ParquetFile(str(sh_path))
-        except Exception as exc:
-            print(f"[herb-380m] WARNING skipping unreadable parquet shard {sh_path.name}: {exc}", flush=True)
-            continue
-        for batch in pf.iter_batches(batch_size=64):
-            stop = False
-            for raw in batch.to_pylist():
-                if _append_raw(raw):
-                    stop = True
+        else:
+            try:
+                pf = pq.ParquetFile(str(sh_path))
+            except Exception as exc:
+                print(f"[herb-380m] WARNING skipping unreadable parquet shard {sh_path.name}: {exc}", flush=True)
+                continue
+            rg_indices = list(range(pf.num_row_groups))
+            rng.shuffle(rg_indices)
+            for rg_i in rg_indices:
+                if len(sh_rows) >= quota:
                     break
-            if stop:
-                break
+                tbl = pf.read_row_group(rg_i)
+                py_rows = tbl.to_pylist()
+                rng.shuffle(py_rows)
+                for raw in py_rows:
+                    item = _valid_canon(raw, adapter, sh)
+                    if item is not None:
+                        sh_rows.append(item)
+                        if len(sh_rows) >= quota:
+                            break
+        if sh_rows:
+            shards_used += 1
+            examples.extend(sh_rows)
+
     if not examples:
         raise RuntimeError("Zero valid decision examples extracted from training shards.")
+    rng.shuffle(examples)
+    if len(examples) > max_examples:
+        examples = examples[:max_examples]
+    print(
+        f"[herb-380m] Stratified sampling: loaded {len(examples)} examples across {shards_used}/{len(shard_list)} shards",
+        flush=True,
+    )
     return examples
 
 
@@ -489,6 +539,8 @@ def _run_stage_loop(
     ex_idx = 0
     n_ex = len(examples)
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=build_cosine_lr_lambda(steps))
 
     for step in range(1, steps + 1):
         optimizer.zero_grad(set_to_none=True)
@@ -566,6 +618,7 @@ def _run_stage_loop(
         if not math.isfinite(grad_norm):
             raise FloatingPointError(f"[{stage_name} step={step}] Non-finite grad_norm: {grad_norm}")
         optimizer.step()
+        scheduler.step()
 
         rec = {
             "stage": stage_name,
@@ -577,12 +630,13 @@ def _run_stage_loop(
             "grad_norm": round(grad_norm, 5),
         }
         records.append(rec)
-        print(
-            f"[{arm.name}][{stage_name}] step={step}/{steps} "
-            f"loss={rec['loss']:.4f} ce={rec['ce']:.4f} kd={rec['kd']:.4f} "
-            f"perm={rec['perm']:.4f} grad_norm={rec['grad_norm']:.4f}",
-            flush=True,
-        )
+        if step == 1 or step % 25 == 0 or step == steps:
+            print(
+                f"[{arm.name}][{stage_name}] step={step}/{steps} "
+                f"loss={rec['loss']:.4f} ce={rec['ce']:.4f} kd={rec['kd']:.4f} "
+                f"perm={rec['perm']:.4f} grad_norm={rec['grad_norm']:.4f}",
+                flush=True,
+            )
     return records
 
 
@@ -629,9 +683,16 @@ def run_arm_training(
     for p in model.head.parameters():
         p.requires_grad = True
     opt_s1 = torch.optim.AdamW([p for p in model.head.parameters() if p.requires_grad], lr=arm.lr_head_s1, weight_decay=0.01)
+    s1_count = min(len(examples), s1_steps * eff_accum)
+    s1_examples = examples[:s1_count] if s1_count > 0 else examples
+    s2_examples = examples[s1_count:] if len(examples) > s1_count else examples
     s1_logs = _run_stage_loop(
-        model, examples=examples, optimizer=opt_s1, steps=s1_steps, stage_name="stage1_head", arm=arm, grad_accum=eff_accum
+        model, examples=s1_examples, optimizer=opt_s1, steps=s1_steps, stage_name="stage1_head", arm=arm, grad_accum=eff_accum
     )
+    if smoke_steps is None and arm.gpu_id == 0:
+        s1_ckpt_dir = out_dir.parent / "h380_stage1_head_only"
+        save_portable_herb_380m_checkpoint(model, init_dir=init_dir, out_dir=s1_ckpt_dir)
+        print(f"[{arm.name}] Saved Stage-1 frozen-backbone head-only baseline -> {s1_ckpt_dir}", flush=True)
 
     # Stage 2: Full-model layerwise-decay decision KD + permutation consistency
     num_layers = int(getattr(getattr(model, "config", None), "num_hidden_layers", 24))
@@ -645,7 +706,7 @@ def run_arm_training(
     )
     opt_s2 = torch.optim.AdamW(param_groups)
     s2_logs = _run_stage_loop(
-        model, examples=examples, optimizer=opt_s2, steps=s2_steps, stage_name="stage2_full", arm=arm, grad_accum=eff_accum
+        model, examples=s2_examples, optimizer=opt_s2, steps=s2_steps, stage_name="stage2_full", arm=arm, grad_accum=eff_accum
     )
 
     elapsed_s = round(time.time() - t0, 2)
@@ -677,7 +738,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--arm", type=str, default=None, help="Run a single Herb380MArmSpec by name")
     ap.add_argument("--smoke-steps", type=int, default=None, help="Run an N-step GPU smoke test (e.g. 5)")
     ap.add_argument("--max-seq-len", type=int, default=4096)
-    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=16)
     ap.add_argument("--soup-dirs", type=Path, nargs="+", default=None, help="Checkpoint dirs to soup")
     ap.add_argument("--soup-out", type=Path, default=None, help="Output dir for souped checkpoint")
     return ap.parse_args()

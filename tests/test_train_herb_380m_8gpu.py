@@ -156,3 +156,49 @@ def test_resolve_gold_index_and_extract_teacher_probs() -> None:
     assert _extract_teacher_probs({"teacher_probs": nested_tp}, perm_keys) == [0.1, 0.9]
 
 
+def test_iter_training_examples_stratified_across_multiple_shards(tmp_path: Path) -> None:
+    import json
+    from train_herb_380m_8gpu import iter_training_examples
+
+    shards = []
+    for i in range(4):
+        p = tmp_path / f"shard_{i}.jsonl"
+        rows = [
+            json.dumps({
+                "id": f"s{i}_{j}",
+                "pillar": "text_core",
+                "modality": "text",
+                "task_type": "choice",
+                "state": {"shard": i, "idx": j},
+                "question": f"Pick shard {i}?",
+                "options": {"a": "alpha", "b": "beta"},
+                "gold": "a",
+                "media_refs": {},
+                "license": "apache-2.0",
+                "license_tier": "commercial_clean",
+                "source": f"shard_{i}",
+                "split": "train",
+            })
+            for j in range(50)
+        ]
+        p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        shards.append({"path": str(p), "rel_path": f"shard_{i}.jsonl", "num_rows": 50, "schema_adapter": "canonical_v1"})
+
+    exs = iter_training_examples(shards, max_examples=40, seed=42)
+    assert len(exs) == 40
+    seen_shards = {ex["raw"]["state"]["shard"] for ex in exs}
+    assert seen_shards == {0, 1, 2, 3}, f"Expected all 4 shards represented, got {seen_shards}"
+
+
+def test_build_cosine_lr_lambda_warmup_and_decay() -> None:
+    from train_herb_380m_8gpu import build_cosine_lr_lambda
+
+    fn = build_cosine_lr_lambda(100, warmup_frac=0.10, min_lr_ratio=0.10)
+    assert fn(0) == 0.1  # linear warmup step 1/10
+    assert fn(9) == 1.0  # end of warmup
+    assert 0.50 < fn(55) < 0.60  # mid cosine decay
+    assert abs(fn(100) - 0.10) < 1e-6  # floor min_lr_ratio
+
+
+
+

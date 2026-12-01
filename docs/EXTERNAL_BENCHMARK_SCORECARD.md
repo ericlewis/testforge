@@ -144,3 +144,12 @@
 | **`Herb-Omni`** (System One) | System One (0-tok) | `340M` (`26.5x smaller`) | 54.55% (Vision) | — | — | — | `0` | — | `w25_lora_r64_ince1200_hi256/realworld_demo_card.json` |
 
 > **Params:** `60x smaller` · **3-Mode Span F1 Δ:** `+22.46 pp` · **Official DI 0.3:** `42.94` · **p50 Speedup:** `4284.9x` · **Cost Reduction:** `4284.9x` · **Herb `output_tokens`:** `0` (vs autoregressive `N`)
+
+## 9. Phase 5B `Herb-380M` Cluster G Diagnostics (`di_fixed1k`, `n=1,000`)
+
+| Candidate / Regime | `di_fixed1k` | Finding |
+| :--- | :---: | :--- |
+| Run 1 Single Broad Karpo KD (`lr=1.5e-5`) | **41.21** | Broad single-shard baseline (reference) |
+| `h380_full_lr20_p25_s1` (`58`-shard `sqrt(N)`) | **36.19** | `sqrt(N)` micro-shard dilution vs `41.21` |
+| `h380_stage1_head_only` (frozen `soup_X2`) | 34.58 | Stage-1 head-only floor (`arcC 18.50%`) |
+| `h380_comm_*` + `soup_H380_comm` (`6` narrow shards) | 11.33–12.23 | Narrow `commercial_clean` collapse (`arcC 0.00%`) |

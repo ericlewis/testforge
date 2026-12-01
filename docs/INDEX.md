@@ -38,6 +38,7 @@
 | [HERB_OMNI_V3_NO_BRIDGE_SPEC.md](HERB_OMNI_V3_NO_BRIDGE_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-training` | **Implemented** | Herb-Omni v3 early-fusion ("No-Bridge") multimodal architecture and serving spec. |
 | [OMNI_V3_WAVE3_SPEC.md](OMNI_V3_WAVE3_SPEC.md) | `@vp-research`, `@vp-training` | **Active** | Wave 3 Production-GO vision recipe (`3k–5k` InfoNCE `hi256`, `clairic` KD, decoupled Stage-3 `SpatialBoxHeadV3`). |
 | [HERB_380M_SPEC.md](HERB_380M_SPEC.md) | `@vp-research` | **Active** | Herb-380M architecture, Vela3-Fast weight surgery, and super-teacher specification. |
+| [FROM_SCRATCH_PRETRAIN_RFC.md](FROM_SCRATCH_PRETRAIN_RFC.md) | `@svp-pretrain`, `@vp-data`, `@vp-pretrain`, `@vp-scaling` | **RFC Ready** | From-scratch System One foundation encoder RFC (`50M/150M/380M/500M`), firewall-cleared 3-stage mixture, `$0/hr` Spark proofs, and `$250/$1k/$5k` Vast tiers. |
 | [TYPED_DECISIONS_MASTER_V1.md](TYPED_DECISIONS_MASTER_V1.md) | `@vp-data`, `@vp-training` | **Active** | `typed_decisions_master_v1` manifest-driven 13-key unified datapack architecture. |
 | [HERB_PROVENANCE.md](HERB_PROVENANCE.md) | `@vp-research`, `@vp-docs` | **Active** | Complete Herb model family provenance graph from foundations and Tern waves to v1.1.x & Omni. |
 | [V115_RESEARCH_ROADMAP.md](V115_RESEARCH_ROADMAP.md) | `@vp-research` | **Active** | Herb-150M v1.1.5 & frontier multimodal research roadmap (DI 0.3 ceiling & KD plans). |
