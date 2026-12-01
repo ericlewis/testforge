@@ -67,11 +67,14 @@ def _post_systemone(
         return e.code, parsed, {}, round(dt_ms, 2)
 
 
-def _img_to_data_url(img: Image.Image) -> str:
+def _img_to_asset_dict(img: Image.Image) -> dict[str, str]:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{b64}"
+    return {
+        "type": "image",
+        "format": "png",
+        "data_base64": base64.b64encode(buf.getvalue()).decode("ascii"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -374,8 +377,8 @@ def verify_live_vision_sanity_track(
         for mode_lbl, im in (("real", p.image), ("blank", blank)):
             payload = {
                 "model": model,
-                "assets": {"img_0": _img_to_data_url(im)},
-                "state": {"image": "img_0", "note": p.state},
+                "assets": {"img_0": _img_to_asset_dict(im)},
+                "state": {"image": "<img_0>", "note": p.state},
                 "questions": {"q": {"type": "noul", "instructions": p.question}},
             }
             st, resp, _, dt_ms = post_fn(url, payload, api_key=api_key)

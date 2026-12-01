@@ -365,10 +365,14 @@ def build_realworld_demo_probes(
 # ---------------------------------------------------------------------------
 
 
-def _img_to_data_url(img: Image.Image) -> str:
+def _img_to_asset_dict(img: Image.Image) -> dict[str, str]:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return {
+        "type": "image",
+        "format": "png",
+        "data_base64": base64.b64encode(buf.getvalue()).decode("ascii"),
+    }
 
 
 def make_http_scorer(
@@ -390,8 +394,8 @@ def make_http_scorer(
             q_spec["criteria"] = dict(item.options)
         payload = {
             "model": model,
-            "assets": {"img_0": _img_to_data_url(img)},
-            "state": {"image": "img_0", "context": item.state},
+            "assets": {"img_0": _img_to_asset_dict(img)},
+            "state": {"image": "<img_0>", "context": item.state},
             "questions": {"q": q_spec},
         }
         status, resp, _, _ = post_fn(url, payload, api_key=api_key)
