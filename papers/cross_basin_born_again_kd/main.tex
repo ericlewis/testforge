@@ -1,0 +1,48 @@
+\documentclass[11pt,twocolumn]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+
+\title{Breaking Encoder Decision Ceilings via WiSE-FT, Cross-Basin Born-Again Distillation, and Protected Replay}
+\author{Herb AI \& Science Team}
+\date{Living Draft v0.1 --- 2026-12-01}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Compact bidirectional encoder decision models such as \textsc{Herb-150M} (\texttt{ericlewis/herb-150m@6bff1d3c}, 152.9M params) achieve strong accuracy on Decision Index 0.3 (\textbf{43.03} \texttt{o1} / \textbf{43.33} \texttt{o2}) at sub-4ms latency, yet continual domain specialization frequently induces catastrophic forgetting on tool-calling, intent classification, and long-context retrieval benchmarks. We present a systematic empirical study across three weight-space and distillation regimes: (1) post-hoc multi-donor TIES/DSBM merging vs.\ joint 8-GPU training, (2) WiSE-FT interpolation (\texttt{wise\_a50}: $50\%$ \texttt{v1.1.4} + $50\%$ \texttt{joint\_f4\_s1100\_lr11e6/raw}), which lifts \texttt{di\_fixed1k} to \textbf{43.21} ($+0.47$ over \texttt{v1.1.4}), \texttt{H2} macro to \textbf{77.42\%} ($+10.83$\,pp), and decisive entity binding to \textbf{100.0\%} ($60/60$) while preserving \texttt{v11\_val} (\textbf{86.11\%}), and (3) cross-basin Born-Again knowledge distillation combining \textsc{Herb-150M} with an independently trained reranker lineage (\texttt{ub\_rerank\_stage3b\_r5}, 41.95 \texttt{o4}) alongside protected \texttt{API-Bank}/\texttt{BANKING77}/\texttt{RAGTruth}/\texttt{PhishNChips} replay under a zero-leakage evaluation firewall (\texttt{eval\_firewall\_v1.json}, 10 sealed suites, $37,651$ content hashes).
+\end{abstract}
+
+\section{The Specialization--Generalization Tradeoff}
+\label{sec:tradeoff}
+In \textsc{Herb-150M} \texttt{v1.1.5} development (Cluster B, 8$\times$ NVIDIA RTX PRO 6000 WS, receipt: \texttt{\textasciitilde/bucket/ablation\_20261129/herb150m\_v115\_campaign/}), joint 8-GPU training (\texttt{joint\_f4\_s1100\_lr11e6/raw}) eliminated post-hoc TIES merge dilution and passed $6/6$ local release gates: \texttt{H2} macro reached \textbf{80.42\%} ($+13.83$\,pp vs.\ \texttt{v1.1.4} 66.58\%), \texttt{invoice\_matching} and \texttt{repair\_triage} decisive pairs reached \textbf{100.0\%}, and full \texttt{v11\_val} (5,682 rows) rose to \textbf{86.20\%} ($+0.19$\,pp). However, official 140,178-row Decision Index 0.3 evaluation (\texttt{scripts/run\_di03\_8gpu\_official.py}, commit \texttt{454df07}) revealed a \textbf{$-0.65$} regression (\textbf{42.38} \texttt{o1}; \texttt{dsbm6\_w75} \textbf{42.42}), concentrated on \texttt{PhishNChips} ($-4.60$\,pp), \texttt{RAGTruth} ($-2.87$\,pp), \texttt{API-Bank} ($-1.60$\,pp), and \texttt{ToolRet} ($-1.55$\,pp).
+
+\section{WiSE-FT Pareto Recovery (\texttt{wise\_a50})}
+\label{sec:wiseft}
+Interpolating \texttt{joint\_f4\_s1100\_lr11e6/raw} back toward the \texttt{v1.1.4} anchor (\texttt{\textasciitilde/bucket/ablation\_20261129/herb150m\_v115\_campaign/wise\_ft\_alpha\_sweep/}) recovers general Decision Index performance while preserving specialist gains (Table~\ref{tab:wiseft}).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Model} & \textbf{DI-1k} & \textbf{H2} & \textbf{Dec.\ Pair} & \textbf{Demo01} & \textbf{v11\_val} \\
+\midrule
+\texttt{v1.1.4} (\texttt{6bff1d3c}) & 42.74 & 66.58\% & 38.3\% & 81.8\% & 86.01\% \\
+\texttt{joint\_f4\_s1100} (raw)     & ---   & \textbf{80.42\%} & \textbf{100.0\%} & \textbf{95.5\%} & \textbf{86.20\%} \\
+\texttt{wise\_a25}                  & 42.55 & ---     & ---     & ---    & ---     \\
+\texttt{wise\_a35}                  & 42.75 & ---     & ---     & ---    & ---     \\
+\textbf{\texttt{wise\_a50}}         & \textbf{43.21} & 77.42\% & \textbf{100.0\%} & 90.9\% & 86.11\% \\
+\bottomrule
+\end{tabular}
+\caption{WiSE-FT Pareto sweep between \texttt{v1.1.4} and \texttt{joint\_f4\_s1100\_lr11e6/raw}. Official 140,178-row DI 0.3 verification of \texttt{wise\_a50} is \textit{in-flight} on Cluster C (\texttt{63433535}).}
+\label{tab:wiseft}
+\end{table}
+
+\section{Cross-Basin Born-Again KD \& Protected Replay}
+\label{sec:crossbasin}
+Prior cross-lineage weight merging between \textsc{Herb-150M} (\texttt{z54c}, 43.14 \texttt{o4}) and an independently trained reranker basin (\texttt{ub\_rerank\_stage3b\_r5}, 41.95 \texttt{o4}) degraded DI 0.3 by $-2.08$ to $-3.13$ points (\texttt{runs/spark\_nandi\_minilm\_ablation\_20261129/REPORT.md}). In contrast, a $0.5/0.5$ Born-Again probability ensemble of both teachers outperformed both individual teachers on every shard (91.56\% vs.\ 89.18\% / 83.91\%), with cold Born-Again (\texttt{step3\_s3b\_warm}, 41.63 \texttt{o4}) missing 43.14 solely due to absent \texttt{API-Bank}/tool-calling ($-16.46$) and \texttt{BANKING77}-style intent replay. Cluster D (\textit{in-flight}) tests warm-started cross-basin Born-Again KD with explicit protected replay buckets under \texttt{eval\_firewall\_v1.json} (commit \texttt{911d1fd}).
+
+\end{document}
