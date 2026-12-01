@@ -14,6 +14,7 @@ from testforge.data.from_scratch_mix import (
     FastDeterministicTokenizer,
     benchmark_packing_pipeline,
     compute_seq_length_histogram,
+    filter_admitted_rows_with_firewall,
     is_path_explicitly_blocked,
     load_from_scratch_mixture_config,
     load_real_bucket_sample_rows,
@@ -102,6 +103,55 @@ class TestFromScratchMixtureAndPacking(unittest.TestCase):
         bad_audit = verify_rows_against_firewall([leaked_row], firewall_index=fw_idx, six_gram_fw=six_fw, license_tier="commercial_clean")
         self.assertEqual(bad_audit["verdict"], "NO-GO")
         self.assertEqual(bad_audit["six_gram_collisions"], 1)
+
+    def test_row_level_kd_firewall_filter_drops_leaks_and_zero_mass(self) -> None:
+        cfg = load_from_scratch_mixture_config(_REPO_ROOT / DEFAULT_MIXTURE_CONFIG_PATH)
+        self.assertTrue(cfg["firewall"]["row_level_firewall_filter_required_for_kd"])
+
+        fw_idx = EvalFirewallIndex()
+        from testforge.eval.eval_firewall import text_fingerprint
+
+        leaked_state = "Sealed wikihow evaluation prompt that must never leak into research_kd training."
+        fw_idx.text_hashes.add(text_fingerprint(leaked_state))
+        six_fw = SixGramFirewall(n=6, max_eval_df_frac=0.05)
+
+        clean_kd_row = {
+            "id": "kd_clean_1",
+            "state": "Clean Karpo-31B decision state for logistics routing verification.",
+            "question": "Select approved carrier.",
+            "options": {"a": "Carrier A", "b": "Carrier B"},
+            "gold": {"probabilities": {"a": 0.9, "b": 0.1}},
+            "license": "Karpo-31B-KD",
+            "license_tier": "research_kd",
+            "source": "stage1_v19",
+            "split": "train",
+        }
+        leaked_kd_row = dict(clean_kd_row, id="kd_leak_1", state=leaked_state)
+        zero_mass_row = dict(
+            clean_kd_row,
+            id="kd_zero_1",
+            state="Clean text but zero-mass gold.",
+            gold={"probabilities": {"a": 0.0, "b": 0.0}, "score_complete": False},
+        )
+        dup_row = dict(clean_kd_row, id="kd_dup_1")
+
+        admitted, stats = filter_admitted_rows_with_firewall(
+            [clean_kd_row, leaked_kd_row, zero_mass_row, dup_row],
+            firewall_index=fw_idx,
+            six_gram_fw=six_fw,
+            license_tier="all",
+            cfg=cfg,
+            dedup_train_exact=True,
+        )
+        self.assertEqual(len(admitted), 1)
+        self.assertEqual(admitted[0]["id"], "kd_clean_1")
+        self.assertEqual(stats["dropped_eval_firewall"], 1)
+        self.assertEqual(stats["dropped_zero_mass"], 1)
+        self.assertEqual(stats["dropped_exact_dup"], 1)
+
+        post_audit = verify_rows_against_firewall(admitted, firewall_index=fw_idx, six_gram_fw=six_fw, license_tier="all")
+        self.assertEqual(post_audit["verdict"], "GO")
+        self.assertEqual(post_audit["total_violations"], 0)
 
     def test_lean_start_prefix_tree_packing_4k_8k_32k_and_isolation(self) -> None:
         tok = FastDeterministicTokenizer(vocab_size=49152)
