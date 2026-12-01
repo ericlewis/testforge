@@ -332,6 +332,40 @@ WORKBENCH_HTML = r"""<!doctype html>
   .prob-row:not(.is-top) .prob-fill { background: rgba(142, 163, 152, 0.45); }
   .prob-val { text-align: right; font: 10.5px/1 var(--mono); font-variant-numeric: tabular-nums; }
   .preset-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* ---- Stacked Horizontal Server-Timing Telemetry Bar ---- */
+  .timing-bar-card {
+    margin-top: 10px; padding: 11px 13px; border-radius: 10px;
+    background: var(--well); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .timing-bar-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    font-size: 11px; color: var(--muted);
+  }
+  .timing-bar-track {
+    display: flex; width: 100%; height: 11px; border-radius: 999px; overflow: hidden;
+    background: rgba(255, 255, 255, 0.06); gap: 1px;
+  }
+  .timing-seg { height: 100%; min-width: 3px; transition: width 0.3s ease; }
+  .timing-seg.t-parse { background: var(--coral); }
+  .timing-seg.t-media_pre { background: var(--sky); }
+  .timing-seg.t-media_enc { background: var(--violet); }
+  .timing-seg.t-infer { background: var(--emerald); }
+  .timing-seg.t-other { background: var(--warn); }
+  .timing-seg.t-net { background: rgba(196, 218, 204, 0.24); }
+  .timing-legend {
+    display: flex; flex-wrap: wrap; gap: 8px 14px; font: 10.5px/1.3 var(--mono);
+    color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .timing-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .timing-swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+  .timing-swatch.t-parse { background: var(--coral); }
+  .timing-swatch.t-media_pre { background: var(--sky); }
+  .timing-swatch.t-media_enc { background: var(--violet); }
+  .timing-swatch.t-infer { background: var(--emerald); }
+  .timing-swatch.t-other { background: var(--warn); }
+  .timing-swatch.t-net { background: rgba(196, 218, 204, 0.36); }
 </style>
 </head>
 <body>
@@ -1512,6 +1546,82 @@ document.getElementById('btn-lab-diagnose')?.addEventListener('click', async () 
   } catch (e) { showToast(e.message, 'error'); }
 });
 
+function parseServerTiming(headerStr) {
+  const out = {};
+  if (!headerStr || typeof headerStr !== 'string') return out;
+  for (const part of headerStr.split(',')) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const pieces = seg.split(';').map(s => s.trim());
+    const name = (pieces[0] || '').toLowerCase();
+    if (!name) continue;
+    let dur = null;
+    for (let i = 1; i < pieces.length; i++) {
+      const m = pieces[i].match(/^dur\s*=\s*([0-9]+(?:\.[0-9]+)?)$/i);
+      if (m) { dur = Number(m[1]); break; }
+    }
+    if (dur !== null && Number.isFinite(dur)) out[name] = dur;
+  }
+  return out;
+}
+
+function renderServerTimingBar(tel, totalE2eMs) {
+  const st = parseServerTiming(tel?.server_timing || '');
+  const parseMs = Number(st.parse ?? 0);
+  const mediaPreMs = Number(st.media_pre ?? 0);
+  const mediaEncMs = Number(st.media_enc ?? 0);
+  const inferMs = Number(st.infer ?? 0);
+  const serverTotal = Number(st.total ?? (parseMs + mediaPreMs + mediaEncMs + inferMs));
+  const accounted = parseMs + mediaPreMs + mediaEncMs + inferMs;
+  const otherServerMs = serverTotal > accounted + 0.05 ? (serverTotal - accounted) : 0;
+  const e2e = Number(tel?.e2e_ms ?? totalE2eMs ?? 0);
+  const hasServerTiming = Object.keys(st).length > 0;
+  const netMs = e2e > serverTotal + 0.1 ? (e2e - serverTotal) : 0;
+
+  if (!hasServerTiming && !(e2e > 0)) return '';
+
+  const segments = [];
+  if (hasServerTiming) {
+    if (parseMs > 0) segments.push({ key: 'parse', label: 'parse', ms: parseMs });
+    if (mediaPreMs > 0) segments.push({ key: 'media_pre', label: 'media_pre', ms: mediaPreMs });
+    if (mediaEncMs > 0) segments.push({ key: 'media_enc', label: 'media_enc', ms: mediaEncMs });
+    if (inferMs > 0) segments.push({ key: 'infer', label: 'infer (GPU)', ms: inferMs });
+    if (otherServerMs > 0) segments.push({ key: 'other', label: 'server other', ms: otherServerMs });
+    if (netMs > 0) segments.push({ key: 'net', label: 'edge/net', ms: netMs });
+  } else {
+    const upMs = Number(tel?.upstream_ms ?? 0);
+    if (upMs > 0) segments.push({ key: 'infer', label: 'upstream', ms: upMs });
+    if (e2e > upMs) segments.push({ key: 'net', label: 'edge/net', ms: e2e - upMs });
+  }
+
+  const denom = Math.max(0.01, segments.reduce((acc, s) => acc + s.ms, 0));
+  const segHtml = segments.map(s => {
+    const pctW = ((s.ms / denom) * 100).toFixed(2);
+    return '<span class="timing-seg t-' + esc(s.key) + '" style="width:' + pctW + '%" title="' + esc(s.label + ': ' + s.ms.toFixed(2) + 'ms') + '"></span>';
+  }).join('');
+  const legHtml = segments.map(s =>
+    '<span class="timing-legend-item"><i class="timing-swatch t-' + esc(s.key) + '"></i><span>' + esc(s.label) + '</span><strong>' + s.ms.toFixed(2) + 'ms</strong></span>'
+  ).join('');
+
+  let statusChip = '<span class="badge ok">Server-Timing Live</span>';
+  if (hasServerTiming && parseMs > 20) {
+    statusChip = '<span class="badge bad">DELACK SPIKE parse ' + parseMs.toFixed(1) + 'ms</span>';
+  } else if (hasServerTiming && parseMs <= 5) {
+    statusChip = '<span class="badge ok">QuickAck OK · parse ' + parseMs.toFixed(2) + 'ms</span>';
+  } else if (!hasServerTiming) {
+    statusChip = '<span class="badge">' + esc(tel?.cache || 'E2E') + '</span>';
+  }
+
+  return '<div class="timing-bar-card" aria-label="Server-Timing latency breakdown">'
+    + '<div class="timing-bar-head"><span><strong>Server-Timing Breakdown</strong>'
+    + (hasServerTiming ? (' · server ' + serverTotal.toFixed(2) + 'ms') : '')
+    + (e2e > 0 ? (' · e2e ' + e2e.toFixed(1) + 'ms') : '')
+    + '</span>' + statusChip + '</div>'
+    + '<div class="timing-bar-track">' + segHtml + '</div>'
+    + '<div class="timing-legend">' + legHtml + '</div>'
+    + '</div>';
+}
+
 function renderLiveHerbResult(res) {
   const wrap = document.getElementById('live-herb-visual');
   const pill = document.getElementById('live-herb-telemetry');
@@ -1553,6 +1663,7 @@ function renderLiveHerbResult(res) {
     + '<span><span class="kpi-lbl" style="display:block">Policy Decision</span><strong>' + esc(out.action || out.label || 'evaluated') + '</strong></span>'
     + '<span class="badge ok">' + esc(out.reason || ('workflow: ' + (res?.workflow_id || ''))) + '</span>'
     + '</div>'
+    + renderServerTimingBar(tel, tr.latency_ms)
     + '<div class="live-judgments-grid" style="margin-top:10px">' + cards + '</div>';
 }
 
