@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
-import worker, { hasMultimodalPayload, resolveUpstream } from "./src/worker.js";
+import worker, { hasMultimodalHeaders, hasMultimodalPayload, resolveUpstream } from "./src/worker.js";
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -362,6 +362,43 @@ test("TypeSafe /v1/systemone parity: jev-latest alias, multimodal auto-routing, 
     assert.equal(seen[2].url, "https://omni.example/v1/systemone");
     assert.equal(seen[2].formReq.model, "herb-omni");
     assert.equal(seen[2].hasFile, true);
+
+    // 4. Compressed zstd JSON with TypeSafe-Danger-Zone-Images/Audio (no X-Herb-Model) -> auto-routes to herb-omni
+    assert.equal(hasMultimodalHeaders(new Headers()), false);
+    assert.equal(hasMultimodalHeaders(new Headers({ "TypeSafe-Danger-Zone-Images": "true" })), true);
+    assert.equal(hasMultimodalHeaders(new Headers({ "TypeSafe-Danger-Zone-Audio": "true" })), true);
+    const r4 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "zstd",
+          "TypeSafe-Danger-Zone-Images": "true",
+        },
+        body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00]),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(r4.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(r4.headers.get("X-Herb-Cache"), "PASS");
+    assert.equal(seen[3].url, "https://omni.example/v1/systemone");
+
+    // 5. Compressed zstd JSON without multimodal headers still routes to herb-150m
+    const r5 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "zstd",
+        },
+        body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x01]),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(r5.headers.get("X-Herb-Upstream"), "herb-150m");
+    assert.equal(seen[4].url, "https://primary.example/v1/systemone");
   } finally {
     globalThis.fetch = origFetch;
   }

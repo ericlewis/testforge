@@ -95,6 +95,18 @@ export function hasMultimodalPayload(payload) {
 }
 
 /**
+ * Detects TypeSafe multimodal danger-zone headers so compressed (`Content-Encoding: zstd`)
+ * or oversized JSON requests from `typesafe-sdk` still auto-route to `herb-omni`.
+ * @param {Headers} headers
+ * @returns {boolean}
+ */
+export function hasMultimodalHeaders(headers) {
+  const img = (headers.get("typesafe-danger-zone-images") || "").trim().toLowerCase();
+  const aud = (headers.get("typesafe-danger-zone-audio") || "").trim().toLowerCase();
+  return img === "true" || aud === "true";
+}
+
+/**
  * Computes the upstream model name if a drop-in alias (`jev-latest`) or auto-routed multimodal
  * request (`herb-latest` -> `herb-omni`) requires model-name normalization for strict validation.
  * Returns `null` when the existing `model` string can be forwarded unchanged.
@@ -703,7 +715,9 @@ export default {
         reqContentEncoding ||
         (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
       ) {
-        const selected = resolveUpstream(headerModel, env);
+        const selected = resolveUpstream(headerModel, env, {
+          multimodal: hasMultimodalHeaders(request.headers),
+        });
         return passthrough({
           request,
           env,
@@ -881,7 +895,9 @@ export default {
         reqContentEncoding ||
         (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
       ) {
-        const selected = resolveUpstream(headerModel, env);
+        const selected = resolveUpstream(headerModel, env, {
+          multimodal: hasMultimodalHeaders(request.headers),
+        });
         return passthrough({
           request,
           env,

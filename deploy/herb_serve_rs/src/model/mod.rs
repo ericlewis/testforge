@@ -496,6 +496,7 @@ impl HerbEngine {
 
             let mut prefix_parts: Vec<Tensor> = Vec::new();
             let mut vis_grids: Option<Vec<(Tensor, usize, usize)>> = None;
+            let mut vis_pooled: Option<Vec<Tensor>> = None;
             let mut aud_seq: Option<Tensor> = None;
 
             if use_vision {
@@ -506,6 +507,7 @@ impl HerbEngine {
                 let (start, count) = img_ranges[job_idx];
                 let mut v_chunks = Vec::with_capacity(count);
                 let mut grids = Vec::with_capacity(count);
+                let mut pooled_list = self.vision_fusion.as_ref().map(|_| Vec::with_capacity(count));
                 for offset in 0..count {
                     let img = &imgs[offset];
                     let vis_out = vis_outs[start + offset].clone();
@@ -514,10 +516,15 @@ impl HerbEngine {
                         .wrap_with_boundaries(&proj)?
                         .to_dtype(self.backbone.dtype)?;
                     v_chunks.push(wrapped);
+                    if let (Some(vf), Some(ref mut plist)) = (&self.vision_fusion, &mut pooled_list)
+                    {
+                        plist.push(vf.pool_single_image(&vis_out, img.hp, img.wp)?);
+                    }
                     grids.push((vis_out, img.hp, img.wp));
                 }
                 prefix_parts.push(Tensor::cat(&v_chunks, 0)?);
                 vis_grids = Some(grids);
+                vis_pooled = pooled_list;
             }
 
             if use_audio {
@@ -545,6 +552,7 @@ impl HerbEngine {
                 prefix: Some(prefix),
                 prefix_len,
                 vis_grids,
+                vis_pooled,
                 aud_seq,
                 use_vision,
                 use_audio,
@@ -634,7 +642,7 @@ impl HerbEngine {
             return Ok(out);
         }
 
-        let item_taps = self.backbone.forward_tapped_spans(
+        let packed_taps = self.backbone.forward_tapped_spans_packed(
             passes,
             &self.head.selected_indices,
             self.tokenizer.pad_id,
@@ -646,7 +654,7 @@ impl HerbEngine {
 
         let head_out =
             self.head
-                .score_tapped_batch_with_vecs(&item_taps, &q_spans, &o_spans, &q_types)?;
+                .score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
         let mut logits_2d = head_out.logits_2d;
 
         let vis_grids_batch: Vec<Option<&[(Tensor, usize, usize)]>> = passes
@@ -822,8 +830,13 @@ impl HerbEngine {
 
             if need_vis_fusion {
                 if let Some(ref vf) = self.vision_fusion {
-                    let vis_delta = vf.forward(
+                    let vis_pooled_batch: Vec<Option<&[Tensor]>> = passes
+                        .iter()
+                        .map(|p| p.media.as_ref().and_then(|m| m.vis_pooled.as_deref()))
+                        .collect();
+                    let vis_delta = vf.forward_with_pooled(
                         &vis_grids_batch,
+                        Some(&vis_pooled_batch),
                         &q_only_vecs,
                         &o_raws,
                         &head_out.opt_mask,

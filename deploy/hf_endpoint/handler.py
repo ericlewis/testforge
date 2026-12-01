@@ -685,6 +685,7 @@ class EndpointHandler:
         if backbone_id and (not self.supports_vision or backbone_id.rsplit("/", 1)[-1] == self.model_name):
             alias_candidates.append(backbone_id)
         if self.supports_audio:
+            alias_candidates.append("herb-omni-340m")
             alias_candidates.append("herb-omni-latest")
         elif self.supports_vision:
             alias_candidates.append("herb-vl-latest")
@@ -706,7 +707,10 @@ class EndpointHandler:
                     }
                 )
 
-        self.accepted_model_names: set[str] = set(seen_names)
+        # Silent drop-in compatibility aliases accepted on /v1/systemone without polluting /v1/models.
+        self.accepted_model_names: set[str] = set(seen_names) | {"jev-latest", "jev"}
+        if self.supports_vision or self.supports_audio:
+            self.accepted_model_names |= {"herb-latest", "herb-150m"}
         self.allow_any_model: bool = _env_flag("HERB_ALLOW_ANY_MODEL", False)
 
         raw_std_msl = (os.environ.get("HERB_STANDARD_MAX_SEQ_LEN") or "").strip()
@@ -1053,9 +1057,25 @@ class EndpointHandler:
                 target_img_key: str | None = None
                 if image_assets:
                     direct_hits = _find_referenced_asset_keys(raw_instr, img_keys, asset_patterns)
-                    if direct_hits:
-                        target_img_key = direct_hits[0]
+                    state_img_set = set(state_img_keys)
+                    instr_str = raw_instr if isinstance(raw_instr, str) else json.dumps(raw_instr, ensure_ascii=False)
+                    # 1. If instructions reference a key also in `state` (multi-scene selection), pick it.
+                    state_direct_hits = [k for k in direct_hits if k in state_img_set]
+                    if state_direct_hits:
+                        target_img_key = state_direct_hits[0]
                     else:
+                        # 2. If instructions explicitly target a question-local canvas via preposition
+                        #    (e.g. "the dog in 77b0d4a1-poster" or "project onto <jev_ph>"), honor it.
+                        for k in direct_hits:
+                            if re.search(
+                                rf"\b(?:in|inside|within|on|onto|across)\s+[`\"'<]*{re.escape(k)}(?![A-Za-z0-9_-])",
+                                instr_str,
+                                flags=re.IGNORECASE,
+                            ):
+                                target_img_key = k
+                                break
+                    if target_img_key is None:
+                        # 3. Check backtick state-path references (e.g. "Locate cat in `photo`").
                         for ref in _extract_backtick_paths(raw_instr):
                             if ref in state_path_to_img_keys:
                                 target_img_key = state_path_to_img_keys[ref][0]
@@ -1064,8 +1084,17 @@ class EndpointHandler:
                             if len(matches) == 1:
                                 target_img_key = state_path_to_img_keys[matches[0]][0]
                                 break
+                    # 4. Preserve `state` scene image when `instructions` only references a distinct visual exemplar
+                    #    (e.g. `state: "<shelf_liquids>"`, `instructions: "Where is <water_molecule>?"`).
                     if target_img_key is None:
-                        target_img_key = shared_img_keys[0] if shared_img_keys else img_keys[0]
+                        if state_img_keys:
+                            target_img_key = state_img_keys[0]
+                        elif direct_hits:
+                            target_img_key = direct_hits[0]
+                        elif shared_img_keys:
+                            target_img_key = shared_img_keys[0]
+                        else:
+                            target_img_key = img_keys[0]
                     target_images = [image_assets[target_img_key]]
                 else:
                     target_images = [batch_kwargs["images"][0]]

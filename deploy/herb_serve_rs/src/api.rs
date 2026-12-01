@@ -707,6 +707,33 @@ fn logit_top2_margin(logits: &[f32]) -> Option<f32> {
     }
 }
 
+fn has_canvas_preposition_before(haystack: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let mut search_start = 0usize;
+    while let Some(rel) = haystack[search_start..].find(key) {
+        let pos = search_start + rel;
+        let prefix = haystack[..pos]
+            .trim_end()
+            .trim_end_matches(|c| matches!(c, '<' | '`' | '"' | '\''))
+            .trim_end();
+        let word_start = prefix
+            .rfind(|c: char| !c.is_ascii_alphabetic())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let word = &prefix[word_start..];
+        if matches!(
+            word.to_ascii_lowercase().as_str(),
+            "in" | "inside" | "within" | "on" | "onto" | "across"
+        ) {
+            return true;
+        }
+        search_start = pos + key.len();
+    }
+    false
+}
+
 /// Select the target scene image key (the coordinate canvas to localize in) and any distinct
 /// visual query exemplar keys referenced in `instructions` (e.g. `state: "<shelf_liquids>"`,
 /// `instructions: "Where is <water_molecule>?"` -> target `"shelf_liquids"`, exemplars `["water_molecule"]`).
@@ -720,6 +747,10 @@ fn select_box_target_and_exemplars(
 ) -> (String, Vec<String>) {
     let direct_hits = find_referenced_asset_keys(raw_instr, img_keys);
     let state_set: HashSet<&str> = state_img_keys.iter().map(String::as_str).collect();
+    let instr_text = match raw_instr {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
 
     // 1. If instructions explicitly reference a key that is ALSO in `state` (e.g. "Locate dog in <img2>"
     //    when state has both <img1> and <img2>), that key selects which scene canvas to localize in.
@@ -728,7 +759,16 @@ fn select_box_target_and_exemplars(
         .find(|k| state_set.contains(k.as_str()))
         .cloned();
 
-    // 2. Otherwise check backtick state-path references (e.g. "Locate cat in `photo`").
+    // 2. If instructions explicitly target a question-local image via a canvas preposition
+    //    (e.g. "the dog in 77b0d4a1-poster" or "project onto <jev_ph>"), honor that target canvas.
+    if target_key.is_none() {
+        target_key = direct_hits
+            .iter()
+            .find(|k| has_canvas_preposition_before(&instr_text, k))
+            .cloned();
+    }
+
+    // 3. Otherwise check backtick state-path references (e.g. "Locate cat in `photo`").
     if target_key.is_none() {
         for b_ref in extract_backtick_paths(raw_instr) {
             if let Some(hits) = state_path_to_img_keys.get(&b_ref) {
@@ -750,7 +790,7 @@ fn select_box_target_and_exemplars(
         }
     }
 
-    // 3. If `state` contains scene image(s) and `instructions` only mentions distinct asset(s)
+    // 4. If `state` contains scene image(s) and `instructions` only mentions distinct visual exemplar(s)
     //    (e.g. `state: "<shelf_liquids>"`, `instructions: "Where is <water_molecule>?"`),
     //    keep the `state` image as the target canvas and treat distinct instruction images as exemplars.
     let chosen_key = target_key
@@ -3322,5 +3362,23 @@ mod tests {
         );
         assert_eq!(target2, "img2");
         assert!(exemplars2.is_empty());
+
+        // Question-local canvas via preposition: "the dog in 77b0d4a1-poster" -> target is poster!
+        let three_keys = vec![
+            "a3f1c2e8-found".to_string(),
+            "6e1d0b7c-kitchen".to_string(),
+            "77b0d4a1-poster".to_string(),
+        ];
+        let st_two = vec!["a3f1c2e8-found".to_string(), "6e1d0b7c-kitchen".to_string()];
+        let (target3, exemplars3) = select_box_target_and_exemplars(
+            &Value::String("the dog in 77b0d4a1-poster".into()),
+            &three_keys,
+            &st_two,
+            &st_two,
+            &state_paths,
+            &leaf_paths,
+        );
+        assert_eq!(target3, "77b0d4a1-poster");
+        assert!(exemplars3.is_empty());
     }
 }

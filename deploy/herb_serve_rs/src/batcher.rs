@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -9,6 +9,11 @@ use crate::media::PreprocessedImage;
 use crate::model::box_head::BoxPrediction;
 use crate::model::HerbEngine;
 use crate::render::{MediaContext, SequencePass};
+
+/// Concurrent-load coalescing window: only armed when true concurrency is observed
+/// (`>= 2` requests queued simultaneously or backlog overflow). Under `C = 1` traffic
+/// (even tight back-to-back loops), batches fire immediately with `0us` sleep.
+const CONCURRENT_COALESCE_WINDOW: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Copy)]
 pub struct BatcherConfig {
@@ -50,7 +55,7 @@ struct BoxJob {
 }
 
 enum WorkerMsg {
-    Score(BatchItem),
+    ScoreMany(Vec<BatchItem>),
     EncodeMedia(MediaEncodeJob),
     Box(BoxJob),
 }
@@ -124,6 +129,8 @@ impl DynamicBatcher {
             .map_err(|_| anyhow!("inference batcher dropped response channel"))?
     }
 
+    /// Submit all passes for a request atomically as a single channel message so a
+    /// multi-question request is never split across GPU batches by wakeup races.
     pub async fn submit_many(
         &self,
         passes: Vec<SequencePass>,
@@ -132,19 +139,22 @@ impl DynamicBatcher {
         if passes.is_empty() {
             return Ok(Vec::new());
         }
+        let mut items = Vec::with_capacity(passes.len());
         let mut receivers = Vec::with_capacity(passes.len());
         for pass in passes {
             let (reply_tx, reply_rx) = oneshot::channel();
-            self.tx
-                .send(WorkerMsg::Score(BatchItem {
-                    pass,
-                    calibrate,
-                    reply: reply_tx,
-                }))
-                .await
-                .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+            items.push(BatchItem {
+                pass,
+                calibrate,
+                reply: reply_tx,
+            });
             receivers.push(reply_rx);
         }
+
+        self.tx
+            .send(WorkerMsg::ScoreMany(items))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
 
         let mut results = Vec::with_capacity(receivers.len());
         for rx in receivers {
@@ -176,6 +186,38 @@ fn fits_token_budget(
     }
 }
 
+fn drain_backlog_into_batch(
+    backlog: &mut VecDeque<BatchItem>,
+    batch: &mut Vec<BatchItem>,
+    cur_max_len: &mut usize,
+    cur_sum_len: &mut usize,
+    max_b: usize,
+    max_toks: usize,
+    is_varlen: bool,
+) {
+    while batch.len() < max_b {
+        let Some(front) = backlog.front() else {
+            break;
+        };
+        let cand_len = front.pass.total_len();
+        if fits_token_budget(
+            batch.len(),
+            *cur_max_len,
+            *cur_sum_len,
+            cand_len,
+            max_toks,
+            is_varlen,
+        ) {
+            let item = backlog.pop_front().unwrap();
+            *cur_max_len = (*cur_max_len).max(cand_len);
+            *cur_sum_len += cand_len;
+            batch.push(item);
+        } else {
+            break;
+        }
+    }
+}
+
 fn worker_loop(
     engine: Arc<HerbEngine>,
     mut rx: mpsc::Receiver<WorkerMsg>,
@@ -186,17 +228,31 @@ fn worker_loop(
     let max_toks = cfg.max_batch_tokens.max(1);
     let wait_dur = Duration::from_micros(cfg.batch_wait_us);
     let mut pending: Option<WorkerMsg> = None;
+    let mut score_backlog: VecDeque<BatchItem> = VecDeque::new();
+    let mut concurrent_until: Option<Instant> = None;
 
     loop {
-        let first_msg = match pending.take() {
-            Some(msg) => msg,
-            None => match rx.blocking_recv() {
+        let had_prequeued = !score_backlog.is_empty() || pending.is_some();
+        let first_msg = if !score_backlog.is_empty() {
+            WorkerMsg::ScoreMany(Vec::new())
+        } else {
+            match pending.take() {
                 Some(msg) => msg,
-                None => break,
-            },
+                None => match rx.blocking_recv() {
+                    Some(msg) => msg,
+                    None => break,
+                },
+            }
         };
 
-        let first = match first_msg {
+        if had_prequeued {
+            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+        }
+        let mut coalescing_active = concurrent_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+
+        match first_msg {
             WorkerMsg::EncodeMedia(first_job) => {
                 const MAX_MEDIA_ITEMS: usize = 16;
                 let mut jobs = Vec::with_capacity(max_b.min(MAX_MEDIA_ITEMS));
@@ -205,9 +261,12 @@ fn worker_loop(
                 jobs.push(first_job);
 
                 // Drain immediately queued EncodeMedia jobs without waiting
-                while jobs.len() < max_b && cur_imgs < MAX_MEDIA_ITEMS && cur_auds < MAX_MEDIA_ITEMS {
+                while jobs.len() < max_b && cur_imgs < MAX_MEDIA_ITEMS && cur_auds < MAX_MEDIA_ITEMS
+                {
                     match rx.try_recv() {
                         Ok(WorkerMsg::EncodeMedia(job)) => {
+                            coalescing_active = true;
+                            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                             if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
                                 && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
                             {
@@ -220,6 +279,8 @@ fn worker_loop(
                             }
                         }
                         Ok(other) => {
+                            coalescing_active = true;
+                            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                             pending = Some(other);
                             break;
                         }
@@ -227,9 +288,10 @@ fn worker_loop(
                     }
                 }
 
-                // Brief coalescing window (<=250us) to batch concurrent media bursts
+                // Coalesce concurrent media bursts only when true concurrency is active
                 let media_wait = wait_dur.min(Duration::from_micros(250));
-                if pending.is_none()
+                if coalescing_active
+                    && pending.is_none()
                     && jobs.len() < max_b
                     && cur_imgs < MAX_MEDIA_ITEMS
                     && cur_auds < MAX_MEDIA_ITEMS
@@ -243,6 +305,7 @@ fn worker_loop(
                     {
                         match rx.try_recv() {
                             Ok(WorkerMsg::EncodeMedia(job)) => {
+                                concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                                 if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
                                     && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
                                 {
@@ -255,6 +318,7 @@ fn worker_loop(
                                 }
                             }
                             Ok(other) => {
+                                concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                                 pending = Some(other);
                                 break;
                             }
@@ -287,6 +351,9 @@ fn worker_loop(
                         }
                     }
                 }
+                if !rx.is_empty() {
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                }
                 continue;
             }
             WorkerMsg::Box(job) => {
@@ -297,39 +364,54 @@ fn worker_loop(
                     job.parse_json_state,
                 );
                 let _ = job.reply.send(res);
+                if !rx.is_empty() {
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                }
                 continue;
             }
-            WorkerMsg::Score(item) => item,
-        };
+            WorkerMsg::ScoreMany(items) => {
+                score_backlog.extend(items);
+            }
+        }
 
-        let first_len = first.pass.total_len();
+        if score_backlog.is_empty() {
+            continue;
+        }
+
         let mut batch = Vec::with_capacity(max_b);
-        batch.push(first);
-        let mut cur_max_len = first_len;
-        let mut cur_sum_len = first_len;
+        let mut cur_max_len = 0usize;
+        let mut cur_sum_len = 0usize;
 
-        // First drain any immediately queued Score items without sleeping
-        while batch.len() < max_b {
+        drain_backlog_into_batch(
+            &mut score_backlog,
+            &mut batch,
+            &mut cur_max_len,
+            &mut cur_sum_len,
+            max_b,
+            max_toks,
+            is_varlen,
+        );
+
+        // Drain any immediately queued ScoreMany messages without sleeping
+        while score_backlog.is_empty() && batch.len() < max_b && pending.is_none() {
             match rx.try_recv() {
-                Ok(WorkerMsg::Score(item)) => {
-                    let cand_len = item.pass.total_len();
-                    if fits_token_budget(
-                        batch.len(),
-                        cur_max_len,
-                        cur_sum_len,
-                        cand_len,
+                Ok(WorkerMsg::ScoreMany(items)) => {
+                    coalescing_active = true;
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                    score_backlog.extend(items);
+                    drain_backlog_into_batch(
+                        &mut score_backlog,
+                        &mut batch,
+                        &mut cur_max_len,
+                        &mut cur_sum_len,
+                        max_b,
                         max_toks,
                         is_varlen,
-                    ) {
-                        cur_max_len = cur_max_len.max(cand_len);
-                        cur_sum_len += cand_len;
-                        batch.push(item);
-                    } else {
-                        pending = Some(WorkerMsg::Score(item));
-                        break;
-                    }
+                    );
                 }
                 Ok(other) => {
+                    coalescing_active = true;
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                     pending = Some(other);
                     break;
                 }
@@ -337,30 +419,35 @@ fn worker_loop(
             }
         }
 
-        // Optional brief coalescing window for concurrent HTTP requests
-        if pending.is_none() && batch.len() < max_b && !wait_dur.is_zero() {
+        // Coalescing window ONLY when real C>=2 concurrency is active (0us sleep on C=1)
+        if coalescing_active
+            && score_backlog.is_empty()
+            && pending.is_none()
+            && batch.len() < max_b
+            && !wait_dur.is_zero()
+        {
             let deadline = Instant::now() + wait_dur;
-            while batch.len() < max_b && Instant::now() < deadline {
+            while score_backlog.is_empty()
+                && batch.len() < max_b
+                && pending.is_none()
+                && Instant::now() < deadline
+            {
                 match rx.try_recv() {
-                    Ok(WorkerMsg::Score(item)) => {
-                        let cand_len = item.pass.total_len();
-                        if fits_token_budget(
-                            batch.len(),
-                            cur_max_len,
-                            cur_sum_len,
-                            cand_len,
+                    Ok(WorkerMsg::ScoreMany(items)) => {
+                        concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                        score_backlog.extend(items);
+                        drain_backlog_into_batch(
+                            &mut score_backlog,
+                            &mut batch,
+                            &mut cur_max_len,
+                            &mut cur_sum_len,
+                            max_b,
                             max_toks,
                             is_varlen,
-                        ) {
-                            cur_max_len = cur_max_len.max(cand_len);
-                            cur_sum_len += cand_len;
-                            batch.push(item);
-                        } else {
-                            pending = Some(WorkerMsg::Score(item));
-                            break;
-                        }
+                        );
                     }
                     Ok(other) => {
+                        concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                         pending = Some(other);
                         break;
                     }
@@ -404,6 +491,9 @@ fn worker_loop(
                     }
                 }
             }
+        }
+        if !rx.is_empty() || !score_backlog.is_empty() || pending.is_some() {
+            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
         }
     }
 }

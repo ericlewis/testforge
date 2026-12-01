@@ -760,6 +760,96 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(env["HERB_DTYPE"], "auto")
             self.assertEqual(env["HERB_BATCH_WAIT_US"], "250")
 
+    def test_deploy_playground_runtime_guardrails_dry_run_and_scaling_preserve(self) -> None:
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.CommitOperationAdd = object
+        fake_hf.HfApi = lambda: (_ for _ in ()).throw(AssertionError("HfApi should not be instantiated in --dry-run"))
+        fake_hf.create_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_token = lambda: None
+        fake_hf_err = types.ModuleType("huggingface_hub.errors")
+        fake_hf_err.HfHubHTTPError = Exception
+        deploy_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "deploy.py"
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf, "huggingface_hub.errors": fake_hf_err}):
+            deploy_mod = _load_module("hf_endpoint_deploy_guardrails_test", deploy_path)
+
+            # 1. Protected herb-150m-rs refuses bare herb-serve / rust runtime without --allow-unsafe-overwrite
+            unsafe_args = deploy_mod.parse_args(
+                [
+                    "--name",
+                    "herb-150m-rs",
+                    "--runtime",
+                    "rust",
+                    "--image-url",
+                    "ghcr.io/ericlewis/herb-serve:rust-cu126",
+                ]
+            )
+            with self.assertRaises(ValueError):
+                deploy_mod.validate_deploy_safety(unsafe_args)
+
+            # 2. Override flag allows explicit unsafe overwrite if truly desired
+            forced_args = deploy_mod.parse_args(
+                [
+                    "--name",
+                    "herb-150m-rs",
+                    "--runtime",
+                    "rust",
+                    "--image-url",
+                    "ghcr.io/ericlewis/herb-serve:rust-cu126",
+                    "--allow-unsafe-overwrite",
+                ]
+            )
+            deploy_mod.validate_deploy_safety(forced_args)
+
+            # 3. Playground runtime preserves native entrypoint, redacts password, and preserves existing scaling
+            pg_args = deploy_mod.parse_args(
+                [
+                    "--name",
+                    "herb-150m-rs",
+                    "--runtime",
+                    "playground",
+                    "--image-url",
+                    "ghcr.io/ericlewis/typesafe-playground:herb-sha-3a7dbfd",
+                    "--revision",
+                    "6bff1d3c",
+                    "--registry-username",
+                    "ericlewis",
+                    "--registry-password",
+                    "ghp_super_secret_should_redact",
+                    "--dry-run",
+                ]
+            )
+            plan = deploy_mod.build_deploy_plan(
+                pg_args,
+                revision="6bff1d3c",
+                existing_raw={"compute": {"scaling": {"minReplica": 1, "maxReplica": 8, "scaleToZeroTimeout": 30}}},
+            )
+            self.assertEqual(plan["runtime"], "playground")
+            self.assertEqual(plan["container_command"], [])
+            self.assertEqual(plan["container_args"], [])
+            self.assertEqual(plan["custom_image"]["credentials"]["password"], "<redacted>")
+            self.assertEqual(plan["scaling"], {"min_replica": 1, "max_replica": 8, "scale_to_zero_timeout": 30})
+            self.assertEqual(plan["env"]["HERB_DTYPE"], "auto")
+
+            # 4. --dry-run exits 0 cleanly without instantiating HfApi
+            buf = io.StringIO()
+            with patch("sys.stdout", buf):
+                rc = deploy_mod.main(
+                    [
+                        "--name",
+                        "herb-150m-rs",
+                        "--runtime",
+                        "playground",
+                        "--image-url",
+                        "ghcr.io/ericlewis/typesafe-playground:herb-sha-3a7dbfd",
+                        "--dry-run",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out_json = json.loads(buf.getvalue())
+            self.assertTrue(out_json["dry_run"])
+            self.assertEqual(out_json["scaling"]["max_replica"], 5)
+
     def test_export_quants_accepts_local_source_dir(self) -> None:
         export_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "export_quants.py"
         export_mod = _load_module("hf_endpoint_export_quants_test", export_path)
@@ -1359,6 +1449,28 @@ class TestSystemOneFastAPIServer(unittest.TestCase):
                         headers={"Content-Type": "application/json", "Content-Encoding": "zstd"},
                     )
                     self.assertEqual(r_z_bad.status_code, 400)
+
+                # 5. Cross-reference box (`state: "<shelf_liquids>"`, `instructions: "Where is <water_molecule>?"`)
+                #    preserves state scene (`png_a`) as target canvas AND accepts drop-in `jev-latest` alias.
+                m.calls.clear()
+                r_xref = client.post(
+                    "/v1/systemone",
+                    headers={"TypeSafe-Danger-Zone-Images": "true"},
+                    json={
+                        "model": "jev-latest",
+                        "state": "<shelf_liquids>",
+                        "assets": {
+                            "shelf_liquids": {"type": "image", "format": "png", "data_base64": b64_a},
+                            "water_molecule": {"type": "image", "format": "png", "data_base64": b64_b},
+                        },
+                        "questions": {
+                            "locate": {"type": "box", "instructions": "Where is <water_molecule>?"},
+                        },
+                    },
+                )
+                self.assertEqual(r_xref.status_code, 200, r_xref.text)
+                self.assertEqual(m.calls[-1][0], "box")
+                self.assertEqual(m.calls[-1][2]["images"], [png_a])
 
 
 if __name__ == "__main__":

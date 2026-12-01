@@ -187,6 +187,36 @@ impl VisionCrossAttnBridge {
         o_seq_emb: Option<&Tensor>, // [B, max_k, Lo, text_dim] F32
         o_seq_mask: Option<&[Vec<Vec<bool>>]>,
     ) -> Result<Tensor> {
+        self.forward_with_pooled(
+            vis_grids,
+            None,
+            q_only_vecs,
+            o_raws,
+            opt_mask,
+            q_types,
+            q_seq_h,
+            q_seq_mask,
+            o_seq_emb,
+            o_seq_mask,
+        )
+    }
+
+    /// Compute FP32 visual logit residuals `[B, max_k]`, reusing pre-pooled `vis_pooled`
+    /// grids from `MediaContext` when available (avoiding per-question CPU pooling + H2D copies).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_pooled(
+        &self,
+        vis_grids: &[Option<&[(Tensor, usize, usize)]>],
+        vis_pooled: Option<&[Option<&[Tensor]>]>,
+        q_only_vecs: &Tensor,       // [B, text_dim] F32
+        o_raws: &Tensor,            // [B, max_k, text_dim] F32
+        opt_mask: &Tensor,          // [B, max_k] F32 (1.0 valid, 0.0 padded)
+        q_types: &[usize],          // len B
+        q_seq_h: Option<&Tensor>,   // [B, Lq, text_dim] F32
+        q_seq_mask: Option<&[Vec<bool>]>,
+        o_seq_emb: Option<&Tensor>, // [B, max_k, Lo, text_dim] F32
+        o_seq_mask: Option<&[Vec<Vec<bool>>]>,
+    ) -> Result<Tensor> {
         let (bsz, max_k, _) = o_raws.dims3()?;
         let mut active_idxs: Vec<usize> = Vec::new();
         let mut packed_v: Vec<Tensor> = Vec::new();
@@ -197,10 +227,17 @@ impl VisionCrossAttnBridge {
             if imgs.is_empty() {
                 continue;
             }
+            let cached_pooled = vis_pooled
+                .and_then(|vp| vp.get(b_idx).copied().flatten())
+                .filter(|p| p.len() == imgs.len());
             let mut v_parts = Vec::with_capacity(imgs.len());
             let mut i_parts: Vec<u32> = Vec::new();
             for (img_m, (patches, hp, wp)) in imgs.iter().enumerate() {
-                let pooled = self.pool_single_image(patches, *hp, *wp)?;
+                let pooled = if let Some(cp) = cached_pooled {
+                    cp[img_m].clone()
+                } else {
+                    self.pool_single_image(patches, *hp, *wp)?
+                };
                 let n_p = pooled.dim(0)?;
                 let im_id = img_m.min(self.max_images - 1) as u32;
                 i_parts.resize(i_parts.len() + n_p, im_id);

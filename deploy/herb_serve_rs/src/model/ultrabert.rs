@@ -8,6 +8,16 @@ use crate::config::UltrabertConfig;
 use crate::model::nn_ops::key_pad_to_additive_mask;
 use crate::render::SequencePass;
 
+/// Packed `[total_qo_tokens, hidden_size]` FP32 taps across all items in a micro-batch.
+/// Allows `LayerScalarMix` and `AttentiveSpanPool` to run in O(n_taps) batched CUDA kernels
+/// instead of O(batch_size * (n_taps + num_options)) serial launches.
+pub struct PackedTappedSpans {
+    pub layer_taps: Vec<Tensor>,
+    /// Per-item `(packed_token_offset, qo_window_start, qo_window_len)`.
+    pub item_windows: Vec<(usize, usize, usize)>,
+    pub total_qo_tokens: usize,
+}
+
 const DENSE_WINDOW_SEQ_LIMIT: usize = 512;
 
 fn rms_norm(x: &Tensor, weight: &Tensor, eps: f32) -> candle_core::Result<Tensor> {
@@ -501,6 +511,31 @@ impl UltrabertBackbone {
         Ok(self.embed_tokens.forward(&t)?)
     }
 
+    /// Runs the backbone for a micro-batch of `SequencePass` items and returns a single
+    /// packed `[total_qo_tokens, hidden_size]` FP32 tensor per tapped layer (only `selected_indices.len()`
+    /// gather/cast kernels regardless of batch size `B`).
+    pub fn forward_tapped_spans_packed(
+        &self,
+        passes: &[SequencePass],
+        selected_indices: &[usize],
+        pad_id: u32,
+    ) -> Result<PackedTappedSpans> {
+        if passes.is_empty() {
+            return Ok(PackedTappedSpans {
+                layer_taps: Vec::new(),
+                item_windows: Vec::new(),
+                total_qo_tokens: 0,
+            });
+        }
+
+        #[cfg(feature = "flash-attn")]
+        if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
+            return self.forward_varlen_tapped_spans_packed(passes, selected_indices);
+        }
+
+        self.forward_batched_tapped_spans_packed(passes, selected_indices, pad_id)
+    }
+
     /// Runs the backbone for a micro-batch of `SequencePass` items (with optional media prefixes)
     /// and returns ONLY each item's `[w_start..w_end]` sliced FP32 hidden states across `selected_indices`.
     /// This is mathematically identical to mixing the full sequence because `LayerScalarMix`
@@ -511,16 +546,21 @@ impl UltrabertBackbone {
         selected_indices: &[usize],
         pad_id: u32,
     ) -> Result<Vec<(usize, Vec<Tensor>)>> {
-        if passes.is_empty() {
-            return Ok(Vec::new());
+        let packed = self.forward_tapped_spans_packed(passes, selected_indices, pad_id)?;
+        let mut per_item = Vec::with_capacity(passes.len());
+        for &(offset, w_start, w_len) in &packed.item_windows {
+            let mut taps = Vec::with_capacity(packed.layer_taps.len());
+            for layer_t in &packed.layer_taps {
+                let sliced = if w_len > 0 {
+                    layer_t.narrow(0, offset, w_len)?
+                } else {
+                    Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
+                };
+                taps.push(sliced);
+            }
+            per_item.push((w_start, taps));
         }
-
-        #[cfg(feature = "flash-attn")]
-        if self.device.is_cuda() && matches!(self.dtype, DType::BF16 | DType::F16) {
-            return self.forward_varlen_tapped_spans(passes, selected_indices);
-        }
-
-        self.forward_batched_tapped_spans(passes, selected_indices, pad_id)
+        Ok(per_item)
     }
 
     /// Runs the backbone and returns each sequence's unpadded final RMSNormed `last_hidden_state` (`[seq_len, H]` FP32).
@@ -660,15 +700,23 @@ impl UltrabertBackbone {
             cu_seqlens_vec.push(total_tokens as u32);
         }
 
-        let pos_ids = Tensor::from_vec(flat_pos, total_tokens, &self.device)?;
         let cu_seqlens = Tensor::from_vec(cu_seqlens_vec.clone(), b_sz + 1, &self.device)?;
         let mut hidden = Tensor::cat(&emb_parts, 0)?;
 
         let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
-        for (&key, cache) in &self.rope_caches {
-            let cos_t = cache.cos.index_select(&pos_ids, 0)?.contiguous()?;
-            let sin_t = cache.sin.index_select(&pos_ids, 0)?.contiguous()?;
-            rope_tok.insert(key, (cos_t, sin_t));
+        if b_sz == 1 {
+            for (&key, cache) in &self.rope_caches {
+                let cos_t = cache.cos.narrow(0, 0, total_tokens)?.contiguous()?;
+                let sin_t = cache.sin.narrow(0, 0, total_tokens)?.contiguous()?;
+                rope_tok.insert(key, (cos_t, sin_t));
+            }
+        } else {
+            let pos_ids = Tensor::from_vec(flat_pos, total_tokens, &self.device)?;
+            for (&key, cache) in &self.rope_caches {
+                let cos_t = cache.cos.index_select(&pos_ids, 0)?.contiguous()?;
+                let sin_t = cache.sin.index_select(&pos_ids, 0)?.contiguous()?;
+                rope_tok.insert(key, (cos_t, sin_t));
+            }
         }
 
         for layer in &self.layers {
@@ -686,12 +734,12 @@ impl UltrabertBackbone {
         Ok(out)
     }
 
-    fn forward_batched_tapped_spans(
+    fn forward_batched_tapped_spans_packed(
         &self,
         passes: &[SequencePass],
         selected_indices: &[usize],
         pad_id: u32,
-    ) -> Result<Vec<(usize, Vec<Tensor>)>> {
+    ) -> Result<PackedTappedSpans> {
         let b_sz = passes.len();
         let has_media = passes
             .iter()
@@ -770,31 +818,46 @@ impl UltrabertBackbone {
             captured.insert(last_idx, last_hidden);
         }
 
-        let mut per_item = Vec::with_capacity(b_sz);
+        let mut qo_indices: Vec<u32> = Vec::new();
+        let mut item_windows: Vec<(usize, usize, usize)> = Vec::with_capacity(b_sz);
         for (b, pass) in passes.iter().enumerate() {
             let (w_start, w_end) = pass.qo_window();
             let w_len = w_end.saturating_sub(w_start);
-            let mut taps = Vec::with_capacity(selected_indices.len());
-            for &idx in selected_indices {
-                let h_b = captured[&idx].i(b)?;
-                let sliced = if w_len > 0 {
-                    h_b.narrow(0, w_start, w_len)?.to_dtype(DType::F32)?
-                } else {
-                    Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
-                };
-                taps.push(sliced);
+            let packed_off = qo_indices.len();
+            let row_base = b * max_len + w_start;
+            for t in 0..w_len {
+                qo_indices.push((row_base + t) as u32);
             }
-            per_item.push((w_start, taps));
+            item_windows.push((packed_off, w_start, w_len));
         }
-        Ok(per_item)
+
+        let total_qo_tokens = qo_indices.len();
+        let mut layer_taps = Vec::with_capacity(selected_indices.len());
+        if total_qo_tokens == 0 {
+            for _ in selected_indices {
+                layer_taps.push(Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?);
+            }
+        } else {
+            let qo_idx_t = Tensor::from_vec(qo_indices, total_qo_tokens, &self.device)?;
+            for &idx in selected_indices {
+                let flat = captured[&idx].reshape((b_sz * max_len, self.hidden_size))?;
+                let gathered = flat.index_select(&qo_idx_t, 0)?.to_dtype(DType::F32)?;
+                layer_taps.push(gathered);
+            }
+        }
+        Ok(PackedTappedSpans {
+            layer_taps,
+            item_windows,
+            total_qo_tokens,
+        })
     }
 
     #[cfg(feature = "flash-attn")]
-    fn forward_varlen_tapped_spans(
+    fn forward_varlen_tapped_spans_packed(
         &self,
         passes: &[SequencePass],
         selected_indices: &[usize],
-    ) -> Result<Vec<(usize, Vec<Tensor>)>> {
+    ) -> Result<PackedTappedSpans> {
         let b_sz = passes.len();
         let has_media = passes
             .iter()
@@ -816,8 +879,10 @@ impl UltrabertBackbone {
                 }
                 max_seqlen = max_seqlen.max(len);
                 flat_ids.extend_from_slice(&p.input_ids[..len]);
-                for pos in 0..len {
-                    flat_pos.push(pos as u32);
+                if b_sz > 1 {
+                    for pos in 0..len {
+                        flat_pos.push(pos as u32);
+                    }
                 }
                 cu_seqlens_vec.push(flat_ids.len() as u32);
             }
@@ -845,8 +910,10 @@ impl UltrabertBackbone {
                 if p.unpadded_len > 0 {
                     emb_parts.push(self.embed_ids(&p.input_ids[..p.unpadded_len])?);
                 }
-                for pos in 0..len {
-                    flat_pos.push(pos as u32);
+                if b_sz > 1 {
+                    for pos in 0..len {
+                        flat_pos.push(pos as u32);
+                    }
                 }
                 total_tokens += len;
                 cu_seqlens_vec.push(total_tokens as u32);
@@ -854,15 +921,23 @@ impl UltrabertBackbone {
             Tensor::cat(&emb_parts, 0)?
         };
 
-        let total_tokens = flat_pos.len();
-        let pos_ids = Tensor::from_vec(flat_pos, total_tokens, &self.device)?;
+        let total_tokens = *cu_seqlens_vec.last().unwrap_or(&0) as usize;
         let cu_seqlens = Tensor::from_vec(cu_seqlens_vec.clone(), b_sz + 1, &self.device)?;
 
         let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
-        for (&key, cache) in &self.rope_caches {
-            let cos_t = cache.cos.index_select(&pos_ids, 0)?.contiguous()?;
-            let sin_t = cache.sin.index_select(&pos_ids, 0)?.contiguous()?;
-            rope_tok.insert(key, (cos_t, sin_t));
+        if b_sz == 1 {
+            for (&key, cache) in &self.rope_caches {
+                let cos_t = cache.cos.narrow(0, 0, total_tokens)?.contiguous()?;
+                let sin_t = cache.sin.narrow(0, 0, total_tokens)?.contiguous()?;
+                rope_tok.insert(key, (cos_t, sin_t));
+            }
+        } else {
+            let pos_ids = Tensor::from_vec(flat_pos, total_tokens, &self.device)?;
+            for (&key, cache) in &self.rope_caches {
+                let cos_t = cache.cos.index_select(&pos_ids, 0)?.contiguous()?;
+                let sin_t = cache.sin.index_select(&pos_ids, 0)?.contiguous()?;
+                rope_tok.insert(key, (cos_t, sin_t));
+            }
         }
 
         let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
@@ -882,25 +957,49 @@ impl UltrabertBackbone {
             captured.insert(last_idx, last_hidden);
         }
 
-        let mut per_item = Vec::with_capacity(b_sz);
+        let mut qo_indices: Vec<u32> = Vec::new();
+        let mut item_windows: Vec<(usize, usize, usize)> = Vec::with_capacity(b_sz);
         for (b, pass) in passes.iter().enumerate() {
             let seq_offset = cu_seqlens_vec[b] as usize;
             let (w_start, w_end) = pass.qo_window();
             let w_len = w_end.saturating_sub(w_start);
-            let mut taps = Vec::with_capacity(selected_indices.len());
-            for &idx in selected_indices {
-                let sliced = if w_len > 0 {
-                    captured[&idx]
-                        .narrow(0, seq_offset + w_start, w_len)?
-                        .to_dtype(DType::F32)?
-                } else {
-                    Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?
-                };
-                taps.push(sliced);
+            let packed_off = qo_indices.len();
+            let base = seq_offset + w_start;
+            for t in 0..w_len {
+                qo_indices.push((base + t) as u32);
             }
-            per_item.push((w_start, taps));
+            item_windows.push((packed_off, w_start, w_len));
         }
-        Ok(per_item)
+
+        let total_qo_tokens = qo_indices.len();
+        let mut layer_taps = Vec::with_capacity(selected_indices.len());
+        if total_qo_tokens == 0 {
+            for _ in selected_indices {
+                layer_taps.push(Tensor::zeros((0, self.hidden_size), DType::F32, &self.device)?);
+            }
+        } else if b_sz == 1 {
+            let (_, w_start, w_len) = item_windows[0];
+            for &idx in selected_indices {
+                let sliced = captured[&idx]
+                    .narrow(0, w_start, w_len)?
+                    .contiguous()?
+                    .to_dtype(DType::F32)?;
+                layer_taps.push(sliced);
+            }
+        } else {
+            let qo_idx_t = Tensor::from_vec(qo_indices, total_qo_tokens, &self.device)?;
+            for &idx in selected_indices {
+                let gathered = captured[&idx]
+                    .index_select(&qo_idx_t, 0)?
+                    .to_dtype(DType::F32)?;
+                layer_taps.push(gathered);
+            }
+        }
+        Ok(PackedTappedSpans {
+            layer_taps,
+            item_windows,
+            total_qo_tokens,
+        })
     }
 }
 

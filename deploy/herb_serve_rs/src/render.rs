@@ -217,6 +217,9 @@ pub struct MediaContext {
     pub prefix: Option<Tensor>,
     pub prefix_len: usize,
     pub vis_grids: Option<Vec<(Tensor, usize, usize)>>,
+    /// Pre-pooled `[80, vis_dim]` (or `[16, vis_dim]`) FP32 visual pyramid grids cached once per image
+    /// so multi-question & multi-order passes never re-run CPU pooling matrix build + H2D transfer.
+    pub vis_pooled: Option<Vec<Tensor>>,
     pub aud_seq: Option<Tensor>,
     pub use_vision: bool,
     pub use_audio: bool,
