@@ -1535,11 +1535,100 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Optional directory to write Herb's own <signal>/<split>.pred.jsonl predictions.",
     )
     parser.add_argument(
+        "--task-lora",
+        type=Path,
+        default=None,
+        help="Optional ContextVar-gated Task-LoRA safetensors adapter (e.g. adapters/router_lora.safetensors).",
+    )
+    parser.add_argument(
+        "--task-lora-name",
+        default="router",
+        help="Adapter key name to activate under task_lora_context (default: router).",
+    )
+    parser.add_argument(
+        "--task-lora-alpha",
+        type=float,
+        default=None,
+        help="LoRA alpha scaling (default: equals inferred rank from lora_A tensor shape).",
+    )
+    parser.add_argument(
         "--audit-licenses",
         action="store_true",
         help="Inspect sources.json on HF, print permissive train.jsonl summary, and exit (no GPU needed).",
     )
     return parser.parse_args(argv)
+
+
+def attach_and_load_task_lora(
+    model: Any,
+    adapter_path: Path | str,
+    *,
+    adapter_name: str = "router",
+    alpha: float | None = None,
+) -> dict[str, Any]:
+    """Attach & load a flat Candle-ready Task-LoRA safetensors adapter with 0.000000 base-parity verification."""
+    from testforge.modeling.span_head import (
+        load_flat_safetensors,
+        load_span_adapter_state_dict,
+        task_lora_context,
+        wrap_linears_with_task_lora,
+    )
+
+    ap = Path(adapter_path).expanduser()
+    sd = load_flat_safetensors(ap)
+    lora_a_keys = [k for k in sd.keys() if k.endswith(".lora_A")]
+    if not lora_a_keys:
+        raise ValueError(f"No '*.lora_A' tensors found in {ap}")
+
+    inferred_rank = int(sd[lora_a_keys[0]].shape[0])
+    resolved_alpha = float(inferred_rank if alpha is None else alpha)
+
+    # Infer exact module prefixes & leaf suffixes from safetensors keys
+    target_paths = {k[: -len(".lora_A")] for k in lora_a_keys}
+    leaf_suffixes = sorted({p.rsplit(".", 1)[-1] for p in target_paths})
+    backbone_prefixed = all(p.startswith("backbone.") for p in target_paths)
+
+    parity_probe = [
+        {
+            "state": "Invoice #418 ($240.00) was paid on 2026-11-26 via ACH.",
+            "question": "Is the invoice unpaid?",
+            "options": {"true": "Yes", "false": "No"},
+            "kind": "noul",
+        }
+    ]
+    pre_out = model.decide_batch(parity_probe, calibrate=True) if hasattr(model, "decide_batch") else None
+
+    target_root = getattr(model, "backbone", model) if backbone_prefixed else model
+    wrapped = wrap_linears_with_task_lora(
+        target_root,
+        target_suffixes=tuple(leaf_suffixes),
+        adapter_names=[adapter_name],
+        rank=inferred_rank,
+        alpha=resolved_alpha,
+    )
+    loaded = load_span_adapter_state_dict(model, adapter_name, sd, head=None)
+
+    max_diff = 0.0
+    if pre_out is not None:
+        with task_lora_context(None):
+            post_out = model.decide_batch(parity_probe, calibrate=True)
+        for a, b in zip(pre_out, post_out):
+            pa = a.get("probabilities", {})
+            pb = b.get("probabilities", {})
+            for k in pa:
+                max_diff = max(max_diff, abs(float(pa[k]) - float(pb[k])))
+        if max_diff != 0.0:
+            raise RuntimeError(f"Task-LoRA off-parity violation: max_abs_prob_diff={max_diff:.8f}")
+
+    return {
+        "adapter_path": str(ap),
+        "adapter_name": adapter_name,
+        "rank": inferred_rank,
+        "alpha": resolved_alpha,
+        "wrapped_linears": len(wrapped),
+        "loaded_tensors": len(loaded),
+        "zero_regression_max_abs_prob_diff": max_diff,
+    }
 
 
 def _parse_competitor_dirs(items: Sequence[str]) -> dict[str, Path]:
@@ -1615,6 +1704,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     t0 = time.perf_counter()
     model = load_herb_model(args.model, revision=args.revision, device=args.device)
+    task_lora_info: dict[str, Any] | None = None
+    if args.task_lora is not None:
+        task_lora_info = attach_and_load_task_lora(
+            model,
+            args.task_lora,
+            adapter_name=args.task_lora_name,
+            alpha=args.task_lora_alpha,
+        )
     leaderboard_rows: list[dict[str, Any]] = []
 
     try:
@@ -1631,15 +1728,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not gold_rows:
                 continue
 
-            herb_preds = predict_signal_rows(
-                model,
-                signal,
-                gold_rows,
-                prompt_style=args.prompt_style,
-                orders=args.orders,
-                batch_size=args.batch_size,
-                calibrate=True,
-            )
+            if task_lora_info is not None:
+                from testforge.modeling.span_head import task_lora_context
+
+                with task_lora_context(args.task_lora_name):
+                    herb_preds = predict_signal_rows(
+                        model,
+                        signal,
+                        gold_rows,
+                        prompt_style=args.prompt_style,
+                        orders=args.orders,
+                        batch_size=args.batch_size,
+                        calibrate=True,
+                    )
+            else:
+                herb_preds = predict_signal_rows(
+                    model,
+                    signal,
+                    gold_rows,
+                    prompt_style=args.prompt_style,
+                    orders=args.orders,
+                    batch_size=args.batch_size,
+                    calibrate=True,
+                )
             if args.save_preds_dir is not None:
                 write_prediction_jsonl(args.save_preds_dir / signal / f"{split_stem}.pred.jsonl", herb_preds)
 
@@ -1723,11 +1834,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         unload_herb_model(model)
 
     elapsed_s = round(time.perf_counter() - t0, 2)
-    md_text = render_markdown_leaderboard(leaderboard_rows, model_label="Herb-150M")
+    label = f"Herb-150M + {args.task_lora_name}_lora" if task_lora_info is not None else "Herb-150M"
+    md_text = render_markdown_leaderboard(leaderboard_rows, model_label=label)
 
     report = {
         "model": args.model,
         "revision": args.revision,
+        "task_lora": task_lora_info,
         "suite_repo": args.suite_repo,
         "splits": list(split_filters),
         "signals": signals,

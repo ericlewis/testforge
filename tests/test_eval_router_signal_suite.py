@@ -609,3 +609,73 @@ def test_parse_args_defaults() -> None:
     assert ns.seed == 20261201
     assert ns.batch_size == 64
     assert ns.device == "cuda"
+    assert ns.task_lora is None
+    assert ns.task_lora_name == "router"
+
+
+def test_attach_and_load_task_lora_roundtrip_and_zero_regression(tmp_path: Path) -> None:
+    import torch
+    import torch.nn as nn
+    from testforge.modeling.span_head import (
+        export_span_adapter_state_dict,
+        task_lora_context,
+        wrap_linears_with_task_lora,
+    )
+
+    class _TinyBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = nn.Linear(8, 8, bias=False)
+            self.o_proj = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.o_proj(self.q_proj(x))
+
+    class _TinyHerb(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backbone = _TinyBackbone()
+
+        def decide_batch(self, reqs: list[dict[str, object]], calibrate: bool = True) -> list[dict[str, object]]:
+            x = torch.ones(1, 8)
+            val = float(torch.sigmoid(self.backbone(x).mean()).item())
+            return [{"probabilities": {"true": val, "false": 1.0 - val}} for _ in reqs]
+
+    torch.manual_seed(42)
+    src = _TinyHerb()
+    wrap_linears_with_task_lora(
+        src.backbone,
+        target_suffixes=("q_proj", "o_proj"),
+        adapter_names=["router"],
+        rank=4,
+        alpha=8.0,
+    )
+    with torch.no_grad():
+        for m in src.backbone.modules():
+            if hasattr(m, "lora_B") and "router" in m.lora_B:
+                m.lora_B["router"].fill_(0.25)
+
+    adapter_file = tmp_path / "adapters" / "router_lora.safetensors"
+    export_span_adapter_state_dict(src, "router", head=None, dtype=torch.float32, path=adapter_file)
+
+    dst = _TinyHerb()
+    dst.load_state_dict({k: v for k, v in src.state_dict().items() if "lora_" not in k}, strict=False)
+
+    x_probe = torch.ones(1, 8)
+    base_y = dst.backbone(x_probe).detach().clone()
+
+    info = harness.attach_and_load_task_lora(dst, adapter_file, adapter_name="router", alpha=8.0)
+    assert info["rank"] == 4
+    assert info["alpha"] == 8.0
+    assert info["wrapped_linears"] == 2
+    assert info["loaded_tensors"] == 4
+    assert info["zero_regression_max_abs_prob_diff"] == 0.0
+
+    with task_lora_context(None):
+        off_y = dst.backbone(x_probe)
+    assert torch.equal(base_y, off_y)
+
+    with task_lora_context("router"):
+        on_y = dst.backbone(x_probe)
+    assert not torch.allclose(base_y, on_y)
+
