@@ -255,6 +255,10 @@ struct Args {
     /// Optional path to `router_lora.safetensors` adapter (defaults to `<model_dir>/adapters/router_lora.safetensors` if present)
     #[arg(long, env = "HERB_ROUTER_ADAPTER_PATH")]
     router_adapter_path: Option<std::path::PathBuf>,
+
+    /// Optional path to `box_lora.safetensors` adapter (defaults to `<model_dir>/adapters/box_lora.safetensors` if present)
+    #[arg(long, env = "HERB_BOX_ADAPTER_PATH")]
+    box_adapter_path: Option<std::path::PathBuf>,
 }
 
 fn select_device(spec: &str) -> Result<(Device, String)> {
@@ -374,7 +378,7 @@ async fn main() -> Result<()> {
         "Loading Herb decision model..."
     );
     let t0 = std::time::Instant::now();
-    let engine = Arc::new(HerbEngine::load_with_adapters(
+    let engine = Arc::new(HerbEngine::load_with_all_adapters(
         &args.model_dir,
         device,
         dtype,
@@ -386,6 +390,7 @@ async fn main() -> Result<()> {
         args.allow_any_model,
         args.span_adapters_dir.as_deref(),
         args.router_adapter_path.as_deref(),
+        args.box_adapter_path.as_deref(),
     )?);
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
@@ -393,6 +398,7 @@ async fn main() -> Result<()> {
         layers = engine.backbone.num_layers,
         span_modes = ?engine.span_registry.modes(),
         router = engine.capabilities.router,
+        box_lora = engine.box_lora_loaded,
         "Model loaded"
     );
 
