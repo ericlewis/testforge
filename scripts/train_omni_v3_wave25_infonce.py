@@ -238,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     from run_omni_v3_spark_gpu import (
         _load_media_preprocessors,
+        build_decision_tokens_and_spans,
         encode_audio_to_span,
         encode_image_to_span,
         eval_sealed_multi_image_box,
@@ -246,6 +247,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         forward_multi_image_box_inline,
         generate_multi_image_box_sample,
         load_esc50_splits,
+        score_decision_from_backbone_out,
     )
 
     _, init_infonce_logit_scale, forward_backbone_visual_embeddings, compute_symmetric_infonce_loss = _load_infonce_module()
@@ -634,19 +636,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema["infonce_anchor"] = 0.9 * ema.get("infonce_anchor", m_in["loss"]) + 0.1 * m_in["loss"]
 
         # Text-decision KL/MSE preservation anchor (#444: prevents ModalityLoRA & top-K from overwriting [Q]/[O] reading!)
+        # For use_lora=True, invoke forward_backbone(..., has_media=True) so ModalityLoRA IS active on text decisions!
         if lwf_refs:
-            from testforge.modeling.herb_omni_v3 import modality_lora_context
             st_d, q_s, opts_d, ref_l = lwf_refs[step % len(lwf_refs)]
             w_td = float(args.text_decision_kl_weight if use_lora else args.text_lwf_weight)
             if w_td > 0.0:
-                with modality_lora_context(use_lora), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    cur_l = forward_decision_inline(
-                        model, m114, tokenizer, st_d, q_s, opts_d,
-                        kind="noul" if len(opts_d) == 2 and "true" in opts_d else "choice",
-                        media_spans=[], device=device,
+                kind_d = "noul" if len(opts_d) == 2 and "true" in opts_d else "choice"
+                ids_d, q_sp, o_sps, _k_d, h_type = build_decision_tokens_and_spans(
+                    m114, tokenizer, st_d, q_s, opts_d, kind=kind_d
+                )
+                ids_dt = torch.tensor(ids_d, dtype=torch.long, device=device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    emb_d = model.embed_tokens(ids_dt).unsqueeze(0)
+                    bb_d = model.forward_backbone(
+                        inputs_embeds=emb_d,
+                        has_media=use_lora,
+                        output_hidden_states=True,
+                    )
+                    cur_l = score_decision_from_backbone_out(
+                        model.decision_head, bb_d, q_sp, o_sps, h_type
                     ).float()
                     lwf_l = F.mse_loss(cur_l, ref_l)
-                (w_td * lwf_l).backward()
+                if lwf_l.requires_grad:
+                    (w_td * lwf_l).backward()
                 ema["text_lwf"] = 0.9 * ema.get("text_lwf", float(lwf_l.item())) + 0.1 * float(lwf_l.item())
 
         torch.nn.utils.clip_grad_norm_(trainable2, 1.0)
@@ -665,12 +677,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if use_lora and max_diff > 1e-5:
         raise RuntimeError(f"Text zero-diff invariant violated on gated_lora arm: {zero_diff}")
 
-    box_eval = None
-    if args.sealed_box_manifest is not None and args.sealed_box_manifest.is_file():
-        box_eval = eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
-        print(f"[wave25-eval] sealed_box={box_eval}", flush=True)
-
-    # Save compact safetensors delta (LoRA arms: vision/audio/box/lora; topk arms: also unfrozen backbone layers!)
+    # Save compact safetensors delta BEFORE optional sealed-box eval so an eval path issue never discards weights!
     keep_prefixes = ["vision_projector.", "audio_projector.", "box_head.", "img_start_embed", "img_end_embed", "aud_start_embed", "aud_end_embed"]
     if not use_lora:
         layers = getattr(model.backbone, "layers", None)
@@ -685,6 +692,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     ckpt_path = args.out_dir / "omni_v3_trainable.safetensors"
     save_file(delta_sd, str(ckpt_path))
+
+    box_eval = None
+    if args.sealed_box_manifest is not None and args.sealed_box_manifest.is_file():
+        try:
+            box_eval = eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
+            print(f"[wave25-eval] sealed_box={box_eval}", flush=True)
+        except Exception as exc:
+            box_eval = {"error": str(exc)}
+            print(f"[wave25-eval] WARNING sealed_box failed: {exc}", flush=True)
     report = {
         "arm": args.arm,
         "wave": "omni_v3_wave25_infonce",
