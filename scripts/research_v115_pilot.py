@@ -265,7 +265,7 @@ def _run_sealed_160_confirmation(
 ) -> dict[str, Any]:
     """Runs the exact 160-family sealed confirmation + permanent sentinel regression suite."""
     t0 = time.perf_counter()
-    wf_root = repo_root / "box_data" / "workflows"
+    wf_root = repo_root / "workflows"
     rt_wf = load_workflow_dir(wf_root / "repair_triage")
     inv_wf = load_workflow_dir(wf_root / "invoice_matching")
     workflows = {rt_wf.workflow_id: rt_wf, inv_wf.workflow_id: inv_wf}
