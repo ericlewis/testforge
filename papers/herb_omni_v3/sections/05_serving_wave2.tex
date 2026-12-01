@@ -102,3 +102,26 @@ Executing the Wave~3 8-GPU campaign on Cluster~I (\texttt{63504556}, $8\times$ R
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Cluster K Wave 3.5 (8-GPU): 72.7\% Real-World Demo and Two-Phase \texttt{box\_lora}}
+
+Wave~3.5 on Cluster~K (\texttt{omni\_v3\_wave35\_8gpu\_campaign}) combined conservative Stage-2 InfoNCE/token budgets with two-phase Stage-3 \texttt{box\_lora} ($14.8$\,MB, $336$ BF16 tensors) across the eight-GPU sweep (Table~\ref{tab:wave35_cluster_k}).
+The OOD/demo champion \texttt{w35\_lora64\_t64\_i2000\_s1400\_nce40} achieved $0.000000$ text drift, positive real-minus-blank lift on all $5/5$ OOD benchmarks ($+6.32$\,pp mean lift, $53.2\%$ mean real accuracy: \texttt{sanity\_noul} $71.9\%$ ($+21.9$\,pp), ChartQA-Hard $54.0\%$ ($+2.0$\,pp), MME $53.5\%$ ($+4.3$\,pp), GQA-Verify $54.2\%$ ($+2.0$\,pp), MMStar $32.2\%$ ($+1.4$\,pp)), and $72.7\%$ ($8/11$) vs.\ $54.5\%$ blank ($+18.2$\,pp lift) on the real-world demo suite---including $100.0\%$ on \texttt{defect} ($+50.0$\,pp), $66.7\%$ on \texttt{count} ($+33.3$\,pp), and the first-ever \texttt{ocr\_stop\_sign\_noul} pass (\texttt{true} $0.71$ vs.\ blank \texttt{false}; archived in \texttt{vision\_before\_after\_wave35\_20261201.\{md,json\}}).
+On Stage-3 grounding, \texttt{w35\_lora64\_t80\_i2000\_s1400\_nce35} reached $0.4222$ mIoU (Phase-1 peak $0.4687$, $49.17\%$ Acc@50, $72.50\%$ point accuracy, $10.0\%$ \texttt{absent\_fp\_rate}) with $0.0/0.0$ text and VQA drift, while \texttt{w35\_lora64\_t64\_i1400\_s1400\_nce35} reached $0.4191$ mIoU (Phase-1 peak $0.4585$, $47.50\%$ Acc@50, $72.50\%$ point accuracy) with $3.33\%$ ($1/30$) \texttt{absent\_fp\_rate}.
+Notably, \texttt{--reinit-box-head=True} wiped \texttt{omni\_v21}'s pretrained box head rather than warm-starting as in the $0.5126$ mIoU Spark pilot, leaving warm-start Stage-3 recovery as the immediate follow-up.
+
+\begin{table}[h]
+\centering
+\caption{Cluster~K Wave~3.5 (8-GPU) Stage-2 OOD/demo and Stage-3 two-phase \texttt{box\_lora} receipts ($0.0/0.0$ text/VQA drift).}
+\label{tab:wave35_cluster_k}
+\scriptsize
+\begin{tabular}{lccccccc}
+\toprule
+Arm & Demo Real / Blank & Mean OOD ($\Delta$) & MME ($\Delta$) & ChartQA-H ($\Delta$) & mIoU (P1 Peak) & Acc@50 / Pt & Absent FP \\
+\midrule
+\textbf{\texttt{w35\_lora64\_t64\_i2000\_s1400\_nce40}} & $\mathbf{72.7\%} / 54.5\%$ & $\mathbf{53.2\%}$ ($\mathbf{+6.32}$) & $53.5\%$ ($+4.3$) & $\mathbf{54.0\%}$ ($+2.0$) & --- & --- & --- \\
+\texttt{w35\_lora64\_t80\_i2000\_s1400\_nce35} & $54.5\% / 36.4\%$ & $+4.55$\,pp & $\mathbf{54.8\%}$ ($+2.7$) & $48.2\%$ ($\mathbf{+18.5}$) & $\mathbf{0.4222}$ ($\mathbf{0.4687}$) & $\mathbf{49.17\%} / 72.50\%$ & $10.0\%$ \\
+\texttt{w35\_lora64\_t64\_i1400\_s1400\_nce35} & --- & --- & --- & --- & $0.4191$ ($0.4585$) & $47.50\% / 72.50\%$ & $\mathbf{3.33\%}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
