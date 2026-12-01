@@ -33,13 +33,17 @@ class TestWorkbenchPage(unittest.TestCase):
         self.assertIn("res.ok", script)
 
     def test_five_views_and_dynamic_telemetry_parity(self) -> None:
-        for view_id in ("view-fleet", "view-hq", "view-lab", "view-cases", "view-releases"):
+        for view_id in ("view-fleet", "view-swarm", "view-hq", "view-lab", "view-cases", "view-releases"):
             self.assertIn(f'id="{view_id}"', _WORKBENCH_HTML)
         for endpoint in (
             "/api/state",
             "/api/company",
             "/api/leaderboard",
             "/api/live",
+            "/api/swarm/state",
+            "/api/swarm/inbox",
+            "/api/swarm/inbox/ack",
+            "/api/swarm/test-alert",
             "/api/lineage/",
             "/api/auto-workflow",
             "/api/compare",
@@ -55,6 +59,7 @@ class TestWorkbenchPage(unittest.TestCase):
         ):
             self.assertIn(endpoint, _WORKBENCH_HTML)
         self.assertIn("https://herb.ericlewis.ai/", _WORKBENCH_HTML)
+        self.assertIn("https://herb.ericlewis.ai/language/omni-studio", _WORKBENCH_HTML)
         self.assertIn("https://drive.ericlewis.ai/", _WORKBENCH_HTML)
         self.assertNotIn("Herb-150M v1.1.1", _WORKBENCH_HTML)
         self.assertNotIn("4× RTX PRO 6000", _WORKBENCH_HTML)

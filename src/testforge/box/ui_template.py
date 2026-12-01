@@ -1,85 +1,105 @@
-"""5-View Herb / TestForge Decision Lab & Live Fleet Chronograph Instrument."""
+"""6-View Herb Workbench: Live Fleet Chronograph, Company HQ, Lab, Cases, Releases & Swarm HQ War Room."""
 
 WORKBENCH_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Herb / TestForge — TypeSafe-in-a-Box Decision Lab</title>
+<meta name="theme-color" content="#0b0f0d" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40' fill='none'%3E%3Crect width='40' height='40' rx='10' fill='%231a5c48'/%3E%3Cpath d='M12 10v20M12 20.5c0-3.6 2.6-6 6-6s5.8 2.4 5.8 6V30' stroke='%23fcfbf7' stroke-width='3.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='30' cy='29' r='2.8' fill='%23cbeb86'/%3E%3C/svg%3E" />
+<title>Herb / TestForge — TypeSafe-in-a-Box Decision Lab · Swarm HQ</title>
 <style>
   :root {
-    --bg: #000000;
-    --surface: rgba(28, 28, 30, 0.78);
-    --surface-solid: #161618;
-    --well: #101012;
-    --border: rgba(255, 255, 255, 0.09);
-    --fg: #ffffff;
-    --muted: rgba(235, 235, 245, 0.66);
-    --dim: rgba(235, 235, 245, 0.40);
-    --cyan: #0A84FF;
-    --sky: #5AC8FA;
-    --violet: #BF5AF2;
-    --ok: #30D158;
-    --warn: #FF9F0A;
-    --bad: #FF453A;
+    --bg: #0b0f0d;
+    --surface: rgba(18, 25, 22, 0.84);
+    --surface-solid: #121916;
+    --well: #0e1411;
+    --border: rgba(214, 234, 222, 0.11);
+    --border-strong: rgba(214, 234, 222, 0.22);
+    --fg: #eef4f0;
+    --muted: rgba(214, 230, 220, 0.68);
+    --dim: rgba(196, 218, 204, 0.44);
+    --emerald: #3cd08c;
+    --forest: #1a5c48;
+    --lime: #cbeb86;
+    --coral: #f26a41;
+    --cyan: #3cd08c;
+    --sky: #5ac8fa;
+    --violet: #bf5af2;
+    --ok: #3cd08c;
+    --warn: #ffb020;
+    --bad: #ff5c52;
     --rounded: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", sans-serif;
-    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0;
     width: 100%; min-height: 100%;
     background:
-      radial-gradient(620px 620px at 50% 35%, rgba(255, 255, 255, 0.032), transparent 70%),
+      radial-gradient(760px 460px at 50% 18%, rgba(60, 208, 140, 0.06), transparent 72%),
+      radial-gradient(520px 380px at 88% 4%, rgba(242, 106, 65, 0.045), transparent 68%),
       var(--bg);
     color: var(--fg);
     font-family: var(--sans);
     -webkit-font-smoothing: antialiased;
   }
   .mono { font-family: var(--rounded); font-variant-numeric: tabular-nums; }
-  .code { font-family: var(--mono); }
+  .code { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
   /* ---- Top Navigation Bar ---- */
   .topbar {
     position: sticky; top: 0; z-index: 30;
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     padding: 10px 20px;
-    background: rgba(12, 12, 14, 0.86);
+    background: rgba(11, 15, 13, 0.88);
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
     border-bottom: 1px solid var(--border);
   }
   .topbar-left, .topbar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .logo {
-    width: 24px; height: 24px; border-radius: 6px;
-    background: linear-gradient(145deg, #0A84FF, #5E5CE6);
-    box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.35);
+    width: 28px; height: 28px; border-radius: 8px;
+    background: radial-gradient(circle at 25% 20%, #28765d, #1a5c48);
+    border: 1px solid rgba(203, 235, 134, 0.3);
+    box-shadow: 0 2px 10px rgba(26, 92, 72, 0.35);
     display: grid; place-items: center;
-    font-weight: 700; font-size: 12px; color: #ffffff;
-    font-family: var(--rounded);
+    font-weight: 700; font-size: 15px; color: #fcfbf7;
+    font-family: Georgia, serif; letter-spacing: -0.04em;
   }
-  .brand { font-weight: 600; letter-spacing: -0.02em; color: rgba(255, 255, 255, 0.92); font-size: 14px; }
+  .logo span { color: var(--lime); }
+  .brand { font-weight: 600; letter-spacing: -0.02em; color: var(--fg); font-size: 14px; }
 
   .tabs {
-    display: inline-flex; align-items: center; gap: 4px;
+    display: inline-flex; align-items: center; gap: 3px; flex-wrap: wrap;
     padding: 3px; border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(255, 255, 255, 0.04);
     border: 1px solid var(--border);
   }
   .tab-btn {
-    border: 0; background: transparent; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid transparent; background: transparent; color: var(--muted);
     font: 500 12px var(--sans); padding: 5px 11px; border-radius: 999px;
-    cursor: pointer; transition: background 0.15s, color 0.15s;
+    cursor: pointer; transition: background 0.15s, color 0.15s, border-color 0.15s;
   }
-  .tab-btn:hover { color: #ffffff; }
-  .tab-btn.active { background: rgba(10, 132, 255, 0.24); color: #ffffff; border: 1px solid rgba(90, 200, 250, 0.35); }
+  .tab-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.05); }
+  .tab-btn.active {
+    background: rgba(26, 92, 72, 0.42);
+    color: var(--fg);
+    border-color: rgba(60, 208, 140, 0.42);
+  }
+  .tab-pill {
+    padding: 1px 6px; border-radius: 999px; font: 600 10px/1.3 var(--mono);
+    background: rgba(203, 235, 134, 0.16); color: var(--lime);
+  }
 
   .ext-link {
     font-size: 11.5px; color: var(--muted); text-decoration: none;
-    padding: 4px 9px; border-radius: 999px; border: 1px solid var(--border);
+    padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border);
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
   }
-  .ext-link:hover { color: #ffffff; border-color: rgba(255,255,255,0.28); }
+  .ext-link:hover { color: var(--fg); border-color: rgba(60, 208, 140, 0.42); background: rgba(60, 208, 140, 0.08); }
 
   .status-pill {
     display: inline-flex; align-items: center; gap: 7px;
@@ -153,71 +173,157 @@ WORKBENCH_HTML = r"""<!doctype html>
   .update-blurb strong { color: #ffffff; font-weight: 600; }
   .blurb-alert { color: #FF453A; font-weight: 600; }
 
-  /* ---- Interactive Views 1–4 Grid & Panels ---- */
-  .panel-wrap { max-width: 1240px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
+  /* ---- Interactive Views 1–6 Grid & Panels ---- */
+  .panel-wrap { max-width: 1320px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
   .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-  @media (max-width: 900px) { .grid-2, .grid-4 { grid-template-columns: 1fr; } }
+  @media (max-width: 1020px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 860px) { .grid-2, .grid-4 { grid-template-columns: 1fr; } }
 
   .card {
     background: var(--surface-solid); border: 1px solid var(--border);
     border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    box-shadow: 0 4px 24px rgba(0, 0, 0, 0.22);
+    transition: border-color 0.16s ease;
   }
-  .card h2 { margin: 0; font-size: 14px; font-weight: 600; color: #ffffff; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .card p.sub { margin: 0; font-size: 12px; color: var(--muted); }
-  .kpi-val { font-size: 24px; font-weight: 600; font-family: var(--rounded); color: #ffffff; }
-  .kpi-lbl { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  .card:hover { border-color: var(--border-strong); }
+  .card h2 { margin: 0; font-size: 14px; font-weight: 600; color: var(--fg); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card p.sub { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .kpi-val { font-size: 23px; font-weight: 600; font-family: var(--rounded); color: var(--fg); font-variant-numeric: tabular-nums; }
+  .kpi-lbl { font-size: 10.5px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; }
 
   .row-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .btn {
-    border: 1px solid var(--border); background: rgba(255, 255, 255, 0.06);
-    color: #ffffff; font: 500 12px var(--sans); padding: 6px 12px; border-radius: 8px;
-    cursor: pointer;
+    border: 1px solid var(--border); background: rgba(255, 255, 255, 0.05);
+    color: var(--fg); font: 500 12px var(--sans); padding: 6px 12px; border-radius: 8px;
+    cursor: pointer; transition: background 0.15s, border-color 0.15s, transform 0.12s;
   }
-  .btn:hover { background: rgba(255, 255, 255, 0.12); }
-  .btn.primary { background: var(--cyan); border-color: var(--cyan); color: #ffffff; }
-  .btn.warn { border-color: rgba(255, 159, 10, 0.5); color: #ffd180; }
-  .btn.danger { border-color: rgba(255, 69, 58, 0.5); color: #ff9c96; }
+  .btn:hover { background: rgba(255, 255, 255, 0.10); border-color: var(--border-strong); }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary { background: var(--forest); border-color: rgba(60, 208, 140, 0.45); color: #fcfbf7; font-weight: 600; }
+  .btn.primary:hover { background: #21735a; }
+  .btn.coral { background: var(--coral); border-color: var(--coral); color: #fcfbf7; font-weight: 600; }
+  .btn.coral:hover { filter: brightness(1.08); }
+  .btn.warn { border-color: rgba(255, 176, 32, 0.5); color: #ffd180; }
+  .btn.danger { border-color: rgba(255, 92, 82, 0.5); color: #ff9c96; }
+  .btn.sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+  .btn.is-active { background: rgba(60, 208, 140, 0.18); border-color: rgba(60, 208, 140, 0.45); color: var(--emerald); }
 
   label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
   input[type="text"], select, textarea {
-    width: 100%; background: var(--well); color: #ffffff;
+    width: 100%; background: var(--well); color: var(--fg);
     border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px;
-    font: 12px var(--mono);
+    font: 12px var(--mono); transition: border-color 0.15s;
   }
+  input[type="text"]:focus, select:focus, textarea:focus { outline: none; border-color: rgba(60, 208, 140, 0.55); }
   textarea { min-height: 96px; resize: vertical; }
 
   table.tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
-  table.tbl th, table.tbl td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.tbl th, table.tbl td { text-align: left; padding: 8px 9px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.tbl tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
   table.tbl th { color: var(--dim); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; }
   .badge {
-    display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
-    background: rgba(255,255,255,0.08); color: var(--muted);
+    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+    background: rgba(255, 255, 255, 0.08); color: var(--muted);
   }
-  .badge.ok { background: rgba(48, 209, 88, 0.16); color: #7ef09b; }
-  .badge.warn { background: rgba(255, 159, 10, 0.18); color: #ffd180; }
-  .badge.bad { background: rgba(255, 69, 58, 0.18); color: #ff9c96; }
+  .badge.ok { background: rgba(60, 208, 140, 0.16); color: #7ef0b5; }
+  .badge.warn { background: rgba(255, 176, 32, 0.18); color: #ffd180; }
+  .badge.bad { background: rgba(255, 92, 82, 0.18); color: #ff9c96; }
+  .badge.sky { background: rgba(90, 200, 250, 0.16); color: #8ad8fc; }
+  .badge.lime { background: rgba(203, 235, 134, 0.16); color: var(--lime); }
   pre.out {
-    margin: 0; padding: 10px; border-radius: 10px; background: var(--well);
-    border: 1px solid var(--border); font: 11px/1.5 var(--mono);
-    color: rgba(235, 235, 245, 0.86); max-height: 320px; overflow: auto; white-space: pre-wrap;
+    margin: 0; padding: 11px 12px; border-radius: 10px; background: var(--well);
+    border: 1px solid var(--border); font: 11px/1.55 var(--mono);
+    color: rgba(226, 238, 231, 0.88); max-height: 320px; overflow: auto; white-space: pre-wrap;
+  }
+
+  /* ---- View 6: Live Swarm HQ War Room ---- */
+  .swarm-roster-strip {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 10px;
+  }
+  .vp-card {
+    background: var(--surface-solid); border: 1px solid var(--border); border-radius: 12px;
+    padding: 11px 12px; display: flex; flex-direction: column; gap: 6px;
+    cursor: pointer; transition: border-color 0.15s, transform 0.15s, background 0.15s;
+    text-align: left; color: inherit; font: inherit;
+  }
+  .vp-card:hover { border-color: rgba(60, 208, 140, 0.42); transform: translateY(-1px); }
+  .vp-card.is-selected { border-color: var(--emerald); background: rgba(26, 92, 72, 0.24); }
+  .vp-head { display: flex; align-items: center; gap: 8px; }
+  .vp-avatar {
+    width: 28px; height: 28px; border-radius: 8px; flex-shrink: 0;
+    display: grid; place-items: center; font: 700 11px/1 var(--mono); color: #09140f;
+    background: var(--emerald);
+  }
+  .vp-avatar.acc-coral { background: var(--coral); color: #fcfbf7; }
+  .vp-avatar.acc-amber { background: var(--warn); color: #1a1200; }
+  .vp-avatar.acc-sky { background: var(--sky); color: #081822; }
+  .vp-avatar.acc-violet { background: var(--violet); color: #fcfbf7; }
+  .vp-meta { min-width: 0; flex: 1; }
+  .vp-name { display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: var(--fg); }
+  .vp-role { font-size: 10.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .vp-focus { font-size: 11px; color: var(--muted); line-height: 1.38; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 30px; }
+  .vp-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font: 10px/1 var(--mono); color: var(--dim); flex-wrap: wrap; }
+  .vp-nodes { display: flex; gap: 4px; flex-wrap: wrap; }
+  .vp-node-chip { padding: 2px 5px; border-radius: 4px; background: rgba(203, 235, 134, 0.14); color: var(--lime); font: 600 9.5px/1 var(--mono); }
+
+  .swarm-columns { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.95fr); gap: 16px; align-items: start; }
+  @media (max-width: 980px) { .swarm-columns { grid-template-columns: 1fr; } }
+
+  .swarm-feed { display: flex; flex-direction: column; gap: 8px; max-height: 620px; overflow: auto; padding-right: 4px; }
+  .swarm-msg {
+    padding: 11px 13px; border-radius: 10px; background: var(--well);
+    border: 1px solid var(--border); border-left: 3px solid var(--border-strong);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .swarm-msg.sev-done { border-left-color: var(--emerald); }
+  .swarm-msg.sev-alert, .swarm-msg.sev-critical { border-left-color: var(--bad); background: rgba(255, 92, 82, 0.05); }
+  .swarm-msg.sev-handoff { border-left-color: var(--sky); }
+  .swarm-msg-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11px; color: var(--dim); }
+  .swarm-msg-head strong { color: var(--fg); font-size: 12px; }
+  .swarm-msg-body { font-size: 12px; line-height: 1.5; color: rgba(232, 242, 236, 0.9); white-space: pre-wrap; word-break: break-word; }
+
+  .inbox-list { display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow: auto; }
+  .inbox-item {
+    padding: 9px 11px; border-radius: 9px; background: var(--well); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 5px; font-size: 12px;
+  }
+  .inbox-item-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--dim); }
+  .webhook-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  @media (max-width: 560px) { .webhook-grid { grid-template-columns: 1fr; } }
+  .webhook-pill {
+    padding: 9px 10px; border-radius: 9px; background: var(--well); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 4px; font-size: 11px;
+  }
+  .webhook-pill-top { display: flex; align-items: center; justify-content: space-between; font-weight: 600; color: var(--fg); text-transform: capitalize; }
+  .webhook-target { font: 10px/1.3 var(--mono); color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .kbd-bar {
+    text-align: center; padding: 6px 16px 16px; font-size: 10.5px; color: var(--dim);
+  }
+  .kbd-bar kbd {
+    display: inline-block; padding: 1px 5px; margin: 0 2px; border-radius: 4px;
+    border: 1px solid var(--border-strong); background: rgba(255, 255, 255, 0.04);
+    font: 10px var(--mono); color: var(--muted);
   }
 </style>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-left">
-      <div class="logo">H</div>
+      <div class="logo" aria-hidden="true">h<span>.</span></div>
       <span class="brand">Herb Workbench</span>
       <nav class="tabs" role="tablist" aria-label="Workbench views">
-        <button type="button" class="tab-btn active" data-view="fleet" role="tab" aria-selected="true">Fleet Dial</button>
-        <button type="button" class="tab-btn" data-view="hq" role="tab" aria-selected="false">Company HQ</button>
-        <button type="button" class="tab-btn" data-view="lab" role="tab" aria-selected="false">Auto-Onboard &amp; Lab</button>
-        <button type="button" class="tab-btn" data-view="cases" role="tab" aria-selected="false">Case Factory</button>
-        <button type="button" class="tab-btn" data-view="releases" role="tab" aria-selected="false">Releases &amp; Shadow</button>
+        <button type="button" class="tab-btn active" data-view="fleet" role="tab" aria-selected="true" title="Shortcut: 1">Fleet Dial</button>
+        <button type="button" class="tab-btn" data-view="swarm" role="tab" aria-selected="false" title="Shortcut: 2">Swarm HQ <span id="tab-swarm-pill" class="tab-pill">LIVE</span></button>
+        <button type="button" class="tab-btn" data-view="hq" role="tab" aria-selected="false" title="Shortcut: 3">Company HQ</button>
+        <button type="button" class="tab-btn" data-view="lab" role="tab" aria-selected="false" title="Shortcut: 4">Auto-Onboard &amp; Lab</button>
+        <button type="button" class="tab-btn" data-view="cases" role="tab" aria-selected="false" title="Shortcut: 5">Case Factory</button>
+        <button type="button" class="tab-btn" data-view="releases" role="tab" aria-selected="false" title="Shortcut: 6">Releases &amp; Shadow</button>
       </nav>
     </div>
     <div class="topbar-right">
+      <a class="ext-link" href="https://herb.ericlewis.ai/language/omni-studio" target="_blank" rel="noopener noreferrer">Omni Studio ↗</a>
       <a class="ext-link" href="https://herb.ericlewis.ai/" target="_blank" rel="noopener noreferrer">Herb Playground ↗</a>
       <a class="ext-link" href="https://drive.ericlewis.ai/" target="_blank" rel="noopener noreferrer">Herb Drives ↗</a>
       <div class="status-pill">
@@ -397,6 +503,87 @@ WORKBENCH_HTML = r"""<!doctype html>
       </div>
     </div>
   </section>
+
+  <!-- VIEW 6: LIVE SWARM HQ WAR ROOM -->
+  <section id="view-swarm" class="view">
+    <div class="panel-wrap">
+      <div class="grid-4" id="swarm-summary"></div>
+      <div class="card">
+        <h2>
+          Executive Team Roster Pulse
+          <span class="row-actions">
+            <span id="swarm-roster-badge" class="badge lime">CEO → 2 SVPs → 7 VPs</span>
+            <button type="button" class="btn sm" id="btn-swarm-clear-agent" hidden>Show All Agents</button>
+          </span>
+        </h2>
+        <div id="swarm-roster" class="swarm-roster-strip"></div>
+      </div>
+      <div class="swarm-columns">
+        <div class="card">
+          <h2>
+            Live Swarm Board Stream
+            <span class="row-actions">
+              <button type="button" class="btn sm is-active" data-swarm-filter="all">All</button>
+              <button type="button" class="btn sm" data-swarm-filter="done">[done]</button>
+              <button type="button" class="btn sm" data-swarm-filter="alert">Alerts</button>
+              <button type="button" class="btn sm" data-swarm-filter="handoff">Handoffs</button>
+              <button type="button" class="btn sm" id="btn-swarm-refresh">↻ Refresh</button>
+            </span>
+          </h2>
+          <div id="swarm-feed" class="swarm-feed">
+            <p class="sub">Connecting to Swarm HQ board stream…</p>
+          </div>
+        </div>
+        <div style="display:grid;gap:16px">
+          <div class="card">
+            <h2>Founder Directive Bridge <span id="swarm-inbox-badge" class="badge">0 pending</span></h2>
+            <p class="sub">Write directly to atomic <code>founder_inbox.jsonl</code> to steer any executive or the full swarm.</p>
+            <div class="row-actions">
+              <select id="swarm-inbox-to" aria-label="Directive recipient" style="width:auto">
+                <option value="coordinator">@coordinator (CEO)</option>
+                <option value="svp-ai">@svp-ai</option>
+                <option value="svp-eng">@svp-eng</option>
+                <option value="vp-training">@vp-training</option>
+                <option value="vp-evals">@vp-evals</option>
+                <option value="vp-serving">@vp-serving</option>
+                <option value="vp-product">@vp-product</option>
+                <option value="vp-research">@vp-research</option>
+                <option value="vp-perf">@vp-perf</option>
+                <option value="vp-design">@vp-design</option>
+                <option value="all">@all</option>
+              </select>
+              <select id="swarm-inbox-prio" aria-label="Directive priority" style="width:auto">
+                <option value="normal">normal</option>
+                <option value="high">high</option>
+                <option value="urgent">urgent</option>
+              </select>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted)">
+                <input id="swarm-inbox-notify" type="checkbox" /> Notify webhooks
+              </label>
+            </div>
+            <textarea id="swarm-inbox-msg" placeholder="Type a Founder directive for the executive team…" style="min-height:72px"></textarea>
+            <div class="row-actions">
+              <button type="button" class="btn coral" id="btn-swarm-send">Send Directive ↗</button>
+            </div>
+            <div id="swarm-inbox" class="inbox-list"></div>
+          </div>
+          <div class="card">
+            <h2>Webhook Alerter Channels <span id="swarm-webhooks-badge" class="badge">0 active</span></h2>
+            <div id="swarm-webhooks" class="webhook-grid"></div>
+            <div class="row-actions">
+              <button type="button" class="btn sm" id="btn-swarm-dryrun">Dry-Run Preview</button>
+              <button type="button" class="btn sm primary" id="btn-swarm-test-alert">Send Test Alert</button>
+            </div>
+            <pre id="swarm-alert-out" class="out" hidden></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="kbd-bar">
+    Herb Botanical Precision · Press <kbd>1</kbd> Fleet · <kbd>2</kbd> Swarm HQ · <kbd>3</kbd> Company HQ · <kbd>4</kbd> Lab · <kbd>5</kbd> Cases · <kbd>6</kbd> Releases
+  </footer>
 
   <div id="toast" class="toast" hidden></div>
 
@@ -909,7 +1096,136 @@ function renderReleases(st) {
     }).join('') + '</tbody></table>';
 }
 
-let ST = null, LB = null, LIVE = null, COMP = null, LIVE_ERR = false;
+let ST = null, LB = null, LIVE = null, COMP = null, SWARM = null, LIVE_ERR = false;
+let SWARM_AGENT_FILTER = '';
+let SWARM_KIND_FILTER = 'all';
+
+function fmtAge(sec) {
+  if (sec === null || sec === undefined || !Number.isFinite(Number(sec))) return 'idle';
+  const s = Math.max(0, Math.round(Number(sec)));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  return Math.floor(s / 3600) + 'h ago';
+}
+
+function renderSwarm(sw) {
+  const sumEl = document.getElementById('swarm-summary');
+  const rosEl = document.getElementById('swarm-roster');
+  const feedEl = document.getElementById('swarm-feed');
+  const inboxEl = document.getElementById('swarm-inbox');
+  const whEl = document.getElementById('swarm-webhooks');
+  if (!sumEl || !rosEl || !feedEl) return;
+  if (!sw) {
+    feedEl.innerHTML = '<p class="sub">Swarm HQ endpoint unavailable on this server instance.</p>';
+    return;
+  }
+  const sm = sw.summary || {};
+  const burn = sm.estimated_burn_usd_hr != null ? ('$' + Number(sm.estimated_burn_usd_hr).toFixed(2) + '/hr') : '$0.00/hr';
+  const kpis = [
+    ['Active Execs', String(sm.working_count ?? 0) + ' / ' + String(sm.roster_total ?? 0) + ' working'],
+    ['GPU Node Claims', String(sm.active_spark_claims ?? 0) + ' Spark · ' + String(sm.active_vast_claims ?? 0) + ' Vast'],
+    ['Founder Inbox', String(sm.pending_inbox_count ?? 0) + ' pending'],
+    ['Estimated Vast Burn', burn],
+  ];
+  sumEl.innerHTML = kpis.map(item =>
+    '<div class="card"><span class="kpi-lbl">' + esc(item[0]) + '</span><span class="kpi-val">' + esc(item[1]) + '</span></div>'
+  ).join('');
+
+  const tabPill = document.getElementById('tab-swarm-pill');
+  if (tabPill) {
+    const pend = Number(sm.pending_inbox_count || 0);
+    tabPill.textContent = pend > 0 ? (pend + ' INBOX') : (String(sm.working_count ?? 0) + ' LIVE');
+  }
+
+  const clearBtn = document.getElementById('btn-swarm-clear-agent');
+  if (clearBtn) clearBtn.hidden = !SWARM_AGENT_FILTER;
+
+  const roster = sw.roster || [];
+  rosEl.innerHTML = roster.map(r => {
+    const ag = r.agent || '';
+    const sel = SWARM_AGENT_FILTER === ag ? ' is-selected' : '';
+    const dotCls = r.state === 'working' ? 'dot train' : (r.state === 'waiting' ? 'dot eval' : 'dot standby');
+    const acc = 'acc-' + esc(r.accent || 'emerald');
+    const nodes = (r.claimed_nodes || []).map(n => '<span class="vp-node-chip">' + esc(n) + '</span>').join('');
+    const focusTxt = r.focus || r.last_summary || 'Standing by on board.';
+    return '<button type="button" class="vp-card' + sel + '" data-action="filter-agent" data-id="' + esc(ag) + '">'
+      + '<div class="vp-head">'
+      + '<span class="vp-avatar ' + acc + '">' + esc(r.monogram || ag.slice(0, 2).toUpperCase()) + '</span>'
+      + '<div class="vp-meta">'
+      + '<div class="vp-name"><span class="' + dotCls + '"></span><span>' + esc(ag) + '</span></div>'
+      + '<div class="vp-role">' + esc(r.role || '') + '</div>'
+      + '</div></div>'
+      + '<div class="vp-focus">' + esc(focusTxt) + '</div>'
+      + '<div class="vp-foot"><div class="vp-nodes">' + (nodes || '<span>' + esc(r.state || 'idle') + '</span>') + '</div><span>' + esc(fmtAge(r.last_post_age_s)) + '</span></div>'
+      + '</button>';
+  }).join('');
+
+  let msgs = (sw.messages || []).slice().reverse();
+  if (SWARM_AGENT_FILTER) {
+    msgs = msgs.filter(m => m.agent === SWARM_AGENT_FILTER || (m.mentions || []).includes(SWARM_AGENT_FILTER));
+  }
+  if (SWARM_KIND_FILTER === 'done') msgs = msgs.filter(m => m.is_done || m.severity === 'done');
+  else if (SWARM_KIND_FILTER === 'alert') msgs = msgs.filter(m => m.severity === 'alert' || m.severity === 'critical');
+  else if (SWARM_KIND_FILTER === 'handoff') msgs = msgs.filter(m => m.severity === 'handoff' || (m.mentions || []).length > 0);
+
+  if (!msgs.length) {
+    feedEl.innerHTML = '<p class="sub">No board events match the current filter.</p>';
+  } else {
+    feedEl.innerHTML = msgs.slice(0, 60).map(m => {
+      const sev = m.severity || 'info';
+      const bcls = sev === 'done' ? 'ok' : ((sev === 'alert' || sev === 'critical') ? 'bad' : (sev === 'handoff' ? 'sky' : ''));
+      return '<article class="swarm-msg sev-' + esc(sev) + '">'
+        + '<div class="swarm-msg-head">'
+        + '<span class="code">#' + esc(m.seq) + '</span>'
+        + '<strong>@' + esc(m.agent) + '</strong>'
+        + '<span class="badge ' + bcls + '">' + esc(sev.toUpperCase()) + '</span>'
+        + '<span style="margin-left:auto" class="code">' + esc((m.timestamp || '').replace('T', ' ').replace('Z', '')) + '</span>'
+        + '</div>'
+        + '<div class="swarm-msg-body">' + esc(m.text) + '</div>'
+        + '</article>';
+    }).join('');
+  }
+
+  const inbox = sw.inbox || [];
+  const inboxBadge = document.getElementById('swarm-inbox-badge');
+  if (inboxBadge) inboxBadge.textContent = String(sm.pending_inbox_count ?? 0) + ' pending';
+  if (inboxEl) {
+    if (!inbox.length) {
+      inboxEl.innerHTML = '<p class="sub">No founder directives queued yet.</p>';
+    } else {
+      inboxEl.innerHTML = inbox.slice().reverse().slice(0, 15).map(item => {
+        const st = item.status || 'pending';
+        const bcls = st === 'resolved' ? 'ok' : (item.priority === 'urgent' ? 'bad' : (item.priority === 'high' ? 'warn' : 'sky'));
+        return '<div class="inbox-item">'
+          + '<div class="inbox-item-head"><span><strong>→ @' + esc(item.to || 'coordinator') + '</strong> · <span class="badge ' + bcls + '">' + esc(item.priority || 'normal') + ' · ' + esc(st) + '</span></span>'
+          + '<span class="code">' + esc((item.timestamp || '').slice(11, 19)) + '</span></div>'
+          + '<div>' + esc(item.message) + '</div>'
+          + (st === 'pending'
+            ? ('<div class="row-actions">'
+              + '<button type="button" class="btn sm" data-action="ack-inbox" data-id="' + esc(item.id) + '">Acknowledge</button>'
+              + '<button type="button" class="btn sm primary" data-action="resolve-inbox" data-id="' + esc(item.id) + '">Resolve</button>'
+              + '</div>')
+            : '')
+          + '</div>';
+      }).join('');
+    }
+  }
+
+  const whs = sw.webhooks || [];
+  const whBadge = document.getElementById('swarm-webhooks-badge');
+  if (whBadge) whBadge.textContent = String(sm.configured_webhooks ?? 0) + ' active';
+  if (whEl) {
+    whEl.innerHTML = whs.map(w => {
+      const cfg = Boolean(w.configured);
+      const dot = cfg ? (w.last_error ? 'dot alert' : 'dot train') : 'dot standby';
+      return '<div class="webhook-pill">'
+        + '<div class="webhook-pill-top"><span><span class="' + dot + '"></span> ' + esc(w.channel) + '</span>'
+        + '<span class="badge ' + (cfg ? 'ok' : '') + '">' + (cfg ? ('sent ' + esc(w.sent_count ?? 0)) : 'standby') + '</span></div>'
+        + '<div class="webhook-target">' + esc(w.masked_target || 'Set env var to activate') + '</div>'
+        + '</div>';
+    }).join('');
+  }
+}
 
 function bumpClock() {
   const clk = document.getElementById('hdr-clock');
@@ -926,6 +1242,14 @@ function redraw() {
   renderLabAndSelectors(ST);
   renderCases(ST);
   renderReleases(ST);
+  renderSwarm(SWARM);
+}
+
+async function refreshSwarm() {
+  try {
+    SWARM = await apiGet('/api/swarm/state?limit=120');
+    renderSwarm(SWARM);
+  } catch (e) {}
 }
 
 async function refreshFast() {
@@ -939,6 +1263,7 @@ async function refreshFast() {
     bumpClock();
     redraw();
   } catch (e) {}
+  await refreshSwarm();
 }
 
 async function refreshLive() {
@@ -953,19 +1278,81 @@ async function refreshLive() {
   }
 }
 
-/* ---- Tab Switching & Event Wiring (No inline handlers) ---- */
-document.querySelectorAll('.tab-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const target = btn.getAttribute('data-view');
-    document.querySelectorAll('.tab-btn').forEach(b => {
-      const active = b === btn;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-selected', String(active));
-    });
-    document.querySelectorAll('.view').forEach(v => {
-      v.classList.toggle('active', v.id === ('view-' + target));
-    });
+/* ---- Tab Switching, Keyboard Shortcuts (1–6) & Event Wiring (No inline handlers) ---- */
+function activateView(target) {
+  document.querySelectorAll('.tab-btn').forEach(b => {
+    const active = b.getAttribute('data-view') === target;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
   });
+  document.querySelectorAll('.view').forEach(v => {
+    v.classList.toggle('active', v.id === ('view-' + target));
+  });
+  if (target === 'swarm') refreshSwarm();
+}
+
+document.querySelectorAll('.tab-btn').forEach(btn => {
+  btn.addEventListener('click', () => activateView(btn.getAttribute('data-view')));
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+  const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || (ev.target && ev.target.isContentEditable)) return;
+  const map = { '1': 'fleet', '2': 'swarm', '3': 'hq', '4': 'lab', '5': 'cases', '6': 'releases' };
+  if (map[ev.key]) activateView(map[ev.key]);
+});
+
+document.querySelectorAll('button[data-swarm-filter]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    SWARM_KIND_FILTER = btn.getAttribute('data-swarm-filter') || 'all';
+    document.querySelectorAll('button[data-swarm-filter]').forEach(b => b.classList.toggle('is-active', b === btn));
+    renderSwarm(SWARM);
+  });
+});
+
+document.getElementById('btn-swarm-clear-agent')?.addEventListener('click', () => {
+  SWARM_AGENT_FILTER = '';
+  renderSwarm(SWARM);
+});
+
+document.getElementById('btn-swarm-refresh')?.addEventListener('click', () => refreshSwarm());
+
+document.getElementById('btn-swarm-send')?.addEventListener('click', async () => {
+  const msgEl = document.getElementById('swarm-inbox-msg');
+  const message = (msgEl ? msgEl.value : '').trim();
+  if (!message) { showToast('Enter a directive message first.', 'error'); return; }
+  try {
+    await apiPost('/api/swarm/inbox', {
+      to: document.getElementById('swarm-inbox-to')?.value || 'coordinator',
+      priority: document.getElementById('swarm-inbox-prio')?.value || 'normal',
+      notify: Boolean(document.getElementById('swarm-inbox-notify')?.checked),
+      from: 'founder',
+      message,
+    });
+    if (msgEl) msgEl.value = '';
+    showToast('Founder directive queued in founder_inbox.jsonl', 'ok');
+    await refreshSwarm();
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-swarm-dryrun')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/swarm/test-alert', { dry_run: true, severity: 'info', agent: 'vp-design' });
+    const out = document.getElementById('swarm-alert-out');
+    if (out) { out.hidden = false; out.textContent = JSON.stringify(res, null, 2); }
+    showToast('Dry-run webhook payload preview ready', 'ok');
+  } catch (e) { showToast(e.message, 'error'); }
+});
+
+document.getElementById('btn-swarm-test-alert')?.addEventListener('click', async () => {
+  try {
+    const res = await apiPost('/api/swarm/test-alert', { dry_run: false, severity: 'info', agent: 'vp-design' });
+    const out = document.getElementById('swarm-alert-out');
+    if (out) { out.hidden = false; out.textContent = JSON.stringify(res, null, 2); }
+    showToast('Test alert dispatched', 'ok');
+    await refreshSwarm();
+  } catch (e) { showToast(e.message, 'error'); }
 });
 
 document.getElementById('lab-wf-sel')?.addEventListener('change', () => populateWorkflowExample(ST));
@@ -1135,6 +1522,17 @@ document.addEventListener('click', async (ev) => {
       document.getElementById('rel-out').textContent = JSON.stringify(res, null, 2);
       showToast('Installed release ' + id, 'ok');
       await refreshFast();
+    } else if (action === 'filter-agent') {
+      SWARM_AGENT_FILTER = SWARM_AGENT_FILTER === id ? '' : id;
+      renderSwarm(SWARM);
+    } else if (action === 'ack-inbox') {
+      await apiPost('/api/swarm/inbox/ack', { id, status: 'acknowledged', actor: 'founder' });
+      showToast('Acknowledged directive ' + id, 'ok');
+      await refreshSwarm();
+    } else if (action === 'resolve-inbox') {
+      await apiPost('/api/swarm/inbox/ack', { id, status: 'resolved', actor: 'founder' });
+      showToast('Resolved directive ' + id, 'ok');
+      await refreshSwarm();
     }
   } catch (e) { showToast(e.message, 'error'); }
 });
