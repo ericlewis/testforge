@@ -78,3 +78,95 @@ def test_render_scorecard_handles_empty_bucket_cleanly(tmp_path: Path):
     text = out.read_text(encoding="utf-8")
     assert "Pending" in text
     assert "running on `bliss`" in text
+    assert "Pending `ablation_20261129/herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/`" in text
+    assert "Pending `eval_harness/clairic_flash_foil_20261201.json`" in text
+
+
+def test_render_scorecard_cluster_e_post_run_diff_and_clairic(tmp_path: Path):
+    base_dir = tmp_path / "decision_index_submissions" / "herb150m_v114"
+    ce_o1_dir = tmp_path / "ablation_20261129" / "herb150m_cluster_e_di435_campaign" / "di03_full_o1_winner" / "scored"
+    ce_o4_dir = tmp_path / "ablation_20261129" / "herb150m_cluster_e_di435_campaign" / "di03_full_o4_winner" / "scored"
+    eval_dir = tmp_path / "eval_harness"
+    for d in (base_dir, ce_o1_dir, ce_o4_dir, eval_dir):
+        d.mkdir(parents=True)
+
+    (base_dir / "scores.json").write_text(
+        json.dumps(
+            {
+                "complete": True,
+                "decision_index": 43.03,
+                "scores": {"balanced_skill": 43.03, "balanced_raw": 57.25, "breadth_skill": 38.61},
+                "areas": [{"id": "tools", "skill": 0.60}, {"id": "knowledge", "skill": 0.16}],
+                "completed": 140178,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (base_dir / "benchmark-summary.json").write_text(
+        json.dumps(
+            {
+                "benchmarks": [
+                    {"catalog_id": 1, "dataset": "BFCL", "metric": "acc", "score": 0.88},
+                    {"catalog_id": 3, "dataset": "API-Bank", "metric": "acc", "score": 0.70},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for cdir, di_val, bfcl_val, api_val in (
+        (ce_o1_dir, 44.62, 0.91, 0.74),
+        (ce_o4_dir, 44.85, 0.92, 0.75),
+    ):
+        (cdir / "scores.json").write_text(
+            json.dumps(
+                {
+                    "complete": True,
+                    "decision_index": di_val,
+                    "scores": {"balanced_skill": di_val, "balanced_raw": 59.10, "breadth_skill": 40.20},
+                    "areas": [{"id": "tools", "skill": 0.63}, {"id": "knowledge", "skill": 0.18}],
+                    "completed": 140178,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (cdir / "benchmark-summary.json").write_text(
+            json.dumps(
+                {
+                    "benchmarks": [
+                        {"catalog_id": 1, "dataset": "BFCL", "metric": "acc", "score": bfcl_val},
+                        {"catalog_id": 3, "dataset": "API-Bank", "metric": "acc", "score": api_val},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    (eval_dir / "clairic_flash_foil_20261201.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "clairic_flash_foil_v1",
+                "model": "Cloudflare/clairic-flash",
+                "span_eval_sealed_v1": {
+                    "pii": {
+                        "exact_text_f1": 0.8966,
+                        "median_ms": 23218.3,
+                        "p95_ms": 24290.5,
+                        "mean_output_tokens": 301.0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    md = render_scorecard(tmp_path)
+    assert "Cluster E di435 winner" in md
+    assert "44.62" in md
+    assert "44.85" in md
+    assert "DI 0.3 Diff Verdict: **GO** (`43.03 -> 44.62`, `+1.59`)" in md
+    assert "DI 0.3 Diff Verdict: **GO** (`43.03 -> 44.85`, `+1.82`)" in md
+    assert "API-Bank" in md
+    assert "BFCL" in md
+    assert "Cloudflare/clairic-flash" in md
+    assert "60x smaller" in md

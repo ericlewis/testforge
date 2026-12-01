@@ -13,6 +13,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+try:
+    from scripts.di03_per_benchmark_diff import compute_di03_diff, format_markdown as format_di03_diff_markdown
+    from scripts.render_clairic_vs_herb_card import (
+        build_comparison_card,
+        render_markdown as render_clairic_markdown,
+    )
+except ImportError:  # pragma: no cover - direct script execution
+    from di03_per_benchmark_diff import compute_di03_diff, format_markdown as format_di03_diff_markdown
+    from render_clairic_vs_herb_card import (
+        build_comparison_card,
+        render_markdown as render_clairic_markdown,
+    )
+
 
 def _load_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
@@ -32,13 +45,40 @@ def _f4(val: float | None) -> str:
     return f"{val:.4f}"
 
 
+def _has_di03_run(run_dir: Path) -> bool:
+    return (run_dir / "scores.json").is_file() and (run_dir / "benchmark-summary.json").is_file()
+
+
+def render_di03_diff_section(
+    baseline_dir: Path,
+    candidate_dir: Path,
+    *,
+    heading: str,
+    pending_label: str,
+    top_k: int = 8,
+) -> list[str]:
+    """Render a per-benchmark DI 0.3 diff block using `di03_per_benchmark_diff.py`."""
+    lines = ["", heading, ""]
+    if not (_has_di03_run(baseline_dir) and _has_di03_run(candidate_dir)):
+        lines.append(f"- *Pending `{pending_label}`*")
+        return lines
+    rep = compute_di03_diff(baseline_dir, candidate_dir)
+    lines.extend(format_di03_diff_markdown(rep, top_k=top_k).rstrip().splitlines())
+    return lines
+
+
 def render_scorecard(bucket_dir: Path) -> str:
     """Build the markdown scorecard directly from `bucket_dir` JSON receipts."""
     vela_path = bucket_dir / "eval_harness" / "vela3_head_to_head_20261201.json"
     pilot2_path = bucket_dir / "research" / "multi_image_box_pilot_20261201" / "pilot2_report.json"
-    di_v114_path = bucket_dir / "decision_index_submissions" / "herb150m_v114" / "scores.json"
+    di_v114_dir = bucket_dir / "decision_index_submissions" / "herb150m_v114"
+    di_v114_path = di_v114_dir / "scores.json"
     di_cd_o1_path = bucket_dir / "ablation_20261129" / "herb150m_cross_basin_kd_campaign" / "di03_full_o1_winner" / "scored" / "scores.json"
     di_cd_o4_path = bucket_dir / "ablation_20261129" / "herb150m_cross_basin_kd_campaign" / "di03_full_o4_winner" / "scored" / "scores.json"
+    di_ce_o1_dir = bucket_dir / "ablation_20261129" / "herb150m_cluster_e_di435_campaign" / "di03_full_o1_winner" / "scored"
+    di_ce_o4_dir = bucket_dir / "ablation_20261129" / "herb150m_cluster_e_di435_campaign" / "di03_full_o4_winner" / "scored"
+    di_ce_o1_path = di_ce_o1_dir / "scores.json"
+    di_ce_o4_path = di_ce_o4_dir / "scores.json"
     di_wise_path = bucket_dir / "research" / "omni_v3_wave2_8gpu_campaign" / "di03_full_o1_wise_a50" / "scored" / "scores.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
     router_lora_v2_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v2.json"
@@ -46,17 +86,25 @@ def render_scorecard(bucket_dir: Path) -> str:
     router_lora_path = router_lora_v2_path if router_lora_v2_path.is_file() else router_lora_v1_path
     mm_cal_path = bucket_dir / "calibration" / "mm_v21_evals_crosscheck_20261201" / "mm_v211_ood_crossgrade.json"
     v115_pilot_path = bucket_dir / "research" / "v115_pilot_20261201" / "merge_c_dsbm6_w75_cal_receipt.json"
+    clairic_path = bucket_dir / "eval_harness" / "clairic_flash_foil_20261201.json"
+    herb150m_perf_path = bucket_dir / "perf" / "track2_router_lora_20261201" / "blossom_router_and_span_premerged_receipt.json"
+    herb_omni_demo_path = bucket_dir / "eval_harness" / "live_realworld_demo_pre_wave25.json"
 
     vela = _load_json(vela_path)
     pilot2 = _load_json(pilot2_path)
     di_v114 = _load_json(di_v114_path)
     di_cd_o1 = _load_json(di_cd_o1_path)
     di_cd_o4 = _load_json(di_cd_o4_path)
+    di_ce_o1 = _load_json(di_ce_o1_path)
+    di_ce_o4 = _load_json(di_ce_o4_path)
     di_wise = _load_json(di_wise_path)
     router = _load_json(router_path)
     router_lora = _load_json(router_lora_path)
     mm_cal = _load_json(mm_cal_path)
     v115_pilot = _load_json(v115_pilot_path)
+    clairic = _load_json(clairic_path)
+    herb150m_perf = _load_json(herb150m_perf_path)
+    herb_omni_demo = _load_json(herb_omni_demo_path)
 
     lines: list[str] = [
         "# External Benchmark Scorecard (Auto-Rendered)",
@@ -139,6 +187,8 @@ def render_scorecard(bucket_dir: Path) -> str:
         ("`v1.1.5 wise_a50` (`o1`, Cluster C)", di_wise, "omni_v3_wave2_8gpu_campaign/di03_full_o1_wise_a50/scored/scores.json"),
         ("`Cluster D ba_wisea50_f0_s1000` (`o1`)", di_cd_o1, "herb150m_cross_basin_kd_campaign/di03_full_o1_winner/scored/scores.json"),
         ("`Cluster D ba_wisea50_f0_s1000` (`o4`)", di_cd_o4, "herb150m_cross_basin_kd_campaign/di03_full_o4_winner/scored/scores.json"),
+        ("`Cluster E di435 winner` (`o1`)", di_ce_o1, "herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/scores.json"),
+        ("`Cluster E di435 winner` (`o4`)", di_ce_o4, "herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/scores.json"),
     ):
         if rec:
             sb = rec.get("scores") or {}
@@ -248,6 +298,41 @@ def render_scorecard(bucket_dir: Path) -> str:
         )
     else:
         lines.append("| *Pending `merge_c_dsbm6_w75_cal_receipt.json`* | — | — | — | — | — | — |")
+
+    lines.extend(
+        render_di03_diff_section(
+            di_v114_dir,
+            di_ce_o1_dir,
+            heading="## 7. Cluster E Post-Run DI 0.3 Per-Benchmark Diff (`o1` vs `v1.1.4`)",
+            pending_label="ablation_20261129/herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/",
+        )
+    )
+    if _has_di03_run(di_ce_o4_dir):
+        lines.extend(
+            render_di03_diff_section(
+                di_v114_dir,
+                di_ce_o4_dir,
+                heading="### Cluster E (`o4`) vs `v1.1.4`",
+                pending_label="ablation_20261129/herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/",
+            )
+        )
+
+    lines.extend(["", "## 8. `Cloudflare/clairic-flash` (9B) vs Herb System One", ""])
+    if clairic is not None:
+        card = build_comparison_card(
+            clairic_data=clairic,
+            herb150m_data=di_v114,
+            herb_omni_data=herb_omni_demo,
+            herb150m_perf_data=herb150m_perf,
+            clairic_source="clairic_flash_foil_20261201.json",
+            herb150m_source="herb150m_v114/scores.json + blossom_router_and_span_premerged_receipt.json",
+            herb_omni_source="live_realworld_demo_pre_wave25.json",
+        )
+        # Skip the top-level H1 from render_clairic_markdown since Section 8 provides the heading.
+        card_lines = [ln for ln in render_clairic_markdown(card).splitlines() if not ln.startswith("# ")]
+        lines.extend(card_lines)
+    else:
+        lines.append("- *Pending `eval_harness/clairic_flash_foil_20261201.json`.*")
 
     lines.append("")
     return "\n".join(lines)
