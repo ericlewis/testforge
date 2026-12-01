@@ -175,3 +175,19 @@ To empirically test the pre-qualification T4 (`$0.50/hr`) vs L4 (`$0.80/hr`, `-3
 | `long_ctx_1q_1500` (`infer`) | `78.96 ms` (`11.45 QPS`) | **`80.92 ms`** (`11.18 QPS`) | **`12.79 ms`** (`herb-omni` L4) | **`6.33×` slower** (no FA2) |
 | `long_ctx_1q_4000` (`infer`) | `297.72 ms` (`3.21 QPS`) | **`303.03 ms`** (`3.16 QPS`) | **`32.71 ms`** (`herb-omni` L4) | **`9.26×` slower** (no FA2) |
 | `burst_c16` (`QPS` / `$/1M req`) | `81.41 QPS` (`26.7%` sp) | **`130.67 QPS` (`$1.06 / 1M req`, `0.0%` sp)** | **`>= 593.5 QPS` (`<= $0.37 / 1M`, GB10 floor)** | **L4 `>= 2.84×` cheaper / 1M req** |
+
+---
+
+## 9. Day-Zero `Herb-380M` Serving Readiness, FP8 Audit & L4 COGS Profile
+
+Audited `~/bucket/research/herb_380m_init/` (`H=1024, I=3072, L=24, V=49152, num_attention_heads=8, head_dim=128, width=512, sab_heads=8, sab_ffn=1024, scalar_mix_stride=4, rank_gate: F32 []`) end-to-end across `deploy/hf_endpoint/export_quants.py`, `deploy/herb_serve_rs/scripts/trim_fa2.py`, and `deploy/herb_serve_rs/src/model/{quant.rs,ultrabert.rs,head.rs}` so Cluster H Phase A can be certified immediately upon clearing Official DI `0.3`:
+
+- **Zero Rust / FA2 / `export_quants.py` Blockers:**
+  1. `export_quants.py`: `model.safetensors` contains `218` tensors (`168` exact matches for `layers.{0..23}.{self_attn.{q,k,v,o}_proj,mlp.{gate,up,down}_proj}.weight`, `1` `embed_tokens.weight [49152, 1024]`, `49` RMSNorms `[1024]`). Per-output-channel FP8 E4M3FN scales (`[1024]` and `[3072]`) are `128`-aligned and work out of the box via CLI flags (`--source-dir`, `--source-repo ericlewis/herb-380m`, `--fp8-repo ericlewis/herb-380m-fp8`); omit `--verify` on untrained init checkpoints (trained `WINNER_A` passes full `--verify`).
+  2. `trim_fa2.py`: Already compiles `flash_fwd_hdim128_bf16_sm80.cu` and `flash_fwd_hdim128_fp16_sm80.cu` **with** local sliding-window attention (`attention_windows = [128, 128, null, ...]`), matching `Herb-380M`'s `head_dim=128`.
+  3. `quant.rs` + `head.rs` (`cc2b598`): Shape-agnostic per-channel FP8 LUT dequant (`12.6 MB` peak single-tensor CPU scratch for `[3072, 1024]`), `n_sel=6` scalar-mix taps (`[3, 7, 11, 15, 19, 23]`), and `load_scalar_or_len1` for 0D scalar `rank_gate: F32 []`.
+
+| Model Tier (`NVIDIA L4 $0.80/hr`, `24 GB`) | Backbone + Head Params | BF16 Bundle Size | FP8 (`F8_E4M3`) Bundle Size | FP8 Size Savings | L4 VRAM Footprint | `short_1q_noul` L4 `gpu_infer p50` | Est. Cost / 1M Req (`L4 $0.80/hr`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Herb-150M` (`v1.1.4`, verified live)** | `150M` (`L=24, H=768`) | `302.1 MB` | `189.4 MB` | `-37.3%` | `~0.6 GB` (`~1.8 GB` w/ 4 adapters) | **`3.58 ms`** (live W2) | **`<= $0.37 / 1M req`** |
+| **`Herb-380M` (Day-Zero L4 readiness)** | `380.8M` (`L=24, H=1024`) | `768.2 MB` (`755.1` + `13.2` head) | **`442.2 MB`** (`429.0` + `13.2` head) | **`-43.2%` backbone** (`-42.4%` total) | **`~1.1 GB`** (`4.6%` of L4) | **`~5.0–6.0 ms`** roofline (`+1.52ms` BW; pending `WINNER_A` receipt) | **`~$0.63–$0.89 / 1M req`** (proj.; pending `WINNER_A` burst) |
