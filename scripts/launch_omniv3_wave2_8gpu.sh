@@ -24,13 +24,24 @@ export TORCH_DISABLE_NATIVE_JIT=1
 PY_BIN="${PY_BIN:-/venv/main/bin/python}"
 [ -x "$PY_BIN" ] || PY_BIN="$(command -v python3)"
 HF_BIN="${HF_BIN:-/venv/main/bin/hf}"
-[ -x "$HF_BIN" ] || HF_BIN="$(command -v hf || echo "$(dirname "$PY_BIN")/hf")"
 REPO_DIR="${REPO_DIR:-/workspace/testforge}"
 export PYTHONPATH="$REPO_DIR/src:$REPO_DIR/scripts"
+
+echo "[wave2-8gpu] Waiting for pip bootstrap (if still running)..."
+for _i in $(seq 1 90); do
+  [ -f /tmp/pip_onstart.done ] && break
+  if ! pgrep -f "pip install" >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+if ! "$PY_BIN" -c "import huggingface_hub, transformers, datasets, soundfile, safetensors, pyarrow" 2>/dev/null; then
+  "$PY_BIN" -m pip install -q --no-cache-dir "huggingface_hub[hf_xet]>=0.36" transformers safetensors pyarrow datasets soundfile scipy pillow accelerate peft timm einops librosa
+fi
+[ -x "$HF_BIN" ] || HF_BIN="$(command -v hf || echo "$(dirname "$PY_BIN")/hf")"
 
 B="hf://buckets/ericlewis/tern-decisions-master-v20-bucket"
 OUT_B="$B/research/omni_v3_wave2_8gpu_campaign"
 CLUSTER_A_ARM="${CLUSTER_A_ARM:-armA_gated_lora_r64}"
+RUN_V115_WISE_A50_DI03="${RUN_V115_WISE_A50_DI03:-1}"
 
 echo "[wave2-8gpu] Stage 0: Direct HF Bucket -> /dev/shm sync at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 "$HF_BIN" buckets sync "$B/ablation_20261129/herb150m_v114_campaign_r2/release_v114_staged" "$DATA_DIR/base_v114"
@@ -39,6 +50,30 @@ echo "[wave2-8gpu] Stage 0: Direct HF Bucket -> /dev/shm sync at $(date -u +%Y-%
 "$HF_BIN" buckets sync "$B/eval_harness/multi_image_box_sealed_v1" "$DATA_DIR/eval_harness/multi_image_box_sealed_v1"
 "$HF_BIN" buckets cp "$B/research/omni_v3_8gpu_campaign/$CLUSTER_A_ARM/omni_v3_trainable.safetensors" "$INIT_CKPT_DIR/omni_v3_trainable.safetensors" || true
 "$HF_BIN" download athrael-soju/UltraVBERT --local-dir "$UVB_DIR" --include "*.safetensors" --include "config.json"
+
+# Stage 0.5 (#350): Optional 5-minute pre-flight Official Full 140,178-row DI 0.3 pass on v1.1.5 wise_a50!
+if [ "$RUN_V115_WISE_A50_DI03" = "1" ]; then
+  echo "[wave2-8gpu] Stage 0.5: 5m Official Full 140k DI 0.3 pre-flight on herb-150m v1.1.5 wise_a50 at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  WISE_DIR="$DATA_DIR/v115_wise_a50"
+  SUITE_DIR="$WORK_ROOT/suite-0.3"
+  KIT_DIR="$WORK_ROOT/decision-index"
+  DI_OUT="$OUT_DIR/di03_full_o1_wise_a50"
+  mkdir -p "$WISE_DIR" "$SUITE_DIR"
+  "$HF_BIN" buckets sync "$B/ablation_20261129/herb150m_v115_campaign/wise_ft_alpha_sweep/wise_a50" "$WISE_DIR"
+  "$HF_BIN" download ericlewis/decision-index-suite-0.3 --repo-type dataset --local-dir "$SUITE_DIR"
+  [ -d "$KIT_DIR/.git" ] || git clone --depth 1 https://github.com/apolinario/decision-index.git "$KIT_DIR"
+  PYTHONPATH="$REPO_DIR/src:$REPO_DIR:$KIT_DIR" "$PY_BIN" "$REPO_DIR/src/testforge/eval/native_di03_8gpu.py" \
+    --mode full --orders 1 --gpus 8 --no-wandb \
+    --model-dir "$WISE_DIR" \
+    --name "v115_wise_a50_full_o1" \
+    --out-dir "$DI_OUT" \
+    --kit-dir "$KIT_DIR" --suite-dir "$SUITE_DIR" \
+    > "$OUT_DIR/di03_full_o1_wise_a50.log" 2>&1 || echo "[wave2-8gpu] WARNING: wise_a50 DI 0.3 pre-flight exited non-zero"
+  if [ -f "$DI_OUT/scored/scores.json" ]; then
+    "$HF_BIN" buckets sync "$DI_OUT" "$B/ablation_20261129/herb150m_v115_campaign/di03_full_o1_wise_a50" --exclude "**/shards/**"
+    echo "[wave2-8gpu] Stage 0.5 wise_a50 Official DI 0.3 synced!"
+  fi
+fi
 
 SEALED_LOCAL="$DATA_DIR/eval_harness/multi_image_box_sealed_v1/manifest_local.jsonl"
 "$PY_BIN" -c "
@@ -131,18 +166,19 @@ for idx in "${!PIDS[@]}"; do
   fi
 done
 
-echo "[wave2-8gpu] Stage 2: Parallel 8-GPU OOD Gate Grading (eval_omni_v3_vs_v21.py incl. Suite E real-vs-blank)..."
-if [ -f "$REPO_DIR/scripts/eval_omni_v3_vs_v21.py" ]; then
+echo "[wave2-8gpu] Stage 2: Parallel 8-GPU Hard Real-vs-Blank Vision OOD Gate (vision_ood_gate.py)..."
+if [ -f "$REPO_DIR/src/testforge/eval/vision_ood_gate.py" ]; then
   i=0
   for arm_dir in "$OUT_DIR"/w2_*; do
     [ -f "$arm_dir/omni_v3_trainable.safetensors" ] || continue
     gpu=$((i % 8))
-    CUDA_VISIBLE_DEVICES=$gpu "$PY_BIN" "$REPO_DIR/scripts/eval_omni_v3_vs_v21.py" \
-      --omni-v3-dir "$arm_dir" \
-      --omni-v21-dir "$DATA_DIR/omni_v21" \
-      --base-v114-dir "$DATA_DIR/base_v114" \
-      --out "$arm_dir/eval_omni_v3_vs_v21_ood.json" \
-      > "$arm_dir/eval_ood.log" 2>&1 &
+    CUDA_VISIBLE_DEVICES=$gpu "$PY_BIN" "$REPO_DIR/src/testforge/eval/vision_ood_gate.py" \
+      --model "$arm_dir" \
+      --base-v114 "$DATA_DIR/base_v114" \
+      --omni-v21 "$DATA_DIR/omni_v21" \
+      --out "$arm_dir/vision_ood_gate.json" \
+      --markdown-out "$arm_dir/vision_ood_gate.md" \
+      > "$arm_dir/vision_ood_gate.log" 2>&1 &
     i=$((i + 1))
   done
   wait

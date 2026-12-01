@@ -378,6 +378,112 @@ def build_wave2_stream_probs(
 
 
 # ---------------------------------------------------------------------------
+# Anti-Collapse Vision Projector Init & Live Health Gate (#352 / #353)
+# ---------------------------------------------------------------------------
+
+
+def configure_vision_projector_anti_collapse(
+    vision_projector: torch.nn.Module,
+    *,
+    init_scale: float = 0.06,
+    max_scale: float = 0.30,
+    reinit_weights: bool = True,
+) -> dict[str, Any]:
+    """Fixes #352 411x vision_projector collapse: fresh weights + raised out_scale/clamp.
+
+    Avoids copying collapsed v2.1 vision_projector weights, raises `out_scale` from
+    `0.02 -> 0.06`, and widens the runtime clamp from `[-0.15, 0.15]` to
+    `[-max_scale, max_scale]` (`0.30` default) without modifying `herb_omni_v3.py`.
+    """
+    with torch.no_grad():
+        if reinit_weights:
+            if hasattr(vision_projector, "norm") and hasattr(vision_projector.norm, "reset_parameters"):
+                vision_projector.norm.reset_parameters()
+            if hasattr(vision_projector, "fc1") and isinstance(vision_projector.fc1, torch.nn.Linear):
+                torch.nn.init.kaiming_uniform_(vision_projector.fc1.weight, a=math.sqrt(5))
+                if vision_projector.fc1.bias is not None:
+                    torch.nn.init.zeros_(vision_projector.fc1.bias)
+            if hasattr(vision_projector, "fc2") and isinstance(vision_projector.fc2, torch.nn.Linear):
+                torch.nn.init.xavier_uniform_(vision_projector.fc2.weight, gain=0.5)
+                if vision_projector.fc2.bias is not None:
+                    torch.nn.init.zeros_(vision_projector.fc2.bias)
+        if hasattr(vision_projector, "out_scale") and isinstance(vision_projector.out_scale, torch.nn.Parameter):
+            vision_projector.out_scale.fill_(float(init_scale))
+
+    # Widen effective out_scale clamp to [-max_scale, max_scale] if underlying module clamps at 0.15
+    setattr(vision_projector, "max_out_scale", float(max_scale))
+    if hasattr(vision_projector, "forward_with_grids") and not getattr(vision_projector, "_wave2_clamp_wrapped", False):
+        orig_fn = vision_projector.forward_with_grids
+
+        def _widened_forward_with_grids(*args: Any, **kwargs: Any) -> Any:
+            grids = orig_fn(*args, **kwargs)
+            if hasattr(vision_projector, "out_scale"):
+                raw_s = vision_projector.out_scale
+                base_clamped = raw_s.clamp(-0.15, 0.15)
+                wide_clamped = raw_s.clamp(-float(max_scale), float(max_scale))
+                # Only rescale when raw_s exceeds the legacy 0.15 clamp
+                if float(raw_s.detach().abs().item()) > 0.15:
+                    ratio = wide_clamped / base_clamped.sign().mul(base_clamped.abs().clamp_min(1e-6))
+                    for g in grids:
+                        g.tokens = g.tokens * ratio.to(dtype=g.tokens.dtype)
+            return grids
+
+        vision_projector.forward_with_grids = _widened_forward_with_grids  # type: ignore[method-assign]
+        setattr(vision_projector, "_wave2_clamp_wrapped", True)
+
+    return {
+        "reinit_weights": bool(reinit_weights),
+        "init_scale": float(init_scale),
+        "max_scale": float(max_scale),
+        "actual_out_scale": float(vision_projector.out_scale.detach().item())
+        if hasattr(vision_projector, "out_scale")
+        else None,
+    }
+
+
+@torch.no_grad()
+def measure_vision_projector_health(
+    model: Any,
+    preproc_mod: Any,
+    device: torch.device,
+    *,
+    min_proj_diff: float = 0.03,
+) -> dict[str, Any]:
+    """Measures SigLIP2 raw vs projected red-vs-blue inter-sample diff (#352 health gate)."""
+    from run_omni_v3_spark_gpu import encode_image_to_span
+
+    was_training = model.training
+    model.eval()
+    try:
+        red_img = Image.new("RGB", (256, 256), (220, 30, 30))
+        blue_img = Image.new("RGB", (256, 256), (30, 30, 220))
+        r_span, r_raw = encode_image_to_span(model, preproc_mod, red_img, "red", high_res=False, device=device)
+        b_span, b_raw = encode_image_to_span(model, preproc_mod, blue_img, "blue", high_res=False, device=device)
+        raw_diff = float((r_raw.float() - b_raw.float()).abs().mean().item())
+        proj_diff = float((r_span.embeddings.float() - b_span.embeddings.float()).abs().mean().item())
+        proj_std = float(r_span.embeddings.float().std().item())
+        proj_norm = float(r_span.embeddings.float().norm(dim=-1).mean().item())
+        out_scale = float(model.vision_projector.out_scale.detach().item()) if hasattr(model.vision_projector, "out_scale") else 0.0
+    finally:
+        if was_training:
+            model.train()
+            if getattr(model, "vision_encoder", None) is not None:
+                model.vision_encoder.eval()
+            if getattr(model, "audio_encoder", None) is not None:
+                model.audio_encoder.eval()
+
+    return {
+        "raw_red_vs_blue_diff": round(raw_diff, 5),
+        "proj_red_vs_blue_diff": round(proj_diff, 5),
+        "proj_token_std": round(proj_std, 5),
+        "proj_token_norm": round(proj_norm, 5),
+        "vision_out_scale": round(out_scale, 5),
+        "min_threshold": float(min_proj_diff),
+        "passed": bool(proj_diff >= float(min_proj_diff)),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main Wave 2 GPU Training Loop
 # ---------------------------------------------------------------------------
 
@@ -397,15 +503,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--ultravbert-dir", type=Path, default=None)
     ap.add_argument("--ultravbert-init-scale", type=float, default=0.5)
     ap.add_argument("--sealed-box-manifest", type=Path, default=None)
-    ap.add_argument("--lora-rank", type=int, default=32)
-    ap.add_argument("--lora-alpha", type=float, default=32.0)
+    ap.add_argument("--lora-rank", type=int, default=64)
+    ap.add_argument("--lora-alpha", type=float, default=64.0)
     ap.add_argument("--default-image-tokens", type=int, default=64)
     ap.add_argument("--highres-image-tokens", type=int, default=144)
-    ap.add_argument("--stage1-steps", type=int, default=200)
-    ap.add_argument("--stage2-steps", type=int, default=1200)
+    ap.add_argument("--stage1-steps", type=int, default=300)
+    ap.add_argument("--stage2-steps", type=int, default=1400)
     ap.add_argument("--grad-accum", type=int, default=4)
-    ap.add_argument("--stage1-lr", type=float, default=1.5e-4)
-    ap.add_argument("--stage2-lr", type=float, default=8.0e-5)
+    ap.add_argument("--stage1-lr", type=float, default=5.0e-4, help="Stage 1 vision/audio projector LR (#353: 5e-4)")
+    ap.add_argument("--stage2-lr", type=float, default=8.0e-5, help="Stage 2 Modality-LoRA LR")
+    ap.add_argument("--box-head-lr", type=float, default=8.0e-4, help="Dedicated SpatialBoxHeadV3 LR (#351: 5e-4..1e-3)")
+    ap.add_argument("--vision-proj-init-scale", type=float, default=0.06, help="Initial vision_projector.out_scale (#352/#353)")
+    ap.add_argument("--vision-proj-max-scale", type=float, default=0.30, help="Max vision_projector.out_scale clamp (#352/#353)")
+    ap.add_argument("--min-proj-red-blue-diff", type=float, default=0.03, help="Stage-1 red-vs-blue projector health gate (#352)")
+    ap.add_argument("--strict-health-gate", action="store_true", help="Abort Stage 2 if Stage 1 fails proj_red_vs_blue_diff gate.")
+    ap.add_argument("--keep-v21-vision-projector", action="store_true", help="Keep collapsed v2.1 vision_projector weights (default: fresh anti-collapse init).")
     ap.add_argument("--noul-boost", type=float, default=1.0)
     ap.add_argument("--box-weight", type=float, default=0.15)
     ap.add_argument("--max-per-bucket", type=int, default=25000)
@@ -422,6 +534,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ModalityLoRALinear,
         box_iou_and_giou,
     )
+    try:
+        from testforge.modeling.herb_omni_v3 import compute_spatial_box_v3_loss
+    except ImportError:
+        compute_spatial_box_v3_loss = None  # type: ignore[assignment]
     from run_omni_v3_spark_gpu import (
         _load_media_preprocessors,
         _make_gt_mask,
@@ -472,12 +588,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         attach_lora=True,
     ).to(device)
 
-    # Warm-start projectors from v2.1
-    model.vision_projector.load_state_dict(m21.vision_projector.state_dict(), strict=False)
+    # Warm-start audio_projector from v2.1 (ESC-50 97%); by default re-init vision_projector
+    # cleanly with higher out_scale/clamp to eliminate the #352 411x v2.1 projector collapse!
+    if args.keep_v21_vision_projector:
+        model.vision_projector.load_state_dict(m21.vision_projector.state_dict(), strict=False)
     model.audio_projector.load_state_dict(m21.audio_projector.state_dict(), strict=False)
     del m21
     gc.collect()
     torch.cuda.empty_cache()
+
+    proj_cfg_info = configure_vision_projector_anti_collapse(
+        model.vision_projector,
+        init_scale=float(args.vision_proj_init_scale),
+        max_scale=float(args.vision_proj_max_scale),
+        reinit_weights=not bool(args.keep_v21_vision_projector),
+    )
+    print(f"[wave2-init] Anti-collapse vision_projector config: {proj_cfg_info}", flush=True)
 
     # Optional UltraVBERT GPU-SVD warm-start
     if args.arm == "ultravbert_warmstart" and args.ultravbert_dir is not None:
@@ -510,11 +636,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         del uvb_state
         torch.cuda.empty_cache()
 
-    # Optional Cluster A checkpoint warm-start (preserves converged Audio + Joint-AV!)
+    # Optional Cluster A checkpoint warm-start (preserves Audio 97% + AV 100%, skipping collapsed vision_projector!)
     if args.init_omni_v3_ckpt is not None and args.init_omni_v3_ckpt.is_file():
         ckpt_sd = load_file(str(args.init_omni_v3_ckpt), device="cpu")
+        if not args.keep_v21_vision_projector:
+            ckpt_sd = {
+                k: v
+                for k, v in ckpt_sd.items()
+                if not k.startswith("vision_projector.") and not k.startswith("box_head.")
+            }
         miss, unexp = model.load_state_dict(ckpt_sd, strict=False)
-        print(f"[wave2-init] Loaded Cluster A warm-start {args.init_omni_v3_ckpt}: loaded={len(ckpt_sd)} unexp={len(unexp)}", flush=True)
+        print(
+            f"[wave2-init] Loaded Cluster A warm-start {args.init_omni_v3_ckpt}: "
+            f"loaded={len(ckpt_sd)} unexp={len(unexp)} (fresh_vis_proj={not args.keep_v21_vision_projector})",
+            flush=True,
+        )
+
+    init_proj_health = measure_vision_projector_health(
+        model, preproc_mod, device, min_proj_diff=float(args.min_proj_red_blue_diff)
+    )
+    print(f"[wave2-health] Step-0 vision_projector health: {init_proj_health}", flush=True)
 
     # Load Wave 2 real-world vision data pack
     buckets = load_wave2_vision_pack(args.vision_pack_dir, max_per_bucket=args.max_per_bucket, seed=args.seed)
@@ -623,24 +764,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([gold], device=device))
             return loss, {"av": float(loss.item())}
 
-        # stream == "box"
+        # stream == "box" (#351: compute_spatial_box_v3_loss fixes center-collapse + absent-FP!)
         samp = generate_multi_image_box_sample(rng, None, absent_prob=0.25)
         bout = forward_multi_image_box_inline(
             model, preproc_mod, tokenizer, samp["scene"], samp["exemplar"], device=device
         )
-        conf_target = torch.tensor(1.0 if samp["present"] else 0.0, device=device, dtype=torch.float32)
-        conf_loss = F.binary_cross_entropy_with_logits(bout["conf_logit"].float(), conf_target)
-        if samp["present"]:
-            gt = torch.tensor(samp["gt_box"], device=device, dtype=torch.float32)
-            pred = bout["box"].float()
-            _iou, giou = box_iou_and_giou(pred, gt)
-            box_loss = (1.0 - giou) + 2.0 * F.l1_loss(pred, gt)
-            mask_logits = bout["mask_logits"].float()
-            hp, wp = mask_logits.shape
-            mask_loss = F.binary_cross_entropy_with_logits(mask_logits, _make_gt_mask(samp["gt_box"], hp, wp, device))
-            loss = box_loss + mask_loss + 0.5 * conf_loss
+        if compute_spatial_box_v3_loss is not None:
+            ld = compute_spatial_box_v3_loss(
+                bout,
+                samp["gt_box"] if samp["present"] else None,
+                present=bool(samp["present"]),
+                mask_pos_weight=8.0,
+                edge_sigma=0.75,
+                conf_weight=1.5,
+            )
+            loss = ld["loss"]
         else:
-            loss = conf_loss
+            conf_target = torch.tensor(1.0 if samp["present"] else 0.0, device=device, dtype=torch.float32)
+            conf_loss = F.binary_cross_entropy_with_logits(bout["conf_logit"].float(), conf_target)
+            if samp["present"]:
+                gt = torch.tensor(samp["gt_box"], device=device, dtype=torch.float32)
+                pred = bout["box"].float()
+                _iou, giou = box_iou_and_giou(pred, gt)
+                box_loss = (1.0 - giou) + 2.0 * F.l1_loss(pred, gt)
+                mask_logits = bout["mask_logits"].float()
+                hp, wp = mask_logits.shape
+                mask_loss = F.binary_cross_entropy_with_logits(mask_logits, _make_gt_mask(samp["gt_box"], hp, wp, device))
+                loss = box_loss + mask_loss + 1.5 * conf_loss
+            else:
+                mask_logits = bout["mask_logits"].float()
+                loss = F.binary_cross_entropy_with_logits(mask_logits, torch.zeros_like(mask_logits)) + 1.5 * conf_loss
         return loss, {"box": float(loss.item())}
 
     def _run_stage(stage_name: str, steps: int, lr: float, *, train_lora: bool) -> list[dict[str, Any]]:
@@ -648,19 +801,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             return []
         for p in model.parameters():
             p.requires_grad_(False)
-        for mod in (model.vision_projector, model.audio_projector, model.box_head):
+        proj_params: list[torch.nn.Parameter] = []
+        box_params: list[torch.nn.Parameter] = []
+        lora_params: list[torch.nn.Parameter] = []
+        for mod in (model.vision_projector, model.audio_projector):
             if mod is not None:
                 for p in mod.parameters():
                     p.requires_grad_(True)
+                    proj_params.append(p)
+        if model.box_head is not None:
+            for p in model.box_head.parameters():
+                p.requires_grad_(True)
+                box_params.append(p)
         if train_lora:
             for name, p in model.named_parameters():
                 if "lora_A" in name or "lora_B" in name:
                     p.requires_grad_(True)
-        trainable = [p for p in model.parameters() if p.requires_grad]
+                    lora_params.append(p)
+        param_groups: list[dict[str, Any]] = []
+        if proj_params:
+            param_groups.append({"params": proj_params, "lr": float(args.stage1_lr if not train_lora else max(lr, 2.5e-4)), "base_lr": float(args.stage1_lr if not train_lora else max(lr, 2.5e-4))})
+        if box_params:
+            param_groups.append({"params": box_params, "lr": float(args.box_head_lr), "base_lr": float(args.box_head_lr)})
+        if lora_params:
+            param_groups.append({"params": lora_params, "lr": float(lr), "base_lr": float(lr)})
+        trainable = [p for pg in param_groups for p in pg["params"]]
         n_train = sum(p.numel() for p in trainable)
-        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+        opt = torch.optim.AdamW(param_groups, weight_decay=0.01)
         warmup = max(10, int(0.08 * steps))
-        print(f"[{stage_name}] steps={steps} lr={lr} trainable_params={n_train}", flush=True)
+        print(f"[{stage_name}] steps={steps} lr={lr} box_lr={args.box_head_lr} trainable_params={n_train}", flush=True)
         model.train()
         model.vision_encoder.eval()
         model.audio_encoder.eval()
@@ -674,7 +843,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prog = (step - warmup) / float(max(1, steps - warmup))
                 scale = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in opt.param_groups:
-                pg["lr"] = lr * scale
+                pg["lr"] = pg["base_lr"] * scale
             opt.zero_grad(set_to_none=True)
             for _ in range(args.grad_accum):
                 st = _pick_stream()
@@ -693,8 +862,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Stage 1: Projector + BoxHead alignment (LoRA frozen)
     h1 = _run_stage("wave2_stage1_proj", args.stage1_steps, args.stage1_lr, train_lora=False)
+    stage1_proj_health = measure_vision_projector_health(
+        model, preproc_mod, device, min_proj_diff=float(args.min_proj_red_blue_diff)
+    )
+    print(f"[wave2-health] Post-Stage-1 vision_projector health gate: {stage1_proj_health}", flush=True)
+    if not stage1_proj_health["passed"]:
+        msg = f"Stage-1 vision_projector health gate FAILED (proj_red_vs_blue_diff={stage1_proj_health['proj_red_vs_blue_diff']} < {args.min_proj_red_blue_diff})!"
+        if args.strict_health_gate:
+            raise RuntimeError(msg)
+        print(f"[wave2-health] WARNING: {msg} Continuing because --strict-health-gate is off.", flush=True)
+
     # Stage 2: Joint Projector + BoxHead + ContextVar-gated Modality-LoRA (base backbone 100% frozen!)
     h2 = _run_stage("wave2_stage2_lora", args.stage2_steps, args.stage2_lr, train_lora=True)
+    final_proj_health = measure_vision_projector_health(
+        model, preproc_mod, device, min_proj_diff=float(args.min_proj_red_blue_diff)
+    )
+    print(f"[wave2-health] Final vision_projector health: {final_proj_health}", flush=True)
 
     # Verify exact 0.000000 text-only parity!
     zero_diff = eval_text_zero_diff(model, m114, tokenizer, device=device)
@@ -731,6 +914,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         },
         "data_counts": counts,
         "stream_probs": stream_probs,
+        "vision_projector_init": proj_cfg_info,
+        "vision_projector_health": {
+            "step0": init_proj_health,
+            "post_stage1": stage1_proj_health,
+            "final": final_proj_health,
+        },
         "text_zero_diff_check": zero_diff,
         "final_box_sealed_v1": box_eval,
         "stage1_history": h1,

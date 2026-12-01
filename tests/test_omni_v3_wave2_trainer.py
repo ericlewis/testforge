@@ -14,6 +14,7 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
 from train_omni_v3_wave2 import (  # noqa: E402
     CANONICAL_BUCKETS,
     build_wave2_stream_probs,
+    configure_vision_projector_anti_collapse,
     format_natural_vision_prompt,
     has_literal_placeholder_leak,
     load_wave2_vision_pack,
@@ -151,3 +152,46 @@ def test_build_wave2_stream_probs_sums_to_one() -> None:
     names = {n for n, _ in probs}
     assert set(CANONICAL_BUCKETS).issubset(names)
     assert {"audio", "av", "box"}.issubset(names)
+
+
+def test_configure_vision_projector_anti_collapse_raises_scale_and_clamp() -> None:
+    import torch
+    from testforge.modeling.herb_omni_v3 import NaFlexPixelShuffleProjector
+
+    proj = NaFlexPixelShuffleProjector(in_dim=32, hidden_dim=32, out_dim=16, scale=2, max_tokens=16)
+    with torch.no_grad():
+        proj.fc2.weight.zero_()
+        proj.out_scale.fill_(0.02)
+
+    info = configure_vision_projector_anti_collapse(proj, init_scale=0.06, max_scale=0.30, reinit_weights=True)
+    assert abs(info["actual_out_scale"] - 0.06) < 1e-6
+    assert proj.fc2.weight.abs().max().item() > 0.0
+
+    # Verify widened clamp allows out_scale=0.25 (> legacy 0.15 cap) to scale tokens proportionally
+    x = torch.randn(1, 16, 32)
+    shapes = torch.tensor([[4, 4]], dtype=torch.long)
+    with torch.no_grad():
+        proj.out_scale.fill_(0.15)
+        out_015 = proj.forward_with_grids(x, shapes)[0].tokens.clone()
+        proj.out_scale.fill_(0.25)
+        out_025 = proj.forward_with_grids(x, shapes)[0].tokens.clone()
+    ratio = (out_025.norm() / out_015.norm()).item()
+    assert abs(ratio - (0.25 / 0.15)) < 1e-3, f"Expected ~1.667 ratio, got {ratio}"
+
+
+def test_normalize_wave2_record_ic_bucket_names() -> None:
+    base = {
+        "image_bytes": b"\x89PNG\r\n\x1a\n",
+        "question": "Is the screen cracked?",
+        "options_json": json.dumps({"opt_0": "yes", "opt_1": "no"}),
+        "gold_key": "opt_0",
+    }
+    r_a = normalize_wave2_record({**base, "bucket": "A_general_vqa", "question_type": "choice"})
+    r_b = normalize_wave2_record({**base, "bucket": "B_binary_noul", "question_type": "noul", "gold_key": "true"})
+    r_c = normalize_wave2_record({**base, "bucket": "C_fine_grained_defect", "question_type": "choice"})
+    r_d = normalize_wave2_record({**base, "bucket": "D_highres_detail", "question_type": "choice"})
+    assert r_a is not None and r_a["bucket"] == "vqa_mcq" and r_a["high_res"] is False
+    assert r_b is not None and r_b["bucket"] == "binary_noul" and r_b["kind"] == "noul"
+    assert r_c is not None and r_c["bucket"] == "defect_attribute" and r_c["high_res"] is True
+    assert r_d is not None and r_d["bucket"] == "defect_attribute" and r_d["high_res"] is True
+
