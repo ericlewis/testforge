@@ -70,8 +70,7 @@ if [ "$RUN_V115_WISE_A50_DI03" = "1" ]; then
     --kit-dir "$KIT_DIR" --suite-dir "$SUITE_DIR" \
     > "$OUT_DIR/di03_full_o1_wise_a50.log" 2>&1 || echo "[wave2-8gpu] WARNING: wise_a50 DI 0.3 pre-flight exited non-zero"
   if [ -f "$DI_OUT/scored/scores.json" ]; then
-    "$HF_BIN" buckets sync "$DI_OUT" "$B/ablation_20261129/herb150m_v115_campaign/di03_full_o1_wise_a50" --exclude "**/shards/**"
-    echo "[wave2-8gpu] Stage 0.5 wise_a50 Official DI 0.3 synced!"
+    "$HF_BIN" buckets sync "$DI_OUT" "$B/ablation_20261129/herb150m_v115_campaign/di03_full_o1_wise_a50" --exclude "shards/*" --exclude "*/shards/*" || echo "[wave2-8gpu] WARNING: HF Bucket sync 403/failed (kept on /dev/shm)"
   fi
 fi
 
@@ -185,7 +184,7 @@ if [ -f "$REPO_DIR/src/testforge/eval/vision_ood_gate.py" ]; then
 fi
 
 echo "[wave2-8gpu] Stage 3: Direct Vast -> HF Bucket sync at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-"$HF_BIN" buckets sync "$OUT_DIR" "$OUT_B"
+"$HF_BIN" buckets sync "$OUT_DIR" "$OUT_B" --exclude "shards/*" --exclude "*/shards/*" || echo "[wave2-8gpu] WARNING: HF Bucket sync failed (outputs safe in $OUT_DIR until offloaded!)"
 if [ "$FAILS" -eq 0 ]; then
   echo "OK" > "$WORK_ROOT/campaign.done"
 else

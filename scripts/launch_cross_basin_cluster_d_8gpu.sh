@@ -207,7 +207,7 @@ PYEOF
 echo "[cluster-d] Selected #1 Winner for Official Full 140k DI 0.3: $WINNER_DIR"
 
 # Intermediate sync BEFORE full DI 0.3
-"$HF_BIN" buckets sync "$OUT_DIR" "$OUT_B" --exclude "**/shards/**"
+"$HF_BIN" buckets sync "$OUT_DIR" "$OUT_B" --exclude "shards/*" --exclude "*/shards/*" || echo "[cluster-d] WARNING: intermediate HF Bucket sync failed (outputs safe in $OUT_DIR)"
 
 PYTHONPATH="$REPO_DIR/src:$REPO_DIR:$KIT_DIR" "$PY_BIN" "$REPO_DIR/src/testforge/eval/native_di03_8gpu.py" \
   --mode full --orders 1 --gpus 8 --no-wandb \
@@ -222,7 +222,7 @@ PYTHONPATH="$REPO_DIR/src:$REPO_DIR:$KIT_DIR" "$PY_BIN" "$REPO_DIR/src/testforge
   --kit-dir "$KIT_DIR" --suite-dir "$SUITE_DIR"
 
 echo "[cluster-d] Stage 4: Final Direct Vast -> HF Bucket sync at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-"$HF_BIN" buckets sync "$OUT_DIR" "$OUT_B" --exclude "**/shards/**"
+"$HF_BIN" buckets sync "$OUT_DIR" "$OUT_B" --exclude "shards/*" --exclude "*/shards/*" || echo "[cluster-d] WARNING: final HF Bucket sync failed (outputs safe in $OUT_DIR until offloaded!)"
 if [ "$FAILS" -eq 0 ]; then
   echo "OK" > "$WORK_ROOT/campaign.done"
 else

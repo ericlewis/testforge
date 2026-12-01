@@ -560,8 +560,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _make_gt_mask,
         encode_audio_to_span,
         encode_image_to_span,
-        eval_sealed_box,
-        eval_text_zero_diff,
+        eval_sealed_multi_image_box,
+        eval_text_probes,
         forward_decision_inline,
         forward_multi_image_box_inline,
         generate_multi_image_box_sample,
@@ -673,6 +673,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model, preproc_mod, device, min_proj_diff=float(args.min_proj_red_blue_diff)
     )
     print(f"[wave2-health] Step-0 vision_projector health: {init_proj_health}", flush=True)
+    text_probes_before = eval_text_probes(model, m114, tokenizer, device)
 
     # Load Wave 2 real-world vision data pack
     buckets = load_wave2_vision_pack(args.vision_pack_dir, max_per_bucket=args.max_per_bucket, seed=args.seed)
@@ -897,14 +898,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"[wave2-health] Final vision_projector health: {final_proj_health}", flush=True)
 
     # Verify exact 0.000000 text-only parity!
-    zero_diff = eval_text_zero_diff(model, m114, tokenizer, device=device)
+    text_probes_after = eval_text_probes(model, m114, tokenizer, device)
+    max_diff = float(np.max(np.abs(text_probes_after - text_probes_before)))
+    zero_diff = {"max_abs_logit_diff": max_diff, "exact_zero_passed": bool(max_diff <= 1e-5)}
     print(f"[wave2-verify] text_zero_diff={zero_diff}", flush=True)
-    if float(zero_diff.get("max_abs_logit_diff", 1.0)) > 1e-5:
+    if max_diff > 1e-5:
         raise RuntimeError(f"Text zero-diff invariant violated: {zero_diff}")
 
     box_eval = None
     if args.sealed_box_manifest is not None and args.sealed_box_manifest.is_file():
-        box_eval = eval_sealed_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device=device)
+        box_eval = eval_sealed_multi_image_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device)
         print(f"[wave2-eval] sealed_box={box_eval}", flush=True)
 
     # Export flat safetensors delta compatible with eval_omni_v3_vs_v21.py & Candle omni_v3.rs
