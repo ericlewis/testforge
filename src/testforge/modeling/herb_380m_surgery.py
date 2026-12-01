@@ -32,7 +32,7 @@ HERB_380M_CONFIG_DEFAULTS: dict[str, Any] = {
     "tie_word_embeddings": False,
 }
 
-_KNOWN_PREFIXES: tuple[str, ...] = ("backbone.", "enc.", "model.", "ultrabert.")
+_KNOWN_PREFIXES: tuple[str, ...] = ("encoder.", "backbone.", "enc.", "model.", "ultrabert.")
 
 _LAYER_KEY_ALIASES: dict[str, str] = {
     "attn_norm.weight": "input_layernorm.weight",
@@ -111,7 +111,17 @@ def convert_vela3_fast_state_dict(
     sliced_embed_shape: list[int] | None = None
     seen_canonical: set[str] = set()
 
+    # In real vllm-sr/vela3-fast/model.safetensors, backbone keys live under `encoder.*`
+    # while top-level `norm.{weight,bias}` belong to Vela's head LayerNorm — never let
+    # top-level head `norm.weight` overwrite `encoder.norm.weight`!
+    has_prefixed_backbone_norm = any(
+        k != "norm.weight" and _strip_known_prefixes(k) == "norm.weight" for k in vela_sd
+    )
+
     for raw_key, tensor in vela_sd.items():
+        if raw_key == "norm.weight" and has_prefixed_backbone_norm:
+            dropped_keys.append(raw_key)
+            continue
         norm_key = _strip_known_prefixes(raw_key)
 
         if _is_vela_head_key(norm_key):

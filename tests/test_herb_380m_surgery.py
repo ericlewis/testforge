@@ -53,9 +53,15 @@ def _make_synthetic_vela_sd(
     return sd
 
 
-@pytest.mark.parametrize("in_prefix", ["", "backbone.", "enc."])
+@pytest.mark.parametrize("in_prefix", ["", "backbone.", "enc.", "encoder."])
 def test_convert_vela3_fast_state_dict_slices_vocab_and_drops_head(in_prefix: str) -> None:
     vela_sd = _make_synthetic_vela_sd(prefix=in_prefix, vocab_size=49160, use_norm_aliases=(in_prefix == "enc."))
+    if in_prefix == "encoder.":
+        # Real vllm-sr/vela3-fast has BOTH `encoder.norm.weight` (backbone RMSNorm) and top-level
+        # `norm.weight`/`norm.bias` (Vela head LayerNorm) — verify backbone norm is preserved!
+        vela_sd["encoder.norm.weight"] = torch.full((1024,), 2.5, dtype=torch.bfloat16)
+        vela_sd["norm.weight"] = torch.full((1024,), 9.9, dtype=torch.float32)
+        vela_sd["norm.bias"] = torch.zeros(1024, dtype=torch.float32)
     orig_embed = vela_sd[f"{in_prefix}embed_tokens.weight"]
 
     converted, report = convert_vela3_fast_state_dict(vela_sd, target_vocab_size=49152, prefix="backbone.")
@@ -71,7 +77,12 @@ def test_convert_vela3_fast_state_dict_slices_vocab_and_drops_head(in_prefix: st
     # 1 embed + 24 * 9 layer tensors + 1 norm = 218
     assert len(report["copied_keys"]) == 218
     assert len(converted) == 218
-    assert len(report["dropped_keys"]) == 5
+    if in_prefix == "encoder.":
+        assert torch.allclose(converted["backbone.norm.weight"].float(), torch.full((1024,), 2.5))
+        assert "norm.weight" in report["dropped_keys"]
+        assert "norm.bias" in report["dropped_keys"]
+    else:
+        assert len(report["dropped_keys"]) == 5
     for dropped_name in ("w_p.weight", "w_q.weight", "w_o.weight", "cls_mlp.0.weight", "log_tau"):
         assert f"{in_prefix}{dropped_name}" in report["dropped_keys"]
     del vela_sd, converted, orig_embed, out_embed
