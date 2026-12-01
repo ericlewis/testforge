@@ -418,6 +418,25 @@ def verify_herb_site(
                 },
                 "claim",
             ),
+            (
+                "herb_systemone_span_evidence",
+                {
+                    "model": "herb-150m",
+                    "state": {
+                        "document": 'Operator remarked: "Invoice INV-827 was cleared by audit on Oct 19." All ledger entries match.'
+                    },
+                    "questions": {
+                        "evidence": {
+                            "type": "span",
+                            "mode": "evidence",
+                            "target": "document",
+                            "instructions": "Highlight the exact factual clause proving whether Invoice INV-827 was cleared.",
+                            "threshold": 0.35,
+                        }
+                    },
+                },
+                "document",
+            ),
         ]
 
         for check_name, payload, target_key in span_cases:

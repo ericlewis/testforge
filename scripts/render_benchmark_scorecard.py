@@ -79,7 +79,10 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_ce_o4_dir = bucket_dir / "ablation_20261129" / "herb150m_cluster_e_di435_campaign" / "di03_full_o4_winner" / "scored"
     di_ce_o1_path = di_ce_o1_dir / "scores.json"
     di_ce_o4_path = di_ce_o4_dir / "scores.json"
+    di_ch_380m_dir = bucket_dir / "eval_harness" / "herb380m_cluster_h_repaired_di03_o1"
+    di_ch_380m_path = di_ch_380m_dir / "scores.json"
     di_wise_path = bucket_dir / "research" / "omni_v3_wave2_8gpu_campaign" / "di03_full_o1_wise_a50" / "scored" / "scores.json"
+    span_ev_v5_path = bucket_dir / "eval_harness" / "span_evidence_v5_sealed_grade_20261201.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
     router_lora_v2_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v2.json"
     router_lora_v1_path = bucket_dir / "eval_harness" / "router_signal_suite_router_lora_v1.json"
@@ -114,7 +117,9 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_cd_o4 = _load_json(di_cd_o4_path)
     di_ce_o1 = _load_json(di_ce_o1_path)
     di_ce_o4 = _load_json(di_ce_o4_path)
+    di_ch_380m = _load_json(di_ch_380m_path)
     di_wise = _load_json(di_wise_path)
+    span_ev_v5 = _load_json(span_ev_v5_path)
     router = _load_json(router_path)
     router_lora = _load_json(router_lora_path)
     mm_cal = _load_json(mm_cal_path)
@@ -206,6 +211,7 @@ def render_scorecard(bucket_dir: Path) -> str:
         ("`Cluster D ba_wisea50_f0_s1000` (`o4`)", di_cd_o4, "herb150m_cross_basin_kd_campaign/di03_full_o4_winner/scored/scores.json"),
         ("`Cluster E di435 winner` (`o1`)", di_ce_o1, "herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/scores.json"),
         ("`Cluster E di435 winner` (`o4`)", di_ce_o4, "herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/scores.json"),
+        ("**`Herb-380M Cluster H` (`soup_ch_380m_noul_repaired`, `o1`)**", di_ch_380m, "eval_harness/herb380m_cluster_h_repaired_di03_o1/scores.json"),
     ):
         if rec:
             sb = rec.get("scores") or {}
@@ -387,6 +393,32 @@ def render_scorecard(bucket_dir: Path) -> str:
             lo = min(float(r["di_fixed1k"]) for r in comm_rows)
             hi = max(float(r["di_fixed1k"]) for r in comm_rows)
             lines.append(f"| `h380_comm_*` + `soup_H380_comm` (`6` narrow shards) | {lo:.2f}–{hi:.2f} | Narrow `commercial_clean` collapse (`arcC 0.00%`) |")
+
+    if _has_di03_run(di_ch_380m_dir):
+        lines.extend(
+            render_di03_diff_section(
+                di_v114_dir,
+                di_ch_380m_dir,
+                heading="## 10. Cluster H `Herb-380M` (`soup_ch_380m_noul_repaired`) DI 0.3 Per-Benchmark Diff (`o1` vs `v1.1.4`)",
+                pending_label="eval_harness/herb380m_cluster_h_repaired_di03_o1/",
+            )
+        )
+
+    if span_ev_v5 and isinstance(span_ev_v5.get("overall"), dict):
+        ov = span_ev_v5["overall"]
+        ex = ov.get("exact_span") or {}
+        ab = ov.get("abstention") or {}
+        ct = ov.get("contract") or {}
+        lines.extend(
+            [
+                "",
+                "## 11. Live Certified `span_evidence_v5` (`ericlewis/herb-150m@2a4b4ee`, `span_eval_sealed_v1` `n=40`)",
+                "",
+                "| Adapter Mode | Exact Span F1 | Soft IoU@50 F1 | Abstention AUROC | Absent FP Rate | Contract Violations | Source Receipt |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+                f"| **`span_evidence` (`v5`, live L4 `3.51–3.68 ms`)** | **{_f4(ex.get('f1'))}** | **{_f4((ov.get('soft_span_iou50') or {}).get('f1'))}** | **{_f4(ab.get('auroc'))}** | **{_pct(ab.get('absent_fp_rate'))}** | `{ct.get('violation_count', 0)}` | `eval_harness/span_evidence_v5_sealed_grade_20261201.json` |",
+            ]
+        )
 
     lines.append("")
     return "\n".join(lines)

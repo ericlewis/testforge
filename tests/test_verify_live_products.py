@@ -166,6 +166,24 @@ def test_verify_herb_site_span_checks_validate_verbatim_unicode_and_emoji_offset
                         }
                     }).encode(),
                 )
+            if "evidence" in qs:
+                doc = req["state"]["document"]
+                clause = "Invoice INV-827 was cleared by audit on Oct 19"
+                start = doc.index(clause)
+                return (
+                    200,
+                    {"server-timing": "infer;dur=3.9"},
+                    json.dumps({
+                        "answers": {
+                            "evidence": {
+                                "type": "span",
+                                "mode": "evidence",
+                                "present_prob": 0.99,
+                                "spans": [{"text": clause, "start": start, "end": start + len(clause), "label": "evidence", "confidence": 0.98}],
+                            }
+                        }
+                    }).encode(),
+                )
             return (
                 200,
                 {"x-herb-upstream": "herb-150m"},
@@ -174,7 +192,7 @@ def test_verify_herb_site_span_checks_validate_verbatim_unicode_and_emoji_offset
         return 404, {}, b""
 
     res = mod.verify_herb_site(expect_span=True, http_fn=span_http)
-    assert len(res) == 9
+    assert len(res) == 10
     assert all(r.passed for r in res), [r for r in res if not r.passed]
 
 
