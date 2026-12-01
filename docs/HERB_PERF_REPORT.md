@@ -139,12 +139,16 @@ Load-time FP32 pre-merged `TaskLoRALinear` (`HERB_LORA_PREMERGE=true`, commit `e
 
 ---
 
-## 7. Wave 6 `herb-omni` `box` Vectorized `SepConv2dBlock` (`3.07×` Speedup, `78084f0`)
+## 7. Wave 6a+6b `herb-omni` `box` Vectorized `SepConv2dBlock` + Fused QKV/KV (`3.64×` Live L4 Speedup, `cc2b598`)
 
-Per-stage CUDA micro-profiling of `ericlewis/herb-omni-fp8` (`hp=19, wp=26`) revealed that `SpatialBoxHead`'s two `SepConv2dBlock`s (`conv1`, `conv2`) consumed **`13.64 ms` (`60%`)** of the `22.76 ms` `box_1q` forward pass (`backbone = 6.56ms`, `static_feats = 0.36ms`, `pre = 0.34ms`, `attn = 3.05ms`, `mask_edge_conf = 0.73ms`) because Candle's non-cuDNN `conv2d(..., groups=256)` launched `256 × 2 = 512` sequential `narrow + im2col + SGEMM` kernels. Replacing grouped depthwise `conv2d` with **vectorized 9-tap shift-and-multiply** and `1×1` pointwise `conv2d` with **zero-permute CHW `matmul`** (`78084f0`, `56/56` Rust tests PASS) delivered (`~/bucket/perf/wave6_box_sepconv_20261201/blossom_omni_fp8_box_wave6_receipt.json`, GB10 `n=25`):
+Per-stage CUDA micro-profiling of `ericlewis/herb-omni-fp8` (`hp=19, wp=26`) revealed that `SpatialBoxHead`'s two `SepConv2dBlock`s (`conv1`, `conv2`) consumed **`13.64 ms` (`60%`)** of the `22.76 ms` `box_1q` forward pass (`backbone = 6.56ms`, `static_feats = 0.36ms`, `pre = 0.34ms`, `attn = 3.05ms`, `mask_edge_conf = 0.73ms`) because Candle's non-cuDNN `conv2d(..., groups=256)` launched `256 × 2 = 512` sequential `narrow + im2col + SGEMM` kernels. Wave 6a (`78084f0`) replaced grouped depthwise `conv2d` with **vectorized 9-tap shift-and-multiply** and `1×1` pointwise `conv2d` with **zero-permute CHW `matmul`**; Wave 6b (`cc2b598`, `57/57` Rust tests PASS) added fused `PyTorchMha` QKV/KV, fused `Siglip2Attention` QKV, lazy `OnceLock<BoxImageStaticFeats>` on `MediaContext`, packed single D2H sync, `NORM_LUT`, GPU-thread `MediaContextCache` LRU eviction (`#598`), and `rank_gate []|[1]` tolerance (`#601`).
 
-| Case (`ericlewis/herb-omni-fp8` GB10) | Baseline (`19a35e6`) | Wave 6 (`78084f0`, `p50 / p95`) | Speedup | Parity |
-|---|---:|---:|---:|---|
-| `box_1q` (`infer`) | `22.76 ms` | **`7.42 / 7.83 ms`** (`total 7.54ms`) | **`3.07×` (`-15.34ms`)** | Bit-identical (`0.0000` diff) |
-| `box_4q` (`infer`) | `33.58 ms` | **`14.34 / 14.91 ms`** (`total 14.47ms`) | **`2.34×` (`-19.24ms`)** | Bit-identical across all 4 boxes |
-| `img_qa_1q` (`noul`) | `9.66 ms` | **`7.97 / 8.77 ms`** (`total 8.19ms`) | Zero regression | Bit-identical (`0.561116757`) |
+- **GB10 Receipt (`blossom`, `n=25`):** `~/bucket/perf/wave6_box_sepconv_20261201/blossom_omni_fp8_box_wave6_receipt.json`
+- **Live Production L4 Receipt (`https://herb.ericlewis.ai/v1/systemone`, `rust-sha-cc2b598`, `640×480` PNG, `no-store`, `n=15`):** `~/bucket/perf/live_wave6_box_20261201/live_l4_omni_fp8_wave6_cc2b598.json`
+
+| Case (`ericlewis/herb-omni-fp8`) | GB10 Base (`19a35e6`) | GB10 Wave 6a (`78084f0`) | Live L4 Wave 3b (`5baeeb9`) | **Live L4 Wave 6a+6b (`cc2b598`, `p50 / p95`)** | Live L4 Speedup / Notes |
+|---|---:|---:|---:|---:|---|
+| `box_1q_warm` (`infer`) | `22.76 ms` | `7.42 / 7.83 ms` | `21.79 ms` | **`5.98 / 6.45 ms`** (`min 5.61ms`, `total 7.11ms`) | **`3.64×` faster** (SUB-6ms live, `0` out tok) |
+| `box_4q_warm` (`infer`) | `33.58 ms` | `14.34 / 14.91 ms` | `25.62 ms` (`84.03ms` W2) | **`11.97 / 12.15 ms`** (`total 13.15ms`) | **`7.02×` vs W2 / `2.14×` vs W3b** (`+1.99ms`/box) |
+| `img_qa_1q_warm` (`noul`) | `9.66 ms` | `7.97 / 8.77 ms` | — | **`7.22 / 7.89 ms`** (`total 8.73ms`) | `media_pre=0.00ms, media_enc=0.00ms` |
+| `box_1q_cold_miss` (`640×480`) | — | — | — | `infer 8.12ms`, **`total 15.11 / 15.21 ms`** | `media_pre=3.24ms`, `media_enc=2.41ms` |
