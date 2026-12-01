@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import io
 import json
 import math
@@ -410,19 +411,35 @@ def configure_vision_projector_anti_collapse(
         if hasattr(vision_projector, "out_scale") and isinstance(vision_projector.out_scale, torch.nn.Parameter):
             vision_projector.out_scale.fill_(float(init_scale))
 
-    # Widen effective out_scale clamp to [-max_scale, max_scale] if underlying module clamps at 0.15
+    # Widen effective out_scale clamp to [-max_scale, max_scale] ONLY when the underlying module clamp is narrower.
     setattr(vision_projector, "max_out_scale", float(max_scale))
-    if hasattr(vision_projector, "forward_with_grids") and not getattr(vision_projector, "_wave2_clamp_wrapped", False):
+    native_max = getattr(vision_projector, "OUT_SCALE_MAX", None)
+    if native_max is None:
+        native_max_f = 0.15
+        if hasattr(vision_projector, "forward_with_grids"):
+            try:
+                if "clamp(-0.30" in inspect.getsource(vision_projector.forward_with_grids):
+                    native_max_f = 0.30
+            except (OSError, TypeError):
+                pass
+    else:
+        native_max_f = float(native_max)
+
+    if (
+        float(max_scale) > native_max_f + 1e-6
+        and hasattr(vision_projector, "forward_with_grids")
+        and not getattr(vision_projector, "_wave2_clamp_wrapped", False)
+    ):
         orig_fn = vision_projector.forward_with_grids
 
         def _widened_forward_with_grids(*args: Any, **kwargs: Any) -> Any:
             grids = orig_fn(*args, **kwargs)
             if hasattr(vision_projector, "out_scale"):
                 raw_s = vision_projector.out_scale
-                base_clamped = raw_s.clamp(-0.15, 0.15)
+                base_clamped = raw_s.clamp(-native_max_f, native_max_f)
                 wide_clamped = raw_s.clamp(-float(max_scale), float(max_scale))
-                # Only rescale when raw_s exceeds the legacy 0.15 clamp
-                if float(raw_s.detach().abs().item()) > 0.15:
+                # Only rescale when raw_s exceeds the underlying native clamp
+                if float(raw_s.detach().abs().item()) > native_max_f:
                     ratio = wide_clamped / base_clamped.sign().mul(base_clamped.abs().clamp_min(1e-6))
                     for g in grids:
                         g.tokens = g.tokens * ratio.to(dtype=g.tokens.dtype)

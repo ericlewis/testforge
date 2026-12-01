@@ -656,6 +656,8 @@ class NaFlexPixelShuffleProjector(nn.Module):
     (e.g. `64 / 100 / 144` patches/image per `#143`/`#146` L4 token budget).
     """
 
+    OUT_SCALE_MAX: float = 0.30
+
     def __init__(
         self,
         in_dim: int = 768,
@@ -717,7 +719,7 @@ class NaFlexPixelShuffleProjector(nn.Module):
         cat_x = torch.cat(packed_list, dim=0)
         raw = self.fc2(self.act(self.fc1(self.norm(cat_x))))
         normed = F.layer_norm(raw.float(), (raw.shape[-1],)).to(dtype=raw.dtype)
-        scaled = normed * self.out_scale.clamp(-0.30, 0.30).to(dtype=raw.dtype)
+        scaled = normed * self.out_scale.clamp(-self.OUT_SCALE_MAX, self.OUT_SCALE_MAX).to(dtype=raw.dtype)
 
         results: list[ProjectedVisionGrid] = []
         for chunk, (hp, wp, hg, wg) in zip(scaled.split(lengths, dim=0), meta):
