@@ -90,6 +90,13 @@ DEFAULT_V2_COMM_PATH = (
     / "herb_380m_v2_pack"
     / "herb_380m_v2_commercial_clean.parquet"
 )
+DEFAULT_REASONING_V2_PATH = (
+    Path.home()
+    / "bucket"
+    / "data_packs"
+    / "commercial_clean_reasoning_v2"
+    / "commercial_clean_reasoning_v2.parquet"
+)
 
 SCHEMA_VERSION = "from_scratch_pretrain_corpus_v1"
 DEFAULT_SEQ_LEN = 512
@@ -97,6 +104,7 @@ DEFAULT_MLM_TRAIN_TOKENS = 4_000_000
 DEFAULT_MLM_VAL_TOKENS = 256_000
 DEFAULT_DECISION_TRAIN_ROWS = 16_000
 DEFAULT_DECISION_VAL_ROWS = 1_600
+DEFAULT_SHARD_ROWS = 10_000
 DEFAULT_MASK_PROB = 0.15
 DEFAULT_MEAN_SPAN_LEN = 3.0
 
@@ -705,6 +713,183 @@ def _load_broad_qa_prose_docs(
     return docs
 
 
+def _load_code_prose_docs(
+    *,
+    max_chars: int,
+    seed: int,
+    allow_stream: bool,
+    strict_osi_only: bool,
+    stage2_reasoning_path: Path,
+) -> list[ProseDocument]:
+    """Stream permissive Stack-Edu code, with fallback to MBPP & Reasoning v2 Python traces."""
+    docs: list[ProseDocument] = []
+    total_chars = 0
+
+    def _add_doc(doc: ProseDocument) -> bool:
+        nonlocal total_chars
+        docs.append(doc)
+        total_chars += len(doc.text)
+        return total_chars >= max_chars
+
+    if allow_stream:
+        try:
+            from datasets import load_dataset
+
+            # 1. Primary streaming permissive code: bigcode/the-stack-smol-xl (`content` + `max_stars_repo_licenses`)
+            for subset in ("data/python", "data/rust", "data/javascript", "data/typescript"):
+                if total_chars >= max_chars:
+                    break
+                try:
+                    ds = load_dataset(
+                        "bigcode/the-stack-smol-xl",
+                        data_dir=subset,
+                        split="train",
+                        streaming=True,
+                    )
+                    ds = ds.shuffle(seed=seed + len(docs), buffer_size=256)
+                    for idx, row in enumerate(ds):
+                        txt = str(row.get("content") or row.get("text") or "").strip()
+                        if len(txt) < 120:
+                            continue
+                        raw_lics = (
+                            row.get("max_stars_repo_licenses")
+                            or row.get("licenses")
+                            or row.get("license")
+                            or []
+                        )
+                        lic_list = (
+                            [raw_lics]
+                            if isinstance(raw_lics, str)
+                            else [str(x) for x in raw_lics if str(x).strip()]
+                            if isinstance(raw_lics, Sequence)
+                            else []
+                        )
+                        clean_lic = next(
+                            (x for x in lic_list if classify_license_tier(x) == "commercial_clean"),
+                            "",
+                        )
+                        if not clean_lic or any(
+                            tok in x.lower() for x in lic_list for tok in ("gpl", "agpl", "nc", "cc-by-sa")
+                        ):
+                            continue
+                        if _add_doc(
+                            ProseDocument(
+                                doc_id=f"stacksmol_{_stable_hash(txt[:256] + f'_{idx}')}",
+                                text=txt[:8000],
+                                source="stack_smol_xl",
+                                source_repo="bigcode/the-stack-smol-xl",
+                                license_name=clean_lic,
+                                split="train",
+                            )
+                        ):
+                            break
+                except Exception:
+                    continue
+
+            # 2. Optional secondary: HuggingFaceTB/stack-edu (only when inline text/content exists)
+            if total_chars < max_chars:
+                for lang in ("Python", "Rust"):
+                    if total_chars >= max_chars:
+                        break
+                    try:
+                        ds = load_dataset("HuggingFaceTB/stack-edu", name=lang, split="train", streaming=True)
+                        for idx, row in enumerate(ds):
+                            txt = str(row.get("text") or row.get("content") or "").strip()
+                            if len(txt) < 120:
+                                break
+                            lic = str(row.get("license") or "Apache-2.0").strip()
+                            if strict_osi_only and classify_license_tier(lic) != "commercial_clean":
+                                continue
+                            if _add_doc(
+                                ProseDocument(
+                                    doc_id=f"stackedu_{lang.lower()}_{_stable_hash(txt[:256] + f'_{idx}')}",
+                                    text=txt[:8000],
+                                    source="stack_edu",
+                                    source_repo="HuggingFaceTB/stack-edu",
+                                    license_name=lic if classify_license_tier(lic) == "commercial_clean" else "Apache-2.0",
+                                    split="train",
+                                )
+                            ):
+                                break
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+
+    # 3. Cached-first fallback: google-research-datasets/mbpp (CC-BY-4.0)
+    if total_chars < max_chars:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            try:
+                p = hf_hub_download(
+                    repo_id="google-research-datasets/mbpp",
+                    filename="full/train-00000-of-00001.parquet",
+                    repo_type="dataset",
+                    local_files_only=True,
+                )
+            except Exception:
+                if not allow_stream:
+                    raise
+                p = hf_hub_download(
+                    repo_id="google-research-datasets/mbpp",
+                    filename="full/train-00000-of-00001.parquet",
+                    repo_type="dataset",
+                    local_files_only=False,
+                )
+            for row in pq.read_table(p, columns=["task_id", "text", "code"]).to_pylist():
+                prompt = str(row.get("text") or "").strip()
+                code = str(row.get("code") or "").strip()
+                txt = f"# {prompt}\n{code}".strip()
+                if len(txt) < 80:
+                    continue
+                if _add_doc(
+                    ProseDocument(
+                        doc_id=f"mbpp_code_{row.get('task_id')}",
+                        text=txt[:8000],
+                        source="mbpp_code",
+                        source_repo="google-research-datasets/mbpp",
+                        license_name="CC-BY-4.0",
+                        split="train",
+                    )
+                ):
+                    break
+        except Exception:
+            pass
+
+    # 4. Local zero-network code fallback: reasoning_v2 python_exec_trace snippets
+    if total_chars < max_chars and stage2_reasoning_path.is_file():
+        try:
+            tbl = pq.read_table(
+                stage2_reasoning_path,
+                columns=["id", "source", "domain_bucket", "state", "license", "license_tier"],
+            )
+            for row in tbl.to_pylist():
+                if str(row.get("domain_bucket") or "") != "python_exec_trace":
+                    continue
+                lic = str(row.get("license") or "")
+                if str(row.get("license_tier") or "") != "commercial_clean" or "karpo" in lic.lower():
+                    continue
+                txt = render_state_lean_start(row.get("state")).strip()
+                if len(txt) < 80:
+                    continue
+                if _add_doc(
+                    ProseDocument(
+                        doc_id=f"r2code_{row.get('id')}",
+                        text=txt[:4000],
+                        source="reasoning_v2_code",
+                        source_repo=str(row.get("source") or "commercial_clean_reasoning_v2"),
+                        license_name=lic or "synthetic-internal",
+                        split="train",
+                    )
+                ):
+                    break
+        except Exception:
+            pass
+
+    return docs
+
+
 def load_mlm_prose_documents(
     *,
     target_tokens: int,
@@ -713,8 +898,9 @@ def load_mlm_prose_documents(
     allow_stream: bool = True,
     strict_osi_only: bool = False,
     broad_qa_path: Path = DEFAULT_BROAD_QA_PATH,
+    stage2_reasoning_path: Path = DEFAULT_REASONING_V2_PATH,
 ) -> list[ProseDocument]:
-    """Gather permissive commercial-clean prose/math/QA documents for packed MLM."""
+    """Gather permissive commercial-clean prose/code/math/QA documents for packed MLM."""
     target_chars = max(80_000, int(target_tokens * 4.5))
     if offline_synthetic:
         return _build_synthetic_prose_docs(
@@ -731,7 +917,7 @@ def load_mlm_prose_documents(
                 text_field="text",
                 license_name="ODC-BY",
                 source_tag="fineweb_edu",
-                max_chars=max(200_000, int(target_chars * 0.45)),
+                max_chars=max(200_000, int(target_chars * 0.35)),
                 seed=seed,
             )
         )
@@ -742,11 +928,20 @@ def load_mlm_prose_documents(
                 text_field="text",
                 license_name="ODC-BY",
                 source_tag="finemath",
-                max_chars=max(120_000, int(target_chars * 0.25)),
+                max_chars=max(120_000, int(target_chars * 0.20)),
                 seed=seed + 17,
             )
         )
 
+    docs.extend(
+        _load_code_prose_docs(
+            max_chars=max(150_000, int(target_chars * 0.25)),
+            seed=seed + 31,
+            allow_stream=allow_stream,
+            strict_osi_only=strict_osi_only,
+            stage2_reasoning_path=stage2_reasoning_path,
+        )
+    )
     docs.extend(_load_cached_hf_prose_docs(max_chars_per_source=max(300_000, target_chars // 3)))
     docs.extend(_load_broad_qa_prose_docs(broad_qa_path, max_chars=max(250_000, target_chars // 4)))
 
@@ -858,11 +1053,20 @@ def _extract_decision_candidate(row: Mapping[str, Any]) -> DecisionCandidate | N
         gold_idx = keys.index(gold_key)
 
     source_family = str(row.get("source_family") or "")
+    domain_bucket = str(row.get("domain_bucket") or "").strip()
     source = str(row.get("source") or source_family or "commercial_clean_pack")
     if "negation" in source_family:
         slice_tag = "negation"
     elif "entity_binding" in source_family or "other_sink" in source_family:
         slice_tag = "entity_other"
+    elif domain_bucket in (
+        "causal_dag",
+        "python_exec_trace",
+        "sci_clinical_nli",
+        "irony_sarcasm",
+        "ragtruth_long_ctx_noul",
+    ):
+        slice_tag = domain_bucket
     elif task_type == "score":
         slice_tag = "score_ordinal"
     elif task_type == "noul":
@@ -897,29 +1101,44 @@ def load_decision_candidates(
     offline_synthetic: bool = False,
     broad_qa_path: Path = DEFAULT_BROAD_QA_PATH,
     v2_comm_path: Path = DEFAULT_V2_COMM_PATH,
+    stage2_reasoning_path: Path = DEFAULT_REASONING_V2_PATH,
 ) -> list[DecisionCandidate]:
-    """Load `commercial_clean` Clef decision rows across choice, balanced noul, score, and transfer slices."""
+    """Load `commercial_clean` Clef decision rows across choice, balanced noul, score, and reasoning slices."""
     if offline_synthetic:
         return _build_synthetic_decision_candidates(target_rows=max(120, target_rows), seed=seed)
 
-    raw_rows: list[dict[str, Any]] = []
-    cols = ["id", "source_family", "source", "state", "questions", "gold", "license", "license_tier", "split"]
-    for path in (v2_comm_path, broad_qa_path):
+    base_cols = ["id", "source_family", "source", "state", "questions", "gold", "license", "license_tier", "split"]
+    raw_by_path: list[list[dict[str, Any]]] = []
+    for path in (stage2_reasoning_path, v2_comm_path, broad_qa_path):
         if not path.is_file():
             continue
-        table = pq.read_table(path, columns=cols)
-        raw_rows.extend(table.to_pylist())
+        pf = pq.ParquetFile(path)
+        avail = set(pf.schema_arrow.names)
+        read_cols = [c for c in (*base_cols, "domain_bucket") if c in avail]
+        per_source_cap = max(target_rows, 4000)
+        rows_here: list[dict[str, Any]] = []
+        for batch in pf.iter_batches(batch_size=8192, columns=read_cols):
+            rows_here.extend(batch.to_pylist())
+            if len(rows_here) >= per_source_cap * 2:
+                break
+        if rows_here:
+            random.Random(seed + len(raw_by_path) * 19).shuffle(rows_here)
+            raw_by_path.append(rows_here[:per_source_cap])
 
-    if not raw_rows:
+    if not raw_by_path:
         return _build_synthetic_decision_candidates(target_rows=max(120, target_rows), seed=seed)
 
-    rng = random.Random(seed + 55)
-    rng.shuffle(raw_rows)
+    # Round-robin interleave across reasoning_v2, v2_commercial_clean, and broad_qa_v1.
+    raw_rows: list[dict[str, Any]] = []
+    max_len = max(len(lst) for lst in raw_by_path)
+    for i in range(max_len):
+        for lst in raw_by_path:
+            if i < len(lst):
+                raw_rows.append(lst[i])
 
     by_bucket: dict[str, list[DecisionCandidate]] = {}
     seen_ids: set[str] = set()
-    # Oversample slightly before firewall filtering & train/val balancing.
-    cap = max(target_rows * 3, 2000)
+    cap = max(target_rows * 2, 2000)
     total_parsed = 0
     for row in raw_rows:
         cand = _extract_decision_candidate(row)
@@ -936,7 +1155,7 @@ def load_decision_candidates(
         if total_parsed >= cap and all(len(v) >= 64 for v in by_bucket.values()):
             break
 
-    # Interleave buckets & lock noul true/false 50/50 parity.
+    # Lock noul true/false 50/50 parity and interleave across all buckets.
     noul_t = by_bucket.pop("noul_true", [])
     noul_f = by_bucket.pop("noul_false", [])
     noul_pair_n = min(len(noul_t), len(noul_f))
@@ -948,7 +1167,7 @@ def load_decision_candidates(
     for items in by_bucket.values():
         balanced.extend(items)
 
-    rng.shuffle(balanced)
+    random.Random(seed + 55).shuffle(balanced)
     return balanced
 
 
@@ -1254,6 +1473,34 @@ def _write_parquet(rows: Sequence[Mapping[str, Any]], schema: pa.Schema, path: P
     pq.write_table(table, path, compression="zstd")
 
 
+def _write_sharded_parquet(
+    rows: Sequence[Mapping[str, Any]],
+    schema: pa.Schema,
+    out_dir: Path,
+    prefix: str,
+    shard_rows: int,
+) -> list[dict[str, Any]]:
+    """Write Zstd parquet shards `prefix_000.parquet`.. cleanly in bounded chunks."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob(f"{prefix}_*.parquet"):
+        old.unlink()
+    step = max(1, int(shard_rows))
+    shards: list[dict[str, Any]] = []
+    for shard_idx, start in enumerate(range(0, len(rows), step)):
+        chunk = rows[start : start + step]
+        shard_path = out_dir / f"{prefix}_{shard_idx:03d}.parquet"
+        _write_parquet(chunk, schema, shard_path)
+        shards.append(
+            {
+                "path": str(shard_path),
+                "filename": shard_path.name,
+                "rows": len(chunk),
+                "sha256": file_sha256(shard_path),
+            }
+        )
+    return shards
+
+
 def build_from_scratch_pretrain_corpus(
     *,
     out_dir: Path = DEFAULT_OUT_DIR,
@@ -1263,12 +1510,14 @@ def build_from_scratch_pretrain_corpus(
     extra_six_gram_eval: Sequence[Path] = (),
     broad_qa_path: Path = DEFAULT_BROAD_QA_PATH,
     v2_comm_path: Path = DEFAULT_V2_COMM_PATH,
+    stage2_reasoning_path: Path = DEFAULT_REASONING_V2_PATH,
     tokenizer_id: str = DEFAULT_TOKENIZER_ID,
     seq_len: int = DEFAULT_SEQ_LEN,
     mlm_train_tokens: int = DEFAULT_MLM_TRAIN_TOKENS,
     mlm_val_tokens: int = DEFAULT_MLM_VAL_TOKENS,
     decision_train_rows: int = DEFAULT_DECISION_TRAIN_ROWS,
     decision_val_rows: int = DEFAULT_DECISION_VAL_ROWS,
+    shard_rows: int = DEFAULT_SHARD_ROWS,
     mask_prob: float = DEFAULT_MASK_PROB,
     mean_span_len: float = DEFAULT_MEAN_SPAN_LEN,
     seed: int = 42,
@@ -1277,7 +1526,7 @@ def build_from_scratch_pretrain_corpus(
     strict_osi_only: bool = False,
     plan_only: bool = False,
 ) -> dict[str, Any]:
-    """Build packed `seq_len` MLM + `lean_start` Decision shards with fail-closed firewall audit."""
+    """Build sharded Zstd `seq_len` MLM + `lean_start` Decision shards with fail-closed firewall audit."""
     if not firewall_path.exists() or firewall_path.stat().st_size == 0:
         raise FileNotFoundError(f"Fail-closed: eval firewall missing or empty: {firewall_path}")
     fw_idx = EvalFirewallIndex.load(firewall_path)
@@ -1302,6 +1551,9 @@ def build_from_scratch_pretrain_corpus(
             "mlm_val_tokens": mlm_val_tokens,
             "decision_train_rows": decision_train_rows,
             "decision_val_rows": decision_val_rows,
+            "shard_rows": shard_rows,
+            "stage2_reasoning_path": str(stage2_reasoning_path),
+            "stage2_reasoning_exists": stage2_reasoning_path.is_file(),
             "firewall_path": str(firewall_path),
             "firewall_sha256": firewall_sha256,
             "firewall_text_hash_count": len(fw_idx.text_hashes),
@@ -1312,7 +1564,7 @@ def build_from_scratch_pretrain_corpus(
 
     tokenizer = load_herb_tokenizer(tokenizer_id, offline_synthetic=offline_synthetic)
 
-    # 1. Load, filter, and pack MLM prose docs (train/val doc-disjoint).
+    # 1. Load, filter, and pack MLM prose/code/math docs (train/val doc-disjoint).
     raw_docs = load_mlm_prose_documents(
         target_tokens=mlm_train_tokens + mlm_val_tokens,
         seed=seed,
@@ -1320,6 +1572,7 @@ def build_from_scratch_pretrain_corpus(
         allow_stream=allow_stream,
         strict_osi_only=strict_osi_only,
         broad_qa_path=broad_qa_path,
+        stage2_reasoning_path=stage2_reasoning_path,
     )
     clean_docs, prose_filter_stats = _filter_prose_docs(
         raw_docs,
@@ -1362,6 +1615,7 @@ def build_from_scratch_pretrain_corpus(
         offline_synthetic=offline_synthetic,
         broad_qa_path=broad_qa_path,
         v2_comm_path=v2_comm_path,
+        stage2_reasoning_path=stage2_reasoning_path,
     )
     clean_decisions, dec_filter_stats = _filter_decision_candidates(
         raw_decisions,
@@ -1434,19 +1688,22 @@ def build_from_scratch_pretrain_corpus(
     if karpo_kd_rows != 0:
         raise RuntimeError(f"Fail-closed: detected {karpo_kd_rows} Karpo-KD rows")
 
-    # 4. Write Zstd parquet shards, receipt, and manifest.
+    # 4. Write multi-shard Zstd parquets, receipt, and backwards-compatible manifest.
     out_dir.mkdir(parents=True, exist_ok=True)
-    mlm_train_path = out_dir / "mlm_train.parquet"
+    mlm_train_shards = _write_sharded_parquet(
+        mlm_train_blocks, MLM_SHARD_SCHEMA, out_dir, "mlm_train", shard_rows
+    )
     mlm_val_path = out_dir / "mlm_val.parquet"
-    dec_train_path = out_dir / "decision_train.parquet"
+    _write_parquet(mlm_val_blocks, MLM_SHARD_SCHEMA, mlm_val_path)
+
+    dec_train_shards = _write_sharded_parquet(
+        decision_train_rows_tok, DECISION_SHARD_SCHEMA, out_dir, "decision_train", shard_rows
+    )
     dec_val_path = out_dir / "decision_val.parquet"
+    _write_parquet(decision_val_rows_tok, DECISION_SHARD_SCHEMA, dec_val_path)
+
     receipt_path = out_dir / "eval_firewall_receipt.json"
     manifest_path = out_dir / "manifest.json"
-
-    _write_parquet(mlm_train_blocks, MLM_SHARD_SCHEMA, mlm_train_path)
-    _write_parquet(mlm_val_blocks, MLM_SHARD_SCHEMA, mlm_val_path)
-    _write_parquet(decision_train_rows_tok, DECISION_SHARD_SCHEMA, dec_train_path)
-    _write_parquet(decision_val_rows_tok, DECISION_SHARD_SCHEMA, dec_val_path)
 
     all_dec = decision_train_rows_tok + decision_val_rows_tok
     noul_true = sum(1 for r in all_dec if r["task_type"] == "noul" and r["gold_index"] == 0)
@@ -1483,6 +1740,7 @@ def build_from_scratch_pretrain_corpus(
             "mask_token_id": MASK_TOKEN_ID,
         },
         "seq_len": seq_len,
+        "shard_rows": shard_rows,
         "offline_synthetic": offline_synthetic,
         "mlm_train_blocks": len(mlm_train_blocks),
         "mlm_val_blocks": len(mlm_val_blocks),
@@ -1496,11 +1754,27 @@ def build_from_scratch_pretrain_corpus(
         "noul_balance": {"true_idx0": noul_true, "false_idx1": noul_false},
         "doc_disjoint": True,
         "files": {
-            "mlm_train": {"path": str(mlm_train_path), "sha256": file_sha256(mlm_train_path)},
-            "mlm_val": {"path": str(mlm_val_path), "sha256": file_sha256(mlm_val_path)},
-            "decision_train": {"path": str(dec_train_path), "sha256": file_sha256(dec_train_path)},
-            "decision_val": {"path": str(dec_val_path), "sha256": file_sha256(dec_val_path)},
-            "eval_firewall_receipt": {"path": str(receipt_path), "sha256": file_sha256(receipt_path)},
+            "mlm_train_shards": mlm_train_shards,
+            "decision_train_shards": dec_train_shards,
+            "mlm_train": mlm_train_shards[0],
+            "mlm_val": {
+                "path": str(mlm_val_path),
+                "filename": mlm_val_path.name,
+                "rows": len(mlm_val_blocks),
+                "sha256": file_sha256(mlm_val_path),
+            },
+            "decision_train": dec_train_shards[0],
+            "decision_val": {
+                "path": str(dec_val_path),
+                "filename": dec_val_path.name,
+                "rows": len(decision_val_rows_tok),
+                "sha256": file_sha256(dec_val_path),
+            },
+            "eval_firewall_receipt": {
+                "path": str(receipt_path),
+                "filename": receipt_path.name,
+                "sha256": file_sha256(receipt_path),
+            },
         },
         "eval_firewall_verdict": receipt["verdict"],
     }
@@ -1519,12 +1793,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--extra-six-gram-eval", type=Path, nargs="*", default=())
     parser.add_argument("--broad-qa-path", type=Path, default=DEFAULT_BROAD_QA_PATH)
     parser.add_argument("--v2-comm-path", type=Path, default=DEFAULT_V2_COMM_PATH)
+    parser.add_argument("--stage2-reasoning-path", type=Path, default=DEFAULT_REASONING_V2_PATH)
     parser.add_argument("--tokenizer-id", type=str, default=DEFAULT_TOKENIZER_ID)
     parser.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
     parser.add_argument("--mlm-train-tokens", type=int, default=DEFAULT_MLM_TRAIN_TOKENS)
     parser.add_argument("--mlm-val-tokens", type=int, default=DEFAULT_MLM_VAL_TOKENS)
     parser.add_argument("--decision-train-rows", type=int, default=DEFAULT_DECISION_TRAIN_ROWS)
     parser.add_argument("--decision-val-rows", type=int, default=DEFAULT_DECISION_VAL_ROWS)
+    parser.add_argument("--shard-rows", type=int, default=DEFAULT_SHARD_ROWS)
     parser.add_argument("--mask-prob", type=float, default=DEFAULT_MASK_PROB)
     parser.add_argument("--mean-span-len", type=float, default=DEFAULT_MEAN_SPAN_LEN)
     parser.add_argument("--seed", type=int, default=42)
@@ -1545,12 +1821,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_six_gram_eval=args.extra_six_gram_eval,
         broad_qa_path=args.broad_qa_path,
         v2_comm_path=args.v2_comm_path,
+        stage2_reasoning_path=args.stage2_reasoning_path,
         tokenizer_id=args.tokenizer_id,
         seq_len=args.seq_len,
         mlm_train_tokens=args.mlm_train_tokens,
         mlm_val_tokens=args.mlm_val_tokens,
         decision_train_rows=args.decision_train_rows,
         decision_val_rows=args.decision_val_rows,
+        shard_rows=args.shard_rows,
         mask_prob=args.mask_prob,
         mean_span_len=args.mean_span_len,
         seed=args.seed,
