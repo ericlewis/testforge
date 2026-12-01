@@ -519,26 +519,37 @@ def _stream_hf_prose_docs(
     return docs
 
 
-def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list[ProseDocument]:
+def _hf_download_cached_first(
+    repo_id: str,
+    filename: str,
+    *,
+    revision: str | None = None,
+    allow_network: bool = True,
+) -> str:
+    from huggingface_hub import hf_hub_download
+
+    kw: dict[str, Any] = {"repo_id": repo_id, "filename": filename, "repo_type": "dataset"}
+    if revision is not None:
+        kw["revision"] = revision
+    try:
+        return hf_hub_download(**kw, local_files_only=True)
+    except Exception:
+        if not allow_network:
+            raise
+        return hf_hub_download(**kw, local_files_only=False)
+
+
+def _load_cached_hf_prose_docs(
+    *,
+    max_chars_per_source: int = 2_500_000,
+    max_doc_chars: int = 12_000,
+) -> list[ProseDocument]:
     """Load permissive locally-cached or lightweight HF parquet prose datasets."""
     docs: list[ProseDocument] = []
-    try:
-        from huggingface_hub import hf_hub_download
-    except Exception:
-        return docs
-
-    def _download_cached_first(repo_id: str, filename: str, *, revision: str | None = None) -> str:
-        kw: dict[str, Any] = {"repo_id": repo_id, "filename": filename, "repo_type": "dataset"}
-        if revision is not None:
-            kw["revision"] = revision
-        try:
-            return hf_hub_download(**kw, local_files_only=True)
-        except Exception:
-            return hf_hub_download(**kw, local_files_only=False)
 
     # 1. allenai/qasper (CC-BY-4.0)
     try:
-        p = _download_cached_first(
+        p = _hf_download_cached_first(
             "allenai/qasper",
             "qasper/train/0000.parquet",
             revision="refs/convert/parquet",
@@ -551,7 +562,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
                 joined = "\n".join(str(x).strip() for x in (paras or []) if str(x).strip())
                 if joined:
                     parts.append(f"{s_name}\n{joined}" if s_name else joined)
-            txt = "\n\n".join(x for x in parts if x).strip()[:12000]
+            txt = "\n\n".join(x for x in parts if x).strip()[:max_doc_chars]
             if len(txt) < 120:
                 continue
             docs.append(
@@ -572,7 +583,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
 
     # 2. theatticusproject/cuad-qa (CC-BY-4.0) — unique contracts
     try:
-        p = _download_cached_first(
+        p = _hf_download_cached_first(
             "theatticusproject/cuad-qa",
             "default/train/0000.parquet",
             revision="refs/convert/parquet",
@@ -585,7 +596,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
             if not ctx or len(ctx) < 200 or title in seen_titles:
                 continue
             seen_titles.add(title)
-            txt = ctx[:12000]
+            txt = ctx[:max_doc_chars]
             docs.append(
                 ProseDocument(
                     doc_id=f"cuad_prose_{_stable_hash(title or txt[:128])}",
@@ -604,7 +615,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
 
     # 3. allenai/quac (MIT) — unique passages
     try:
-        p = _download_cached_first(
+        p = _hf_download_cached_first(
             "allenai/quac",
             "plain_text/train/0000.parquet",
             revision="refs/convert/parquet",
@@ -627,7 +638,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
             docs.append(
                 ProseDocument(
                     doc_id=f"quac_prose_{row.get('dialogue_id') or fp}",
-                    text=txt,
+                    text=txt[:max_doc_chars],
                     source="quac",
                     source_repo="allenai/quac",
                     license_name="MIT",
@@ -642,7 +653,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
 
     # 4. jakobsnel/RAGTruth_Xtended (MIT) — train responses + source documents
     try:
-        p_src = _download_cached_first(
+        p_src = _hf_download_cached_first(
             "jakobsnel/RAGTruth_Xtended",
             "RAGTruth/source_info.jsonl",
         )
@@ -664,7 +675,7 @@ def _load_cached_hf_prose_docs(*, max_chars_per_source: int = 2_500_000) -> list
                 docs.append(
                     ProseDocument(
                         doc_id=f"ragtruth_prose_{rec.get('source_id')}",
-                        text=txt[:8000],
+                        text=txt[:max_doc_chars],
                         source="ragtruth",
                         source_repo="jakobsnel/RAGTruth_Xtended",
                         license_name="MIT",
@@ -904,6 +915,7 @@ def load_mlm_prose_documents(
     *,
     target_tokens: int,
     seed: int,
+    seq_len: int = DEFAULT_SEQ_LEN,
     offline_synthetic: bool = False,
     allow_stream: bool = True,
     strict_osi_only: bool = False,
@@ -912,6 +924,7 @@ def load_mlm_prose_documents(
 ) -> list[ProseDocument]:
     """Gather permissive commercial-clean prose/code/math/QA documents for packed MLM."""
     target_chars = max(80_000, int(target_tokens * 4.5))
+    max_doc_chars = 32_000 if int(seq_len) >= 2048 else 12_000
     if offline_synthetic:
         return _build_synthetic_prose_docs(
             target_docs=max(120, target_chars // 450),
@@ -952,7 +965,12 @@ def load_mlm_prose_documents(
             stage2_reasoning_path=stage2_reasoning_path,
         )
     )
-    docs.extend(_load_cached_hf_prose_docs(max_chars_per_source=max(300_000, target_chars // 3)))
+    docs.extend(
+        _load_cached_hf_prose_docs(
+            max_chars_per_source=max(300_000, target_chars // 3),
+            max_doc_chars=max_doc_chars,
+        )
+    )
     docs.extend(_load_broad_qa_prose_docs(broad_qa_path, max_chars=max(250_000, target_chars // 4)))
 
     if not docs:
@@ -1104,6 +1122,148 @@ def _extract_decision_candidate(row: Mapping[str, Any]) -> DecisionCandidate | N
     )
 
 
+def _load_longctx_hf_decision_candidates(
+    *,
+    max_rows: int,
+    allow_network: bool,
+) -> list[DecisionCandidate]:
+    """Build permissive long-context (4k-16k) `lean_start` decisions from QASPER & RAGTruth train."""
+    out: list[DecisionCandidate] = []
+    noul_opts = (
+        OptionSpec("true", "true", "The proposition is true or the answer is yes."),
+        OptionSpec("false", "false", "The proposition is false or the answer is no."),
+    )
+
+    # 1. allenai/qasper (CC-BY-4.0) full scientific papers with yes_no / answerability
+    try:
+        p = _hf_download_cached_first(
+            "allenai/qasper",
+            "qasper/train/0000.parquet",
+            revision="refs/convert/parquet",
+            allow_network=allow_network,
+        )
+        for row in pq.read_table(p, columns=["id", "title", "abstract", "full_text", "qas"]).to_pylist():
+            paper_id = str(row.get("id") or "")
+            parts = [str(row.get("title") or "").strip(), str(row.get("abstract") or "").strip()]
+            ft = row.get("full_text") or {}
+            for s_name, paras in zip(ft.get("section_name") or [], ft.get("paragraphs") or []):
+                joined = "\n".join(str(x).strip() for x in (paras or []) if str(x).strip())
+                if joined:
+                    parts.append(f"{s_name}\n{joined}" if s_name else joined)
+            full_doc = "\n\n".join(x for x in parts if x).strip()[:28000]
+            if len(full_doc) < 1200:
+                continue
+            qas = row.get("qas") or {}
+            for q_idx, (q_str, ans_bundle) in enumerate(
+                zip(qas.get("question") or [], qas.get("answers") or [])
+            ):
+                q_clean = str(q_str or "").strip()
+                if not q_clean:
+                    continue
+                ans_list = (ans_bundle or {}).get("answer") or []
+                yn_vals = [a.get("yes_no") for a in ans_list if a.get("yes_no") is not None]
+                if yn_vals:
+                    is_true = bool(yn_vals[0])
+                    prompt = f"Based on the full scientific paper, answer yes or no: {q_clean}"
+                else:
+                    has_ev = any(
+                        (a.get("evidence") or []) or (a.get("extractive_spans") or [])
+                        for a in ans_list
+                    )
+                    unans = any(bool(a.get("unanswerable")) for a in ans_list)
+                    if not (has_ev or unans):
+                        continue
+                    is_true = bool(has_ev and not unans)
+                    prompt = f"Does the scientific paper contain evidence answering: {q_clean}"
+                out.append(
+                    DecisionCandidate(
+                        row_id=f"longctx_qasper_{paper_id}_{q_idx}",
+                        doc_id=f"qasper_doc_{paper_id}",
+                        task_type="noul",
+                        slice_tag="longctx_qasper",
+                        state_obj={"paper": full_doc},
+                        question_prompt=prompt,
+                        options=noul_opts,
+                        gold_index=0 if is_true else 1,
+                        source="allenai/qasper",
+                        source_family="longctx_qasper",
+                        license_name="CC-BY-4.0",
+                        split="train",
+                    )
+                )
+                if len(out) >= max_rows // 2:
+                    break
+            if len(out) >= max_rows // 2:
+                break
+    except Exception:
+        pass
+
+    # 2. jakobsnel/RAGTruth_Xtended (MIT, STRICTLY split == "train")
+    try:
+        p_src = _hf_download_cached_first(
+            "jakobsnel/RAGTruth_Xtended",
+            "RAGTruth/source_info.jsonl",
+            allow_network=allow_network,
+        )
+        p_resp = _hf_download_cached_first(
+            "jakobsnel/RAGTruth_Xtended",
+            "RAGTruth/response.jsonl",
+            allow_network=allow_network,
+        )
+        sources_by_id: dict[str, str] = {}
+        with open(p_src, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                info = rec.get("source_info")
+                if isinstance(info, Mapping):
+                    txt = str(info.get("passages") or json.dumps(info, ensure_ascii=False)).strip()
+                elif isinstance(info, str):
+                    txt = info.strip()
+                else:
+                    continue
+                if len(txt) >= 200:
+                    sources_by_id[str(rec.get("source_id") or "")] = txt[:24000]
+        with open(p_resp, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                resp = json.loads(line)
+                if str(resp.get("split") or "").lower() != "train":
+                    continue
+                src_id = str(resp.get("source_id") or "")
+                ctx = sources_by_id.get(src_id)
+                resp_txt = str(resp.get("response") or "").strip()
+                if not ctx or not resp_txt:
+                    continue
+                has_hallucination = bool(resp.get("labels") or [])
+                out.append(
+                    DecisionCandidate(
+                        row_id=f"longctx_rt_{resp.get('id')}_{src_id}",
+                        doc_id=f"ragtruth_doc_{src_id}",
+                        task_type="noul",
+                        slice_tag="longctx_ragtruth",
+                        state_obj={"source_context": ctx, "assistant_response": resp_txt[:4000]},
+                        question_prompt=(
+                            "Does the assistant response contain any hallucination or unsupported "
+                            "claim relative to the source context?"
+                        ),
+                        options=noul_opts,
+                        gold_index=0 if has_hallucination else 1,
+                        source="jakobsnel/RAGTruth_Xtended",
+                        source_family="longctx_ragtruth",
+                        license_name="MIT",
+                        split="train",
+                    )
+                )
+                if len(out) >= max_rows:
+                    break
+    except Exception:
+        pass
+    return out
+
+
 def load_decision_candidates(
     *,
     target_rows: int,
@@ -1112,6 +1272,8 @@ def load_decision_candidates(
     broad_qa_path: Path = DEFAULT_BROAD_QA_PATH,
     v2_comm_path: Path = DEFAULT_V2_COMM_PATH,
     stage2_reasoning_path: Path = DEFAULT_REASONING_V2_PATH,
+    include_longctx: bool = False,
+    allow_stream: bool = True,
 ) -> list[DecisionCandidate]:
     """Load `commercial_clean` Clef decision rows across choice, balanced noul, score, and reasoning slices."""
     if offline_synthetic:
@@ -1135,21 +1297,36 @@ def load_decision_candidates(
             random.Random(seed + len(raw_by_path) * 19).shuffle(rows_here)
             raw_by_path.append(rows_here[:per_source_cap])
 
-    if not raw_by_path:
+    longctx_cands: list[DecisionCandidate] = []
+    if include_longctx:
+        longctx_cands = _load_longctx_hf_decision_candidates(
+            max_rows=max(400, target_rows // 3),
+            allow_network=allow_stream,
+        )
+
+    if not raw_by_path and not longctx_cands:
         return _build_synthetic_decision_candidates(target_rows=max(120, target_rows), seed=seed)
 
     # Round-robin interleave across reasoning_v2, v2_commercial_clean, and broad_qa_v1.
     raw_rows: list[dict[str, Any]] = []
-    max_len = max(len(lst) for lst in raw_by_path)
-    for i in range(max_len):
-        for lst in raw_by_path:
-            if i < len(lst):
-                raw_rows.append(lst[i])
+    if raw_by_path:
+        max_len = max(len(lst) for lst in raw_by_path)
+        for i in range(max_len):
+            for lst in raw_by_path:
+                if i < len(lst):
+                    raw_rows.append(lst[i])
 
     by_bucket: dict[str, list[DecisionCandidate]] = {}
     seen_ids: set[str] = set()
+    for cand in longctx_cands:
+        if cand.row_id in seen_ids:
+            continue
+        seen_ids.add(cand.row_id)
+        bucket_key = f"noul_{'true' if cand.gold_index == 0 else 'false'}"
+        by_bucket.setdefault(bucket_key, []).append(cand)
+
     cap = max(target_rows * 2, 2000)
-    total_parsed = 0
+    total_parsed = len(longctx_cands)
     for row in raw_rows:
         cand = _extract_decision_candidate(row)
         if cand is None or cand.row_id in seen_ids:
@@ -1523,6 +1700,8 @@ def build_from_scratch_pretrain_corpus(
     stage2_reasoning_path: Path = DEFAULT_REASONING_V2_PATH,
     tokenizer_id: str = DEFAULT_TOKENIZER_ID,
     seq_len: int = DEFAULT_SEQ_LEN,
+    decision_max_seq_len: int | None = None,
+    include_longctx_decisions: bool | None = None,
     mlm_train_tokens: int = DEFAULT_MLM_TRAIN_TOKENS,
     mlm_val_tokens: int = DEFAULT_MLM_VAL_TOKENS,
     decision_train_rows: int = DEFAULT_DECISION_TRAIN_ROWS,
@@ -1537,6 +1716,9 @@ def build_from_scratch_pretrain_corpus(
     plan_only: bool = False,
 ) -> dict[str, Any]:
     """Build sharded Zstd `seq_len` MLM + `lean_start` Decision shards with fail-closed firewall audit."""
+    dec_seq_len = int(decision_max_seq_len) if decision_max_seq_len is not None else int(seq_len)
+    use_longctx = bool(include_longctx_decisions) if include_longctx_decisions is not None else (dec_seq_len >= 2048)
+
     if not firewall_path.exists() or firewall_path.stat().st_size == 0:
         raise FileNotFoundError(f"Fail-closed: eval firewall missing or empty: {firewall_path}")
     fw_idx = EvalFirewallIndex.load(firewall_path)
@@ -1557,6 +1739,8 @@ def build_from_scratch_pretrain_corpus(
             "out_dir": str(out_dir),
             "tokenizer_id": tokenizer_id,
             "seq_len": seq_len,
+            "decision_max_seq_len": dec_seq_len,
+            "include_longctx_decisions": use_longctx,
             "mlm_train_tokens": mlm_train_tokens,
             "mlm_val_tokens": mlm_val_tokens,
             "decision_train_rows": decision_train_rows,
@@ -1578,6 +1762,7 @@ def build_from_scratch_pretrain_corpus(
     raw_docs = load_mlm_prose_documents(
         target_tokens=mlm_train_tokens + mlm_val_tokens,
         seed=seed,
+        seq_len=seq_len,
         offline_synthetic=offline_synthetic,
         allow_stream=allow_stream,
         strict_osi_only=strict_osi_only,
@@ -1626,6 +1811,8 @@ def build_from_scratch_pretrain_corpus(
         broad_qa_path=broad_qa_path,
         v2_comm_path=v2_comm_path,
         stage2_reasoning_path=stage2_reasoning_path,
+        include_longctx=use_longctx,
+        allow_stream=allow_stream,
     )
     clean_decisions, dec_filter_stats = _filter_decision_candidates(
         raw_decisions,
@@ -1642,11 +1829,11 @@ def build_from_scratch_pretrain_corpus(
     val_cands = val_cands[:decision_val_rows]
 
     decision_train_rows_tok = [
-        _tokenize_decision_candidate(c, tokenizer=tokenizer, seq_len=seq_len, corpus_split="train")
+        _tokenize_decision_candidate(c, tokenizer=tokenizer, seq_len=dec_seq_len, corpus_split="train")
         for c in train_cands
     ]
     decision_val_rows_tok = [
-        _tokenize_decision_candidate(c, tokenizer=tokenizer, seq_len=seq_len, corpus_split="val")
+        _tokenize_decision_candidate(c, tokenizer=tokenizer, seq_len=dec_seq_len, corpus_split="val")
         for c in val_cands
     ]
 
@@ -1750,6 +1937,8 @@ def build_from_scratch_pretrain_corpus(
             "mask_token_id": MASK_TOKEN_ID,
         },
         "seq_len": seq_len,
+        "decision_max_seq_len": dec_seq_len,
+        "include_longctx_decisions": use_longctx,
         "shard_rows": shard_rows,
         "offline_synthetic": offline_synthetic,
         "mlm_train_blocks": len(mlm_train_blocks),
@@ -1806,6 +1995,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--stage2-reasoning-path", type=Path, default=DEFAULT_REASONING_V2_PATH)
     parser.add_argument("--tokenizer-id", type=str, default=DEFAULT_TOKENIZER_ID)
     parser.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
+    parser.add_argument("--decision-max-seq-len", type=int, default=None)
+    parser.add_argument("--include-longctx-decisions", action="store_true", default=None)
     parser.add_argument("--mlm-train-tokens", type=int, default=DEFAULT_MLM_TRAIN_TOKENS)
     parser.add_argument("--mlm-val-tokens", type=int, default=DEFAULT_MLM_VAL_TOKENS)
     parser.add_argument("--decision-train-rows", type=int, default=DEFAULT_DECISION_TRAIN_ROWS)
@@ -1834,6 +2025,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage2_reasoning_path=args.stage2_reasoning_path,
         tokenizer_id=args.tokenizer_id,
         seq_len=args.seq_len,
+        decision_max_seq_len=args.decision_max_seq_len,
+        include_longctx_decisions=args.include_longctx_decisions,
         mlm_train_tokens=args.mlm_train_tokens,
         mlm_val_tokens=args.mlm_val_tokens,
         decision_train_rows=args.decision_train_rows,

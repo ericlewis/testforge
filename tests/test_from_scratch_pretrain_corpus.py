@@ -301,6 +301,52 @@ class TestBuildFromScratchPretrainCorpus(unittest.TestCase):
             )
             self.assertTrue(any(d.source == "reasoning_v2_code" for d in code_docs))
 
+    def test_seq_len_4096_concatenation_and_longctx_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            fw_path = tmp_p / "eval_firewall_v1.json"
+            _write_dummy_firewall(fw_path)
+            out_dir = tmp_p / "stage2_4k"
+
+            receipt = corpus_mod.build_from_scratch_pretrain_corpus(
+                out_dir=out_dir,
+                firewall_path=fw_path,
+                fixed1k_path=None,
+                eval_cal_dir=None,
+                seq_len=4096,
+                decision_max_seq_len=8192,
+                mlm_train_tokens=16384,
+                mlm_val_tokens=4096,
+                decision_train_rows=32,
+                decision_val_rows=8,
+                shard_rows=2,
+                seed=19,
+                offline_synthetic=True,
+            )
+            self.assertEqual(receipt["verdict"], "GO")
+            self.assertEqual(receipt["total_violations"], 0)
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["seq_len"], 4096)
+            self.assertEqual(manifest["decision_max_seq_len"], 8192)
+            self.assertTrue(manifest["include_longctx_decisions"])
+
+            mlm_shards = manifest["files"]["mlm_train_shards"]
+            self.assertEqual(len(mlm_shards), 2)  # 4 blocks / shard_rows=2
+            mlm_train = [r for s in mlm_shards for r in pq.read_table(s["path"]).to_pylist()]
+            mlm_val = pq.read_table(manifest["files"]["mlm_val"]["path"]).to_pylist()
+            self.assertEqual(len(mlm_train), 4)
+            self.assertEqual(len(mlm_val), 1)
+            for blk in mlm_train + mlm_val:
+                self.assertEqual(len(blk["input_ids"]), 4096)
+                self.assertEqual(len(blk["raw_ids"]), 4096)
+                self.assertEqual(len(blk["labels"]), 4096)
+                # Shorter docs must concatenate across <|endoftext|>=0 boundaries cleanly.
+                self.assertGreaterEqual(blk["raw_ids"].count(0), 20)
+                # Special tokens (<|endoftext|>=0, <|sep|>=15, <|mask|>=16) must stay unmasked in labels.
+                for tok_id, lbl in zip(blk["raw_ids"], blk["labels"]):
+                    if tok_id in (0, 15, 16):
+                        self.assertEqual(lbl, -100)
+
 
 if __name__ == "__main__":
     unittest.main()
