@@ -30,10 +30,11 @@ from huggingface_hub.errors import HfHubHTTPError
 
 HERE = Path(__file__).resolve().parent
 
-DEFAULT_MIN_REPLICA = 0
+DEFAULT_MIN_REPLICA = 1
 DEFAULT_MAX_REPLICA = 5
 DEFAULT_SCALE_TO_ZERO_TIMEOUT = 15
 PLAYGROUND_PROTECTED_ENDPOINTS = frozenset({"herb-150m-rs"})
+PRODUCTION_ALWAYS_ON_ENDPOINTS = frozenset({"herb-150m-rs", "herb-omni", "herb-380m-rs"})
 
 DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
     "herb-380m-rs": {
@@ -44,7 +45,7 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
         "region": "us-east-1",
         "instance_type": "nvidia-l4",
         "instance_size": "x1",
-        "min_replica": 0,
+        "min_replica": 1,
         "max_replica": 5,
         "scale_to_zero_timeout": 15,
         "endpoint_type": "public",
@@ -127,6 +128,13 @@ def validate_deploy_safety(args: argparse.Namespace) -> None:
         raise ValueError(
             f"Runtime 'playground' requires a typesafe-playground image, got {image_url!r} "
             "(pass --allow-unsafe-overwrite to override)."
+        )
+    min_replica = getattr(args, "min_replica", None)
+    if name in PRODUCTION_ALWAYS_ON_ENDPOINTS and min_replica is not None and int(min_replica) < 1:
+        raise ValueError(
+            f"Refusing to set min_replica={min_replica} on always-on production endpoint {name!r} "
+            "(scale-to-zero causes HTTP 503 on idle routes). Keep --min-replica >= 1 "
+            "(or pass --allow-unsafe-overwrite to override)."
         )
 
 
@@ -849,7 +857,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--region", default="us-east-1")
     p.add_argument("--instance-type", default="nvidia-l4")
     p.add_argument("--instance-size", default="x1")
-    p.add_argument("--min-replica", type=int, default=None, help="Min replicas (preserves live value on update; default 0 on create).")
+    p.add_argument("--min-replica", type=int, default=None, help="Min replicas (preserves live value on update; default 1 on create).")
     p.add_argument("--max-replica", type=int, default=None, help="Max replicas (preserves live value on update; default 5 on create).")
     p.add_argument("--scale-to-zero-timeout", type=int, default=None, help="Idle minutes before scale-to-zero (preserves live value on update; default 15 on create).")
     p.add_argument("--endpoint-type", default="public", choices=["public", "protected", "private"])
