@@ -1771,6 +1771,8 @@ function renderLiveHerbResult(res) {
   if (tel.upstream) parts.push('up:' + tel.upstream);
   if (tel.upstream_ms != null) parts.push(tel.upstream_ms + 'ms');
   if (tel.cache) parts.push(tel.cache);
+  const inTok = tel.input_tokens ?? res?.usage?.input_tokens ?? null;
+  if (inTok != null) parts.push(inTok + ' in tok');
   if (tr.latency_ms != null) parts.push(Math.round(Number(tr.latency_ms)) + 'ms total');
   if (pill) pill.textContent = parts.join(' · ');
 
@@ -1797,12 +1799,39 @@ function renderLiveHerbResult(res) {
       + '</div></div>';
   }).join('');
 
+  const rawAns = res?.answers || {};
+  const spanCards = Object.entries(rawAns)
+    .filter(([, a]) => a && a.type === 'span')
+    .map(([qid, a]) => {
+      const mode = String(a.mode || 'ner');
+      const spans = Array.isArray(a.spans) ? a.spans : [];
+      const chips = spans.length
+        ? spans.map(sp => {
+            const pctVal = Math.round(Number(sp.confidence || 0) * 100);
+            return '<span class="span-rail-chip">'
+              + '<span class="herb-span herb-span-' + esc(mode) + '" style="padding:1px 5px">' + esc(sp.text || '') + '</span>'
+              + '<strong>' + esc(sp.label || mode) + '</strong>'
+              + '<span>[' + Number(sp.start || 0) + ':' + Number(sp.end || 0) + ']</span>'
+              + '<span>' + pctVal + '%</span>'
+              + '</span>';
+          }).join('')
+        : '<span class="sub">Zero-span abstention (no spans above threshold).</span>';
+      const pProb = typeof a.present_prob === 'number' ? ('present_prob ' + Math.round(a.present_prob * 100) + '%') : '';
+      return '<div class="live-j-card">'
+        + '<div class="live-j-head"><strong>' + esc(qid) + '</strong><span class="badge lime">SPAN · ' + esc(mode.toUpperCase()) + '</span></div>'
+        + '<div class="span-rail">' + chips + '</div>'
+        + '<div style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)">'
+        + '<span>target: ' + esc(a.target || 'document') + '</span>'
+        + '<span class="code">' + esc(pProb) + '</span>'
+        + '</div></div>';
+    }).join('');
+
   wrap.innerHTML = '<div class="live-outcome-bar">'
-    + '<span><span class="kpi-lbl" style="display:block">Policy Decision</span><strong>' + esc(out.action || out.label || 'evaluated') + '</strong></span>'
+    + '<span><span class="kpi-lbl" style="display:block">Policy Decision</span><strong>' + esc(out.action || out.label || (spanCards ? 'span extracted' : 'evaluated')) + '</strong></span>'
     + '<span class="badge ok">' + esc(out.reason || ('workflow: ' + (res?.workflow_id || ''))) + '</span>'
     + '</div>'
     + renderServerTimingBar(tel, tr.latency_ms)
-    + '<div class="live-judgments-grid" style="margin-top:10px">' + cards + '</div>';
+    + '<div class="live-judgments-grid" style="margin-top:10px">' + spanCards + cards + '</div>';
 }
 
 let HERB_PRESETS = [];
