@@ -334,6 +334,50 @@ _CAUSAL_DOMAINS: tuple[tuple[str, dict[str, str]], ...] = (
             "Z": "merchant_vertical",
         },
     ),
+    (
+        "energy_grid",
+        {
+            "C": "peak_temperature",
+            "X": "battery_dispatch",
+            "M": "feeder_voltage",
+            "Y": "substation_stability",
+            "K": "emergency_shed_log",
+            "Z": "grid_region",
+        },
+    ),
+    (
+        "edtech_learning",
+        {
+            "C": "prior_mastery",
+            "X": "adaptive_tutor",
+            "M": "practice_streak",
+            "Y": "exam_pass",
+            "K": "advisor_checkin",
+            "Z": "cohort_term",
+        },
+    ),
+    (
+        "ecommerce_search",
+        {
+            "C": "query_specificity",
+            "X": "semantic_reranker",
+            "M": "top3_relevance",
+            "Y": "cart_conversion",
+            "K": "post_order_review",
+            "Z": "device_os",
+        },
+    ),
+    (
+        "agriculture_yield",
+        {
+            "C": "soil_moisture",
+            "X": "drip_irrigation",
+            "M": "root_nitrate_uptake",
+            "Y": "bushel_harvest",
+            "K": "crop_insurance_claim",
+            "Z": "plot_elevation",
+        },
+    ),
 )
 
 
@@ -466,13 +510,14 @@ def _build_causal_ate_item(idx: int, rng: random.Random) -> dict[str, Any]:
 
     # Force strong confounding so observational association often misleads or opposes true ATE
     simpson_flip = ((idx // 4) % 2) == 0
-    p_c1 = rng.choice([0.3, 0.4, 0.5, 0.6, 0.7])
+    p_c1 = round(rng.uniform(0.20, 0.80), 2)
+    p_x_c0 = round(rng.uniform(0.10, 0.35), 2)
+    p_x_c1 = round(rng.uniform(0.65, 0.90), 2)
     if simpson_flip:
         # Higher C makes X=1 much more likely AND reduces baseline Y, creating Simpson reversal
-        p_x_c0, p_x_c1 = 0.15, 0.85
-        # Within both C=0 and C=1, treatment X=1 increases Y by +delta
-        delta = rng.choice([0.15, 0.20, 0.25])
-        base_c0, base_c1 = 0.65, 0.15
+        delta = round(rng.uniform(0.12, 0.32), 2)
+        base_c0 = round(rng.uniform(0.45, 0.65), 2)
+        base_c1 = round(rng.uniform(0.10, 0.32), 2)
         p_y = {
             (0, 0): base_c0,
             (1, 0): round(base_c0 + delta, 4),
@@ -481,9 +526,9 @@ def _build_causal_ate_item(idx: int, rng: random.Random) -> dict[str, Any]:
         }
     else:
         # True causal effect negative even if confounded observational delta is positive
-        p_x_c0, p_x_c1 = 0.20, 0.80
-        delta = rng.choice([-0.25, -0.20, -0.15])
-        base_c0, base_c1 = 0.35, 0.75
+        delta = -round(rng.uniform(0.12, 0.32), 2)
+        base_c0 = round(rng.uniform(0.35, 0.55), 2)
+        base_c1 = round(rng.uniform(0.65, 0.88), 2)
         p_y = {
             (0, 0): base_c0,
             (1, 0): round(base_c0 + delta, 4),
@@ -513,7 +558,7 @@ def _build_causal_ate_item(idx: int, rng: random.Random) -> dict[str, Any]:
         f"P({y}=1|{x}=0,{c}=1)={p_y[(0,1)]:.2f}, P({y}=1|{x}=1,{c}=1)={p_y[(1,1)]:.2f}."
     )
 
-    if (idx // 3) % 2 == 0:
+    if (idx // 4) % 4 == 0:
         is_pos = ate > 0.0
         return _make_noul_row(
             row_id=f"cc_r2_causal_ate_noul_{idx:06d}",
