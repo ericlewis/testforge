@@ -307,25 +307,46 @@ def compute_span_loss(
     gold_labels: torch.Tensor | None = None,
     *,
     gamma: float = 2.0,
-    alpha: float = 0.25,
+    alpha: float = 0.75,
+    neg_scale: float = 20.0,
 ) -> dict[str, torch.Tensor]:
     """``gold_pairs`` ``[B, L, L]`` 0/1 (all-zero row = abstention);
-    ``gold_labels`` ``[B, L, L]`` long (label idx at gold spans, ignored elsewhere)."""
+    ``gold_labels`` ``[B, L, L]`` long (label idx at gold spans, ignored elsewhere).
+
+    Uses positive-normalized focal loss + scaled hard-negative focal loss so ~3 positive
+    spans per sequence are never drowned out by O(L^2) negative (i, j) pairs.
+    """
     valid = out["valid_mask"].bool()  # type: ignore[union-attr]
+    pair_logits = out["pair_logits"]  # type: ignore[assignment]
     gold = gold_pairs.float() * valid
-    pair_l = (_focal_bce(out["pair_logits"], gold, gamma, alpha) * valid).sum() / valid.sum().clamp(min=1)  # type: ignore[arg-type]
+    bce_raw = F.binary_cross_entropy_with_logits(pair_logits, gold, reduction="none")  # type: ignore[arg-type]
+    p_sig = torch.sigmoid(pair_logits)  # type: ignore[arg-type]
+    pos_mask = valid & (gold >= 0.5)
+    neg_mask = valid & (gold < 0.5)
+    pos_l = (
+        (alpha * (1.0 - p_sig).pow(gamma) * bce_raw * pos_mask).sum() / pos_mask.sum().clamp(min=1.0)
+        if pos_mask.any()
+        else pair_logits.new_zeros(())  # type: ignore[union-attr]
+    )
+    neg_l = (
+        ((1.0 - alpha) * p_sig.pow(gamma) * bce_raw * neg_mask).sum()
+        / neg_mask.sum().clamp(min=1.0)
+        * float(neg_scale)
+    )
+    pair_l = pos_l + neg_l
 
     tok = out["start_logits"] > _NEG / 2  # type: ignore[operator]
     g_start = (gold.sum(2) > 0).float()
     g_end = (gold.sum(1) > 0).float()
     be = F.binary_cross_entropy_with_logits
-    start_l = (be(out["start_logits"], g_start, reduction="none") * tok).sum() / tok.sum().clamp(min=1)  # type: ignore[arg-type]
-    end_l = (be(out["end_logits"], g_end, reduction="none") * tok).sum() / tok.sum().clamp(min=1)  # type: ignore[arg-type]
+    pw = pair_logits.new_tensor(4.0)  # type: ignore[union-attr]
+    start_l = (be(out["start_logits"], g_start, pos_weight=pw, reduction="none") * tok).sum() / tok.sum().clamp(min=1)  # type: ignore[arg-type]
+    end_l = (be(out["end_logits"], g_end, pos_weight=pw, reduction="none") * tok).sum() / tok.sum().clamp(min=1)  # type: ignore[arg-type]
 
     present_t = (gold.flatten(1).sum(1) > 0).float()
     present_l = be(out["present_logit"], present_t)  # type: ignore[arg-type]
 
-    label_l = out["pair_logits"].new_zeros(())  # type: ignore[union-attr]
+    label_l = pair_logits.new_zeros(())  # type: ignore[union-attr]
     if out["label_logits"] is not None and gold_labels is not None:
         sel = gold.bool()
         if sel.any():

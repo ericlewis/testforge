@@ -358,16 +358,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         attn_mask = enc["attention_mask"].to(device)
         bsz, seq_l = input_ids.shape
 
-        # Dynamic 4-label open-vocab set per batch (all labels present in batch up to 6, padded to >=4)
+        # Use ALL 12 canonical open-vocab labels on every training batch (never truncate alphabetically!)
         if fixed_labels is not None:
             lbls = list(fixed_labels)
         else:
-            present_lbls = sorted({s["label"] for r in batch_items for s in r["spans"]})
-            lbls = list(present_lbls[:6])
-            cands = [k for k in CORE_PII_LABELS if k not in lbls]
-            rng.shuffle(cands)
-            while len(lbls) < 4 and cands:
-                lbls.append(cands.pop())
+            lbls = list(all_label_names)
         lbl_to_idx = {k: i for i, k in enumerate(lbls)}
         e_labels = torch.stack([proto_bank[k] for k in lbls], dim=0).unsqueeze(0).expand(bsz, -1, -1).contiguous()
 
