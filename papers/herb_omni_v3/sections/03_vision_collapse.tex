@@ -1,0 +1,55 @@
+\section{Real-vs-Blank OOD Vision Gate and SVD Projector Collapse Forensics}
+\label{sec:collapse}
+
+\subsection{Paired Real-vs-Blank OOD Vision Gate}
+Standard VQA accuracy alone can mask vision blindness when priors in text questions or answer distributions carry signal. We therefore evaluate every vision checkpoint on a paired \emph{real-vs-blank} OOD gate (\texttt{vision\_ood\_real\_vs\_blank\_gate\_v1}), comparing accuracy on real images against blanked images across \texttt{MME} ($n=600$)~\cite{fu2023mme}, \texttt{MMStar} ($n=500$)~\cite{chen2024mmstar}, \texttt{GQA-Verify} ($n=500$)~\cite{hudson2019gqa}, \texttt{ChartQA-Hard} ($n=400$)~\cite{masry2022chartqa}, and \texttt{sanity\_noul} ($n=32$: solid-color and cracked-screen binary checks). As shown in Table~\ref{tab:ood_gate}, the legacy bridge baseline \texttt{herb-omni v2.1.1} (\texttt{ericlewis/herb-omni@239a25d6}, receipt \texttt{vision\_ood\_gate\_v211\_baseline.json}) failed $0/8$ gates with a \texttt{NO-GO} verdict: \texttt{MME} real accuracy ($51.17\%$) was lower than blank ($51.33\%$, $-0.17$\,pp lift), and \texttt{sanity\_noul} suffered $-3.12$\,pp lift ($43.75\%$ vs.\ $46.88\%$, $9.4\%$ flip rate).
+
+\begin{table}[t]
+\centering
+\caption{Paired real-vs-blank OOD vision gate (\texttt{vision\_ood\_gate\_v211\_baseline.json}, \texttt{vision\_ood\_gate\_clusterA\_armA\_r64.json}). Both pre-fix models fail $0/8$ gates (\texttt{NO-GO}); Cluster C Wave 2 is in-flight.}
+\label{tab:ood_gate}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Model / Arm} & \textbf{MME} (R/B, $\Delta$) & \textbf{MMStar} ($\Delta$) & \textbf{GQA-Verify} ($\Delta$) & \textbf{ChartQA-Hard} ($\Delta$) & \textbf{Sanity noul} ($\Delta$, Flip) & \textbf{Gates} \\
+\midrule
+\texttt{v2.1.1} (\texttt{239a25d6}) & $51.17\% / 51.33\%$ ($-0.17$) & $+1.00$\,pp & $+1.00$\,pp & $-2.00$\,pp & $-3.12$\,pp ($9.4\%$) & $0/8$ \\
+Cluster A \texttt{armA\_r64} & $49.33\% / 49.00\%$ ($+0.33$) & $-0.20$\,pp & $+0.60$\,pp & $-1.25$\,pp & $+0.00$\,pp ($0.0\%$) & $0/8$ \\
+Cluster C Wave 2 & \textit{In-flight (Cluster C)} & \textit{In-flight} & \textit{In-flight} & \textit{In-flight} & \textit{In-flight} & \textit{Pending} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cluster A 8-Arm DGX Spark Campaign}
+We trained 8 arms in parallel on DGX Spark (\texttt{cluster\_a\_summary.json}), spanning ContextVar-gated LoRA (\texttt{armA\_gated\_lora\_\{r32,r64,box50\}}), unfrozen LwF~\cite{li2017lwf} (\texttt{armB\_*}), and \texttt{UltraVBERT} SVD warm-start (\texttt{armC*}, $168$ initialized layers, $0$ missing). Table~\ref{tab:cluster_a} reports all 8 arms. Every gated LoRA and \texttt{UltraVBERT} arm achieved exact $0.000000$ max absolute logit difference on text-only inputs and preserved $85.67\%$ accuracy on \texttt{text\_v11\_val\_choice} ($n=300$). On audio, \texttt{armA\_gated\_lora\_r64} reached $97.0\%$ on \texttt{ESC-50} ($n=200$, $0.0287$ ECE with zero modality-specific temperature) and $100.0\%$ on \texttt{joint\_av\_val} ($n=150$, $0.0004$ ECE), whereas unfrozen \texttt{armB} arms drifted by $2.02$--$3.15$ max logit diff on text. However, all 8 arms stalled at $26.5\%$--$40.0\%$ on \texttt{vision\_aokvqa\_val}~\cite{schwenk2022aokvqa} and $0.0\%$ \texttt{Acc@50} on \texttt{final\_box\_sealed\_v1}, and \texttt{armA\_gated\_lora\_r64} still failed $0/8$ real-vs-blank OOD gates ($0.0\%$ flip rate on \texttt{sanity\_noul}).
+
+\begin{table}[t]
+\centering
+\caption{Cluster A 8-arm summary (\texttt{cluster\_a\_summary.json}). \texttt{Text Diff} is \texttt{max\_abs\_logit\_diff} on text-only calls.}
+\label{tab:cluster_a}
+\scriptsize
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Arm} & \textbf{Text Diff} & \textbf{Text v11} & \textbf{Audio ESC-50} (ECE) & \textbf{Joint AV} & \textbf{Vision A-OKVQA} & \textbf{Box PointAcc} & \textbf{Abs.\ FP} \\
+\midrule
+\texttt{armA\_gated\_lora\_r64} & $0.000000$ & $85.67\%$ & $97.0\%$ ($0.0287$) & $100.0\%$ & $40.0\%$ & $3.33\%$ & $1.00$ \\
+\texttt{armA\_gated\_lora\_r32} & $0.000000$ & $85.67\%$ & $95.0\%$ ($0.0497$) & $100.0\%$ & $35.0\%$ & $5.00\%$ & $1.00$ \\
+\texttt{armA\_gated\_lora\_box50} & $0.000000$ & $85.67\%$ & $25.0\%$ ($0.0104$) & $99.33\%$ & $38.0\%$ & $5.83\%$ & $1.00$ \\
+\texttt{armB\_freeze4\_lwf10} & $2.017671$ & $86.67\%$ & $97.0\%$ ($0.0199$) & $100.0\%$ & $35.5\%$ & $4.17\%$ & $1.00$ \\
+\texttt{armB\_full\_unfreeze\_lwf08} & $3.154185$ & $84.67\%$ & $93.0\%$ ($0.0412$) & $100.0\%$ & $38.0\%$ & $3.33\%$ & $1.00$ \\
+\texttt{armC2\_ultravbert\_svd\_r64\_s10} & $0.000000$ & $85.67\%$ & $93.0\%$ ($0.0618$) & $99.33\%$ & $29.5\%$ & $2.50\%$ & $1.00$ \\
+\texttt{armC\_ultravbert\_svd\_r32\_s05} & $0.000000$ & $85.67\%$ & $94.5\%$ ($0.0474$) & $100.0\%$ & $37.5\%$ & $4.17\%$ & $1.00$ \\
+\texttt{armC\_ultravbert\_box50} & $0.000000$ & $85.67\%$ & $93.5\%$ ($0.0517$) & $100.0\%$ & $26.5\%$ & $5.83\%$ & $1.00$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Smoking-Gun SVD Root-Cause Discovery and Anti-Collapse Fix}
+Probing \texttt{armA\_gated\_lora\_r64} embeddings on solid \emph{red} vs.\ \emph{blue} images revealed the smoking gun:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Encoder intact:} Raw \texttt{SigLIP2} \texttt{raw\_skip} features exhibited a mean absolute difference of $0.5624$ (norm $48.45$) between red and blue inputs.
+  \item \textbf{$411\times$ projector collapse:} After \texttt{NaFlexPixelShuffleProjector}, the mean absolute difference collapsed $411\times$ to $0.00137$ (norm $0.678$, patch std $0.0055$), emitting a $99.8\%$ constant vector, whereas \texttt{audio\_projector} retained $0.03528$ contrast.
+  \item \textbf{SVD forensics (\texttt{c56ab36} / \texttt{6e25a06}):} Singular-value decomposition of \texttt{vision\_projector} exposed a $3.6\times$ DC-mean spike in \texttt{fc1.weight} ($s_0 = 4.227$ vs.\ $s_1 = 2.490$, $\text{top1\_E} = 5.4\%$) and \texttt{fc2.weight} ($s_0 = 3.292$ vs.\ $s_1 = 2.067$), compared to a flat spectrum in \texttt{audio\_projector} ($s_0 = 2.379 \approx s_1 = 2.200$). This rank-1 DC spike was inherited directly from warm-starting \texttt{v2.1}'s collapsed bridge projector; applying \texttt{F.layer\_norm} and \texttt{out\_scale=0.0246} (clamped to $[-0.15, 0.15]$) amplified the constant DC mode while crushing patch-level variance.
+\end{itemize}
+
+We landed a three-part anti-collapse fix (\texttt{c56ab36} / \texttt{6e25a06}, $19/19$ \texttt{pytest} pass): (1) raise \texttt{NaFlexPixelShuffleProjector} and \texttt{DashengAudioProjector} \texttt{out\_scale} initialization from $0.02$ to $0.06$ and clamp to $[-0.30, 0.30]$; (2) initialize \texttt{vision\_projector} \emph{fresh} rather than warm-starting from \texttt{v2.1} or Cluster A; and (3) enforce a hard Stage-1 health gate requiring \texttt{proj\_red\_vs\_blue\_diff} $\ge 0.03$ before unfreezing LoRA.

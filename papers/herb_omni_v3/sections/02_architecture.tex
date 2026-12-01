@@ -1,0 +1,74 @@
+\section{Inline No-Bridge Architecture}
+\label{sec:arch}
+
+\subsection{Boundary-Wrapped Inline Media Splicing}
+Herb-Omni v3 removes \texttt{VisionCrossAttnBridge} and \texttt{AudioCrossAttnBridge} (\texttt{"fusion\_mode": "early\_inline"}, \texttt{"has\_vision\_fusion": false}, \texttt{"has\_audio\_fusion": false}) and reuses the 24-layer \texttt{UltraBERT-150M} (\texttt{v1.1.4} \texttt{6bff1d3c}, $H=768$, $I=1024$, $6$ heads, $d=128$, 2:1 local sliding window $128$ and global attention every 3rd layer). Projected \texttt{SigLIP2-NaFlex} image grids ($2\times 2$ PixelShuffle~\cite{laurencon2024idefics3} yielding $64$ default or $144$ high-res tokens from $256$ or $576$ patches) and \texttt{Dasheng} audio frames (\texttt{pool\_stride=4}) are wrapped with learned boundary embeddings:
+\begin{equation}
+  \texttt{ImageSpan} = [\texttt{<img\_start>},\, P_{0..h_g w_g - 1},\, \texttt{<img\_end>}], \quad
+  \texttt{AudioSpan} = [\texttt{<aud\_start>},\, A_{0..T_{\text{aud}}-1},\, \texttt{<aud\_end>}].
+\end{equation}
+\texttt{splice\_inline\_media\_embeds} inserts each \texttt{MediaSpan} directly into \texttt{UltraBERT} \texttt{inputs\_embeds} at matching \texttt{<asset\_key>} placeholder locations (with prefix fallback when no placeholder appears in text) and records exact post-splice coordinates \texttt{SplicedMediaCoord(start, end, content\_start, content\_end, hp, wp, hg, wg, was\_inline)}. Because boundary embeddings live inside each span tensor, Candle's Rust runtime~\cite{candle2023} requires only a single \texttt{Vec<(usize, Tensor)>} splice primitive across both FlashAttention-2 \texttt{varlen} and dense SDPA paths.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.45cm and 0.6cm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, inner sep=4pt, minimum height=0.75cm},
+  enc/.style={box, fill=blue!8, draw=blue!50!black},
+  proj/.style={box, fill=teal!10, draw=teal!50!black},
+  core/.style={box, fill=orange!10, draw=orange!60!black, minimum width=4.8cm},
+  head/.style={box, fill=purple!8, draw=purple!50!black},
+  arr/.style={-{Stealth[length=4pt]}, semithick}
+]
+  \node[enc] (vis) {\texttt{SigLIP2-NaFlex}\\($256$/$576$ patches)};
+  \node[enc, right=of vis] (txt) {Text / JSON State\\(\texttt{UltraBERT} Embeds)};
+  \node[enc, right=of txt] (aud) {\texttt{Dasheng} Audio\\(Mel Frames)};
+
+  \node[proj, below=of vis] (vproj) {\texttt{NaFlexPixelShuffleProjector}\\($2\times 2$ shuffle, \texttt{out\_scale=0.06})};
+  \node[proj, below=of aud] (aproj) {\texttt{DashengAudioProjector}\\(\texttt{pool\_stride=4}, \texttt{out\_scale=0.06})};
+
+  \node[core, below=1.45cm of txt] (splice) {\texttt{splice\_inline\_media\_embeds}\\$[\texttt{IMG\_START} \dots \texttt{IMG\_END}] \leftrightarrow [\texttt{AUD\_START} \dots \texttt{AUD\_END}] \leftrightarrow \text{State/Q}$};
+  \node[core, below=0.4cm of splice] (ub) {\texttt{UltraBERT-150M} (24L) + ContextVar \texttt{ModalityLoRALinear}\\(\texttt{active=False} $\Rightarrow 0.00000000$ text diff; \texttt{active=True} / Merged)};
+
+  \node[head, below left=0.55cm and -1.8cm of ub] (dhead) {\texttt{HybridSetAttentionHead}\\(\texttt{noul}/\texttt{choice}/\texttt{score}, packed)};
+  \node[head, below right=0.55cm and -1.8cm of ub] (bhead) {\texttt{SpatialBoxHeadV3}\\(Full-bidir \texttt{\#175} + FPN + 1D edge)};
+
+  \draw[arr] (vis) -- (vproj);
+  \draw[arr] (aud) -- (aproj);
+  \draw[arr] (vproj.south) |- (splice.west);
+  \draw[arr] (txt) -- (splice);
+  \draw[arr] (aproj.south) |- (splice.east);
+  \draw[arr] (splice) -- (ub);
+  \draw[arr] (ub.south) -- ++(0,-0.22) -| (dhead.north);
+  \draw[arr] (ub.south) -- ++(0,-0.22) -| (bhead.north);
+\end{tikzpicture}
+\caption{Herb-Omni v3 inline no-bridge architecture (\texttt{herb\_omni\_v3.py}). Visual and audio spans are projected, boundary-wrapped, and spliced directly into \texttt{UltraBERT-150M}. Text-only requests bypass \texttt{ModalityLoRALinear} deltas via \texttt{modality\_lora\_context(active=False)}.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{ContextVar-Gated Flat Modality LoRA}
+To guarantee zero regression on text-only workloads without duplicating the backbone, \texttt{ModalityLoRALinear} wraps all 7 linear projections per layer (\texttt{q\_proj}, \texttt{k\_proj}, \texttt{v\_proj}, \texttt{o\_proj}, \texttt{gate\_proj}, \texttt{up\_proj}, \texttt{down\_proj}) across all 24 layers ($168$ adapters; $8{,}847{,}360$ params or $\sim 17.7$\,MB BF16 at $r=32$). Weights are stored flat as \texttt{.lora\_A} and \texttt{.lora\_B} (zero-initialized) alongside untouched base \texttt{weight} and \texttt{bias}. Under \texttt{modality\_lora\_context(active=False)}, the forward pass executes \texttt{F.linear(x, weight, bias)} directly, yielding exact $0.00000000$ max absolute logit difference vs.\ \texttt{UltraBERT-150M v1.1.4}. For multimodal-only replicas, \texttt{merge\_modality\_lora()} folds $W \leftarrow W + (\alpha/r)\,B A$ at load time (\texttt{HERB\_MERGE\_MODALITY\_LORA=1}) for $0.00$\,ms runtime overhead.
+
+\subsection{Shared-State Packing, \texttt{\#175} Box Invariant, and UltraVBERT Warm-Start}
+For multi-question \texttt{noul}/\texttt{choice}/\texttt{score} payloads sharing a media+state prefix of length $P$, \texttt{build\_shared\_state\_block\_diag\_mask} and \texttt{build\_shared\_state\_position\_ids} pack $K$ sibling questions into a single pass of length $P + \sum_k q_k$ where prefix tokens never attend to questions and sibling questions $q_k, q_j$ ($k \neq j$) have zero cross-attention. Under \texttt{shared\_state\_dense\_sdpa\_max\_len = 1024}, a 4-image $6q$ payload ($609$ tokens at $64$ tok/img) runs in $\sim 11.1$\,ms on L4 ($2.6\times$ faster than \texttt{v2.1}'s $29.26$\,ms). Live L4 scaling measurements (\texttt{omni\_v3\_l4\_token\_budget\_20261201.json}) are summarized in Table~\ref{tab:l4_latency}.
+
+\begin{table}[t]
+\centering
+\caption{Live NVIDIA L4 context scaling (\texttt{Server-Timing: infer}, receipt \texttt{omni\_v3\_l4\_token\_budget\_20261201.json}).}
+\label{tab:l4_latency}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Context Budget} & \textbf{$1q$ Tokens} & \textbf{$1q$ p50 (ms)} & \textbf{$6q$ Naive p50 (ms)} & \textbf{$6q$ Packed p50 (ms)} & \textbf{Speedup} \\
+\midrule
+$T \approx 256$ & $311$ & $5.29$ & $15.65$ ($1{,}896$ tok) & $6.26$ ($536$ tok) & $2.5\times$ \\
+$T \approx 512$ & $626$ & $7.25$ & $29.42$ ($3{,}786$ tok) & $7.48$ ($851$ tok) & $3.9\times$ \\
+$T \approx 768$ & $956$ & $8.36$ & $43.23$ ($5{,}766$ tok) & $10.34$ ($1{,}181$ tok) & $4.2\times$ \\
+$T \approx 1024$ & $1{,}271$ & $11.64$ & $59.42$ ($7{,}656$ tok) & $13.04$ ($1{,}496$ tok) & $4.6\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Crucially, because \texttt{SpatialBoxHeadV3} reads contextualized target-scene visual tokens from the prefix, \texttt{select\_serving\_attention\_path} enforces the \texttt{\#175} invariant: every \texttt{type: "box"} query MUST dispatch on \texttt{full\_bidirectional\_box} (never inside a prefix-isolated mask, which would blind visual patches to the box prompt).
+
+Finally, we implement an optional MIT warm-start arm (\textbf{Arm C}, \texttt{src/testforge/modeling/ultravbert\_warmstart.py}) from \texttt{athrael-soju/UltraVBERT}~\cite{ultravbert2025} ($247$\,M, $9.26$\,B multimodal tokens). \texttt{remap\_ultravbert\_state\_dict} converts \texttt{Conv2d} patch embeddings via mandatory \texttt{CHW}$\rightarrow$\texttt{HWC} permutation to match Candle's \texttt{media.rs:181} layout and loads \texttt{UltraVBertConnector} ($4\times 4$ PixelShuffle + RMSNorm, $64$ tokens from $1{,}024$ $32\times 32$ patches), while \texttt{init\_modality\_lora\_from\_backbone\_delta} initializes \texttt{ModalityLoRALinear} via truncated SVD of $W_{\text{UltraVBERT}} - W_{\text{base}}$ with base \texttt{Herb-150M v1.1.4} weights frozen.

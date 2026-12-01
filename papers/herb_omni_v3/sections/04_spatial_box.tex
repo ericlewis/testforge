@@ -1,0 +1,36 @@
+\section{Multi-Image Cross-Reference Grounding}
+\label{sec:box}
+
+\subsection{Sealed Benchmark & \texttt{SpatialBoxHead v2.5} Pilot}
+To evaluate multi-image cross-reference grounding (e.g., localizing a reference molecule or object inside a cluttered target scene), we benchmarked on \texttt{multi\_image\_box\_sealed\_v1} ($150$ pairs: $120$ present across \texttt{easy}, \texttt{hard\_distractor}, and \texttt{small\_scale}, plus $30$ absent pairs; receipt \texttt{pilot2\_report.json}). As shown in Table~\ref{tab:box_pilot}, production single-image zero-shot (\texttt{zs\_a\_prod\_single}) achieved only $0.83\%$ \texttt{Acc@50} and $0.0548$ \texttt{mIoU}, while \texttt{vllm-sr/vela3-fast-vision} ($5.72$\,GB) scored $6.67\%$ \texttt{Acc@50}, $0.0741$ \texttt{mIoU}, and $93.33\%$ absent false-positive rate (\texttt{vela3\_head\_to\_head\_20261201.json}). Background-suppressed \texttt{SigLIP2} similarity (\texttt{zs\_c\_siglip\_bg\_sup}) reached $28.33\%$ \texttt{Acc@50} zero-shot. Training our lightweight cross-reference adapter (\texttt{v25\_cross\_ref\_rust\_spec}, $117{,}126$ trainable params, $450$ steps) jumped to \textbf{$60.0\%$ \texttt{Acc@50}}, $42.5\%$ \texttt{Acc@75}, $72.5\%$ \texttt{PointAcc}, \textbf{$0.5584$ \texttt{mIoU}} ($9.0\times$ \texttt{Acc@50} over \texttt{vela3-fast-vision}), $1.67\%$ distractor confusion, and $13.33\%$ absent FP, with exact $0.00000000$ box/conf diff on the $20$-chart single-image canary.
+
+\begin{table}[t]
+\centering
+\caption{Multi-image cross-reference grounding on \texttt{multi\_image\_box\_sealed\_v1} ($150$ pairs; receipts \texttt{pilot2\_report.json}, \texttt{vela3\_head\_to\_head\_20261201.json}).}
+\label{tab:box_pilot}
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Method} & \textbf{Acc@50} & \textbf{Acc@75} & \textbf{PointAcc} & \textbf{mIoU} & \textbf{Abs.\ FP} & \textbf{Dist.\ Conf.} \\
+\midrule
+\texttt{zs\_a\_prod\_single} & $0.83\%$ & $0.83\%$ & $3.33\%$ & $0.0548$ & $3.33\%$ & $0.83\%$ \\
+\texttt{zs\_b\_multiprefix} & $0.00\%$ & $0.00\%$ & $2.50\%$ & $0.0505$ & $6.67\%$ & $3.33\%$ \\
+\texttt{vela3-fast-vision} ($5.72$\,GB) & $6.67\%$ & --- & $15.83\%$ & $0.0741$ & $93.33\%$ & --- \\
+\texttt{zs\_c\_siglip\_bg\_sup} & $28.33\%$ & $5.00\%$ & $59.17\%$ & $0.2887$ & $3.33\%$ & $7.50\%$ \\
+\texttt{v25\_cross\_ref\_rust\_spec} ($117$K) & $60.00\%$ & $42.50\%$ & $72.50\%$ & $0.5584$ & $13.33\%$ & $1.67\%$ \\
+\texttt{v25\_full\_adapter} ($6.25$M) & $62.50\%$ & $12.50\%$ & $81.67\%$ & $0.5102$ & $13.33\%$ & $1.67\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{\texttt{SpatialBoxHeadV3} Center-Collapse Diagnosis and 1D Edge Fix}
+In Herb-Omni v3, \texttt{SpatialBoxHeadV3} eliminates all three cross-attention blocks from \texttt{v2} and fuses last-layer \texttt{UltraBERT} target-scene tokens with a 2-level UNet/FPN pre-shuffle \texttt{SigLIP2} skip plus a 4-channel border-suppressed cross-image similarity shortcut (\texttt{375c894}). Yet in Cluster A (\texttt{cluster\_a\_summary.json}), all 8 arms collapsed on \texttt{final\_box\_sealed\_v1} ($0.0\%$ \texttt{Acc@50}, $2.5\%$--$5.83\%$ \texttt{PointAcc}, $0.036$--$0.042$ \texttt{mIoU}, $100\%$ absent FP).
+
+Weight inspection (\texttt{166aad1} / \texttt{bc1e138}) identified four causes: (1) $768$ noisy 2D feature channels drowned out $2$ \texttt{mask\_prob} channels in \texttt{y\_head}/\texttt{x\_head}, collapsing softmax edge distributions to uniform $[0.5, 0.5, 0.5, 0.5]$ center boxes; (2) GIoU~\cite{rezatofighi2019giou}$+L_1$ alone yielded vanishing edge gradients early in training; (3) unweighted mask BCE collapsed on 95:5 background and omitted negative mask supervision on absent rows; and (4) \texttt{run\_omni\_v3\_spark\_gpu.py} omitted exemplar \texttt{raw\_ex\_skip}.
+
+We resolved all four in \texttt{166aad1}/\texttt{bc1e138} ($18/18$ \texttt{pytest} pass):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{1D \texttt{mask\_to\_\{y,x\}\_edges} Shortcut:} Residual \texttt{Conv1d(2, 2, k=5)} initialized with symmetric step-edge kernels maps $[\max(\texttt{mask\_logits}), \text{mean}(\texttt{mask\_prob})]$ directly to top/bottom and left/right edge logits, propagating cross-reference peaks from step 0 while preserving $0.000000$ single-image parity.
+  \item \textbf{\texttt{compute\_spatial\_box\_v3\_loss}:} Combines $\text{GIoU} + 2 L_1$ with 1D Gaussian-smoothed marginal KL loss on edge logits ($\sigma=0.75$), positive-weighted 2D foreground mask BCE (\texttt{pos\_weight=8.0}) on present rows plus all-zero mask BCE on absent rows, and balanced confidence BCE (\texttt{conf\_weight=1.5}).
+\end{enumerate}
+On a 45-step verification run, \texttt{SpatialBoxHeadV3} improved from Step-0 \texttt{IoU} $= 0.3042$ to $45$-step \texttt{IoU} $= 0.9367$ with $\texttt{conf\_pos} = 0.997$ and $\texttt{conf\_abs} = 0.0088$.

@@ -1,0 +1,46 @@
+\documentclass[10pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\title{\textbf{Herb-Omni v3: Inline No-Bridge Multimodal Typed Decision Models with Zero-Regression Modality LoRA and Anti-Collapse Visual Projection}}
+
+\author{
+  TestForge AI Research \\
+  \texttt{https://herb.ericlewis.ai/v1/systemone} \\
+  \small{Living Research Paper \#1 --- Verified Receipts Only}
+}
+
+\date{December 1, 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Typed decision models serve calibrated binary (\texttt{noul}), categorical (\texttt{choice}), scalar (\texttt{score}), and spatial grounding (\texttt{box}) queries under strict sub-25\,ms GPU latency budgets. Earlier multimodal extensions such as Herb-Omni \texttt{v2.1} relied on external cross-attention bridges that added $+4.0$\,ms of per-request overhead, blocked native multi-image cross-reference grounding, and failed $0/8$ checks on a paired real-vs-blank out-of-distribution (OOD) vision gate (\texttt{MME} $51.17\%$ real vs.\ $51.33\%$ blank). We present \textbf{Herb-Omni v3}, an inline no-bridge early-fusion architecture that splices boundary-wrapped \texttt{SigLIP2-NaFlex} vision and \texttt{Dasheng} audio spans directly into all 24 bidirectional layers of \texttt{UltraBERT-150M}. To eliminate text regression by construction, we introduce ContextVar-gated flat \texttt{ModalityLoRALinear} adapters that guarantee exact $0.00000000$ max absolute logit difference on text-only calls while remaining load-time mergeable ($0.00$\,ms overhead). On an 8-arm DGX Spark campaign, our gated LoRA arm achieves $97.0\%$ accuracy on \texttt{ESC-50} audio ($0.0287$ ECE), $100.0\%$ on joint audio-visual validation, and $85.67\%$ on \texttt{v11\_val} text with exact $0.000000$ text parity. Crucially, our paired real-vs-blank OOD gate and singular-value decomposition (SVD) forensics uncovered a $411\times$ visual projector contrast collapse ($0.5624 \rightarrow 0.00137$) traced to a $3.6\times$ DC-mean singular spike ($s_0=4.227$ vs.\ $s_1=2.490$) inherited from warm-starting \texttt{v2.1}'s collapsed bridge projector, alongside a center-collapse failure in \texttt{SpatialBoxHeadV3} ($3.3\%$ \texttt{PointAcc}, $1.0$ absent false-positive rate). We resolve both with an anti-collapse projector scale/init fix (\texttt{out\_scale} $0.06 / [-0.30, 0.30]$ + fresh projector initialization + Stage-1 contrast gate $\ge 0.03$), a 1D \texttt{mask\_to\_\{y,x\}\_edges} residual shortcut with composite Gaussian-edge loss (recovering $45$-step \texttt{IoU} $= 0.9367$), Candle serving boundary normalization ($+25.7$\,pp \texttt{P(red)} recovery, $0.00000000$ cross-phrasing diff), and a $30{,}000$-row firewall-verified Wave 2 vision pack.
+\end{abstract}
+
+\input{sections/01_intro}
+\input{sections/02_architecture}
+\input{sections/03_vision_collapse}
+\input{sections/04_spatial_box}
+\input{sections/05_serving_wave2}
+\input{sections/06_conclusion}
+
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+\end{document}

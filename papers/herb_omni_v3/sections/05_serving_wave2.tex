@@ -1,0 +1,34 @@
+\section{Serving Boundary Normalization and Wave 2 Vision Pack}
+\label{sec:wave2}
+
+\subsection{Candle Rust Media-Reference Normalization (\texttt{edfddee})}
+Live production testing (\texttt{\#337}) revealed that phrasing variations around media references---such as backticked \texttt{`photo`}, \texttt{the `photo`}, or \texttt{`img\_photo`} vs.\ natural \texttt{"the image"}---caused large probability drops in \texttt{deploy/herb\_serve\_rs}. Commit \texttt{edfddee} (\texttt{api.rs}, \texttt{assets.rs}; $53/53$ \texttt{cargo test} pass, zero warnings) normalizes backticked and asset-key media references at the serving boundary. On live A/B verification on \texttt{bunny}, all four phrasings (\texttt{What color is `photo`?}, \texttt{the `photo`}, \texttt{`img\_photo`}, and \texttt{"the image"}) produced \textbf{$\texttt{P(red)} = 0.5992$} with \textbf{$0.00000000$} max absolute difference across phrasings---a \textbf{$+25.7$\,pp} recovery over the pre-fix live score ($0.3423$).
+
+\subsection{Wave 2 Real-World Vision Pack and Eval Firewall}
+To pair the anti-collapse projector (\texttt{c56ab36}) and \texttt{SpatialBoxHeadV3} (\texttt{bc1e138}) fixes with clean multimodal supervision, we constructed \texttt{omniv3\_vision\_wave2} (\texttt{manifest.json}, \texttt{eval\_firewall\_receipt.json}). The pack comprises \textbf{$30{,}000$} training rows across 14 SHA-256-verified Parquet shards (seed \texttt{20261201}):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Four Balanced Buckets:} \texttt{A\_general\_vqa} ($12{,}000$), \texttt{B\_binary\_noul} ($9{,}000$), \texttt{C\_fine\_grained\_defect} ($6{,}000$), and \texttt{D\_highres\_detail} ($3{,}000$), drawn from \texttt{cauldron\_vqav2} ($9{,}030$), \texttt{aokvqa\_train} ($6{,}300$), \texttt{cauldron\_visual7w} ($5{,}250$), \texttt{synthetic\_defect\_overlay\_real} ($3{,}000$), \texttt{vizwiz\_train} ($2{,}730$), \texttt{cauldron\_tallyqa} ($1{,}500$), \texttt{textvqa\_train} ($1{,}500$), and \texttt{docvqa\_train} ($690$).
+  \item \textbf{Exact Balance \& Commercial-Clean Licensing:} \texttt{question\_type} splits into $18{,}750$ \texttt{choice} and $11{,}250$ \texttt{noul} with an exact $50/50$ gold split ($5{,}625$ \texttt{true} / $5{,}625$ \texttt{false}). Licenses are $100\%$ commercial-clean: $16{,}260$ CC-BY-4.0, $7{,}440$ MIT, and $6{,}300$ Apache-2.0.
+  \item \textbf{Zero-Leakage Firewall:} Independent verification (\texttt{eval\_firewall\_receipt.json}) confirms \textbf{\texttt{GO}} with $0/30{,}000$ violations across sealed text hashes, case IDs, image hashes, forbidden eval paths, license tiers, and brittle placeholder phrasing.
+\end{itemize}
+
+\subsection{Cluster C Wave 2 Status}
+Cluster C (\texttt{63433535}, $8\times$ RTX PRO 6000 WS) is currently executing Wave 2 training with fresh \texttt{vision\_projector} initialization (\texttt{out\_scale=0.06}), the Stage-1 \texttt{proj\_red\_vs\_blue\_diff} $\ge 0.03$ gate, and \texttt{compute\_spatial\_box\_v3\_loss}. Table~\ref{tab:wave2_slots} reserves structured slots for the final Wave 2 receipts.
+
+\begin{table}[t]
+\centering
+\caption{Cluster C Wave 2 evaluation slots (\texttt{63433535}, live in-flight).}
+\label{tab:wave2_slots}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Evaluation Suite} & \textbf{Metric} & \textbf{Cluster A Baseline} & \textbf{Cluster C Wave 2} \\
+\midrule
+Real-vs-Blank Vision OOD Gate & Gates Passed / 8 & $0/8$ (\texttt{NO-GO}) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
+\texttt{MME} Real vs.\ Blank & Real Acc / Lift & $49.33\%$ ($+0.33$\,pp) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
+\texttt{sanity\_noul} & Real Acc / Flip & $50.00\%$ ($0.0\%$) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
+\texttt{multi\_image\_box\_sealed\_v1} & Acc@50 / mIoU & $0.0\%$ / $0.0369$ & \textit{Pending (Cluster C Wave 2 in-flight)} \\
+Text-Only Parity (\texttt{v11\_val}) & Max Logit Diff & $0.000000$ ($85.67\%$) & \textit{Pending (Cluster C Wave 2 in-flight)} \\
+\bottomrule
+\end{tabular}
+\end{table}
