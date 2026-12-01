@@ -565,14 +565,21 @@ def build_cluster_h_clean_slate_pack(
     seed: int = DEFAULT_SEED,
     bucket_root: Path | None = None,
     firewall_index: EvalFirewallIndex | None = None,
+    firewall_path: Path | None = None,
+    firewall_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Stream-sample, firewall-filter, and write `cluster_h_clean_slate_v1.parquet` + receipts."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    if firewall_index is None or len(firewall_index.text_hashes) == 0:
+        raise RuntimeError(
+            "Fail-closed firewall guard: a non-empty EvalFirewallIndex (text_hashes > 0) is required."
+        )
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fw_idx = firewall_index or EvalFirewallIndex()
+    fw_idx = firewall_index
+    fw_sha = firewall_sha256 or (file_sha256(firewall_path) if (firewall_path is not None and firewall_path.is_file()) else "")
     plan = build_cluster_h_plan(
         cfg=cfg,
         manifest=manifest,
@@ -740,6 +747,10 @@ def build_cluster_h_clean_slate_pack(
         "schema_version": "cluster_h_eval_firewall_receipt_v1",
         "verdict": "GO",
         "total_violations": 0,
+        "firewall_path": str(firewall_path) if firewall_path is not None else "",
+        "firewall_sha256": fw_sha,
+        "firewall_text_hash_count": len(fw_idx.text_hashes),
+        "firewall_case_id_count": len(fw_idx.case_ids),
         "rows_emitted": n_final,
         "parquet_path": str(parquet_path),
         "parquet_size_bytes": pq_bytes,
@@ -812,7 +823,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--out-dir is required unless --plan-only is set.")
 
     fw_path = args.firewall_path.expanduser()
-    fw_idx = EvalFirewallIndex.load(fw_path) if fw_path.is_file() else EvalFirewallIndex()
+    if not fw_path.is_file():
+        raise SystemExit(
+            f"FATAL: --firewall file does not exist ({fw_path}); refusing fail-open build without eval_firewall_v1!"
+        )
+    fw_idx = EvalFirewallIndex.load(fw_path)
+    if len(fw_idx.text_hashes) == 0:
+        raise SystemExit(
+            f"FATAL: --firewall file ({fw_path}) has 0 text_hashes; refusing fail-open build!"
+        )
+    fw_sha = file_sha256(fw_path)
     receipt = build_cluster_h_clean_slate_pack(
         cfg=cfg,
         manifest=manifest,
@@ -821,6 +841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=int(args.seed),
         bucket_root=bucket_root,
         firewall_index=fw_idx,
+        firewall_path=fw_path,
+        firewall_sha256=fw_sha,
     )
     print(json.dumps(receipt, indent=2))
     return 0
