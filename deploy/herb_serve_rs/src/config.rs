@@ -214,6 +214,31 @@ pub struct TokenizerConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccelConfig {
+    pub cuda_graph: bool,
+    pub native_fp8: bool,
+}
+
+impl AccelConfig {
+    pub fn from_env() -> Self {
+        let parse = |key: &str| {
+            std::env::var(key)
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false)
+        };
+        Self {
+            cuda_graph: parse("HERB_CUDA_GRAPH"),
+            native_fp8: parse("HERB_NATIVE_FP8_GEMM"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub vision: bool,
     pub audio: bool,

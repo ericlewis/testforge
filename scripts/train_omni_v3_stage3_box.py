@@ -591,6 +591,8 @@ def build_stage3_box_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lr-box-head-p2", type=float, default=None, help="Phase-2 SpatialBoxHeadV3 peak LR (default 0.25 * lr-box-head)")
     p.add_argument("--lr-box-lora", type=float, default=5.0e-5, help="Phase-2 low-LR box_lora peak LR (default 5e-5)")
     p.add_argument("--reinit-box-head", action=argparse.BooleanOptionalAction, default=True, help="Reset SpatialBoxHeadV3 to clean cross-ref init before Phase 1")
+    p.add_argument("--init-box-head", type=Path, default=None, help="Optional pretrained SpatialBoxHeadV3 safetensors to warm-start box_head before Phase 1")
+    p.add_argument("--init-box-lora", type=Path, default=None, help="Optional pretrained flat box_lora safetensors to warm-start BoxLoRALinear")
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--eval-every", type=int, default=200)
     p.add_argument("--absent-prob", type=float, default=0.35)
@@ -668,6 +670,19 @@ def main(argv: list[str] | None = None) -> int:
         model.load_state_dict(w25_sd, strict=False)
         print(f"[stage3-box-lora] Loaded {len(w25_sd)} tensors from {args.w25_ckpt}", flush=True)
 
+    if args.init_box_head is not None:
+        bh_sd = load_file(str(args.init_box_head), device="cpu")
+        prefixed = {
+            (k if k.startswith("box_head.") else f"box_head.{k}"): v
+            for k, v in bh_sd.items()
+        }
+        res_bh = model.load_state_dict(prefixed, strict=False)
+        print(
+            f"[stage3-box-lora] Warm-started SpatialBoxHeadV3 from {args.init_box_head} "
+            f"({len(prefixed)} tensors, unexpected={len(res_bh.unexpected_keys)})",
+            flush=True,
+        )
+
     # Record before baselines BEFORE attaching box_lora
     text_before = eval_text_probes(model, m114, tokenizer, device)
     vision_vqa_before = eval_vision_vqa_probes(model, m114, preproc_mod, tokenizer, device)
@@ -681,6 +696,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"[stage3-box-lora] Attached {len(wrapped)} BoxLoRALinear layers (r={args.box_lora_rank})", flush=True)
 
+    if args.init_box_lora is not None:
+        bl_sd = load_file(str(args.init_box_lora), device="cpu")
+        n_bl = load_box_lora_state_dict_into_model(model, bl_sd)
+        print(f"[stage3-box-lora] Warm-started BoxLoRALinear from {args.init_box_lora} ({n_bl} tensors)", flush=True)
+
     with modality_lora_context(True), box_lora_context(True):
         box_before = eval_sealed_multi_image_box(
             model, preproc_mod, tokenizer, args.sealed_box_manifest, device
@@ -688,12 +708,22 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[stage3-box-lora] Before: sealed_box={box_before}", flush=True)
 
     rng = random.Random(int(args.seed))
-    best_score = -1e9
+    best_score = select_stage3_checkpoint_score(
+        box_before["miou"],
+        box_before["absent_fp_rate"],
+        conf_mae=box_before["conf_mae"],
+        max_absent_fp=float(args.max_absent_fp_gate),
+    )
     best_step = 0
-    best_phase = "init"
-    best_eval: dict[str, Any] | None = None
-    best_box_lora_sd: dict[str, torch.Tensor] | None = None
-    best_box_head_sd: dict[str, torch.Tensor] | None = None
+    best_phase = "warm_start"
+    best_eval: dict[str, Any] | None = dict(box_before)
+    best_box_lora_sd: dict[str, torch.Tensor] | None = extract_box_lora_state_dict(
+        model, dtype=torch.bfloat16, flat_candle_keys=True
+    )
+    best_box_head_sd: dict[str, torch.Tensor] | None = {
+        k: v.detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
+        for k, v in model.box_head.state_dict().items()
+    }
     phase1_best_eval: dict[str, Any] | None = None
     phase2_best_eval: dict[str, Any] | None = None
     global_step = 0

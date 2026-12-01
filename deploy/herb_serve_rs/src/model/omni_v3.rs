@@ -793,6 +793,8 @@ pub struct SpatialBoxHeadV3 {
 
     y_head: LnMlp2,
     x_head: LnMlp2,
+    mask_to_y_edges: Option<(Tensor, Tensor)>,
+    mask_to_x_edges: Option<(Tensor, Tensor)>,
     summary_proj: LnLinear,
     conf_head: LnMlp2,
 
@@ -848,6 +850,8 @@ impl SpatialBoxHeadV3 {
         let edge_in = hidden_dim * 3 + 2;
         let y_head = LnMlp2::load(edge_in, hidden_dim, 4, vb.pp("y_head"))?;
         let x_head = LnMlp2::load(edge_in, hidden_dim, 4, vb.pp("x_head"))?;
+        let mask_to_y_edges = Self::load_opt_conv1d_2x2(&vb, "mask_to_y_edges")?;
+        let mask_to_x_edges = Self::load_opt_conv1d_2x2(&vb, "mask_to_x_edges")?;
         let summary_proj = LnLinear::load(text_dim, hidden_dim, 1e-5, vb.pp("summary_proj"))?;
         let conf_head = LnMlp2::load(hidden_dim * 2 + 10, hidden_dim, 1, vb.pp("conf_head"))?;
 
@@ -871,6 +875,8 @@ impl SpatialBoxHeadV3 {
             mask_c3_b,
             y_head,
             x_head,
+            mask_to_y_edges,
+            mask_to_x_edges,
             summary_proj,
             conf_head,
             hidden_dim,
@@ -906,6 +912,48 @@ impl SpatialBoxHeadV3 {
         Ok((peak, sharp))
     }
 
+    fn load_opt_conv1d_2x2(vb: &VarBuilder, name: &str) -> Result<Option<(Tensor, Tensor)>> {
+        let sub = vb.pp(name);
+        if !sub.contains_tensor("weight") {
+            return Ok(None);
+        }
+        let w = sub.get((2, 2, 5), "weight")?.to_dtype(DType::F32)?;
+        let b = sub.get(2, "bias")?.to_dtype(DType::F32)?.reshape((1, 2, 1))?;
+        Ok(Some((w, b)))
+    }
+
+    fn apply_mask_to_edges(
+        conv: &Option<(Tensor, Tensor)>,
+        logits: &Tensor,
+        mask_amax: &Tensor,
+        mask_mean: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let mut lo = logits.i((.., 0))?;
+        let mut hi = logits.i((.., 1))?;
+        if let Some((w, b)) = conv {
+            let m_in = Tensor::stack(&[mask_amax, mask_mean], 0)?.unsqueeze(0)?;
+            let m_edge = m_in.conv1d(w, 2, 1, 1, 1)?.broadcast_add(b)?.squeeze(0)?;
+            lo = (lo + m_edge.i(0)?)?;
+            hi = (hi + m_edge.i(1)?)?;
+        }
+        Ok((lo, hi))
+    }
+
+    fn peak_window_edges(
+        lo_logits: &Tensor,
+        hi_logits: &Tensor,
+        coords: &Tensor,
+        peak: f64,
+        max_r: f64,
+        pen: f64,
+    ) -> Result<(Tensor, Tensor)> {
+        let lo_w = ((lo_logits - ((coords - peak)?.relu()? * pen)?)?
+            - (((peak - coords)? - max_r)?.relu()? * pen)?)?;
+        let hi_w = ((hi_logits - ((peak - coords)?.relu()? * pen)?)?
+            - (((coords - peak)? - max_r)?.relu()? * pen)?)?;
+        Ok((ops::softmax(&lo_w, 0)?, ops::softmax(&hi_w, 0)?))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_single(
         &self,
@@ -916,6 +964,32 @@ impl SpatialBoxHeadV3 {
         hp: usize,
         wp: usize,
         query_summary: Option<&Tensor>,
+    ) -> Result<BoxPredictionV3> {
+        self.forward_single_with_peak_window(
+            ctx_vis,
+            hg,
+            wg,
+            vis_patches,
+            hp,
+            wp,
+            query_summary,
+            false,
+        )
+    }
+
+    /// Forward pass with optional zero-param peak-windowed half-plane edge prior
+    /// (`max_r=0.26, pen=35.0`), enabled for cross-image / reference-guided passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single_with_peak_window(
+        &self,
+        ctx_vis: &Tensor,
+        hg: usize,
+        wg: usize,
+        vis_patches: &Tensor,
+        hp: usize,
+        wp: usize,
+        query_summary: Option<&Tensor>,
+        peak_windowed: bool,
     ) -> Result<BoxPredictionV3> {
         if hg == 0 || wg == 0 || hp == 0 || wp == 0 {
             bail!("Grid dims must be > 0, got coarse=({hg},{wg}) hi=({hp},{wp})");
@@ -1008,10 +1082,41 @@ impl SpatialBoxHeadV3 {
         let y_out = self.y_head.forward(&y_feat)?;
         let x_out = self.x_head.forward(&x_feat)?;
 
-        let p_top = ops::softmax(&y_out.i((.., 0))?, 0)?;
-        let p_bot = ops::softmax(&y_out.i((.., 1))?, 0)?;
-        let p_left = ops::softmax(&x_out.i((.., 0))?, 0)?;
-        let p_right = ops::softmax(&x_out.i((.., 1))?, 0)?;
+        let (y_top_logits, y_bot_logits) = Self::apply_mask_to_edges(
+            &self.mask_to_y_edges,
+            &y_out,
+            &mask_logits.max(1)?,
+            &mask_prob.mean(1)?,
+        )?;
+        let (x_left_logits, x_right_logits) = Self::apply_mask_to_edges(
+            &self.mask_to_x_edges,
+            &x_out,
+            &mask_logits.max(0)?,
+            &mask_prob.mean(0)?,
+        )?;
+
+        let p_top_sharp = ops::softmax(&y_top_logits, 0)?;
+        let p_bot_sharp = ops::softmax(&y_bot_logits, 0)?;
+        let p_left_sharp = ops::softmax(&x_left_logits, 0)?;
+        let p_right_sharp = ops::softmax(&x_right_logits, 0)?;
+
+        let (p_top, p_bot, p_left, p_right) = if peak_windowed {
+            let peak_flat = mask_logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()? as usize;
+            let py_peak = ((peak_flat / wp) as f64 + 0.5) / (hp as f64);
+            let px_peak = ((peak_flat % wp) as f64 + 0.5) / (wp as f64);
+            const MAX_R: f64 = 0.26;
+            const PEN: f64 = 35.0;
+            let (pt, pb) = Self::peak_window_edges(&y_top_logits, &y_bot_logits, &ys_t, py_peak, MAX_R, PEN)?;
+            let (pl, pr) = Self::peak_window_edges(&x_left_logits, &x_right_logits, &xs_t, px_peak, MAX_R, PEN)?;
+            (pt, pb, pl, pr)
+        } else {
+            (
+                p_top_sharp.clone(),
+                p_bot_sharp.clone(),
+                p_left_sharp.clone(),
+                p_right_sharp.clone(),
+            )
+        };
 
         let dy = 0.5 / (hp as f64);
         let dx = 0.5 / (wp as f64);
@@ -1046,15 +1151,15 @@ impl SpatialBoxHeadV3 {
             Some(qs) => {
                 let qf = qs.to_dtype(DType::F32)?;
                 let q1 = if qf.rank() == 2 { qf.mean(0)? } else { qf };
-                self.summary_proj.forward(&q1)?
+                self.summary_proj.forward(&q1.unsqueeze(0)?)?.squeeze(0)?
             }
             None => coarse_2d.squeeze(0)?.mean(2)?.mean(1)?,
         };
 
-        let (s_t, e_t) = Self::edge_sharpness(&p_top)?;
-        let (s_b, e_b) = Self::edge_sharpness(&p_bot)?;
-        let (s_l, e_l) = Self::edge_sharpness(&p_left)?;
-        let (s_r, e_r) = Self::edge_sharpness(&p_right)?;
+        let (s_t, e_t) = Self::edge_sharpness(&p_top_sharp)?;
+        let (s_b, e_b) = Self::edge_sharpness(&p_bot_sharp)?;
+        let (s_l, e_l) = Self::edge_sharpness(&p_left_sharp)?;
+        let (s_r, e_r) = Self::edge_sharpness(&p_right_sharp)?;
         let m_max = mask_prob.max_all()?;
         let m_in = (&mask_prob * &box_w)?.sum_all()?;
         let stats = Tensor::stack(
@@ -1085,6 +1190,25 @@ impl SpatialBoxHeadV3 {
         vis_patches: &Tensor,
         query_summary: Option<&Tensor>,
     ) -> Result<BoxPredictionV3> {
+        self.forward_from_sequence_with_ref(
+            last_hidden_state,
+            target_coord,
+            vis_patches,
+            query_summary,
+            false,
+        )
+    }
+
+    /// `last_hidden_state` (`[L, H]` or `[1, L, H]`) and predict box, with optional
+    /// peak-windowed edge prior when `has_ref_vis` is true.
+    pub fn forward_from_sequence_with_ref(
+        &self,
+        last_hidden_state: &Tensor,
+        target_coord: &InlineMediaSpan,
+        vis_patches: &Tensor,
+        query_summary: Option<&Tensor>,
+        has_ref_vis: bool,
+    ) -> Result<BoxPredictionV3> {
         if target_coord.modality != MediaModality::Image {
             bail!(
                 "SpatialBoxHeadV3 requires an Image target_coord, got {:?}",
@@ -1105,7 +1229,7 @@ impl SpatialBoxHeadV3 {
             );
         }
         let ctx_vis = seq.narrow(0, target_coord.content_start, actual)?;
-        self.forward_single(
+        self.forward_single_with_peak_window(
             &ctx_vis,
             target_coord.hg,
             target_coord.wg,
@@ -1113,6 +1237,7 @@ impl SpatialBoxHeadV3 {
             target_coord.hp,
             target_coord.wp,
             query_summary,
+            has_ref_vis,
         )
     }
 }
@@ -1432,6 +1557,31 @@ mod tests {
         assert!(0.0 <= pred.top && pred.top <= pred.bottom && pred.bottom <= 1.0);
         assert!(0.0 <= pred.left && pred.left <= pred.right && pred.right <= 1.0);
         assert!(pred.confidence.is_finite() && (0.0..=1.0).contains(&pred.confidence));
+
+        // Unref path must match forward_from_sequence bit-for-bit (0.0 diff)
+        let pred_no_ref = head.forward_from_sequence_with_ref(&last_hidden, &coord, &vis_patches, None, false)?;
+        assert_eq!(pred.top, pred_no_ref.top);
+        assert_eq!(pred.left, pred_no_ref.left);
+        assert_eq!(pred.bottom, pred_no_ref.bottom);
+        assert_eq!(pred.right, pred_no_ref.right);
+        assert_eq!(pred.confidence, pred_no_ref.confidence);
+
+        // Peak-windowed path must produce valid finite bounds & confidence
+        let pred_ref = head.forward_from_sequence_with_ref(&last_hidden, &coord, &vis_patches, None, true)?;
+        assert!(0.0 <= pred_ref.top && pred_ref.top <= pred_ref.bottom && pred_ref.bottom <= 1.0);
+        assert!(0.0 <= pred_ref.left && pred_ref.left <= pred_ref.right && pred_ref.right <= 1.0);
+        assert!(pred_ref.confidence.is_finite() && (0.0..=1.0).contains(&pred_ref.confidence));
+
+        // Direct peak_window_edges check: peak at 0.75 suppresses distractor at 0.10 (> max_r=0.26 away)
+        let coords = Tensor::from_vec(vec![0.10f32, 0.55, 0.75, 0.90], 4, &dev)?;
+        let lo_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 0.0], 4, &dev)?;
+        let hi_logits = Tensor::from_vec(vec![0.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let (p_lo, p_hi) = SpatialBoxHeadV3::peak_window_edges(&lo_logits, &hi_logits, &coords, 0.75, 0.26, 35.0)?;
+        let p_lo_v = p_lo.to_vec1::<f32>()?;
+        let p_hi_v = p_hi.to_vec1::<f32>()?;
+        assert!(p_lo_v[0] < 0.02, "distant distractor at 0.10 should be suppressed, got {}", p_lo_v[0]);
+        assert!(p_lo_v[1] > 0.4, "in-window coordinate 0.55 should retain mass, got {}", p_lo_v[1]);
+        assert!(p_hi_v[3] > 0.9, "in-window hi coordinate 0.90 should dominate, got {}", p_hi_v[3]);
         Ok(())
     }
 }

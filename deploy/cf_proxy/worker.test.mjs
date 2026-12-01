@@ -520,3 +520,53 @@ test("HERB_380M_ENDPOINT_URL: optional herb-380m routing, /v1/models gating, /he
     globalThis.fetch = origFetch;
   }
 });
+
+test("POST /api/run with X-Herb-Model: herb-omni-340m routes to primary playground and forwards headers", async () => {
+  installMockCaches();
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, headers: new Headers(init?.headers) });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    const resp = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/api/run", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Herb-Model": "herb-omni-340m",
+          "X-TypeSafe-API-Key": "user-key-123",
+        },
+        body: JSON.stringify({ model: "herb-latest", state: { t: "hi" }, questions: {} }),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Herb-Upstream"), "herb-150m");
+    assert.equal(seen[0].url, "https://primary.example/api/run");
+    assert.equal(seen[0].headers.get("x-herb-model"), "herb-omni-340m");
+    assert.equal(seen[0].headers.get("x-typesafe-api-key"), "user-key-123");
+
+    const sysResp = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Herb-Model": "herb-omni-340m",
+        },
+        body: JSON.stringify({ model: "herb-latest", state: "hi", questions: { q: { type: "noul" } } }),
+      }),
+      ENV,
+      CTX,
+    );
+    assert.equal(sysResp.headers.get("X-Herb-Upstream"), "herb-omni");
+    assert.equal(seen[1].url, "https://omni.example/v1/systemone");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
