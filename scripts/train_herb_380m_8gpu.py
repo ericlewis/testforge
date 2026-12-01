@@ -61,11 +61,13 @@ class Herb380MArmSpec:
     lr_backbone_s2: float = 8.0e-6
     lr_head_s2: float = 1.5e-4
     layer_decay: float = 0.94
+    l2sp_lambda: float = 0.0
     alpha_kd: float = 0.75
     kd_tau: float = 1.8
     perm_weight: float = 0.25
     freeze_below_layer: int = 0
     schedule_type: str = "cosine"  # "cosine" | "wsd_1sqrt" | "wsd_cosine"
+    stable_frac: float = 0.75
     seed: int = 20261201
 
 
@@ -122,6 +124,50 @@ def cluster_h_phase_a_arms() -> list[Herb380MArmSpec]:
         Herb380MArmSpec("ch_380m_cos_lr15_p35",  gpu_id=6, license_tier="all", stage1_steps=400, stage2_steps=10000, lr_backbone_s2=1.5e-5, lr_head_s2=1.8e-4, perm_weight=0.35, freeze_below_layer=0, schedule_type="cosine",    seed=20261217),
         Herb380MArmSpec("ch_380m_wsd_lr20_384k", gpu_id=7, license_tier="all", stage1_steps=400, stage2_steps=12000, lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", seed=20261218),
     ]
+
+
+def herb_380m_v2_arms() -> list[Herb380MArmSpec]:
+    """Herb-380M v2 8-GPU Campaign (#853): fixed noul/score KD + LLRD (0.88-0.92) + L2-SP + 30% WSD cooldown."""
+    return [
+        # GPUs 0-2: Controlled LLRD sweep (0.90 / 0.88 / 0.92) with L2-SP=1e-4 + 30% WSD 1-sqrt cooldown
+        Herb380MArmSpec("h380_v2_llrd90_l2sp1e4_lr20",      gpu_id=0, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.90, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261221),
+        Herb380MArmSpec("h380_v2_llrd88_l2sp1e4_lr20",      gpu_id=1, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.88, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261222),
+        Herb380MArmSpec("h380_v2_llrd92_l2sp1e4_lr20",      gpu_id=2, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.92, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261223),
+        # GPU 3: Controlled L2-SP ablation (LLRD=0.90 alone, l2sp_lambda=0.0)
+        Herb380MArmSpec("h380_v2_llrd90_l2sp0_lr20",        gpu_id=3, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.90, l2sp_lambda=0.0,    alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261224),
+        # GPU 4: Higher peak LR + stronger L2-SP elastic anchor (3e-4)
+        Herb380MArmSpec("h380_v2_llrd90_l2sp3e4_lr25",      gpu_id=4, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.5e-5, lr_head_s2=2.2e-4, layer_decay=0.90, l2sp_lambda=3.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261225),
+        # GPU 5: High-KD arm (alpha_kd=0.85, tau=2.0) for Knowledge/Tools soup diversity
+        Herb380MArmSpec("h380_v2_llrd90_l2sp1e4_hkd",       gpu_id=5, license_tier="all",              stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.90, l2sp_lambda=1.0e-4, alpha_kd=0.85, kd_tau=2.0, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261226),
+        # GPU 6: Extended 320k steps (10k) guarded by LLRD=0.88 + L2-SP=1e-4 against Cluster H 384k drift
+        Herb380MArmSpec("h380_v2_llrd88_l2sp1e4_lr18_320k", gpu_id=6, license_tier="all",              stage1_steps=400, stage2_steps=10000, lr_backbone_s2=1.8e-5, lr_head_s2=1.8e-4, layer_decay=0.88, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261227),
+        # GPU 7: Strictly commercial_clean lineage arm (Apache-2.0/MIT/CC-BY-4.0)
+        Herb380MArmSpec("h380_v2_comm_llrd90_l2sp1e4",      gpu_id=7, license_tier="commercial_clean", stage1_steps=400, stage2_steps=8000,  lr_backbone_s2=2.0e-5, lr_head_s2=2.0e-4, layer_decay=0.90, l2sp_lambda=1.0e-4, alpha_kd=0.75, kd_tau=1.8, perm_weight=0.30, freeze_below_layer=0, schedule_type="wsd_1sqrt", stable_frac=0.65, seed=20261228),
+    ]
+
+
+def apply_arm_overrides(
+    arm: Herb380MArmSpec,
+    *,
+    llrd: float | None = None,
+    l2sp_lambda: float | None = None,
+    stable_frac: float | None = None,
+) -> Herb380MArmSpec:
+    """Applies validated CLI overrides (--llrd, --l2sp-lambda, --stable-frac) to an Herb380MArmSpec."""
+    updates: dict[str, Any] = {}
+    if llrd is not None:
+        if not (0.0 < float(llrd) <= 1.0):
+            raise ValueError(f"--llrd must be in (0.0, 1.0], got {llrd}")
+        updates["layer_decay"] = float(llrd)
+    if l2sp_lambda is not None:
+        if float(l2sp_lambda) < 0.0:
+            raise ValueError(f"--l2sp-lambda must be >= 0.0, got {l2sp_lambda}")
+        updates["l2sp_lambda"] = float(l2sp_lambda)
+    if stable_frac is not None:
+        if not (0.0 < float(stable_frac) < 1.0):
+            raise ValueError(f"--stable-frac must be in (0.0, 1.0), got {stable_frac}")
+        updates["stable_frac"] = float(stable_frac)
+    return dataclasses.replace(arm, **updates) if updates else arm
 
 
 def default_8gpu_campaign_arms() -> list[Herb380MArmSpec]:
@@ -229,6 +275,49 @@ def build_layerwise_param_groups(
     return groups
 
 
+def snapshot_backbone_l2sp_anchor(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Snapshots trainable non-zero-WD backbone weights (`soup_X2` init) for L2-SP regularization.
+
+    Excludes `head.*` parameters and all zero-WD parameters (RMSNorm/LayerNorm weights, biases,
+    and 1D scalars) so the strict `#715` zero-WD invariant is preserved under L2-SP.
+    """
+    from testforge.training.losses import is_zero_wd_param
+
+    anchor: dict[str, torch.Tensor] = {}
+    for name, param in model.named_parameters():
+        if not name.startswith("backbone.") or not param.requires_grad:
+            continue
+        if is_zero_wd_param(name, ndim=param.ndim):
+            continue
+        anchor[name] = param.detach().clone()
+    return anchor
+
+
+def compute_l2sp_loss(
+    model: nn.Module,
+    anchor_weights: Mapping[str, torch.Tensor] | None,
+    *,
+    l2sp_lambda: float,
+) -> torch.Tensor:
+    """Computes L2-SP elastic weight anchor `0.5 * lambda * sum(||w - w_init||_2^2)` on backbone decay params."""
+    first_param = next(model.parameters(), None)
+    device = first_param.device if first_param is not None else torch.device("cpu")
+    if float(l2sp_lambda) <= 0.0 or not anchor_weights:
+        return torch.zeros((), dtype=torch.float32, device=device)
+
+    total_sq: torch.Tensor | None = None
+    for name, param in model.named_parameters():
+        if not param.requires_grad or name not in anchor_weights:
+            continue
+        w0 = anchor_weights[name].to(device=param.device, dtype=torch.float32)
+        diff_sq = (param.float() - w0).pow(2).sum()
+        total_sq = diff_sq if total_sq is None else (total_sq + diff_sq)
+
+    if total_sq is None:
+        return torch.zeros((), dtype=torch.float32, device=device)
+    return 0.5 * float(l2sp_lambda) * total_sq
+
+
 def compute_decision_kd_step_loss(
     student_logits: torch.Tensor,
     *,
@@ -312,15 +401,24 @@ def build_campaign_plan(
     init_dir: Path,
     manifest_path: Path,
     out_root: Path,
+    campaign: str = "default",
 ) -> dict[str, Any]:
-    """Emits a deterministic 8-GPU Phase 5B campaign plan without touching GPUs."""
-    arms = default_8gpu_campaign_arms()
+    """Emits a deterministic 8-GPU Herb-380M campaign plan without touching GPUs."""
+    if campaign == "herb_380m_v2":
+        arms = herb_380m_v2_arms()
+        campaign_name = "herb_380m_v2_8gpu"
+    elif campaign == "cluster_h":
+        arms = cluster_h_phase_a_arms()
+        campaign_name = "cluster_h_phase_a_380m_8gpu"
+    else:
+        arms = default_8gpu_campaign_arms()
+        campaign_name = "herb_380m_phase5b_8gpu"
     shards_all = resolve_training_shards(manifest_path, license_tier="all") if manifest_path.is_file() else []
     shards_comm = (
         resolve_training_shards(manifest_path, license_tier="commercial_clean") if manifest_path.is_file() else []
     )
     return {
-        "campaign": "herb_380m_phase5b_8gpu",
+        "campaign": campaign_name,
         "init_dir": str(init_dir),
         "manifest_path": str(manifest_path),
         "out_root": str(out_root),
@@ -336,10 +434,12 @@ def build_campaign_plan(
             "commercial_soup_arms": [a.name for a in arms if a.license_tier == "commercial_clean"],
         },
         "target_gates": {
-            "official_di03_o1": ">= 52.0 (beat vela3-fast 50.36 by +1.6 to +3.6 pts)",
+            "official_di03_o1": ">= 50.0-52.0 (beat Cluster H 45.28 & rival/beat vela3-fast 50.36)"
+            if campaign == "herb_380m_v2"
+            else ">= 52.0 (beat vela3-fast 50.36 by +1.6 to +3.6 pts)",
             "demo01_o1_o2": ">= 95.0%",
             "h2_entity_binding": ">= 82.0%",
-            "v11_val": ">= 89.0%",
+            "v11_val": ">= 86.5%" if campaign == "herb_380m_v2" else ">= 89.0%",
             "ex418_p_unpaid": "<= 0.15",
             "candle_rust_parity": "max_abs_diff < 1e-3 (zero Rust code changes)",
         },
@@ -426,6 +526,10 @@ def _resolve_gold_index(
             gold = gold["value"]
         elif "score" in gold and gold["score"] is not None:
             gold = gold["score"]
+        elif "choice" in gold and gold["choice"] is not None:
+            gold = gold["choice"]
+        elif "noul" in gold and gold["noul"] is not None:
+            gold = float(gold["noul"]) >= 0.5
         elif isinstance(gold.get("probabilities"), Mapping) and gold["probabilities"]:
             gold = max(gold["probabilities"].items(), key=lambda kv: float(kv[1]))[0]
 
@@ -433,8 +537,10 @@ def _resolve_gold_index(
         is_true: bool | None = None
         if isinstance(gold, bool):
             is_true = gold
-        elif isinstance(gold, (int, float)):
-            is_true = int(gold) != 0
+        elif isinstance(gold, int):
+            is_true = gold != 0
+        elif isinstance(gold, float):
+            is_true = gold >= 0.5
         else:
             s = str(gold).strip().lower()
             if s in ("true", "yes", "1", "present", "supported", "valid"):
@@ -524,6 +630,8 @@ def iter_training_examples(
         "v54_",
         "v55_",
         "cluster_h_clean_slate",
+        "commercial_clean_broad_qa",
+        "herb_380m_v2",
     )
 
     if len(shard_list) == 1:
@@ -668,8 +776,9 @@ def _run_stage_loop(
     max_grad_norm: float = 1.0,
     save_every_steps: int = 0,
     checkpoint_cb: Any = None,
+    l2sp_anchor: Mapping[str, torch.Tensor] | None = None,
 ) -> list[dict[str, float | int | str]]:
-    """Executes ``steps`` optimizer updates with token-budget dynamic microbatching & WSD/cosine LR."""
+    """Executes ``steps`` optimizer updates with token-budget dynamic microbatching, L2-SP, & WSD/cosine LR."""
     model.train()
     records: list[dict[str, float | int | str]] = []
     ex_idx = 0
@@ -679,7 +788,8 @@ def _run_stage_loop(
 
     sched_type = "cosine" if stage_name == "stage1_head" else arm.schedule_type
     scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=build_lr_lambda(steps, schedule_type=sched_type)
+        optimizer,
+        lr_lambda=build_lr_lambda(steps, schedule_type=sched_type, stable_frac=arm.stable_frac),
     )
     target_examples_per_step = max(1, int(grad_accum))
     mb_cap = max(1, min(int(micro_batch), target_examples_per_step))
@@ -805,6 +915,15 @@ def _run_stage_loop(
         if valid_examples == 0:
             continue
 
+        l2sp_val = 0.0
+        if l2sp_anchor and float(arm.l2sp_lambda) > 0.0:
+            l2sp_loss = compute_l2sp_loss(model, l2sp_anchor, l2sp_lambda=arm.l2sp_lambda)
+            if not torch.isfinite(l2sp_loss):
+                raise FloatingPointError(f"[{stage_name} step={step}] Non-finite L2-SP loss: {l2sp_loss.item()}")
+            if l2sp_loss.requires_grad:
+                l2sp_loss.backward()
+            l2sp_val = float(l2sp_loss.item())
+
         for p in trainable_params:
             if p.grad is not None and not torch.isfinite(p.grad).all():
                 raise FloatingPointError(f"[{stage_name} step={step}] Non-finite gradient detected!")
@@ -818,19 +937,21 @@ def _run_stage_loop(
         rec = {
             "stage": stage_name,
             "step": step,
-            "loss": round(accum_loss / max(1, valid_examples), 5),
+            "loss": round(accum_loss / max(1, valid_examples) + l2sp_val, 5),
             "ce": round(accum_ce / max(1, valid_examples), 5),
             "kd": round(accum_kd / max(1, valid_examples), 5),
             "perm": round(accum_perm / max(1, valid_examples), 5),
+            "l2sp": round(l2sp_val, 6),
             "grad_norm": round(grad_norm, 5),
             "ex_per_sec": round((step * target_examples_per_step) / max(1e-3, time.time() - t_stage0), 1),
         }
         records.append(rec)
         if step == 1 or step % 50 == 0 or step == steps:
+            l2sp_str = f" l2sp={rec['l2sp']:.5f}" if l2sp_val > 0.0 else ""
             print(
                 f"[{arm.name}][{stage_name}] step={step}/{steps} "
                 f"loss={rec['loss']:.4f} ce={rec['ce']:.4f} kd={rec['kd']:.4f} "
-                f"perm={rec['perm']:.4f} grad_norm={rec['grad_norm']:.4f} "
+                f"perm={rec['perm']:.4f}{l2sp_str} grad_norm={rec['grad_norm']:.4f} "
                 f"ex/s={rec['ex_per_sec']}",
                 flush=True,
             )
@@ -907,7 +1028,7 @@ def run_arm_training(
         save_portable_herb_380m_checkpoint(model, init_dir=init_dir, out_dir=s1_ckpt_dir)
         print(f"[{arm.name}] Saved Stage-1 frozen-backbone head-only baseline -> {s1_ckpt_dir}", flush=True)
 
-    # Stage 2: Full-model layerwise-decay decision KD + permutation consistency (zero-WD audited)
+    # Stage 2: Full-model layerwise-decay decision KD + permutation consistency (+ optional L2-SP anchor)
     num_layers = int(getattr(getattr(model, "config", None), "num_hidden_layers", 24))
     param_groups = build_layerwise_param_groups(
         model,
@@ -917,6 +1038,13 @@ def run_arm_training(
         num_layers=num_layers,
         freeze_below_layer=arm.freeze_below_layer,
     )
+    l2sp_anchor = snapshot_backbone_l2sp_anchor(model) if float(arm.l2sp_lambda) > 0.0 else None
+    if l2sp_anchor is not None:
+        print(
+            f"[{arm.name}] L2-SP anchor enabled (lambda={arm.l2sp_lambda:g}, "
+            f"anchored_tensors={len(l2sp_anchor)}, llrd={arm.layer_decay:.2f}, stable_frac={arm.stable_frac:.2f})",
+            flush=True,
+        )
     opt_s2 = torch.optim.AdamW(param_groups)
 
     def _mid_ckpt(step_num: int, _rec: dict[str, Any]) -> None:
@@ -936,6 +1064,7 @@ def run_arm_training(
         token_budget=token_budget,
         save_every_steps=int(save_every_steps) if smoke_steps is None else 0,
         checkpoint_cb=_mid_ckpt,
+        l2sp_anchor=l2sp_anchor,
     )
 
     elapsed_s = round(time.time() - t0, 2)
@@ -960,15 +1089,18 @@ def run_arm_training(
     return metrics
 
 
-def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Turnkey 8-GPU Phase 5B / Cluster H Herb-380M Trainer & Campaign Planner")
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Turnkey 8-GPU Phase 5B / Cluster H / v2 Herb-380M Trainer & Campaign Planner")
     ap.add_argument("--init-dir", type=Path, default=Path("~/bucket/research/herb_380m_init").expanduser())
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST_PATH.expanduser())
     ap.add_argument("--bucket-root", type=Path, default=Path("~/bucket").expanduser())
     ap.add_argument("--out-dir", type=Path, default=Path("runs/herb_380m_phase5b"))
-    ap.add_argument("--campaign", choices=["default", "cluster_h"], default="default")
+    ap.add_argument("--campaign", choices=["default", "cluster_h", "herb_380m_v2"], default="default")
     ap.add_argument("--plan-only", action="store_true", help="Emit 8-GPU campaign plan JSON and exit")
     ap.add_argument("--arm", type=str, default=None, help="Run a single Herb380MArmSpec by name")
+    ap.add_argument("--llrd", type=float, default=None, help="Override layerwise LR decay (e.g. 0.88-0.92)")
+    ap.add_argument("--l2sp-lambda", type=float, default=None, help="Override L2-SP backbone anchor lambda (e.g. 1e-4)")
+    ap.add_argument("--stable-frac", type=float, default=None, help="Override WSD stable_frac (e.g. 0.65 for 30%% cooldown)")
     ap.add_argument("--smoke-steps", type=int, default=None, help="Run an N-step GPU smoke test (e.g. 5)")
     ap.add_argument("--max-seq-len", type=int, default=4096)
     ap.add_argument("--grad-accum", type=int, default=32)
@@ -977,11 +1109,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--save-every-steps", type=int, default=0)
     ap.add_argument("--soup-dirs", type=Path, nargs="+", default=None, help="Checkpoint dirs to soup")
     ap.add_argument("--soup-out", type=Path, default=None, help="Output dir for souped checkpoint")
-    return ap.parse_args()
+    return ap.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
     if args.soup_dirs:
         if args.soup_out is None:
             raise SystemExit("--soup-out is required when --soup-dirs is provided")
@@ -990,20 +1122,31 @@ def main() -> int:
         return 0
 
     if args.plan_only:
-        plan = build_campaign_plan(init_dir=args.init_dir, manifest_path=args.manifest, out_root=args.out_dir)
+        plan = build_campaign_plan(
+            init_dir=args.init_dir,
+            manifest_path=args.manifest,
+            out_root=args.out_dir,
+            campaign=args.campaign,
+        )
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        out_json = args.out_dir / "phase5b_campaign_plan.json"
+        out_json = args.out_dir / f"{args.campaign}_campaign_plan.json"
         out_json.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(plan, indent=2))
         return 0
 
     if args.arm:
-        all_arms = default_8gpu_campaign_arms() + cluster_h_phase_a_arms()
+        all_arms = default_8gpu_campaign_arms() + cluster_h_phase_a_arms() + herb_380m_v2_arms()
         arms_by_name = {a.name: a for a in all_arms}
         if args.arm not in arms_by_name:
             raise SystemExit(f"Unknown arm {args.arm!r}. Valid arms: {sorted(arms_by_name)}")
-        run_arm_training(
+        arm = apply_arm_overrides(
             arms_by_name[args.arm],
+            llrd=args.llrd,
+            l2sp_lambda=args.l2sp_lambda,
+            stable_frac=args.stable_frac,
+        )
+        run_arm_training(
+            arm,
             init_dir=args.init_dir.expanduser(),
             manifest_path=args.manifest.expanduser(),
             bucket_root=args.bucket_root.expanduser(),

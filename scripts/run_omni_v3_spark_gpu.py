@@ -328,7 +328,7 @@ def generate_multi_image_box_sample(
             "scene": pair["scene"],
             "exemplar": pair["exemplar"],
             "present": bool(pair["present"]),
-            "gt_box": list(pair["gt_box"]),
+            "gt_box": list(pair["gt_box"]) if pair.get("gt_box") is not None else None,
         }
 
     w, h = 448, 336
