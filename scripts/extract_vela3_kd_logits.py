@@ -137,9 +137,94 @@ def read_rows(path):
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
 
 
+def _maybe_json(val):
+    if isinstance(val, str):
+        s = val.strip()
+        if s and s[0] in "{[":
+            try:
+                return json.loads(s)
+            except Exception:
+                return val
+    return val
+
+
+def normalize_input_rows(rows):
+    """Expand nested stage3_ready/entity_other_v1 (`questions`/`gold`) rows into flat rows."""
+    flat = []
+    for r in rows:
+        if "options" in r and r.get("options"):
+            st = r["state"]
+            if not isinstance(st, str):
+                st = json.dumps(st, ensure_ascii=False, sort_keys=True)
+            item = dict(r)
+            item["state"] = st
+            flat.append(item)
+            continue
+        q_dict = _maybe_json(r.get("questions"))
+        if not isinstance(q_dict, dict):
+            continue
+        g_dict = _maybe_json(r.get("gold")) or {}
+        tp_dict = _maybe_json(r.get("teacher_probs")) or {}
+        st = r.get("state", "")
+        if not isinstance(st, str):
+            st = json.dumps(st, ensure_ascii=False, sort_keys=True)
+        src_slice = str(r.get("source_slice") or r.get("source_family") or r.get("workflow") or r.get("source") or "")
+        for qid, qspec in q_dict.items():
+            if not isinstance(qspec, dict):
+                continue
+            kind = str(qspec.get("type") or qspec.get("kind") or "choice").lower()
+            instr = str(qspec.get("instructions") or qspec.get("prompt") or qid)
+            crit = qspec.get("criteria")
+            if isinstance(crit, dict) and crit:
+                opt_keys = list(crit.keys())
+                opts = [f"{k}: {crit[k]}" if crit[k] else str(k) for k in opt_keys]
+            elif isinstance(crit, list) and crit:
+                opt_keys = [str(i) for i in range(len(crit))]
+                opts = [str(x) for x in crit]
+            else:
+                continue
+            # Resolve gold_idx & karpo_probs aligned to opt_keys
+            gold_idx = -1
+            kp = None
+            raw_g = g_dict.get(qid) if isinstance(g_dict, dict) else None
+            if isinstance(raw_g, dict):
+                gp = raw_g.get("probabilities")
+                if isinstance(gp, dict):
+                    arr = [float(gp.get(k, 0.0)) for k in opt_keys]
+                    if sum(arr) > 0:
+                        gold_idx = int(np.argmax(arr))
+                        kp = arr
+                elif isinstance(gp, list) and len(gp) == len(opt_keys):
+                    arr = [float(x) for x in gp]
+                    if sum(arr) > 0:
+                        gold_idx = int(np.argmax(arr))
+                        kp = arr
+                elif "choice" in raw_g and str(raw_g["choice"]) in opt_keys:
+                    gold_idx = opt_keys.index(str(raw_g["choice"]))
+            raw_tp = tp_dict.get(qid) if isinstance(tp_dict, dict) else None
+            if isinstance(raw_tp, dict):
+                arr = [float(raw_tp.get(k, 0.0)) for k in opt_keys]
+                if sum(arr) > 0:
+                    kp = arr
+            elif isinstance(raw_tp, list) and len(raw_tp) == len(opt_keys):
+                arr = [float(x) for x in raw_tp]
+                if sum(arr) > 0:
+                    kp = arr
+            flat.append({
+                "state": st,
+                "question": instr,
+                "options": opts,
+                "kind": kind,
+                "gold_idx": gold_idx,
+                "karpo_probs": kp,
+                "source_slice": src_slice,
+            })
+    return flat
+
+
 def extract(rows, teacher, T_vela=1.0, mode="gold_gated_ensemble", min_gold_prob=0.5):
     out = []
-    for r in rows:
+    for r in normalize_input_rows(rows):
         z, vp = score_row(teacher, r, T_vela)
         gold = r.get("gold_idx"); gold = -1 if gold is None else int(gold)
         kp = r.get("karpo_probs") or r.get("teacher_probs")

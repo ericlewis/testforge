@@ -81,3 +81,35 @@ def test_weak_vela3_slice_guard():
     E.assert_no_weak_vela3_slices(path="stage3_ready/v45_real_causal_math_karpo_kd.parquet", rows=[{"workflow": "repair_triage"}])
     # Explicit override works
     E.assert_no_weak_vela3_slices(path="stage3_ready/v38_pyexec_karpo_kd.parquet", allow_weak_slices=True)
+
+
+def test_nested_stage3_ready_parquet_schema(tmp_path):
+    """Regression test for #291/#292: nested questions/gold JSON strings in stage3_ready parquets."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    (tmp_path / "data").mkdir()
+    inp = tmp_path / "data" / "v45_real_causal_train.parquet"
+    nested_rows = [
+        {
+            "state": json.dumps({"premise": "Rain caused wet grass."}),
+            "questions": json.dumps({
+                "q0": {
+                    "type": "choice",
+                    "instructions": "Which happened first?",
+                    "criteria": {"a": "Rain", "b": "Wet grass"},
+                }
+            }),
+            "gold": json.dumps({"q0": {"probabilities": {"a": 1.0, "b": 0.0}}}),
+            "teacher_probs": json.dumps({"q0": {"a": 0.85, "b": 0.15}}),
+            "source_family": "v45_real_causal",
+        }
+    ]
+    pq.write_table(pa.Table.from_pylist(nested_rows), inp)
+    out = tmp_path / "out_nested.parquet"
+    assert E.main(["--inputs", str(inp), "--output", str(out), "--dry-run"]) == 0
+    recs = pq.read_table(out).to_pylist()
+    assert len(recs) == 1
+    assert recs[0]["gold_idx"] == 0
+    assert len(recs[0]["options"]) == 2
+    assert np.isclose(sum(recs[0]["teacher_probs"]), 1.0)
