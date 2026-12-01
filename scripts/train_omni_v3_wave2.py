@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""No-Bridge Herb-Omni v3 Wave 2 Real-World General Vision Trainer (Founder #327).
+
+Trains `HerbOmniV3` (strictly ContextVar-gated `ModalityLoRALinear` -> exact `0.000000`
+text-only logit parity) on high-volume real-world vision mixtures from
+`~/bucket/data_packs/omniv3_vision_wave2/`:
+  1. `vqa_mcq`          — General real-image VQA & MCQ (VQAv2 / GQA / PixMo / Cauldron)
+  2. `binary_noul`      — Balanced binary vision `noul` (yes/no visual grounding)
+  3. `claim_verify`     — Contrastive `"Does this image support the claim?"` `noul` pairs
+  4. `defect_attribute` — High-res (`144–256` tokens) physical attribute / defect / device inspection
+  5. Optional Audio (`ESC-50`), Joint AV, and Multi-image `box` (`#175` full-bidir + `375c894` 4-ch cross-ref)
+
+Founder #327 Non-Negotiables:
+  - ZERO brittle literal placeholder strings (`<asset_key>`, `` `photo` ``, `<image>`) in
+    training questions — every prompt uses natural, varied multimodal phrasing while the
+    internal media splice anchor lives strictly in `state`.
+  - Balanced real-world vision `choice` + `noul` (50/50 true/false) + high-res inspection.
+  - Can warm-start directly from Cluster A's best `omni_v3_trainable.safetensors` delta.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import io
+import json
+import math
+import os
+import random
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+import numpy as np
+from PIL import Image
+import torch
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+
+# ---------------------------------------------------------------------------
+# Natural Multimodal Phrasing & Placeholder Leak Sanitizer (Founder #327)
+# ---------------------------------------------------------------------------
+
+_LITERAL_PLACEHOLDER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"`(?:photo|image|img|img_\d+|picture|frame|scene|screenshot|asset_[a-z0-9_]+)`", re.I), "the image"),
+    (re.compile(r"<(?:image|photo|img|img_\d+|scene|exemplar|asset_key|visual|picture)>", re.I), "the image"),
+    (re.compile(r"\bthe\s+the\s+image\b", re.I), "the image"),
+    (re.compile(r"\bthis\s+the\s+image\b", re.I), "this image"),
+    (re.compile(r"\bin\s+a\s+the\s+image\b", re.I), "in the image"),
+)
+
+_NATURAL_VQA_PREFIXES: tuple[str, ...] = (
+    "",
+    "Based on the image, ",
+    "Looking closely at the photo, ",
+    "Inspect the image carefully and answer: ",
+    "From what is visible in the picture, ",
+    "Examine the image: ",
+)
+
+_NATURAL_NOUL_TEMPLATES: tuple[str, ...] = (
+    "{q}",
+    "Based on the image, is the following statement true? {q}",
+    "Looking at the photo, verify whether this is true: {q}",
+    "Does the image support this claim? {q}",
+)
+
+_NATURAL_STATE_KEYS: tuple[str, ...] = (
+    "image",
+    "photo",
+    "picture",
+    "scene",
+    "visual",
+)
+
+
+def sanitize_natural_question(question: str) -> str:
+    """Strips/normalizes brittle literal placeholder tokens from training questions (#327)."""
+    out = str(question or "").strip()
+    for pat, repl in _LITERAL_PLACEHOLDER_PATTERNS:
+        out = pat.sub(repl, out)
+    out = re.sub(r"\s{2,}", " ", out).strip()
+    return out
+
+
+def has_literal_placeholder_leak(question: str) -> bool:
+    """Returns True if any brittle literal image placeholder (`photo`, <image>, <asset_key>) remains."""
+    q = str(question or "")
+    for pat, _ in _LITERAL_PLACEHOLDER_PATTERNS[:2]:
+        if pat.search(q):
+            return True
+    return False
+
+
+def format_natural_vision_prompt(
+    question: str,
+    *,
+    kind: str,
+    rng: random.Random,
+    varied_phrasing: bool = True,
+) -> tuple[dict[str, str], str]:
+    """Builds `(state, natural_question)` with zero placeholder leaks in `natural_question`.
+
+    The internal splice marker `<image>` lives strictly inside `state` so `HerbOmniV3`
+    splices visual tokens inline, while `question` stays 100% natural English.
+    """
+    clean_q = sanitize_natural_question(question)
+    state_key = rng.choice(_NATURAL_STATE_KEYS) if varied_phrasing else "image"
+    state = {state_key: "<image>"}
+
+    if not varied_phrasing or not clean_q:
+        return state, clean_q
+
+    lower = clean_q.lower()
+    already_framed = any(
+        lower.startswith(p)
+        for p in ("based on", "looking ", "inspect ", "examine ", "does the image", "does this image", "in the image", "in this ")
+    )
+    if kind == "noul" and not already_framed and rng.random() < 0.45:
+        tmpl = rng.choice(_NATURAL_NOUL_TEMPLATES)
+        clean_q = tmpl.format(q=clean_q)
+    elif kind == "choice" and not already_framed and rng.random() < 0.35:
+        pref = rng.choice(_NATURAL_VQA_PREFIXES)
+        if pref and clean_q[0].isupper() and not clean_q.startswith("I "):
+            clean_q = pref + clean_q[0].lower() + clean_q[1:]
+        else:
+            clean_q = pref + clean_q
+    return state, sanitize_natural_question(clean_q)
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 Real-World Vision Pack Loader (`~/bucket/data_packs/omniv3_vision_wave2/`)
+# ---------------------------------------------------------------------------
+
+CANONICAL_BUCKETS: tuple[str, ...] = (
+    "vqa_mcq",
+    "binary_noul",
+    "claim_verify",
+    "defect_attribute",
+)
+
+
+def _infer_task_bucket(rec: Mapping[str, Any], kind: str) -> str:
+    raw = str(
+        rec.get("task_bucket")
+        or rec.get("bucket")
+        or rec.get("pillar")
+        or rec.get("category")
+        or rec.get("source_family")
+        or ""
+    ).lower()
+    if any(k in raw for k in ("defect", "damage", "crack", "inspect", "severity", "attribute", "highres", "device")):
+        return "defect_attribute"
+    if any(k in raw for k in ("claim", "contrastive", "verify", "entail", "halluc", "support")):
+        return "claim_verify"
+    if kind == "noul" or any(k in raw for k in ("noul", "yesno", "binary", "bool")):
+        return "binary_noul"
+    return "vqa_mcq"
+
+
+def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = None) -> dict[str, Any] | None:
+    """Normalizes a heterogeneous Wave 2 JSONL/Parquet vision record into a canonical sample."""
+    # Extract question
+    question = str(rec.get("question") or rec.get("instructions") or rec.get("prompt") or "").strip()
+    if not question:
+        return None
+    question = sanitize_natural_question(question)
+
+    # Extract image reference (path or embedded bytes)
+    img_path = rec.get("image_path") or rec.get("image_file") or rec.get("img_path")
+    img_bytes = None
+    raw_img = rec.get("image")
+    if isinstance(raw_img, (bytes, bytearray)):
+        img_bytes = bytes(raw_img)
+    elif isinstance(raw_img, Mapping):
+        if isinstance(raw_img.get("bytes"), (bytes, bytearray)):
+            img_bytes = bytes(raw_img["bytes"])
+        elif raw_img.get("path") and not img_path:
+            img_path = str(raw_img["path"])
+    elif isinstance(raw_img, str) and not img_path:
+        img_path = raw_img
+
+    resolved_path: str | None = None
+    if img_path:
+        p = Path(str(img_path))
+        if not p.is_absolute() and pack_dir is not None:
+            p = pack_dir / p
+        resolved_path = str(p)
+
+    if resolved_path is None and img_bytes is None:
+        return None
+
+    # Determine kind & options/gold
+    raw_kind = str(rec.get("kind") or rec.get("type") or "").strip().lower()
+    if raw_kind in ("verify", "bool", "yesno", "binary"):
+        raw_kind = "noul"
+
+    opts_raw = rec.get("options") or rec.get("criteria") or rec.get("choices")
+    if raw_kind == "noul" or (opts_raw is None and any(k in rec for k in ("label", "answer", "is_true", "gold"))):
+        # Binary vision noul
+        gold_val = rec.get("is_true")
+        if gold_val is None:
+            gold_val = rec.get("label", rec.get("answer", rec.get("gold")))
+        if isinstance(gold_val, bool):
+            y = 1 if gold_val else 0
+        elif isinstance(gold_val, (int, float)) and gold_val in (0, 1):
+            y = int(gold_val)
+        elif isinstance(gold_val, str):
+            gv = gold_val.strip().lower()
+            if gv in ("true", "yes", "1", "supported", "present", "pass"):
+                y = 1
+            elif gv in ("false", "no", "0", "unsupported", "contradicted", "absent", "fail"):
+                y = 0
+            else:
+                return None
+        else:
+            return None
+        kind = "noul"
+        options = {"false": "No / False", "true": "Yes / True"}
+        gold_idx = y
+    else:
+        kind = "choice"
+        if isinstance(opts_raw, Mapping):
+            options = {str(k): str(v) for k, v in opts_raw.items()}
+            keys = list(options.keys())
+        elif isinstance(opts_raw, (list, tuple)) and len(opts_raw) >= 2:
+            keys = [f"opt_{i}" for i in range(len(opts_raw))]
+            options = {k: str(v) for k, v in zip(keys, opts_raw)}
+        else:
+            return None
+        if len(keys) < 2:
+            return None
+
+        ans = rec.get("gold_idx")
+        if ans is not None and isinstance(ans, int) and 0 <= ans < len(keys):
+            gold_idx = ans
+        else:
+            gk = rec.get("gold_key") or rec.get("answer") or rec.get("label") or rec.get("gold")
+            if isinstance(gk, int) and 0 <= gk < len(keys):
+                gold_idx = gk
+            elif isinstance(gk, str):
+                if gk in keys:
+                    gold_idx = keys.index(gk)
+                else:
+                    # Try matching option text
+                    matches = [i for i, k in enumerate(keys) if options[k].strip().lower() == gk.strip().lower()]
+                    if not matches:
+                        return None
+                    gold_idx = matches[0]
+            else:
+                return None
+
+    bucket = _infer_task_bucket(rec, kind)
+    high_res = bool(rec.get("high_res", bucket == "defect_attribute"))
+    return {
+        "id": str(rec.get("id") or ""),
+        "kind": kind,
+        "bucket": bucket,
+        "question": question,
+        "options": options,
+        "gold_idx": int(gold_idx),
+        "high_res": high_res,
+        "image_path": resolved_path,
+        "image_bytes": img_bytes,
+        "source": str(rec.get("source") or rec.get("dataset") or bucket),
+    }
+
+
+def load_wave2_vision_pack(
+    pack_dir: Path,
+    *,
+    max_per_bucket: int = 25000,
+    seed: int = 20261201,
+) -> dict[str, list[dict[str, Any]]]:
+    """Loads & buckets normalized Wave 2 real-world vision samples from JSONL/Parquet files."""
+    buckets: dict[str, list[dict[str, Any]]] = {b: [] for b in CANONICAL_BUCKETS}
+    if not pack_dir.exists():
+        return buckets
+
+    files = sorted(
+        p
+        for p in pack_dir.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in (".jsonl", ".parquet")
+        and not any(tok in p.name.lower() for tok in ("eval", "sealed", "manifest", "stats", "audit"))
+    )
+
+    for fp in files:
+        raw_iter: list[Mapping[str, Any]] = []
+        if fp.suffix.lower() == ".jsonl":
+            with fp.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        raw_iter.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        elif fp.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq
+
+            raw_iter = pq.read_table(fp).to_pylist()
+
+        for rec in raw_iter:
+            norm = normalize_wave2_record(rec, pack_dir=pack_dir)
+            if norm is not None:
+                buckets[norm["bucket"]].append(norm)
+
+    rng = random.Random(seed)
+    for b in CANONICAL_BUCKETS:
+        rng.shuffle(buckets[b])
+        if max_per_bucket > 0 and len(buckets[b]) > max_per_bucket:
+            buckets[b] = buckets[b][:max_per_bucket]
+    return buckets
+
+
+def open_sample_image(sample: Mapping[str, Any]) -> Image.Image:
+    """Opens a normalized sample's image (bytes or path) as RGB PIL Image."""
+    raw_bytes = sample.get("image_bytes")
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        return Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    img_path = sample.get("image_path")
+    if img_path:
+        return Image.open(str(img_path)).convert("RGB")
+    raise FileNotFoundError(f"Sample has neither image_bytes nor image_path: {sample.get('id')}")
+
+
+def build_wave2_stream_probs(
+    available_buckets: Mapping[str, Sequence[Any]],
+    *,
+    include_audio: bool = True,
+    include_av: bool = True,
+    include_box: bool = True,
+    noul_boost: float = 1.0,
+    box_weight: float = 0.15,
+) -> list[tuple[str, float]]:
+    """Computes normalized stream sampling weights honoring Founder #327 balance."""
+    base_weights: dict[str, float] = {
+        "vqa_mcq": 0.30,
+        "binary_noul": 0.22 * float(noul_boost),
+        "claim_verify": 0.18 * float(noul_boost),
+        "defect_attribute": 0.15,
+    }
+    active: list[tuple[str, float]] = [
+        (b, w) for b, w in base_weights.items() if len(available_buckets.get(b, ())) > 0 and w > 0
+    ]
+    if not active:
+        active = [("aokvqa_fallback", 0.55)]
+    if include_audio:
+        active.append(("audio", 0.12))
+    if include_av:
+        active.append(("av", 0.08))
+    if include_box and box_weight > 0:
+        active.append(("box", float(box_weight)))
+    total = sum(w for _, w in active)
+    return [(name, w / total) for name, w in active]
+
+
+# ---------------------------------------------------------------------------
+# Main Wave 2 GPU Training Loop
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="No-Bridge Herb-Omni v3 Wave 2 Real-World General Vision Trainer")
+    ap.add_argument("--arm", choices=("gated_lora", "ultravbert_warmstart"), default="gated_lora")
+    ap.add_argument("--local-dir", type=Path, required=True, help="Local /dev/shm dir with base_v114/ and omni_v21/")
+    ap.add_argument(
+        "--vision-pack-dir",
+        type=Path,
+        required=True,
+        help="Path to ~/bucket/data_packs/omniv3_vision_wave2/ (or /dev/shm copy)",
+    )
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--init-omni-v3-ckpt", type=Path, default=None, help="Optional Cluster A omni_v3_trainable.safetensors")
+    ap.add_argument("--ultravbert-dir", type=Path, default=None)
+    ap.add_argument("--ultravbert-init-scale", type=float, default=0.5)
+    ap.add_argument("--sealed-box-manifest", type=Path, default=None)
+    ap.add_argument("--lora-rank", type=int, default=32)
+    ap.add_argument("--lora-alpha", type=float, default=32.0)
+    ap.add_argument("--default-image-tokens", type=int, default=64)
+    ap.add_argument("--highres-image-tokens", type=int, default=144)
+    ap.add_argument("--stage1-steps", type=int, default=200)
+    ap.add_argument("--stage2-steps", type=int, default=1200)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--stage1-lr", type=float, default=1.5e-4)
+    ap.add_argument("--stage2-lr", type=float, default=8.0e-5)
+    ap.add_argument("--noul-boost", type=float, default=1.0)
+    ap.add_argument("--box-weight", type=float, default=0.15)
+    ap.add_argument("--max-per-bucket", type=int, default=25000)
+    ap.add_argument("--seed", type=int, default=20261202)
+    args = ap.parse_args(argv)
+
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModel, AutoModelForMultipleChoice, AutoTokenizer
+    from testforge.eval.di_herb_engine import apply_spark_triton_guard
+    from testforge.modeling.herb_omni_v3 import (
+        HerbOmniV3,
+        HerbOmniV3Config,
+        ModalityLoRAConfig,
+        ModalityLoRALinear,
+        box_iou_and_giou,
+    )
+    from run_omni_v3_spark_gpu import (
+        _load_media_preprocessors,
+        _make_gt_mask,
+        encode_audio_to_span,
+        encode_image_to_span,
+        eval_sealed_box,
+        eval_text_zero_diff,
+        forward_decision_inline,
+        forward_multi_image_box_inline,
+        generate_multi_image_box_sample,
+        load_esc50_splits,
+    )
+
+    t0 = time.time()
+    guard = apply_spark_triton_guard()
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    rng = random.Random(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[wave2-init] arm={args.arm} device={device} guard={guard} hi_res_tok={args.highres_image_tokens}", flush=True)
+
+    base_v114 = args.local_dir / "base_v114"
+    omni_v21 = args.local_dir / "omni_v21"
+    preproc_mod = _load_media_preprocessors(omni_v21)
+    tokenizer = AutoTokenizer.from_pretrained(str(base_v114))
+    m114 = AutoModelForMultipleChoice.from_pretrained(
+        str(base_v114), trust_remote_code=True, attn_implementation="sdpa"
+    ).to(device)
+    m21 = AutoModel.from_pretrained(str(omni_v21), trust_remote_code=True).to(device)
+    m21.vision_encoder.eval()
+    m21.audio_encoder.eval()
+
+    cfg_v3 = HerbOmniV3Config(
+        hidden_size=int(getattr(m114.config, "hidden_size", 768)),
+        num_hidden_layers=int(getattr(m114.config, "num_hidden_layers", 24)),
+        default_image_tokens=int(args.default_image_tokens),
+        highres_box_tokens=int(args.highres_image_tokens),
+        shared_state_dense_sdpa_max_len=1024,
+        modality_lora=ModalityLoRAConfig(rank=int(args.lora_rank), alpha=float(args.lora_alpha)),
+    )
+    model = HerbOmniV3(
+        cfg_v3,
+        backbone=m114.backbone,
+        vision_encoder=m21.vision_encoder,
+        audio_encoder=m21.audio_encoder,
+        decision_head=m114.head,
+        attach_lora=True,
+    ).to(device)
+
+    # Warm-start projectors from v2.1
+    model.vision_projector.load_state_dict(m21.vision_projector.state_dict(), strict=False)
+    model.audio_projector.load_state_dict(m21.audio_projector.state_dict(), strict=False)
+    del m21
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Optional UltraVBERT GPU-SVD warm-start
+    if args.arm == "ultravbert_warmstart" and args.ultravbert_dir is not None:
+        from testforge.modeling.ultravbert_warmstart import _lookup as _uvb_lookup
+
+        uvb_state: dict[str, torch.Tensor] = {}
+        for sf_p in sorted(args.ultravbert_dir.glob("*.safetensors")):
+            uvb_state.update(load_file(str(sf_p), device="cpu"))
+        scale_f = float(args.ultravbert_init_scale)
+        n_init = 0
+        with torch.no_grad():
+            for mod_name, mod in model.named_modules():
+                if not isinstance(mod, ModalityLoRALinear):
+                    continue
+                w_uvb = _uvb_lookup(uvb_state, mod_name)
+                if w_uvb is None:
+                    continue
+                delta = w_uvb.to(device=device, dtype=torch.float32) - mod.weight.detach().to(device=device, dtype=torch.float32)
+                u, s, vh = torch.linalg.svd(delta, full_matrices=False)
+                r = min(mod.rank, int(s.numel()))
+                root = (s[:r] * scale_f).sqrt() / (mod.scaling ** 0.5)
+                a = torch.zeros_like(mod.lora_A, dtype=torch.float32, device=device)
+                b = torch.zeros_like(mod.lora_B, dtype=torch.float32, device=device)
+                a[:r] = root[:, None] * vh[:r]
+                b[:, :r] = u[:, :r] * root[None, :]
+                mod.lora_A.copy_(a.to(mod.lora_A.dtype))
+                mod.lora_B.copy_(b.to(mod.lora_B.dtype))
+                n_init += 1
+        print(f"[wave2-init] UltraVBERT GPU-SVD warm-start: {n_init} layers (scale={scale_f})", flush=True)
+        del uvb_state
+        torch.cuda.empty_cache()
+
+    # Optional Cluster A checkpoint warm-start (preserves converged Audio + Joint-AV!)
+    if args.init_omni_v3_ckpt is not None and args.init_omni_v3_ckpt.is_file():
+        ckpt_sd = load_file(str(args.init_omni_v3_ckpt), device="cpu")
+        miss, unexp = model.load_state_dict(ckpt_sd, strict=False)
+        print(f"[wave2-init] Loaded Cluster A warm-start {args.init_omni_v3_ckpt}: loaded={len(ckpt_sd)} unexp={len(unexp)}", flush=True)
+
+    # Load Wave 2 real-world vision data pack
+    buckets = load_wave2_vision_pack(args.vision_pack_dir, max_per_bucket=args.max_per_bucket, seed=args.seed)
+    counts = {k: len(v) for k, v in buckets.items()}
+    print(f"[wave2-data] Loaded Wave 2 vision pack ({args.vision_pack_dir}): {counts}", flush=True)
+    if sum(counts.values()) == 0:
+        raise RuntimeError(f"Wave 2 vision pack at {args.vision_pack_dir} is empty! Materialize omniv3_vision_wave2 first.")
+
+    # Load ESC-50 audio replay to preserve Audio + Joint AV
+    esc_train, _esc_eval, esc_cats = load_esc50_splits(seed=args.seed)
+    stream_probs = build_wave2_stream_probs(
+        buckets,
+        include_audio=len(esc_train) > 0,
+        include_av=len(esc_train) > 0 and len(buckets["vqa_mcq"]) > 0,
+        include_box=args.box_weight > 0,
+        noul_boost=args.noul_boost,
+        box_weight=args.box_weight,
+    )
+    print(f"[wave2-data] Stream probs: {[(k, round(v, 3)) for k, v in stream_probs]}", flush=True)
+
+    def _pick_stream() -> str:
+        r = rng.random()
+        acc = 0.0
+        for name, prob in stream_probs:
+            acc += prob
+            if r <= acc:
+                return name
+        return stream_probs[-1][0]
+
+    def _step_loss(stream: str) -> tuple[torch.Tensor, dict[str, float]]:
+        if stream in CANONICAL_BUCKETS:
+            row = buckets[stream][rng.randrange(len(buckets[stream]))]
+            img = open_sample_image(row)
+            state, nat_q = format_natural_vision_prompt(
+                row["question"], kind=row["kind"], rng=rng, varied_phrasing=True
+            )
+            vspan, _ = encode_image_to_span(
+                model, preproc_mod, img, "image", high_res=bool(row["high_res"]), device=device
+            )
+            logits = forward_decision_inline(
+                model,
+                m114,
+                tokenizer,
+                state,
+                nat_q,
+                row["options"],
+                kind=row["kind"],
+                media_spans=[vspan],
+                device=device,
+            )
+            loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([row["gold_idx"]], device=device))
+            return loss, {stream: float(loss.item())}
+
+        if stream == "audio":
+            arow = esc_train[rng.randrange(len(esc_train))]
+            gold_cat = arow["category"]
+            distractors = rng.sample([c for c in esc_cats if c != gold_cat], 3)
+            cands = [gold_cat] + distractors
+            rng.shuffle(cands)
+            gold = cands.index(gold_cat)
+            opts = {f"opt_{i}": c.replace("_", " ") for i, c in enumerate(cands)}
+            aspan = encode_audio_to_span(model, preproc_mod, arow["wav"], "audio", device=device)
+            logits = forward_decision_inline(
+                model,
+                m114,
+                tokenizer,
+                {"audio": "<audio>"},
+                "What sound is heard in the audio clip?",
+                opts,
+                media_spans=[aspan],
+                device=device,
+            )
+            loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([gold], device=device))
+            return loss, {"audio": float(loss.item())}
+
+        if stream == "av":
+            vrow = buckets["vqa_mcq"][rng.randrange(len(buckets["vqa_mcq"]))]
+            arow = esc_train[rng.randrange(len(esc_train))]
+            v_keys = list(vrow["options"].keys())
+            v_ans = vrow["options"][v_keys[vrow["gold_idx"]]]
+            a_cat = arow["category"].replace("_", " ")
+            wrong_v = vrow["options"][v_keys[(vrow["gold_idx"] + 1) % len(v_keys)]]
+            wrong_a = rng.choice([c for c in esc_cats if c != arow["category"]]).replace("_", " ")
+            pairs = [
+                f"Audio: {a_cat} | Visual: {v_ans}",
+                f"Audio: {wrong_a} | Visual: {v_ans}",
+                f"Audio: {a_cat} | Visual: {wrong_v}",
+                f"Audio: {wrong_a} | Visual: {wrong_v}",
+            ]
+            perm = list(range(4))
+            rng.shuffle(perm)
+            gold = perm.index(0)
+            opts = {f"opt_{i}": pairs[p] for i, p in enumerate(perm)}
+            vspan, _ = encode_image_to_span(model, preproc_mod, open_sample_image(vrow), "image", high_res=False, device=device)
+            aspan = encode_audio_to_span(model, preproc_mod, arow["wav"], "audio", device=device)
+            logits = forward_decision_inline(
+                model,
+                m114,
+                tokenizer,
+                {"image": "<image>", "audio": "<audio>"},
+                f"Which Audio + Visual pair matches both the clip and the question: {vrow['question']}",
+                opts,
+                media_spans=[vspan, aspan],
+                device=device,
+            )
+            loss = F.cross_entropy(logits.float().unsqueeze(0), torch.tensor([gold], device=device))
+            return loss, {"av": float(loss.item())}
+
+        # stream == "box"
+        samp = generate_multi_image_box_sample(rng, None, absent_prob=0.25)
+        bout = forward_multi_image_box_inline(
+            model, preproc_mod, tokenizer, samp["scene"], samp["exemplar"], device=device
+        )
+        conf_target = torch.tensor(1.0 if samp["present"] else 0.0, device=device, dtype=torch.float32)
+        conf_loss = F.binary_cross_entropy_with_logits(bout["conf_logit"].float(), conf_target)
+        if samp["present"]:
+            gt = torch.tensor(samp["gt_box"], device=device, dtype=torch.float32)
+            pred = bout["box"].float()
+            _iou, giou = box_iou_and_giou(pred, gt)
+            box_loss = (1.0 - giou) + 2.0 * F.l1_loss(pred, gt)
+            mask_logits = bout["mask_logits"].float()
+            hp, wp = mask_logits.shape
+            mask_loss = F.binary_cross_entropy_with_logits(mask_logits, _make_gt_mask(samp["gt_box"], hp, wp, device))
+            loss = box_loss + mask_loss + 0.5 * conf_loss
+        else:
+            loss = conf_loss
+        return loss, {"box": float(loss.item())}
+
+    def _run_stage(stage_name: str, steps: int, lr: float, *, train_lora: bool) -> list[dict[str, Any]]:
+        if steps <= 0:
+            return []
+        for p in model.parameters():
+            p.requires_grad_(False)
+        for mod in (model.vision_projector, model.audio_projector, model.box_head):
+            if mod is not None:
+                for p in mod.parameters():
+                    p.requires_grad_(True)
+        if train_lora:
+            for name, p in model.named_parameters():
+                if "lora_A" in name or "lora_B" in name:
+                    p.requires_grad_(True)
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        n_train = sum(p.numel() for p in trainable)
+        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
+        warmup = max(10, int(0.08 * steps))
+        print(f"[{stage_name}] steps={steps} lr={lr} trainable_params={n_train}", flush=True)
+        model.train()
+        model.vision_encoder.eval()
+        model.audio_encoder.eval()
+        hist: list[dict[str, Any]] = []
+        ema: dict[str, float] = {}
+        ts = time.time()
+        for step in range(1, steps + 1):
+            if step <= warmup:
+                scale = step / float(warmup)
+            else:
+                prog = (step - warmup) / float(max(1, steps - warmup))
+                scale = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+            for pg in opt.param_groups:
+                pg["lr"] = lr * scale
+            opt.zero_grad(set_to_none=True)
+            for _ in range(args.grad_accum):
+                st = _pick_stream()
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    loss, info = _step_loss(st)
+                (loss / float(args.grad_accum)).backward()
+                for k, v in info.items():
+                    ema[k] = 0.9 * ema.get(k, v) + 0.1 * v
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+            opt.step()
+            if step % 50 == 0 or step == steps:
+                rec = {"step": step, "elapsed_s": round(time.time() - ts, 1), "losses": {k: round(v, 4) for k, v in sorted(ema.items())}}
+                hist.append(rec)
+                print(f"[{stage_name}] step {step}/{steps} elapsed={rec['elapsed_s']}s losses={rec['losses']}", flush=True)
+        return hist
+
+    # Stage 1: Projector + BoxHead alignment (LoRA frozen)
+    h1 = _run_stage("wave2_stage1_proj", args.stage1_steps, args.stage1_lr, train_lora=False)
+    # Stage 2: Joint Projector + BoxHead + ContextVar-gated Modality-LoRA (base backbone 100% frozen!)
+    h2 = _run_stage("wave2_stage2_lora", args.stage2_steps, args.stage2_lr, train_lora=True)
+
+    # Verify exact 0.000000 text-only parity!
+    zero_diff = eval_text_zero_diff(model, m114, tokenizer, device=device)
+    print(f"[wave2-verify] text_zero_diff={zero_diff}", flush=True)
+    if float(zero_diff.get("max_abs_logit_diff", 1.0)) > 1e-5:
+        raise RuntimeError(f"Text zero-diff invariant violated: {zero_diff}")
+
+    box_eval = None
+    if args.sealed_box_manifest is not None and args.sealed_box_manifest.is_file():
+        box_eval = eval_sealed_box(model, preproc_mod, tokenizer, args.sealed_box_manifest, device=device)
+        print(f"[wave2-eval] sealed_box={box_eval}", flush=True)
+
+    # Export flat safetensors delta compatible with eval_omni_v3_vs_v21.py & Candle omni_v3.rs
+    delta_sd = {
+        k: v.detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
+        for k, v in model.state_dict().items()
+        if any(tok in k for tok in ("vision_projector.", "audio_projector.", "box_head.", "lora_A", "lora_B"))
+    }
+    ckpt_path = args.out_dir / "omni_v3_trainable.safetensors"
+    save_file(delta_sd, str(ckpt_path))
+    report = {
+        "arm": args.arm,
+        "wave": "omni_v3_wave2_real_vision",
+        "config": {
+            "lora_rank": args.lora_rank,
+            "lora_alpha": args.lora_alpha,
+            "default_image_tokens": args.default_image_tokens,
+            "highres_image_tokens": args.highres_image_tokens,
+            "stage1_steps": args.stage1_steps,
+            "stage2_steps": args.stage2_steps,
+            "noul_boost": args.noul_boost,
+            "box_weight": args.box_weight,
+            "init_omni_v3_ckpt": str(args.init_omni_v3_ckpt) if args.init_omni_v3_ckpt else None,
+        },
+        "data_counts": counts,
+        "stream_probs": stream_probs,
+        "text_zero_diff_check": zero_diff,
+        "final_box_sealed_v1": box_eval,
+        "stage1_history": h1,
+        "stage2_history": h2,
+        "ckpt_path": str(ckpt_path),
+        "total_elapsed_s": round(time.time() - t0, 2),
+    }
+    (args.out_dir / "omni_v3_wave2_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[wave2-done] Wrote {ckpt_path} ({len(delta_sd)} tensors) in {report['total_elapsed_s']}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

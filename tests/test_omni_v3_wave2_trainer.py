@@ -1,0 +1,118 @@
+"""Unit tests for Founder #327 Wave 2 Omni v3 Real-World Vision Trainer."""
+
+from __future__ import annotations
+
+import json
+import random
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+
+from train_omni_v3_wave2 import (  # noqa: E402
+    CANONICAL_BUCKETS,
+    build_wave2_stream_probs,
+    format_natural_vision_prompt,
+    has_literal_placeholder_leak,
+    load_wave2_vision_pack,
+    normalize_wave2_record,
+    sanitize_natural_question,
+)
+
+
+def test_sanitize_natural_question_removes_all_placeholder_leaks() -> None:
+    samples = [
+        "What color is `photo`?",
+        "How severe is the damage to the screen in `photo`?",
+        "Does the `image` show a cracked phone screen?",
+        "Inspect <image> and verify whether <asset_key> shows water damage.",
+        "Is this `img_1` blurry?",
+    ]
+    for raw in samples:
+        clean = sanitize_natural_question(raw)
+        assert not has_literal_placeholder_leak(clean), f"Placeholder leaked: {clean!r}"
+        assert "the the" not in clean.lower()
+        assert "this the" not in clean.lower()
+
+
+def test_format_natural_vision_prompt_keeps_splice_in_state_only() -> None:
+    rng = random.Random(42)
+    for kind in ("choice", "noul"):
+        for _ in range(25):
+            state, q = format_natural_vision_prompt(
+                "Does `photo` show a cracked display?", kind=kind, rng=rng, varied_phrasing=True
+            )
+            assert "<image>" in state.values()
+            assert not has_literal_placeholder_leak(q)
+            assert "<image>" not in q
+
+
+def test_load_wave2_vision_pack_all_four_pillars(tmp_path: Path) -> None:
+    img_path = tmp_path / "sample.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    rows = [
+        {
+            "id": "vqa1",
+            "task_bucket": "vqa_mcq",
+            "type": "choice",
+            "question": "What fruit is on the table in `photo`?",
+            "options": ["apple", "banana", "orange"],
+            "answer": "apple",
+            "image_path": "sample.png",
+        },
+        {
+            "id": "noul1",
+            "task_bucket": "binary_noul",
+            "type": "noul",
+            "question": "Is there a cat sitting on the sofa?",
+            "label": True,
+            "image_path": "sample.png",
+        },
+        {
+            "id": "claim1",
+            "task_bucket": "claim_verify",
+            "type": "noul",
+            "question": "The bicycle parked outside is painted bright red.",
+            "label": "false",
+            "image_path": "sample.png",
+        },
+        {
+            "id": "def1",
+            "task_bucket": "defect_attribute",
+            "type": "choice",
+            "question": "How severe is the screen crack on the smartphone?",
+            "options": {"none": "No crack", "minor": "Hairline crack", "severe": "Shattered"},
+            "gold_key": "severe",
+            "image_path": "sample.png",
+        },
+    ]
+    (tmp_path / "train.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    # Ensure eval files are strictly ignored!
+    (tmp_path / "eval_sealed.jsonl").write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+
+    buckets = load_wave2_vision_pack(tmp_path)
+    for b in CANONICAL_BUCKETS:
+        assert len(buckets[b]) == 1, f"Expected 1 item in {b}, got {len(buckets[b])}"
+    assert buckets["vqa_mcq"][0]["gold_idx"] == 0
+    assert not has_literal_placeholder_leak(buckets["vqa_mcq"][0]["question"])
+    assert buckets["binary_noul"][0]["kind"] == "noul"
+    assert buckets["binary_noul"][0]["gold_idx"] == 1
+    assert buckets["claim_verify"][0]["gold_idx"] == 0
+    assert buckets["defect_attribute"][0]["high_res"] is True
+    assert buckets["defect_attribute"][0]["gold_idx"] == 2
+
+
+def test_normalize_wave2_record_rejects_missing_image() -> None:
+    assert normalize_wave2_record({"question": "What color?", "options": ["a", "b"], "answer": "a"}) is None
+
+
+def test_build_wave2_stream_probs_sums_to_one() -> None:
+    buckets = {b: [1] for b in CANONICAL_BUCKETS}
+    probs = build_wave2_stream_probs(buckets, include_audio=True, include_av=True, include_box=True, noul_boost=1.4)
+    assert abs(sum(p for _, p in probs) - 1.0) < 1e-9
+    names = {n for n, _ in probs}
+    assert set(CANONICAL_BUCKETS).issubset(names)
+    assert {"audio", "av", "box"}.issubset(names)
