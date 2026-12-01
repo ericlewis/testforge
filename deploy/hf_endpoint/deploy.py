@@ -642,7 +642,7 @@ def run_smoke_tests(
         elif label == "systemone":
             assert set(body.keys()) == {"model", "answers", "usage"}, f"{label}: unexpected top-level keys {body}"
             usage = body["usage"]
-            assert isinstance(usage.get("input_tokens"), int) and isinstance(usage.get("output_tokens"), int), (
+            assert isinstance(usage.get("input_tokens"), int) and "output_tokens" not in usage, (
                 f"{label}: invalid usage {usage}"
             )
             answers = body["answers"]
