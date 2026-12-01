@@ -12,8 +12,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import torch
-
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_ROOT = _REPO_ROOT / "src"
 _SCRIPTS_ROOT = _REPO_ROOT / "scripts"
@@ -21,14 +19,23 @@ for _p in (str(_SRC_ROOT), str(_SCRIPTS_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import train_from_scratch_herb_spark as trainer  # noqa: E402
-from testforge.training.herb_optim import (  # noqa: E402
-    build_herb_pretrain_param_groups,
-    summarize_param_groups,
-)
-from testforge.training.losses import audit_zero_wd_names  # noqa: E402
+try:
+    import torch
+    import train_from_scratch_herb_spark as trainer  # noqa: E402
+    from testforge.training.herb_optim import (  # noqa: E402
+        build_herb_pretrain_param_groups,
+        summarize_param_groups,
+    )
+    from testforge.training.losses import audit_zero_wd_names  # noqa: E402
+
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    trainer = None  # type: ignore[assignment]
+    _HAS_TORCH = False
 
 
+@unittest.skipUnless(_HAS_TORCH, "PyTorch required for from-scratch trainer tests")
 class TestTrainFromScratchHerbSpark(unittest.TestCase):
     def test_shared_backbone_identity_and_identical_seed_init(self) -> None:
         cfg = trainer.build_foundation_config("herb_50m_proxy", dry_run=True)
