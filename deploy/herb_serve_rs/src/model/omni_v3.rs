@@ -939,18 +939,62 @@ impl SpatialBoxHeadV3 {
         Ok((lo, hi))
     }
 
-    fn peak_window_edges(
+    pub fn compute_adaptive_peak_radii(
+        mask_prob: &Tensor,
+        ry: usize,
+        rx: usize,
+    ) -> Result<(f64, f64, f64, f64)> {
+        let (hp, wp) = mask_prob.dims2()?;
+        let mp = mask_prob.flatten_all()?.to_vec1::<f32>()?;
+        let thr = 0.20f32.max(mp[ry * wp + rx] * 0.50);
+        let mut vis = vec![false; hp * wp];
+        vis[ry * wp + rx] = true;
+        let mut stack = vec![(ry, rx)];
+        let (mut min_y, mut max_y, mut min_x, mut max_x) = (ry, ry, rx, rx);
+        while let Some((y, x)) = stack.pop() {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            for (ny, nx) in [
+                (y.wrapping_sub(1), x),
+                (y + 1, x),
+                (y, x.wrapping_sub(1)),
+                (y, x + 1),
+            ] {
+                if ny < hp && nx < wp {
+                    let idx = ny * wp + nx;
+                    if !vis[idx] && mp[idx] >= thr {
+                        vis[idx] = true;
+                        stack.push((ny, nx));
+                    }
+                }
+            }
+        }
+        let py = (ry as f64 + 0.5) / (hp as f64);
+        let px = (rx as f64 + 0.5) / (wp as f64);
+        const PAD: f64 = 0.06;
+        const MIN_R: f64 = 0.14;
+        let r_top = ((py - (min_y as f64) / (hp as f64)) + PAD).clamp(MIN_R, 1.0);
+        let r_bot = ((((max_y + 1) as f64) / (hp as f64) - py) + PAD).clamp(MIN_R, 1.0);
+        let r_left = ((px - (min_x as f64) / (wp as f64)) + PAD).clamp(MIN_R, 1.0);
+        let r_right = ((((max_x + 1) as f64) / (wp as f64) - px) + PAD).clamp(MIN_R, 1.0);
+        Ok((r_top, r_bot, r_left, r_right))
+    }
+
+    pub fn peak_window_edges(
         lo_logits: &Tensor,
         hi_logits: &Tensor,
         coords: &Tensor,
         peak: f64,
-        max_r: f64,
+        r_lo: f64,
+        r_hi: f64,
         pen: f64,
     ) -> Result<(Tensor, Tensor)> {
         let lo_w = ((lo_logits - ((coords - peak)?.relu()? * pen)?)?
-            - (((peak - coords)? - max_r)?.relu()? * pen)?)?;
+            - (((peak - coords)? - r_lo)?.relu()? * pen)?)?;
         let hi_w = ((hi_logits - ((peak - coords)?.relu()? * pen)?)?
-            - (((coords - peak)? - max_r)?.relu()? * pen)?)?;
+            - (((coords - peak)? - r_hi)?.relu()? * pen)?)?;
         Ok((ops::softmax(&lo_w, 0)?, ops::softmax(&hi_w, 0)?))
     }
 
@@ -978,7 +1022,7 @@ impl SpatialBoxHeadV3 {
     }
 
     /// Forward pass with optional zero-param peak-windowed half-plane edge prior
-    /// (`max_r=0.26, pen=35.0`), enabled for cross-image / reference-guided passes.
+    /// (`max_r=1.0, pen=35.0`), enabled for cross-image / reference-guided passes.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_single_with_peak_window(
         &self,
@@ -1102,12 +1146,15 @@ impl SpatialBoxHeadV3 {
 
         let (p_top, p_bot, p_left, p_right) = if peak_windowed {
             let peak_flat = mask_logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()? as usize;
-            let py_peak = ((peak_flat / wp) as f64 + 0.5) / (hp as f64);
-            let px_peak = ((peak_flat % wp) as f64 + 0.5) / (wp as f64);
-            const MAX_R: f64 = 0.26;
+            let ry_peak = peak_flat / wp;
+            let rx_peak = peak_flat % wp;
+            let py_peak = (ry_peak as f64 + 0.5) / (hp as f64);
+            let px_peak = (rx_peak as f64 + 0.5) / (wp as f64);
+            let (r_top, r_bot, r_left, r_right) =
+                Self::compute_adaptive_peak_radii(&mask_prob, ry_peak, rx_peak)?;
             const PEN: f64 = 35.0;
-            let (pt, pb) = Self::peak_window_edges(&y_top_logits, &y_bot_logits, &ys_t, py_peak, MAX_R, PEN)?;
-            let (pl, pr) = Self::peak_window_edges(&x_left_logits, &x_right_logits, &xs_t, px_peak, MAX_R, PEN)?;
+            let (pt, pb) = Self::peak_window_edges(&y_top_logits, &y_bot_logits, &ys_t, py_peak, r_top, r_bot, PEN)?;
+            let (pl, pr) = Self::peak_window_edges(&x_left_logits, &x_right_logits, &xs_t, px_peak, r_left, r_right, PEN)?;
             (pt, pb, pl, pr)
         } else {
             (
@@ -1572,16 +1619,43 @@ mod tests {
         assert!(0.0 <= pred_ref.left && pred_ref.left <= pred_ref.right && pred_ref.right <= 1.0);
         assert!(pred_ref.confidence.is_finite() && (0.0..=1.0).contains(&pred_ref.confidence));
 
-        // Direct peak_window_edges check: peak at 0.75 suppresses distractor at 0.10 (> max_r=0.26 away)
-        let coords = Tensor::from_vec(vec![0.10f32, 0.55, 0.75, 0.90], 4, &dev)?;
-        let lo_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 0.0], 4, &dev)?;
-        let hi_logits = Tensor::from_vec(vec![0.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
-        let (p_lo, p_hi) = SpatialBoxHeadV3::peak_window_edges(&lo_logits, &hi_logits, &coords, 0.75, 0.26, 35.0)?;
+        // 1. Adaptive 4-connected FWHM radii: tiny 2x2 icon in 8x8 grid with disconnected distractor
+        let mut tiny = vec![0.01f32; 64];
+        for r in 5..7 {
+            for c in 5..7 {
+                tiny[r * 8 + c] = 0.90;
+            }
+        }
+        tiny[5 * 8 + 5] = 0.95; // peak at (5, 5)
+        tiny[0] = 0.85; // disconnected distractor at (0, 0)
+        let tiny_mp = Tensor::from_vec(tiny, (8, 8), &dev)?;
+        let (rt, rb, rl, rr) = SpatialBoxHeadV3::compute_adaptive_peak_radii(&tiny_mp, 5, 5)?;
+        assert!(rt < 0.25 && rb < 0.25 && rl < 0.25 && rr < 0.25, "expected tight radii for 2x2 icon, got ({rt},{rb},{rl},{rr})");
+
+        // 2. Large 0.85x0.85 component with off-center peak at (6, 6) expands asymmetric radii
+        let mut large = vec![0.01f32; 64];
+        for r in 0..7 {
+            for c in 0..7 {
+                large[r * 8 + c] = 0.85;
+            }
+        }
+        large[6 * 8 + 6] = 0.95;
+        let large_mp = Tensor::from_vec(large, (8, 8), &dev)?;
+        let (lrt, lrb, lrl, lrr) = SpatialBoxHeadV3::compute_adaptive_peak_radii(&large_mp, 6, 6)?;
+        assert!(lrt > 0.80 && lrl > 0.80, "expected large top/left expansion, got ({lrt},{lrb},{lrl},{lrr})");
+        assert!(lrb < 0.25 && lrr < 0.25, "expected tight bot/right near edge, got ({lrt},{lrb},{lrl},{lrr})");
+
+        // 3. Direct peak_window_edges check with asymmetric adaptive radii
+        let coords = Tensor::from_vec(vec![0.05f32, 0.55, 0.75, 0.90], 4, &dev)?;
+        let lo_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let hi_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let (p_lo, p_hi) = SpatialBoxHeadV3::peak_window_edges(&lo_logits, &hi_logits, &coords, 0.75, lrt, lrb, 35.0)?;
         let p_lo_v = p_lo.to_vec1::<f32>()?;
         let p_hi_v = p_hi.to_vec1::<f32>()?;
-        assert!(p_lo_v[0] < 0.02, "distant distractor at 0.10 should be suppressed, got {}", p_lo_v[0]);
-        assert!(p_lo_v[1] > 0.4, "in-window coordinate 0.55 should retain mass, got {}", p_lo_v[1]);
-        assert!(p_hi_v[3] > 0.9, "in-window hi coordinate 0.90 should dominate, got {}", p_hi_v[3]);
+        assert!(p_lo_v[0] > 0.9, "full-frame lo coordinate 0.05 must not be clipped, got {}", p_lo_v[0]);
+        assert!(p_lo_v[3] < 0.02, "lo coordinate 0.90 > peak 0.75 must be suppressed, got {}", p_lo_v[3]);
+        assert!(p_hi_v[0] < 1e-4, "hi coordinate 0.05 < peak 0.75 must be suppressed, got {}", p_hi_v[0]);
+        assert!(p_hi_v[3] > 0.9, "full-frame hi coordinate 0.90 must dominate, got {}", p_hi_v[3]);
         Ok(())
     }
 }
