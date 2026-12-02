@@ -125,3 +125,27 @@ Arm & Demo Real / Blank & Mean OOD ($\Delta$) & MME ($\Delta$) & ChartQA-H ($\De
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Cluster N Wave 4 (8$\times$ RTX 5090): Real-Photo Grounding Transfer and Photographic Vision Lift}
+
+Cluster~N evaluated two parallel four-GPU branches with exact $0.0/0.0$ text and VQA drift (\texttt{cluster\_n\_omniv4\_qa\_cert\_20261202}): warm-started \texttt{box\_lora} trained on just $20\%$ (\texttt{shard\_00}) of \texttt{real\_box\_grounding\_v1} (RefCOCO+, Table~\ref{tab:wave4_cluster_n_box}) and Wave~4 Vision InfoNCE on \texttt{real\_vision\_vqa\_ocr\_v1}.
+On unseen real-photo grounding (\texttt{unseen\_real\_shard04\_200}, $n=200$), warm-starting lifted \texttt{Acc@50} by $7.7\times$ ($4.00\% \to 30.67\%$) and mIoU by $+106\%$ ($0.1842 \to 0.3802$, $83.33\%$ point accuracy) under \texttt{cn\_box\_warm\_lr8e5}, while \texttt{cn\_box\_warm\_lr5e5} reached $24.67\%$ \texttt{Acc@50} ($6.2\times$) and $0.3580$ mIoU with $4.00\%$ real \texttt{absent\_fp\_rate}.
+On Wave~4 Vision InfoNCE, \texttt{cn\_w4\_t64\_nce40\_s1400} ($0.000000$ text drift) amplified real-vs-blank photographic lift by $2\times$--$3\times$ over Wave~3.5: \texttt{TextVQA} ($100$ MCQ) $+12.0$\,pp ($54.0\%$ vs.\ $42.0\%$ blank; vs.\ $+1.0$\,pp), \texttt{MMStar} $+4.40$\,pp ($31.00\%$ vs.\ $26.60\%$; $3.1\times$), \texttt{GQA-Verify} $+5.00$\,pp ($55.60\%$ vs.\ $50.60\%$; $2.5\times$), \texttt{ChartQA-Hard} $+4.00$\,pp ($49.75\%$ vs.\ $45.75\%$; $2.0\times$), \texttt{MME} $+4.83$\,pp ($52.83\%$), and \texttt{sanity\_noul} $+6.25$\,pp ($59.38\%$), with \texttt{DocVQA} at $61.0\%$ ($-3.0$\,pp).
+Because all Wave~4 arms remained $0/8$ on hard OOD production thresholds, \texttt{ericlewis/herb-omni@fd40d13} remains on \texttt{HOLD} for production swap pending full $100\%$ \texttt{shard\_00..04} grounding and OCR scaling.
+
+\begin{table}[h]
+\centering
+\caption{Cluster~N Wave~4 real-photo RefCOCO+ grounding (\texttt{unseen\_real\_shard04\_200}, $20\%$ \texttt{shard\_00} only) vs.\ synthetic \texttt{SEALED150} ($0.0/0.0$ text/VQA drift).}
+\label{tab:wave4_cluster_n_box}
+\scriptsize
+\begin{tabular}{lccccccc}
+\toprule
+Arm & Real Acc@50 & Real mIoU & Real Pt Acc & Real Absent FP & Sealed Acc@50 & Sealed mIoU & Sealed Absent FP \\
+\midrule
+\texttt{w35\_box\_warm\_incumbent} & $4.00\%$ & $0.1842$ & $78.67\%$ & $10.00\%$ & $\mathbf{55.00\%}$ & $\mathbf{0.5100}$ & $6.67\%$ \\
+\textbf{\texttt{cn\_box\_warm\_lr8e5}} & $\mathbf{30.67\%}$ & $\mathbf{0.3802}$ & $\mathbf{83.33\%}$ & $20.00\%$ & $50.00\%$ & $0.4467$ & $\mathbf{0.00\%}$ \\
+\texttt{cn\_box\_warm\_lr5e5} & $24.67\%$ & $0.3580$ & $81.33\%$ & $\mathbf{4.00\%}$ & $49.17\%$ & $0.4470$ & $13.33\%$ \\
+\texttt{cn\_box\_warm\_lr5e5\_s1800} & $16.67\%$ & $0.3189$ & $81.33\%$ & $16.00\%$ & $52.50\%$ & $0.4601$ & $3.33\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
