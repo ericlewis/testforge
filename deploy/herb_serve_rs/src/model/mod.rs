@@ -31,9 +31,12 @@ use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::media_cache::MediaContextCache;
+use crate::model::omni_v3::{
+    EarlyInlineMediaConfig, FusionMode, MediaModality, MediaSpan, PlaceholderSpan, SpatialBoxHeadV3,
+};
 use crate::model::span_head::{
-    decode_spans, DecodeOptions, OffsetUnit, SpanAdapterWeights, SpanAnswer, SpanHeadConfig,
-    TaskLoRARegistry,
+    decode_spans, DecodeOptions, LoraPair, OffsetUnit, SpanAdapterWeights, SpanAnswer,
+    SpanHeadConfig, TaskLoRARegistry,
 };
 use crate::model::ultrabert::UltrabertBackbone;
 use crate::model::vision::{NaFlexPixelShuffleProjector, Siglip2VisionEncoder};
@@ -169,37 +172,14 @@ fn load_named_adapter(
         return Ok(false);
     };
 
-    let weights = if matches!(adapter_name, "box" | "audio_decision") {
-        let raw = candle_core::safetensors::load(&path, device)
-            .with_context(|| format!("loading {adapter_name} adapter safetensors {}", path.display()))?;
-        let normalized: HashMap<String, Tensor> = raw
-            .into_iter()
-            .map(|(k, v)| {
-                let clean = k
-                    .replace(".box_lora_A", ".lora_A")
-                    .replace(".box_lora_B", ".lora_B")
-                    .replace(".audio_lora_A", ".lora_A")
-                    .replace(".audio_lora_B", ".lora_B");
-                (clean, v)
-            })
-            .collect();
-        SpanAdapterWeights::from_tensors(
-            adapter_name,
-            normalized,
-            &SpanHeadConfig::default(),
-            None,
-            device,
-            dtype,
-        )?
-    } else {
-        SpanAdapterWeights::load_safetensors(
-            adapter_name,
-            &path,
-            &SpanHeadConfig::default(),
-            None,
-            device,
-            dtype,
-        )?
+    let weights = load_named_adapter_weights(
+        adapter_name,
+        &path,
+        device,
+        dtype,
+    )?;
+    let Some(weights) = weights else {
+        return Ok(false);
     };
     backbone.attach_span_adapter(&weights)?;
     tracing::info!(
@@ -209,6 +189,87 @@ fn load_named_adapter(
         "Loaded LoRA adapter"
     );
     Ok(true)
+}
+
+fn load_named_adapter_weights(
+    adapter_name: &str,
+    path: &Path,
+    device: &Device,
+    dtype: DType,
+) -> Result<Option<SpanAdapterWeights>> {
+    if matches!(adapter_name, "box" | "audio_decision" | "vision") {
+        let raw = candle_core::safetensors::load(path, device)
+            .with_context(|| format!("loading {adapter_name} adapter safetensors {}", path.display()))?;
+        let normalized: HashMap<String, Tensor> = raw
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let clean = k
+                    .replace(".box_lora_A", ".lora_A")
+                    .replace(".box_lora_B", ".lora_B")
+                    .replace(".audio_lora_A", ".lora_A")
+                    .replace(".audio_lora_B", ".lora_B")
+                    .replace(".vision_lora_A", ".lora_A")
+                    .replace(".vision_lora_B", ".lora_B");
+                if adapter_name == "vision"
+                    && !(clean.ends_with(".lora_A") || clean.ends_with(".lora_B"))
+                {
+                    return None;
+                }
+                Some((clean, v))
+            })
+            .collect();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SpanAdapterWeights::from_tensors(
+            adapter_name,
+            normalized,
+            &SpanHeadConfig::default(),
+            None,
+            device,
+            dtype,
+        )?))
+    } else {
+        Ok(Some(SpanAdapterWeights::load_safetensors(
+            adapter_name,
+            path,
+            &SpanHeadConfig::default(),
+            None,
+            device,
+            dtype,
+        )?))
+    }
+}
+
+fn compose_lora_weights(
+    composed_name: &str,
+    w1: &SpanAdapterWeights,
+    w2: &SpanAdapterWeights,
+) -> Result<SpanAdapterWeights> {
+    let mut lora_layers = std::collections::BTreeMap::new();
+    let mut keys: HashSet<&String> = w1.lora_layers.keys().collect();
+    keys.extend(w2.lora_layers.keys());
+    for mpath in keys {
+        let pair = match (w1.lora_layers.get(mpath), w2.lora_layers.get(mpath)) {
+            (Some(p1), Some(p2)) => {
+                let s1 = p1.scaling.sqrt();
+                let s2 = p2.scaling.sqrt();
+                let a_cat = Tensor::cat(&[&(&p1.lora_a * s1)?, &(&p2.lora_a * s2)?], 0)?;
+                let b_cat = Tensor::cat(&[&(&p1.lora_b * s1)?, &(&p2.lora_b * s2)?], 1)?;
+                let total_rank = a_cat.dim(0)? as f64;
+                LoraPair::new(a_cat, b_cat, total_rank)?
+            }
+            (Some(p1), None) => p1.clone(),
+            (None, Some(p2)) => p2.clone(),
+            (None, None) => unreachable!(),
+        };
+        lora_layers.insert(mpath.clone(), pair);
+    }
+    Ok(SpanAdapterWeights {
+        mode: composed_name.to_string(),
+        lora_layers,
+        head: None,
+    })
 }
 
 const SPAN_LABEL_PROTO_CACHE_CAP: usize = 512;
@@ -273,10 +334,13 @@ pub struct HerbEngine {
     pub audio_projector: Option<DashengAudioProjector>,
     pub audio_fusion: Option<AudioCrossAttnBridge>,
     pub box_head: Option<SpatialBoxHead>,
+    pub box_head_v3: Option<SpatialBoxHeadV3>,
+    pub fusion_mode: FusionMode,
     pub span_registry: TaskLoRARegistry,
     pub text_adapters: HashSet<String>,
     pub box_lora_loaded: bool,
     pub audio_lora_loaded: bool,
+    pub vision_lora_loaded: bool,
 
     pub vision_max_num_patches: usize,
     pub vision_global_prefix: bool,
@@ -385,6 +449,8 @@ impl HerbEngine {
             None,
             None,
             None,
+            None,
+            None,
         )
     }
 
@@ -404,6 +470,8 @@ impl HerbEngine {
         box_adapter_path: Option<&Path>,
         guardrail_tool_adapter_path: Option<&Path>,
         audio_adapter_path: Option<&Path>,
+        box_head_path: Option<&Path>,
+        vision_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
         if files.is_multimodal {
@@ -423,6 +491,8 @@ impl HerbEngine {
                 box_adapter_path,
                 guardrail_tool_adapter_path,
                 audio_adapter_path,
+                box_head_path,
+                vision_adapter_path,
             );
         }
 
@@ -541,10 +611,13 @@ impl HerbEngine {
             audio_projector: None,
             audio_fusion: None,
             box_head: None,
+            box_head_v3: None,
+            fusion_mode: FusionMode::Bridge,
             span_registry,
             text_adapters,
             box_lora_loaded: false,
             audio_lora_loaded: false,
+            vision_lora_loaded: false,
             vision_max_num_patches: 256,
             vision_global_prefix: false,
             vision_fusion_tok_attn: false,
@@ -585,12 +658,30 @@ impl HerbEngine {
         box_adapter_path: Option<&Path>,
         guardrail_tool_adapter_path: Option<&Path>,
         audio_adapter_path: Option<&Path>,
+        box_head_path: Option<&Path>,
+        vision_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
                 .with_context(|| format!("reading {}", files.config_path.display()))?,
         )
         .context("parsing HerbMultimodalConfig from config.json")?;
+
+        let fusion_mode = mm_cfg.fusion_mode;
+        if fusion_mode == FusionMode::EarlyInline {
+            EarlyInlineMediaConfig {
+                fusion_mode,
+                default_image_tokens: mm_cfg.default_image_tokens,
+                highres_box_tokens: mm_cfg.highres_box_tokens,
+                shared_state_sdpa_max_len: mm_cfg.shared_state_sdpa_max_len,
+                vision_pixel_shuffle_factor: mm_cfg.vision_pixel_shuffle_factor,
+                has_vision_fusion: mm_cfg.has_vision_fusion,
+                has_audio_fusion: mm_cfg.has_audio_fusion,
+                box_head_version: mm_cfg.box_head_version.unwrap_or(3),
+                box_head_dim: mm_cfg.box_head_dim,
+            }
+            .validate()?;
+        }
 
         let tok_cfg: TokenizerConfig = match &files.tokenizer_config_path {
             Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default(),
@@ -652,26 +743,71 @@ impl HerbEngine {
         )? {
             text_adapters.insert("guardrail_tool".to_string());
         }
-        let box_lora_loaded = load_named_adapter(
-            "box",
-            "box_lora.safetensors",
-            model_ref,
-            span_adapters_dir,
-            box_adapter_path,
-            &mut backbone,
-            &device,
-            dtype,
-        )?;
-        let audio_lora_loaded = load_named_adapter(
-            "audio_decision",
-            "audio_decision_lora.safetensors",
-            model_ref,
-            span_adapters_dir,
-            audio_adapter_path,
-            &mut backbone,
-            &device,
-            dtype,
-        )?;
+        let resolve_path = |default_filename: &str, explicit: Option<&Path>| -> Result<Option<PathBuf>> {
+            match explicit {
+                Some(p) => {
+                    if !p.is_file() {
+                        bail!("Adapter file does not exist: {}", p.display());
+                    }
+                    Ok(Some(p.to_path_buf()))
+                }
+                None => Ok(span_adapters_dir
+                    .map(|d| d.join(default_filename))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let local_model = Path::new(model_ref);
+                        if local_model.is_dir() {
+                            let candidate = local_model.join("adapters").join(default_filename);
+                            candidate.is_file().then_some(candidate)
+                        } else {
+                            None
+                        }
+                    })),
+            }
+        };
+
+        let box_w = match resolve_path("box_lora.safetensors", box_adapter_path)? {
+            Some(p) => load_named_adapter_weights("box", &p, &device, dtype)?,
+            None => None,
+        };
+        if let Some(ref w) = box_w {
+            backbone.attach_span_adapter(w)?;
+        }
+        let box_lora_loaded = box_w.is_some();
+
+        let audio_w = match resolve_path("audio_decision_lora.safetensors", audio_adapter_path)? {
+            Some(p) => load_named_adapter_weights("audio_decision", &p, &device, dtype)?,
+            None => None,
+        };
+        if let Some(ref w) = audio_w {
+            backbone.attach_span_adapter(w)?;
+        }
+        let audio_lora_loaded = audio_w.is_some();
+
+        let vis_path = resolve_path("vision_lora.safetensors", vision_adapter_path)?
+            .or_else(|| resolve_path("omni_v3_trainable.safetensors", None).ok().flatten())
+            .or_else(|| {
+                let local_model = Path::new(model_ref);
+                let p = local_model.join("omni_v3_trainable.safetensors");
+                p.is_file().then_some(p)
+            });
+        let vision_w = match vis_path {
+            Some(p) => load_named_adapter_weights("vision", &p, &device, dtype)?,
+            None => None,
+        };
+        if let Some(ref w) = vision_w {
+            backbone.attach_span_adapter(w)?;
+        }
+        let vision_lora_loaded = vision_w.is_some();
+
+        if let (Some(ref vw), Some(ref bw)) = (&vision_w, &box_w) {
+            let composed = compose_lora_weights("vision_box", vw, bw)?;
+            backbone.attach_span_adapter(&composed)?;
+        }
+        if let (Some(ref vw), Some(ref aw)) = (&vision_w, &audio_w) {
+            let composed = compose_lora_weights("vision_audio", vw, aw)?;
+            backbone.attach_span_adapter(&composed)?;
+        }
 
         let capabilities = ModelCapabilities {
             vision: true,
@@ -776,21 +912,80 @@ impl HerbEngine {
             None
         };
 
-        let box_head = if mm_cfg.has_box_head {
-            Some(
-                SpatialBoxHead::load(
+        let use_v3_box = fusion_mode == FusionMode::EarlyInline
+            || mm_cfg.box_head_version == Some(3);
+        let standalone_box_head_path: Option<PathBuf> = match box_head_path {
+            Some(p) => {
+                if !p.is_file() {
+                    bail!("box_head file does not exist: {}", p.display());
+                }
+                Some(p.to_path_buf())
+            }
+            None => span_adapters_dir
+                .map(|d| d.join("box_head.safetensors"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let local_model = Path::new(model_ref);
+                    if !local_model.is_dir() {
+                        return None;
+                    }
+                    let in_adapters = local_model.join("adapters").join("box_head.safetensors");
+                    if in_adapters.is_file() {
+                        Some(in_adapters)
+                    } else {
+                        let at_root = local_model.join("box_head.safetensors");
+                        at_root.is_file().then_some(at_root)
+                    }
+                }),
+        };
+
+        let (box_head, box_head_v3) = if use_v3_box && (mm_cfg.has_box_head || standalone_box_head_path.is_some()) {
+            let v3 = if let Some(ref p) = standalone_box_head_path {
+                let raw = candle_core::safetensors::load(p, &device)
+                    .with_context(|| format!("loading standalone box_head {}", p.display()))?;
+                let normalized: HashMap<String, Tensor> = raw
+                    .into_iter()
+                    .map(|(k, v)| (k.strip_prefix("box_head.").unwrap_or(&k).to_string(), v))
+                    .collect();
+                let box_vb = candle_nn::VarBuilder::from_tensors(normalized, DType::F32, &device);
+                SpatialBoxHeadV3::load(
                     mm_cfg.vision_config.hidden_size,
                     mm_cfg.text_config.hidden_size,
                     mm_cfg.box_head_dim,
-                    8,
-                    vb_f32.pp("box_head"),
-                    &device,
+                    box_vb,
                 )
-                .context("loading SpatialBoxHead")?,
+                .with_context(|| format!("loading SpatialBoxHeadV3 from {}", p.display()))?
+            } else {
+                SpatialBoxHeadV3::load(
+                    mm_cfg.vision_config.hidden_size,
+                    mm_cfg.text_config.hidden_size,
+                    mm_cfg.box_head_dim,
+                    vb_f32.pp("box_head"),
+                )
+                .context("loading SpatialBoxHeadV3 from model.safetensors")?
+            };
+            (None, Some(v3))
+        } else if mm_cfg.has_box_head {
+            (
+                Some(
+                    SpatialBoxHead::load(
+                        mm_cfg.vision_config.hidden_size,
+                        mm_cfg.text_config.hidden_size,
+                        mm_cfg.box_head_dim,
+                        8,
+                        vb_f32.pp("box_head"),
+                        &device,
+                    )
+                    .context("loading SpatialBoxHead")?,
+                ),
+                None,
             )
         } else {
-            None
+            (None, None)
         };
+
+        let mut capabilities = capabilities;
+        capabilities.box_head = box_head.is_some() || box_head_v3.is_some();
 
         let cal_a = vec_to_cal3(&mm_cfg.decision_config.cal_a);
         let cal_b = vec_to_cal3(&mm_cfg.decision_config.cal_b);
@@ -805,10 +1000,13 @@ impl HerbEngine {
             audio_projector,
             audio_fusion,
             box_head,
+            box_head_v3,
+            fusion_mode,
             span_registry,
             text_adapters,
             box_lora_loaded,
             audio_lora_loaded,
+            vision_lora_loaded,
             vision_max_num_patches: mm_cfg.vision_max_num_patches,
             vision_global_prefix: mm_cfg.vision_global_prefix,
             vision_fusion_tok_attn: mm_cfg.vision_fusion_tok_attn,
@@ -1086,22 +1284,37 @@ impl HerbEngine {
             return Ok(out);
         }
 
-        let audio_passes: Option<Vec<SequencePass>> =
-            if self.audio_lora_loaded && first_aud && first_adapter.is_none() {
-                Some(
-                    passes
-                        .iter()
-                        .cloned()
-                        .map(|mut p| {
-                            p.adapter = Some("audio_decision".to_string());
-                            p
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
-        let eff_passes = audio_passes.as_deref().unwrap_or(passes);
+        let auto_adapter: Option<&str> = if first_adapter.is_none() {
+            match (first_vis, first_aud) {
+                (true, true) => {
+                    if self.vision_lora_loaded && self.audio_lora_loaded {
+                        Some("vision_audio")
+                    } else if self.audio_lora_loaded {
+                        Some("audio_decision")
+                    } else if self.vision_lora_loaded {
+                        Some("vision")
+                    } else {
+                        None
+                    }
+                }
+                (true, false) => self.vision_lora_loaded.then_some("vision"),
+                (false, true) => self.audio_lora_loaded.then_some("audio_decision"),
+                (false, false) => None,
+            }
+        } else {
+            None
+        };
+        let auto_passes: Option<Vec<SequencePass>> = auto_adapter.map(|ad| {
+            passes
+                .iter()
+                .cloned()
+                .map(|mut p| {
+                    p.adapter = Some(ad.to_string());
+                    p
+                })
+                .collect()
+        });
+        let eff_passes = auto_passes.as_deref().unwrap_or(passes);
 
         let packed_taps = self.backbone.forward_tapped_spans_packed(
             eff_passes,
@@ -1362,6 +1575,19 @@ impl HerbEngine {
         medias: &[Arc<MediaContext>],
         parse_json_state: bool,
     ) -> Result<Vec<BoxPrediction>> {
+        self.predict_box_batch_with_media_keys(state, questions, medias, None, parse_json_state)
+    }
+
+    /// Variant of `predict_box_batch_with_media` accepting per-question asset keys (`[chosen_key, exemplar_keys...]`)
+    /// so `EarlyInline` models can splice `<key>` placeholders inline via `omni_v3::splice_inline_media_embeds`.
+    pub fn predict_box_batch_with_media_keys(
+        &self,
+        state: &Value,
+        questions: &[Value],
+        medias: &[Arc<MediaContext>],
+        media_keys: Option<&[Vec<String>]>,
+        parse_json_state: bool,
+    ) -> Result<Vec<BoxPrediction>> {
         if questions.is_empty() {
             return Ok(Vec::new());
         }
@@ -1372,9 +1598,18 @@ impl HerbEngine {
                 medias.len()
             );
         }
-        let Some(ref box_head) = self.box_head else {
+        if let Some(mk) = media_keys {
+            if mk.len() != questions.len() {
+                bail!(
+                    "predict_box_batch_with_media_keys media_keys mismatch: {} vs {}",
+                    mk.len(),
+                    questions.len()
+                );
+            }
+        }
+        if self.box_head.is_none() && self.box_head_v3.is_none() {
             bail!("This model does not have a box localization head configured.");
-        };
+        }
 
         let sep_id = self.tokenizer.sep_id;
         let st_ids = if state.is_null() || state.as_str() == Some("") {
@@ -1382,6 +1617,155 @@ impl HerbEngine {
         } else {
             self.tokenizer.encode_state(state, parse_json_state)?
         };
+
+        let box_adapter = match (self.vision_lora_loaded, self.box_lora_loaded) {
+            (true, true) => Some("vision_box"),
+            (false, true) => Some("box"),
+            (true, false) => Some("vision"),
+            (false, false) => None,
+        };
+
+        if self.fusion_mode == FusionMode::EarlyInline {
+            if let Some(ref box_head_v3) = self.box_head_v3 {
+                let n = questions.len();
+                let prefix_insert_pos = usize::from(self.tokenizer.bos_id.is_some());
+                let mut spliced_list: Vec<(omni_v3::SplicedSequence, String)> =
+                    Vec::with_capacity(n);
+
+                for (i, (question, media)) in questions.iter().zip(medias.iter()).enumerate() {
+                    let prefix = media
+                        .prefix
+                        .as_ref()
+                        .context("MediaContext missing vision prefix for box prediction")?;
+                    let vis_grids = media
+                        .vis_grids
+                        .as_ref()
+                        .context("MediaContext missing vis_grids for box prediction")?;
+                    let vis_proj_shapes = media
+                        .vis_proj_shapes
+                        .as_ref()
+                        .context("MediaContext missing vis_proj_shapes for box prediction")?;
+                    if vis_grids.is_empty() || vis_grids.len() != vis_proj_shapes.len() {
+                        bail!("MediaContext vis_grids / vis_proj_shapes mismatch for inline box");
+                    }
+
+                    let q_text = render_value(question);
+                    let mut q_ids = self.tokenizer.encode_text(&q_text)?;
+                    if q_ids.is_empty() {
+                        q_ids.push(sep_id.unwrap_or(1));
+                    }
+                    let mut txt_ids: Vec<u32> = Vec::new();
+                    if let Some(bos) = self.tokenizer.bos_id {
+                        txt_ids.push(bos);
+                    }
+                    if !st_ids.is_empty() {
+                        txt_ids.extend(st_ids.iter().copied().take(512));
+                        if let Some(sep) = sep_id {
+                            txt_ids.push(sep);
+                        }
+                    }
+                    txt_ids.extend(q_ids.iter().copied().take(128));
+                    if let Some(sep) = sep_id {
+                        txt_ids.push(sep);
+                    }
+
+                    let mut media_spans: Vec<MediaSpan> = Vec::with_capacity(vis_grids.len());
+                    let mut offset = 0usize;
+                    for (idx, (&(hg, wg, proj_len), &(_, hp, wp))) in
+                        vis_proj_shapes.iter().zip(vis_grids.iter()).enumerate()
+                    {
+                        let chunk_len = 2 + proj_len;
+                        let chunk = prefix.narrow(0, offset, chunk_len)?;
+                        offset += chunk_len;
+                        let key = media_keys
+                            .and_then(|mk| mk.get(i))
+                            .and_then(|ks| ks.get(idx))
+                            .cloned()
+                            .unwrap_or_else(|| format!("__img_{idx}__"));
+                        let (chk_hg, chk_wg) = if proj_len == hg * wg {
+                            (hg, wg)
+                        } else {
+                            (0, 0)
+                        };
+                        media_spans.push(MediaSpan::new(
+                            key,
+                            MediaModality::Image,
+                            chunk,
+                            true,
+                            hp,
+                            wp,
+                            chk_hg,
+                            chk_wg,
+                        )?);
+                    }
+
+                    let target_key = media_spans[0].key.clone();
+                    let keys_for_ph: Vec<String> =
+                        media_spans.iter().map(|m| m.key.clone()).collect();
+                    let phs = find_placeholder_token_spans(
+                        &self.tokenizer,
+                        &txt_ids,
+                        &keys_for_ph,
+                    )?;
+                    let text_embeds = self.backbone.embed_ids(&txt_ids)?;
+                    let spliced = omni_v3::splice_inline_media_embeds(
+                        &text_embeds,
+                        &phs,
+                        &media_spans,
+                        prefix_insert_pos,
+                    )?;
+                    spliced_list.push((spliced, target_key));
+                }
+
+                let embed_refs: Vec<&Tensor> =
+                    spliced_list.iter().map(|(s, _)| &s.inputs_embeds).collect();
+                let last_h_vec = self
+                    .backbone
+                    .forward_last_hidden_embeds_with_adapter(&embed_refs, box_adapter)?;
+
+                let mut preds: Vec<BoxPrediction> = Vec::with_capacity(n);
+                for i in 0..n {
+                    let (ref spliced, ref target_key) = spliced_list[i];
+                    let coord = spliced.coord_for(target_key, 0)?;
+                    let vis_grids = medias[i].vis_grids.as_ref().expect("checked above");
+                    let vis_proj_shapes =
+                        medias[i].vis_proj_shapes.as_ref().expect("checked above");
+                    let (ref vis_out, hp, wp) = vis_grids[0];
+                    let (hg, wg, proj_len) = vis_proj_shapes[0];
+                    let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
+                    let ctx_vis = last_h_vec[i]
+                        .narrow(0, coord.content_start + usize::from(has_glob), hg * wg)?;
+
+                    let ref_grids_owned: Vec<(&Tensor, usize, usize)> = vis_grids[1..]
+                        .iter()
+                        .map(|(t, h, w)| (t, *h, *w))
+                        .collect();
+                    let has_ref_vis = !ref_grids_owned.is_empty();
+                    let ref_opt = has_ref_vis.then_some(ref_grids_owned.as_slice());
+
+                    let p3 = box_head_v3.forward_single_with_ref_grids(
+                        &ctx_vis,
+                        hg,
+                        wg,
+                        vis_out,
+                        hp,
+                        wp,
+                        None,
+                        has_ref_vis,
+                        ref_opt,
+                    )?;
+                    preds.push(BoxPrediction {
+                        top: p3.top,
+                        left: p3.left,
+                        bottom: p3.bottom,
+                        right: p3.right,
+                        confidence: p3.confidence,
+                        input_tokens: spliced.seq_len()?,
+                    });
+                }
+                return Ok(preds);
+            }
+        }
 
         let n = questions.len();
         let mut txt_ids_list: Vec<Vec<u32>> = Vec::with_capacity(n);
@@ -1434,7 +1818,6 @@ impl HerbEngine {
 
         // Single packed varlen FA2 (CUDA) or batched (CPU) backbone pass for all N box questions
         let txt_refs: Vec<&[u32]> = txt_ids_list.iter().map(|v| v.as_slice()).collect();
-        let box_adapter = self.box_lora_loaded.then_some("box");
         let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
             &txt_refs,
             Some(&pref_refs),
@@ -1473,6 +1856,45 @@ impl HerbEngine {
             let idxs = &groups[&media_ptr];
             let first = idxs[0];
             let (vis_out, hp, wp, hg, wg, proj_len, m_len) = media_meta[first];
+            let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
+            let vis_off = if has_glob { 2 } else { 1 };
+
+            if let Some(ref box_head_v3) = self.box_head_v3 {
+                let ref_grids_owned: Vec<(&Tensor, usize, usize)> = medias[first]
+                    .vis_grids
+                    .as_deref()
+                    .filter(|g| g.len() > 1)
+                    .map(|g| g[1..].iter().map(|(t, h, w)| (t, *h, *w)).collect())
+                    .unwrap_or_default();
+                let has_ref_vis = !ref_grids_owned.is_empty();
+                let ref_opt = has_ref_vis.then_some(ref_grids_owned.as_slice());
+                for &i in idxs {
+                    let last_h = &last_h_vec[i];
+                    let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
+                    let p3 = box_head_v3.forward_single_with_ref_grids(
+                        &ctx_vis,
+                        hg,
+                        wg,
+                        vis_out,
+                        hp,
+                        wp,
+                        None,
+                        has_ref_vis,
+                        ref_opt,
+                    )?;
+                    preds[i] = Some(BoxPrediction {
+                        top: p3.top,
+                        left: p3.left,
+                        bottom: p3.bottom,
+                        right: p3.right,
+                        confidence: p3.confidence,
+                        input_tokens: m_len + txt_ids_list[i].len(),
+                    });
+                }
+                continue;
+            }
+
+            let box_head = self.box_head.as_ref().expect("checked above");
             let sf = if let Some(cached) = medias[first].box_static_feats.get() {
                 cached
             } else {
@@ -1483,8 +1905,6 @@ impl HerbEngine {
                     .get()
                     .expect("box_static_feats OnceLock just initialized")
             };
-            let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
-            let vis_off = if has_glob { 2 } else { 1 };
 
             let mut ctx_vis_list = Vec::with_capacity(idxs.len());
             let mut q_tokens_list = Vec::with_capacity(idxs.len());
@@ -1604,9 +2024,9 @@ impl HerbEngine {
         vis_pref_len: usize,
         parse_json_state: bool,
     ) -> Result<BoxPrediction> {
-        let Some(ref box_head) = self.box_head else {
+        if self.box_head.is_none() && self.box_head_v3.is_none() {
             bail!("This model does not have a box localization head configured.");
-        };
+        }
         let m_len = prefix.dim(0)?;
 
         let sep_id = self.tokenizer.sep_id;
@@ -1641,7 +2061,12 @@ impl HerbEngine {
             .embed_ids(&txt_ids[q_s..q_e])?
             .to_dtype(DType::F32)?;
 
-        let box_adapter = self.box_lora_loaded.then_some("box");
+        let box_adapter = match (self.vision_lora_loaded, self.box_lora_loaded) {
+            (true, true) => Some("vision_box"),
+            (false, true) => Some("box"),
+            (true, false) => Some("vision"),
+            (false, false) => None,
+        };
         let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
             &[txt_ids.as_slice()],
             Some(&[Some(prefix)]),
@@ -1655,6 +2080,28 @@ impl HerbEngine {
         let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
         let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
 
+        if let Some(ref box_head_v3) = self.box_head_v3 {
+            let p3 = box_head_v3.forward_single_with_peak_window(
+                &ctx_vis,
+                hg,
+                wg,
+                vis_out,
+                hp,
+                wp,
+                None,
+                false,
+            )?;
+            return Ok(BoxPrediction {
+                top: p3.top,
+                left: p3.left,
+                bottom: p3.bottom,
+                right: p3.right,
+                confidence: p3.confidence,
+                input_tokens: seq_len,
+            });
+        }
+
+        let box_head = self.box_head.as_ref().expect("checked above");
         box_head.forward_single(
             vis_out,
             hp,
@@ -1900,4 +2347,48 @@ impl HerbEngine {
         );
         Ok((ans, seq_len))
     }
+}
+
+/// Find exact token spans for `<key>` placeholders inside `input_ids` (matching Python
+/// `find_placeholder_token_spans`: checks both `"<{key}>"` and `" <{key}>"` tokenizations,
+/// sorted and deduplicated non-overlapping).
+pub fn find_placeholder_token_spans(
+    tokenizer: &TokenizerAdapter,
+    input_ids: &[u32],
+    asset_keys: &[String],
+) -> Result<Vec<PlaceholderSpan>> {
+    let mut spans: Vec<PlaceholderSpan> = Vec::new();
+    let n = input_ids.len();
+    for key in asset_keys {
+        let tag = format!("<{key}>");
+        let pat_plain = tokenizer.encode_text(&tag)?;
+        let pat_spaced = tokenizer.encode_text(&format!(" {tag}"))?;
+        let mut found = false;
+        for pat in [&pat_plain, &pat_spaced] {
+            let plen = pat.len();
+            if plen == 0 || plen > n {
+                continue;
+            }
+            for idx in 0..=(n - plen) {
+                if &input_ids[idx..idx + plen] == pat.as_slice() {
+                    spans.push(PlaceholderSpan::new(key.clone(), idx, idx + plen)?);
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    }
+    spans.sort_by_key(|s| (s.start, s.end));
+    let mut clean: Vec<PlaceholderSpan> = Vec::with_capacity(spans.len());
+    let mut last_end = 0usize;
+    for sp in spans {
+        if sp.start >= last_end {
+            last_end = sp.end;
+            clean.push(sp);
+        }
+    }
+    Ok(clean)
 }

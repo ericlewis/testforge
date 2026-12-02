@@ -570,3 +570,162 @@ test("POST /api/run with X-Herb-Model: herb-omni-340m routes to primary playgrou
     globalThis.fetch = origFetch;
   }
 });
+
+test("HERB_OMNI_V3_ENDPOINT_URL: optional herb-omni-v3 routing, /v1/models gating, /health, multimodal, and normalization", async () => {
+  const ENV_OMNI_V3 = {
+    ...ENV,
+    HERB_OMNI_V3_ENDPOINT_URL: "https://omniv3.example/",
+  };
+
+  // 1. Unbound: herb-omni-v3 aliases fall back cleanly without disturbing prod
+  for (const alias of ["herb-omni-v3", "herb-omni-v3-latest", "ericlewis/herb-omni-v3"]) {
+    assert.deepEqual(resolveUpstream(alias, ENV), {
+      base: "https://primary.example",
+      target: "herb-150m",
+    });
+    assert.deepEqual(resolveUpstream(alias, ENV, { multimodal: true }), {
+      base: "https://omni.example",
+      target: "herb-omni",
+    });
+  }
+
+  // 2. Bound: all 3 aliases route to HERB_OMNI_V3_ENDPOINT_URL for both text and multimodal
+  for (const alias of ["herb-omni-v3", "herb-omni-v3-latest", "ericlewis/herb-omni-v3"]) {
+    assert.deepEqual(resolveUpstream(alias, ENV_OMNI_V3), {
+      base: "https://omniv3.example",
+      target: "herb-omni-v3",
+    });
+    assert.deepEqual(resolveUpstream(alias, ENV_OMNI_V3, { multimodal: true }), {
+      base: "https://omniv3.example",
+      target: "herb-omni-v3",
+    });
+  }
+
+  // 3. Live v2.1.1 herb-omni and generic multimodal auto-routing stay untouched on OMNI_UPSTREAM_URL
+  assert.deepEqual(resolveUpstream("herb-omni", ENV_OMNI_V3), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+  assert.deepEqual(resolveUpstream("herb-latest", ENV_OMNI_V3, { multimodal: true }), {
+    base: "https://omni.example",
+    target: "herb-omni",
+  });
+
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    let bodyText = null;
+    let formReq = null;
+    if (init && (init.body instanceof Uint8Array || init.body instanceof ArrayBuffer)) {
+      bodyText = new TextDecoder().decode(init.body);
+    } else if (init && init.body instanceof FormData) {
+      const rp = init.body.get("request");
+      formReq = typeof rp === "string" ? JSON.parse(rp) : null;
+    }
+    seen.push({ url, bodyText, formReq, headers: new Headers(init?.headers) });
+    if (String(url).endsWith("/v1/models")) {
+      return new Response(
+        JSON.stringify({
+          models: [{ name: "herb-150m", description: "base", release_date: "2026-12-01" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (String(url).includes("/health")) {
+      return new Response(JSON.stringify({ status: "ok", model: "herb-omni-v3" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({ model: "herb-omni-v3", answers: { q: { type: "noul", noul: 0.95 } }, usage: { input_tokens: 18 } }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  try {
+    // 4. GET /v1/models advertises herb-omni-v3 aliases ONLY when HERB_OMNI_V3_ENDPOINT_URL is bound
+    installMockCaches();
+    const rUnbound = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), ENV, CTX);
+    const namesUnbound = (await rUnbound.json()).models.map((m) => m.name);
+    assert.ok(!namesUnbound.includes("herb-omni-v3"));
+    assert.ok(!namesUnbound.includes("herb-omni-v3-latest"));
+    assert.ok(!namesUnbound.includes("ericlewis/herb-omni-v3"));
+
+    installMockCaches();
+    const rBound = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), ENV_OMNI_V3, CTX);
+    const namesBound = (await rBound.json()).models.map((m) => m.name);
+    assert.ok(namesBound.includes("herb-omni-v3"));
+    assert.ok(namesBound.includes("herb-omni-v3-latest"));
+    assert.ok(namesBound.includes("ericlewis/herb-omni-v3"));
+    assert.ok(namesBound.includes("herb-omni"));
+
+    // 5. GET /health?model=herb-omni-v3 and X-Herb-Model: ericlewis/herb-omni-v3
+    const rH1 = await worker.fetch(new Request("https://herb.ericlewis.ai/health?model=herb-omni-v3"), ENV_OMNI_V3, CTX);
+    assert.equal(rH1.headers.get("X-Herb-Upstream"), "herb-omni-v3");
+    assert.equal(rH1.headers.get("X-Herb-Cache"), "BYPASS");
+    const rH2 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/health", { headers: { "X-Herb-Model": "ericlewis/herb-omni-v3" } }),
+      ENV_OMNI_V3,
+      CTX,
+    );
+    assert.equal(rH2.headers.get("X-Herb-Upstream"), "herb-omni-v3");
+    assert.equal(seen[2].url, "https://omniv3.example/health?model=herb-omni-v3");
+    assert.equal(seen[3].url, "https://omniv3.example/health");
+
+    // 6. POST /v1/systemone (JSON multimodal + alias normalization + cache MISS -> HIT)
+    installMockCaches();
+    const payload = {
+      model: "herb-omni-v3-latest",
+      state: "<scene>",
+      assets: { scene: { type: "image", format: "png", data_base64: "AAAA" } },
+      questions: { locate: { type: "box", instructions: "Locate object" } },
+    };
+    const rSys = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      ENV_OMNI_V3,
+      CTX,
+    );
+    assert.equal(rSys.headers.get("X-Herb-Upstream"), "herb-omni-v3");
+    assert.equal(rSys.headers.get("X-Herb-Cache"), "MISS");
+    assert.equal(seen[4].url, "https://omniv3.example/v1/systemone");
+    assert.equal(JSON.parse(seen[4].bodyText).model, "herb-omni-v3");
+
+    const rSysHit = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      ENV_OMNI_V3,
+      CTX,
+    );
+    assert.equal(rSysHit.headers.get("X-Herb-Upstream"), "herb-omni-v3");
+    assert.equal(rSysHit.headers.get("X-Herb-Cache"), "HIT");
+
+    // 7. Multipart upload for ericlewis/herb-omni-v3 rewrites model -> herb-omni-v3
+    const fd = new FormData();
+    fd.append(
+      "request",
+      JSON.stringify({ model: "ericlewis/herb-omni-v3", state: "mp", questions: { q: { type: "noul" } } }),
+    );
+    fd.append("img", new Blob(["fake-png"], { type: "image/png" }), "sample.png");
+    const rMp = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        body: fd,
+      }),
+      ENV_OMNI_V3,
+      CTX,
+    );
+    assert.equal(rMp.headers.get("X-Herb-Upstream"), "herb-omni-v3");
+    assert.equal(rMp.headers.get("X-Herb-Cache"), "PASS");
+    assert.equal(seen[5].url, "https://omniv3.example/v1/systemone");
+    assert.equal(seen[5].formReq.model, "herb-omni-v3");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

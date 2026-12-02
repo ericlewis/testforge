@@ -70,6 +70,7 @@ struct BoxMediaBatchJob {
     state: Value,
     questions: Vec<Value>,
     medias: Vec<Arc<MediaContext>>,
+    media_keys: Option<Vec<Vec<String>>>,
     parse_json_state: bool,
     reply: oneshot::Sender<Result<(Vec<BoxPrediction>, f64)>>,
 }
@@ -198,6 +199,7 @@ impl DynamicBatcher {
         state: Value,
         questions: Vec<Value>,
         medias: Vec<Arc<MediaContext>>,
+        media_keys: Option<Vec<Vec<String>>>,
         parse_json_state: bool,
     ) -> Result<(Vec<BoxPrediction>, f64)> {
         if questions.is_empty() {
@@ -209,6 +211,7 @@ impl DynamicBatcher {
                 state,
                 questions,
                 medias,
+                media_keys,
                 parse_json_state,
                 reply: reply_tx,
             }))
@@ -509,10 +512,11 @@ fn worker_loop(
             }
             WorkerMsg::BoxBatchWithMedia(job) => {
                 let t_gpu = Instant::now();
-                let res = engine.predict_box_batch_with_media(
+                let res = engine.predict_box_batch_with_media_keys(
                     &job.state,
                     &job.questions,
                     &job.medias,
+                    job.media_keys.as_deref(),
                     job.parse_json_state,
                 );
                 let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;

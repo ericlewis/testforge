@@ -1106,6 +1106,18 @@ impl UltrabertBackbone {
         self.forward_last_hidden_with_adapter(token_ids_batch, prefixes, pad_id, None)
     }
 
+    /// Runs the full-bidirectional backbone on pre-built `inputs_embeds` (`[L_i, H]` per item)
+    /// with an optional gated task LoRA adapter (`adapter_name`).
+    pub fn forward_last_hidden_embeds_with_adapter(
+        &self,
+        embeds_batch: &[&Tensor],
+        adapter_name: Option<&str>,
+    ) -> Result<Vec<Tensor>> {
+        let empty_ids: Vec<&[u32]> = vec![&[]; embeds_batch.len()];
+        let pref_opts: Vec<Option<&Tensor>> = embeds_batch.iter().copied().map(Some).collect();
+        self.forward_last_hidden_with_adapter(&empty_ids, Some(&pref_opts), 0, adapter_name)
+    }
+
     /// Runs the full-bidirectional backbone with an optional gated task LoRA adapter (`adapter_name`).
     pub fn forward_last_hidden_with_adapter(
         &self,

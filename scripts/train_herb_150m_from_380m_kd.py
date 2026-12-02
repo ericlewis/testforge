@@ -412,6 +412,7 @@ def export_student_zero_overhead(
         "config.json",
         "joint_head_config.json",
         "decision_config.json",
+        "SHA256SUMS",
     }
     if fallback_template_dir is not None and Path(fallback_template_dir).is_dir():
         for item in Path(fallback_template_dir).iterdir():

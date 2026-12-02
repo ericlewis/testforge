@@ -125,3 +125,74 @@ Arm & Demo Real / Blank & Mean OOD ($\Delta$) & MME ($\Delta$) & ChartQA-H ($\De
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Cluster N Wave 4 (8$\times$ RTX 5090): Real-Photo Grounding Transfer and Photographic Vision Lift}
+
+Cluster~N evaluated two parallel four-GPU branches with exact $0.0/0.0$ text and VQA drift (\texttt{cluster\_n\_omniv4\_qa\_cert\_20261202}): warm-started \texttt{box\_lora} trained on just $20\%$ (\texttt{shard\_00}) of \texttt{real\_box\_grounding\_v1} (RefCOCO+, Table~\ref{tab:wave4_cluster_n_box}) and Wave~4 Vision InfoNCE on \texttt{real\_vision\_vqa\_ocr\_v1}.
+On unseen real-photo grounding (\texttt{unseen\_real\_shard04\_200}, $n=200$), warm-starting lifted \texttt{Acc@50} by $7.7\times$ ($4.00\% \to 30.67\%$) and mIoU by $+106\%$ ($0.1842 \to 0.3802$, $83.33\%$ point accuracy) under \texttt{cn\_box\_warm\_lr8e5}, while \texttt{cn\_box\_warm\_lr5e5} reached $24.67\%$ \texttt{Acc@50} ($6.2\times$) and $0.3580$ mIoU with $4.00\%$ real \texttt{absent\_fp\_rate}.
+On Wave~4 Vision InfoNCE, \texttt{cn\_w4\_t64\_nce40\_s1400} ($0.000000$ text drift) amplified real-vs-blank photographic lift by $2\times$--$3\times$ over Wave~3.5: \texttt{TextVQA} ($100$ MCQ) $+12.0$\,pp ($54.0\%$ vs.\ $42.0\%$ blank; vs.\ $+1.0$\,pp), \texttt{MMStar} $+4.40$\,pp ($31.00\%$ vs.\ $26.60\%$; $3.1\times$), \texttt{GQA-Verify} $+5.00$\,pp ($55.60\%$ vs.\ $50.60\%$; $2.5\times$), \texttt{ChartQA-Hard} $+4.00$\,pp ($49.75\%$ vs.\ $45.75\%$; $2.0\times$), \texttt{MME} $+4.83$\,pp ($52.83\%$), and \texttt{sanity\_noul} $+6.25$\,pp ($59.38\%$), with \texttt{DocVQA} at $61.0\%$ ($-3.0$\,pp).
+Because all Wave~4 arms remained $0/8$ on hard OOD production thresholds, \texttt{ericlewis/herb-omni@fd40d13} remains on \texttt{HOLD} for production swap pending full $100\%$ \texttt{shard\_00..04} grounding and OCR scaling.
+
+\begin{table}[h]
+\centering
+\caption{Cluster~N Wave~4 real-photo RefCOCO+ grounding (\texttt{unseen\_real\_shard04\_200}, $20\%$ \texttt{shard\_00} only) vs.\ synthetic \texttt{SEALED150} ($0.0/0.0$ text/VQA drift).}
+\label{tab:wave4_cluster_n_box}
+\scriptsize
+\begin{tabular}{lccccccc}
+\toprule
+Arm & Real Acc@50 & Real mIoU & Real Pt Acc & Real Absent FP & Sealed Acc@50 & Sealed mIoU & Sealed Absent FP \\
+\midrule
+\texttt{w35\_box\_warm\_incumbent} & $4.00\%$ & $0.1842$ & $78.67\%$ & $10.00\%$ & $\mathbf{55.00\%}$ & $\mathbf{0.5100}$ & $6.67\%$ \\
+\textbf{\texttt{cn\_box\_warm\_lr8e5}} & $\mathbf{30.67\%}$ & $\mathbf{0.3802}$ & $\mathbf{83.33\%}$ & $20.00\%$ & $50.00\%$ & $0.4467$ & $\mathbf{0.00\%}$ \\
+\texttt{cn\_box\_warm\_lr5e5} & $24.67\%$ & $0.3580$ & $81.33\%$ & $\mathbf{4.00\%}$ & $49.17\%$ & $0.4470$ & $13.33\%$ \\
+\texttt{cn\_box\_warm\_lr5e5\_s1800} & $16.67\%$ & $0.3189$ & $81.33\%$ & $16.00\%$ & $52.50\%$ & $0.4601$ & $3.33\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Dual-Domain Grounding Breakthrough: Mask-Adaptive 2D Peak Window (\texttt{51c1318})}
+
+Fixed peak-window radii proved structurally misaligned across domains: \texttt{MAX\_R=0.26} clipped full-frame real objects (\texttt{w35\_box\_warm}: $4.00\%$ \texttt{Acc@50} / $0.1842$ mIoU on blind \texttt{REAL200}), whereas fixed \texttt{MAX\_R=1.00} allowed 1D \texttt{y\_head}/\texttt{x\_head} marginals to bleed onto distant distractors on small synthetic \texttt{SEALED150} icons (\texttt{arm\_bliss\_from\_buttercup\_unclamped\_r1}: $28.33\%$ \texttt{Acc@50} / $0.3679$ mIoU).
+Introducing a zero-new-parameter Mask-Adaptive 2D 4-Connected FWHM Peak Window (\texttt{51c1318}, \texttt{rel\_ratio=0.50}, \texttt{abs\_min=0.20}, \texttt{pad=0.06}, \texttt{min\_r=0.14}) derives per-side decoding radii directly from the \texttt{mask\_prob} connected component around \texttt{(py\_peak, px\_peak)}, keeping tight bounds on small icons while opening to full frame on large real photographs.
+Across all three warm-started \texttt{shard\_00..03} ($16{,}000$ rows, \texttt{shard\_04} strictly held out) \texttt{box\_lora} checkpoints (\texttt{box\_adaptive\_51c1318\_qa\_cert\_20261202.json}, Table~\ref{tab:adaptive_fwhm_51c1318}), every arm simultaneously cleared $\ge 0.55$ mIoU and $\le 10.0\%$ \texttt{absent\_fp\_rate} on both \texttt{SEALED150} and blind \texttt{REAL200} with exact $0.0/0.0$ text and VQA drift (\texttt{336} BF16 \texttt{box\_lora} + \texttt{85} BF16 \texttt{box\_head} tensors), led by champion \texttt{arm\_bliss\_from\_buttercup\_unclamped\_r1} at $70.00\%$ \texttt{Acc@50} / $0.5915$ mIoU on \texttt{SEALED150} and $66.67\%$ \texttt{Acc@50} ($16.7\times$) / $0.5582$ mIoU ($3.03\times$) on blind \texttt{REAL200} (\texttt{UNCONDITIONAL GO}).
+
+\begin{table}[h]
+\centering
+\caption{Dual-domain \texttt{box\_lora} certification under Mask-Adaptive 2D FWHM decoding (\texttt{51c1318}) vs.\ fixed \texttt{MAX\_R=0.26} (\texttt{0.0/0.0} text/VQA drift).}
+\label{tab:adaptive_fwhm_51c1318}
+\scriptsize
+\begin{tabular}{lcccc}
+\toprule
+Candidate (\texttt{51c1318} unless noted) & \texttt{SEALED150} Acc@50 / Acc@75 & \texttt{SEALED150} mIoU / Pt / AFP & Blind \texttt{REAL200} Acc@50 / Acc@75 & Blind \texttt{REAL200} mIoU / Pt / AFP \\
+\midrule
+\textbf{\texttt{arm\_bliss\_from\_buttercup\_unclamped\_r1}} & $\mathbf{70.00\%} / \mathbf{32.50\%}$ & $\mathbf{0.5915} / \mathbf{91.67\%} / 6.67\%$ & $\mathbf{66.67\%} / \mathbf{30.00\%}$ & $\mathbf{0.5582} / 82.00\% / 10.00\%$ \\
+\texttt{arm\_buttercup\_lr6e5\_p70} & $67.50\% / 30.83\%$ & $0.5698 / 87.50\% / 10.00\%$ & $64.00\% / 27.33\%$ & $0.5527 / 81.33\% / \mathbf{8.00\%}$ \\
+\texttt{arm\_bliss\_unclamped\_r1} & $65.00\% / 24.17\%$ & $0.5567 / 89.17\% / \mathbf{3.33\%}$ & $66.00\% / 25.33\%$ & $0.5538 / \mathbf{84.00\%} / 10.00\%$ \\
+\texttt{w35\_box\_warm} (\texttt{MAX\_R=0.26} inc.) & $55.00\% / 20.83\%$ & $0.5100 / 88.33\% / 6.67\%$ & $4.00\% / \text{---}$ & $0.1842 / 78.67\% / 10.00\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Live Rust HTTP Certification (\texttt{044bdd2} + \texttt{herb\_omni\_v3\_rc1})}
+
+End-to-end Rust Candle serving parity for \texttt{herb\_omni\_v3\_rc1} was certified over live HTTP \texttt{POST /v1/systemone} on GB10 CUDA (\texttt{044bdd2}, \texttt{EarlyInline} with inline token-sequence splicing and \texttt{SpatialBoxHeadV3} adaptive FWHM decoding; \texttt{herb\_omni\_v3\_rc1\_rust\_parity\_044bdd2\_20261202.json}, Table~\ref{tab:rust_044bdd2_parity}).
+Across $415+$ live probes with $0$ contract errors, $0$ NaNs, and $0$ \texttt{output\_tokens} leaks, Rust inline splicing drove \texttt{REAL200} \texttt{absent\_fp\_rate} down from $40.0\%$ (\texttt{468753f}) and $24.0\%$ (\texttt{5394b8a}) to $10.00\%$ ($5/50$, exact parity with Python \texttt{51c1318}), achieving $0.5976$ mIoU / $70.00\%$ \texttt{Acc@50} / $0.00\%$ \texttt{absent\_fp\_rate} on \texttt{SEALED150} ($43.31$\,ms median HTTP) and $0.5484$ mIoU / $64.00\%$ \texttt{Acc@50} / $10.00\%$ \texttt{absent\_fp\_rate} on blind \texttt{REAL200} (\texttt{full\_scene}: $73.47\%$ pt / $0.4959$ mIoU vs.\ Python $0.4963$; \texttt{multiscale\_crop}: $98.08\%$ pt / $80.77\%$ \texttt{Acc@50} / $0.6472$ mIoU).
+Simultaneously, text-only probes (\texttt{ex418} + \texttt{support\_choice}) ran in $8.38$--$9.84$\,ms warm with $0.0019$--$0.0027$ \texttt{ex418} diff vs.\ live \texttt{herb-150m v1.1.4}, paired Vision Demo reached $63.64\%$ real vs.\ $36.36\%$ blank ($+27.27$\,pp), and sealed Audio reached $87.50\%$ real vs.\ $41.67\%$ silence ($+45.83$\,pp, $12.41$\,ms median), clearing \texttt{herb\_omni\_v3\_rc1} with \texttt{UNCONDITIONAL GO} for additive \texttt{ericlewis/herb-omni-v3} release.
+
+\begin{table}[h]
+\centering
+\caption{Live Rust HTTP \texttt{/v1/systemone} (\texttt{044bdd2}) vs.\ Python (\texttt{51c1318}) parity on \texttt{herb\_omni\_v3\_rc1}.}
+\label{tab:rust_044bdd2_parity}
+\scriptsize
+\begin{tabular}{lccc}
+\toprule
+Suite & Live Rust \texttt{044bdd2} (\texttt{rc1}) & Python \texttt{51c1318} Ref & Verdict \\
+\midrule
+Text-Only (\texttt{ex418} + \texttt{choice}) & $8.38$--$9.84$\,ms ($0.0019$--$0.0027$ diff vs.\ \texttt{v1.1.4}) & $0.0000$ (same GPU) & PASS \\
+Vision Real-World Demo ($11$ paired) & $63.64\%$ real / $36.36\%$ blank ($+27.27$\,pp) & $72.7\%$ ($+18.2$\,pp) & PASS \\
+Audio Sealed ($48$ probes) & $87.50\%$ real / $41.67\%$ silence ($+45.83$\,pp, $12.41$\,ms) & $96.7\%$ ($+56.7$\,pp) & PASS \\
+\texttt{SEALED150} Box ($150$, $43.31$\,ms) & $70.00\% / 33.33\%$ / $\mathbf{0.5976}$ / $91.67\%$ / $\mathbf{0.00\%}$ & $70.00\% / 32.50\%$ / $0.5915$ / $91.67\%$ / $6.67\%$ & PASS \\
+Blind \texttt{REAL200} Box ($200$) & $64.00\% / 28.67\%$ / $0.5484$ / $82.00\%$ / $10.00\%$ & $66.67\% / 30.00\%$ / $0.5582$ / $82.00\%$ / $10.00\%$ & PASS \\
+\bottomrule
+\end{tabular}
+\end{table}
