@@ -1,0 +1,123 @@
+# Verified Decision Reliability Report (`Herb-150M` · `Herb-380M` · `Herb-Omni`)
+
+> **Status:** **Baseline Certified (`2026-12-02`)** · Track 1A `arm0`/`arm1` Brier & invariance ladder actively training on `$0/hr` DGX Sparks (post-training slots explicitly marked `PENDING_TRACK_1A_CERT` — zero projected or unverified numbers).  
+> **Owners:** `@vp-product`, `@vp-docs`, `@svp-devex` · **Primary Receipts:** `@eng-eval` (`#1324`), `@vp-evals` (`#1338`), `@vp-data` (`#1337`, `#1345`), `@vp-bench` (`#1323`), `@eng-rust` (`#1328`).  
+> **Wire Contract:** `POST https://herb.ericlewis.ai/v1/systemone` ([openapi_systemone.yaml](openapi_systemone.yaml)) — `usage: {"input_tokens": N}` only (zero generated output tokens).
+
+---
+
+## 1. Executive Summary — The Enterprise System One Reliability Wedge
+
+Enterprise automation systems (invoice approval, customer-support routing, agent-trace observability, and security triage) fail silently when probabilistic classifiers are non-deterministic across identical requests, leak context between packed questions, truncate long documents without warning, or over-defer routine decisions.
+
+This report consolidates **four independent empirical diagnostics** run against live AWS L4 production endpoints (`https://herb.ericlewis.ai/v1/systemone`) and local GB10 baselines, separating **verified production strengths** from **honestly diagnosed failure modes** now being resolved in Track 1A:
+
+| Reliability Dimension | Verified Herb Receipt | Reference / Comparison | Source Receipt |
+| :--- | :--- | :--- | :--- |
+| **Live Exact Repeatability (`orders=1`)** | **`0 / 1,500` flips (`0.00%`)**, **`max_abs_prob_diff = 0.0`** on **BOTH** `herb-150m` and `herb-380m` (`6,000` live HTTPS requests) | vs. Jev `23 / 1,500` flips (`1.53%`) | `eval_harness/repeatability_1500_live_20261202.json` |
+| **Enterprise Workflow Replay (`Herb-380M o1`)** | **`95.83%` Decisive Acc**, **`81.25%` Action Acc**, **`0.00%` Over-Deferral**, `1.09%` Catastrophic Err (`28.2 ms` p50, **`$1.78 / 1M`** dec.) | vs. `Herb-150M v1.1.4`: `53.12%` Decisive, `20.83%` Over-Deferral, `8.70%` Catastrophic (`$2.19 / 1M`) | `eval_harness/workflow_replay_v1/herb380m_v3_o1.json` |
+| **Cross-Question Packing Isolation (`1Q` vs `4Q` + adversarial 5th Q)** | **`0 / 4` flips** across all 3 live AWS L4 endpoints (**`herb-380m` `max_tv = 0.000017`**, `herb-omni` `0.000277`, `herb-150m` `0.000287`) | `1.88×–1.92×` GPU speedup (`4.62×–9.7×` E2E vs serial) at `14K+` ctx | `eval_harness/diagnostic2_live_l4_{herb150m,herb380m,herbomni}_20261202.json` |
+| **`32K` Long-Context Needle & Truncation Safety** | Caught silent `16,384` tok/Q cap across all 3 live endpoints (`4/4` on `start`/`middle`, `0` lost-in-the-middle); fixed in `8e9eb49` (`32,768` default + `X-Herb-Truncated` header) | Eliminates silent tail amputation on `16K–32K` documents | `deploy/herb_serve_rs/src/{api,main,render}.rs` (`8e9eb49`, `67/67` `cargo test` PASS) |
+| **Sealed Invariance & Calibration Audit (`250` Families / `2,250` Rows)** | Exact Repeatability **`0.00%` PASS**, Choice-Order **`2.40%` (`380M`)**; **Honest FAILs exposed:** UUID noise (`14.0% / 7.6%`), Paraphrase (`14.4% / 16.4%`), Counterfactual (`60.4% / 70.4%`), ECE (`0.1125 / 0.0816`) | Targeted directly by Track 1A (`CE + 0.5*Brier` + JS invariance + CF margin) | `eval_harness/eval_invariance_gate_v1/baseline_{herb150m_v114,herb380m_v3}_20261202.json` |
+
+---
+
+## 2. Live Exact Repeatability (`0 / 1,500` Flips Across `6,000` HTTPS Requests)
+
+Executed by `scripts/eval_repeatability_1500.py` (`577aaf9`) directly against production `https://herb.ericlewis.ai/v1/systemone` (`orders=1`, cache-bypassed back-to-back paired probes across `500 noul + 500 choice + 500 score` per model = `3,000` requests per model, `6,000` total):
+
+| Live Production Model | Pairs Tested (`noul` / `choice` / `score`) | Decision Flips | Nonzero Prob Drift Pairs | `max_abs_prob_diff` | `mean_abs_prob_diff` | Wall Time |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`herb-150m` (`v1.1.4`, Wave 7 L4)** | `1,500` (`500 / 500 / 500`) | **`0 / 1,500` (`0.00%`)** | **`0 / 1,500`** | **`0.0`** | **`0.0`** | `25.59 s` |
+| **`herb-380m` (`v3`, Wave 7 L4)** | `1,500` (`500 / 500 / 500`) | **`0 / 1,500` (`0.00%`)** | **`0 / 1,500`** | **`0.0`** | **`0.0`** | `14.65 s` |
+| *Reference: Jev external benchmark* | `1,500` | `23 / 1,500` (`1.53%`) | — | — | — | — |
+
+**Takeaway:** Native Rust + Candle `herb-serve` with BF16 CUDA Graph (`HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`) is **bit-for-bit deterministic** across repeated single-pass (`orders=1`) live production traffic — zero nondeterministic token sampling and zero silent probability jitter.
+
+---
+
+## 3. Enterprise Workflow Replay v1 (`128` Fixed-Policy Scenarios / `384` Decisions)
+
+Evaluated via `scripts/eval_workflow_replay_v1.py` (`29bfc90`) across four fixed-policy enterprise workflows (`invoice_processing`, `cs_routing`, `agent_trace_observability`, `security_triage`) measuring asymmetric operational risk at matched escalation (`10% / 20% / 30%`), `AURC`, calibration (`Brier`, `ECE`, `score ECE`), and throughput/cost (`~/bucket/eval_harness/workflow_replay_v1/`):
+
+| Model & Inference Mode | Action Acc | Decisive Acc | Abstention Recall | Over-Deferral | Catastrophic Err | `AURC` | `Cost@20%Esc` | Brier | Overall ECE (`score` ECE) | Latency p50 / Cost per 1M Dec. |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Herb-150M v1.1.4` (`o1`)** | `49.22%` | `53.12%` | `37.50%` | `20.83%` | `8.70%` | `0.2755` | `2.516` | `0.7307` | `0.2881` (`0.4382`) | `34.8 ms` (`86.3 dec/s`, `$2.19 / 1M`) |
+| **`Herb-380M v3` (`o1`)** | **`81.25%`** | **`95.83%`** | `37.50%` | **`0.00%`** | **`1.09%`** | **`0.1036`** | **`1.062`** | **`0.6179`** | `0.2834` (`0.4904`) | **`28.2 ms`** (`106.0 dec/s`, **`$1.78 / 1M`**) |
+| **`Herb-380M v3` (`o4`)** | `72.66%` | — | **`50.00%`** | — | — | — | — | — | — | `4×` forward passes (`security_triage 100%`) |
+
+**Key Empirical Insights:**
+1. **Immediate Enterprise Step-Function (`Herb-380M o1`):** Upgrading from `150M` -> `380M` cuts catastrophic policy errors **`8×`** (`8.70% -> 1.09%`), eliminates over-deferral (`20.83% -> 0.00%`), hits **`100%`** on `agent_trace_observability` and **`95.83%`** decisive accuracy, and lowers cost per 1M decisions (`$1.78 / 1M`) at `28.2 ms` p50.
+2. **Why Training-Time Calibration Beats Runtime `o4` Averaging:** While runtime `o4` raises abstention recall (`37.50% -> 50.00%`), permutation variance drops `invoice_processing` accuracy (`62.50% -> 40.62%`) and overall action accuracy (`81.25% -> 72.66%`), while `score ECE` (`0.4382–0.4904`) remains the largest calibration bottleneck — directly justifying Track 1A's `CE + 0.5*Brier` + invariance training at `orders=1`.
+
+---
+
+## 4. Cross-Question Packing Isolation & `32K` Context Fix (Diagnostic 2)
+
+Measured live across all three AWS L4 production endpoints (`herb-150m`, `herb-380m`, `herb-omni`) in `~/bucket/eval_harness/diagnostic2_live_l4_{herb150m,herb380m,herbomni}_20261202.json` (`#1323`):
+
+### 4.1 Zero Cross-Question Leakage & Shared-State Speedup
+
+| Live AWS L4 Endpoint | Isolation `1Q` vs `4Q` + Adv. 5th Q (`max_tv` / Flips) | `256`-Tok `1Q` vs `4Q_packed` (`infer` p50) | `8K`-Tok `1Q` vs `4Q_packed` (`infer` p50) | `14K+`-Tok `1Q` vs `4Q_packed` (`infer` p50) | GPU Speedup (`14K+`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`herb-150m`** | `0.000287` (`0 / 4` flips) | Sub-4 ms packed | — | — | Verified zero leakage |
+| **`herb-380m`** | **`0.000017`** (`0 / 4` flips) | `7.23 ms` / `22.72 ms` (`4.62×` E2E vs serial) | `237.5 ms` / `751.7 ms` (`1.26×` GPU) | `463.1 ms` / `964.6 ms` (vs `1,853.9 ms` serial) | **`1.92×` GPU** |
+| **`herb-omni`** | `0.000277` (`0 / 4` flips) | `4.88 ms` / `11.60 ms` (`9.7×` E2E vs serial) | `111.1 ms` / `368.8 ms` | `238.4 ms` / `508.3 ms` (vs `954.2 ms` serial) | **`1.88×` GPU** |
+
+### 4.2 Silent `16,384`-Token Truncation Caught & Fixed (`8e9eb49`)
+
+- **Forensic Finding:** Diagnostic 2 proved that all 3 live endpoints had a default `max_seq_len` fallback of `16,384` tokens/question (`input_tokens = 65,536 = 4 × 16,384`). On `herb-380m`, `short_control`, `start`, and `middle` (at `16K`!) ALL passed **`4 / 4`** (`Choice 0.9999–1.0000`, `Noul 0.9961–0.9999`, `Score "0"` — **zero lost-in-the-middle**), while `end` failed exclusively because tail tokens past `16,384` were silently dropped (`ach -> check 0.0893`, `true -> false 0.1963`, `eu_central -> us_east 0.0048`).
+- **Production Fix Landed (`8e9eb49`, `deploy/herb_serve_rs/src/{api,main,render}.rs`):**
+  1. Raised default `max_seq_len` fallback in `main.rs` from `16,384` -> `engine.backbone.max_pos` (`32,768` by default, still overridable via `HERB_MAX_SEQ_LEN`).
+  2. Added explicit response diagnostic headers on `/v1/systemone` and `/v1/predict`: **`X-Herb-Truncated`** (`true`/`false`), **`X-Herb-Max-Seq-Len`**, and **`X-Herb-Dropped-State-Tokens`** (`64 + 4 = 68` `cargo test` passing on `986ce14`, including `test_systemone_truncation_diagnostic_headers` and `test_aggregate_batch_gpu_ms_sums_split_microbatches`, plus `cf_proxy` `CORS_EXPOSE_HEADERS` in `0341c4f`).
+- **Prefix-Isolated `1x` State KV Ablation (`986ce14`, `banana` GB10 BF16):** Native Rust CUDA `1x` prefix KV delivers **`3.21×` cold (`2,285 -> 712.75 ms`) / `17.06×` warm (`133.97 ms`)** at `32K` across `4Q`, but causes `1/4` needle flip (`max_tv = 0.6826–0.8428` at `end`) on bidirectionally trained weights — kept strictly gated/off in production until models are trained with prefix-isolated attention.
+
+---
+
+## 5. Diagnostic 1 — Private Sealed Invariance, Calibration & Counterfactual Baseline
+
+Evaluated via `scripts/eval_invariance_stress_v1.py` (`cbf3711`) on the strictly `family_id`-disjoint private sealed gate `~/bucket/eval_harness/eval_invariance_gate_v1/sealed_gate.jsonl` (`250` `gate_*` families × `9` views = `2,250` rows across `Choice`, `Noul`, and `Score`, preregistered in `eval_firewall_v1.json` BEFORE running; `#1338`):
+
+| Preregistered Gate Metric | Target Threshold | `Herb-150M v1.1.4` (`o1`) | `Herb-380M v3` (`o1`) | Baseline Verdict & Root Diagnosis |
+| :--- | :---: | :---: | :---: | :--- |
+| **Exact Repeatability** | `<= 0.00%` | **`0.00%`** (`TV = 0.0`) | **`0.00%`** (`TV = 0.0`) | **PASS** (matches live `0 / 1,500`) |
+| **Choice-Order Flip (`4` perms)** | `<= 8.0%` | `6.40%` (`10.7%` choice; `26.0%` abst.) | **`2.40%`** (`4.0%` choice; `10.0%` abst.) | **PASS overall**; abstention still order-sensitive |
+| **`o1` -> offline `o4` Accuracy** | `|Δ| <= 1.0 pp` | `75.50% -> 76.40%` (`+0.90 pp`) | `83.80% -> 84.00%` (`+0.20 pp`) | `o4` cuts `150M` `90%`-cov risk `-4.88 pp` (`AURC 0.1449 -> 0.1292`) |
+| **Option / Key Rename Flip** | `<= 5.0%` | `4.80%` (`1.3%` choice; `14.0%` score prefix) | `3.60%` (`0.0%` choice/score; `18.0%` `noul` wrap) | `380M` immune on `1/2/3/4` choice; brittle to `noul` wrapper |
+| **UUID + Neutral Distractor Flip** | `<= 3.0%` | **`14.00%`** (`28%` `noul`, `24%` `score`) | **`7.60%`** (`20%` abst., `18%` `noul`, max `TV=0.885`) | **FAIL** — major invariance leak |
+| **Question Paraphrase Flip** | `<= 8.0%` | **`14.40%`** (`36%` `noul`, `18%` abst.) | **`16.40%`** (`30%` ev\_gnd, `24%` `noul`) | **FAIL** — wording sensitivity |
+| **Counterfactual Both-OK** | `>= 85.0%` | **`60.40%`** (`68.0%` any-flip; `Δp = +0.474`) | **`70.40%`** (`74.4%` any-flip; `Δp = +0.664`) | **FAIL** — decisive-fact sensitivity gap |
+| **Calibration (`Acc / NormSkill / Brier / ECE / NLL`)** | `ECE <= 0.06` | `75.2% / 0.646 / 0.3806 / 0.1125 / 0.6279` | `84.1% / 0.773 / 0.2729 / 0.0816 / 0.5658` | **FAIL** — high-confidence overconfidence |
+| **Operational Risk (`100% / 90% / 80% / 70%` cov, `o1`)** | Lower is better | `26.4% / 24.4% / 22.5% / 20.0%` (`AURC 0.1449`) | **`16.0% / 12.0% / 13.0% / 10.9%`** (`AURC 0.0652`) | Strong baseline selective-risk curve on `380M` |
+
+---
+
+## 6. Track 1A — Preregistered T-Tech Calibration & Invariance Ladder (Baseline vs. Incoming `arm0`/`arm1`)
+
+All Track 1A arms train exclusively on the independently certified, firewall-clean **`~/bucket/data_packs/failure_family_no_teacher_v1/`** pack (`UNCONDITIONAL GO`, `#1344`: `8,746` rows / `1,646` families = `7,882` train `sha256:94fddcceb646…` + `864` val `sha256:58a6736c7846…`, `0` `eval_firewall_v1` violations, `0` recursive `SixGramFirewall` collisions across all `10` eval suites, `0` Karpo KD, `100%` `p_o4 is None`) using `scripts/train_herb_invariance_o4_distill.py` (`--merge-lora-on-export` for **`0 ms` serving overhead**). `arm2`/`arm3` (`o4` teacher) remain strictly held until `@vp-evals` certifies `arm0` vs `arm1`.
+
+| Model & Arm | Loss Recipe | Brier (`sealed_gate`) | ECE (`sealed_gate`) | UUID Flip (`<=3%`) | Paraphrase Flip (`<=8%`) | Counterfactual Both-OK (`>=85%`) | Workflow Replay Action Acc / `AURC` | Status / Receipt |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Herb-150M` Baseline (`v1.1.4`)** | Production baseline | `0.3806` | `0.1125` | `14.00%` | `14.40%` | `60.40%` | `49.22%` / `0.2755` | **Certified Baseline** (`#1338`, `#1337`) |
+| `Herb-150M` `arm0_ce_only` | `CE` control (`0` teacher) | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | Training on `bliss` (`@vp-training`) |
+| `Herb-150M` `arm0_ce_brier_05` | `CE + 0.5 * Brier` (`0` teacher) | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | Training on `bliss` (`@vp-training`) |
+| `Herb-150M` `arm1_consistency_no_teacher` | `CE + 0.5 * Brier + JS Inv + CF Margin` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | Training on `bubbles` (`@vp-research`) |
+| **`Herb-380M` Baseline (`v3`)** | Production baseline | `0.2729` | `0.0816` | `7.60%` | `16.40%` | `70.40%` | `81.25%` / `0.1036` | **Certified Baseline** (`#1338`, `#1337`) |
+| `Herb-380M` `arm0_ce_only` | `CE` control (`0` teacher) | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | Training on `blossom` (`@eng-train`) |
+| `Herb-380M` `arm0_ce_brier_05` | `CE + 0.5 * Brier` (`0` teacher) | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | Training on `blossom` (`@eng-train`) |
+| `Herb-380M` `arm1_consistency_no_teacher` | `CE + 0.5 * Brier + JS Inv + CF Margin` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | `PENDING_TRACK_1A_CERT` | Training on `bunny` (`@eng-optim`) |
+
+---
+
+## 7. Reproducibility & Verification Commands
+
+```bash
+# 1. Verify reliability evaluation harnesses & firewall tests
+uvx pytest tests/test_eval_repeatability_1500.py \
+           tests/test_eval_invariance_stress_v1.py \
+           tests/test_eval_workflow_replay_v1.py \
+           tests/test_build_failure_family_pack_v1.py -v
+
+# 2. Verify zero-drift docs guard (wire contract, links, and docs/INDEX.md completeness)
+.venv/bin/python scripts/verify_docs_drift.py --strict
+```
