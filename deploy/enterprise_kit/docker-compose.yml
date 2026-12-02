@@ -15,7 +15,7 @@
 
 services:
   herb-150m:
-    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-b016597}
     container_name: herb-150m-vpc
     restart: unless-stopped
     ports:
@@ -60,7 +60,7 @@ services:
       start_period: 30s
 
   herb-380m:
-    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-b016597}
     container_name: herb-380m-vpc
     profiles: ["flagship"]
     restart: unless-stopped
@@ -106,7 +106,7 @@ services:
       start_period: 45s
 
   herb-omni-v3:
-    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-b016597}
     container_name: herb-omni-v3-vpc
     profiles: ["multimodal"]
     restart: unless-stopped
