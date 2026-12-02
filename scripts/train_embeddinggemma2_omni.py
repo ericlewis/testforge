@@ -1,0 +1,1060 @@
+#!/usr/bin/env python3
+"""DDP-Ready Unified Trainer & End-of-Arm Certifier for Herb-EmbeddingGemma2 ("True-Unified Omni").
+
+Trains ``HerbEmbeddingGemma2`` (``google/embeddinggemma-2`` 744M: 130M non-embed 24L bidirectional
+trunk + 167M Gemma4Vision + 305M Gemma4Audio + FP32 HybridSetAttentionHead + SpatialBoxHeadV3) across
+strictly commercial-clean packs with ZERO cross-attention bridges and ZERO modality LoRA switching.
+
+Supports 4 fast parallel ablation arms (`1-2 GPUs/arm` via ``torchrun`` on Vast `/dev/shm`):
+  1. ``head_only``: Frozen 744M trunk + trainable ``HybridSetAttentionHead`` + ``SpatialBoxHeadV3``
+  2. ``full_unified``: Joint unfreeze of bidirectional trunk + towers + heads (`CE + 0.5*Brier` + RPS + Box)
+  3. ``full_unified_contrastive``: Arm 2 + symmetric InfoNCE + Real-vs-Blank/Swapped contrast + Failure-Family Invariance/CF
+  4. ``full_unified_32k``: Arm 2 + 16K-32K long-context needle mix testing 5:1 sliding window + 262K RoPE
+
+Automatically runs end-of-arm certification (rank 0) across Real/Blank/Swapped Vision, ``audio_sealed_24``,
+``SEALED150`` box, ``eval_invariance_gate_v1``, ``32K`` needle, and GPU ``latency_ms``, saving results to ``--out-dir``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import math
+import os
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from testforge.core.types import KIND_TO_TYPE_ID  # noqa: E402
+from testforge.data.master_pack import adapt_row_to_canonical  # noqa: E402
+from testforge.eval.eg2_omni_eval import (  # noqa: E402
+    eval_eg2_audio_sealed,
+    eval_eg2_box_sealed,
+    eval_eg2_invariance_gate,
+    eval_eg2_latency_ms,
+    eval_eg2_needle_32k,
+    eval_eg2_vision_real_blank_swapped,
+)
+from testforge.eval.vision_ood_gate import make_blank_control_image  # noqa: E402
+from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
+    DEFAULT_EG2_MODEL_ID,
+    HerbEmbeddingGemma2,
+    HerbEmbeddingGemma2Config,
+    build_eg2_param_groups,
+    configure_trainable_arm,
+    move_model_inputs,
+    ordered_option_pairs,
+    prepare_eg2_box_input,
+    prepare_eg2_decision_batch,
+    save_eg2_checkpoint,
+)
+from testforge.modeling.omniv3_infonce import (  # noqa: E402
+    compute_symmetric_infonce_loss,
+    extract_positive_infonce_caption,
+)
+from testforge.training.herb_optim import WSDScheduleConfig  # noqa: E402
+from testforge.training.invariance_losses import (  # noqa: E402
+    align_logits_by_choice_ids,
+    compute_family_total_loss,
+    group_rows_into_families,
+)
+from testforge.training.losses import typed_proper_scoring_loss  # noqa: E402
+
+ARMS: tuple[str, ...] = (
+    "head_only",
+    "full_unified",
+    "full_unified_contrastive",
+    "full_unified_32k",
+)
+
+
+def _apply_spark_triton_guard() -> None:
+    try:
+        reg = getattr(getattr(torch, "_native", None), "registry", None)
+        if reg is not None and hasattr(reg, "deregister_op_overrides"):
+            reg.deregister_op_overrides(disable_dsl_names=["triton"])
+    except Exception:
+        pass
+
+
+def verify_pack_firewalls(pack_dirs: Sequence[Path]) -> None:
+    """Fail-closed check ensuring every training pack carries a 0-violation GO firewall receipt."""
+    for pdir in pack_dirs:
+        if not pdir.exists():
+            raise FileNotFoundError(f"Missing required training pack directory: {pdir}")
+        rec_p = pdir / "eval_firewall_receipt.json"
+        if not rec_p.is_file():
+            raise FileNotFoundError(f"Missing required eval_firewall_receipt.json in {pdir}")
+        rec = json.loads(rec_p.read_text(encoding="utf-8"))
+        verdict = str(rec.get("verdict") or rec.get("eval_firewall_verdict") or "").upper()
+        viols = int(rec.get("total_violations", rec.get("eval_firewall_total_violations", -1)))
+        if verdict != "GO" or viols != 0:
+            raise ValueError(f"Firewall gate rejected {rec_p}: verdict={verdict!r}, total_violations={viols}")
+
+
+def _extract_gold_target_vector(canon: Mapping[str, Any], opt_keys: Sequence[str], kind: str) -> list[float] | None:
+    gold = canon.get("gold")
+    k = len(opt_keys)
+    if k == 0:
+        return None
+    if isinstance(gold, Mapping):
+        probs = gold.get("probabilities") or gold.get("probs")
+        if isinstance(probs, Mapping):
+            vec = [max(0.0, float(probs.get(ok, 0.0))) for ok in opt_keys]
+            s = sum(vec)
+            if s > 0:
+                return [v / s for v in vec]
+        for key_field in ("choice", "answer", "gold_key", "label", "value"):
+            if key_field in gold and gold[key_field] is not None:
+                val = gold[key_field]
+                if isinstance(val, bool) and kind == "noul":
+                    target_key = "true" if val else "false"
+                    idx = opt_keys.index(target_key) if target_key in opt_keys else (1 if val else 0)
+                    return [1.0 if i == idx else 0.0 for i in range(k)]
+                s_val = str(val)
+                if s_val in opt_keys:
+                    idx = opt_keys.index(s_val)
+                    return [1.0 if i == idx else 0.0 for i in range(k)]
+                low = [x.lower() for x in opt_keys]
+                if s_val.lower() in low:
+                    idx = low.index(s_val.lower())
+                    return [1.0 if i == idx else 0.0 for i in range(k)]
+    if isinstance(gold, (int, float)) and 0 <= int(gold) < k:
+        idx = int(gold)
+        return [1.0 if i == idx else 0.0 for i in range(k)]
+    return None
+
+
+def load_text_commercial_clean(pack_dir: Path, *, max_rows: int = 24000, seed: int = 20261202) -> list[dict[str, Any]]:
+    """Stream commercial-clean text decision rows from ``herb_380m_v3_pack``."""
+    import pyarrow.parquet as pq
+
+    pq_path = pack_dir / "herb_380m_v3_commercial_clean.parquet"
+    if not pq_path.is_file():
+        candidates = sorted(pack_dir.glob("*commercial_clean*.parquet"))
+        if not candidates:
+            raise FileNotFoundError(f"No commercial_clean parquet found in {pack_dir}")
+        pq_path = candidates[0]
+
+    pf = pq.ParquetFile(str(pq_path))
+    total = int(pf.metadata.num_rows) if pf.metadata is not None else max_rows
+    keep_prob = min(1.0, (float(max_rows) * 1.35) / float(max(1, total)))
+    rng = random.Random(seed)
+    items: list[dict[str, Any]] = []
+    for batch in pf.iter_batches(batch_size=4096):
+        rows = batch.to_pylist()
+        rng.shuffle(rows)
+        for raw in rows:
+            if keep_prob < 1.0 and rng.random() > keep_prob:
+                continue
+            canon = adapt_row_to_canonical(raw, schema_adapter="stage_decision_v1")
+            kind = str(canon["task_type"]).lower()
+            if kind not in ("choice", "score", "noul"):
+                continue
+            opts_raw = canon.get("options")
+            if kind == "noul" and (not isinstance(opts_raw, Mapping) or not opts_raw):
+                opts_raw = {"false": "No / False", "true": "Yes / True"}
+            pairs = ordered_option_pairs(opts_raw, kind)
+            if len(pairs) < 2:
+                continue
+            opt_keys = [k for k, _ in pairs]
+            target = _extract_gold_target_vector(canon, opt_keys, kind)
+            if target is None:
+                continue
+            items.append(
+                {
+                    "state": canon["state"],
+                    "question": canon["question"],
+                    "options": dict(pairs),
+                    "opt_keys": opt_keys,
+                    "kind": kind,
+                    "target": target,
+                }
+            )
+            if len(items) >= max_rows:
+                return items
+    rng.shuffle(items)
+    return items[:max_rows]
+
+
+def load_multimodal_pools(
+    data_root: Path,
+    *,
+    max_text_rows: int = 24000,
+    max_vision_per_bucket: int = 8000,
+    seed: int = 20261202,
+) -> dict[str, Any]:
+    """Verify receipts and load text, failure-family, vision, audio, and box pools from ``data_root``."""
+    from train_omni_v3_audio_lora import load_audio_decision_rows, normalize_audio_row
+    from train_omni_v3_stage3_box import load_real_box_grounding_pool
+    from train_omni_v3_wave2 import CANONICAL_BUCKETS, format_natural_vision_prompt, load_wave2_vision_pack
+
+    p_text = data_root / "herb_380m_v3_pack"
+    p_fail = data_root / "failure_family_no_teacher_v1"
+    p_w2 = data_root / "omniv3_vision_wave2"
+    p_w3 = data_root / "omniv3_vision_wave3"
+    p_rv = data_root / "real_vision_vqa_ocr_v1"
+    p_aud = data_root / "audio_decision_v1"
+    p_box = data_root / "real_box_grounding_v1"
+
+    vis_dirs = [d for d in (p_rv, p_w2, p_w3) if d.exists()]
+    required = [p_text, p_fail, p_aud, p_box, *vis_dirs]
+    if not vis_dirs:
+        raise FileNotFoundError(f"Expected at least one vision pack under {data_root}")
+    verify_pack_firewalls(required)
+
+    text_rows = load_text_commercial_clean(p_text, max_rows=max_text_rows, seed=seed)
+    raw_ff = [json.loads(ln) for ln in (p_fail / "train.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    families = group_rows_into_families(raw_ff, allowed_splits=("train",))
+
+    buckets = load_wave2_vision_pack(vis_dirs, max_per_bucket=max_vision_per_bucket, seed=seed)
+    vis_rows: list[dict[str, Any]] = []
+    rng = random.Random(seed)
+    for bname in CANONICAL_BUCKETS:
+        for row in buckets.get(bname, []):
+            opts = row["options"]
+            pairs = ordered_option_pairs(opts, row["kind"])
+            opt_keys = [k for k, _ in pairs]
+            orig_keys = list(opts.keys())
+            gold_key = orig_keys[row["gold_idx"]]
+            if gold_key not in opt_keys:
+                continue
+            gidx = opt_keys.index(gold_key)
+            state_d, nat_q = format_natural_vision_prompt(
+                row["question"], kind=row["kind"], rng=rng, varied_phrasing=True
+            )
+            cap = extract_positive_infonce_caption(
+                kind=row["kind"],
+                question=row["question"],
+                options=opts,
+                gold_key=gold_key,
+                infonce_caption=row.get("infonce_caption"),
+            )
+            vis_rows.append(
+                {
+                    "state": state_d,
+                    "question": nat_q,
+                    "options": dict(pairs),
+                    "opt_keys": opt_keys,
+                    "kind": row["kind"],
+                    "target": [1.0 if i == gidx else 0.0 for i in range(len(opt_keys))],
+                    "image_path": row.get("image_path"),
+                    "image_bytes": row.get("image_bytes"),
+                    "infonce_caption": cap,
+                }
+            )
+    rng.shuffle(vis_rows)
+
+    raw_aud = load_audio_decision_rows(p_aud, split="train")
+    aud_rows: list[dict[str, Any]] = []
+    for r in raw_aud:
+        it = normalize_audio_row(r, p_aud)
+        pairs = ordered_option_pairs(it["options"], it["task_type"])
+        opt_keys = [k for k, _ in pairs]
+        gk = str(it["gold_key"])
+        if gk not in opt_keys:
+            continue
+        gidx = opt_keys.index(gk)
+        aud_rows.append(
+            {
+                "state": it["state_str"],
+                "question": it["question"],
+                "options": dict(pairs),
+                "opt_keys": opt_keys,
+                "kind": it["task_type"],
+                "target": [1.0 if i == gidx else 0.0 for i in range(len(opt_keys))],
+                "audio_path": it["audio_path"],
+                "image_path": it.get("image_path"),
+            }
+        )
+
+    box_pres, box_abs = load_real_box_grounding_pool(p_box, require_firewall_go=True)
+    return {
+        "text": text_rows,
+        "families": families,
+        "vision": vis_rows,
+        "audio": aud_rows,
+        "box_present": box_pres,
+        "box_absent": box_abs,
+    }
+
+
+def make_disjoint_needle_batch(
+    rng: random.Random,
+    *,
+    target_tokens: int,
+    filler_tokens_per_unit: float = 1.22,
+) -> list[dict[str, Any]]:
+    """Build disjoint long-context needle training items across choice/noul/score & start/middle/end."""
+    from bench_diagnostic2_1q_vs_4q_needle import make_filler_tokens
+
+    inv_id = f"TXN-{rng.randint(10000, 89999)}"
+    rails = [("ach", "ACH transfer"), ("wire", "Wire transfer"), ("card", "Corporate card"), ("check", "Paper check")]
+    regions = [("us_east", "US East"), ("us_west", "US West"), ("eu_west", "EU West"), ("latam", "LATAM")]
+    urgencies = ["Low routine", "Medium follow-up", "High priority", "Critical outage"]
+
+    r_key, r_txt = rng.choice(rails)
+    reg_key, reg_txt = rng.choice(regions)
+    is_settled = rng.random() < 0.5
+    urg_idx = rng.randrange(len(urgencies))
+    urg_txt = urgencies[urg_idx]
+    status_phrase = "fully settled and cleared with zero balance" if is_settled else "unsettled and pending manual review"
+
+    needle = (
+        f"LEDGER EVENT [{inv_id}]: Transaction {inv_id} in clearing region {reg_txt} is {status_phrase} "
+        f"using {r_txt}; operational escalation level is {urg_txt}."
+    )
+    placement = rng.choice(("start", "middle", "end"))
+    filler_toks = max(128, int((int(target_tokens) - 160) / max(float(filler_tokens_per_unit), 0.5)))
+    if placement == "start":
+        state = f"{needle}\n\n{make_filler_tokens(filler_toks)}"
+    elif placement == "end":
+        state = f"{make_filler_tokens(filler_toks)}\n\n{needle}"
+    else:
+        half = filler_toks // 2
+        state = f"{make_filler_tokens(half)}\n\n{needle}\n\n{make_filler_tokens(half)}"
+
+    q_choice = {
+        "state": state,
+        "question": f"Which payment rail was used for {inv_id}?",
+        "options": dict(sorted(rails)),
+        "opt_keys": [k for k, _ in sorted(rails)],
+        "kind": "choice",
+        "target": [1.0 if k == r_key else 0.0 for k, _ in sorted(rails)],
+    }
+    q_noul = {
+        "state": state,
+        "question": f"Has transaction {inv_id} been fully settled and cleared?",
+        "options": {"false": "No / False", "true": "Yes / True"},
+        "opt_keys": ["false", "true"],
+        "kind": "noul",
+        "target": [0.0, 1.0] if is_settled else [1.0, 0.0],
+    }
+    q_score = {
+        "state": state,
+        "question": f"Rate the operational escalation level for {inv_id}.",
+        "options": {u: u for u in urgencies},
+        "opt_keys": list(urgencies),
+        "kind": "score",
+        "target": [1.0 if i == urg_idx else 0.0 for i in range(len(urgencies))],
+    }
+    return [rng.choice((q_choice, q_noul, q_score))]
+
+
+def _open_vision_image(row: Mapping[str, Any]) -> Image.Image:
+    if row.get("image") is not None:
+        return row["image"].convert("RGB")
+    raw_bytes = row.get("image_bytes")
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        return Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    return Image.open(str(row["image_path"])).convert("RGB")
+
+
+def _compute_decision_batch_loss(
+    model: nn.Module,
+    processor: Any,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int | None = None,
+    w_brier: float = 0.5,
+    w_rps: float = 0.5,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    batch = prepare_eg2_decision_batch(processor, items, max_seq_len=max_seq_len)
+    dev_in = move_model_inputs(batch["model_inputs"], device)
+    qt = batch["q_types"].to(device=device)
+
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        out = model(
+            mode="decisions",
+            model_inputs=dev_in,
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=qt,
+        )
+
+    logits = out["logits"]
+    opt_mask = out["opt_mask"]
+    q_num_opts = out["q_num_opts"]
+    max_k = int(logits.shape[1])
+    targets = torch.zeros((len(items), max_k), dtype=torch.float32, device=device)
+    for bi, it in enumerate(items):
+        tv = it["target"]
+        targets[bi, : len(tv)] = torch.tensor(tv, dtype=torch.float32, device=device)
+
+    loss, stats = typed_proper_scoring_loss(
+        logits,
+        targets,
+        opt_mask,
+        qt,
+        q_num_opts,
+        w_rps=w_rps,
+        w_brier=w_brier,
+        reduction="mean",
+    )
+    out["stats"] = stats
+    out["targets"] = targets
+    return loss, out
+
+
+def _compute_contrastive_vision_loss(
+    model: nn.Module,
+    raw_model: HerbEmbeddingGemma2,
+    processor: Any,
+    vis_items: Sequence[Mapping[str, Any]],
+    out_real: Mapping[str, Any],
+    *,
+    device: torch.device,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Enforce symmetric InfoNCE + Real-vs-Blank/Swapped embedding separation without bridges."""
+    # Pair real images against blank (128,128,128) and cyclic swapped controls
+    blank_items = [{**it, "images": [make_blank_control_image(it["images"][0])]} for it in vis_items]
+    n = len(vis_items)
+    swap_items = [{**it, "images": [vis_items[(i + max(1, n // 2)) % n]["images"][0]]} for i, it in enumerate(vis_items)]
+
+    b_blank = prepare_eg2_decision_batch(processor, blank_items)
+    b_swap = prepare_eg2_decision_batch(processor, swap_items)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        emb_blank = model(mode="embed", model_inputs=move_model_inputs(b_blank["model_inputs"], device))["pooled_emb"]
+        emb_swap = model(mode="embed", model_inputs=move_model_inputs(b_swap["model_inputs"], device))["pooled_emb"]
+
+    emb_real = out_real["pooled_emb"]
+    cos_rb = (emb_real * emb_blank).sum(dim=-1)
+    cos_rs = (emb_real * emb_swap).sum(dim=-1)
+    repulsion_loss = F.relu(cos_rb - 0.70).mean() + F.relu(cos_rs - 0.65).mean()
+
+    # Positive InfoNCE alignment against batch captions when >=2 positive captions exist
+    pos_indices = [i for i, it in enumerate(vis_items) if it.get("infonce_caption")]
+    infonce_val = 0.0
+    if len(pos_indices) >= 2:
+        caps = [str(vis_items[i]["infonce_caption"]) for i in pos_indices]
+        cap_enc = processor(text=caps, padding=True, return_tensors="pt")
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            cap_emb = model(mode="embed", model_inputs=move_model_inputs(dict(cap_enc), device))["pooled_emb"]
+        l_nce, _ = compute_symmetric_infonce_loss(emb_real[pos_indices], cap_emb, raw_model.logit_scale)
+        total = l_nce + 0.5 * repulsion_loss
+        infonce_val = float(l_nce.detach().item())
+    else:
+        total = repulsion_loss
+    return total, {
+        "infonce": infonce_val,
+        "cos_rb": float(cos_rb.detach().mean().item()),
+        "cos_rs": float(cos_rs.detach().mean().item()),
+    }
+
+
+def _compute_family_invariance_loss(
+    model: nn.Module,
+    processor: Any,
+    fam: Any,
+    *,
+    device: torch.device,
+    max_inv_views: int = 4,
+) -> torch.Tensor:
+    """Compute invariance + counterfactual flip loss on one failure family."""
+    canon = fam.canonical_option_ids
+    g_base = canon.index(fam.base_view.gold_id)
+    inv_views = list(fam.invariant_views[:max_inv_views])
+
+    all_views = inv_views + list(fam.counterfactual_views[:1])
+    req_items = [
+        {
+            "state": v.state,
+            "question": v.question,
+            "options": v.ordered_options,
+            "kind": v.kind,
+        }
+        for v in all_views
+    ]
+    batch = prepare_eg2_decision_batch(processor, req_items, max_seq_len=2048)
+    dev_in = move_model_inputs(batch["model_inputs"], device)
+    qt = batch["q_types"].to(device=device)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        out = model(
+            mode="decisions",
+            model_inputs=dev_in,
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=qt,
+        )
+
+    logits = out["logits"]
+    aligned_inv: list[torch.Tensor] = []
+    for idx, v in enumerate(inv_views):
+        k = len(v.option_ids)
+        aligned_inv.append(align_logits_by_choice_ids(logits[idx, :k], v.option_ids, canon))
+
+    cf_pairs: list[tuple[torch.Tensor, int]] = []
+    if fam.counterfactual_views:
+        cf = fam.counterfactual_views[0]
+        c_idx = len(inv_views)
+        k = len(cf.option_ids)
+        cf_aligned = align_logits_by_choice_ids(logits[c_idx, :k], cf.option_ids, canon)
+        cf_pairs.append((cf_aligned, canon.index(cf.gold_id)))
+
+    ld = compute_family_total_loss(
+        aligned_inv,
+        g_base,
+        counterfactual_logits=cf_pairs,
+        calibration_mode="nll_brier",
+        w_cal=1.0,
+        w_brier=0.5,
+        w_o4_kl=0.0,
+        w_inv=0.75,
+        w_cf=1.0,
+        w_ref_kl=0.0,
+    )
+    return ld["loss"]
+
+
+# ---------------------------------------------------------------------------
+# Fast Offline CPU Smoke Test (All 4 Arms, Real Tiny EmbeddingGemma2Model)
+# ---------------------------------------------------------------------------
+
+
+class _SyntheticMultimodalProcessor:
+    """Deterministic minimal HuggingFace-compatible processor for offline CPU smoke tests."""
+
+    def __init__(self, cfg: Any) -> None:
+        self.image_token = "<|image|>"
+        self.audio_token = "<|audio|>"
+        self.boi_token_id = int(cfg.boi_token_id)
+        self.eoi_token_id = int(cfg.eoi_token_id)
+        self.image_token_id = int(cfg.image_token_id)
+        self.boa_token_id = int(cfg.boa_token_id)
+        self.eoa_token_id = int(cfg.eoa_token_index)
+        self.audio_token_id = int(cfg.audio_token_id)
+        self.pad_token_id = int(cfg.text_config.pad_token_id)
+        self.v_patch_dim = 16 * 16 * 3
+        self.k_pool = int(cfg.vision_config.pooling_kernel_size)
+        self.raw_h = 6
+        self.raw_w = 6
+        self.n_vis_tok = (self.raw_h // self.k_pool) * (self.raw_w // self.k_pool)
+        self.aud_feat_dim = int(cfg.audio_config.subsampling_conv_channels[0])
+        self.n_aud_tok = 4
+
+    def _encode_str(self, s: str) -> tuple[list[int], list[tuple[int, int]]]:
+        ids: list[int] = [2]
+        offs: list[tuple[int, int]] = [(0, 0)]
+        i = 0
+        while i < len(s):
+            if s.startswith(self.image_token, i):
+                end_i = i + len(self.image_token)
+                ids.extend([self.boi_token_id] + [self.image_token_id] * self.n_vis_tok + [self.eoi_token_id])
+                offs.extend([(i, end_i)] * (self.n_vis_tok + 2))
+                i = end_i
+            elif s.startswith(self.audio_token, i):
+                end_i = i + len(self.audio_token)
+                ids.extend([self.boa_token_id] + [self.audio_token_id] * self.n_aud_tok + [self.eoa_token_id])
+                offs.extend([(i, end_i)] * (self.n_aud_tok + 2))
+                i = end_i
+            else:
+                next_media = [p for p in (s.find(self.image_token, i), s.find(self.audio_token, i)) if p != -1]
+                j = min([len(s), i + 4, *next_media])
+                tok = 10 + (sum(ord(c) for c in s[i:j]) % 200)
+                ids.append(tok)
+                offs.append((i, j))
+                i = j
+        ids.append(1)
+        offs.append((0, 0))
+        return ids, offs
+
+    def __call__(
+        self,
+        *,
+        text: Sequence[str] | str,
+        images: Any = None,
+        audio: Any = None,
+        padding: bool = True,
+        return_offsets_mapping: bool = False,
+        return_tensors: str = "pt",
+    ) -> dict[str, Any]:
+        _ = padding, return_tensors
+        texts = [text] if isinstance(text, str) else list(text)
+        enc = [self._encode_str(t) for t in texts]
+        max_l = max(len(ids) for ids, _ in enc)
+        out_ids = torch.full((len(texts), max_l), self.pad_token_id, dtype=torch.long)
+        out_mask = torch.zeros((len(texts), max_l), dtype=torch.long)
+        out_offs: list[list[tuple[int, int]]] = []
+        for bi, (ids, offs) in enumerate(enc):
+            out_ids[bi, : len(ids)] = torch.tensor(ids, dtype=torch.long)
+            out_mask[bi, : len(ids)] = 1
+            out_offs.append(offs + [(0, 0)] * (max_l - len(ids)))
+
+        res: dict[str, Any] = {"input_ids": out_ids, "attention_mask": out_mask}
+        if return_offsets_mapping:
+            res["offset_mapping"] = out_offs
+
+        if images is not None:
+            flat_imgs = [im for sub in images for im in (sub if isinstance(sub, (list, tuple)) else [sub])]
+            if flat_imgs:
+                n_img = len(flat_imgs)
+                n_patches = self.raw_h * self.raw_w
+                pix = torch.randn((n_img, n_patches, self.v_patch_dim), dtype=torch.float32) * 0.1
+                # Deterministic grid colors so Real vs Blank differs cleanly in smoke
+                for idx, im in enumerate(flat_imgs):
+                    arr = np.asarray(im, dtype=np.float32).mean() / 255.0
+                    pix[idx] += float(arr)
+                coords = [[x, y] for y in range(self.raw_h) for x in range(self.raw_w)]
+                pos = torch.tensor(coords, dtype=torch.long).unsqueeze(0).expand(n_img, -1, -1).clone()
+                res["pixel_values"] = pix
+                res["image_position_ids"] = pos
+
+        if audio is not None:
+            auds = [audio] if isinstance(audio, np.ndarray) else list(audio)
+            n_aud = len(auds)
+            mel_t = 16
+            feats = torch.zeros((n_aud, mel_t, self.aud_feat_dim), dtype=torch.float32)
+            for idx, w in enumerate(auds):
+                feats[idx] += float(np.abs(w).mean())
+            res["input_features"] = feats
+            res["input_features_mask"] = torch.ones((n_aud, mel_t), dtype=torch.bool)
+        return res
+
+
+def _build_tiny_eg2_config():
+    from transformers.models.embedding_gemma2.configuration_embedding_gemma2 import EmbeddingGemma2Config
+
+    return EmbeddingGemma2Config(
+        vocab_size=300000,
+        text_config={
+            "vocab_size": 300000,
+            "hidden_size": 32,
+            "embedding_dim": 48,
+            "hidden_size_per_layer_input": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "sliding_window": 32,
+            "max_position_embeddings": 4096,
+            "layer_types": [
+                "sliding_attention", "sliding_attention", "full_attention",
+                "sliding_attention", "sliding_attention", "full_attention",
+            ],
+            "per_layer_config": {
+                "02": {"head_dim": 16, "num_key_value_heads": 1},
+                "05": {"head_dim": 16, "num_key_value_heads": 1},
+            },
+            "pad_token_id": 0,
+            "bos_token_id": 2,
+            "eos_token_id": 1,
+        },
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "global_head_dim": 16,
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "default_output_length": 4,
+            "position_embedding_size": 128,
+            "standardize": False,
+        },
+        audio_config={
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "output_proj_dims": 32,
+            "conv_kernel_size": 5,
+            "subsampling_conv_channels": [8, 4],
+            "attention_chunk_size": 12,
+            "attention_context_left": 13,
+            "attention_context_right": 0,
+        },
+    )
+
+
+def run_synthetic_smoke(arm: str = "full_unified", *, steps: int = 3) -> dict[str, Any]:
+    """Run an offline CPU end-to-end synthetic training + eval smoke check for ``arm``."""
+    from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import EmbeddingGemma2Model
+    from train_omni_v3_stage3_box import compute_stage3_box_loss
+
+    torch.manual_seed(42)
+    rng = random.Random(42)
+    hf_cfg = _build_tiny_eg2_config()
+    backbone = EmbeddingGemma2Model(hf_cfg)
+    proc = _SyntheticMultimodalProcessor(hf_cfg)
+    cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+        hf_cfg,
+        head_width=32,
+        sab_heads=2,
+        sab_ffn=64,
+        box_head_dim=32,
+        scalar_mix_stride=2,
+    )
+    model = HerbEmbeddingGemma2(backbone, cfg)
+    counts = configure_trainable_arm(model, arm)
+    pgs = build_eg2_param_groups(model, lr_trunk=1e-3, lr_towers=1e-3, lr_head=5e-3)
+    opt = torch.optim.AdamW(pgs)
+
+    img_r = Image.new("RGB", (96, 96), (220, 40, 40))
+    img_g = Image.new("RGB", (96, 96), (40, 200, 50))
+    wav = np.sin(2.0 * math.pi * 440.0 * np.arange(1600) / 16000.0).astype(np.float32)
+
+    text_batch = [
+        {"state": {"paid": True}, "question": "Is paid?", "options": {"false": "No", "true": "Yes"}, "kind": "noul", "target": [0.0, 1.0]},
+        {"state": {"tier": "high"}, "question": "Pick tier?", "options": {"low": "Low", "high": "High"}, "kind": "choice", "target": [0.0, 1.0]},
+    ]
+    vis_batch = [
+        {"state": "Photo", "question": "Color?", "options": {"red": "Red", "green": "Green"}, "kind": "choice", "target": [1.0, 0.0], "images": [img_r], "infonce_caption": "Red square"},
+        {"state": "Photo", "question": "Color?", "options": {"red": "Red", "green": "Green"}, "kind": "choice", "target": [0.0, 1.0], "images": [img_g], "infonce_caption": "Green square"},
+    ]
+    aud_batch = [
+        {"state": "Tone", "question": "Bursts?", "options": {"1": "One", "2": "Two"}, "kind": "choice", "target": [1.0, 0.0], "audio": wav, "images": [img_r]},
+    ]
+    raw_ff = [
+        {"family_id": "f1", "slice": "router", "split": "train", "kind": "choice", "view_type": "base", "state": {"ok": 1}, "question": "Pick", "options": {"A": "Alpha", "B": "Beta"}, "slot_to_choice_id": {"A": "c0", "B": "c1"}, "gold_id": "c0"},
+        {"family_id": "f1", "slice": "router", "split": "train", "kind": "choice", "view_type": "shuffle_1", "state": {"ok": 1}, "question": "Pick", "options": {"A": "Beta", "B": "Alpha"}, "slot_to_choice_id": {"A": "c1", "B": "c0"}, "gold_id": "c0"},
+        {"family_id": "f1", "slice": "router", "split": "train", "kind": "choice", "view_type": "counterfactual", "state": {"ok": 0}, "question": "Pick", "options": {"A": "Alpha", "B": "Beta"}, "slot_to_choice_id": {"A": "c0", "B": "c1"}, "gold_id": "c1"},
+    ]
+    fam = group_rows_into_families(raw_ff, allowed_splits=("train",))[0]
+
+    losses: list[float] = []
+    dev = torch.device("cpu")
+    model.train()
+    for step in range(steps):
+        opt.zero_grad(set_to_none=True)
+        lt, _ = _compute_decision_batch_loss(model, proc, text_batch, device=dev)
+        lv, out_v = _compute_decision_batch_loss(model, proc, vis_batch, device=dev)
+        la, _ = _compute_decision_batch_loss(model, proc, aud_batch, device=dev)
+        box_in = prepare_eg2_box_input(proc, scene_image=img_r, exemplar_image=img_g, instructions="Locate target")
+        box_out = model(
+            mode="box",
+            model_inputs=box_in["model_inputs"],
+            scene_image_idx=box_in["scene_image_idx"],
+            ref_image_indices=box_in["ref_image_indices"],
+            question_span=box_in["question_span"],
+        )
+        lb = compute_stage3_box_loss(box_out, [0.2, 0.2, 0.6, 0.6], present=True, step=step)["loss"]
+        total = lt + lv + la + 0.5 * lb
+
+        if arm == "full_unified_contrastive":
+            lc, _ = _compute_contrastive_vision_loss(model, model, proc, vis_batch, out_v, device=dev)
+            lf = _compute_family_invariance_loss(model, proc, fam, device=dev)
+            total = total + 0.25 * lc + 0.5 * lf
+        elif arm == "full_unified_32k":
+            needle_items = make_disjoint_needle_batch(rng, target_tokens=256)
+            ln, _ = _compute_decision_batch_loss(model, proc, needle_items, device=dev, max_seq_len=512)
+            total = total + ln
+
+        total.backward()
+        opt.step()
+        losses.append(float(total.detach().item()))
+
+    needle_eval = eval_eg2_needle_32k(model, proc, device=dev, long_tokens=256)
+    return {
+        "arm": arm,
+        "counts": counts,
+        "loss_start": round(losses[0], 4),
+        "loss_end": round(losses[-1], 4),
+        "needle_acc_middle": needle_eval["middle"]["acc"],
+    }
+
+
+def _train_and_certify(args: argparse.Namespace) -> int:
+    _apply_spark_triton_guard()
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    is_dist = world_size > 1
+    if is_dist:
+        dist.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
+    device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+    rank = dist.get_rank() if is_dist else 0
+
+    seed = int(args.seed) + rank
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    from transformers import AutoModel, AutoProcessor
+    from bench_diagnostic2_1q_vs_4q_needle import make_filler_tokens
+    from train_omni_v3_stage3_box import compute_stage3_box_loss, sample_real_or_procedural_box_pair
+
+    t0 = time.time()
+    out_dir = Path(args.out_dir).expanduser()
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[eg2-omni] arm={args.arm} world_size={world_size} model={args.model_path} out={out_dir}", flush=True)
+
+    proc = AutoProcessor.from_pretrained(str(args.model_path))
+    needle_filler_density = max(
+        0.5,
+        float(len(proc(text=[make_filler_tokens(200)], padding=False)["input_ids"][0])) / 200.0,
+    )
+    # Keep FP32 master weights on trainable arms under BF16 autocast (UltraBERT-JEV Sec 5.3)
+    bb_dtype = torch.bfloat16 if args.arm == "head_only" else torch.float32
+    backbone = AutoModel.from_pretrained(str(args.model_path), dtype=bb_dtype).to(device)
+    if args.grad_checkpoint and args.arm != "head_only" and hasattr(backbone, "gradient_checkpointing_enable"):
+        backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+        backbone.config,
+        backbone_name_or_path=str(args.model_path),
+        scalar_mix_stride=int(args.scalar_mix_stride),
+    )
+    raw_model = HerbEmbeddingGemma2(backbone, cfg).to(device)
+    raw_model.head.float()
+    if raw_model.box_head is not None:
+        raw_model.box_head.float()
+    counts = configure_trainable_arm(raw_model, args.arm)
+
+    if is_dist:
+        for p in raw_model.parameters():
+            dist.broadcast(p.data, src=0)
+
+    pools = load_multimodal_pools(
+        Path(args.data_root).expanduser(),
+        max_text_rows=int(args.max_text_rows),
+        max_vision_per_bucket=int(args.max_vision_per_bucket),
+        seed=int(args.seed),
+    )
+    if rank == 0:
+        print(
+            f"[eg2-omni] Loaded pools: text={len(pools['text'])} fam={len(pools['families'])} "
+            f"vis={len(pools['vision'])} aud={len(pools['audio'])} box={len(pools['box_present'])}+{len(pools['box_absent'])} | {counts}",
+            flush=True,
+        )
+
+    pgs = build_eg2_param_groups(
+        raw_model,
+        lr_trunk=float(args.lr_trunk),
+        lr_towers=float(args.lr_towers),
+        lr_head=float(args.lr_head),
+        weight_decay=float(args.weight_decay),
+    )
+    optimizer = torch.optim.AdamW(pgs)
+    sched = WSDScheduleConfig(schedule_type="cosine", warmup_frac=0.06, min_lr_ratio=0.10)
+
+    model: nn.Module = raw_model
+    rng = random.Random(seed + 1009)
+    all_trainable = [p for p in raw_model.parameters() if p.requires_grad]
+
+    model.train()
+    for step in range(1, int(args.steps) + 1):
+        mult = sched.multiplier(step - 1, int(args.steps))
+        for g in optimizer.param_groups:
+            g["lr"] = float(g["base_lr"]) * mult
+
+        optimizer.zero_grad(set_to_none=True)
+
+        # 1. Text core batch
+        txt_items = [rng.choice(pools["text"]) for _ in range(int(args.batch_text))]
+        loss_txt, out_txt = _compute_decision_batch_loss(model, proc, txt_items, device=device, max_seq_len=2048)
+        loss_txt.backward()
+
+        # 2. Vision batch (+ Arm 3 contrastive real/blank/swap + InfoNCE)
+        vis_raw = [rng.choice(pools["vision"]) for _ in range(int(args.batch_vision))]
+        vis_items = [{**r, "images": [_open_vision_image(r)]} for r in vis_raw]
+        loss_vis, out_vis = _compute_decision_batch_loss(model, proc, vis_items, device=device, max_seq_len=2048)
+        vis_extras: dict[str, float] = {}
+        if args.arm == "full_unified_contrastive":
+            l_con, vis_extras = _compute_contrastive_vision_loss(
+                model, raw_model, proc, vis_items, out_vis, device=device
+            )
+            (loss_vis + float(args.contrastive_weight) * l_con).backward()
+        else:
+            loss_vis.backward()
+
+        # 3. Audio / AV batch (single item safely supports optional image + wav)
+        aud_r = rng.choice(pools["audio"])
+        wav, _sr = sf.read(str(aud_r["audio_path"]), dtype="float32")
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        aud_item: dict[str, Any] = {
+            "state": aud_r["state"],
+            "question": aud_r["question"],
+            "options": aud_r["options"],
+            "kind": aud_r["kind"],
+            "target": aud_r["target"],
+            "audio": wav,
+        }
+        if aud_r.get("image_path"):
+            aud_item["images"] = [Image.open(str(aud_r["image_path"])).convert("RGB")]
+        loss_aud, out_aud = _compute_decision_batch_loss(model, proc, [aud_item], device=device, max_seq_len=2048)
+        (0.5 * loss_aud).backward()
+
+        # 4. Box grounding pair (75% real photographic, 25% procedural shelf/clutter; ~65% present, ~35% absent)
+        bsamp = sample_real_or_procedural_box_pair(
+            rng,
+            absent_prob=0.35,
+            real_present_pool=pools["box_present"],
+            real_absent_pool=pools["box_absent"],
+            real_box_prob=0.75,
+        )
+        use_pres = bool(bsamp["present"])
+        box_in = prepare_eg2_box_input(
+            proc,
+            scene_image=bsamp["scene"],
+            exemplar_image=bsamp["exemplar"],
+            instructions="Locate the matching exemplar object in the target scene.",
+        )
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            box_out = model(
+                mode="box",
+                model_inputs=move_model_inputs(box_in["model_inputs"], device),
+                scene_image_idx=box_in["scene_image_idx"],
+                ref_image_indices=box_in["ref_image_indices"],
+                question_span=box_in["question_span"],
+            )
+        loss_box = compute_stage3_box_loss(box_out, bsamp.get("gt_box"), present=use_pres, step=step)["loss"]
+        (float(args.box_weight) * loss_box).backward()
+
+        # 5. Arm-specific microsteps (Arm 3 Invariance/CF or Arm 4 16K-32K needle)
+        extra_log = ""
+        if args.arm == "full_unified_contrastive":
+            fam = rng.choice(pools["families"])
+            loss_fam = _compute_family_invariance_loss(model, proc, fam, device=device)
+            (float(args.invariance_weight) * loss_fam).backward()
+            extra_log = f" inv={loss_fam.item():.4f} cos_rb={vis_extras.get('cos_rb', 0):.3f}"
+        elif args.arm == "full_unified_32k":
+            n_toks = rng.randint(int(args.needle_min_tokens), int(args.needle_max_tokens))
+            n_items = make_disjoint_needle_batch(
+                rng,
+                target_tokens=n_toks,
+                filler_tokens_per_unit=needle_filler_density,
+            )
+            loss_n, _ = _compute_decision_batch_loss(model, proc, n_items, device=device, max_seq_len=32768)
+            (float(args.needle_weight) * loss_n).backward()
+            extra_log = f" needle({n_toks})={loss_n.item():.4f}"
+
+        if is_dist:
+            for p in all_trainable:
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p.data)
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad.div_(float(world_size))
+
+        torch.nn.utils.clip_grad_norm_(all_trainable, 1.0)
+        optimizer.step()
+
+        if rank == 0 and (step == 1 or step % int(args.log_every) == 0 or step == int(args.steps)):
+            print(
+                f"[{args.arm}] step {step}/{args.steps} lr={optimizer.param_groups[0]['lr']:.2e} "
+                f"txt={loss_txt.item():.4f} vis={loss_vis.item():.4f} aud={loss_aud.item():.4f} box={loss_box.item():.4f}{extra_log}",
+                flush=True,
+            )
+
+    if is_dist:
+        dist.barrier()
+
+    optimizer.zero_grad(set_to_none=True)
+    del optimizer
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    if rank == 0:
+        save_eg2_checkpoint(raw_model, out_dir / "checkpoint", extra_meta={"arm": args.arm, "steps": int(args.steps)})
+        eval_report: dict[str, Any] = {
+            "arm": args.arm,
+            "steps": int(args.steps),
+            "counts": counts,
+            "train_sec": round(time.time() - t0, 2),
+        }
+        # End-of-arm comprehensive certification
+        raw_model.eval()
+        eval_report["vision"] = eval_eg2_vision_real_blank_swapped(
+            raw_model,
+            proc,
+            device=device,
+            include_ood_hf=bool(args.eval_ood_hf),
+            ood_max_per_bench=int(args.ood_max_per_bench),
+        )
+        if args.audio_eval_dir is not None and Path(args.audio_eval_dir).exists():
+            eval_report["audio_sealed"] = eval_eg2_audio_sealed(
+                raw_model, proc, Path(args.audio_eval_dir), device=device
+            )
+        if args.box_eval_manifest is not None and Path(args.box_eval_manifest).is_file():
+            eval_report["box_sealed_150"] = eval_eg2_box_sealed(
+                raw_model, proc, Path(args.box_eval_manifest), device=device
+            )
+        if args.invariance_eval_manifest is not None and Path(args.invariance_eval_manifest).is_file():
+            eval_report["invariance_gate_v1"] = eval_eg2_invariance_gate(
+                raw_model, proc, Path(args.invariance_eval_manifest), device=device
+            )
+        eval_report["needle_32k"] = eval_eg2_needle_32k(
+            raw_model, proc, device=device, long_tokens=int(args.eval_needle_tokens)
+        )
+        eval_report["latency_ms"] = eval_eg2_latency_ms(
+            raw_model, proc, device=device, seq_lengths=(256, 2048, 8192)
+        )
+        (out_dir / "eval_summary.json").write_text(json.dumps(eval_report, indent=2) + "\n", encoding="utf-8")
+        print(f"[eg2-omni] DONE {args.arm} in {time.time() - t0:.1f}s -> {out_dir / 'eval_summary.json'}", flush=True)
+
+    if is_dist:
+        dist.destroy_process_group()
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Herb-EmbeddingGemma2 True-Unified Omni Ablation Trainer")
+    p.add_argument("--smoke-synthetic", action="store_true", help="Run fast offline CPU synthetic smoke test")
+    p.add_argument("--arm", choices=ARMS, default="full_unified")
+    p.add_argument("--model-path", type=str, default=DEFAULT_EG2_MODEL_ID)
+    p.add_argument("--data-root", type=Path, default=Path("/dev/shm/eg2_omni/data_packs"))
+    p.add_argument("--out-dir", type=Path, default=Path("~/bucket/research/embeddinggemma2_omni_v1/full_unified"))
+    p.add_argument("--steps", type=int, default=600)
+    p.add_argument("--batch-text", type=int, default=4)
+    p.add_argument("--batch-vision", type=int, default=4)
+    p.add_argument("--max-text-rows", type=int, default=24000)
+    p.add_argument("--max-vision-per-bucket", type=int, default=8000)
+    p.add_argument("--lr-trunk", type=float, default=1.5e-5)
+    p.add_argument("--lr-towers", type=float, default=5.0e-6)
+    p.add_argument("--lr-head", type=float, default=5.0e-4)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--scalar-mix-stride", type=int, default=2)
+    p.add_argument("--box-weight", type=float, default=0.5)
+    p.add_argument("--contrastive-weight", type=float, default=0.35)
+    p.add_argument("--invariance-weight", type=float, default=0.50)
+    p.add_argument("--needle-weight", type=float, default=0.75)
+    p.add_argument("--needle-min-tokens", type=int, default=16384)
+    p.add_argument("--needle-max-tokens", type=int, default=28000)
+    p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--log-every", type=int, default=25)
+    p.add_argument("--seed", type=int, default=20261202)
+    # Sealed eval paths
+    p.add_argument("--audio-eval-dir", type=Path, default=Path("/dev/shm/eg2_omni/eval_harness/audio_decision_sealed_v1"))
+    p.add_argument("--box-eval-manifest", type=Path, default=Path("/dev/shm/eg2_omni/eval_harness/multi_image_box_sealed_v1/manifest_sealed_v1.jsonl"))
+    p.add_argument("--invariance-eval-manifest", type=Path, default=Path("/dev/shm/eg2_omni/eval_harness/eval_invariance_gate_v1/calibration_split.jsonl"))
+    p.add_argument("--eval-ood-hf", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--ood-max-per-bench", type=int, default=100)
+    p.add_argument("--eval-needle-tokens", type=int, default=32768)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.smoke_synthetic:
+        res = run_synthetic_smoke(arm=args.arm, steps=3)
+        print(json.dumps(res, indent=2))
+        return 0
+    return _train_and_certify(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
