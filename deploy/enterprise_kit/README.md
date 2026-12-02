@@ -1,0 +1,97 @@
+# Herb Enterprise Self-Host VPC Kit
+
+Turnkey, **zero-Python**, single-binary deployment of **`herb-serve`** (Rust/Candle + FlashAttention-2 + Wave 7 BF16 CUDA Graph) inside your private VPC or air-gapped enclave — Apache-2.0 licensed, `~325 MB` container footprint, and **`0` generated tokens** on the wire (`POST /v1/systemone`).
+
+---
+
+## Why Self-Host Herb in Your VPC?
+
+| Capability | Herb Self-Host (`herb-serve`) | Typical 9B–27B Autoregressive Guardrail |
+| :--- | :--- | :--- |
+| **Runtime Footprint** | Single Rust binary (`~325 MB` image, zero Python / zero PyTorch) | `6–15 GB` Python/vLLM/SGLang image |
+| **GPU VRAM (`herb-150m` / `herb-380m`)** | **`~0.6 GiB`** (`150M`) / **`1.01 GiB`** (`380M`) — fits on a single `$0.80/hr` NVIDIA L4 | `18–54 GiB` (`1–4×` A100/H100) |
+| **Live AWS L4 Latency (`p50`)** | **`2.32 ms`** router · **`2.49–2.51 ms`** base · **`3.37–3.72 ms`** span · **`4.34 ms`** `herb-380m` | `360 ms – 23,218 ms` (decode-bound) |
+| **Effective Cost per 1M Decisions** | **`<= $0.37 / 1M`** (`150M` L4) · **`$1.78 / 1M`** (`380M` Workflow Replay) | `$44 – $3,732+ / 1M` |
+| **Data Residency & Egress** | `100%` inside your VPC (`HF_HUB_OFFLINE=1` air-gapped ready, read-only model mount) | External API egress / token logging |
+| **Wire Determinism** | `usage: {"input_tokens": N}` only, `Server-Timing`, `X-Herb-Truncated`, exact UTF-16 span offsets | Variable decode lengths & offset drift |
+
+---
+
+## 3-Command Bring-Up
+
+### 1. Configure Environment
+
+```bash
+cd deploy/enterprise_kit
+cp .env.example .env
+# Edit .env to set a strong HERB_API_KEY (or leave empty on an isolated private subnet)
+```
+
+### 2. Launch Inside Your VPC
+
+```bash
+# Default tier: Herb-150M (all 6 adapters auto-discovered: router, guardrail_tool, span_{pii,ner,hallucination,evidence})
+docker compose up -d
+
+# Optional: add Herb-380M flagship tier (47.92 o1 / 48.64 o4 Official DI 0.3, 4.34 ms L4) on :8001
+docker compose --profile flagship up -d
+
+# Optional: add Herb-Omni v3 multimodal tier (vision, audio, cross-ref 2D box) on :8002
+docker compose --profile multimodal up -d
+
+# Optional: CPU-only local dev / CI smoke on :8003 (no GPU required)
+docker compose --profile cpu up -d
+```
+
+### 3. Verify Health & Run the Zero-Dependency Smoke Test
+
+```bash
+curl -sS http://localhost:8000/health
+python3 examples/quickstart_systemone.py --base-url http://localhost:8000 --api-key "$HERB_API_KEY"
+```
+
+---
+
+## Air-Gapped / Zero-Internet Enclave Mode
+
+1. Pre-fetch the Apache-2.0 weights on a staging bastion into `./models/herb-150m` (or `./models/herb-380m`, `./models/herb-omni-v3`):
+   ```bash
+   hf download ericlewis/herb-150m --local-dir ./models/herb-150m
+   ```
+2. Set the following in `.env`:
+   ```dotenv
+   HF_HUB_OFFLINE=1
+   HERB_150M_MODEL_DIR=/repository
+   HERB_150M_LOCAL_PATH=./models/herb-150m
+   ```
+3. Run `docker compose up -d`. The model directory is mounted `:ro` (read-only), and `herb-serve` never makes outbound network requests.
+
+---
+
+## Hardware & Acceleration Policy
+
+| GPU Class | Recommended Flags | Verified Single-Question `infer p50` | Notes |
+| :--- | :--- | ---: | :--- |
+| **AWS NVIDIA L4 (`sm_89`, `24 GiB`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `HERB_WARMUP=true` | **`2.32–2.51 ms`** (`150M`) · **`4.34 ms`** (`380M`) | Exact `0.000000` CUDA-Graph parity vs eager BF16; `32K` context (`HERB_MAX_SEQ_LEN=32768`) |
+| **NVIDIA Blackwell GB10 / RTX 5090 / PRO 6000 (`sm_120`/`sm_121`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=true`, `HERB_WARMUP=true` | **`1.96 ms`** (`150M`) · **`3.30 ms`** (`380M`) | Native cuBLASLt FP8 E4M3FN Tensor Cores (`<= 0.0107` / `0.0210` max diff) |
+| **CPU-Only Dev / CI** | `--profile cpu` (`HERB_DEVICE=cpu`, `HERB_DTYPE=fp32`) | — | Zero-GPU contract testing against identical `/v1/systemone` OpenAPI 3.1 contract |
+
+---
+
+## Production Security, Observability & Context Headers
+
+- **Bearer Authentication:** Set `HERB_API_KEY` (or comma-separated `HERB_API_KEYS` for zero-downtime key rotation). `/health` remains unauthenticated for load-balancer probes; `/v1/systemone` and `/v1/models` enforce `Authorization: Bearer <token>`.
+- **`Server-Timing` Telemetry:** Every response emits `parse`, `decode`, `media_pre`, `media_enc`, `queue`, `infer`, and `total` durations in milliseconds for Prometheus / OpenTelemetry scraping.
+- **32K Context & Overflow Guard:** Default `HERB_MAX_SEQ_LEN=32768` and `HERB_MAX_BATCH_TOKENS=32768`. When `HERB_ON_OVERFLOW=truncate` clips an oversized state, `herb-serve` emits `X-Herb-Truncated: true` so callers can detect truncation deterministically (or set `HERB_ON_OVERFLOW=error` for strict `HTTP 400` rejection).
+- **Zero-Latency Custom Domain LoRAs:** See [`examples/custom_lora_workflow.md`](examples/custom_lora_workflow.md) for merging custom domain LoRAs into drop-in checkpoints (`0.00 ms` tax) or hot-mounting isolated `adapters/*.safetensors`.
+
+---
+
+## Included Files & Verification
+
+- [`docker-compose.yml`](docker-compose.yml) — Multi-profile VPC Compose stack (`herb-150m`, `flagship`, `multimodal`, `cpu`)
+- [`.env.example`](.env.example) — Documented environment template
+- [`examples/quickstart_systemone.py`](examples/quickstart_systemone.py) — Zero-dependency Python smoke & onboarding client
+- [`examples/custom_lora_workflow.md`](examples/custom_lora_workflow.md) — Merged `0 ms` & multi-adapter custom LoRA workflow
+- Canonical OpenAPI 3.1 contract: [`docs/openapi_systemone.yaml`](../../docs/openapi_systemone.yaml)
+- Automated contract test: `pytest tests/test_enterprise_kit.py -v`
