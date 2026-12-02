@@ -1,0 +1,192 @@
+# Herb Enterprise Self-Host VPC Kit (`herb-serve` Zero-Python Rust/Candle)
+#
+# Quickstart (default: Herb-150M on GPU port 8000):
+#   cp .env.example .env
+#   docker compose up -d
+#
+# Optional profiles:
+#   docker compose --profile flagship up -d     # + Herb-380M (47.92 o1 / 48.64 o4 DI 0.3) on :8001
+#   docker compose --profile multimodal up -d   # + Herb-Omni v3 (EarlyInline vision/audio/box) on :8002
+#   docker compose --profile cpu up -d          # CPU-only local dev/CI (no NVIDIA GPU required) on :8003
+#
+# Air-gapped VPC mode:
+#   Pre-download weights to ./models/<repo> and set HF_MODEL_DIR=/repository
+#   with HF_HUB_OFFLINE=1 (models volume is mounted read-only).
+
+services:
+  herb-150m:
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    container_name: herb-150m-vpc
+    restart: unless-stopped
+    ports:
+      - "${HERB_150M_PORT:-8000}:8000"
+    environment:
+      HF_MODEL_DIR: ${HERB_150M_MODEL_DIR:-ericlewis/herb-150m}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      HERB_DEVICE: ${HERB_DEVICE:-cuda}
+      HERB_DTYPE: ${HERB_DTYPE:-auto}
+      HERB_CUDA_GRAPH: ${HERB_CUDA_GRAPH:-true}
+      HERB_NATIVE_FP8_GEMM: ${HERB_NATIVE_FP8_GEMM:-false}
+      HERB_WARMUP: ${HERB_WARMUP:-true}
+      HERB_MAX_SEQ_LEN: ${HERB_MAX_SEQ_LEN:-32768}
+      HERB_MAX_BATCH_TOKENS: ${HERB_MAX_BATCH_TOKENS:-32768}
+      HERB_MAX_BATCH_SIZE: ${HERB_MAX_BATCH_SIZE:-32}
+      HERB_BATCH_WAIT_US: ${HERB_BATCH_WAIT_US:-500}
+      HERB_ON_OVERFLOW: ${HERB_ON_OVERFLOW:-truncate}
+      HERB_API_KEY: ${HERB_API_KEY:-}
+      HERB_MODEL_NAME: ${HERB_150M_MODEL_NAME:-herb-150m}
+      HERB_MODEL_ALIASES: ${HERB_150M_MODEL_ALIASES:-herb-150m,herb-latest,jev-latest,ericlewis/herb-150m}
+    volumes:
+      - ${HERB_150M_LOCAL_PATH:-./models/herb-150m}:/repository:ro
+      - herb-hf-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"\\\"status\\\":\\\"ok\\\"\" <&3'",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  herb-380m:
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    container_name: herb-380m-vpc
+    profiles: ["flagship"]
+    restart: unless-stopped
+    ports:
+      - "${HERB_380M_PORT:-8001}:8000"
+    environment:
+      HF_MODEL_DIR: ${HERB_380M_MODEL_DIR:-ericlewis/herb-380m}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      HERB_DEVICE: ${HERB_DEVICE:-cuda}
+      HERB_DTYPE: ${HERB_DTYPE:-auto}
+      HERB_CUDA_GRAPH: ${HERB_CUDA_GRAPH:-true}
+      HERB_NATIVE_FP8_GEMM: ${HERB_NATIVE_FP8_GEMM:-false}
+      HERB_WARMUP: ${HERB_WARMUP:-true}
+      HERB_MAX_SEQ_LEN: ${HERB_MAX_SEQ_LEN:-32768}
+      HERB_MAX_BATCH_TOKENS: ${HERB_MAX_BATCH_TOKENS:-32768}
+      HERB_MAX_BATCH_SIZE: ${HERB_MAX_BATCH_SIZE:-32}
+      HERB_BATCH_WAIT_US: ${HERB_BATCH_WAIT_US:-500}
+      HERB_ON_OVERFLOW: ${HERB_ON_OVERFLOW:-truncate}
+      HERB_API_KEY: ${HERB_API_KEY:-}
+      HERB_MODEL_NAME: ${HERB_380M_MODEL_NAME:-herb-380m}
+      HERB_MODEL_ALIASES: ${HERB_380M_MODEL_ALIASES:-herb-380m,herb-380m-latest,ericlewis/herb-380m}
+    volumes:
+      - ${HERB_380M_LOCAL_PATH:-./models/herb-380m}:/repository:ro
+      - herb-hf-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"\\\"status\\\":\\\"ok\\\"\" <&3'",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 45s
+
+  herb-omni-v3:
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    container_name: herb-omni-v3-vpc
+    profiles: ["multimodal"]
+    restart: unless-stopped
+    ports:
+      - "${HERB_OMNI_PORT:-8002}:8000"
+    environment:
+      HF_MODEL_DIR: ${HERB_OMNI_MODEL_DIR:-ericlewis/herb-omni-v3}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      HERB_DEVICE: ${HERB_DEVICE:-cuda}
+      HERB_DTYPE: ${HERB_DTYPE:-auto}
+      HERB_CUDA_GRAPH: "false"
+      HERB_NATIVE_FP8_GEMM: "false"
+      HERB_WARMUP: ${HERB_WARMUP:-true}
+      HERB_MAX_SEQ_LEN: ${HERB_MAX_SEQ_LEN:-32768}
+      HERB_MAX_BATCH_TOKENS: ${HERB_MAX_BATCH_TOKENS:-32768}
+      HERB_MAX_BATCH_SIZE: ${HERB_MAX_BATCH_SIZE:-16}
+      HERB_BATCH_WAIT_US: ${HERB_BATCH_WAIT_US:-500}
+      HERB_ON_OVERFLOW: ${HERB_ON_OVERFLOW:-truncate}
+      HERB_API_KEY: ${HERB_API_KEY:-}
+      HERB_MODEL_NAME: ${HERB_OMNI_MODEL_NAME:-herb-omni-v3}
+      HERB_MODEL_ALIASES: ${HERB_OMNI_MODEL_ALIASES:-herb-omni-v3,herb-omni,herb-omni-latest,ericlewis/herb-omni-v3}
+    volumes:
+      - ${HERB_OMNI_LOCAL_PATH:-./models/herb-omni-v3}:/repository:ro
+      - herb-hf-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"\\\"status\\\":\\\"ok\\\"\" <&3'",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  herb-150m-cpu:
+    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    container_name: herb-150m-cpu-dev
+    profiles: ["cpu"]
+    restart: unless-stopped
+    ports:
+      - "${HERB_CPU_PORT:-8003}:8000"
+    environment:
+      HF_MODEL_DIR: ${HERB_150M_MODEL_DIR:-ericlewis/herb-150m}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      HERB_DEVICE: "cpu"
+      HERB_DTYPE: "fp32"
+      HERB_CUDA_GRAPH: "false"
+      HERB_NATIVE_FP8_GEMM: "false"
+      HERB_WARMUP: "true"
+      HERB_MAX_SEQ_LEN: ${HERB_MAX_SEQ_LEN:-32768}
+      HERB_MAX_BATCH_TOKENS: ${HERB_MAX_BATCH_TOKENS:-32768}
+      HERB_ON_OVERFLOW: ${HERB_ON_OVERFLOW:-truncate}
+      HERB_API_KEY: ${HERB_API_KEY:-}
+      HERB_MODEL_NAME: ${HERB_150M_MODEL_NAME:-herb-150m}
+      HERB_MODEL_ALIASES: ${HERB_150M_MODEL_ALIASES:-herb-150m,herb-latest,ericlewis/herb-150m}
+    volumes:
+      - ${HERB_150M_LOCAL_PATH:-./models/herb-150m}:/repository:ro
+      - herb-hf-cache:/root/.cache/huggingface
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"\\\"status\\\":\\\"ok\\\"\" <&3'",
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  herb-hf-cache:
