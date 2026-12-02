@@ -17,7 +17,7 @@ tags:
 
 # Herb-380M (`ericlewis/herb-380m` `v1.0.0` · Cluster L `soup_h380_v3_top3_wise95`)
 
-> **Flagship System One Decision Model — `47.92` (`o1`) / `48.64` (`o4`) Official 140k Decision Index `0.3` (`+5.70` over `Herb-150M`), `5.24 ms` Rust/Candle BF16 CUDA-Graph serving (`1,010 MiB` VRAM), and zero generated tokens.**
+> **Flagship System One Decision Model — `47.92` (`o1`) / `48.64` (`o4`) Official 140k Decision Index `0.3` (`+5.70` over `Herb-150M`), `4.34 ms` live AWS L4 BF16 CUDA-Graph serving (`1,010 MiB` VRAM), and zero generated tokens.**
 
 **Herb-380M** (`380.8M` parameters, `768.3 MB` BF16, `32K` context, Apache-2.0) scales the `Herb` System One decision architecture onto [`dmis-lab/UltraBERT-380M`](https://huggingface.co/dmis-lab/UltraBERT-380M) (`L=24` layers, `H=1024`, `I=3072`, `8` heads, `head_dim=128`) with a `width=512` `PortableHybridSetAttentionHead` (`sab_heads=8`, `sab_ffn=1024`, `scalar_mix_stride=4`, scalar `rank_gate []`). Because `Herb-380M` shares the exact same `24`-layer depth as `Herb-150M`, it adds only **`+0.20 ms` (`+4.0%`)** over `Herb-150M` on GB10 while fitting in **`1,010 MiB` VRAM** (`4.2%` of a single NVIDIA L4).
 
@@ -68,13 +68,15 @@ Certified independently on GPU (`herb_380m_v3_wise95_grade_20261202.json`):
 
 ### 3. Wave 7 Rust/Candle Serving & Parity Certification (`herb-serve`)
 
-Certified independently via `scripts/certify_herb380m_rust.py` (`herb_380m_v3_wise95_rust_cert_20261202.json`, NVIDIA GB10 `--features cuda,flash-attn`, zero NaNs, zero generated tokens):
+Certified live on AWS NVIDIA L4 (`ericlewis/herb-380m-rs`, `rust-sha-fc4b598`, `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `11/11` smoke PASS, `0` generated tokens) and independently via `scripts/certify_herb380m_rust.py` (`herb_380m_v3_wise95_rust_cert_20261202.json`, NVIDIA GB10 `--features cuda,flash-attn`, zero NaNs):
 
-| Precision | Total Size | Peak VRAM | Cold Start | PyTorch Max Abs Diff | GB10 `1q_noul` p50 (p95) | GB10 `3q_mixed` / `10q_short` p50 | Prod Status |
+- **Live AWS NVIDIA L4 (`warm x10`, `Server-Timing`):** `noul_1q` **`4.34 ms`** infer (`p95 4.35 ms`, `total 4.72 ms`) · `choice_1q` **`4.34 ms`** (`p95 4.36 ms`, `total 4.68 ms`) · `score_1q` **`4.36 ms`** (`p95 4.36 ms`, `total 4.70 ms`) · `mixed_2q` **`5.46 ms`** (`p95 5.55 ms`, `total 6.02 ms`).
+
+| Precision | Total Size | Peak VRAM | Cold Start | PyTorch Max Abs Diff | Live AWS L4 `1q` p50 | GB10 `1q_noul` p50 (p95) | Prod Status |
 | :--- | ---: | ---: | ---: | :---: | ---: | ---: | :--- |
-| **BF16 CUDA Graph** (`HERB_CUDA_GRAPH=true`) | `768.3 MB` | **`1,010 MiB`** (`4.2%` L4) | `1.25 s` | **`0.005919`** (`<= 0.01`, `0.000000` graph diff) | **`5.24 ms`** (`5.81 ms`, `169.2 QPS`) | `6.94 ms` / `12.23 ms` | **Production Default (`herb-380m-rs`)** |
+| **BF16 CUDA Graph** (`HERB_CUDA_GRAPH=true`) | `768.3 MB` | **`1,010 MiB`** (`4.2%` L4) | `1.25 s` | **`0.005919`** (`<= 0.01`, `0.000000` graph diff) | **`4.34–4.36 ms`** (`total 4.68–4.72 ms`) | `5.24 ms` (`5.81 ms`, `169.2 QPS`) | **Production Live (`herb-380m-rs`)** |
 | **FP32** (reference parity) | `1,536 MB` | — | `1.03 s` | **`8.80e-07`** (`<= 1e-5`) | — | — | Parity reference |
-| **W8A16 FP8** (`31.574 dB` mean / `31.537 dB` min SNR) | `442.2 MB` | `1,042 MiB` | `1.75 s` | `0.0552` (`> 0.05` tol) | `5.41 ms` (`6.23 ms`) | `7.05 ms` / `12.63 ms` | Deferred (`HERB_NATIVE_FP8_GEMM=false` in prod) |
+| **W8A16 FP8** (`31.574 dB` mean / `31.537 dB` min SNR) | `442.2 MB` | `1,042 MiB` | `1.75 s` | `0.0552` (`> 0.05` tol) | — | `5.41 ms` (`6.23 ms`) | Deferred (`HERB_NATIVE_FP8_GEMM=false` in prod) |
 
 ---
 
