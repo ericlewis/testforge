@@ -978,7 +978,7 @@ impl SpatialBoxHeadV3 {
     }
 
     /// Forward pass with optional zero-param peak-windowed half-plane edge prior
-    /// (`max_r=0.26, pen=35.0`), enabled for cross-image / reference-guided passes.
+    /// (`max_r=1.0, pen=35.0`), enabled for cross-image / reference-guided passes.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_single_with_peak_window(
         &self,
@@ -1104,7 +1104,7 @@ impl SpatialBoxHeadV3 {
             let peak_flat = mask_logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()? as usize;
             let py_peak = ((peak_flat / wp) as f64 + 0.5) / (hp as f64);
             let px_peak = ((peak_flat % wp) as f64 + 0.5) / (wp as f64);
-            const MAX_R: f64 = 0.26;
+            const MAX_R: f64 = 1.0;
             const PEN: f64 = 35.0;
             let (pt, pb) = Self::peak_window_edges(&y_top_logits, &y_bot_logits, &ys_t, py_peak, MAX_R, PEN)?;
             let (pl, pr) = Self::peak_window_edges(&x_left_logits, &x_right_logits, &xs_t, px_peak, MAX_R, PEN)?;
@@ -1572,16 +1572,19 @@ mod tests {
         assert!(0.0 <= pred_ref.left && pred_ref.left <= pred_ref.right && pred_ref.right <= 1.0);
         assert!(pred_ref.confidence.is_finite() && (0.0..=1.0).contains(&pred_ref.confidence));
 
-        // Direct peak_window_edges check: peak at 0.75 suppresses distractor at 0.10 (> max_r=0.26 away)
-        let coords = Tensor::from_vec(vec![0.10f32, 0.55, 0.75, 0.90], 4, &dev)?;
-        let lo_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 0.0], 4, &dev)?;
-        let hi_logits = Tensor::from_vec(vec![0.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
-        let (p_lo, p_hi) = SpatialBoxHeadV3::peak_window_edges(&lo_logits, &hi_logits, &coords, 0.75, 0.26, 35.0)?;
+        // Direct peak_window_edges check with max_r=1.0:
+        // Allows full-frame 0.85x0.85 boxes (e.g. lo at 0.05, hi at 0.90) with off-center peak at 0.75,
+        // while still enforcing half-plane ordering (lo <= peak <= hi).
+        let coords = Tensor::from_vec(vec![0.05f32, 0.55, 0.75, 0.90], 4, &dev)?;
+        let lo_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let hi_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let (p_lo, p_hi) = SpatialBoxHeadV3::peak_window_edges(&lo_logits, &hi_logits, &coords, 0.75, 1.0, 35.0)?;
         let p_lo_v = p_lo.to_vec1::<f32>()?;
         let p_hi_v = p_hi.to_vec1::<f32>()?;
-        assert!(p_lo_v[0] < 0.02, "distant distractor at 0.10 should be suppressed, got {}", p_lo_v[0]);
-        assert!(p_lo_v[1] > 0.4, "in-window coordinate 0.55 should retain mass, got {}", p_lo_v[1]);
-        assert!(p_hi_v[3] > 0.9, "in-window hi coordinate 0.90 should dominate, got {}", p_hi_v[3]);
+        assert!(p_lo_v[0] > 0.9, "full-frame lo coordinate 0.05 must not be clipped at max_r=1.0, got {}", p_lo_v[0]);
+        assert!(p_lo_v[3] < 0.02, "lo coordinate 0.90 > peak 0.75 must be suppressed, got {}", p_lo_v[3]);
+        assert!(p_hi_v[0] < 1e-4, "hi coordinate 0.05 < peak 0.75 must be suppressed, got {}", p_hi_v[0]);
+        assert!(p_hi_v[3] > 0.9, "full-frame hi coordinate 0.90 must dominate, got {}", p_hi_v[3]);
         Ok(())
     }
 }
