@@ -1261,8 +1261,15 @@ def _discover_extra_gate_paths(gate_dir: Path | None, explicit_paths: Sequence[P
     if gate_dir is not None:
         gdir = Path(gate_dir).expanduser()
         if gdir.is_dir():
-            for pat in ("eval_invariance_gate*.jsonl*", "eval_invariance_gate*.parquet"):
-                found.extend(sorted(gdir.glob(pat)))
+            for pat in (
+                "eval_invariance_gate*.jsonl*",
+                "eval_invariance_gate*.parquet",
+                "eval_invariance_gate*/*.jsonl*",
+                "eval_invariance_gate*/*.parquet",
+            ):
+                for match in sorted(gdir.glob(pat)):
+                    if match.is_file() and match not in found:
+                        found.append(match)
     for p in explicit_paths:
         ep = Path(p).expanduser()
         if ep.is_file() and ep not in found:
