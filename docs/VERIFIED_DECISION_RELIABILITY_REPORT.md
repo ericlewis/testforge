@@ -168,11 +168,12 @@ curl -sS -i https://herb.ericlewis.ai/v1/systemone \
 ### 8.2 Offline Harness & Zero-Drift Docs Verification
 
 ```bash
-# 1. Verify reliability evaluation harnesses & firewall tests
-uvx pytest tests/test_eval_repeatability_1500.py \
-           tests/test_eval_invariance_stress_v1.py \
-           tests/test_eval_workflow_replay_v1.py \
-           tests/test_build_failure_family_pack_v1.py -v
+# 1. Verify reliability evaluation harnesses & firewall tests (`--with pyarrow` for Parquet pack tests)
+uv run --with pytest --with pyarrow --python .venv/bin/python pytest \
+  tests/test_eval_repeatability_1500.py \
+  tests/test_eval_invariance_stress_v1.py \
+  tests/test_eval_workflow_replay_v1.py \
+  tests/test_build_failure_family_pack_v1.py -v
 
 # 2. Verify zero-drift docs guard (wire contract, links, and docs/INDEX.md completeness)
 .venv/bin/python scripts/verify_docs_drift.py --strict
