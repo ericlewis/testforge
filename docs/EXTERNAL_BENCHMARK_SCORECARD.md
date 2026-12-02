@@ -6,6 +6,10 @@
 
 | Model / Variant | Params / Size | Acc@50 | Acc@75 | PointAcc | mIoU | Absent FP (30 absent) | Source Receipt |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, `SEALED150`, `GO`)** | `herb-serve` Rust (`0.0019–0.0027` text diff) | **70.00%** | — | — | **0.5976** | **0.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |
+| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, blind `REAL200`, `GO`)** | `herb-serve` Rust (Vision `+27.3pp`, Audio `87.5% @ 12.4ms`) | **64.00%** | — | — | **0.5484** | **10.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |
+| **Herb `SpatialBoxHeadV3` + `box_lora` (`51c1318`, `SEALED150`, `GO`)** | `14.8 MB` LoRA (`0.0` drift) | **70.00%** | — | **91.67%** | **0.5915** | **6.67%** | `box_adaptive_51c1318_qa_cert_20261202.json` |
+| **Herb `SpatialBoxHeadV3` + `box_lora` (`51c1318`, blind `REAL200`, `GO`)** | `14.8 MB` LoRA (`0.0` drift) | **66.67%** (`16.7×`) | **30.00%** | — | **0.5582** (`3.03×`) | **10.00%** | `box_adaptive_51c1318_qa_cert_20261202.json` |
 | **Herb `SpatialBoxHead v2.5` (Rust-spec)** | `117K` (`459 KB`) | **—** | **—** | **—** | **—** | — | `pilot2_report.json` |
 | Herb `SpatialBoxHead v2.5` (full adapter) | adapter | — | — | — | — | — | `pilot2_report.json` |
 | Herb-Omni v2.1 prod baseline (`zs_a_prod_single`) | `343.4M` | 0.83% | 0.83% | 3.33% | 0.0548 | 3.33% | `pilot2_report.json` |
@@ -28,6 +32,10 @@
 | `Cluster E di435 winner` (`o1`) | `True` | **42.80** | 57.07 | 38.36 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/scores.json` |
 | `Cluster E di435 winner` (`o4`) | `True` | **43.06** | 57.24 | 38.82 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/scores.json` |
 | **`Herb-380M Cluster H` (`soup_ch_380m_noul_repaired`, `o1`)** | `True` | **45.45** | 58.94 | 42.14 | `140,178` | `eval_harness/herb380m_cluster_h_repaired_di03_o1/scores.json` |
+| **`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o1`)** | `True` | **47.92** | 61.26 | 44.48 | `140,603` | `research/herb_380m_v3_campaign/di03_full_o1_winner/summary.json` |
+| **`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o4`)** | `True` | **48.64** | 61.77 | 45.17 | `140,603` | `research/herb_380m_v3_campaign/di03_full_o4_winner/summary.json` |
+| `Herb-150M <- 380M v3 KD` (`wise_hid20_w35`, `o1`, archived) | `True` | **42.67** | 56.94 | 38.41 | `140,603` | `research/herb_150m_from_380m_v3_kd_warm_campaign/di03_full_o1_winner/summary.json` |
+| `Herb-150M <- 380M v3 KD` (`wise_hid20_w35`, `o4`, archived) | `True` | **42.81** | 57.04 | 38.67 | `140,603` | `research/herb_150m_from_380m_v3_kd_warm_campaign/di03_full_o4_winner/summary.json` |
 
 ## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)
 

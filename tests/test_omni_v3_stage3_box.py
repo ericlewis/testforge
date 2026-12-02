@@ -254,3 +254,191 @@ def test_spatial_box_head_v3_peak_window_focuses_on_cross_ref_and_preserves_sing
     assert out_single["box"].shape == (4,)
 
 
+def test_spatial_box_head_v3_cross_ref_unclamped_full_frame_085() -> None:
+    """Verify Mask-Adaptive 2D-CC Peak Window expands to full-frame 0.85x0.85 real objects
+    while staying tight on tiny icons with disconnected distractors."""
+    from testforge.modeling.herb_omni_v3 import SpatialBoxHeadV3, box_iou_and_giou
+
+    torch.manual_seed(7)
+    head = SpatialBoxHeadV3(vis_dim=32, text_dim=32, hidden_dim=32).eval()
+    hp, wp = 16, 16
+    ctx = torch.zeros(16, 32)
+    ref = torch.zeros(9, 32)
+    ref[:, 1] = 1.0
+
+    # 1. Direct pure-math check: tiny 2x2 icon at (1..2, 1..2) + disconnected distractor at (13..14, 13..14)
+    tiny_mask = torch.full((hp, wp), -4.0)
+    tiny_mask[1:3, 1:3] = 3.0
+    tiny_mask[13:15, 13:15] = 2.5  # disconnected distractor
+    rt, rb, rl, rr = SpatialBoxHeadV3._compute_adaptive_peak_radii(tiny_mask, 1, 1)
+    assert rt < 0.25 and rb < 0.25 and rl < 0.25 and rr < 0.25, (
+        f"Expected tight radii around tiny icon despite distractor, got {(rt, rb, rl, rr)}"
+    )
+
+    # 2. Direct pure-math check: contiguous full-frame 0.85x0.85 object [1..14, 1..14] with off-center peak (4, 4)
+    big_mask = torch.full((hp, wp), -4.0)
+    big_mask[1:15, 1:15] = 2.5
+    big_mask[4, 4] = 3.5
+    bt, bb, bl, br = SpatialBoxHeadV3._compute_adaptive_peak_radii(big_mask, 4, 4)
+    assert bb > 0.65 and br > 0.65, f"Expected expanded radii for full-frame object, got {(bt, bb, bl, br)}"
+
+    # 3. Full forward_single check: contiguous 0.85x0.85 foreground matches across [1..14, 1..14]
+    vis = torch.zeros(hp * wp, 32)
+    vis[:, 0] = 1.0
+    for r in range(1, 15):
+        for c in range(1, 15):
+            vis[r * wp + c] = ref[4]
+    # Make (4, 4) the slight peak inside the contiguous full-frame object
+    vis[4 * wp + 4, 1] = 2.0
+
+    with torch.no_grad():
+        head.mask_to_y_edges.weight.zero_()
+        head.mask_to_y_edges.bias.zero_()
+        head.mask_to_x_edges.weight.zero_()
+        head.mask_to_x_edges.bias.zero_()
+
+    orig_y_head = head.y_head
+    orig_x_head = head.x_head
+
+    class _EdgeDriver(nn.Module):
+        def __init__(self, low_idx: int, high_idx: int) -> None:
+            super().__init__()
+            self.low_idx = low_idx
+            self.high_idx = high_idx
+
+        def forward(self, feat: torch.Tensor) -> torch.Tensor:
+            n = int(feat.shape[0])
+            out = torch.zeros((n, 4), device=feat.device, dtype=feat.dtype)
+            out[:, 0] = -8.0
+            out[:, 1] = -8.0
+            out[self.low_idx, 0] = 8.0
+            out[self.high_idx, 1] = 8.0
+            return out
+
+    head.y_head = _EdgeDriver(1, 14)
+    head.x_head = _EdgeDriver(1, 14)
+    try:
+        with torch.no_grad():
+            out_cross = head.forward_single(ctx, 4, 4, vis, hp, wp, ref_vis_patches=[ref], ref_grids=[(3, 3)])
+    finally:
+        head.y_head = orig_y_head
+        head.x_head = orig_x_head
+
+    pred = out_cross["box"]
+    y1, x1, y2, x2 = pred.tolist()
+    peak_flat = int(out_cross["mask_logits"].argmax().item())
+    py_peak = (float(peak_flat // wp) + 0.5) / float(hp)
+    px_peak = (float(peak_flat % wp) + 0.5) / float(wp)
+    # Half-plane ordering preserved around peak + full-frame 0.85x0.85 unclipped!
+    assert y1 <= py_peak <= y2 and x1 <= px_peak <= x2, f"Half-plane broken: box={pred.tolist()}, peak=({py_peak},{px_peak})"
+    assert (y2 - y1) > 0.78 and (x2 - x1) > 0.78, f"Box still clamped: h={y2-y1:.3f}, w={x2-x1:.3f}"
+    gt = torch.tensor([0.075, 0.075, 0.925, 0.925], dtype=torch.float32)
+    iou, _ = box_iou_and_giou(pred, gt)
+    assert float(iou.item()) > 0.85, f"Expected full-frame IoU > 0.85, got {iou.item():.4f}"
+
+
+def test_real_box_grounding_pool_and_cli_flags(tmp_path) -> None:
+    import json
+    import random
+    import sys
+    from pathlib import Path
+    from PIL import Image
+
+    repo = Path(__file__).resolve().parent.parent
+    for p in (str(repo / "src"), str(repo / "scripts")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    from train_omni_v3_stage3_box import (
+        build_stage3_box_arg_parser,
+        load_real_box_grounding_pool,
+        sample_real_or_procedural_box_pair,
+    )
+
+    # Create tiny real_box_grounding_v1 fixture matching #1057 schema
+    img_dir = tmp_path / "images" / "s00"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (200, 50, 50)).save(img_dir / "sc1.jpg")
+    Image.new("RGB", (32, 32), (50, 200, 50)).save(img_dir / "ex1.jpg")
+    Image.new("RGB", (64, 64), (50, 50, 200)).save(img_dir / "sc2.jpg")
+    Image.new("RGB", (32, 32), (200, 200, 50)).save(img_dir / "ex2.jpg")
+
+    rows = [
+        {
+            "id": "rbg_000001",
+            "split": "train",
+            "source": "hao05/refcocoplus_train",
+            "license": "MIT",
+            "license_tier": "commercial_clean",
+            "regime": "full_scene",
+            "present": True,
+            "gt_box": [0.1, 0.2, 0.6, 0.7],
+            "scene_rel": "images/s00/sc1.jpg",
+            "exemplar_rel": "images/s00/ex1.jpg",
+            "scene_path": "/nonexistent/abs/path/sc1.jpg",
+            "exemplar_path": "/nonexistent/abs/path/ex1.jpg",
+            "description": "red square",
+        },
+        {
+            "id": "rbg_000002",
+            "split": "train",
+            "source": "hao05/refcocoplus_train",
+            "license": "MIT",
+            "license_tier": "commercial_clean",
+            "regime": "same_scene_hard_neg",
+            "present": False,
+            "gt_box": None,
+            "scene_rel": "images/s00/sc2.jpg",
+            "exemplar_rel": "images/s00/ex2.jpg",
+            "scene_path": "/nonexistent/abs/path/sc2.jpg",
+            "exemplar_path": "/nonexistent/abs/path/ex2.jpg",
+            "description": "absent item",
+        },
+        {
+            "id": "rbg_leaked_val",
+            "split": "val",
+            "present": True,
+            "gt_box": [0.1, 0.1, 0.5, 0.5],
+            "scene_rel": "images/s00/sc1.jpg",
+            "exemplar_rel": "images/s00/ex1.jpg",
+        },
+    ]
+    (tmp_path / "shard_00.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    (tmp_path / "eval_firewall_receipt.json").write_text(
+        json.dumps({"verdict": "GO", "total_violations": 0}), encoding="utf-8"
+    )
+
+    pres, ab = load_real_box_grounding_pool(tmp_path, require_firewall_go=True)
+    assert len(pres) == 1 and len(ab) == 1  # val split excluded; scene_rel resolved over nonexistent abs path!
+    assert pres[0]["gt_box"] == [0.1, 0.2, 0.6, 0.7]
+
+    rng = random.Random(42)
+    s_p = sample_real_or_procedural_box_pair(
+        rng, absent_prob=0.0, real_present_pool=pres, real_absent_pool=ab, real_box_prob=1.0
+    )
+    assert s_p["present"] is True and s_p["gt_box"] == [0.1, 0.2, 0.6, 0.7]
+    s_a = sample_real_or_procedural_box_pair(
+        rng, absent_prob=1.0, real_present_pool=pres, real_absent_pool=ab, real_box_prob=1.0
+    )
+    assert s_a["present"] is False and s_a["gt_box"] is None
+
+    parser = build_stage3_box_arg_parser()
+    parsed = parser.parse_args(
+        [
+            "--base-v114", "/tmp/b",
+            "--omni-v21", "/tmp/o",
+            "--w25-ckpt", "/tmp/w.safetensors",
+            "--sealed-box-manifest", "/tmp/m.jsonl",
+            "--out-dir", "/tmp/out",
+            "--init-box-head", "/tmp/bh.safetensors",
+            "--init-box-lora", "/tmp/bl.safetensors",
+            "--real-box-dir", str(tmp_path),
+            "--real-box-prob", "0.85",
+        ]
+    )
+    assert parsed.real_box_dir == tmp_path
+    assert parsed.real_box_prob == 0.85
+    assert str(parsed.init_box_head) == "/tmp/bh.safetensors"
+    assert str(parsed.init_box_lora) == "/tmp/bl.safetensors"
+
+

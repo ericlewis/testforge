@@ -214,6 +214,31 @@ pub struct TokenizerConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccelConfig {
+    pub cuda_graph: bool,
+    pub native_fp8: bool,
+}
+
+impl AccelConfig {
+    pub fn from_env() -> Self {
+        let parse = |key: &str| {
+            std::env::var(key)
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(false)
+        };
+        Self {
+            cuda_graph: parse("HERB_CUDA_GRAPH"),
+            native_fp8: parse("HERB_NATIVE_FP8_GEMM"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub vision: bool,
     pub audio: bool,
@@ -223,6 +248,8 @@ pub struct ModelCapabilities {
     pub span: bool,
     #[serde(default)]
     pub router: bool,
+    #[serde(default)]
+    pub guardrail_tool: bool,
 }
 
 fn default_siglip_hidden() -> usize {
@@ -381,6 +408,15 @@ fn default_aud_fusion_layers() -> usize {
 fn default_box_head_dim() -> usize {
     320
 }
+fn default_v3_image_tokens() -> usize {
+    crate::model::omni_v3::DEFAULT_IMAGE_TOKENS
+}
+fn default_v3_highres_box_tokens() -> usize {
+    crate::model::omni_v3::HIGHRES_BOX_TOKENS
+}
+fn default_v3_shared_state_sdpa_max_len() -> usize {
+    crate::model::omni_v3::SHARED_STATE_DENSE_SDPA_MAX_LEN
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HerbMultimodalConfig {
@@ -438,6 +474,17 @@ pub struct HerbMultimodalConfig {
 
     #[serde(default = "default_box_head_dim")]
     pub box_head_dim: usize,
+
+    #[serde(default)]
+    pub fusion_mode: crate::model::omni_v3::FusionMode,
+    #[serde(default)]
+    pub box_head_version: Option<usize>,
+    #[serde(default = "default_v3_image_tokens")]
+    pub default_image_tokens: usize,
+    #[serde(default = "default_v3_highres_box_tokens")]
+    pub highres_box_tokens: usize,
+    #[serde(default = "default_v3_shared_state_sdpa_max_len")]
+    pub shared_state_sdpa_max_len: usize,
 
     #[serde(default = "default_cal")]
     pub vision_cal_a: Vec<f32>,

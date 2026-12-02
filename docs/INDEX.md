@@ -25,6 +25,7 @@
 | :--- | :--- | :--- | :--- |
 | [HERB_SPAN_API_CONTRACT.md](HERB_SPAN_API_CONTRACT.md) | `@vp-product`, `@vp-serving`, `@vp-research`, `@vp-design` | **Draft v1.0** | `/v1/systemone` 5th primitive `"type": "span"` API, offset safety, and UX contract. |
 | [SPATIAL_BOX_V25_SERVING_SPEC.md](SPATIAL_BOX_V25_SERVING_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-evals` | **Active** | `SpatialBoxHead v2.5` multi-image cross-reference & zoom serving contract in `herb-serve`. |
+| [HERB_380M_LAUNCH_GUIDE.md](HERB_380M_LAUNCH_GUIDE.md) | `@vp-docs`, `@svp-devex`, `@vp-serving` | **Live (`2026-12-02`)** | `Herb-380M` launch runbook & live production receipts (`47.92 o1 / 48.64 o4` DI `0.3`, `4.34 ms` AWS L4, `ericlewis/herb-380m@a5985448`, `herb-proxy` routing). |
 | [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md) | `@vp-perf` | **Active** | `herb-serve` Rust/Candle inference performance report (delayed-ACK fix, FP8, GB10/L4). |
 | [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md) | `@vp-perf` | **Active** | NVIDIA T4 (`sm_75`) vs L4 (`sm_89`) FP8/BF16 COGS and cold-start fleet tiering analysis. |
 | [SWARM_HQ_RUNBOOK.md](SWARM_HQ_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Active** | Swarm HQ war-room control plane, `founder_inbox.jsonl` bridge, and webhook alerter runbook. |
@@ -73,11 +74,12 @@
 | Live Interactive Docs (`https://herb.ericlewis.ai/docs`) | `@vp-docs`, `@vp-design` | **Active** | Interactive `/docs` portal, Run Live Explorer (`Server-Timing` + `input_tokens`-only), and `/docs/openapi.json`. |
 | `docs/openapi_systemone.yaml` & `docs/openapi_systemone.json` | `@vp-devrel` | **Active** | Canonical OpenAPI 3.1.0 specification matching `deploy/herb_serve_rs/src/api.rs` bit-for-bit (`4` paths, `32` schemas). |
 | `docs/SYSTEM_ONE_VS_GENERATIVE_EXTRACTORS.md` | `@vp-devrel`, `@vp-evals`, `@vp-bench` | **Active** | Latency, VRAM, and COGS comparison of zero-output-token System One vs 9B–27B autoregressive extractors (`Cloudflare/clairic-flash`). |
-| `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, `router` + `span_*`). |
+| `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, Wave 7 `2.32–3.72 ms` L4, `router` + `span_*`). |
+| `docs/model_cards/herb-380m/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-380m` (`47.92 o1 / 48.64 o4` DI `0.3`, `4.34 ms` live AWS L4, rev `a5985448`). |
 | `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
 | `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
 | `docs/model_cards/PUBLISH_CHECKLIST.md` | `@vp-devrel` | **Staged (Gated)** | Founder HF Hub release packet with SHA-256 inventory, receipts, and dry-run `hf upload` commands. |
-| `examples/` (`clients/`, `benchmark_systemone_latency.py`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel` | **Active** | Zero-dependency Python/TypeScript clients, live latency vs. 9B foil benchmark script, and runnable cookbooks. |
+| `examples/` (`clients/`, `middleware/`, `benchmark_systemone_latency.py`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel`, `@eng-devrel` | **Active** | Zero-dependency Python/TS clients, drop-in LangGraph / Python ASGI / TS Edge / Cloudflare AI Gateway middleware, live latency vs. 9B foil benchmark script, and runnable cookbooks. |
 | `docs/CLAIRIC_TEACHER_RESEARCH_PLAN.md` | `@vp-research` | **Active** | Apache-2.0 `Cloudflare/clairic` teacher distillation plan for verbatim span & contrastive vision pairs. |
 
 ---

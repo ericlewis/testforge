@@ -196,6 +196,7 @@ export interface ModelCapabilities {
   box: boolean;
   span: boolean;
   router: boolean;
+  guardrail_tool?: boolean;
 }
 
 export interface HealthResponse {
@@ -204,6 +205,8 @@ export interface HealthResponse {
   backend: "rust-candle";
   model: string;
   capabilities: ModelCapabilities;
+  cuda_graph?: boolean;
+  native_fp8?: boolean;
 }
 
 export interface ModelMetadata {

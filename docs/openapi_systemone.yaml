@@ -46,7 +46,7 @@ paths:
       tags:
         - Metadata
       summary: Server health and capability discovery
-      description: Returns runtime status, device/backend info, active model name, and loaded capabilities (`vision`, `audio`, `box`, `span`, `router`).
+      description: Returns runtime status, device/backend info, active model name, acceleration flags (`cuda_graph`, `native_fp8`), and loaded capabilities (`vision`, `audio`, `box`, `span`, `router`, `guardrail_tool`).
       security: []
       responses:
         "200":
@@ -57,18 +57,21 @@ paths:
                 $ref: "#/components/schemas/HealthResponse"
               examples:
                 herb150m:
-                  summary: herb-150m with span and router adapters loaded
+                  summary: herb-150m with Wave 7 CUDA Graph, span, router, and guardrail_tool adapters loaded
                   value:
                     status: ok
                     device: cuda:0
                     backend: rust-candle
                     model: herb-150m
+                    cuda_graph: true
+                    native_fp8: false
                     capabilities:
                       vision: false
                       audio: false
                       box: false
                       span: true
                       router: true
+                      guardrail_tool: true
                 herbOmni:
                   summary: herb-omni multimodal model
                   value:
@@ -571,6 +574,9 @@ components:
         router:
           type: boolean
           description: 'Supports `"adapter": "router"` 10-signal routing LoRA (`router_lora`).'
+        guardrail_tool:
+          type: boolean
+          description: 'Supports `"adapter": "guardrail_tool"` prompt-injection & tool-calling LoRA (`guardrail_tool_lora`).'
     HealthResponse:
       type: object
       additionalProperties: false
@@ -599,6 +605,12 @@ components:
             - "herb-omni"
         capabilities:
           $ref: "#/components/schemas/ModelCapabilities"
+        cuda_graph:
+          type: boolean
+          description: Whether CUDA Graph capture (`HERB_CUDA_GRAPH=true`) is enabled on this server.
+        native_fp8:
+          type: boolean
+          description: Whether native cuBLASLt FP8 E4M3FN GEMM (`HERB_NATIVE_FP8_GEMM=true`) is enabled on this server.
     ModelMetadata:
       type: object
       additionalProperties: false
@@ -932,9 +944,10 @@ components:
         model:
           type: string
           minLength: 1
-          description: Target model name or alias (e.g. `herb-150m`, `herb-latest`, `jev-latest`, `herb-omni`, `herb-240m-vl`).
+          description: Target model name or alias (e.g. `herb-150m`, `herb-380m`, `herb-latest`, `jev-latest`, `herb-omni`, `herb-240m-vl`).
           examples:
             - herb-150m
+            - herb-380m
             - herb-latest
             - herb-omni
         adapter:
@@ -942,7 +955,7 @@ components:
             - string
             - "null"
           minLength: 1
-          description: Optional top-level gated TaskLoRA adapter (e.g. `"router"`). Overridden by per-question `adapter`.
+          description: Optional top-level gated TaskLoRA adapter (e.g. `"router"`, `"guardrail_tool"`). Overridden by per-question `adapter`.
         state:
           $ref: "#/components/schemas/ContentValue"
         assets:

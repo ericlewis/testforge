@@ -167,7 +167,11 @@ class SystemOneBody(TypedDict):
     usage: Usage
 
 
-class ModelCapabilities(TypedDict):
+class _ModelCapabilitiesOptional(TypedDict, total=False):
+    guardrail_tool: bool
+
+
+class ModelCapabilities(_ModelCapabilitiesOptional):
     vision: bool
     audio: bool
     box: bool
@@ -175,7 +179,12 @@ class ModelCapabilities(TypedDict):
     router: bool
 
 
-class HealthBody(TypedDict):
+class _HealthBodyOptional(TypedDict, total=False):
+    cuda_graph: bool
+    native_fp8: bool
+
+
+class HealthBody(_HealthBodyOptional):
     status: Literal["ok"]
     device: str
     backend: Literal["rust-candle"]

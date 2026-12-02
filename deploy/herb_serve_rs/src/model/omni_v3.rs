@@ -793,8 +793,13 @@ pub struct SpatialBoxHeadV3 {
 
     y_head: LnMlp2,
     x_head: LnMlp2,
+    mask_to_y_edges: Option<(Tensor, Tensor)>,
+    mask_to_x_edges: Option<(Tensor, Tensor)>,
     summary_proj: LnLinear,
     conf_head: LnMlp2,
+    cross_ref_fpn_proj: Option<(Tensor, Tensor)>,
+    cross_ref_mask_proj: Option<(Tensor, Tensor)>,
+    cross_ref_conf_proj: Option<Linear>,
 
     pub hidden_dim: usize,
 }
@@ -848,8 +853,29 @@ impl SpatialBoxHeadV3 {
         let edge_in = hidden_dim * 3 + 2;
         let y_head = LnMlp2::load(edge_in, hidden_dim, 4, vb.pp("y_head"))?;
         let x_head = LnMlp2::load(edge_in, hidden_dim, 4, vb.pp("x_head"))?;
+        let mask_to_y_edges = Self::load_opt_conv1d_2x2(&vb, "mask_to_y_edges")?;
+        let mask_to_x_edges = Self::load_opt_conv1d_2x2(&vb, "mask_to_x_edges")?;
         let summary_proj = LnLinear::load(text_dim, hidden_dim, 1e-5, vb.pp("summary_proj"))?;
         let conf_head = LnMlp2::load(hidden_dim * 2 + 10, hidden_dim, 1, vb.pp("conf_head"))?;
+        let cross_ref_fpn_proj = if vb.pp("cross_ref_fpn_proj").contains_tensor("weight") {
+            let w = vb.pp("cross_ref_fpn_proj").get((hidden_dim, 4, 1, 1), "weight")?.to_dtype(DType::F32)?;
+            let b = vb.pp("cross_ref_fpn_proj").get(hidden_dim, "bias")?.to_dtype(DType::F32)?.reshape((1, hidden_dim, 1, 1))?;
+            Some((w, b))
+        } else {
+            None
+        };
+        let cross_ref_mask_proj = if vb.pp("cross_ref_mask_proj").contains_tensor("weight") {
+            let w = vb.pp("cross_ref_mask_proj").get((1, 4, 1, 1), "weight")?.to_dtype(DType::F32)?;
+            let b = vb.pp("cross_ref_mask_proj").get(1, "bias")?.to_dtype(DType::F32)?.reshape((1, 1, 1, 1))?;
+            Some((w, b))
+        } else {
+            None
+        };
+        let cross_ref_conf_proj = if vb.pp("cross_ref_conf_proj").contains_tensor("weight") {
+            Some(linear(4, 1, vb.pp("cross_ref_conf_proj"))?)
+        } else {
+            None
+        };
 
         Ok(Self {
             ctx_proj,
@@ -871,8 +897,13 @@ impl SpatialBoxHeadV3 {
             mask_c3_b,
             y_head,
             x_head,
+            mask_to_y_edges,
+            mask_to_x_edges,
             summary_proj,
             conf_head,
+            cross_ref_fpn_proj,
+            cross_ref_mask_proj,
+            cross_ref_conf_proj,
             hidden_dim,
         })
     }
@@ -906,6 +937,194 @@ impl SpatialBoxHeadV3 {
         Ok((peak, sharp))
     }
 
+    fn load_opt_conv1d_2x2(vb: &VarBuilder, name: &str) -> Result<Option<(Tensor, Tensor)>> {
+        let sub = vb.pp(name);
+        if !sub.contains_tensor("weight") {
+            return Ok(None);
+        }
+        let w = sub.get((2, 2, 5), "weight")?.to_dtype(DType::F32)?;
+        let b = sub.get(2, "bias")?.to_dtype(DType::F32)?.reshape((1, 2, 1))?;
+        Ok(Some((w, b)))
+    }
+
+    fn apply_mask_to_edges(
+        conv: &Option<(Tensor, Tensor)>,
+        logits: &Tensor,
+        mask_amax: &Tensor,
+        mask_mean: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let mut lo = logits.i((.., 0))?;
+        let mut hi = logits.i((.., 1))?;
+        if let Some((w, b)) = conv {
+            let m_in = Tensor::stack(&[mask_amax, mask_mean], 0)?.unsqueeze(0)?;
+            let m_edge = m_in.conv1d(w, 2, 1, 1, 1)?.broadcast_add(b)?.squeeze(0)?;
+            lo = (lo + m_edge.i(0)?)?;
+            hi = (hi + m_edge.i(1)?)?;
+        }
+        Ok((lo, hi))
+    }
+
+    pub fn compute_cross_ref_sim_maps(
+        scene_patches: &Tensor,
+        hp: usize,
+        wp: usize,
+        ref_grids: &[(&Tensor, usize, usize)],
+    ) -> Result<(Tensor, Tensor)> {
+        let dev = scene_patches.device();
+        if ref_grids.is_empty() {
+            return Ok((
+                Tensor::zeros((1, 4, hp, wp), DType::F32, dev)?,
+                Tensor::zeros(4, DType::F32, dev)?,
+            ));
+        }
+        let sp = scene_patches.narrow(0, 0, hp * wp)?.to_dtype(DType::F32)?;
+        let sp_norm = sp.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?.clamp(1e-6, f64::INFINITY)?;
+        let scene_n = sp.broadcast_div(&sp_norm)?;
+
+        let mut per_ref: Vec<Tensor> = Vec::with_capacity(ref_grids.len());
+        for &(r_p, rh, rw) in ref_grids {
+            if rh == 0 || rw == 0 || r_p.dim(0)? < rh * rw {
+                continue;
+            }
+            let rp = r_p.narrow(0, 0, rh * rw)?.to_dtype(DType::F32)?;
+            let rp_norm = rp.sqr()?.sum_keepdim(D::Minus1)?.sqrt()?.clamp(1e-6, f64::INFINITY)?;
+            let rn = rp.broadcast_div(&rp_norm)?;
+            let sim = scene_n.matmul(&rn.t()?)?; // [hp*wp, rh*rw]
+
+            let (s_max, s_top3, s_mean) = if rh >= 3 && rw >= 3 {
+                let mut int_idx = Vec::with_capacity((rh - 2) * (rw - 2));
+                let mut brd_idx = Vec::with_capacity(rh * rw);
+                for y in 0..rh {
+                    for x in 0..rw {
+                        let idx = (y * rw + x) as u32;
+                        if y > 0 && y + 1 < rh && x > 0 && x + 1 < rw {
+                            int_idx.push(idx);
+                        } else {
+                            brd_idx.push(idx);
+                        }
+                    }
+                }
+                let int_t = Tensor::from_slice(&int_idx, int_idx.len(), dev)?;
+                let brd_t = Tensor::from_slice(&brd_idx, brd_idx.len(), dev)?;
+                let s_int = sim.index_select(&int_t, 1)?;
+                let s_brd_half = (sim.index_select(&brd_t, 1)?.mean(1)? * 0.5)?;
+                let s_max = (s_int.max(1)? - &s_brd_half)?;
+                let k3 = 3usize.min(int_idx.len());
+                let s_top3 = if k3 == int_idx.len() {
+                    (s_int.mean(1)? - &s_brd_half)?
+                } else {
+                    // top-k mean per row
+                    let rows = s_int.to_vec2::<f32>()?;
+                    let mut top3_v = Vec::with_capacity(rows.len());
+                    for mut r in rows {
+                        r.sort_by(|a, b| b.total_cmp(a));
+                        let m: f32 = r[..k3].iter().sum::<f32>() / (k3 as f32);
+                        top3_v.push(m);
+                    }
+                    (Tensor::from_vec(top3_v, hp * wp, dev)? - &s_brd_half)?
+                };
+                let s_mean = (s_int.mean(1)? - &s_brd_half)?;
+                (s_max, s_top3, s_mean)
+            } else {
+                let s_max = sim.max(1)?;
+                let n_r = rh * rw;
+                let k3 = 3usize.min(n_r);
+                let s_top3 = if k3 == n_r {
+                    sim.mean(1)?
+                } else {
+                    let rows = sim.to_vec2::<f32>()?;
+                    let mut top3_v = Vec::with_capacity(rows.len());
+                    for mut r in rows {
+                        r.sort_by(|a, b| b.total_cmp(a));
+                        top3_v.push(r[..k3].iter().sum::<f32>() / (k3 as f32));
+                    }
+                    Tensor::from_vec(top3_v, hp * wp, dev)?
+                };
+                let s_mean = sim.mean(1)?;
+                (s_max, s_top3, s_mean)
+            };
+
+            let s_diff = s_max.broadcast_sub(&s_max.mean_keepdim(0)?)?;
+            let s_std = s_diff.sqr()?.mean_keepdim(0)?.sqrt()?.clamp(1e-4, f64::INFINITY)?;
+            let s_z = s_diff.broadcast_div(&s_std)?;
+            let map4 = Tensor::stack(&[&s_max, &s_top3, &s_mean, &s_z], 0)?.reshape((4, hp, wp))?;
+            per_ref.push(map4);
+        }
+        if per_ref.is_empty() {
+            return Ok((
+                Tensor::zeros((1, 4, hp, wp), DType::F32, dev)?,
+                Tensor::zeros(4, DType::F32, dev)?,
+            ));
+        }
+        let stacked = Tensor::stack(&per_ref.iter().collect::<Vec<_>>(), 0)?; // [R, 4, hp, wp]
+        let sim_4 = stacked.max(0)?; // [4, hp, wp]
+        let s0 = sim_4.i(0)?.flatten_all()?.max_all()?;
+        let s1 = sim_4.i(1)?.flatten_all()?.max_all()?;
+        let s2 = sim_4.i(2)?.flatten_all()?.mean_all()?;
+        let s3 = sim_4.i(3)?.flatten_all()?.max_all()?;
+        let stats = Tensor::stack(&[&s0, &s1, &s2, &s3], 0)?;
+        Ok((sim_4.unsqueeze(0)?, stats))
+    }
+
+    pub fn compute_adaptive_peak_radii(
+        mask_prob: &Tensor,
+        ry: usize,
+        rx: usize,
+    ) -> Result<(f64, f64, f64, f64)> {
+        let (hp, wp) = mask_prob.dims2()?;
+        let mp = mask_prob.flatten_all()?.to_vec1::<f32>()?;
+        let thr = 0.20f32.max(mp[ry * wp + rx] * 0.50);
+        let mut vis = vec![false; hp * wp];
+        vis[ry * wp + rx] = true;
+        let mut stack = vec![(ry, rx)];
+        let (mut min_y, mut max_y, mut min_x, mut max_x) = (ry, ry, rx, rx);
+        while let Some((y, x)) = stack.pop() {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            for (ny, nx) in [
+                (y.wrapping_sub(1), x),
+                (y + 1, x),
+                (y, x.wrapping_sub(1)),
+                (y, x + 1),
+            ] {
+                if ny < hp && nx < wp {
+                    let idx = ny * wp + nx;
+                    if !vis[idx] && mp[idx] >= thr {
+                        vis[idx] = true;
+                        stack.push((ny, nx));
+                    }
+                }
+            }
+        }
+        let py = (ry as f64 + 0.5) / (hp as f64);
+        let px = (rx as f64 + 0.5) / (wp as f64);
+        const PAD: f64 = 0.06;
+        const MIN_R: f64 = 0.14;
+        let r_top = ((py - (min_y as f64) / (hp as f64)) + PAD).clamp(MIN_R, 1.0);
+        let r_bot = ((((max_y + 1) as f64) / (hp as f64) - py) + PAD).clamp(MIN_R, 1.0);
+        let r_left = ((px - (min_x as f64) / (wp as f64)) + PAD).clamp(MIN_R, 1.0);
+        let r_right = ((((max_x + 1) as f64) / (wp as f64) - px) + PAD).clamp(MIN_R, 1.0);
+        Ok((r_top, r_bot, r_left, r_right))
+    }
+
+    pub fn peak_window_edges(
+        lo_logits: &Tensor,
+        hi_logits: &Tensor,
+        coords: &Tensor,
+        peak: f64,
+        r_lo: f64,
+        r_hi: f64,
+        pen: f64,
+    ) -> Result<(Tensor, Tensor)> {
+        let lo_w = ((lo_logits - ((coords - peak)?.relu()? * pen)?)?
+            - (((peak - coords)? - r_lo)?.relu()? * pen)?)?;
+        let hi_w = ((hi_logits - ((peak - coords)?.relu()? * pen)?)?
+            - (((coords - peak)? - r_hi)?.relu()? * pen)?)?;
+        Ok((ops::softmax(&lo_w, 0)?, ops::softmax(&hi_w, 0)?))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_single(
         &self,
@@ -916,6 +1135,58 @@ impl SpatialBoxHeadV3 {
         hp: usize,
         wp: usize,
         query_summary: Option<&Tensor>,
+    ) -> Result<BoxPredictionV3> {
+        self.forward_single_with_peak_window(
+            ctx_vis,
+            hg,
+            wg,
+            vis_patches,
+            hp,
+            wp,
+            query_summary,
+            false,
+        )
+    }
+
+    /// Forward pass with optional zero-param peak-windowed half-plane edge prior
+    /// (`max_r=1.0, pen=35.0`), enabled for cross-image / reference-guided passes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single_with_peak_window(
+        &self,
+        ctx_vis: &Tensor,
+        hg: usize,
+        wg: usize,
+        vis_patches: &Tensor,
+        hp: usize,
+        wp: usize,
+        query_summary: Option<&Tensor>,
+        peak_windowed: bool,
+    ) -> Result<BoxPredictionV3> {
+        self.forward_single_with_ref_grids(
+            ctx_vis,
+            hg,
+            wg,
+            vis_patches,
+            hp,
+            wp,
+            query_summary,
+            peak_windowed,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_single_with_ref_grids(
+        &self,
+        ctx_vis: &Tensor,
+        hg: usize,
+        wg: usize,
+        vis_patches: &Tensor,
+        hp: usize,
+        wp: usize,
+        query_summary: Option<&Tensor>,
+        peak_windowed: bool,
+        ref_vis_grids: Option<&[(&Tensor, usize, usize)]>,
     ) -> Result<BoxPredictionV3> {
         if hg == 0 || wg == 0 || hp == 0 || wp == 0 {
             bail!("Grid dims must be > 0, got coarse=({hg},{wg}) hi=({hp},{wp})");
@@ -949,7 +1220,7 @@ impl SpatialBoxHeadV3 {
 
         let (ys_t, xs_t, hi_coords) = Self::make_2d_coords(hp, wp, dev)?;
         let hi_feat = (self.vis_proj.forward(&vp)?
-            + self.vis_raw_proj.forward(&(vp * 0.04)?)?
+            + self.vis_raw_proj.forward(&(&vp * 0.04)?)?
             + self.mag_proj.forward(&log_mag_norm)?
             + self.hi_coord_proj.forward(&hi_coords)?)?;
         let hi_skip = hi_feat
@@ -963,7 +1234,26 @@ impl SpatialBoxHeadV3 {
             .conv2d(&self.fpn_fuse_w, 0, 1, 1, 1)?
             .broadcast_add(&self.fpn_fuse_b)?;
         let fused = self.fpn_fuse_gn.forward(&fused)?.gelu_erf()?;
-        let f_2d = self.fpn_conv2.forward(&self.fpn_conv1.forward(&fused)?)?.squeeze(0)?;
+        let mut f_2d = self.fpn_conv2.forward(&self.fpn_conv1.forward(&fused)?)?.squeeze(0)?;
+
+        // Optional cross-image SigLIP2 similarity shortcut (exact 0.0 single-image passthrough when None)
+        let mut cross_ref_mask_delta: Option<Tensor> = None;
+        let mut cross_ref_conf_delta: Option<Tensor> = None;
+        if let Some(refs) = ref_vis_grids.filter(|r| !r.is_empty()) {
+            let (sim_map_4, sim_stats_4) = Self::compute_cross_ref_sim_maps(&vp, hp, wp, refs)?;
+            if let Some((ref w, ref b)) = self.cross_ref_fpn_proj {
+                let fpn_delta = sim_map_4.conv2d(w, 0, 1, 1, 1)?.broadcast_add(b)?.squeeze(0)?;
+                f_2d = (f_2d + fpn_delta)?;
+            }
+            if let Some((ref w, ref b)) = self.cross_ref_mask_proj {
+                let m_delta = sim_map_4.conv2d(w, 0, 1, 1, 1)?.broadcast_add(b)?.squeeze(0)?.squeeze(0)?;
+                cross_ref_mask_delta = Some(m_delta);
+            }
+            if let Some(ref c_proj) = self.cross_ref_conf_proj {
+                let c_delta = c_proj.forward(&sim_stats_4.unsqueeze(0)?)?.squeeze(0)?.squeeze(0)?;
+                cross_ref_conf_delta = Some(c_delta);
+            }
+        }
 
         // Dense 2D foreground mask
         let mh = f_2d
@@ -971,11 +1261,14 @@ impl SpatialBoxHeadV3 {
             .conv2d(&self.mask_c0_w, 1, 1, 1, 1)?
             .broadcast_add(&self.mask_c0_b)?;
         let mh = self.mask_gn.forward(&mh)?.gelu_erf()?;
-        let mask_logits = mh
+        let mut mask_logits = mh
             .conv2d(&self.mask_c3_w, 0, 1, 1, 1)?
             .broadcast_add(&self.mask_c3_b)?
             .squeeze(0)?
             .squeeze(0)?;
+        if let Some(ref m_delta) = cross_ref_mask_delta {
+            mask_logits = (mask_logits + m_delta)?;
+        }
         let mask_prob = ops::sigmoid(&mask_logits)?;
         let f_masked = f_2d.broadcast_mul(&mask_prob.unsqueeze(0)?)?;
 
@@ -1008,10 +1301,44 @@ impl SpatialBoxHeadV3 {
         let y_out = self.y_head.forward(&y_feat)?;
         let x_out = self.x_head.forward(&x_feat)?;
 
-        let p_top = ops::softmax(&y_out.i((.., 0))?, 0)?;
-        let p_bot = ops::softmax(&y_out.i((.., 1))?, 0)?;
-        let p_left = ops::softmax(&x_out.i((.., 0))?, 0)?;
-        let p_right = ops::softmax(&x_out.i((.., 1))?, 0)?;
+        let (y_top_logits, y_bot_logits) = Self::apply_mask_to_edges(
+            &self.mask_to_y_edges,
+            &y_out,
+            &mask_logits.max(1)?,
+            &mask_prob.mean(1)?,
+        )?;
+        let (x_left_logits, x_right_logits) = Self::apply_mask_to_edges(
+            &self.mask_to_x_edges,
+            &x_out,
+            &mask_logits.max(0)?,
+            &mask_prob.mean(0)?,
+        )?;
+
+        let p_top_sharp = ops::softmax(&y_top_logits, 0)?;
+        let p_bot_sharp = ops::softmax(&y_bot_logits, 0)?;
+        let p_left_sharp = ops::softmax(&x_left_logits, 0)?;
+        let p_right_sharp = ops::softmax(&x_right_logits, 0)?;
+
+        let (p_top, p_bot, p_left, p_right) = if peak_windowed {
+            let peak_flat = mask_logits.flatten_all()?.argmax(0)?.to_scalar::<u32>()? as usize;
+            let ry_peak = peak_flat / wp;
+            let rx_peak = peak_flat % wp;
+            let py_peak = (ry_peak as f64 + 0.5) / (hp as f64);
+            let px_peak = (rx_peak as f64 + 0.5) / (wp as f64);
+            let (r_top, r_bot, r_left, r_right) =
+                Self::compute_adaptive_peak_radii(&mask_prob, ry_peak, rx_peak)?;
+            const PEN: f64 = 35.0;
+            let (pt, pb) = Self::peak_window_edges(&y_top_logits, &y_bot_logits, &ys_t, py_peak, r_top, r_bot, PEN)?;
+            let (pl, pr) = Self::peak_window_edges(&x_left_logits, &x_right_logits, &xs_t, px_peak, r_left, r_right, PEN)?;
+            (pt, pb, pl, pr)
+        } else {
+            (
+                p_top_sharp.clone(),
+                p_bot_sharp.clone(),
+                p_left_sharp.clone(),
+                p_right_sharp.clone(),
+            )
+        };
 
         let dy = 0.5 / (hp as f64);
         let dx = 0.5 / (wp as f64);
@@ -1046,15 +1373,15 @@ impl SpatialBoxHeadV3 {
             Some(qs) => {
                 let qf = qs.to_dtype(DType::F32)?;
                 let q1 = if qf.rank() == 2 { qf.mean(0)? } else { qf };
-                self.summary_proj.forward(&q1)?
+                self.summary_proj.forward(&q1.unsqueeze(0)?)?.squeeze(0)?
             }
             None => coarse_2d.squeeze(0)?.mean(2)?.mean(1)?,
         };
 
-        let (s_t, e_t) = Self::edge_sharpness(&p_top)?;
-        let (s_b, e_b) = Self::edge_sharpness(&p_bot)?;
-        let (s_l, e_l) = Self::edge_sharpness(&p_left)?;
-        let (s_r, e_r) = Self::edge_sharpness(&p_right)?;
+        let (s_t, e_t) = Self::edge_sharpness(&p_top_sharp)?;
+        let (s_b, e_b) = Self::edge_sharpness(&p_bot_sharp)?;
+        let (s_l, e_l) = Self::edge_sharpness(&p_left_sharp)?;
+        let (s_r, e_r) = Self::edge_sharpness(&p_right_sharp)?;
         let m_max = mask_prob.max_all()?;
         let m_in = (&mask_prob * &box_w)?.sum_all()?;
         let stats = Tensor::stack(
@@ -1062,7 +1389,10 @@ impl SpatialBoxHeadV3 {
             0,
         )?;
         let conf_in = Tensor::cat(&[&region_feat, &ctx_summary, &stats], 0)?.unsqueeze(0)?;
-        let conf_logit = self.conf_head.forward(&conf_in)?.squeeze(0)?.squeeze(0)?;
+        let mut conf_logit = self.conf_head.forward(&conf_in)?.squeeze(0)?.squeeze(0)?;
+        if let Some(ref c_delta) = cross_ref_conf_delta {
+            conf_logit = (conf_logit + c_delta)?;
+        }
         let confidence = ops::sigmoid(&conf_logit)?.to_scalar::<f32>()? as f64;
 
         Ok(BoxPredictionV3 {
@@ -1085,6 +1415,25 @@ impl SpatialBoxHeadV3 {
         vis_patches: &Tensor,
         query_summary: Option<&Tensor>,
     ) -> Result<BoxPredictionV3> {
+        self.forward_from_sequence_with_ref(
+            last_hidden_state,
+            target_coord,
+            vis_patches,
+            query_summary,
+            false,
+        )
+    }
+
+    /// `last_hidden_state` (`[L, H]` or `[1, L, H]`) and predict box, with optional
+    /// peak-windowed edge prior when `has_ref_vis` is true.
+    pub fn forward_from_sequence_with_ref(
+        &self,
+        last_hidden_state: &Tensor,
+        target_coord: &InlineMediaSpan,
+        vis_patches: &Tensor,
+        query_summary: Option<&Tensor>,
+        has_ref_vis: bool,
+    ) -> Result<BoxPredictionV3> {
         if target_coord.modality != MediaModality::Image {
             bail!(
                 "SpatialBoxHeadV3 requires an Image target_coord, got {:?}",
@@ -1105,7 +1454,7 @@ impl SpatialBoxHeadV3 {
             );
         }
         let ctx_vis = seq.narrow(0, target_coord.content_start, actual)?;
-        self.forward_single(
+        self.forward_single_with_peak_window(
             &ctx_vis,
             target_coord.hg,
             target_coord.wg,
@@ -1113,6 +1462,7 @@ impl SpatialBoxHeadV3 {
             target_coord.hp,
             target_coord.wp,
             query_summary,
+            has_ref_vis,
         )
     }
 }
@@ -1432,6 +1782,58 @@ mod tests {
         assert!(0.0 <= pred.top && pred.top <= pred.bottom && pred.bottom <= 1.0);
         assert!(0.0 <= pred.left && pred.left <= pred.right && pred.right <= 1.0);
         assert!(pred.confidence.is_finite() && (0.0..=1.0).contains(&pred.confidence));
+
+        // Unref path must match forward_from_sequence bit-for-bit (0.0 diff)
+        let pred_no_ref = head.forward_from_sequence_with_ref(&last_hidden, &coord, &vis_patches, None, false)?;
+        assert_eq!(pred.top, pred_no_ref.top);
+        assert_eq!(pred.left, pred_no_ref.left);
+        assert_eq!(pred.bottom, pred_no_ref.bottom);
+        assert_eq!(pred.right, pred_no_ref.right);
+        assert_eq!(pred.confidence, pred_no_ref.confidence);
+
+        // Peak-windowed path must produce valid finite bounds & confidence
+        let pred_ref = head.forward_from_sequence_with_ref(&last_hidden, &coord, &vis_patches, None, true)?;
+        assert!(0.0 <= pred_ref.top && pred_ref.top <= pred_ref.bottom && pred_ref.bottom <= 1.0);
+        assert!(0.0 <= pred_ref.left && pred_ref.left <= pred_ref.right && pred_ref.right <= 1.0);
+        assert!(pred_ref.confidence.is_finite() && (0.0..=1.0).contains(&pred_ref.confidence));
+
+        // 1. Adaptive 4-connected FWHM radii: tiny 2x2 icon in 8x8 grid with disconnected distractor
+        let mut tiny = vec![0.01f32; 64];
+        for r in 5..7 {
+            for c in 5..7 {
+                tiny[r * 8 + c] = 0.90;
+            }
+        }
+        tiny[5 * 8 + 5] = 0.95; // peak at (5, 5)
+        tiny[0] = 0.85; // disconnected distractor at (0, 0)
+        let tiny_mp = Tensor::from_vec(tiny, (8, 8), &dev)?;
+        let (rt, rb, rl, rr) = SpatialBoxHeadV3::compute_adaptive_peak_radii(&tiny_mp, 5, 5)?;
+        assert!(rt < 0.25 && rb < 0.25 && rl < 0.25 && rr < 0.25, "expected tight radii for 2x2 icon, got ({rt},{rb},{rl},{rr})");
+
+        // 2. Large 0.85x0.85 component with off-center peak at (6, 6) expands asymmetric radii
+        let mut large = vec![0.01f32; 64];
+        for r in 0..7 {
+            for c in 0..7 {
+                large[r * 8 + c] = 0.85;
+            }
+        }
+        large[6 * 8 + 6] = 0.95;
+        let large_mp = Tensor::from_vec(large, (8, 8), &dev)?;
+        let (lrt, lrb, lrl, lrr) = SpatialBoxHeadV3::compute_adaptive_peak_radii(&large_mp, 6, 6)?;
+        assert!(lrt > 0.80 && lrl > 0.80, "expected large top/left expansion, got ({lrt},{lrb},{lrl},{lrr})");
+        assert!(lrb < 0.25 && lrr < 0.25, "expected tight bot/right near edge, got ({lrt},{lrb},{lrl},{lrr})");
+
+        // 3. Direct peak_window_edges check with asymmetric adaptive radii
+        let coords = Tensor::from_vec(vec![0.05f32, 0.55, 0.75, 0.90], 4, &dev)?;
+        let lo_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let hi_logits = Tensor::from_vec(vec![10.0f32, 0.0, 0.0, 10.0], 4, &dev)?;
+        let (p_lo, p_hi) = SpatialBoxHeadV3::peak_window_edges(&lo_logits, &hi_logits, &coords, 0.75, lrt, lrb, 35.0)?;
+        let p_lo_v = p_lo.to_vec1::<f32>()?;
+        let p_hi_v = p_hi.to_vec1::<f32>()?;
+        assert!(p_lo_v[0] > 0.9, "full-frame lo coordinate 0.05 must not be clipped, got {}", p_lo_v[0]);
+        assert!(p_lo_v[3] < 0.02, "lo coordinate 0.90 > peak 0.75 must be suppressed, got {}", p_lo_v[3]);
+        assert!(p_hi_v[0] < 1e-4, "hi coordinate 0.05 < peak 0.75 must be suppressed, got {}", p_hi_v[0]);
+        assert!(p_hi_v[3] > 0.9, "full-frame hi coordinate 0.90 must dominate, got {}", p_hi_v[3]);
         Ok(())
     }
 }

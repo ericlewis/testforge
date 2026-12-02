@@ -43,6 +43,7 @@ pub struct AppState {
     pub on_overflow: OverflowPolicy,
     pub api_keys: Vec<String>,
     pub device_label: String,
+    pub accel: crate::config::AccelConfig,
 }
 
 pub(crate) fn should_defer_adaptive_orders(
@@ -1232,16 +1233,43 @@ async fn preprocess_and_encode_media(
     max_patches: Option<usize>,
     timings: &mut RequestTimings,
 ) -> Result<Option<Arc<MediaContext>>, Response> {
+    preprocess_and_encode_media_with_exemplars(
+        state,
+        images,
+        audios,
+        high_res,
+        max_patches,
+        false,
+        timings,
+    )
+    .await
+}
+
+async fn preprocess_and_encode_media_with_exemplars(
+    state: &Arc<AppState>,
+    images: Vec<Vec<u8>>,
+    audios: Vec<DecodedAudio>,
+    high_res: bool,
+    max_patches: Option<usize>,
+    exemplars_default_res: bool,
+    timings: &mut RequestTimings,
+) -> Result<Option<Arc<MediaContext>>, Response> {
     if images.is_empty() && audios.is_empty() {
         return Ok(None);
     }
     let patch_size = state.engine.vision_patch_size();
     let patch_cap = state.engine.resolve_max_patches(high_res, max_patches);
+    let exemplar_cap = state.engine.resolve_max_patches(false, None);
 
     // Check raw-asset LRU cache BEFORE image decode/resize (`media_pre`) and GPU encoding
     // (`media_enc`) so repeated follow-up questions over the same media skip both stages.
     let cache_key = if state.engine.media_cache.is_enabled() {
-        let k = raw_media_job_key(&images, &audios, patch_size, patch_cap);
+        let effective_cap = if exemplars_default_res && images.len() > 1 {
+            patch_cap.saturating_add(exemplar_cap.saturating_mul(images.len() - 1))
+        } else {
+            patch_cap
+        };
+        let k = raw_media_job_key(&images, &audios, patch_size, effective_cap);
         if let Some(hit) = state.engine.media_cache.get(&k) {
             return Ok(Some(hit));
         }
@@ -1253,8 +1281,13 @@ async fn preprocess_and_encode_media(
     let t_pre = Instant::now();
     let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut pre_imgs = Vec::with_capacity(images.len());
-        for bytes in &images {
-            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, patch_size, patch_cap)?);
+        for (idx, bytes) in images.iter().enumerate() {
+            let cap = if exemplars_default_res && idx > 0 {
+                exemplar_cap
+            } else {
+                patch_cap
+            };
+            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, patch_size, cap)?);
         }
         let mut pre_auds = Vec::with_capacity(audios.len());
         for clip in &audios {
@@ -1298,6 +1331,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "backend": "rust-candle",
         "model": state.engine.catalog.model_name,
         "capabilities": state.engine.capabilities,
+        "cuda_graph": state.accel.cuda_graph,
+        "native_fp8": state.accel.native_fp8,
     }))
 }
 
@@ -1890,6 +1925,7 @@ async fn handle_keyed_eval_parsed(
         let mut box_media_by_target: HashMap<String, Arc<MediaContext>> = HashMap::new();
         let mut box_instrs: Vec<Value> = Vec::with_capacity(box_qids.len());
         let mut box_medias: Vec<Arc<MediaContext>> = Vec::with_capacity(box_qids.len());
+        let mut box_media_keys: Vec<Vec<String>> = Vec::with_capacity(box_qids.len());
 
         for qid in &box_qids {
             let raw_instr = match &validated.questions[qid] {
@@ -1899,31 +1935,48 @@ async fn handle_keyed_eval_parsed(
                 _ => unreachable!(),
             };
 
-            let (cache_slot, target_bytes): (String, Vec<u8>) = if !extracted.named_images.is_empty()
-            {
-                let (chosen_key, _exemplar_keys) = select_box_target_and_exemplars(
-                    &raw_instr,
-                    &img_keys,
-                    &state_img_keys,
-                    &shared_img_keys,
-                    &state_path_to_img_keys,
-                    &leaf_to_img_paths,
-                );
-                let bytes = extracted.named_images[&chosen_key].clone();
-                (chosen_key, bytes)
-            } else {
-                ("__extra_0__".to_string(), extracted.extra_images[0].clone())
-            };
+            let (cache_slot, target_and_exemplar_bytes, keys_for_q): (String, Vec<Vec<u8>>, Vec<String>) =
+                if !extracted.named_images.is_empty() {
+                    let (chosen_key, exemplar_keys) = select_box_target_and_exemplars(
+                        &raw_instr,
+                        &img_keys,
+                        &state_img_keys,
+                        &shared_img_keys,
+                        &state_path_to_img_keys,
+                        &leaf_to_img_paths,
+                    );
+                    let mut imgs = Vec::with_capacity(1 + exemplar_keys.len());
+                    let mut keys = Vec::with_capacity(1 + exemplar_keys.len());
+                    imgs.push(extracted.named_images[&chosen_key].clone());
+                    keys.push(chosen_key.clone());
+                    let mut slot = chosen_key;
+                    for ek in &exemplar_keys {
+                        if let Some(eb) = extracted.named_images.get(ek) {
+                            slot.push('|');
+                            slot.push_str(ek);
+                            imgs.push(eb.clone());
+                            keys.push(ek.clone());
+                        }
+                    }
+                    (slot, imgs, keys)
+                } else {
+                    (
+                        format!("__extra_{}__", extracted.extra_images.len()),
+                        extracted.extra_images.clone(),
+                        Vec::new(),
+                    )
+                };
 
             let media_ctx = if let Some(cached) = box_media_by_target.get(&cache_slot) {
                 cached.clone()
             } else {
-                let encoded = match preprocess_and_encode_media(
+                let encoded = match preprocess_and_encode_media_with_exemplars(
                     &state,
-                    vec![target_bytes],
+                    target_and_exemplar_bytes,
                     Vec::new(),
                     box_high_res,
                     max_patches,
+                    true,
                     &mut timings,
                 )
                 .await
@@ -1938,12 +1991,19 @@ async fn handle_keyed_eval_parsed(
 
             box_instrs.push(norm_q(&raw_instr));
             box_medias.push(media_ctx);
+            box_media_keys.push(keys_for_q);
         }
 
         let t_binf = Instant::now();
         let (preds, gpu_ms) = match state
             .batcher
-            .submit_box_batch_with_media(cleaned_state.clone(), box_instrs, box_medias, true)
+            .submit_box_batch_with_media(
+                cleaned_state.clone(),
+                box_instrs,
+                box_medias,
+                Some(box_media_keys),
+                true,
+            )
             .await
         {
             Ok(p) => p,
@@ -2968,6 +3028,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys,
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         (dir, state)
     }
@@ -3714,6 +3775,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app = build_router(state);
 
@@ -3974,6 +4036,7 @@ mod tests {
                 on_overflow: OverflowPolicy::Truncate,
                 api_keys: vec![],
                 device_label: "cpu".into(),
+            accel: Default::default(),
             });
             build_router(st)
         };
@@ -4056,6 +4119,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app = build_router(state);
         let png_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(60, 180, 90));
@@ -4188,6 +4252,16 @@ mod tests {
     }
 
     fn write_synthetic_router_adapter(adapters_dir: &std::path::Path) {
+        write_synthetic_named_adapter(adapters_dir, "router_lora.safetensors", ".lora_A", ".lora_B", 0.15);
+    }
+
+    fn write_synthetic_named_adapter(
+        adapters_dir: &std::path::Path,
+        filename: &str,
+        suffix_a: &str,
+        suffix_b: &str,
+        val: f32,
+    ) {
         std::fs::create_dir_all(adapters_dir).unwrap();
         let hidden = 32usize;
         let inter = 48usize;
@@ -4207,22 +4281,21 @@ mod tests {
                 "self_attn.v_proj",
                 "self_attn.o_proj",
             ] {
-                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_A"), vec![rank, hidden], 0.15);
-                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}.lora_B"), vec![hidden, rank], 0.15);
+                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}{suffix_a}"), vec![rank, hidden], val);
+                add_val(&mut bufs, format!("backbone.layers.{l}.{proj}{suffix_b}"), vec![hidden, rank], val);
             }
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_A"), vec![rank, hidden], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj.lora_B"), vec![inter, rank], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_A"), vec![rank, hidden], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj.lora_B"), vec![inter, rank], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_A"), vec![rank, inter], 0.15);
-            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj.lora_B"), vec![hidden, rank], 0.15);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj{suffix_a}"), vec![rank, hidden], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.gate_proj{suffix_b}"), vec![inter, rank], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj{suffix_a}"), vec![rank, hidden], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.up_proj{suffix_b}"), vec![inter, rank], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj{suffix_a}"), vec![rank, inter], val);
+            add_val(&mut bufs, format!("backbone.layers.{l}.mlp.down_proj{suffix_b}"), vec![hidden, rank], val);
         }
-
         let views: HashMap<&str, TensorView<'_>> = bufs
             .iter()
             .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
             .collect();
-        safetensors::serialize_to_file(&views, None, &adapters_dir.join("router_lora.safetensors")).unwrap();
+        safetensors::serialize_to_file(&views, None, &adapters_dir.join(filename)).unwrap();
     }
 
     #[tokio::test]
@@ -4340,6 +4413,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app = build_router(state);
 
@@ -4536,6 +4610,7 @@ mod tests {
             on_overflow: OverflowPolicy::Truncate,
             api_keys: vec![],
             device_label: "cpu".into(),
+            accel: Default::default(),
         });
         let app_router = build_router(state_router);
 
@@ -4696,5 +4771,447 @@ mod tests {
         assert_eq!(res_on.0, StatusCode::OK);
         assert_eq!(res_off.1["answers"]["q_noul"]["noul"].as_f64().unwrap(), p_noul_off);
         assert_eq!(res_on.1["answers"]["q_noul"]["noul"].as_f64().unwrap(), p_noul_on);
+    }
+
+    #[tokio::test]
+    async fn test_guardrail_tool_and_audio_decision_adapter_isolation_and_zero_base_diff() {
+        let (_dir_base, state_base) = make_test_state(vec![]);
+        assert!(!state_base.engine.capabilities.guardrail_tool);
+        let app_base = build_router(state_base);
+
+        let base_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok1 tok2 tok3",
+            "questions": {
+                "q_noul": { "type": "noul", "instructions": "tok4" }
+            }
+        });
+        let (st_base, body_base) = call_json(
+            &app_base,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(base_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_base, StatusCode::OK);
+
+        // Load both router_lora + guardrail_tool_lora into <model_dir>/adapters/
+        let dir = make_synthetic_model_dir();
+        write_synthetic_named_adapter(&dir.path().join("adapters"), "router_lora.safetensors", ".lora_A", ".lora_B", 0.15);
+        write_synthetic_named_adapter(&dir.path().join("adapters"), "guardrail_tool_lora.safetensors", ".lora_A", ".lora_B", 0.22);
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(engine.capabilities.router);
+        assert!(engine.capabilities.guardrail_tool);
+        assert!(engine.text_adapters.contains("guardrail_tool"));
+        assert!(!engine.audio_lora_loaded);
+
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 0,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 2048,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: None,
+            on_overflow: OverflowPolicy::Error,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        let (st_h, health) = call_json(&app, Request::builder().uri("/health").body(Body::empty()).unwrap()).await;
+        assert_eq!(st_h, StatusCode::OK);
+        assert_eq!(health["capabilities"]["guardrail_tool"], true);
+
+        // Off-adapter (None) must have exact 0.000000 diff vs base
+        let (st_off, body_off) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(base_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_off, StatusCode::OK);
+        assert_eq!(
+            body_off["answers"]["q_noul"]["noul"].as_f64().unwrap(),
+            body_base["answers"]["q_noul"]["noul"].as_f64().unwrap()
+        );
+
+        // adapter: "guardrail_tool" must shift output and differ from adapter: "router"
+        let mut g_req = base_req.clone();
+        g_req["adapter"] = serde_json::json!("guardrail_tool");
+        let mut r_req = base_req.clone();
+        r_req["adapter"] = serde_json::json!("router");
+        let (res_g, res_r) = tokio::join!(
+            call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(g_req.to_string()))
+                    .unwrap(),
+            ),
+            call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r_req.to_string()))
+                    .unwrap(),
+            )
+        );
+        assert_eq!(res_g.0, StatusCode::OK);
+        assert_eq!(res_r.0, StatusCode::OK);
+        let p_g = res_g.1["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        let p_r = res_r.1["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        let p_off = body_off["answers"]["q_noul"]["noul"].as_f64().unwrap();
+        assert!((p_g - p_off).abs() > 1e-6);
+        assert!((p_g - p_r).abs() > 1e-6);
+
+        // Verify audio_decision_lora.safetensors (.audio_lora_A/.audio_lora_B normalization + 0.0 text/vision drift)
+        write_synthetic_named_adapter(
+            &dir.path().join("adapters"),
+            "audio_decision_lora.safetensors",
+            ".audio_lora_A",
+            ".audio_lora_B",
+            0.18,
+        );
+        let raw_audio = candle_core::safetensors::load(
+            dir.path().join("adapters").join("audio_decision_lora.safetensors"),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let norm_audio: HashMap<String, candle_core::Tensor> = raw_audio
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.replace(".audio_lora_A", ".lora_A")
+                        .replace(".audio_lora_B", ".lora_B"),
+                    v,
+                )
+            })
+            .collect();
+        let audio_w = crate::model::span_head::SpanAdapterWeights::from_tensors(
+            "audio_decision",
+            norm_audio,
+            &crate::model::span_head::SpanHeadConfig::default(),
+            None,
+            &Device::Cpu,
+            DType::F32,
+        )
+        .unwrap();
+        assert_eq!(audio_w.lora_layers.len(), 28);
+        let pair = audio_w.lora_layers.get("backbone.layers.0.self_attn.q_proj").unwrap().clone();
+        let base_w = candle_core::Tensor::randn(0.0f32, 0.1, (32, 32), &Device::Cpu).unwrap();
+        let mut tll = crate::model::span_head::TaskLoRALinear::new(candle_nn::Linear::new(base_w.clone(), None));
+        tll.insert_adapter("audio_decision", pair);
+        let x = candle_core::Tensor::randn(0.0f32, 1.0, (3, 32), &Device::Cpu).unwrap();
+        let y_base = tll.forward(&x, None).unwrap();
+        let y_aud = tll.forward(&x, Some("audio_decision")).unwrap();
+        let base_expected = x.matmul(&base_w.t().unwrap()).unwrap();
+        let diff_none = (&y_base - &base_expected).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff_aud = (&y_aud - &y_base).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert_eq!(diff_none, 0.0);
+        assert!(diff_aud > 1e-4);
+    }
+
+    #[tokio::test]
+    async fn test_omni_v3_early_inline_load_and_box_v3_prediction() {
+        let dir = make_synthetic_omni_dir();
+        let p = dir.path();
+
+        // 1. Invalid EarlyInline config with has_vision_fusion=true must fail closed
+        let mut bad_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(p.join("config.json")).unwrap()).unwrap();
+        bad_cfg["fusion_mode"] = serde_json::json!("early_inline");
+        std::fs::write(p.join("config.json"), serde_json::to_string_pretty(&bad_cfg).unwrap()).unwrap();
+        assert!(
+            HerbEngine::load(p.to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false).is_err(),
+            "EarlyInline with has_vision_fusion=true must fail validation"
+        );
+
+        // 2. Valid EarlyInline config + standalone adapters/box_head.safetensors + adapters/box_lora.safetensors
+        let mut v3_cfg = bad_cfg;
+        v3_cfg["has_vision_fusion"] = serde_json::json!(false);
+        v3_cfg["has_audio_fusion"] = serde_json::json!(false);
+        v3_cfg["box_head_version"] = serde_json::json!(3);
+        std::fs::write(p.join("config.json"), serde_json::to_string_pretty(&v3_cfg).unwrap()).unwrap();
+
+        let vis_dim = 32usize;
+        let text_dim = 32usize;
+        let box_d = 16usize;
+        let mut bh_bufs: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
+        let add_f = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, k: String, sh: Vec<usize>, v: f32| {
+            let n: usize = sh.iter().product();
+            m.insert(k, (sh, bytes_of_f32(&vec![v; n])));
+        };
+        let add_ln = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, pfx: &str, d: usize| {
+            add_f(m, format!("{pfx}.weight"), vec![d], 1.0);
+            add_f(m, format!("{pfx}.bias"), vec![d], 0.0);
+        };
+        let add_lin = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, pfx: &str, o: usize, i: usize, bias: bool| {
+            add_f(m, format!("{pfx}.weight"), vec![o, i], 0.02);
+            if bias {
+                add_f(m, format!("{pfx}.bias"), vec![o], 0.0);
+            }
+        };
+        let add_sep = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, pfx: &str, d: usize| {
+            add_f(m, format!("{pfx}.dw.weight"), vec![d, 1, 3, 3], 0.05);
+            add_f(m, format!("{pfx}.dw.bias"), vec![d], 0.0);
+            add_ln(m, &format!("{pfx}.gn"), d);
+            add_f(m, format!("{pfx}.pw1.weight"), vec![d * 2, d, 1, 1], 0.02);
+            add_f(m, format!("{pfx}.pw1.bias"), vec![d * 2], 0.0);
+            add_f(m, format!("{pfx}.pw2.weight"), vec![d, d * 2, 1, 1], 0.02);
+            add_f(m, format!("{pfx}.pw2.bias"), vec![d], 0.0);
+        };
+        add_ln(&mut bh_bufs, "ctx_proj.0", text_dim);
+        add_lin(&mut bh_bufs, "ctx_proj.1", box_d, text_dim, true);
+        add_lin(&mut bh_bufs, "coarse_coord_proj.0", box_d, 4, true);
+        add_lin(&mut bh_bufs, "coarse_coord_proj.2", box_d, box_d, true);
+        add_sep(&mut bh_bufs, "coarse_conv", box_d);
+        add_ln(&mut bh_bufs, "vis_proj.0", vis_dim);
+        add_lin(&mut bh_bufs, "vis_proj.1", box_d, vis_dim, true);
+        add_lin(&mut bh_bufs, "vis_raw_proj", box_d, vis_dim, false);
+        add_lin(&mut bh_bufs, "mag_proj", box_d, 1, true);
+        add_lin(&mut bh_bufs, "hi_coord_proj.0", box_d, 4, true);
+        add_lin(&mut bh_bufs, "hi_coord_proj.2", box_d, box_d, true);
+        add_f(&mut bh_bufs, "fpn_fuse.0.weight".into(), vec![box_d, box_d * 2, 1, 1], 0.02);
+        add_f(&mut bh_bufs, "fpn_fuse.0.bias".into(), vec![box_d], 0.0);
+        add_ln(&mut bh_bufs, "fpn_fuse.1", box_d);
+        add_sep(&mut bh_bufs, "fpn_conv1", box_d);
+        add_sep(&mut bh_bufs, "fpn_conv2", box_d);
+        let mask_mid = (box_d / 2).max(16);
+        add_f(&mut bh_bufs, "mask_head.0.weight".into(), vec![mask_mid, box_d, 3, 3], 0.02);
+        add_f(&mut bh_bufs, "mask_head.0.bias".into(), vec![mask_mid], 0.0);
+        add_ln(&mut bh_bufs, "mask_head.1", mask_mid);
+        add_f(&mut bh_bufs, "mask_head.3.weight".into(), vec![1, mask_mid, 1, 1], 0.02);
+        add_f(&mut bh_bufs, "mask_head.3.bias".into(), vec![1], 0.0);
+        let edge_in = box_d * 3 + 2;
+        add_ln(&mut bh_bufs, "y_head.0", edge_in);
+        add_lin(&mut bh_bufs, "y_head.1", box_d, edge_in, true);
+        add_lin(&mut bh_bufs, "y_head.3", 4, box_d, true);
+        add_ln(&mut bh_bufs, "x_head.0", edge_in);
+        add_lin(&mut bh_bufs, "x_head.1", box_d, edge_in, true);
+        add_lin(&mut bh_bufs, "x_head.3", 4, box_d, true);
+        add_f(&mut bh_bufs, "mask_to_y_edges.weight".into(), vec![2, 2, 5], 0.1);
+        add_f(&mut bh_bufs, "mask_to_y_edges.bias".into(), vec![2], 0.0);
+        add_f(&mut bh_bufs, "mask_to_x_edges.weight".into(), vec![2, 2, 5], 0.1);
+        add_f(&mut bh_bufs, "mask_to_x_edges.bias".into(), vec![2], 0.0);
+        add_ln(&mut bh_bufs, "summary_proj.0", text_dim);
+        add_lin(&mut bh_bufs, "summary_proj.1", box_d, text_dim, true);
+        add_ln(&mut bh_bufs, "conf_head.0", box_d * 2 + 10);
+        add_lin(&mut bh_bufs, "conf_head.1", box_d, box_d * 2 + 10, true);
+        add_lin(&mut bh_bufs, "conf_head.3", 1, box_d, true);
+
+        let adapters_dir = p.join("adapters");
+        std::fs::create_dir_all(&adapters_dir).unwrap();
+        let bh_views: HashMap<&str, TensorView<'_>> = bh_bufs
+            .iter()
+            .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(&bh_views, None, &adapters_dir.join("box_head.safetensors")).unwrap();
+        write_synthetic_named_adapter(&adapters_dir, "box_lora.safetensors", ".box_lora_A", ".box_lora_B", 0.12);
+        write_synthetic_named_adapter(&adapters_dir, "vision_lora.safetensors", ".lora_A", ".lora_B", 0.08);
+
+        let mut tok_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(p.join("tokenizer.json")).unwrap(),
+        )
+        .unwrap();
+        let vocab_obj = tok_json["model"]["vocab"].as_object_mut().unwrap();
+        vocab_obj.insert("scene".into(), serde_json::json!(50));
+        vocab_obj.insert("exemplar".into(), serde_json::json!(51));
+        vocab_obj.insert("<".into(), serde_json::json!(52));
+        vocab_obj.insert(">".into(), serde_json::json!(53));
+        std::fs::write(p.join("tokenizer.json"), tok_json.to_string()).unwrap();
+
+        let engine = Arc::new(
+            HerbEngine::load(p.to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false)
+                .unwrap(),
+        );
+        assert_eq!(engine.fusion_mode, crate::model::omni_v3::FusionMode::EarlyInline);
+        assert!(engine.vision_fusion.is_none());
+        assert!(engine.audio_fusion.is_none());
+        assert!(engine.box_head.is_none());
+        assert!(engine.box_head_v3.is_some());
+        assert!(engine.vision_lora_loaded);
+        assert!(engine.box_lora_loaded);
+        assert!(engine.capabilities.box_head);
+
+        // Text-only pass with vision_lora + box_lora loaded must have exact 0.0 drift vs base
+        let txt_ids = vec![1u32, 2, 3, 4];
+        let h_none = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, None).unwrap();
+        let h_vis = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision")).unwrap();
+        let h_box = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("box")).unwrap();
+        let h_vbox = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision_box")).unwrap();
+        let diff_vis = (&h_vis[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff_box = (&h_box[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff_vbox = (&h_vbox[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(diff_vis > 1e-4 && diff_box > 1e-4 && diff_vbox > 1e-4);
+
+        let img = crate::media::PreprocessedImage {
+            patches: vec![0.1f32; 16 * 48],
+            hp: 4,
+            wp: 4,
+            orig_h: 16,
+            orig_w: 16,
+        };
+        let pred = engine
+            .predict_box_preprocessed(
+                &serde_json::json!({"scene": "shelf"}),
+                &serde_json::json!("red mug"),
+                &img,
+                false,
+            )
+            .unwrap();
+        assert!(0.0 <= pred.top && pred.top <= pred.bottom && pred.bottom <= 1.0);
+        assert!(0.0 <= pred.left && pred.left <= pred.right && pred.right <= 1.0);
+        assert!(pred.confidence.is_finite() && (0.0..=1.0).contains(&pred.confidence));
+
+        // 3. Multi-image HTTP POST /v1/systemone (`scene` + `exemplar`) encodes BOTH images
+        // (`vis_grids.len() == 2`) so SpatialBoxHeadV3 cross_ref + adaptive peak window fire.
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 0,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine: engine.clone(),
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 2048,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: None,
+            on_overflow: OverflowPolicy::Error,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        use base64::Engine as _;
+        let scene_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(200, 30, 30));
+        let ex_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(20, 40, 220));
+        let multi_box_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "<scene> <exemplar>",
+            "assets": {
+                "scene": { "type": "image", "data_base64": scene_b64 },
+                "exemplar": { "type": "image", "data_base64": ex_b64 }
+            },
+            "questions": {
+                "q_box": { "type": "box", "instructions": "find exemplar in scene" }
+            }
+        });
+        let (st_box, body_box) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("TypeSafe-Danger-Zone-Images", "true")
+                .body(Body::from(multi_box_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_box, StatusCode::OK, "multi-image box failed: {body_box}");
+        let ans = &body_box["answers"]["q_box"];
+        assert!(ans["box"]["top"].as_f64().unwrap().is_finite(), "ans={ans}");
+        assert!(ans["confidence"].as_f64().unwrap().is_finite(), "ans={ans}");
+
+        // Verify encode_preprocessed_media_batch produces vis_grids.len() == 2 for scene + exemplar
+        let ex_img = crate::media::PreprocessedImage {
+            patches: vec![0.2f32; 16 * 48],
+            hp: 4,
+            wp: 4,
+            orig_h: 16,
+            orig_w: 16,
+        };
+        let multi_ctx = engine
+            .encode_preprocessed_media(&[img, ex_img], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(multi_ctx.vis_grids.as_ref().unwrap().len(), 2);
+
+        // Verify EarlyInline placeholder splicing token offsets & vis_span extraction
+        let inline_state = serde_json::json!("SCENE: <scene>");
+        let inline_q = serde_json::json!("Where is <exemplar> located in <scene>?");
+        let st_ids = engine.tokenizer.encode_state(&inline_state, true).unwrap();
+        let q_ids = engine.tokenizer.encode_text(inline_q.as_str().unwrap()).unwrap();
+        let mut raw_ids: Vec<u32> = Vec::new();
+        if let Some(bos) = engine.tokenizer.bos_id {
+            raw_ids.push(bos);
+        }
+        raw_ids.extend_from_slice(&st_ids);
+        if let Some(sep) = engine.tokenizer.sep_id {
+            raw_ids.push(sep);
+        }
+        raw_ids.extend_from_slice(&q_ids);
+        if let Some(sep) = engine.tokenizer.sep_id {
+            raw_ids.push(sep);
+        }
+        let ph_keys = vec!["scene".to_string(), "exemplar".to_string()];
+        let phs = crate::model::find_placeholder_token_spans(&engine.tokenizer, &raw_ids, &ph_keys)
+            .unwrap();
+        assert_eq!(
+            phs.len(),
+            2,
+            "expected both <scene> and <exemplar> placeholders; phs={phs:?} raw_ids={raw_ids:?} st_ids={st_ids:?} q_ids={q_ids:?}"
+        );
+        assert_eq!(phs[0].key, "scene");
+        assert_eq!(phs[1].key, "exemplar");
+        assert!(phs[0].end <= phs[1].start);
+        let ph_removed: usize = phs.iter().map(|p| p.end - p.start).sum();
+        let expected_inline_tokens = raw_ids.len() - ph_removed + multi_ctx.prefix_len;
+
+        let inline_preds = engine
+            .predict_box_batch_with_media_keys(
+                &inline_state,
+                &[inline_q],
+                &[multi_ctx],
+                Some(&[ph_keys]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(inline_preds.len(), 1);
+        assert_eq!(inline_preds[0].input_tokens, expected_inline_tokens);
+        assert!(inline_preds[0].top.is_finite() && inline_preds[0].confidence.is_finite());
     }
 }

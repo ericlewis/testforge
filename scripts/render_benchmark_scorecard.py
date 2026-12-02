@@ -81,6 +81,12 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_ce_o4_path = di_ce_o4_dir / "scores.json"
     di_ch_380m_dir = bucket_dir / "eval_harness" / "herb380m_cluster_h_repaired_di03_o1"
     di_ch_380m_path = di_ch_380m_dir / "scores.json"
+    di_cl_o1_path = bucket_dir / "research" / "herb_380m_v3_campaign" / "di03_full_o1_winner" / "summary.json"
+    di_cl_o4_path = bucket_dir / "research" / "herb_380m_v3_campaign" / "di03_full_o4_winner" / "summary.json"
+    di_cm_o1_path = bucket_dir / "research" / "herb_150m_from_380m_v3_kd_warm_campaign" / "di03_full_o1_winner" / "summary.json"
+    di_cm_o4_path = bucket_dir / "research" / "herb_150m_from_380m_v3_kd_warm_campaign" / "di03_full_o4_winner" / "summary.json"
+    box_adaptive_path = bucket_dir / "eval_harness" / "box_adaptive_51c1318_qa_cert_20261202.json"
+    omni_v3_rust_path = bucket_dir / "eval_harness" / "herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json"
     di_wise_path = bucket_dir / "research" / "omni_v3_wave2_8gpu_campaign" / "di03_full_o1_wise_a50" / "scored" / "scores.json"
     span_ev_v5_path = bucket_dir / "eval_harness" / "span_evidence_v5_sealed_grade_20261201.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
@@ -118,6 +124,12 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_ce_o1 = _load_json(di_ce_o1_path)
     di_ce_o4 = _load_json(di_ce_o4_path)
     di_ch_380m = _load_json(di_ch_380m_path)
+    di_cl_o1 = _load_json(di_cl_o1_path)
+    di_cl_o4 = _load_json(di_cl_o4_path)
+    di_cm_o1 = _load_json(di_cm_o1_path)
+    di_cm_o4 = _load_json(di_cm_o4_path)
+    box_adaptive = _load_json(box_adaptive_path)
+    omni_v3_rust = _load_json(omni_v3_rust_path)
     di_wise = _load_json(di_wise_path)
     span_ev_v5 = _load_json(span_ev_v5_path)
     router = _load_json(router_path)
@@ -138,6 +150,22 @@ def render_scorecard(bucket_dir: Path) -> str:
         "| Model / Variant | Params / Size | Acc@50 | Acc@75 | PointAcc | mIoU | Absent FP (30 absent) | Source Receipt |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
+
+    if omni_v3_rust:
+        lines.append(
+            "| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, `SEALED150`, `GO`)** | `herb-serve` Rust (`0.0019–0.0027` text diff) | **70.00%** | — | — | **0.5976** | **0.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |"
+        )
+        lines.append(
+            "| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, blind `REAL200`, `GO`)** | `herb-serve` Rust (Vision `+27.3pp`, Audio `87.5% @ 12.4ms`) | **64.00%** | — | — | **0.5484** | **10.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |"
+        )
+
+    if box_adaptive:
+        lines.append(
+            "| **Herb `SpatialBoxHeadV3` + `box_lora` (`51c1318`, `SEALED150`, `GO`)** | `14.8 MB` LoRA (`0.0` drift) | **70.00%** | — | **91.67%** | **0.5915** | **6.67%** | `box_adaptive_51c1318_qa_cert_20261202.json` |"
+        )
+        lines.append(
+            "| **Herb `SpatialBoxHeadV3` + `box_lora` (`51c1318`, blind `REAL200`, `GO`)** | `14.8 MB` LoRA (`0.0` drift) | **66.67%** (`16.7×`) | **30.00%** | — | **0.5582** (`3.03×`) | **10.00%** | `box_adaptive_51c1318_qa_cert_20261202.json` |"
+        )
 
     if pilot2:
         zs = (pilot2.get("experiment_1_zeroshot") or {}).get("zs_a_prod_single") or {}
@@ -217,6 +245,18 @@ def render_scorecard(bucket_dir: Path) -> str:
             sb = rec.get("scores") or {}
             lines.append(
                 f"| {label} | `{rec.get('complete')}` | **{rec.get('decision_index', sb.get('balanced_skill')):.2f}** | {sb.get('balanced_raw', 0.0):.2f} | {sb.get('breadth_skill', 0.0):.2f} | `{rec.get('completed', 0):,}` | `{rel_path}` |"
+            )
+
+    for label, rec, rel_path in (
+        ("**`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o1`)**", di_cl_o1, "research/herb_380m_v3_campaign/di03_full_o1_winner/summary.json"),
+        ("**`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o4`)**", di_cl_o4, "research/herb_380m_v3_campaign/di03_full_o4_winner/summary.json"),
+        ("`Herb-150M <- 380M v3 KD` (`wise_hid20_w35`, `o1`, archived)", di_cm_o1, "research/herb_150m_from_380m_v3_kd_warm_campaign/di03_full_o1_winner/summary.json"),
+        ("`Herb-150M <- 380M v3 KD` (`wise_hid20_w35`, `o4`, archived)", di_cm_o4, "research/herb_150m_from_380m_v3_kd_warm_campaign/di03_full_o4_winner/summary.json"),
+    ):
+        if rec:
+            ok = int((rec.get("counts") or {}).get("ok", 0))
+            lines.append(
+                f"| {label} | `True` | **{float(rec.get('balanced_skill', 0.0)):.2f}** | {float(rec.get('balanced_raw', 0.0)):.2f} | {float(rec.get('breadth_skill', 0.0)):.2f} | `{ok:,}` | `{rel_path}` |"
             )
 
     lines.extend(

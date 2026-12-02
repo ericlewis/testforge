@@ -1413,6 +1413,49 @@ class SpatialBoxHeadV3(nn.Module):
         return sim_4.unsqueeze(0), stats
 
     @staticmethod
+    def _compute_adaptive_peak_radii(
+        mask_logits: torch.Tensor,
+        ry: int,
+        rx: int,
+        *,
+        rel_ratio: float = 0.50,
+        abs_min: float = 0.20,
+        pad: float = 0.06,
+        min_r: float = 0.14,
+    ) -> tuple[float, float, float, float]:
+        """Pure-math 4-connected FWHM foreground support radii `(r_top, r_bot, r_left, r_right)` around `(ry, rx)`."""
+        hp, wp = int(mask_logits.shape[0]), int(mask_logits.shape[1])
+        mp = torch.sigmoid(mask_logits.detach().float())
+        thr = max(float(abs_min), float(mp[ry, rx].item()) * float(rel_ratio))
+        active = (mp >= thr).cpu().tolist()
+        vis = [[False] * wp for _ in range(hp)]
+        vis[ry][rx] = True
+        stack = [(ry, rx)]
+        min_y = max_y = ry
+        min_x = max_x = rx
+        while stack:
+            y, x = stack.pop()
+            if y < min_y:
+                min_y = y
+            if y > max_y:
+                max_y = y
+            if x < min_x:
+                min_x = x
+            if x > max_x:
+                max_x = x
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < hp and 0 <= nx < wp and not vis[ny][nx] and active[ny][nx]:
+                    vis[ny][nx] = True
+                    stack.append((ny, nx))
+        py = (float(ry) + 0.5) / float(hp)
+        px = (float(rx) + 0.5) / float(wp)
+        r_top = max(float(min_r), min(1.0, (py - float(min_y) / float(hp)) + float(pad)))
+        r_bot = max(float(min_r), min(1.0, (float(max_y + 1) / float(hp) - py) + float(pad)))
+        r_left = max(float(min_r), min(1.0, (px - float(min_x) / float(wp)) + float(pad)))
+        r_right = max(float(min_r), min(1.0, (float(max_x + 1) / float(wp) - px) + float(pad)))
+        return r_top, r_bot, r_left, r_right
+
+    @staticmethod
     def _make_2d_coords(h: int, w: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ys = (torch.arange(h, device=device, dtype=torch.float32) + 0.5) / float(h)
         xs = (torch.arange(w, device=device, dtype=torch.float32) + 0.5) / float(w)
@@ -1529,14 +1572,21 @@ class SpatialBoxHeadV3(nn.Module):
         # while keeping unclipped `y_top_logits..x_right_logits` for smooth edge-CE gradients & conf stats!
         if ref_vis_patches is not None:
             peak_flat = int(mask_logits.detach().argmax().item())
-            py_peak = (float(peak_flat // wp) + 0.5) / float(hp)
-            px_peak = (float(peak_flat % wp) + 0.5) / float(wp)
-            max_r = 0.26
+            ry_peak = peak_flat // wp
+            rx_peak = peak_flat % wp
+            py_peak = (float(ry_peak) + 0.5) / float(hp)
+            px_peak = (float(rx_peak) + 0.5) / float(wp)
+            # Mask-Adaptive 2D 4-connected FWHM peak window (zero new params, exact 0.0 single-image
+            # passthrough, mirrored 1:1 in omni_v3.rs): tightens around tiny cluttered icons (~0.14-0.22)
+            # to suppress distant distractors while expanding up to 1.0 on full-frame real objects.
+            r_top, r_bot, r_left, r_right = self._compute_adaptive_peak_radii(
+                mask_logits, ry_peak, rx_peak
+            )
             pen = 35.0
-            y_top_w = y_top_logits - pen * F.relu(ys - py_peak) - pen * F.relu((py_peak - ys) - max_r)
-            y_bot_w = y_bot_logits - pen * F.relu(py_peak - ys) - pen * F.relu((ys - py_peak) - max_r)
-            x_left_w = x_left_logits - pen * F.relu(xs - px_peak) - pen * F.relu((px_peak - xs) - max_r)
-            x_right_w = x_right_logits - pen * F.relu(px_peak - xs) - pen * F.relu((xs - px_peak) - max_r)
+            y_top_w = y_top_logits - pen * F.relu(ys - py_peak) - pen * F.relu((py_peak - ys) - r_top)
+            y_bot_w = y_bot_logits - pen * F.relu(py_peak - ys) - pen * F.relu((ys - py_peak) - r_bot)
+            x_left_w = x_left_logits - pen * F.relu(xs - px_peak) - pen * F.relu((px_peak - xs) - r_left)
+            x_right_w = x_right_logits - pen * F.relu(px_peak - xs) - pen * F.relu((xs - px_peak) - r_right)
             p_top = F.softmax(y_top_w, dim=0)
             p_bot = F.softmax(y_bot_w, dim=0)
             p_left = F.softmax(x_left_w, dim=0)

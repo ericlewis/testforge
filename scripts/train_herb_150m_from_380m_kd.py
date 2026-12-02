@@ -412,6 +412,7 @@ def export_student_zero_overhead(
         "config.json",
         "joint_head_config.json",
         "decision_config.json",
+        "SHA256SUMS",
     }
     if fallback_template_dir is not None and Path(fallback_template_dir).is_dir():
         for item in Path(fallback_template_dir).iterdir():
@@ -827,7 +828,7 @@ def _row_to_phase5c_sample(
     gold_idx = _resolve_gold_index_phase5c(tt, canon.get("gold"), perm_keys, raw_options)
 
     state_str = render_state_lean_start(canon.get("state"))
-    q_obj = DecisionQuestion(qid="q0", kind=tt, prompt=str(canon.get("question") or ""), options=opt_specs)  # type: ignore[arg-type]
+    q_obj = DecisionQuestion(qid="q0", kind=tt, prompt=str(canon.get("question") or ""), options=opt_specs, target_probs={})  # type: ignore[arg-type]
     q_str = render_question_lean_start(q_obj)
     o_strs = [render_option_lean_start(o) for o in opt_specs]
 
