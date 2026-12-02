@@ -43,8 +43,8 @@ A lightweight, fail-closed, secret-safe HTTP + Server-Sent Events (SSE) mission 
 1. **Top Command Bar:** Live SSE status pill (`LIVE` / `RECONNECTING` + heartbeat age), repository `git HEAD` pill, manual Refresh button, and Lock/Logout button (clears `sessionStorage` token).
 2. **FinOps & Spend Command Strip:** Total hourly burn (`$/hr`), Steady-State vs. Temporary Training split, Projected Daily / Monthly run-rate, Vast Guardrail utilization bars (`$18/cluster`, `$45` total Vast, `4` max clusters), HF Endpoints burn (`$0.80/hr` per L4 + optimization hints such as retiring legacy `herb-omni` v2.1.1), GCP Hub (`$0.07/hr`), and DGX Sparks (`$0.00/hr`).
 3. **Live Production Endpoints & Model Scoreboard:** Status, replicas, hardware, `$/hr`, cached edge `/health` RTT latency (`herb-150m`, `herb-380m`, `herb-omni-v3`, `herb-omni`), and certified benchmark cards (`Herb-380M`, `Herb-150M`, `Herb-Omni v3`).
-4. **Compute & GPU Fleet Grid:** Active Vast.ai training clusters + all 7 non-reserved DGX Sparks (`banana`, `bliss`, `blossom`, `breeze` [`resident`], `bubbles`, `bunny`, `buttercup`) + `fat-karen` Mac showing `idle` / `claimed` / `resident`, owner, and workload note.
-5. **Company Ops Feed & Active Claims:** Live `~/bucket/ops/BOARD.md` claims and recent swarm handoffs/headlines.
+4. **Compute & GPU Fleet Grid:** Active Vast.ai training clusters + all 7 non-reserved DGX Sparks (`banana`, `bliss`, `blossom`, `breeze` [`resident`], `bubbles`, `bunny`, `buttercup`) + `fat-karen` Mac showing `idle` / `claimed` / `resident`, owner, workload note, and live `15s`-TTL cached GPU utilization `%` & unified VRAM used/total MiB (`SparkGpuCache` async SSH `ConnectTimeout=2` `BatchMode=yes`, `nvidia-smi` + `free -m` GB10 fallback, strictly excluding `bolt*`).
+5. **Diagnostics 1 & 2 Scoreboard & Swarm Pod Activity:** Auto-populated status & metrics for Diagnostic 1 (Sealed Invariance & Repeatability) and Diagnostic 2 (1Q vs. 4Q Packing & 32K Needle), plus live Swarm Pod Activity and `~/bucket/ops/BOARD.md` claims & headlines.
 
 ---
 
@@ -139,7 +139,7 @@ Returns `200 OK` with zero fleet metadata (safe for liveness probes):
 
 ### 4.2 `GET /v1/hive/status` (Bearer Required)
 
-Returns a sanitized point-in-time snapshot (`Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`). All original `hive_status_v1` fields (`fleet_spend`, `sparks.claims`, `active_training_runs`, `board_headlines`) are preserved alongside the backwards-compatible additive Ops Dashboard fields (`spend`, `sparks.roster`, `edge_health`, `benchmarks`):
+Returns a sanitized point-in-time snapshot (`Content-Type: application/json; charset=utf-8`, `Cache-Control: no-store`). All original `hive_status_v1` fields (`fleet_spend`, `sparks.claims`, `active_training_runs`, `board_headlines`) are preserved alongside the backwards-compatible additive Ops Dashboard v1/v2 fields (`spend`, `sparks.roster` with live Spark GPU/VRAM probes, `edge_health`, `benchmarks`, `diagnostics`, `pod_activity`):
 
 ```json
 {
@@ -206,14 +206,14 @@ Returns a sanitized point-in-time snapshot (`Content-Type: application/json; cha
       }
     ],
     "roster": [
-      { "node": "banana", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "" },
-      { "node": "bliss", "hardware": "DGX Spark GB10", "status": "claimed", "owner": "eng-train", "note": "Track 3B Arm B Wave 4.5 Vision LoRA", "claimed_at": "2026-12-02T20:56:00Z" },
-      { "node": "blossom", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "" },
-      { "node": "breeze", "hardware": "DGX Spark GB10", "status": "resident", "owner": "resident", "note": "", "claimed_at": "" },
-      { "node": "bubbles", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "" },
-      { "node": "bunny", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "" },
-      { "node": "buttercup", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "" },
-      { "node": "fat-karen", "hardware": "Apple Silicon Mac", "status": "idle", "owner": "", "note": "", "claimed_at": "" }
+      { "node": "banana", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "", "gpu_util_pct": 0, "vram_used_mb": 4120, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "bliss", "hardware": "DGX Spark GB10", "status": "claimed", "owner": "eng-train", "note": "Track 3B Arm B Wave 4.5 Vision LoRA", "claimed_at": "2026-12-02T20:56:00Z", "gpu_util_pct": 94, "vram_used_mb": 26410, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "blossom", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "", "gpu_util_pct": 0, "vram_used_mb": 3980, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "breeze", "hardware": "DGX Spark GB10", "status": "resident", "owner": "resident", "note": "", "claimed_at": "", "gpu_util_pct": 12, "vram_used_mb": 41200, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "bubbles", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "", "gpu_util_pct": 0, "vram_used_mb": 4050, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "bunny", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "", "gpu_util_pct": 0, "vram_used_mb": 38900, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "buttercup", "hardware": "DGX Spark GB10", "status": "idle", "owner": "", "note": "", "claimed_at": "", "gpu_util_pct": 0, "vram_used_mb": 4210, "vram_total_mb": 122880, "gpu_checked_at": "2026-12-02T21:53:40Z", "gpu_probe_status": "ok" },
+      { "node": "fat-karen", "hardware": "Apple Silicon Mac", "status": "idle", "owner": "", "note": "", "claimed_at": "", "gpu_util_pct": null, "vram_used_mb": null, "vram_total_mb": null, "gpu_checked_at": "", "gpu_probe_status": "skipped" }
     ]
   },
   "edge_health": [
@@ -277,6 +277,30 @@ Returns a sanitized point-in-time snapshot (`Content-Type: application/json; cha
       "notes": "Live AWS L4 + CF Edge certified UNCONDITIONAL GO"
     }
   ],
+  "diagnostics": {
+    "diagnostic_1": {
+      "name": "Diagnostic 1: Sealed Invariance & Repeatability",
+      "status": "active",
+      "owner": "vp-evals / eng-eval",
+      "metrics": {}
+    },
+    "diagnostic_2": {
+      "name": "Diagnostic 2: 1Q vs 4Q Packing & 32K Needle",
+      "status": "complete",
+      "owner": "vp-perf / vp-bench / eng-rust",
+      "metrics": { "max_seq_len_observed": 16384 }
+    }
+  },
+  "pod_activity": [
+    {
+      "pod": "eng-train",
+      "owner": "eng-train",
+      "spark": "bliss",
+      "status": "active",
+      "headline": "Track 3B Arm B Wave 4.5 Vision LoRA",
+      "updated_at": "2026-12-02T20:56:00Z"
+    }
+  ],
   "active_training_runs": [
     {
       "source": "spark",
@@ -299,7 +323,10 @@ Returns a sanitized point-in-time snapshot (`Content-Type: application/json; cha
 }
 ```
 
-> **`edge_health` Caching Behavior:** `EdgeHealthCache` probes `GET https://herb.ericlewis.ai/health?model=<id>` on a non-blocking background thread with a `30s` TTL and `2.0s` per-probe timeout (`status`: `"ok" | "degraded" | "unreachable" | "unknown"`), ensuring `/v1/hive/status` and SSE ticks never stall on upstream latency.
+> **Background Caching Behavior:**
+> - `EdgeHealthCache` probes `GET https://herb.ericlewis.ai/health?model=<id>` on a non-blocking background thread (`30s` TTL, `2.0s` timeout; `status`: `"ok" | "degraded" | "unreachable" | "unknown"`).
+> - `SparkGpuCache` probes non-reserved GB10 Sparks via a non-blocking background `ThreadPoolExecutor` SSH command (`15s` TTL, `ConnectTimeout=2`, `BatchMode=yes`, `nvidia-smi` + `free -m` unified-memory fallback; `gpu_probe_status`: `"ok" | "unreachable" | "excluded" | "pending" | "skipped"`), strictly skipping `bolt*` and non-GB10 `fat-karen`.
+> - `diagnostics` auto-reads `~/bucket/eval_harness/eval_invariance_gate_v1/summary.json`, `~/bucket/eval_harness/diagnostic2_*.json`, and `~/bucket/perf/{diag2,diagnostic2,*1q_vs_4q}*.json` when present.
 
 ### 4.3 `GET /v1/hive/stream` (Bearer Required · Server-Sent Events)
 
@@ -369,6 +396,8 @@ struct HiveStatusSnapshot: Decodable, Sendable {
     let sparks: SparksInfo
     let edgeHealth: [EdgeHealthEntry]?
     let benchmarks: [BenchmarkSummary]?
+    let diagnostics: DiagnosticsBoard?
+    let podActivity: [PodActivityItem]?
     let activeTrainingRuns: [TrainingRun]
     let boardHeadlines: [BoardHeadline]
 
@@ -381,6 +410,8 @@ struct HiveStatusSnapshot: Decodable, Sendable {
         case sparks
         case edgeHealth = "edge_health"
         case benchmarks
+        case diagnostics
+        case podActivity = "pod_activity"
         case activeTrainingRuns = "active_training_runs"
         case boardHeadlines = "board_headlines"
     }
@@ -537,10 +568,20 @@ struct SparkRosterNode: Decodable, Sendable, Identifiable {
     let owner: String
     let note: String
     let claimedAt: String
+    let gpuUtilPct: Double?
+    let vramUsedMb: Int?
+    let vramTotalMb: Int?
+    let gpuCheckedAt: String?
+    let gpuProbeStatus: String? // "ok" | "unreachable" | "excluded" | "pending" | "skipped"
 
     enum CodingKeys: String, CodingKey {
         case node, hardware, status, owner, note
         case claimedAt = "claimed_at"
+        case gpuUtilPct = "gpu_util_pct"
+        case vramUsedMb = "vram_used_mb"
+        case vramTotalMb = "vram_total_mb"
+        case gpuCheckedAt = "gpu_checked_at"
+        case gpuProbeStatus = "gpu_probe_status"
     }
 }
 
@@ -586,6 +627,36 @@ struct BenchmarkSummary: Decodable, Sendable, Identifiable {
         case real60Miou = "real60_miou"
         case audioAcc = "audio_acc"
         case visionDemoLiftPp = "vision_demo_lift_pp"
+    }
+}
+
+struct DiagnosticsBoard: Decodable, Sendable {
+    let diagnostic1: DiagnosticCard?
+    let diagnostic2: DiagnosticCard?
+
+    enum CodingKeys: String, CodingKey {
+        case diagnostic1 = "diagnostic_1"
+        case diagnostic2 = "diagnostic_2"
+    }
+}
+
+struct DiagnosticCard: Decodable, Sendable {
+    let name: String
+    let status: String      // "active" | "complete" | "pending"
+    let owner: String
+}
+
+struct PodActivityItem: Decodable, Sendable {
+    let pod: String
+    let owner: String
+    let spark: String
+    let status: String      // "active" | "update"
+    let headline: String
+    let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case pod, owner, spark, status, headline
+        case updatedAt = "updated_at"
     }
 }
 
