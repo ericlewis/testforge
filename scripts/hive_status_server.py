@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Secret-safe real-time Hive Status & SSE API for iOS (`GET /v1/hive/status`, `GET /v1/hive/stream`)."""
+"""Secret-safe real-time Hive Status, SSE API & Web Ops Dashboard server."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +26,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+
+DEFAULT_DASHBOARD_DIR = _REPO_ROOT / "scripts" / "ops_dashboard"
 
 _SECRET_KEY_RE = re.compile(
     r"(?:^|_)(?:token|secret|password|passwd|api_key|apikey|authorization|auth|credential|private_key|ssh_key|cookie|env)(?:$|_)",
@@ -47,6 +51,65 @@ _HF_INSTANCE_DPH: dict[str, float] = {
 }
 
 DEFAULT_HF_ENDPOINT_NAMES = ("herb-150m-rs", "herb-omni", "herb-380m-rs", "herb-omni-v3-rs")
+EDGE_HEALTH_MODELS = ("herb-150m", "herb-380m", "herb-omni-v3", "herb-omni")
+EDGE_HEALTH_BASE_URL = "https://herb.ericlewis.ai/health"
+EDGE_HEALTH_TTL_S = 30.0
+EDGE_HEALTH_TIMEOUT_S = 2.0
+
+SPARK_ROSTER: tuple[dict[str, str], ...] = (
+    {"node": "banana", "hardware": "DGX Spark GB10", "default_status": "idle"},
+    {"node": "bliss", "hardware": "DGX Spark GB10", "default_status": "idle"},
+    {"node": "blossom", "hardware": "DGX Spark GB10", "default_status": "idle"},
+    {"node": "breeze", "hardware": "DGX Spark GB10", "default_status": "resident"},
+    {"node": "bubbles", "hardware": "DGX Spark GB10", "default_status": "idle"},
+    {"node": "bunny", "hardware": "DGX Spark GB10", "default_status": "idle"},
+    {"node": "buttercup", "hardware": "DGX Spark GB10", "default_status": "idle"},
+    {"node": "fat-karen", "hardware": "Apple Silicon Mac", "default_status": "idle"},
+)
+
+CERTIFIED_BENCHMARKS: list[dict[str, Any]] = [
+    {
+        "name": "Herb-380M",
+        "model_id": "ericlewis/herb-380m",
+        "di03_o4": 48.64,
+        "di03_o1": 47.92,
+        "latency_ms": 5.24,
+        "notes": "Cluster L v3 Official 140k DI 0.3",
+    },
+    {
+        "name": "Herb-150M",
+        "model_id": "ericlewis/herb-150m",
+        "di03_o1": 42.94,
+        "latency_ms": 2.32,
+        "span_evidence_f1": 0.9123,
+        "notes": "Wave 7 CUDA Graph L4 + 4/4 span modes + guardrail_tool",
+    },
+    {
+        "name": "Herb-Omni v3",
+        "model_id": "ericlewis/herb-omni-v3",
+        "sealed150_miou": 0.5950,
+        "real60_miou": 0.5471,
+        "audio_acc": 0.917,
+        "vision_demo_lift_pp": 27.3,
+        "notes": "Live AWS L4 + CF Edge certified UNCONDITIONAL GO",
+    },
+]
+
+_ASSET_CONTENT_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+}
+
+_DASHBOARD_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'"
+)
 
 
 def utc_now_iso() -> str:
@@ -221,6 +284,96 @@ def _collect_ops_board(limit: int = 8) -> tuple[list[dict[str, Any]], list[dict[
     return claims, headlines
 
 
+class EdgeHealthCache:
+    """Thread-safe 30s TTL cache for non-blocking edge `/health?model=...` probes."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = EDGE_HEALTH_BASE_URL,
+        models: tuple[str, ...] = EDGE_HEALTH_MODELS,
+        ttl_s: float = EDGE_HEALTH_TTL_S,
+        timeout_s: float = EDGE_HEALTH_TIMEOUT_S,
+    ) -> None:
+        self._base_url = base_url
+        self._models = models
+        self._ttl_s = ttl_s
+        self._timeout_s = timeout_s
+        self._lock = threading.Lock()
+        self._cached_at = 0.0
+        self._refreshing = False
+        self._entries: list[dict[str, Any]] = [
+            {
+                "model": m,
+                "status": "unknown",
+                "http_status": None,
+                "rtt_ms": None,
+                "backend": None,
+                "checked_at": "",
+            }
+            for m in models
+        ]
+
+    def _probe_one(self, model: str) -> dict[str, Any]:
+        url = f"{self._base_url}?model={model}"
+        t0 = time.monotonic()
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                data = json.loads(resp.read().decode("utf-8"))
+                return {
+                    "model": model,
+                    "status": str(data.get("status") or "ok"),
+                    "http_status": int(resp.status),
+                    "rtt_ms": rtt_ms,
+                    "backend": scrub_text(str(data.get("backend") or ""), max_len=48) or None,
+                    "checked_at": utc_now_iso(),
+                }
+        except urllib.error.HTTPError as exc:
+            rtt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            return {
+                "model": model,
+                "status": "degraded",
+                "http_status": int(exc.code),
+                "rtt_ms": rtt_ms,
+                "backend": None,
+                "checked_at": utc_now_iso(),
+            }
+        except Exception:
+            return {
+                "model": model,
+                "status": "unreachable",
+                "http_status": None,
+                "rtt_ms": None,
+                "backend": None,
+                "checked_at": utc_now_iso(),
+            }
+
+    def _refresh_sync(self) -> None:
+        try:
+            results = [self._probe_one(m) for m in self._models]
+            with self._lock:
+                self._entries = results
+                self._cached_at = time.monotonic()
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def get(self) -> list[dict[str, Any]]:
+        """Return cached edge health immediately; trigger background refresh when stale."""
+        now = time.monotonic()
+        with self._lock:
+            stale = (now - self._cached_at) >= self._ttl_s
+            should_spawn = stale and not self._refreshing
+            if should_spawn:
+                self._refreshing = True
+            snapshot = [dict(e) for e in self._entries]
+        if should_spawn:
+            threading.Thread(target=self._refresh_sync, daemon=True).start()
+        return snapshot
+
+
 class HiveStatusCollector:
     """Collects sanitized fleet spend, training runs, Spark claims, git HEAD, and board headlines."""
 
@@ -231,11 +384,14 @@ class HiveStatusCollector:
         vast_fn: Callable[[], list[dict[str, Any]]] | None = None,
         hf_fn: Callable[[], list[dict[str, Any]]] | None = None,
         ops_fn: Callable[[], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+        edge_health_fn: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> None:
         self._git_fn = git_fn or _collect_git_head
         self._vast_fn = vast_fn or _collect_vast_fleet
         self._hf_fn = hf_fn or _collect_hf_endpoints
         self._ops_fn = ops_fn or _collect_ops_board
+        self._edge_cache = EdgeHealthCache() if edge_health_fn is None else None
+        self._edge_health_fn = edge_health_fn or self._edge_cache.get  # type: ignore[union-attr]
 
     def collect(self) -> dict[str, Any]:
         """Collect and sanitize a full Hive status snapshot."""
@@ -257,6 +413,53 @@ class HiveStatusCollector:
             if str(c.get("status") or "").lower() in active_vast_statuses
         )
         hf_dph = sum(float(e.get("est_dph") or 0.0) for e in hf_endpoints)
+        gcp_hub_dph = 0.07
+        sparks_dph = 0.0
+        steady_state_dph = gcp_hub_dph + hf_dph
+        total_dph = steady_state_dph + vast_dph
+
+        optimization_hints: list[dict[str, Any]] = []
+        ep_by_name = {str(e.get("name") or ""): e for e in hf_endpoints}
+        if (
+            ep_by_name.get("herb-omni", {}).get("status") == "running"
+            and ep_by_name.get("herb-omni-v3-rs", {}).get("status") == "running"
+        ):
+            optimization_hints.append(
+                {
+                    "id": "retire-herb-omni-v211",
+                    "title": "Retire legacy herb-omni v2.1.1 endpoint",
+                    "savings_dph": round(float(ep_by_name["herb-omni"].get("est_dph") or 0.80), 2),
+                    "detail": "herb-omni-v3-rs is live and certified; retiring herb-omni v2.1.1 saves $0.80/hr.",
+                }
+            )
+
+        claims_by_node = {str(c.get("node") or "").lower(): c for c in claims}
+        spark_roster: list[dict[str, Any]] = []
+        for entry in SPARK_ROSTER:
+            node = entry["node"]
+            claim = claims_by_node.get(node.lower())
+            if claim:
+                spark_roster.append(
+                    {
+                        "node": node,
+                        "hardware": entry["hardware"],
+                        "status": "claimed",
+                        "owner": str(claim.get("owner") or ""),
+                        "note": str(claim.get("note") or ""),
+                        "claimed_at": str(claim.get("claimed_at") or ""),
+                    }
+                )
+            else:
+                spark_roster.append(
+                    {
+                        "node": node,
+                        "hardware": entry["hardware"],
+                        "status": entry["default_status"],
+                        "owner": "resident" if entry["default_status"] == "resident" else "",
+                        "note": "",
+                        "claimed_at": "",
+                    }
+                )
 
         active_training_runs: list[dict[str, Any]] = []
         for c in vast_clusters:
@@ -295,10 +498,30 @@ class HiveStatusCollector:
                 "vast_clusters": vast_clusters,
                 "hf_endpoints": hf_endpoints,
             },
+            "spend": {
+                "gcp_hub_dph": gcp_hub_dph,
+                "sparks_dph": sparks_dph,
+                "vast_dph": round(vast_dph, 4),
+                "hf_endpoints_dph": round(hf_dph, 4),
+                "steady_state_dph": round(steady_state_dph, 4),
+                "temporary_training_dph": round(vast_dph, 4),
+                "total_dph": round(total_dph, 4),
+                "projected_daily_usd": round(total_dph * 24.0, 2),
+                "projected_monthly_usd": round(total_dph * 24.0 * 30.0, 2),
+                "vast_guardrails": {
+                    "max_cluster_dph": 18.0,
+                    "max_total_dph": 45.0,
+                    "max_clusters": 4,
+                },
+                "optimization_hints": optimization_hints,
+            },
             "sparks": {
                 "active_claims": len(claims),
                 "claims": claims,
+                "roster": spark_roster,
             },
+            "edge_health": self._edge_health_fn(),
+            "benchmarks": CERTIFIED_BENCHMARKS,
             "active_training_runs": active_training_runs,
             "board_headlines": headlines,
         }
@@ -323,7 +546,7 @@ def format_sse_event(event: str, data: dict[str, Any], event_id: int | None = No
 
 
 class HiveStatusServer(ThreadingHTTPServer):
-    """Threaded HTTP server carrying collector, bearer token, and SSE cadence settings."""
+    """Threaded HTTP server carrying collector, bearer token, dashboard dir, and SSE settings."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -338,6 +561,7 @@ class HiveStatusServer(ThreadingHTTPServer):
         poll_interval_s: float = 5.0,
         heartbeat_interval_s: float = 15.0,
         max_stream_events: int | None = None,
+        dashboard_dir: Path | None = None,
     ) -> None:
         if not bearer_token and not allow_insecure_no_auth:
             raise ValueError(
@@ -349,12 +573,13 @@ class HiveStatusServer(ThreadingHTTPServer):
         self.poll_interval_s = max(0.05, float(poll_interval_s))
         self.heartbeat_interval_s = max(0.05, float(heartbeat_interval_s))
         self.max_stream_events = max_stream_events
+        self.dashboard_dir = (dashboard_dir or DEFAULT_DASHBOARD_DIR).resolve()
         self.shutdown_event = threading.Event()
         super().__init__(server_address, HiveStatusHandler)
 
 
 class HiveStatusHandler(BaseHTTPRequestHandler):
-    """HTTP handler for `/health`, `/v1/hive/status`, and `/v1/hive/stream`."""
+    """HTTP handler for `/`, `/ops`, `/health`, `/v1/hive/status`, and `/v1/hive/stream`."""
 
     protocol_version = "HTTP/1.1"
     server: HiveStatusServer
@@ -387,8 +612,59 @@ class HiveStatusHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_static_bytes(self, status: int, raw: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Security-Policy", _DASHBOARD_CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _serve_dashboard_index(self) -> None:
+        index_path = self.server.dashboard_dir / "index.html"
+        if index_path.is_file():
+            self._send_static_bytes(
+                HTTPStatus.OK,
+                index_path.read_bytes(),
+                "text/html; charset=utf-8",
+            )
+            return
+        fallback = (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>TestForge Ops</title></head>"
+            "<body><main><h1>TestForge Ops</h1>"
+            "<p>Static shell ready. Authenticate with Bearer token to load /v1/hive/status.</p>"
+            "</main></body></html>"
+        ).encode("utf-8")
+        self._send_static_bytes(HTTPStatus.OK, fallback, "text/html; charset=utf-8")
+
+    def _serve_dashboard_asset(self, rel_path: str) -> None:
+        if not rel_path or ".." in rel_path or rel_path.startswith("."):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        base_dir = self.server.dashboard_dir
+        target = (base_dir / rel_path).resolve()
+        try:
+            target.relative_to(base_dir)
+        except ValueError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        if not target.is_file() or target.name.startswith("."):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+            return
+        ctype = _ASSET_CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        self._send_static_bytes(HTTPStatus.OK, target.read_bytes(), ctype)
+
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path in ("/", "/ops"):
+            self._serve_dashboard_index()
+            return
+        if path.startswith("/ops/assets/"):
+            self._serve_dashboard_asset(path[len("/ops/assets/") :])
+            return
         if path == "/health":
             self._send_json(HTTPStatus.OK, {"status": "ok", "service": "hive-status"})
             return

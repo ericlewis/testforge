@@ -1,9 +1,10 @@
-"""Unit tests for `scripts/hive_status_server.py` (Bearer auth, secret scrubbing, status & SSE)."""
+"""Unit tests for `scripts/hive_status_server.py` (dashboard static routes, Bearer auth, secret scrubbing, status & SSE)."""
 
 from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -29,6 +30,7 @@ def _start_test_server(
     poll_interval_s: float = 0.05,
     heartbeat_interval_s: float = 0.1,
     max_stream_events: int | None = 3,
+    dashboard_dir: Path | None = None,
 ) -> tuple[HiveStatusServer, threading.Thread, str]:
     server = HiveStatusServer(
         ("127.0.0.1", 0),
@@ -37,6 +39,7 @@ def _start_test_server(
         poll_interval_s=poll_interval_s,
         heartbeat_interval_s=heartbeat_interval_s,
         max_stream_events=max_stream_events,
+        dashboard_dir=dashboard_dir,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -49,7 +52,7 @@ class HiveStatusServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             HiveStatusServer(
                 ("127.0.0.1", 0),
-                collector=HiveStatusCollector(),
+                collector=HiveStatusCollector(edge_health_fn=lambda: []),
                 bearer_token=None,
                 allow_insecure_no_auth=False,
             )
@@ -72,7 +75,50 @@ class HiveStatusServerTests(unittest.TestCase):
         self.assertIn("[REDACTED]", clean["nested"]["headline"])
         self.assertEqual(scrub_text("Bearer mySecretToken12345"), "[REDACTED]")
 
-    def test_bearer_auth_and_status_snapshot(self) -> None:
+    def test_static_dashboard_routes_csp_and_no_data_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dash_dir = Path(tmpdir)
+            (dash_dir / "index.html").write_text(
+                "<!doctype html><html><body><h1>TestForge Ops</h1></body></html>",
+                encoding="utf-8",
+            )
+            (dash_dir / "styles.css").write_text("body { margin: 0; }", encoding="utf-8")
+
+            collector = HiveStatusCollector(
+                git_fn=lambda: {"branch": "main", "head": "abc1234def", "short_head": "abc1234", "subject": "ok"},
+                vast_fn=lambda: [{"id": "63599999", "label": "secret-cluster-name", "status": "running", "gpu_name": "RTX", "num_gpus": 8, "dph_total": 12.5}],
+                hf_fn=lambda: [],
+                ops_fn=lambda: ([], []),
+                edge_health_fn=lambda: [],
+            )
+            server, thread, base = _start_test_server(collector, dashboard_dir=dash_dir)
+            try:
+                for route in ("/", "/ops"):
+                    with urllib.request.urlopen(f"{base}{route}", timeout=3.0) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn("default-src 'self'", resp.headers.get("Content-Security-Policy", ""))
+                        self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                        html = resp.read().decode("utf-8")
+                        self.assertIn("TestForge Ops", html)
+                        self.assertNotIn("secret-cluster-name", html)
+                        self.assertNotIn("test-hive-bearer-secret", html)
+
+                with urllib.request.urlopen(f"{base}/ops/assets/styles.css", timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("text/css", resp.headers.get("Content-Type", ""))
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                    urllib.request.urlopen(f"{base}/ops/assets/../secrets.env", timeout=3.0)
+                self.assertEqual(ctx_trav.exception.code, 404)
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_bearer_auth_and_enriched_status_snapshot(self) -> None:
         collector = HiveStatusCollector(
             git_fn=lambda: {"branch": "main", "head": "abc1234def", "short_head": "abc1234", "subject": "ok"},
             vast_fn=lambda: [
@@ -105,7 +151,31 @@ class HiveStatusServerTests(unittest.TestCase):
                     "max_replica": 5,
                     "ready_replica": 1,
                     "est_dph": 0.80,
-                }
+                },
+                {
+                    "name": "herb-omni",
+                    "status": "running",
+                    "model": "ericlewis/herb-omni-fp8",
+                    "accelerator": "gpu",
+                    "instance_type": "nvidia-l4",
+                    "instance_size": "x1",
+                    "min_replica": 1,
+                    "max_replica": 5,
+                    "ready_replica": 1,
+                    "est_dph": 0.80,
+                },
+                {
+                    "name": "herb-omni-v3-rs",
+                    "status": "running",
+                    "model": "ericlewis/herb-omni-v3",
+                    "accelerator": "gpu",
+                    "instance_type": "nvidia-l4",
+                    "instance_size": "x1",
+                    "min_replica": 1,
+                    "max_replica": 5,
+                    "ready_replica": 1,
+                    "est_dph": 0.80,
+                },
             ],
             ops_fn=lambda: (
                 [
@@ -114,20 +184,20 @@ class HiveStatusServerTests(unittest.TestCase):
                 ],
                 [{"timestamp": "2026-12-02T20:50:00Z", "from": "coordinator", "to": "all", "headline": "All green hf_secretToken123456"}],
             ),
+            edge_health_fn=lambda: [
+                {"model": "herb-150m", "status": "ok", "http_status": 200, "rtt_ms": 41.2, "backend": "rust-candle", "checked_at": "2026-12-02T21:30:00Z"}
+            ],
         )
         server, thread, base = _start_test_server(collector)
         try:
-            # /health is unauthenticated and exposes no fleet data
             with urllib.request.urlopen(f"{base}/health", timeout=3.0) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "ok")
 
-            # Missing Bearer token -> 401
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(f"{base}/v1/hive/status", timeout=3.0)
             self.assertEqual(ctx.exception.code, 401)
 
-            # Wrong Bearer token -> 401
             bad_req = urllib.request.Request(
                 f"{base}/v1/hive/status",
                 headers={"Authorization": "Bearer wrong-token"},
@@ -136,7 +206,6 @@ class HiveStatusServerTests(unittest.TestCase):
                 urllib.request.urlopen(bad_req, timeout=3.0)
             self.assertEqual(ctx_bad.exception.code, 401)
 
-            # Valid Bearer token -> 200 sanitized JSON
             good_req = urllib.request.Request(
                 f"{base}/v1/hive/status",
                 headers={"Authorization": "Bearer test-hive-bearer-secret"},
@@ -148,11 +217,25 @@ class HiveStatusServerTests(unittest.TestCase):
             self.assertEqual(data["schema_version"], "hive_status_v1")
             self.assertEqual(data["git"]["short_head"], "abc1234")
             self.assertEqual(data["fleet_spend"]["vast_dph"], 12.5)
-            self.assertEqual(data["fleet_spend"]["hf_endpoints_dph"], 0.8)
-            self.assertEqual(data["fleet_spend"]["total_dph"], 13.3)
+            self.assertEqual(data["fleet_spend"]["hf_endpoints_dph"], 2.4)
+            self.assertEqual(data["spend"]["gcp_hub_dph"], 0.07)
+            self.assertEqual(data["spend"]["sparks_dph"], 0.0)
+            self.assertEqual(data["spend"]["steady_state_dph"], 2.47)
+            self.assertEqual(data["spend"]["total_dph"], 14.97)
+            self.assertEqual(data["spend"]["vast_guardrails"]["max_total_dph"], 45.0)
+            self.assertEqual(len(data["spend"]["optimization_hints"]), 1)
             self.assertEqual(data["sparks"]["active_claims"], 1)
-            self.assertEqual(len(data["active_training_runs"]), 2)
-            self.assertNotIn("hf_secretToken123456", json.dumps(data))
+            roster_by_node = {r["node"]: r for r in data["sparks"]["roster"]}
+            self.assertEqual(len(roster_by_node), 8)
+            self.assertEqual(roster_by_node["banana"]["status"], "claimed")
+            self.assertEqual(roster_by_node["breeze"]["status"], "resident")
+            self.assertNotIn("bolt-1", roster_by_node)
+            self.assertEqual(data["edge_health"][0]["model"], "herb-150m")
+            self.assertGreaterEqual(len(data["benchmarks"]), 3)
+            raw_json = json.dumps(data)
+            self.assertNotIn("hf_secretToken123456", raw_json)
+            self.assertNotIn("kfih4amf4z50hf", raw_json)
+            self.assertNotIn("bolt-1", raw_json)
             self.assertIn("[REDACTED]", data["board_headlines"][0]["headline"])
         finally:
             server.shutdown_event.set()
@@ -183,6 +266,7 @@ class HiveStatusServerTests(unittest.TestCase):
             vast_fn=vast_fn,
             hf_fn=lambda: [],
             ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
         )
         server, thread, base = _start_test_server(
             collector,
@@ -221,6 +305,7 @@ class HiveStatusServerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
