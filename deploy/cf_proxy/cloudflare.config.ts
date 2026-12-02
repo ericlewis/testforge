@@ -22,7 +22,7 @@ export default {
     OMNI_UPSTREAM_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
     HERB_380M_ENDPOINT_URL: "https://6b0f67b377a347334142cc2f.endpoints.huggingface.cloud",
     HERB_OMNI_V3_ENDPOINT_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
-    CACHE_VERSION: "herb-multi-33590c4-ec64f90-a598544-herb380m-b016597-omniv3cut",
+    CACHE_VERSION: "herb-multi-d045139-33590c4-ec64f90-a598544-b016597",
     CACHE_TTL_SECONDS: "86400",
   },
 };

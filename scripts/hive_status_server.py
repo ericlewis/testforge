@@ -586,7 +586,7 @@ def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
                 diag1_metrics[f"latest_{k}"] = latest["val_after"][k]
 
     diag2_metrics: dict[str, Any] = {
-        "max_seq_len_catch": "16,384 truncation on live L4 -> HERB_MAX_SEQ_LEN=32768 queued",
+        "max_seq_len_catch": "32,768 + X-Herb-Truncated + #1331 split-batch timing live on all 3 L4s; 1x prefix eval pending",
     }
     diag2_status = "active"
     perf_dir = root / "perf"

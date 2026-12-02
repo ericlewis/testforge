@@ -925,25 +925,50 @@ class TestEndpointHandler(unittest.TestCase):
         self.assertFalse(args.push)
 
     def test_deploy_max_seq_len_and_omni_v3_preset(self) -> None:
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.CommitOperationAdd = object
+        fake_hf.HfApi = object
+        fake_hf.create_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_token = lambda: None
+        fake_hf_err = types.ModuleType("huggingface_hub.errors")
+        fake_hf_err.HfHubHTTPError = Exception
+
         deploy_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "deploy.py"
-        deploy_mod = _load_module("hf_endpoint_deploy_max_seq_test", deploy_path)
-        args_380 = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--dry-run"])
-        env_380 = deploy_mod._parse_env_vars(args_380)
-        self.assertEqual(env_380["HERB_MAX_SEQ_LEN"], "32768")
-        self.assertEqual(env_380["HERB_WARMUP"], "true")
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf, "huggingface_hub.errors": fake_hf_err}):
+            deploy_mod = _load_module("hf_endpoint_deploy_max_seq_test", deploy_path)
+            args_150 = deploy_mod.parse_args(["--preset", "herb-150m-rs", "--dry-run"])
+            env_150 = deploy_mod._parse_env_vars(args_150)
+            self.assertEqual(args_150.repo, "ericlewis/herb-150m")
+            self.assertEqual(args_150.revision, "33590c4daff703b2774b86b01f0047e78827613f")
+            self.assertEqual(args_150.runtime, "playground")
+            self.assertEqual(args_150.image_url, "ghcr.io/ericlewis/typesafe-playground:herb-sha-d045139")
+            self.assertEqual(env_150["HERB_MAX_SEQ_LEN"], "32768")
+            self.assertEqual(env_150["HERB_WARMUP"], "true")
+            self.assertEqual(env_150["HERB_SPAN_ADAPTERS_DIR"], "/repository/adapters")
+            self.assertEqual(env_150["HERB_MODEL_REVISION"], "33590c4")
 
-        args_v3 = deploy_mod.parse_args(["--preset", "herb-omni-v3-rs", "--dry-run"])
-        env_v3 = deploy_mod._parse_env_vars(args_v3)
-        self.assertEqual(args_v3.repo, "ericlewis/herb-omni-v3")
-        self.assertEqual(args_v3.min_replica, 1)
-        self.assertEqual(env_v3["HERB_MAX_SEQ_LEN"], "32768")
-        self.assertEqual(env_v3["HERB_MODEL_ID"], "herb-omni-v3")
-        self.assertIn("herb-omni-v3-rs", deploy_mod.PRODUCTION_ALWAYS_ON_ENDPOINTS)
+            args_380 = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--dry-run"])
+            env_380 = deploy_mod._parse_env_vars(args_380)
+            self.assertEqual(args_380.revision, "a59854484a1d7f177e36792590c6d6297f6fdb7e")
+            self.assertEqual(env_380["HERB_MAX_SEQ_LEN"], "32768")
+            self.assertEqual(env_380["HERB_WARMUP"], "true")
+            self.assertEqual(env_380["HERB_MODEL_REVISION"], "a598544")
 
-        args_override = deploy_mod.parse_args(
-            ["--runtime", "rust", "--max-seq-len", "32768", "--name", "herb-150m-staging"]
-        )
-        self.assertEqual(deploy_mod._parse_env_vars(args_override)["HERB_MAX_SEQ_LEN"], "32768")
+            args_v3 = deploy_mod.parse_args(["--preset", "herb-omni-v3-rs", "--dry-run"])
+            env_v3 = deploy_mod._parse_env_vars(args_v3)
+            self.assertEqual(args_v3.repo, "ericlewis/herb-omni-v3")
+            self.assertEqual(args_v3.revision, "ec64f901f268a95f843722988b20495b0fee47ea")
+            self.assertEqual(args_v3.min_replica, 1)
+            self.assertEqual(env_v3["HERB_MAX_SEQ_LEN"], "32768")
+            self.assertEqual(env_v3["HERB_MODEL_ID"], "herb-omni-v3")
+            self.assertEqual(env_v3["HERB_MODEL_REVISION"], "ec64f90")
+            self.assertIn("herb-omni-v3-rs", deploy_mod.PRODUCTION_ALWAYS_ON_ENDPOINTS)
+
+            args_override = deploy_mod.parse_args(
+                ["--runtime", "rust", "--max-seq-len", "32768", "--name", "herb-150m-staging"]
+            )
+            self.assertEqual(deploy_mod._parse_env_vars(args_override)["HERB_MAX_SEQ_LEN"], "32768")
 
     def test_deploy_ensure_endpoint_merges_live_env_without_wiping_metadata(self) -> None:
         captured: dict[str, object] = {}
