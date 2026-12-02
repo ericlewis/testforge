@@ -1233,16 +1233,43 @@ async fn preprocess_and_encode_media(
     max_patches: Option<usize>,
     timings: &mut RequestTimings,
 ) -> Result<Option<Arc<MediaContext>>, Response> {
+    preprocess_and_encode_media_with_exemplars(
+        state,
+        images,
+        audios,
+        high_res,
+        max_patches,
+        false,
+        timings,
+    )
+    .await
+}
+
+async fn preprocess_and_encode_media_with_exemplars(
+    state: &Arc<AppState>,
+    images: Vec<Vec<u8>>,
+    audios: Vec<DecodedAudio>,
+    high_res: bool,
+    max_patches: Option<usize>,
+    exemplars_default_res: bool,
+    timings: &mut RequestTimings,
+) -> Result<Option<Arc<MediaContext>>, Response> {
     if images.is_empty() && audios.is_empty() {
         return Ok(None);
     }
     let patch_size = state.engine.vision_patch_size();
     let patch_cap = state.engine.resolve_max_patches(high_res, max_patches);
+    let exemplar_cap = state.engine.resolve_max_patches(false, None);
 
     // Check raw-asset LRU cache BEFORE image decode/resize (`media_pre`) and GPU encoding
     // (`media_enc`) so repeated follow-up questions over the same media skip both stages.
     let cache_key = if state.engine.media_cache.is_enabled() {
-        let k = raw_media_job_key(&images, &audios, patch_size, patch_cap);
+        let effective_cap = if exemplars_default_res && images.len() > 1 {
+            patch_cap.saturating_add(exemplar_cap.saturating_mul(images.len() - 1))
+        } else {
+            patch_cap
+        };
+        let k = raw_media_job_key(&images, &audios, patch_size, effective_cap);
         if let Some(hit) = state.engine.media_cache.get(&k) {
             return Ok(Some(hit));
         }
@@ -1254,8 +1281,13 @@ async fn preprocess_and_encode_media(
     let t_pre = Instant::now();
     let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut pre_imgs = Vec::with_capacity(images.len());
-        for bytes in &images {
-            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, patch_size, patch_cap)?);
+        for (idx, bytes) in images.iter().enumerate() {
+            let cap = if exemplars_default_res && idx > 0 {
+                exemplar_cap
+            } else {
+                patch_cap
+            };
+            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, patch_size, cap)?);
         }
         let mut pre_auds = Vec::with_capacity(audios.len());
         for clip in &audios {
@@ -1902,31 +1934,44 @@ async fn handle_keyed_eval_parsed(
                 _ => unreachable!(),
             };
 
-            let (cache_slot, target_bytes): (String, Vec<u8>) = if !extracted.named_images.is_empty()
-            {
-                let (chosen_key, _exemplar_keys) = select_box_target_and_exemplars(
-                    &raw_instr,
-                    &img_keys,
-                    &state_img_keys,
-                    &shared_img_keys,
-                    &state_path_to_img_keys,
-                    &leaf_to_img_paths,
-                );
-                let bytes = extracted.named_images[&chosen_key].clone();
-                (chosen_key, bytes)
-            } else {
-                ("__extra_0__".to_string(), extracted.extra_images[0].clone())
-            };
+            let (cache_slot, target_and_exemplar_bytes): (String, Vec<Vec<u8>>) =
+                if !extracted.named_images.is_empty() {
+                    let (chosen_key, exemplar_keys) = select_box_target_and_exemplars(
+                        &raw_instr,
+                        &img_keys,
+                        &state_img_keys,
+                        &shared_img_keys,
+                        &state_path_to_img_keys,
+                        &leaf_to_img_paths,
+                    );
+                    let mut imgs = Vec::with_capacity(1 + exemplar_keys.len());
+                    imgs.push(extracted.named_images[&chosen_key].clone());
+                    let mut slot = chosen_key;
+                    for ek in &exemplar_keys {
+                        if let Some(eb) = extracted.named_images.get(ek) {
+                            slot.push('|');
+                            slot.push_str(ek);
+                            imgs.push(eb.clone());
+                        }
+                    }
+                    (slot, imgs)
+                } else {
+                    (
+                        format!("__extra_{}__", extracted.extra_images.len()),
+                        extracted.extra_images.clone(),
+                    )
+                };
 
             let media_ctx = if let Some(cached) = box_media_by_target.get(&cache_slot) {
                 cached.clone()
             } else {
-                let encoded = match preprocess_and_encode_media(
+                let encoded = match preprocess_and_encode_media_with_exemplars(
                     &state,
-                    vec![target_bytes],
+                    target_and_exemplar_bytes,
                     Vec::new(),
                     box_high_res,
                     max_patches,
+                    true,
                     &mut timings,
                 )
                 .await
@@ -5030,5 +5075,76 @@ mod tests {
         assert!(0.0 <= pred.top && pred.top <= pred.bottom && pred.bottom <= 1.0);
         assert!(0.0 <= pred.left && pred.left <= pred.right && pred.right <= 1.0);
         assert!(pred.confidence.is_finite() && (0.0..=1.0).contains(&pred.confidence));
+
+        // 3. Multi-image HTTP POST /v1/systemone (`scene` + `exemplar`) encodes BOTH images
+        // (`vis_grids.len() == 2`) so SpatialBoxHeadV3 cross_ref + adaptive peak window fire.
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 0,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine: engine.clone(),
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 2048,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: None,
+            on_overflow: OverflowPolicy::Error,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        use base64::Engine as _;
+        let scene_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(200, 30, 30));
+        let ex_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_png(20, 40, 220));
+        let multi_box_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": "<scene> <exemplar>",
+            "assets": {
+                "scene": { "type": "image", "data_base64": scene_b64 },
+                "exemplar": { "type": "image", "data_base64": ex_b64 }
+            },
+            "questions": {
+                "q_box": { "type": "box", "instructions": "find exemplar in scene" }
+            }
+        });
+        let (st_box, body_box) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("TypeSafe-Danger-Zone-Images", "true")
+                .body(Body::from(multi_box_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_box, StatusCode::OK, "multi-image box failed: {body_box}");
+        let ans = &body_box["answers"]["q_box"];
+        assert!(ans["box"]["top"].as_f64().unwrap().is_finite(), "ans={ans}");
+        assert!(ans["confidence"].as_f64().unwrap().is_finite(), "ans={ans}");
+
+        // Verify encode_preprocessed_media_batch produces vis_grids.len() == 2 for scene + exemplar
+        let ex_img = crate::media::PreprocessedImage {
+            patches: vec![0.2f32; 16 * 48],
+            hp: 4,
+            wp: 4,
+            orig_h: 16,
+            orig_w: 16,
+        };
+        let multi_ctx = engine
+            .encode_preprocessed_media(&[img, ex_img], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(multi_ctx.vis_grids.as_ref().unwrap().len(), 2);
     }
 }
