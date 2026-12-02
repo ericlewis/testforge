@@ -71,6 +71,7 @@ Certified independently on GPU (`herb_380m_v3_wise95_grade_20261202.json`):
 Certified live on AWS NVIDIA L4 (`ericlewis/herb-380m-rs`, `rust-sha-fc4b598`, `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `11/11` smoke PASS, `0` generated tokens) and independently via `scripts/certify_herb380m_rust.py` (`herb_380m_v3_wise95_rust_cert_20261202.json`, NVIDIA GB10 `--features cuda,flash-attn`, zero NaNs):
 
 - **Live AWS NVIDIA L4 (`warm x10`, `Server-Timing`):** `noul_1q` **`4.34 ms`** infer (`p95 4.35 ms`, `total 4.72 ms`) · `choice_1q` **`4.34 ms`** (`p95 4.36 ms`, `total 4.68 ms`) · `score_1q` **`4.36 ms`** (`p95 4.36 ms`, `total 4.70 ms`) · `mixed_2q` **`5.46 ms`** (`p95 5.55 ms`, `total 6.02 ms`).
+- **Independent Live AWS L4 Parity Audit (`27` HTTPS probes vs PyTorch):** `ex418` 4-phrasing **`max_abs_diff = 0.000878`** (`< 0.001`), `other_sink_demo01_sealed` **`100.00%` (`22/22`, `0` Other-FP, `nll = 0.0024`)**, `0/27` errors, `0` NaNs.
 
 | Precision | Total Size | Peak VRAM | Cold Start | PyTorch Max Abs Diff | Live AWS L4 `1q` p50 | GB10 `1q_noul` p50 (p95) | Prod Status |
 | :--- | ---: | ---: | ---: | :---: | ---: | ---: | :--- |
