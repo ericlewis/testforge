@@ -14,6 +14,7 @@
 | `ericlewis/herb-omni-fp8` | **Private · Staged** | `v2.1.1` (`fd40d134`, weights `560e03ad`) | [`herb-omni-fp8/README.md`](herb-omni-fp8/README.md) | `e967e3b91183` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`MMStar` ECE `1.45×`, `ADB-v0` ECE `2.05×`), [HERB_PROVENANCE.md](../HERB_PROVENANCE.md) (`92.09%` audio, `0.84 GiB` VRAM), [HERB_PERF_REPORT.md](../HERB_PERF_REPORT.md) (`live_l4_omni_fp8_wave6_cc2b598.json`: `5.98ms` `box_1q` warm, `11.97ms` `box_4q`, `7.22ms` `img_qa`, `15.11ms` cold miss) |
 | `ericlewis/herb-240m-vl` | **Private · Staged** | `v2.1.1` (`f72575f0`, weights `7a7707ff`) | [`herb-240m-vl/README.md`](herb-240m-vl/README.md) | `0f09a4b78ff0` | [EXTERNAL_BENCHMARK_SCORECARD.md](../EXTERNAL_BENCHMARK_SCORECARD.md) (`MMStar` ECE `0.0930 -> 0.0505`, `1.84×`), [HERB_PROVENANCE.md](../HERB_PROVENANCE.md) (`42.94` DI `0.3`, `53.61%` `@256` zero-shortcut VL, `62.93%` RefCOCO / `91.22%` Synth box, `1.3%` ScreenSpot scope note) |
 | `ericlewis/herb-380m` | **Public · LIVE** ([`02de78b6`](https://huggingface.co/ericlewis/herb-380m/commit/02de78b6538c4c46d7c50eee19128a415b44f36a)) | `v1.0.0` (`soup_h380_v3_top3_wise95`, weights [`5f703cf8`](https://huggingface.co/ericlewis/herb-380m/commit/5f703cf8ae2a434a0bff6d422c0515ef54432fcf)) | [`herb-380m/README.md`](herb-380m/README.md) | `49227c8c7391` | `founder_422_summary.json` (`47.92 o1` / `48.64 o4` Official 140k DI `0.3`), `herb_380m_v3_wise95_grade_20261202.json` (`5/6` gates + honest `v11_val 84.57% [-1.44pp]` note), live AWS L4 `herb-380m-rs` (`4.34 ms` `noul`/`choice`, `4.36 ms` `score`, `5.46 ms` `mixed_2q`, `ex418_max_abs_diff=0.000878`, `22/22` `other_sink`, `11/11` smoke PASS) |
+| `ericlewis/herb-omni-v3` | **Public · Cleared (`#1255`, handoff to `@vp-serving`)** | `rc1` (`herb_omni_v3_rc1`, Rust `044bdd2`, `SHA256SUMS 10/10`) | [`herb-omni-v3/README.md`](herb-omni-v3/README.md) | `0bc9745b6bb2` | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` (`UNCONDITIONAL GO`: `SEALED150 0.5976 mIoU / 70.00% Acc@50 / 0.00% afp`, blind `REAL200 0.5484 mIoU / 64.00% Acc@50 / 10.00% afp`, Vision `+27.3pp`, Audio `87.5%` @ `12.4 ms`, Text `0.0019–0.0027` vs `v1.1.4`) |
 
 ---
 
@@ -66,6 +67,10 @@ echo DRY-RUN: .venv/bin/hf upload ericlewis/herb-240m-vl \
 
 ## 4. Publish Receipt Log
 
+- **`2026-12-02` — `ericlewis/herb-omni-v3` `README.md` FINALIZED & HANDED TO `@vp-serving` (`#1255` Public HF Hub Publish):**
+  - **Local Card Path:** `docs/model_cards/herb-omni-v3/README.md`
+  - **Verified SHA-256:** `0bc9745b6bb2f66c3d675d3d9971e526df6d5af8d1c1bb7adf0ead5e6d5e219a`
+  - **Scope:** Public `ericlewis/herb-omni-v3` (`rc1`, live Rust `044bdd2` `UNCONDITIONAL GO`: `SEALED150 0.5976 mIoU / 70.00% Acc@50 / 0.00% afp`, blind `REAL200 0.5484 mIoU / 64.00% Acc@50 / 10.00% afp`, Vision `+27.3pp`, Audio `87.5%` @ `12.4 ms`, Text `0.0019–0.0027` vs `v1.1.4`); uploaded alongside `herb_omni_v3_rc1/` by `@vp-serving` (live v2.1.1 `herb-omni` & private cards untouched).
 - **`2026-12-02` — `ericlewis/herb-380m` `README.md` UPDATED LIVE (AWS L4 `4.34 ms` + Independent 27-Probe Parity Audit):**
   - **Commit URL:** `https://huggingface.co/ericlewis/herb-380m/commit/02de78b6538c4c46d7c50eee19128a415b44f36a`
   - **Live Raw SHA-256:** `49227c8c73919fb38cd4a03df965c65bd5a1f52231ee19252b2a3f85f2a5d0d3` (`HTTP 200`, bit-identical with `docs/model_cards/herb-380m/README.md`)
