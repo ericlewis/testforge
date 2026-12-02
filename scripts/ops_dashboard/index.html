@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0F0D" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>TestForge Mission Control · Ops &amp; FinOps</title>
+  <link rel="stylesheet" href="/ops/assets/styles.css" />
+  <script defer src="/ops/assets/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <div class="brand-mark" aria-hidden="true">h<span>.</span></div>
+      <div class="brand-copy">
+        <h1>TestForge Mission Control</h1>
+        <p class="brand-sub">Fleet FinOps · Production Endpoints · DGX Sparks</p>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <div id="sse-pill" class="pill pill-locked" role="status" aria-live="polite">
+        <span class="pill-dot" aria-hidden="true"></span>
+        <span id="sse-label">LOCKED</span>
+        <span id="sse-age" class="mono muted"></span>
+      </div>
+      <div id="git-pill" class="pill pill-neutral mono" title="Repository HEAD">
+        <span id="git-head">main · —</span>
+      </div>
+      <button type="button" id="btn-refresh" class="btn btn-ghost" title="Fetch fresh snapshot">
+        ↻ Refresh
+      </button>
+      <button type="button" id="btn-lock" class="btn btn-ghost" title="Lock session and clear Bearer token">
+        Lock
+      </button>
+    </div>
+  </header>
+
+  <main id="dashboard-main" class="shell">
+    <!-- Section 1: FinOps & Spend Command Strip -->
+    <section class="panel finops-panel" aria-label="FinOps and Spend Command">
+      <div class="panel-head">
+        <h2>FinOps &amp; Spend Command</h2>
+        <span id="snapshot-ts" class="mono muted">Awaiting snapshot…</span>
+      </div>
+      <div id="finops-kpis" class="kpi-grid">
+        <div class="kpi-card is-hero">
+          <span class="kpi-lbl">Total Hourly Burn</span>
+          <strong id="kpi-total-dph" class="kpi-val mono">$—/hr</strong>
+          <span id="kpi-total-sub" class="kpi-sub">Steady-state + active training</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-lbl">Steady-State vs Training</span>
+          <strong id="kpi-split-dph" class="kpi-val mono">$— / $—</strong>
+          <span id="kpi-split-sub" class="kpi-sub">HF + Hub vs temporary Vast</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-lbl">Projected Run-Rate</span>
+          <strong id="kpi-runrate" class="kpi-val mono">$—/day</strong>
+          <span id="kpi-runrate-sub" class="kpi-sub">$—/mo projected</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-lbl">Infrastructure Mix</span>
+          <strong id="kpi-infra-mix" class="kpi-val mono">4 L4 · 7 Sparks</strong>
+          <span id="kpi-infra-sub" class="kpi-sub">Hub $0.07/hr · Sparks $0.00/hr</span>
+        </div>
+      </div>
+
+      <div class="guardrail-grid" aria-label="Vast.ai Spend Guardrails">
+        <div class="guardrail-item">
+          <div class="guardrail-head">
+            <span>Max Vast Cluster</span>
+            <span id="gr-cluster-val" class="mono">$0.00 / $18.00/hr</span>
+          </div>
+          <div class="bar-track"><div id="gr-cluster-bar" class="bar-fill"></div></div>
+        </div>
+        <div class="guardrail-item">
+          <div class="guardrail-head">
+            <span>Total Vast Burn</span>
+            <span id="gr-total-val" class="mono">$0.00 / $45.00/hr</span>
+          </div>
+          <div class="bar-track"><div id="gr-total-bar" class="bar-fill"></div></div>
+        </div>
+        <div class="guardrail-item">
+          <div class="guardrail-head">
+            <span>Active Vast Clusters</span>
+            <span id="gr-count-val" class="mono">0 / 4</span>
+          </div>
+          <div class="bar-track"><div id="gr-count-bar" class="bar-fill"></div></div>
+        </div>
+      </div>
+
+      <div id="optimization-hints" class="hints-strip" hidden></div>
+    </section>
+
+    <!-- Section 2: Live Production Endpoints & Certified Model Scoreboard -->
+    <div class="grid-2">
+      <section class="panel" aria-label="Live Production Endpoints">
+        <div class="panel-head">
+          <h2>Live Production Endpoints</h2>
+          <span id="endpoints-badge" class="badge badge-ok">0 / 0 running</span>
+        </div>
+        <div id="endpoints-list" class="stack-list"></div>
+      </section>
+
+      <section class="panel" aria-label="Certified Model Scoreboard">
+        <div class="panel-head">
+          <h2>Certified Model Scoreboard</h2>
+          <span class="badge badge-lime">Verified Receipts</span>
+        </div>
+        <div id="benchmarks-grid" class="bench-grid"></div>
+      </section>
+    </div>
+
+    <!-- Section 3: Compute & GPU Fleet Grid -->
+    <div class="grid-2">
+      <section class="panel" aria-label="Vast.ai Training Clusters">
+        <div class="panel-head">
+          <h2>Vast.ai Training Fleet</h2>
+          <span id="vast-badge" class="badge badge-ok">$0.00/hr</span>
+        </div>
+        <div id="vast-list" class="stack-list"></div>
+      </section>
+
+      <section class="panel" aria-label="DGX Spark and Mac Fleet">
+        <div class="panel-head">
+          <h2>DGX Sparks &amp; Local Nodes</h2>
+          <span id="sparks-badge" class="badge badge-neutral">0 claimed</span>
+        </div>
+        <div id="sparks-grid" class="sparks-grid"></div>
+      </section>
+    </div>
+
+    <!-- Section 4: Company Ops Feed & Active Claims -->
+    <section class="panel" aria-label="Company Ops Feed">
+      <div class="panel-head">
+        <h2>Company Ops Feed &amp; Active Claims</h2>
+        <span id="feed-badge" class="badge badge-neutral">BOARD.md</span>
+      </div>
+      <div id="ops-feed" class="feed-list"></div>
+    </section>
+  </main>
+
+  <!-- In-App Bearer Token Unlock Modal (sessionStorage only; zero query params) -->
+  <div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="brand-mark" aria-hidden="true">h<span>.</span></div>
+        <div>
+          <h2 id="auth-title">Unlock TestForge Mission Control</h2>
+          <p class="muted">Enter your <code>HIVE_STATUS_TOKEN</code> Bearer token. Stored only in this tab&rsquo;s <code>sessionStorage</code> and sent via <code>Authorization</code> header.</p>
+        </div>
+      </div>
+      <form id="auth-form" class="auth-form" autocomplete="off">
+        <label class="field-label" for="auth-token-input">Bearer Token</label>
+        <input
+          id="auth-token-input"
+          class="token-input mono"
+          type="password"
+          placeholder="Paste HIVE_STATUS_TOKEN…"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+        <p id="auth-error" class="auth-error" role="alert" hidden></p>
+        <div class="modal-actions">
+          <button type="submit" id="btn-unlock" class="btn btn-primary">Connect Live Stream</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</body>
+</html>
