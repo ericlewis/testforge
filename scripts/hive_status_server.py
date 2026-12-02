@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,8 @@ EDGE_HEALTH_MODELS = ("herb-150m", "herb-380m", "herb-omni-v3", "herb-omni")
 EDGE_HEALTH_BASE_URL = "https://herb.ericlewis.ai/health"
 EDGE_HEALTH_TTL_S = 30.0
 EDGE_HEALTH_TIMEOUT_S = 2.0
+SPARK_GPU_TTL_S = 15.0
+SPARK_SSH_TIMEOUT_S = 2.0
 
 SPARK_ROSTER: tuple[dict[str, str], ...] = (
     {"node": "banana", "hardware": "DGX Spark GB10", "default_status": "idle"},
@@ -374,6 +377,195 @@ class EdgeHealthCache:
         return snapshot
 
 
+class SparkGpuCache:
+    """Thread-safe 15s TTL cache for non-blocking SSH Spark GPU/VRAM probes (strictly excluding bolt*)."""
+
+    _PROBE_CMD = (
+        "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
+        "--format=csv,noheader,nounits 2>/dev/null; "
+        "free -m | awk '/^Mem:/{print $3\",\"$2}'"
+    )
+
+    def __init__(
+        self,
+        *,
+        roster: tuple[dict[str, str], ...] = SPARK_ROSTER,
+        ttl_s: float = SPARK_GPU_TTL_S,
+        timeout_s: float = SPARK_SSH_TIMEOUT_S,
+    ) -> None:
+        self._nodes = [
+            r["node"]
+            for r in roster
+            if "bolt" not in r["node"].lower() and "GB10" in r["hardware"]
+        ]
+        self._ttl_s = ttl_s
+        self._timeout_s = timeout_s
+        self._lock = threading.Lock()
+        self._cached_at = 0.0
+        self._refreshing = False
+        self._entries: dict[str, dict[str, Any]] = {
+            n: {
+                "gpu_util_pct": None,
+                "vram_used_mb": None,
+                "vram_total_mb": None,
+                "gpu_checked_at": "",
+                "gpu_probe_status": "pending",
+            }
+            for n in self._nodes
+        }
+
+    @staticmethod
+    def _parse_int(val: str) -> int | None:
+        cleaned = val.strip()
+        if not cleaned or "n/a" in cleaned.lower():
+            return None
+        try:
+            return int(float(cleaned))
+        except ValueError:
+            return None
+
+    def _probe_one(self, node: str) -> tuple[str, dict[str, Any]]:
+        if "bolt" in node.lower():
+            return node, {
+                "gpu_util_pct": None,
+                "vram_used_mb": None,
+                "vram_total_mb": None,
+                "gpu_checked_at": utc_now_iso(),
+                "gpu_probe_status": "excluded",
+            }
+        try:
+            proc = subprocess.run(
+                [
+                    "ssh",
+                    "-o",
+                    f"ConnectTimeout={int(self._timeout_s)}",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
+                    node,
+                    self._PROBE_CMD,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_s + 1.5,
+                check=True,
+            )
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            gpu_util: int | None = None
+            vram_used: int | None = None
+            vram_total: int | None = None
+            if lines:
+                parts = [p.strip() for p in lines[0].split(",")]
+                if len(parts) >= 3:
+                    gpu_util = self._parse_int(parts[0])
+                    vram_used = self._parse_int(parts[1])
+                    vram_total = self._parse_int(parts[2])
+            if (vram_used is None or vram_total is None) and len(lines) >= 2:
+                mem_parts = [p.strip() for p in lines[-1].split(",")]
+                if len(mem_parts) >= 2:
+                    vram_used = vram_used if vram_used is not None else self._parse_int(mem_parts[0])
+                    vram_total = vram_total if vram_total is not None else self._parse_int(mem_parts[1])
+            return node, {
+                "gpu_util_pct": gpu_util,
+                "vram_used_mb": vram_used,
+                "vram_total_mb": vram_total,
+                "gpu_checked_at": utc_now_iso(),
+                "gpu_probe_status": "ok" if gpu_util is not None else "unreachable",
+            }
+        except Exception:
+            return node, {
+                "gpu_util_pct": None,
+                "vram_used_mb": None,
+                "vram_total_mb": None,
+                "gpu_checked_at": utc_now_iso(),
+                "gpu_probe_status": "unreachable",
+            }
+
+    def _refresh_sync(self) -> None:
+        try:
+            results: dict[str, dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=min(8, max(1, len(self._nodes)))) as pool:
+                for node, entry in pool.map(self._probe_one, self._nodes):
+                    results[node] = entry
+            with self._lock:
+                self._entries = results
+                self._cached_at = time.monotonic()
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def get(self) -> dict[str, dict[str, Any]]:
+        """Return cached Spark GPU telemetry immediately; trigger background SSH refresh when stale."""
+        now = time.monotonic()
+        with self._lock:
+            stale = (now - self._cached_at) >= self._ttl_s
+            should_spawn = stale and not self._refreshing
+            if should_spawn:
+                self._refreshing = True
+            snapshot = {k: dict(v) for k, v in self._entries.items()}
+        if should_spawn:
+            threading.Thread(target=self._refresh_sync, daemon=True).start()
+        return snapshot
+
+
+def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
+    """Best-effort collection of Diagnostic 1 & Diagnostic 2 scoreboard summaries."""
+    root = bucket_root or (Path.home() / "bucket")
+    diag1_metrics: dict[str, Any] = {}
+    diag1_status = "active"
+    diag1_path = root / "eval_harness" / "eval_invariance_gate_v1" / "summary.json"
+    if diag1_path.is_file():
+        try:
+            raw = json.loads(diag1_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                diag1_status = "complete"
+                for k in ("repeatability_flips", "choice_flip_rate", "noul_flip_rate", "brier", "ece"):
+                    if k in raw:
+                        diag1_metrics[k] = raw[k]
+        except Exception:
+            pass
+
+    diag2_metrics: dict[str, Any] = {
+        "max_seq_len_catch": "16,384 truncation on live L4 -> HERB_MAX_SEQ_LEN=32768 queued",
+    }
+    diag2_status = "active"
+    perf_dir = root / "perf"
+    eval_dir = root / "eval_harness"
+    diag2_candidates: list[Path] = []
+    if eval_dir.is_dir():
+        diag2_candidates.extend(sorted(eval_dir.glob("diagnostic2_*.json")))
+    if perf_dir.is_dir():
+        diag2_candidates.extend(sorted(perf_dir.glob("*diagnostic2*.json")))
+        diag2_candidates.extend(sorted(perf_dir.glob("diag2_*.json")))
+        diag2_candidates.extend(sorted(perf_dir.glob("*1q_vs_4q*.json")))
+    for cand in diag2_candidates:
+        try:
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                diag2_status = "complete"
+                if "summary" in raw and isinstance(raw["summary"], dict):
+                    diag2_metrics.update({k: v for k, v in raw["summary"].items() if isinstance(v, (int, float, str, bool))})
+                break
+        except Exception:
+            continue
+
+    return {
+        "diagnostic_1": {
+            "name": "Diagnostic 1: Sealed Invariance & Repeatability",
+            "status": diag1_status,
+            "owner": "vp-evals / eng-eval",
+            "metrics": diag1_metrics,
+        },
+        "diagnostic_2": {
+            "name": "Diagnostic 2: 1Q vs 4Q Packing & 32K Needle",
+            "status": diag2_status,
+            "owner": "vp-perf / vp-bench / eng-rust",
+            "metrics": diag2_metrics,
+        },
+    }
+
+
 class HiveStatusCollector:
     """Collects sanitized fleet spend, training runs, Spark claims, git HEAD, and board headlines."""
 
@@ -385,6 +577,8 @@ class HiveStatusCollector:
         hf_fn: Callable[[], list[dict[str, Any]]] | None = None,
         ops_fn: Callable[[], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
         edge_health_fn: Callable[[], list[dict[str, Any]]] | None = None,
+        spark_gpu_fn: Callable[[], dict[str, dict[str, Any]]] | None = None,
+        diagnostics_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._git_fn = git_fn or _collect_git_head
         self._vast_fn = vast_fn or _collect_vast_fleet
@@ -392,6 +586,9 @@ class HiveStatusCollector:
         self._ops_fn = ops_fn or _collect_ops_board
         self._edge_cache = EdgeHealthCache() if edge_health_fn is None else None
         self._edge_health_fn = edge_health_fn or self._edge_cache.get  # type: ignore[union-attr]
+        self._spark_gpu_cache = SparkGpuCache() if spark_gpu_fn is None else None
+        self._spark_gpu_fn = spark_gpu_fn or self._spark_gpu_cache.get  # type: ignore[union-attr]
+        self._diagnostics_fn = diagnostics_fn or _collect_diagnostics
 
     def collect(self) -> dict[str, Any]:
         """Collect and sanitize a full Hive status snapshot."""
@@ -434,10 +631,24 @@ class HiveStatusCollector:
             )
 
         claims_by_node = {str(c.get("node") or "").lower(): c for c in claims}
+        gpu_by_node = self._spark_gpu_fn()
         spark_roster: list[dict[str, Any]] = []
         for entry in SPARK_ROSTER:
             node = entry["node"]
+            if "bolt" in node.lower():
+                continue
             claim = claims_by_node.get(node.lower())
+            gpu = gpu_by_node.get(node, {})
+            gpu_fields = {
+                "gpu_util_pct": gpu.get("gpu_util_pct"),
+                "vram_used_mb": gpu.get("vram_used_mb"),
+                "vram_total_mb": gpu.get("vram_total_mb"),
+                "gpu_checked_at": str(gpu.get("gpu_checked_at") or ""),
+                "gpu_probe_status": str(
+                    gpu.get("gpu_probe_status")
+                    or ("skipped" if "GB10" not in entry["hardware"] else "pending")
+                ),
+            }
             if claim:
                 spark_roster.append(
                     {
@@ -447,6 +658,7 @@ class HiveStatusCollector:
                         "owner": str(claim.get("owner") or ""),
                         "note": str(claim.get("note") or ""),
                         "claimed_at": str(claim.get("claimed_at") or ""),
+                        **gpu_fields,
                     }
                 )
             else:
@@ -458,6 +670,7 @@ class HiveStatusCollector:
                         "owner": "resident" if entry["default_status"] == "resident" else "",
                         "note": "",
                         "claimed_at": "",
+                        **gpu_fields,
                     }
                 )
 
@@ -484,6 +697,30 @@ class HiveStatusCollector:
                     "status": "claimed",
                     "hardware": "DGX Spark GB10",
                     "dph": 0.0,
+                }
+            )
+
+        pod_activity: list[dict[str, Any]] = []
+        for claim in claims:
+            pod_activity.append(
+                {
+                    "pod": str(claim.get("owner") or "spark"),
+                    "owner": str(claim.get("owner") or ""),
+                    "spark": str(claim.get("node") or ""),
+                    "status": "active",
+                    "headline": str(claim.get("note") or ""),
+                    "updated_at": str(claim.get("claimed_at") or ""),
+                }
+            )
+        for h in headlines[:4]:
+            pod_activity.append(
+                {
+                    "pod": str(h.get("from") or "swarm"),
+                    "owner": str(h.get("from") or ""),
+                    "spark": "",
+                    "status": "update",
+                    "headline": str(h.get("headline") or ""),
+                    "updated_at": str(h.get("timestamp") or ""),
                 }
             )
 
@@ -522,6 +759,8 @@ class HiveStatusCollector:
             },
             "edge_health": self._edge_health_fn(),
             "benchmarks": CERTIFIED_BENCHMARKS,
+            "diagnostics": self._diagnostics_fn(),
+            "pod_activity": pod_activity,
             "active_training_runs": active_training_runs,
             "board_headlines": headlines,
         }
