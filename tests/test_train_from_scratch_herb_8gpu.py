@@ -445,6 +445,108 @@ class TestTrainFromScratchHerb8GPU(unittest.TestCase):
             )
             self.assertEqual(rc3, 0)
 
+    def test_v2_1b_sixty_shard_relative_manifest_and_column_projection(self) -> None:
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            self.skipTest("pyarrow required for Zstd Parquet shard streaming test")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mlm_entries = []
+            for idx in range(64):
+                fname = f"mlm_train_w{idx % 3}_{idx:04d}.parquet"
+                tbl = pa.table(
+                    {
+                        "input_ids": [[32 + idx, 33 + idx, 16, 34 + idx]],
+                        "labels": [[-100, -100, 99 + idx, -100]],
+                        "attention_mask": [[1, 1, 1, 1]],
+                        "raw_ids": [[32 + idx, 33 + idx, 99 + idx, 34 + idx]],
+                        "doc_id": [f"doc_{idx}"],
+                    }
+                )
+                pq.write_table(tbl, str(root / fname), compression="zstd")
+                mlm_entries.append({"path": fname})
+
+            dec_entries = []
+            for idx in range(12):
+                fname = f"decision_train_{idx:04d}.parquet"
+                tbl = pa.table(
+                    {
+                        "input_ids": [[0, 32, 15, 33, 15, 34, 15, 35]],
+                        "q_span": [[3, 4]],
+                        "o_spans": [[[5, 6], [7, 8]]],
+                        "q_type": [0],
+                        "gold_index": [idx % 2],
+                        "slice_tag": [f"sl_{idx}"],
+                        "state_text": ["unused heavy text" * 20],
+                    }
+                )
+                pq.write_table(tbl, str(root / fname), compression="zstd")
+                dec_entries.append({"filename": fname})
+
+            pq.write_table(
+                pa.table({"input_ids": [[40, 41, 42, 43]], "labels": [[-100, 41, -100, -100]], "attention_mask": [[1, 1, 1, 1]]}),
+                str(root / "mlm_val.parquet"),
+                compression="zstd",
+            )
+            pq.write_table(
+                pa.table(
+                    {
+                        "input_ids": [[0, 32, 15, 33, 15, 34, 15, 35]],
+                        "q_span": [[3, 4]],
+                        "o_spans": [[[5, 6], [7, 8]]],
+                        "q_type": [2],
+                        "gold_index": [0],
+                        "slice_tag": ["val_sl"],
+                    }
+                ),
+                str(root / "decision_val.parquet"),
+                compression="zstd",
+            )
+            (root / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "files": {
+                            "mlm_train_shards": mlm_entries,
+                            "decision_train_shards": dec_entries,
+                            "mlm_val": {"path": "mlm_val.parquet"},
+                            "decision_val": {"path": "decision_val.parquet"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            shards = trainer.discover_corpus_shards(root)
+            self.assertEqual(len(shards["mlm_train"]), 64)
+            self.assertEqual(len(shards["decision_train"]), 12)
+
+            # Verify shard-level 8-rank disjointness and column projection.
+            seen_per_rank: list[set[int]] = []
+            for rank in range(8):
+                b = trainer.StreamingShardBatcher(
+                    shards["mlm_train"],
+                    normalize_fn=lambda r: trainer._normalize_mlm_row(
+                        r, seq_len=4, vocab_size=512, rng=trainer.random.Random(0)
+                    ),
+                    rank=rank,
+                    world_size=8,
+                    seed=2026,
+                    columns=trainer._MLM_PARQUET_COLUMNS,
+                )
+                rows = b.next_batch(8)
+                seen_per_rank.append({r["labels"][2] for r in rows})
+            all_seen = set().union(*seen_per_rank)
+            self.assertEqual(len(all_seen), 64)
+
+            dec_cols = trainer._decision_read_columns(shards["decision_train"])
+            self.assertIsNotNone(dec_cols)
+            self.assertNotIn("state_text", dec_cols or ())
+            raw_dec = list(trainer._iter_shard_file(shards["decision_train"][0], columns=dec_cols))
+            self.assertNotIn("state_text", raw_dec[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -147,18 +147,26 @@ def _resolve_manifest_paths(
             seen.add(p)
             out.append(p)
 
+    def _extract_path(obj: Any) -> str | None:
+        if isinstance(obj, str):
+            return obj
+        if isinstance(obj, Mapping):
+            for k in ("path", "filename", "rel_path"):
+                v = obj.get(k)
+                if isinstance(v, str) and v:
+                    return v
+        return None
+
     for ck in keys:
         val = files_map.get(ck) if ck in files_map else manifest.get(ck)
-        if isinstance(val, str):
-            _add_raw(val)
-        elif isinstance(val, Mapping) and isinstance(val.get("path"), str):
-            _add_raw(str(val["path"]))
+        single = _extract_path(val)
+        if single is not None:
+            _add_raw(single)
         elif isinstance(val, list):
             for item in val:
-                if isinstance(item, str):
-                    _add_raw(item)
-                elif isinstance(item, Mapping) and isinstance(item.get("path"), str):
-                    _add_raw(str(item["path"]))
+                raw_item = _extract_path(item)
+                if raw_item is not None:
+                    _add_raw(raw_item)
     return out
 
 
@@ -176,7 +184,7 @@ def discover_corpus_shards(corpus_dir: Path) -> dict[str, list[Path]]:
 
     shards: dict[str, list[Path]] = {
         "mlm_train": _resolve_manifest_paths(
-            corpus_dir, manifest, ("mlm_train_shards", "mlm_train", "pretrain_train")
+            corpus_dir, manifest, ("mlm_train_shards", "mlm_train", "mlm_shards", "pretrain_train")
         ),
         "mlm_val": _resolve_manifest_paths(
             corpus_dir, manifest, ("mlm_val_shards", "mlm_val", "pretrain_val")
@@ -184,7 +192,7 @@ def discover_corpus_shards(corpus_dir: Path) -> dict[str, list[Path]]:
         "decision_train": _resolve_manifest_paths(
             corpus_dir,
             manifest,
-            ("decision_train_shards", "decision_train", "sys1_train", "sys1_train_shards"),
+            ("decision_train_shards", "decision_train", "decision_shards", "sys1_train", "sys1_train_shards"),
         ),
         "decision_val": _resolve_manifest_paths(
             corpus_dir,
@@ -234,15 +242,52 @@ def discover_corpus_shards(corpus_dir: Path) -> dict[str, list[Path]]:
 # ---------------------------------------------------------------------------
 
 
-def _iter_shard_file(path: Path, *, batch_size: int = 1024) -> Iterator[dict[str, Any]]:
+_MLM_PARQUET_COLUMNS: tuple[str, ...] = (
+    "input_ids",
+    "tokens",
+    "text",
+    "labels",
+    "attention_mask",
+)
+
+_DECISION_PRETOK_COLUMNS: tuple[str, ...] = (
+    "input_ids",
+    "q_span",
+    "o_spans",
+    "q_type",
+    "herb_type",
+    "task_type",
+    "kind",
+    "gold_index",
+    "label",
+    "target_probs",
+    "slice_tag",
+    "slice",
+    "source",
+)
+
+
+def _iter_shard_file(
+    path: Path,
+    *,
+    batch_size: int = 256,
+    columns: Sequence[str] | None = None,
+) -> Iterator[dict[str, Any]]:
     low = path.name.lower()
     if low.endswith(".parquet"):
         import pyarrow.parquet as pq
 
         pf = pq.ParquetFile(str(path))
-        for batch in pf.iter_batches(batch_size=batch_size):
+        avail = set(pf.schema_arrow.names)
+        selected_cols: list[str] | None = None
+        if columns is not None:
+            cand = [c for c in columns if c in avail]
+            if cand:
+                selected_cols = cand
+        for batch in pf.iter_batches(batch_size=batch_size, columns=selected_cols):
             for rec in batch.to_pylist():
                 yield dict(rec)
+            del batch
         return
     if low.endswith(".jsonl.gz") or low.endswith(".jsonl"):
         opener = gzip.open if low.endswith(".jsonl.gz") else open
@@ -493,7 +538,13 @@ def build_synthetic_pretrain_corpus(
 
 
 class StreamingShardBatcher:
-    """Memory-bounded rank-sharded cyclic batcher over Parquet/JSONL shards."""
+    """Memory-bounded rank-sharded cyclic batcher over Parquet/JSONL shards.
+
+    When ``len(shard_paths) >= world_size`` (e.g., 60+ shards on 8 GPUs), each
+    rank opens and streams only its disjoint slice ``paths[rank::world_size]``,
+    cutting Parquet decode I/O and host RAM by ``world_size``x. Falls back to
+    strided row sharding when fewer shards than ranks are present.
+    """
 
     def __init__(
         self,
@@ -503,12 +554,16 @@ class StreamingShardBatcher:
         rank: int,
         world_size: int,
         seed: int = 20261201,
+        parquet_batch_size: int = 256,
+        columns: Sequence[str] | None = None,
     ) -> None:
         self.shard_paths = list(shard_paths)
         self.normalize_fn = normalize_fn
         self.rank = int(rank)
         self.world_size = max(1, int(world_size))
         self.seed = int(seed)
+        self.parquet_batch_size = max(16, int(parquet_batch_size))
+        self.columns = tuple(columns) if columns is not None else None
         self._epoch = 0
         self._iter: Iterator[dict[str, Any]] | None = None
 
@@ -517,9 +572,18 @@ class StreamingShardBatcher:
         rng = random.Random(self.seed + self._epoch * 1009)
         rng.shuffle(paths)
         self._epoch += 1
+        if len(paths) >= self.world_size:
+            for sp in paths[self.rank :: self.world_size]:
+                for raw in _iter_shard_file(
+                    sp, batch_size=self.parquet_batch_size, columns=self.columns
+                ):
+                    yield self.normalize_fn(raw)
+            return
         row_idx = 0
         for sp in paths:
-            for raw in _iter_shard_file(sp):
+            for raw in _iter_shard_file(
+                sp, batch_size=self.parquet_batch_size, columns=self.columns
+            ):
                 if (row_idx % self.world_size) == self.rank:
                     yield self.normalize_fn(raw)
                 row_idx += 1
@@ -536,15 +600,31 @@ class StreamingShardBatcher:
         return batch
 
 
+def _decision_read_columns(shard_paths: Sequence[Path]) -> tuple[str, ...] | None:
+    """Use compact column projection when Parquet shards carry pretokenized columns."""
+    if not shard_paths or not shard_paths[0].name.lower().endswith(".parquet"):
+        return None
+    try:
+        import pyarrow.parquet as pq
+
+        avail = set(pq.ParquetFile(str(shard_paths[0])).schema_arrow.names)
+        if {"input_ids", "q_span", "o_spans"}.issubset(avail):
+            return _DECISION_PRETOK_COLUMNS
+    except Exception:
+        return None
+    return None
+
+
 def load_eval_rows(
     shard_paths: Sequence[Path],
     *,
     normalize_fn: Any,
     max_rows: int,
+    columns: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for sp in shard_paths:
-        for raw in _iter_shard_file(sp):
+        for raw in _iter_shard_file(sp, batch_size=256, columns=columns):
             rows.append(normalize_fn(raw))
             if len(rows) >= max_rows:
                 return rows
@@ -1132,8 +1212,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     dec_norm = lambda r: _normalize_decision_row(
         r, max_seq_len=cfg.max_position_embeddings, vocab_size=cfg.vocab_size
     )
+    dec_train_cols = _decision_read_columns(shards["decision_train"])
+    dec_val_cols = _decision_read_columns(shards["decision_val"])
     mlm_batcher = StreamingShardBatcher(
-        shards["mlm_train"], normalize_fn=mlm_norm, rank=rank, world_size=world_size, seed=args.seed
+        shards["mlm_train"],
+        normalize_fn=mlm_norm,
+        rank=rank,
+        world_size=world_size,
+        seed=args.seed,
+        columns=_MLM_PARQUET_COLUMNS,
     )
     dec_batcher = StreamingShardBatcher(
         shards["decision_train"],
@@ -1141,10 +1228,19 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         rank=rank,
         world_size=world_size,
         seed=args.seed + 17,
+        columns=dec_train_cols,
     )
-    mlm_val_rows = load_eval_rows(shards["mlm_val"], normalize_fn=mlm_norm, max_rows=args.max_val_rows)
+    mlm_val_rows = load_eval_rows(
+        shards["mlm_val"],
+        normalize_fn=mlm_norm,
+        max_rows=args.max_val_rows,
+        columns=_MLM_PARQUET_COLUMNS,
+    )
     dec_val_rows = load_eval_rows(
-        shards["decision_val"], normalize_fn=dec_norm, max_rows=args.max_val_rows
+        shards["decision_val"],
+        normalize_fn=dec_norm,
+        max_rows=args.max_val_rows,
+        columns=dec_val_cols,
     )
 
     return _run_train_loop(
