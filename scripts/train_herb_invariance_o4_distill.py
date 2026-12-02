@@ -36,6 +36,7 @@ import json
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -660,6 +661,96 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def repack_herb_export_dir(export_dir: Path, base_dir: Path) -> bool:
+    """Convert `PreTrainedModel.save_pretrained()` output into a canonical `HerbForDecisions` / Candle bundle.
+
+    Splits monolithic `model.safetensors` (`backbone.*` + `head.*`/`joint_head.*`) back into
+    `model.safetensors` + `joint_head.safetensors`, ensures scalar `rank_gate` `()` `float32`,
+    and copies missing Herb sidecar files (`decision_config.json`, `joint_head_config.json`, etc.).
+    """
+    from safetensors import safe_open
+    from safetensors.torch import load_file, save_file
+
+    base_bb_path = (base_dir / "model.safetensors").resolve()
+    base_jh_path = (base_dir / "joint_head.safetensors").resolve()
+    out_bb_path = export_dir / "model.safetensors"
+    if not (base_bb_path.is_file() and base_jh_path.is_file() and out_bb_path.is_file()):
+        return False
+
+    static_sidecars = {
+        "decision_config.json",
+        "decision.json",
+        "joint_head_config.json",
+        "unsloth_decision_config.json",
+    }
+    for item in base_dir.iterdir():
+        if not (item.is_file() or item.is_symlink()):
+            continue
+        if item.name in ("SHA256SUMS", "model.safetensors", "joint_head.safetensors"):
+            continue
+        dst = export_dir / item.name
+        if not dst.exists() or item.suffix in (".py", ".jinja") or item.name in static_sidecars:
+            shutil.copy2(item.resolve(), dst)
+
+    with safe_open(str(base_bb_path), framework="pt") as f:
+        base_bb_dtypes = {k: f.get_tensor(k).dtype for k in f.keys()}
+    with safe_open(str(base_jh_path), framework="pt") as f:
+        base_jh_dtypes = {k: f.get_tensor(k).dtype for k in f.keys()}
+
+    raw_sd = load_file(str(out_bb_path))
+    if (export_dir / "joint_head.safetensors").is_file() and set(raw_sd.keys()) == set(base_bb_dtypes.keys()):
+        return False
+
+    bb_sd: dict[str, torch.Tensor] = {}
+    jh_sd: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if k.startswith("backbone."):
+            nk = k[len("backbone.") :]
+        elif k.startswith("model."):
+            nk = k[len("model.") :]
+        elif k.startswith("joint_head."):
+            nk = k[len("joint_head.") :]
+        elif k.startswith("head."):
+            nk = k[len("head.") :]
+        else:
+            nk = k
+        if nk in base_bb_dtypes:
+            bb_sd[nk] = v.to(dtype=base_bb_dtypes[nk]).contiguous()
+        elif nk in base_jh_dtypes:
+            if nk == "rank_gate":
+                jh_sd[nk] = v.reshape(()).to(dtype=torch.float32).contiguous()
+            else:
+                jh_sd[nk] = v.to(dtype=base_jh_dtypes[nk]).contiguous()
+
+    missing_bb = sorted(set(base_bb_dtypes) - set(bb_sd))
+    missing_jh = sorted(set(base_jh_dtypes) - set(jh_sd))
+    if missing_bb or missing_jh:
+        raise RuntimeError(
+            f"Canonical Herb bundle repack mismatch in {export_dir}: "
+            f"missing_bb={missing_bb[:5]} missing_jh={missing_jh[:5]}"
+        )
+
+    save_file(bb_sd, str(out_bb_path))
+    save_file(jh_sd, str(export_dir / "joint_head.safetensors"))
+    return True
+
+
+def _resolve_base_snapshot_dir(model_ref: Path) -> Path | None:
+    """Resolve local snapshot directory for `repack_herb_export_dir` (direct path or local HF cache)."""
+    p = model_ref.expanduser()
+    if (p / "joint_head.safetensors").exists():
+        return p
+    try:
+        from huggingface_hub import snapshot_download
+
+        snap = Path(snapshot_download(str(model_ref), local_files_only=True))
+        if (snap / "joint_head.safetensors").exists():
+            return snap
+    except Exception:
+        pass
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.smoke_synthetic:
@@ -836,10 +927,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_m = merge_decision_lora_inplace(backbone)
             print(f"[invariance-o4] Merged {n_m} LoRA layers into base backbone for 0ms serving export", flush=True)
 
+    base_snap_dir = _resolve_base_snapshot_dir(args.model_path)
+
     export_dir = args.out_dir / "hf_export"
     export_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(export_dir))
     tokenizer.save_pretrained(str(export_dir))
+    if base_snap_dir is not None and repack_herb_export_dir(export_dir, base_snap_dir):
+        print(f"[invariance-o4] Repacked canonical Herb bundle -> {export_dir}", flush=True)
 
     # Optional WiSE-FT blends against base_sd_cpu
     wise_exports: dict[str, str] = {}
@@ -858,6 +953,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             model.load_state_dict(blended, strict=False)
             model.save_pretrained(str(w_dir))
             tokenizer.save_pretrained(str(w_dir))
+            if base_snap_dir is not None and repack_herb_export_dir(w_dir, base_snap_dir):
+                print(f"[invariance-o4] Repacked canonical WiSE-FT bundle -> {w_dir}", flush=True)
             wise_exports[tag] = str(w_dir)
 
     report = {

@@ -31,6 +31,7 @@ from train_herb_invariance_o4_distill import (  # noqa: E402
     build_arg_parser,
     forward_herb_view_logits,
     load_failure_families_from_dir,
+    repack_herb_export_dir,
     run_synthetic_smoke,
 )
 
@@ -255,3 +256,46 @@ def test_forward_herb_view_logits_without_omni_or_soundfile(monkeypatch: object)
     logits = forward_herb_view_logits(_DummyHerb(), None, view, device=torch.device("cpu"), max_seq_len=64)
     assert tuple(logits.shape) == (2,)
     assert torch.allclose(logits, torch.tensor([1.5, -0.5]))
+
+
+def test_repack_herb_export_dir_splits_head_and_backbone(tmp_path: Path) -> None:
+    """Ensures monolithic `save_pretrained()` (`backbone.*` + `head.*`) repacks into a canonical bundle."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    base_dir = tmp_path / "base"
+    out_dir = tmp_path / "hf_export"
+    base_dir.mkdir()
+    out_dir.mkdir()
+
+    save_file({"embed.weight": torch.zeros((4, 4), dtype=torch.bfloat16)}, str(base_dir / "model.safetensors"))
+    save_file(
+        {"rank_gate": torch.tensor(0.5, dtype=torch.float32), "lin.weight": torch.zeros((2, 4), dtype=torch.float32)},
+        str(base_dir / "joint_head.safetensors"),
+    )
+    (base_dir / "decision_config.json").write_text('{"cal_a": [0.0, 0.0, 0.0]}\n', encoding="utf-8")
+    (base_dir / "joint_head_config.json").write_text('{"d_model": 4}\n', encoding="utf-8")
+
+    # Simulate PreTrainedModel.save_pretrained() monolithic safetensors using `head.*`
+    save_file(
+        {
+            "backbone.embed.weight": torch.ones((4, 4), dtype=torch.float32),
+            "head.rank_gate": torch.tensor([0.25], dtype=torch.bfloat16),
+            "head.lin.weight": torch.ones((2, 4), dtype=torch.float32),
+        },
+        str(out_dir / "model.safetensors"),
+    )
+
+    assert repack_herb_export_dir(out_dir, base_dir) is True
+    assert (out_dir / "decision_config.json").is_file()
+    assert (out_dir / "joint_head_config.json").is_file()
+    assert (out_dir / "joint_head.safetensors").is_file()
+    with safe_open(str(out_dir / "model.safetensors"), framework="pt") as f:
+        assert set(f.keys()) == {"embed.weight"}
+        assert f.get_tensor("embed.weight").dtype == torch.bfloat16
+    with safe_open(str(out_dir / "joint_head.safetensors"), framework="pt") as f:
+        assert set(f.keys()) == {"rank_gate", "lin.weight"}
+        rg = f.get_tensor("rank_gate")
+        assert tuple(rg.shape) == () and rg.dtype == torch.float32
+    # Idempotent on already canonical dir
+    assert repack_herb_export_dir(out_dir, base_dir) is False
