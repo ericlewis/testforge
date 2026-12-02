@@ -25,8 +25,9 @@ from urllib.parse import urlparse
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_DIR = _REPO_ROOT / "src"
-if str(_SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(_SRC_DIR))
+for _p in (str(_REPO_ROOT), str(_SRC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 DEFAULT_DASHBOARD_DIR = _REPO_ROOT / "scripts" / "ops_dashboard"
 
