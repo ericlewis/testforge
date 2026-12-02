@@ -14,6 +14,7 @@ for _p in (str(_REPO / "src"), str(_REPO / "scripts")):
         sys.path.insert(0, _p)
 
 from testforge.training.invariance_losses import (  # noqa: E402
+    FamilyView,
     align_logits_by_choice_ids,
     align_prob_dict_to_tensor,
     assert_disjoint_family_splits,
@@ -28,6 +29,7 @@ from testforge.training.invariance_losses import (  # noqa: E402
 from train_herb_invariance_o4_distill import (  # noqa: E402
     ABLATION_ARMS,
     build_arg_parser,
+    forward_herb_view_logits,
     load_failure_families_from_dir,
     run_synthetic_smoke,
 )
@@ -195,3 +197,61 @@ def test_all_5_ablation_arms_synthetic_smoke_and_lora_merge() -> None:
 
     parsed = build_arg_parser().parse_args(["--smoke-synthetic", "--ablation-arm", "arm0_ce_brier_05"])
     assert parsed.smoke_synthetic is True and parsed.ablation_arm == "arm0_ce_brier_05"
+
+
+def test_forward_herb_view_logits_without_omni_or_soundfile(monkeypatch: object) -> None:
+    """Ensures `forward_herb_view_logits` runs standalone without `run_omni_v3_spark_gpu` or `soundfile`."""
+    monkeypatch.setitem(sys.modules, "soundfile", None)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "run_omni_v3_spark_gpu", None)  # type: ignore[attr-defined]
+
+    class _DummyBackbone(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor, output_hidden_states: bool = True) -> object:
+            hs = torch.ones((input_ids.shape[0], input_ids.shape[1], 4), dtype=torch.float32)
+            return type("Out", (), {"hidden_states": (hs,)})()
+
+    class _DummyHead:
+        scalar_mix = None
+
+        def score_from_spans(self, mixed: torch.Tensor, records: list[object]) -> torch.Tensor:
+            q_rec = records[0].questions[0]  # type: ignore[attr-defined]
+            assert q_rec.question_type == 1  # choice -> clef 1
+            return torch.tensor([[1.5, -0.5]], dtype=torch.float32)
+
+    class _DummyHerb:
+        backbone = _DummyBackbone()
+        head = _DummyHead()
+
+        def _tokenize_state(self, state: object, tokenizer: object = None) -> list[int]:
+            return [10, 11]
+
+        def _tokenize_question_and_options(
+            self, question: object, opt_pairs: list[tuple[str, object]], tokenizer: object = None
+        ) -> tuple[list[int], list[list[int]]]:
+            return [20, 21], [[30, 31], [32, 33]]
+
+        def _assemble_sequence(
+            self,
+            raw_state_ids: list[int],
+            q_ids: list[int],
+            o_ids: list[list[int]],
+            **_kw: object,
+        ) -> tuple[list[int], tuple[int, int], list[tuple[int, int]], int, bool, int]:
+            ids = list(raw_state_ids) + list(q_ids) + [x for oi in o_ids for x in oi]
+            return ids, (2, 4), [(4, 6), (6, 8)], len(ids), False, 0
+
+    view = FamilyView(
+        family_id="fam_standalone",
+        slice_name="router",
+        split="train",
+        kind="choice",
+        view_type="base",
+        state={"k": "v"},
+        question="Pick one",
+        options={"A": "opt a", "B": "opt b"},
+        gold_id="A",
+        slot_to_choice_id={"A": "A", "B": "B"},
+        gold_slot="A",
+    )
+    logits = forward_herb_view_logits(_DummyHerb(), None, view, device=torch.device("cpu"), max_seq_len=64)
+    assert tuple(logits.shape) == (2,)
+    assert torch.allclose(logits, torch.tensor([1.5, -0.5]))

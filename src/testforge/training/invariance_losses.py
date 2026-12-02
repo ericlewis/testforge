@@ -692,3 +692,76 @@ def verify_failure_pack_firewall_go(pack_dir: Path, *, allow_missing: bool = Fal
             f"Fail-closed firewall gate failed for {receipt_p}: verdict={verdict!r}, violations={viols}"
         )
     return rec
+
+
+@dataclass
+class _SpanQuestion:
+    question_type: int
+    question_span: tuple[int, int]
+    option_spans: tuple[tuple[int, int], ...]
+
+
+@dataclass
+class _SpanRecord:
+    questions: tuple[_SpanQuestion, ...]
+
+
+# Herb -> Clef question type mapping (Herb: 0=choice, 1=score, 2=noul; Clef: 0=noul, 1=choice, 2=score)
+_HERB_TO_CLEF: dict[int, int] = {0: 1, 1: 2, 2: 0}
+
+
+def build_decision_tokens_and_spans(
+    herb_model: Any,
+    tokenizer: Any,
+    state: Any,
+    question: str,
+    options: Mapping[str, Any],
+    *,
+    kind: str = "choice",
+    max_seq_len: int = 1536,
+) -> tuple[list[int], tuple[int, int], list[tuple[int, int]], list[str], int]:
+    """Builds exact `HerbForDecisions` `lean_start` token sequence and `(q_span, opt_spans)` without multimodal deps."""
+    opt_keys = list(options.keys())
+    opt_pairs = [(k, options[k]) for k in opt_keys]
+    raw_state_ids = herb_model._tokenize_state(state, tokenizer=tokenizer)
+    q_ids, o_ids = herb_model._tokenize_question_and_options(question, opt_pairs, tokenizer=tokenizer)
+    input_ids, q_span, o_spans, *_ = herb_model._assemble_sequence(
+        raw_state_ids,
+        q_ids,
+        o_ids,
+        tokenizer=tokenizer,
+        max_seq_len=max_seq_len,
+        on_overflow="truncate",
+        warn_on_truncate=False,
+    )
+    herb_type = 0 if kind == "choice" else (1 if kind == "score" else 2)
+    return input_ids, q_span, list(o_spans), opt_keys, herb_type
+
+
+def score_decision_from_backbone_out(
+    decision_head: Any,
+    backbone_out: Any,
+    q_span: tuple[int, int],
+    o_spans: Sequence[tuple[int, int]],
+    herb_type: int,
+) -> torch.Tensor:
+    """Scores `[K]` decision logits from backbone hidden states via `PortableHybridSetAttentionHead`."""
+    all_hs = backbone_out.hidden_states
+    device = all_hs[-1].device
+    qt_t = torch.tensor([herb_type], dtype=torch.long, device=device)
+    if getattr(decision_head, "scalar_mix", None) is not None:
+        mixed = decision_head.scalar_mix(all_hs, q_types=qt_t)
+    else:
+        mixed = all_hs[-1]
+    clef_type = _HERB_TO_CLEF[herb_type]
+    rec = _SpanRecord(
+        questions=(
+            _SpanQuestion(
+                question_type=clef_type,
+                question_span=q_span,
+                option_spans=tuple(o_spans),
+            ),
+        )
+    )
+    logits = decision_head.score_from_spans(mixed, [rec])  # [1, K]
+    return logits[0]

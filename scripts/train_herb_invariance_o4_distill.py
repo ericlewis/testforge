@@ -60,10 +60,12 @@ from testforge.training.invariance_losses import (  # noqa: E402
     align_prob_dict_to_tensor,
     assert_disjoint_family_splits,
     brier_score_from_probs,
+    build_decision_tokens_and_spans,
     compute_ece,
     compute_family_total_loss,
     group_rows_into_families,
     normalize_view_category,
+    score_decision_from_backbone_out,
     verify_failure_pack_firewall_go,
 )
 from testforge.training.losses import (  # noqa: E402
@@ -362,8 +364,6 @@ def forward_herb_view_logits(
     max_seq_len: int = 2048,
 ) -> torch.Tensor:
     """Differentiable 1-pass (`orders=1`) forward pass matching `HerbForDecisions` sorted-slot order."""
-    from run_omni_v3_spark_gpu import build_decision_tokens_and_spans, score_decision_from_backbone_out
-
     ordered_opts = view.ordered_options
     input_ids, q_span, o_spans, _slot_keys, herb_type = build_decision_tokens_and_spans(
         model,
