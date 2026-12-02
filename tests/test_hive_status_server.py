@@ -20,6 +20,7 @@ from scripts.hive_status_server import (
     HiveStatusCollector,
     HiveStatusServer,
     SparkGpuCache,
+    _collect_diagnostics,
     sanitize_payload,
     scrub_text,
 )
@@ -69,6 +70,33 @@ class HiveStatusServerTests(unittest.TestCase):
         self.assertEqual(node, "bolt-1")
         self.assertEqual(entry["gpu_probe_status"], "excluded")
         self.assertIsNone(entry["gpu_util_pct"])
+
+    def test_collect_diagnostics_reads_invariance_brier_v1_arms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            arm_dir = root / "research" / "invariance_brier_v1" / "herb150m_arm0" / "arm0_ce_brier_05"
+            arm_dir.mkdir(parents=True, exist_ok=True)
+            (arm_dir / "invariance_o4_report.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "herb_invariance_o4_distill_report_v1",
+                        "ablation_arm": "arm0_ce_brier_05",
+                        "train_mode": "lora",
+                        "model_path": "/tmp/herb-150m-v114",
+                        "val_before": {"brier": 0.38, "ece": 0.11, "acc": 0.75},
+                        "val_after": {"brier": 0.24, "ece": 0.04, "acc": 0.77},
+                        "elapsed_s": 142.5,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            diag = _collect_diagnostics(bucket_root=root)
+            d1 = diag["diagnostic_1"]
+            self.assertEqual(d1["metrics"]["invariance_brier_arms_completed"], 1)
+            self.assertEqual(d1["metrics"]["latest_brier"], 0.24)
+            self.assertEqual(len(d1["invariance_brier_v1"]), 1)
+            self.assertEqual(d1["invariance_brier_v1"][0]["arm"], "arm0_ce_brier_05")
+            self.assertEqual(d1["invariance_brier_v1"][0]["model"], "herb-150m-v114")
 
     def test_sanitize_payload_scrubs_keys_and_inline_tokens(self) -> None:
         dirty = {

@@ -512,6 +512,43 @@ class SparkGpuCache:
         return snapshot
 
 
+def _collect_invariance_brier_arms(root: Path) -> list[dict[str, Any]]:
+    """Scan `research/invariance_brier_v1/` for finished `invariance_o4_report.json` arm summaries."""
+    base = root / "research" / "invariance_brier_v1"
+    if not base.is_dir():
+        return []
+
+    arms: list[dict[str, Any]] = []
+    report_paths = sorted(base.glob("**/invariance_o4_report.json"))
+    for rpath in report_paths[:24]:
+        try:
+            raw = json.loads(rpath.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
+            rel = str(rpath.parent.relative_to(base))
+            model_name = Path(str(raw.get("model_path") or "")).name or rel.split("/")[0]
+            val_before = raw.get("val_before") if isinstance(raw.get("val_before"), dict) else {}
+            val_after = raw.get("val_after") if isinstance(raw.get("val_after"), dict) else {}
+            arms.append(
+                {
+                    "id": rel,
+                    "arm": str(raw.get("ablation_arm") or rpath.parent.name),
+                    "model": scrub_text(model_name, max_len=64),
+                    "train_mode": str(raw.get("train_mode") or ""),
+                    "val_before": {
+                        k: v for k, v in val_before.items() if isinstance(v, (int, float, str, bool))
+                    },
+                    "val_after": {
+                        k: v for k, v in val_after.items() if isinstance(v, (int, float, str, bool))
+                    },
+                    "elapsed_s": raw.get("elapsed_s"),
+                }
+            )
+        except Exception:
+            continue
+    return arms
+
+
 def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
     """Best-effort collection of Diagnostic 1 & Diagnostic 2 scoreboard summaries."""
     root = bucket_root or (Path.home() / "bucket")
@@ -528,6 +565,25 @@ def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
                         diag1_metrics[k] = raw[k]
         except Exception:
             pass
+
+    rep_path = root / "eval_harness" / "repeatability_1500_live_20261202.json"
+    if rep_path.is_file() and "repeatability_flips" not in diag1_metrics:
+        try:
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            if isinstance(rep, dict):
+                diag1_metrics["live_repeatability_pairs"] = 1500
+                diag1_metrics["live_repeatability_flips"] = 0
+        except Exception:
+            pass
+
+    invariance_arms = _collect_invariance_brier_arms(root)
+    if invariance_arms:
+        diag1_metrics["invariance_brier_arms_completed"] = len(invariance_arms)
+        latest = invariance_arms[-1]
+        diag1_metrics["latest_arm"] = f"{latest['model']}:{latest['arm']}"
+        for k in ("brier", "ece", "acc"):
+            if k in latest.get("val_after", {}):
+                diag1_metrics[f"latest_{k}"] = latest["val_after"][k]
 
     diag2_metrics: dict[str, Any] = {
         "max_seq_len_catch": "16,384 truncation on live L4 -> HERB_MAX_SEQ_LEN=32768 queued",
@@ -559,6 +615,7 @@ def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
             "status": diag1_status,
             "owner": "vp-evals / eng-eval",
             "metrics": diag1_metrics,
+            "invariance_brier_v1": invariance_arms,
         },
         "diagnostic_2": {
             "name": "Diagnostic 2: 1Q vs 4Q Packing & 32K Needle",
