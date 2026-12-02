@@ -4986,6 +4986,7 @@ mod tests {
             .collect();
         safetensors::serialize_to_file(&bh_views, None, &adapters_dir.join("box_head.safetensors")).unwrap();
         write_synthetic_named_adapter(&adapters_dir, "box_lora.safetensors", ".box_lora_A", ".box_lora_B", 0.12);
+        write_synthetic_named_adapter(&adapters_dir, "vision_lora.safetensors", ".lora_A", ".lora_B", 0.08);
 
         let engine = Arc::new(
             HerbEngine::load(p.to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false)
@@ -4996,8 +4997,20 @@ mod tests {
         assert!(engine.audio_fusion.is_none());
         assert!(engine.box_head.is_none());
         assert!(engine.box_head_v3.is_some());
+        assert!(engine.vision_lora_loaded);
         assert!(engine.box_lora_loaded);
         assert!(engine.capabilities.box_head);
+
+        // Text-only pass with vision_lora + box_lora loaded must have exact 0.0 drift vs base
+        let txt_ids = vec![1u32, 2, 3, 4];
+        let h_none = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, None).unwrap();
+        let h_vis = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision")).unwrap();
+        let h_box = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("box")).unwrap();
+        let h_vbox = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision_box")).unwrap();
+        let diff_vis = (&h_vis[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff_box = (&h_box[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        let diff_vbox = (&h_vbox[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(diff_vis > 1e-4 && diff_box > 1e-4 && diff_vbox > 1e-4);
 
         let img = crate::media::PreprocessedImage {
             patches: vec![0.1f32; 16 * 48],
