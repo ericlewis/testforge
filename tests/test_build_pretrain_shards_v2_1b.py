@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import gzip
 import json
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 _REPO = Path(__file__).resolve().parent.parent
@@ -286,6 +291,100 @@ class TestBuildPretrainShardsV21B(unittest.TestCase):
                 self.assertEqual(len(discovered["mlm_val"]), 1)
                 self.assertGreaterEqual(len(discovered["decision_train"]), 2)
                 self.assertEqual(len(discovered["decision_val"]), 1)
+
+    def test_zero_copy_arrow_write_and_budget_apportion(self) -> None:
+        self.assertEqual(v2_mod._apportion_budgets(100, [11, 4, 3, 1, 1]), [55, 20, 15, 5, 5])
+        self.assertEqual(sum(v2_mod._apportion_budgets(703_125, [11, 4, 3, 1, 1])), 703_125)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_p = Path(tmp) / "zero_copy.parquet"
+            raw = np.arange(16 * 32, dtype=np.int32).reshape(16, 32) % 900 + 20
+            rng = np.random.default_rng(123)
+            masked, labels = v2_mod.vectorized_mask_blocks_np(raw, rng=rng)
+            meta = v2_mod._write_mlm_parquet_np(
+                raw,
+                masked,
+                labels,
+                [f"b_{i}" for i in range(16)],
+                [f"d_{i}" for i in range(16)],
+                ["fineweb_edu"] * 16,
+                ["ODC-BY"] * 16,
+                "train",
+                out_p,
+            )
+            self.assertEqual(meta["rows"], 16)
+            self.assertEqual(meta["tokens"], 16 * 32)
+            tbl = pq.read_table(out_p)
+            self.assertTrue(tbl.schema.equals(v2_mod.MLM_SHARD_SCHEMA))
+            np.testing.assert_array_equal(np.asarray(tbl["raw_ids"].to_pylist(), dtype=np.int32), raw)
+            np.testing.assert_array_equal(np.asarray(tbl["input_ids"].to_pylist(), dtype=np.int32), masked)
+            np.testing.assert_array_equal(np.asarray(tbl["labels"].to_pylist(), dtype=np.int32), labels)
+
+    def test_disjoint_repo_files_and_ephemeral_parquet_cleanup(self) -> None:
+        fake_tree = [
+            types.SimpleNamespace(path=f"sample/10BT/00{i}_00000.parquet", size=1000 + i)
+            for i in range(6)
+        ]
+
+        class _FakeApi:
+            def list_repo_tree(self, repo_id: str, **kwargs):
+                return iter(fake_tree)
+
+        with mock.patch("huggingface_hub.HfApi", _FakeApi):
+            spec = v2_mod.MLM_SOURCE_SPECS[0]
+            w_sets = []
+            for wid in range(3):
+                files, stride_rows = v2_mod._list_disjoint_repo_files(
+                    spec, worker_id=wid, num_workers=3
+                )
+                self.assertFalse(stride_rows)
+                self.assertEqual(len(files), 2)
+                w_sets.append(set(files))
+            self.assertTrue(w_sets[0].isdisjoint(w_sets[1]))
+            self.assertTrue(w_sets[0].isdisjoint(w_sets[2]))
+            self.assertTrue(w_sets[1].isdisjoint(w_sets[2]))
+
+        created_paths: list[Path] = []
+
+        def _fake_download(repo_id: str, filename: str, repo_type: str, local_dir: str) -> str:
+            target = Path(local_dir) / Path(filename).name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if filename.endswith(".parquet"):
+                tbl = pa.table({"text": ["alpha beta gamma " * 12, "delta epsilon " * 12], "extra": [1, 2]})
+                pq.write_table(tbl, target)
+            else:
+                with gzip.open(target, "wt", encoding="utf-8") as gf:
+                    gf.write(json.dumps({"content": "def f(): return 1\n" * 10, "license": "mit"}) + "\n")
+            created_paths.append(target)
+            return str(target)
+
+        with mock.patch("huggingface_hub.hf_hub_download", _fake_download):
+            with contextlib.closing(
+                v2_mod._iter_hf_single_file_rows(
+                    "HuggingFaceFW/fineweb-edu",
+                    "sample/10BT/000_00000.parquet",
+                    text_keys=("text",),
+                    worker_id=0,
+                )
+            ) as it:
+                first = next(it)
+                self.assertIn("text", first)
+                self.assertNotIn("extra", first)
+            # Exiting contextlib.closing MUST delete the ephemeral temp file immediately!
+            self.assertFalse(created_paths[0].exists())
+
+            with contextlib.closing(
+                v2_mod._iter_hf_single_file_rows(
+                    "codeparrot/codeparrot-clean",
+                    "file-000000000001.json.gz",
+                    text_keys=("content",),
+                    worker_id=1,
+                )
+            ) as it2:
+                rows2 = list(it2)
+                self.assertEqual(len(rows2), 1)
+                self.assertEqual(rows2[0]["license"], "mit")
+            self.assertFalse(created_paths[1].exists())
 
 
 if __name__ == "__main__":
