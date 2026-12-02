@@ -268,6 +268,10 @@ struct Args {
     #[arg(long, env = "HERB_AUDIO_ADAPTER_PATH")]
     audio_adapter_path: Option<std::path::PathBuf>,
 
+    /// Optional path to `box_head.safetensors` for Omni v3 `SpatialBoxHeadV3` (defaults to `<model_dir>/adapters/box_head.safetensors` or `<model_dir>/box_head.safetensors`)
+    #[arg(long, env = "HERB_BOX_HEAD_PATH")]
+    box_head_path: Option<std::path::PathBuf>,
+
     /// Enable CUDA Graph bucket capture/replay for fixed-shape backbone passes
     #[arg(long, env = "HERB_CUDA_GRAPH", default_value_t = false, action = clap::ArgAction::SetTrue)]
     enable_cuda_graph: bool,
@@ -427,15 +431,18 @@ async fn main() -> Result<()> {
         args.box_adapter_path.as_deref(),
         args.guardrail_tool_adapter_path.as_deref(),
         args.audio_adapter_path.as_deref(),
+        args.box_head_path.as_deref(),
     )?);
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
         model = %engine.catalog.model_name,
         layers = engine.backbone.num_layers,
+        fusion_mode = ?engine.fusion_mode,
         span_modes = ?engine.span_registry.modes(),
         router = engine.capabilities.router,
         guardrail_tool = engine.capabilities.guardrail_tool,
         box_lora = engine.box_lora_loaded,
+        box_v3 = engine.box_head_v3.is_some(),
         audio_lora = engine.audio_lora_loaded,
         "Model loaded"
     );

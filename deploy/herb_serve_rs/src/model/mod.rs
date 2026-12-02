@@ -31,6 +31,7 @@ use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::media_cache::MediaContextCache;
+use crate::model::omni_v3::{EarlyInlineMediaConfig, FusionMode, SpatialBoxHeadV3};
 use crate::model::span_head::{
     decode_spans, DecodeOptions, OffsetUnit, SpanAdapterWeights, SpanAnswer, SpanHeadConfig,
     TaskLoRARegistry,
@@ -273,6 +274,8 @@ pub struct HerbEngine {
     pub audio_projector: Option<DashengAudioProjector>,
     pub audio_fusion: Option<AudioCrossAttnBridge>,
     pub box_head: Option<SpatialBoxHead>,
+    pub box_head_v3: Option<SpatialBoxHeadV3>,
+    pub fusion_mode: FusionMode,
     pub span_registry: TaskLoRARegistry,
     pub text_adapters: HashSet<String>,
     pub box_lora_loaded: bool,
@@ -385,6 +388,7 @@ impl HerbEngine {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -404,6 +408,7 @@ impl HerbEngine {
         box_adapter_path: Option<&Path>,
         guardrail_tool_adapter_path: Option<&Path>,
         audio_adapter_path: Option<&Path>,
+        box_head_path: Option<&Path>,
     ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
         if files.is_multimodal {
@@ -423,6 +428,7 @@ impl HerbEngine {
                 box_adapter_path,
                 guardrail_tool_adapter_path,
                 audio_adapter_path,
+                box_head_path,
             );
         }
 
@@ -541,6 +547,8 @@ impl HerbEngine {
             audio_projector: None,
             audio_fusion: None,
             box_head: None,
+            box_head_v3: None,
+            fusion_mode: FusionMode::Bridge,
             span_registry,
             text_adapters,
             box_lora_loaded: false,
@@ -585,12 +593,29 @@ impl HerbEngine {
         box_adapter_path: Option<&Path>,
         guardrail_tool_adapter_path: Option<&Path>,
         audio_adapter_path: Option<&Path>,
+        box_head_path: Option<&Path>,
     ) -> Result<Self> {
         let mm_cfg: HerbMultimodalConfig = serde_json::from_str(
             &std::fs::read_to_string(&files.config_path)
                 .with_context(|| format!("reading {}", files.config_path.display()))?,
         )
         .context("parsing HerbMultimodalConfig from config.json")?;
+
+        let fusion_mode = mm_cfg.fusion_mode;
+        if fusion_mode == FusionMode::EarlyInline {
+            EarlyInlineMediaConfig {
+                fusion_mode,
+                default_image_tokens: mm_cfg.default_image_tokens,
+                highres_box_tokens: mm_cfg.highres_box_tokens,
+                shared_state_sdpa_max_len: mm_cfg.shared_state_sdpa_max_len,
+                vision_pixel_shuffle_factor: mm_cfg.vision_pixel_shuffle_factor,
+                has_vision_fusion: mm_cfg.has_vision_fusion,
+                has_audio_fusion: mm_cfg.has_audio_fusion,
+                box_head_version: mm_cfg.box_head_version.unwrap_or(3),
+                box_head_dim: mm_cfg.box_head_dim,
+            }
+            .validate()?;
+        }
 
         let tok_cfg: TokenizerConfig = match &files.tokenizer_config_path {
             Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default(),
@@ -776,21 +801,80 @@ impl HerbEngine {
             None
         };
 
-        let box_head = if mm_cfg.has_box_head {
-            Some(
-                SpatialBoxHead::load(
+        let use_v3_box = fusion_mode == FusionMode::EarlyInline
+            || mm_cfg.box_head_version == Some(3);
+        let standalone_box_head_path: Option<PathBuf> = match box_head_path {
+            Some(p) => {
+                if !p.is_file() {
+                    bail!("box_head file does not exist: {}", p.display());
+                }
+                Some(p.to_path_buf())
+            }
+            None => span_adapters_dir
+                .map(|d| d.join("box_head.safetensors"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let local_model = Path::new(model_ref);
+                    if !local_model.is_dir() {
+                        return None;
+                    }
+                    let in_adapters = local_model.join("adapters").join("box_head.safetensors");
+                    if in_adapters.is_file() {
+                        Some(in_adapters)
+                    } else {
+                        let at_root = local_model.join("box_head.safetensors");
+                        at_root.is_file().then_some(at_root)
+                    }
+                }),
+        };
+
+        let (box_head, box_head_v3) = if use_v3_box && (mm_cfg.has_box_head || standalone_box_head_path.is_some()) {
+            let v3 = if let Some(ref p) = standalone_box_head_path {
+                let raw = candle_core::safetensors::load(p, &device)
+                    .with_context(|| format!("loading standalone box_head {}", p.display()))?;
+                let normalized: HashMap<String, Tensor> = raw
+                    .into_iter()
+                    .map(|(k, v)| (k.strip_prefix("box_head.").unwrap_or(&k).to_string(), v))
+                    .collect();
+                let box_vb = candle_nn::VarBuilder::from_tensors(normalized, DType::F32, &device);
+                SpatialBoxHeadV3::load(
                     mm_cfg.vision_config.hidden_size,
                     mm_cfg.text_config.hidden_size,
                     mm_cfg.box_head_dim,
-                    8,
-                    vb_f32.pp("box_head"),
-                    &device,
+                    box_vb,
                 )
-                .context("loading SpatialBoxHead")?,
+                .with_context(|| format!("loading SpatialBoxHeadV3 from {}", p.display()))?
+            } else {
+                SpatialBoxHeadV3::load(
+                    mm_cfg.vision_config.hidden_size,
+                    mm_cfg.text_config.hidden_size,
+                    mm_cfg.box_head_dim,
+                    vb_f32.pp("box_head"),
+                )
+                .context("loading SpatialBoxHeadV3 from model.safetensors")?
+            };
+            (None, Some(v3))
+        } else if mm_cfg.has_box_head {
+            (
+                Some(
+                    SpatialBoxHead::load(
+                        mm_cfg.vision_config.hidden_size,
+                        mm_cfg.text_config.hidden_size,
+                        mm_cfg.box_head_dim,
+                        8,
+                        vb_f32.pp("box_head"),
+                        &device,
+                    )
+                    .context("loading SpatialBoxHead")?,
+                ),
+                None,
             )
         } else {
-            None
+            (None, None)
         };
+
+        let mut capabilities = capabilities;
+        capabilities.box_head = box_head.is_some() || box_head_v3.is_some();
 
         let cal_a = vec_to_cal3(&mm_cfg.decision_config.cal_a);
         let cal_b = vec_to_cal3(&mm_cfg.decision_config.cal_b);
@@ -805,6 +889,8 @@ impl HerbEngine {
             audio_projector,
             audio_fusion,
             box_head,
+            box_head_v3,
+            fusion_mode,
             span_registry,
             text_adapters,
             box_lora_loaded,
@@ -1372,9 +1458,9 @@ impl HerbEngine {
                 medias.len()
             );
         }
-        let Some(ref box_head) = self.box_head else {
+        if self.box_head.is_none() && self.box_head_v3.is_none() {
             bail!("This model does not have a box localization head configured.");
-        };
+        }
 
         let sep_id = self.tokenizer.sep_id;
         let st_ids = if state.is_null() || state.as_str() == Some("") {
@@ -1473,6 +1559,42 @@ impl HerbEngine {
             let idxs = &groups[&media_ptr];
             let first = idxs[0];
             let (vis_out, hp, wp, hg, wg, proj_len, m_len) = media_meta[first];
+            let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
+            let vis_off = if has_glob { 2 } else { 1 };
+
+            if let Some(ref box_head_v3) = self.box_head_v3 {
+                let has_ref_vis = medias[first]
+                    .vis_grids
+                    .as_ref()
+                    .map_or(false, |g| g.len() > 1);
+                for &i in idxs {
+                    let (q_s, q_e) = q_spans[i];
+                    let last_h = &last_h_vec[i];
+                    let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
+                    let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
+                    let p3 = box_head_v3.forward_single_with_peak_window(
+                        &ctx_vis,
+                        hg,
+                        wg,
+                        vis_out,
+                        hp,
+                        wp,
+                        Some(&q_toks),
+                        has_ref_vis,
+                    )?;
+                    preds[i] = Some(BoxPrediction {
+                        top: p3.top,
+                        left: p3.left,
+                        bottom: p3.bottom,
+                        right: p3.right,
+                        confidence: p3.confidence,
+                        input_tokens: m_len + txt_ids_list[i].len(),
+                    });
+                }
+                continue;
+            }
+
+            let box_head = self.box_head.as_ref().expect("checked above");
             let sf = if let Some(cached) = medias[first].box_static_feats.get() {
                 cached
             } else {
@@ -1483,8 +1605,6 @@ impl HerbEngine {
                     .get()
                     .expect("box_static_feats OnceLock just initialized")
             };
-            let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
-            let vis_off = if has_glob { 2 } else { 1 };
 
             let mut ctx_vis_list = Vec::with_capacity(idxs.len());
             let mut q_tokens_list = Vec::with_capacity(idxs.len());
@@ -1604,9 +1724,9 @@ impl HerbEngine {
         vis_pref_len: usize,
         parse_json_state: bool,
     ) -> Result<BoxPrediction> {
-        let Some(ref box_head) = self.box_head else {
+        if self.box_head.is_none() && self.box_head_v3.is_none() {
             bail!("This model does not have a box localization head configured.");
-        };
+        }
         let m_len = prefix.dim(0)?;
 
         let sep_id = self.tokenizer.sep_id;
@@ -1655,6 +1775,28 @@ impl HerbEngine {
         let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
         let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
 
+        if let Some(ref box_head_v3) = self.box_head_v3 {
+            let p3 = box_head_v3.forward_single_with_peak_window(
+                &ctx_vis,
+                hg,
+                wg,
+                vis_out,
+                hp,
+                wp,
+                Some(&q_toks),
+                false,
+            )?;
+            return Ok(BoxPrediction {
+                top: p3.top,
+                left: p3.left,
+                bottom: p3.bottom,
+                right: p3.right,
+                confidence: p3.confidence,
+                input_tokens: seq_len,
+            });
+        }
+
+        let box_head = self.box_head.as_ref().expect("checked above");
         box_head.forward_single(
             vis_out,
             hp,

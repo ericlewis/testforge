@@ -4889,4 +4889,133 @@ mod tests {
         assert_eq!(diff_none, 0.0);
         assert!(diff_aud > 1e-4);
     }
+
+    #[tokio::test]
+    async fn test_omni_v3_early_inline_load_and_box_v3_prediction() {
+        let dir = make_synthetic_omni_dir();
+        let p = dir.path();
+
+        // 1. Invalid EarlyInline config with has_vision_fusion=true must fail closed
+        let mut bad_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(p.join("config.json")).unwrap()).unwrap();
+        bad_cfg["fusion_mode"] = serde_json::json!("early_inline");
+        std::fs::write(p.join("config.json"), serde_json::to_string_pretty(&bad_cfg).unwrap()).unwrap();
+        assert!(
+            HerbEngine::load(p.to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false).is_err(),
+            "EarlyInline with has_vision_fusion=true must fail validation"
+        );
+
+        // 2. Valid EarlyInline config + standalone adapters/box_head.safetensors + adapters/box_lora.safetensors
+        let mut v3_cfg = bad_cfg;
+        v3_cfg["has_vision_fusion"] = serde_json::json!(false);
+        v3_cfg["has_audio_fusion"] = serde_json::json!(false);
+        v3_cfg["box_head_version"] = serde_json::json!(3);
+        std::fs::write(p.join("config.json"), serde_json::to_string_pretty(&v3_cfg).unwrap()).unwrap();
+
+        let vis_dim = 32usize;
+        let text_dim = 32usize;
+        let box_d = 16usize;
+        let mut bh_bufs: HashMap<String, (Vec<usize>, Vec<u8>)> = HashMap::new();
+        let add_f = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, k: String, sh: Vec<usize>, v: f32| {
+            let n: usize = sh.iter().product();
+            m.insert(k, (sh, bytes_of_f32(&vec![v; n])));
+        };
+        let add_ln = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, pfx: &str, d: usize| {
+            add_f(m, format!("{pfx}.weight"), vec![d], 1.0);
+            add_f(m, format!("{pfx}.bias"), vec![d], 0.0);
+        };
+        let add_lin = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, pfx: &str, o: usize, i: usize, bias: bool| {
+            add_f(m, format!("{pfx}.weight"), vec![o, i], 0.02);
+            if bias {
+                add_f(m, format!("{pfx}.bias"), vec![o], 0.0);
+            }
+        };
+        let add_sep = |m: &mut HashMap<String, (Vec<usize>, Vec<u8>)>, pfx: &str, d: usize| {
+            add_f(m, format!("{pfx}.dw.weight"), vec![d, 1, 3, 3], 0.05);
+            add_f(m, format!("{pfx}.dw.bias"), vec![d], 0.0);
+            add_ln(m, &format!("{pfx}.gn"), d);
+            add_f(m, format!("{pfx}.pw1.weight"), vec![d * 2, d, 1, 1], 0.02);
+            add_f(m, format!("{pfx}.pw1.bias"), vec![d * 2], 0.0);
+            add_f(m, format!("{pfx}.pw2.weight"), vec![d, d * 2, 1, 1], 0.02);
+            add_f(m, format!("{pfx}.pw2.bias"), vec![d], 0.0);
+        };
+        add_ln(&mut bh_bufs, "ctx_proj.0", text_dim);
+        add_lin(&mut bh_bufs, "ctx_proj.1", box_d, text_dim, true);
+        add_lin(&mut bh_bufs, "coarse_coord_proj.0", box_d, 4, true);
+        add_lin(&mut bh_bufs, "coarse_coord_proj.2", box_d, box_d, true);
+        add_sep(&mut bh_bufs, "coarse_conv", box_d);
+        add_ln(&mut bh_bufs, "vis_proj.0", vis_dim);
+        add_lin(&mut bh_bufs, "vis_proj.1", box_d, vis_dim, true);
+        add_lin(&mut bh_bufs, "vis_raw_proj", box_d, vis_dim, false);
+        add_lin(&mut bh_bufs, "mag_proj", box_d, 1, true);
+        add_lin(&mut bh_bufs, "hi_coord_proj.0", box_d, 4, true);
+        add_lin(&mut bh_bufs, "hi_coord_proj.2", box_d, box_d, true);
+        add_f(&mut bh_bufs, "fpn_fuse.0.weight".into(), vec![box_d, box_d * 2, 1, 1], 0.02);
+        add_f(&mut bh_bufs, "fpn_fuse.0.bias".into(), vec![box_d], 0.0);
+        add_ln(&mut bh_bufs, "fpn_fuse.1", box_d);
+        add_sep(&mut bh_bufs, "fpn_conv1", box_d);
+        add_sep(&mut bh_bufs, "fpn_conv2", box_d);
+        let mask_mid = (box_d / 2).max(16);
+        add_f(&mut bh_bufs, "mask_head.0.weight".into(), vec![mask_mid, box_d, 3, 3], 0.02);
+        add_f(&mut bh_bufs, "mask_head.0.bias".into(), vec![mask_mid], 0.0);
+        add_ln(&mut bh_bufs, "mask_head.1", mask_mid);
+        add_f(&mut bh_bufs, "mask_head.3.weight".into(), vec![1, mask_mid, 1, 1], 0.02);
+        add_f(&mut bh_bufs, "mask_head.3.bias".into(), vec![1], 0.0);
+        let edge_in = box_d * 3 + 2;
+        add_ln(&mut bh_bufs, "y_head.0", edge_in);
+        add_lin(&mut bh_bufs, "y_head.1", box_d, edge_in, true);
+        add_lin(&mut bh_bufs, "y_head.3", 4, box_d, true);
+        add_ln(&mut bh_bufs, "x_head.0", edge_in);
+        add_lin(&mut bh_bufs, "x_head.1", box_d, edge_in, true);
+        add_lin(&mut bh_bufs, "x_head.3", 4, box_d, true);
+        add_f(&mut bh_bufs, "mask_to_y_edges.weight".into(), vec![2, 2, 5], 0.1);
+        add_f(&mut bh_bufs, "mask_to_y_edges.bias".into(), vec![2], 0.0);
+        add_f(&mut bh_bufs, "mask_to_x_edges.weight".into(), vec![2, 2, 5], 0.1);
+        add_f(&mut bh_bufs, "mask_to_x_edges.bias".into(), vec![2], 0.0);
+        add_ln(&mut bh_bufs, "summary_proj.0", text_dim);
+        add_lin(&mut bh_bufs, "summary_proj.1", box_d, text_dim, true);
+        add_ln(&mut bh_bufs, "conf_head.0", box_d * 2 + 10);
+        add_lin(&mut bh_bufs, "conf_head.1", box_d, box_d * 2 + 10, true);
+        add_lin(&mut bh_bufs, "conf_head.3", 1, box_d, true);
+
+        let adapters_dir = p.join("adapters");
+        std::fs::create_dir_all(&adapters_dir).unwrap();
+        let bh_views: HashMap<&str, TensorView<'_>> = bh_bufs
+            .iter()
+            .map(|(k, (sh, b))| (k.as_str(), TensorView::new(StDtype::F32, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(&bh_views, None, &adapters_dir.join("box_head.safetensors")).unwrap();
+        write_synthetic_named_adapter(&adapters_dir, "box_lora.safetensors", ".box_lora_A", ".box_lora_B", 0.12);
+
+        let engine = Arc::new(
+            HerbEngine::load(p.to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false)
+                .unwrap(),
+        );
+        assert_eq!(engine.fusion_mode, crate::model::omni_v3::FusionMode::EarlyInline);
+        assert!(engine.vision_fusion.is_none());
+        assert!(engine.audio_fusion.is_none());
+        assert!(engine.box_head.is_none());
+        assert!(engine.box_head_v3.is_some());
+        assert!(engine.box_lora_loaded);
+        assert!(engine.capabilities.box_head);
+
+        let img = crate::media::PreprocessedImage {
+            patches: vec![0.1f32; 16 * 48],
+            hp: 4,
+            wp: 4,
+            orig_h: 16,
+            orig_w: 16,
+        };
+        let pred = engine
+            .predict_box_preprocessed(
+                &serde_json::json!({"scene": "shelf"}),
+                &serde_json::json!("red mug"),
+                &img,
+                false,
+            )
+            .unwrap();
+        assert!(0.0 <= pred.top && pred.top <= pred.bottom && pred.bottom <= 1.0);
+        assert!(0.0 <= pred.left && pred.left <= pred.right && pred.right <= 1.0);
+        assert!(pred.confidence.is_finite() && (0.0..=1.0).contains(&pred.confidence));
+    }
 }
