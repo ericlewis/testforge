@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Distributed 3-Spark Streaming Builder for `~/bucket/pretrain_shards/v2_1b/` (>= 1B Tokens).
 
-Supports three independent, memory-bounded (< 3 GiB RSS) execution modes:
-  - `--mode worker`: Deterministic doc-disjoint (`doc_idx % num_workers == worker_id`)
-    streaming across `FineWeb-Edu`, `FineMath`, `cosmopedia-v2`, and permissive code
-    (`the-stack-smol-xl` + `codeparrot-clean`), batch Rust `PreTrainedTokenizerFast`,
-    NumPy vectorized 50/50 BERT MLM + span corruption, `eval_firewall_v1` + 6-gram
-    filtering, and periodic Zstd Parquet flushes every `--flush-blocks` (50,000) blocks.
+Supports three independent, memory-bounded (< 2 GiB RSS) execution modes:
+  - `--mode worker`: Disjoint per-worker HF file sharding (`files[worker_id::num_workers]`)
+    streamed 1 file at a time (deleted right after each file) across `FineWeb-Edu`,
+    `FineMath`, `cosmopedia-v2`, and permissive code (`the-stack-smol-xl` +
+    `codeparrot-clean`), batch Rust `PreTrainedTokenizerFast`, NumPy vectorized
+    50/50 BERT MLM + span corruption, `eval_firewall_v1` + 6-gram filtering,
+    and zero-copy Arrow Zstd Parquet flushes every `--flush-blocks` (20,000) blocks.
   - `--mode decisions`: Combines all commercial-clean System One packs (`broad_qa_v1`,
     `herb_380m_v2_commercial_clean`, `commercial_clean_reasoning_v2`, `guardrail_tool_v2`,
     `entity_other_v1`, `qasper`/`RAGTruth` train), enforces canonical `noul` `true=0/false=1`
@@ -21,13 +22,17 @@ Supports three independent, memory-bounded (< 3 GiB RSS) execution modes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
+import gzip
 import hashlib
 import json
 import os
 import random
 import re
 import sys
+import tempfile
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -107,7 +112,7 @@ DEFAULT_ENTITY_OTHER_PATH = (
 )
 
 DEFAULT_SEQ_LEN = 512
-DEFAULT_FLUSH_BLOCKS = 50_000
+DEFAULT_FLUSH_BLOCKS = 20_000
 DEFAULT_TARGET_WORKER_TOKENS = 360_000_000
 DEFAULT_VAL_BLOCKS = 2_048
 DEFAULT_TARGET_DECISIONS = 220_000
@@ -196,6 +201,25 @@ def vectorized_mask_blocks_np(
     return masked, labels
 
 
+def _configure_arrow_system_pool() -> None:
+    try:
+        pa.set_memory_pool(pa.system_memory_pool())
+    except Exception:
+        pass
+
+
+def _release_arrow_memory() -> None:
+    try:
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+
+
+def _np_to_arrow_list(arr: np.ndarray, offsets_arr: pa.Array, value_type: pa.DataType) -> pa.Array:
+    flat = np.ascontiguousarray(arr).reshape(-1)
+    return pa.ListArray.from_arrays(offsets_arr, pa.array(flat, type=value_type))
+
+
 def _write_mlm_parquet_np(
     raw_blocks: np.ndarray,
     masked_blocks: np.ndarray,
@@ -210,16 +234,18 @@ def _write_mlm_parquet_np(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     n_rows, seq_len = raw_blocks.shape
     attn = np.ones((n_rows, seq_len), dtype=np.int8)
+    offsets_np = np.arange(0, (n_rows + 1) * seq_len, seq_len, dtype=np.int32)
+    pa_offsets = pa.array(offsets_np, type=pa.int32())
 
     table = pa.table(
         {
             "block_id": pa.array(list(block_ids), type=pa.string()),
             "doc_id": pa.array(list(doc_ids), type=pa.string()),
             "corpus_split": pa.array([corpus_split] * n_rows, type=pa.string()),
-            "input_ids": pa.array(masked_blocks.tolist(), type=pa.list_(pa.int32())),
-            "raw_ids": pa.array(raw_blocks.tolist(), type=pa.list_(pa.int32())),
-            "attention_mask": pa.array(attn.tolist(), type=pa.list_(pa.int8())),
-            "labels": pa.array(labels_blocks.tolist(), type=pa.list_(pa.int32())),
+            "input_ids": _np_to_arrow_list(masked_blocks, pa_offsets, pa.int32()),
+            "raw_ids": _np_to_arrow_list(raw_blocks, pa_offsets, pa.int32()),
+            "attention_mask": _np_to_arrow_list(attn, pa_offsets, pa.int8()),
+            "labels": _np_to_arrow_list(labels_blocks, pa_offsets, pa.int32()),
             "source": pa.array(list(sources), type=pa.string()),
             "license": pa.array(list(licenses), type=pa.string()),
             "license_tier": pa.array(["commercial_clean"] * n_rows, type=pa.string()),
@@ -227,6 +253,8 @@ def _write_mlm_parquet_np(
         schema=MLM_SHARD_SCHEMA,
     )
     pq.write_table(table, out_path, compression="zstd")
+    del table, pa_offsets, offsets_np, attn
+    _release_arrow_memory()
     return {
         "path": str(out_path),
         "filename": out_path.name,
@@ -236,24 +264,195 @@ def _write_mlm_parquet_np(
     }
 
 
-def _iter_hf_dataset_stream(
-    repo_id: str,
-    *,
-    name: str | None = None,
-    data_dir: str | None = None,
-    seed: int = 42,
-) -> Iterator[dict[str, Any]]:
-    from datasets import load_dataset
+MLM_SOURCE_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "source_tag": "fineweb_edu",
+        "repo_id": "HuggingFaceFW/fineweb-edu",
+        "path_prefix": "sample/10BT/",
+        "ext": ".parquet",
+        "recursive": False,
+        "text_keys": ("text",),
+        "license": "ODC-BY",
+        "weight": 11,  # ~55%
+        "code_check": False,
+        "cap_docs_per_file": None,
+    },
+    {
+        "source_tag": "finemath",
+        "repo_id": "HuggingFaceTB/finemath",
+        "path_prefix": "finemath-4plus/",
+        "ext": ".parquet",
+        "recursive": False,
+        "text_keys": ("text",),
+        "license": "ODC-BY",
+        "weight": 4,  # ~20%
+        "code_check": False,
+        "cap_docs_per_file": None,
+    },
+    {
+        "source_tag": "cosmopedia_v2",
+        "repo_id": "HuggingFaceTB/smollm-corpus",
+        "path_prefix": "cosmopedia-v2/",
+        "ext": ".parquet",
+        "recursive": False,
+        "text_keys": ("text",),
+        "license": "Apache-2.0",
+        "weight": 3,  # ~15%
+        "code_check": False,
+        "cap_docs_per_file": None,
+    },
+    {
+        "source_tag": "stack_smol_xl",
+        "repo_id": "bigcode/the-stack-smol-xl",
+        "path_prefix": "data/",
+        "ext": ".json",
+        "recursive": True,
+        "text_keys": ("content", "text"),
+        "license": None,
+        "weight": 1,  # ~5%
+        "code_check": True,
+        "cap_docs_per_file": 4_000,
+    },
+    {
+        "source_tag": "codeparrot_clean",
+        "repo_id": "codeparrot/codeparrot-clean",
+        "path_prefix": "",
+        "ext": ".json.gz",
+        "recursive": False,
+        "text_keys": ("content", "text"),
+        "license": None,
+        "weight": 1,  # ~5%
+        "code_check": True,
+        "cap_docs_per_file": None,
+    },
+)
 
-    kwargs: dict[str, Any] = {"split": "train", "streaming": True}
-    if name is not None:
-        kwargs["name"] = name
-    if data_dir is not None:
-        kwargs["data_dir"] = data_dir
-    ds = load_dataset(repo_id, **kwargs)
-    ds = ds.shuffle(seed=seed, buffer_size=512)
-    for row in ds:
-        yield dict(row)
+
+def _apportion_budgets(total: int, weights: Sequence[int]) -> list[int]:
+    if total <= 0:
+        return [0 for _ in weights]
+    w_sum = max(1, sum(int(w) for w in weights))
+    budgets = [(int(total) * int(w)) // w_sum for w in weights]
+    rem = int(total) - sum(budgets)
+    for i in range(rem):
+        budgets[i % len(weights)] += 1
+    return budgets
+
+
+def _list_disjoint_repo_files(
+    spec: Mapping[str, Any],
+    *,
+    worker_id: int,
+    num_workers: int,
+) -> tuple[list[str], bool]:
+    """Return `(worker_files, stride_rows)` with zero inter-worker overlap."""
+    from huggingface_hub import HfApi
+
+    api = HfApi()
+    repo_id = str(spec["repo_id"])
+    prefix = str(spec["path_prefix"])
+    ext = str(spec["ext"])
+    recursive = bool(spec.get("recursive", False))
+    path_in_repo = prefix.rstrip("/") or None
+
+    entries: list[tuple[int, str]] = []
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            tree = api.list_repo_tree(
+                repo_id,
+                path_in_repo=path_in_repo,
+                repo_type="dataset",
+                recursive=recursive,
+            )
+            entries = []
+            for item in tree:
+                sz = getattr(item, "size", None)
+                p = getattr(item, "path", "")
+                if sz is None or not p:
+                    continue
+                if prefix and not p.startswith(prefix):
+                    continue
+                if not p.endswith(ext):
+                    continue
+                entries.append((int(sz), str(p)))
+            last_exc = None
+            break
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(2 * (attempt + 1))
+
+    if last_exc is not None or not entries:
+        return [], False
+
+    if spec["source_tag"] == "stack_smol_xl":
+        entries.sort(key=lambda it: (-it[0], it[1]))
+    else:
+        entries.sort(key=lambda it: it[1])
+
+    all_paths = [p for _, p in entries]
+    if len(all_paths) >= max(1, num_workers):
+        return all_paths[worker_id::num_workers], False
+    return all_paths, True
+
+
+def _iter_hf_single_file_rows(
+    repo_id: str,
+    repo_file: str,
+    *,
+    text_keys: Sequence[str],
+    worker_id: int,
+) -> Iterator[dict[str, Any]]:
+    """Download 1 HF file into an ephemeral temp dir, stream batches, and delete immediately."""
+    from huggingface_hub import hf_hub_download
+
+    with tempfile.TemporaryDirectory(prefix=f"v2_1b_w{worker_id}_") as tmp_dir:
+        local_path: Path | None = None
+        for attempt in range(3):
+            try:
+                dl = hf_hub_download(
+                    repo_id=repo_id,
+                    filename=repo_file,
+                    repo_type="dataset",
+                    local_dir=tmp_dir,
+                )
+                local_path = Path(dl)
+                break
+            except Exception:
+                time.sleep(2 * (attempt + 1))
+
+        if local_path is None or not local_path.exists():
+            return
+
+        if repo_file.endswith(".parquet"):
+            pf = pq.ParquetFile(local_path)
+            try:
+                schema_names = set(pf.schema_arrow.names)
+                col_name = next((k for k in text_keys if k in schema_names), None)
+                if col_name is not None:
+                    for batch in pf.iter_batches(batch_size=256, columns=[col_name]):
+                        vals = batch.column(0).to_pylist()
+                        del batch
+                        for val in vals:
+                            if isinstance(val, str):
+                                yield {col_name: val}
+                        del vals
+            finally:
+                del pf
+                _release_arrow_memory()
+            return
+
+        opener = gzip.open if repo_file.endswith(".gz") else open
+        with opener(local_path, "rt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
 
 
 def _extract_code_license(row: Mapping[str, Any]) -> str | None:
@@ -270,6 +469,75 @@ def _extract_code_license(row: Mapping[str, Any]) -> str | None:
     if any(tok in x.lower() for x in lic_list for tok in ("gpl", "agpl", "nc", "cc-by-sa")):
         return None
     return next((x for x in lic_list if classify_license_tier(x) == "commercial_clean"), None)
+
+
+def _iter_source_prose_docs(
+    spec: Mapping[str, Any],
+    *,
+    worker_id: int,
+    num_workers: int,
+) -> Iterator[tuple[str, str, str, str, str]]:
+    """Stream 1 disjoint file at a time for a single source spec."""
+    worker_files, stride_rows = _list_disjoint_repo_files(
+        spec,
+        worker_id=worker_id,
+        num_workers=num_workers,
+    )
+    if not worker_files:
+        return
+
+    source_tag = str(spec["source_tag"])
+    repo_id = str(spec["repo_id"])
+    text_keys: tuple[str, ...] = tuple(spec["text_keys"])
+    code_check = bool(spec.get("code_check", False))
+    default_lic = str(spec.get("license") or "")
+    cap_per_file = spec.get("cap_docs_per_file")
+
+    # Pass 1 respects `cap_docs_per_file` (e.g. diverse languages in stack_smol_xl);
+    # Pass 2 removes the cap only if Pass 1 exhausted before hitting source budget.
+    passes = (cap_per_file, None) if cap_per_file else (None,)
+    for pass_idx, file_cap in enumerate(passes):
+        for repo_file in worker_files:
+            yielded_here = 0
+            row_idx = 0
+            with contextlib.closing(
+                _iter_hf_single_file_rows(
+                    repo_id,
+                    repo_file,
+                    text_keys=text_keys,
+                    worker_id=worker_id,
+                )
+            ) as row_iter:
+                for row in row_iter:
+                    cur_row = row_idx
+                    row_idx += 1
+                    if pass_idx > 0 and cap_per_file and cur_row < int(cap_per_file):
+                        continue
+
+                    txt = ""
+                    for tk in text_keys:
+                        val = row.get(tk)
+                        if isinstance(val, str) and val.strip():
+                            txt = val.strip()
+                            break
+                    if len(txt) < 120:
+                        continue
+
+                    if code_check:
+                        lic = _extract_code_license(row)
+                        if not lic:
+                            continue
+                    else:
+                        lic = default_lic
+
+                    if stride_rows and (cur_row % num_workers) != worker_id:
+                        continue
+
+                    doc_id = f"{source_tag}_{_stable_hash(f'{repo_file}:{cur_row}:{txt[:128]}')}"
+                    yield doc_id, txt[:16000], source_tag, lic, repo_id
+                    yielded_here += 1
+                    if file_cap is not None and yielded_here >= int(file_cap):
+                        break
 
 
 def _open_weighted_prose_streams(
@@ -292,118 +560,15 @@ def _open_weighted_prose_streams(
                 idx += 1
         return
 
-    stream_specs: list[dict[str, Any]] = [
-        {
-            "source_tag": "fineweb_edu",
-            "repo_id": "HuggingFaceFW/fineweb-edu",
-            "name": "sample-10BT",
-            "data_dir": None,
-            "text_keys": ("text",),
-            "license": "ODC-BY",
-            "quota": 11,  # ~55%
-            "code_check": False,
-        },
-        {
-            "source_tag": "finemath",
-            "repo_id": "HuggingFaceTB/finemath",
-            "name": "finemath-4plus",
-            "data_dir": None,
-            "text_keys": ("text",),
-            "license": "ODC-BY",
-            "quota": 4,  # ~20%
-            "code_check": False,
-        },
-        {
-            "source_tag": "cosmopedia_v2",
-            "repo_id": "HuggingFaceTB/smollm-corpus",
-            "name": "cosmopedia-v2",
-            "data_dir": None,
-            "text_keys": ("text",),
-            "license": "Apache-2.0",
-            "quota": 3,  # ~15%
-            "code_check": False,
-        },
-        {
-            "source_tag": "stack_smol_xl",
-            "repo_id": "bigcode/the-stack-smol-xl",
-            "name": None,
-            "data_dir": "data/python",
-            "text_keys": ("content", "text"),
-            "license": None,
-            "quota": 1,  # ~5%
-            "code_check": True,
-        },
-        {
-            "source_tag": "codeparrot_clean",
-            "repo_id": "codeparrot/codeparrot-clean",
-            "name": None,
-            "data_dir": None,
-            "text_keys": ("content", "text"),
-            "license": None,
-            "quota": 1,  # ~5%
-            "code_check": True,
-        },
-    ]
-
-    # Open iterators lazily and remove exhausted/unavailable streams gracefully.
-    iterators: list[tuple[dict[str, Any], Iterator[dict[str, Any]]]] = []
-    for s_idx, spec in enumerate(stream_specs):
-        try:
-            it = _iter_hf_dataset_stream(
-                spec["repo_id"],
-                name=spec["name"],
-                data_dir=spec["data_dir"],
-                seed=seed + s_idx * 97,
+    for spec in MLM_SOURCE_SPECS:
+        with contextlib.closing(
+            _iter_source_prose_docs(
+                spec,
+                worker_id=worker_id,
+                num_workers=num_workers,
             )
-            iterators.append((spec, it))
-        except Exception:
-            continue
-
-    global_doc_idx = 0
-    while iterators:
-        alive: list[tuple[dict[str, Any], Iterator[dict[str, Any]]]] = []
-        for spec, it in iterators:
-            taken = 0
-            exhausted = False
-            while taken < int(spec["quota"]):
-                try:
-                    row = next(it)
-                except StopIteration:
-                    exhausted = True
-                    break
-                except Exception:
-                    exhausted = True
-                    break
-
-                txt = ""
-                for tk in spec["text_keys"]:
-                    val = row.get(tk)
-                    if isinstance(val, str) and val.strip():
-                        txt = val.strip()
-                        break
-                if len(txt) < 120:
-                    continue
-
-                if spec["code_check"]:
-                    lic = _extract_code_license(row)
-                    if not lic:
-                        continue
-                else:
-                    lic = str(spec["license"])
-
-                cur_idx = global_doc_idx
-                global_doc_idx += 1
-                taken += 1
-
-                if (cur_idx % num_workers) != worker_id:
-                    continue
-
-                doc_id = f"{spec['source_tag']}_{_stable_hash(txt[:256] + f'_{cur_idx}')}"
-                yield doc_id, txt[:16000], spec["source_tag"], lic, spec["repo_id"]
-
-            if not exhausted:
-                alive.append((spec, it))
-        iterators = alive
+        ) as src_stream:
+            yield from src_stream
 
 
 def _build_worker_shards(
@@ -425,9 +590,11 @@ def _build_worker_shards(
     seed: int,
     offline_synthetic: bool,
 ) -> dict[str, Any]:
-    """Stream, filter, Rust-batch tokenize, NumPy-mask, and flush Zstd MLM shards (< 3 GiB RSS)."""
+    """Stream 1 disjoint HF file at a time, batch tokenize, NumPy-mask, and flush (< 2 GiB RSS)."""
     if not (0 <= worker_id < num_workers):
         raise ValueError(f"worker_id={worker_id} must be in [0, {num_workers})")
+
+    _configure_arrow_system_pool()
 
     if not firewall_path.exists() or firewall_path.stat().st_size == 0:
         raise FileNotFoundError(f"Fail-closed: eval firewall missing or empty: {firewall_path}")
@@ -448,6 +615,7 @@ def _build_worker_shards(
     for old in out_dir.glob(f"mlm_train_w{worker_id}_*.parquet"):
         old.unlink()
 
+    flush_blocks = max(1, int(flush_blocks))
     target_train_blocks = max(1, (int(target_tokens) + seq_len - 1) // seq_len)
     emit_val = worker_id == 0 and val_blocks_target > 0
 
@@ -461,7 +629,8 @@ def _build_worker_shards(
     val_src_buf: list[str] = []
     val_lic_buf: list[str] = []
 
-    train_blocks_raw: list[list[int]] = []
+    train_blocks_np = np.empty((flush_blocks, seq_len), dtype=np.int32)
+    train_buf_count = 0
     train_block_docs: list[str] = []
     train_block_srcs: list[str] = []
     train_block_lics: list[str] = []
@@ -479,11 +648,11 @@ def _build_worker_shards(
     total_train_blocks = 0
 
     def _flush_train_shard() -> None:
-        nonlocal train_blocks_raw, train_block_docs, train_block_srcs, train_block_lics
-        if not train_blocks_raw:
+        nonlocal train_buf_count, train_block_docs, train_block_srcs, train_block_lics
+        if train_buf_count <= 0:
             return
-        n_b = len(train_blocks_raw)
-        raw_np = np.asarray(train_blocks_raw, dtype=np.int32)
+        n_b = train_buf_count
+        raw_np = train_blocks_np[:n_b]
         masked_np, labels_np = vectorized_mask_blocks_np(
             raw_np, rng=np_rng, mask_prob=mask_prob, mean_span_len=mean_span_len
         )
@@ -502,12 +671,13 @@ def _build_worker_shards(
             shard_path,
         )
         train_shards.append(meta)
-        train_blocks_raw = []
+        train_buf_count = 0
         train_block_docs = []
         train_block_srcs = []
         train_block_lics = []
-        del raw_np, masked_np, labels_np
+        del masked_np, labels_np, bids
         gc.collect()
+        _release_arrow_memory()
 
     def _tokenize_batch(batch_texts: list[str]) -> list[list[int]]:
         if hasattr(tokenizer, "__call__"):
@@ -518,16 +688,13 @@ def _build_worker_shards(
                 pass
         return [tokenizer.encode(t, add_special_tokens=False) for t in batch_texts]
 
-    batch_docs: list[tuple[str, str, str, str]] = []
-    stream = _open_weighted_prose_streams(
-        seed=seed,
-        worker_id=worker_id,
-        num_workers=num_workers,
-        offline_synthetic=offline_synthetic,
-    )
-
-    def _process_batch(items: list[tuple[str, str, str, str]]) -> None:
-        nonlocal total_train_blocks
+    def _process_batch(
+        items: list[tuple[str, str, str, str]],
+        *,
+        train_goal: int,
+        val_goal: int,
+    ) -> None:
+        nonlocal total_train_blocks, train_buf_count
         if not items:
             return
         texts = [it[1] for it in items]
@@ -538,13 +705,13 @@ def _build_worker_shards(
             chunk = [int(t) for t in tids] + [EOS_TOKEN_ID]
             is_val = _is_val_doc_id(did)
             if is_val:
-                if not emit_val or len(val_blocks_raw) >= val_blocks_target:
+                if not emit_val or len(val_blocks_raw) >= val_goal:
                     continue
                 val_tok_buf.extend(chunk)
                 val_doc_buf.extend([did] * len(chunk))
                 val_src_buf.extend([src] * len(chunk))
                 val_lic_buf.extend([lic] * len(chunk))
-                while len(val_tok_buf) >= seq_len and len(val_blocks_raw) < val_blocks_target:
+                while len(val_tok_buf) >= seq_len and len(val_blocks_raw) < val_goal:
                     val_blocks_raw.append(val_tok_buf[:seq_len])
                     val_block_docs.append(val_doc_buf[0])
                     val_block_srcs.append(Counter(val_src_buf[:seq_len]).most_common(1)[0][0])
@@ -552,17 +719,18 @@ def _build_worker_shards(
                     del val_tok_buf[:seq_len], val_doc_buf[:seq_len], val_src_buf[:seq_len], val_lic_buf[:seq_len]
                 continue
 
-            if total_train_blocks >= target_train_blocks:
+            if total_train_blocks >= train_goal:
                 continue
             train_tok_buf.extend(chunk)
             train_doc_buf.extend([did] * len(chunk))
             train_src_buf.extend([src] * len(chunk))
             train_lic_buf.extend([lic] * len(chunk))
 
-            while len(train_tok_buf) >= seq_len and total_train_blocks < target_train_blocks:
+            while len(train_tok_buf) >= seq_len and total_train_blocks < train_goal:
                 b_src = Counter(train_src_buf[:seq_len]).most_common(1)[0][0]
                 b_lic = Counter(train_lic_buf[:seq_len]).most_common(1)[0][0]
-                train_blocks_raw.append(train_tok_buf[:seq_len])
+                train_blocks_np[train_buf_count] = train_tok_buf[:seq_len]
+                train_buf_count += 1
                 train_block_docs.append(train_doc_buf[0])
                 train_block_srcs.append(b_src)
                 train_block_lics.append(b_lic)
@@ -570,44 +738,113 @@ def _build_worker_shards(
                 license_counts[b_lic] += 1
                 total_train_blocks += 1
                 del train_tok_buf[:seq_len], train_doc_buf[:seq_len], train_src_buf[:seq_len], train_lic_buf[:seq_len]
-                if len(train_blocks_raw) >= flush_blocks:
+                if train_buf_count >= flush_blocks:
                     _flush_train_shard()
 
-    for did, txt, src, lic, _repo in stream:
-        if total_train_blocks >= target_train_blocks and (
-            not emit_val or len(val_blocks_raw) >= val_blocks_target
-        ):
-            break
-        if "karpo" in lic.lower():
-            filter_stats["blocked_license_dropped"] += 1
-            continue
-        fp = text_fingerprint(txt)
-        if not fp or fp in fw_idx.text_hashes or did in fw_idx.case_ids:
-            filter_stats["eval_hash_dropped"] += 1
-            continue
-        hit_6, _ = six_fw.check_contaminated(txt, dedup_train=False)
-        if hit_6:
-            filter_stats["six_gram_dropped"] += 1
-            continue
-        h64 = _blake64(normalize_text_for_hash(txt))
-        if h64 in seen_hashes:
-            filter_stats["duplicates_dropped"] += 1
-            continue
-        seen_hashes.add(h64)
+    def _consume_stream(
+        stream_iter: Iterator[tuple[str, str, str, str, str]],
+        *,
+        train_goal: int,
+        val_goal: int,
+        max_val_tail_docs: int = 25_000,
+    ) -> None:
+        batch_docs: list[tuple[str, str, str, str]] = []
+        val_tail_seen = 0
+        with contextlib.closing(stream_iter):
+            for did, txt, src, lic, _repo in stream_iter:
+                train_done = total_train_blocks >= train_goal
+                val_done = (not emit_val) or (len(val_blocks_raw) >= val_goal)
+                if train_done and val_done:
+                    break
+                if train_done:
+                    val_tail_seen += 1
+                    if val_tail_seen > max_val_tail_docs:
+                        break
+                    if not _is_val_doc_id(did):
+                        continue
 
-        batch_docs.append((did, txt, src, lic))
-        if len(batch_docs) >= 256:
-            _process_batch(batch_docs)
+                if "karpo" in lic.lower():
+                    filter_stats["blocked_license_dropped"] += 1
+                    continue
+                fp = text_fingerprint(txt)
+                if not fp or fp in fw_idx.text_hashes or did in fw_idx.case_ids:
+                    filter_stats["eval_hash_dropped"] += 1
+                    continue
+                hit_6, _ = six_fw.check_contaminated(txt, dedup_train=False)
+                if hit_6:
+                    filter_stats["six_gram_dropped"] += 1
+                    continue
+                h64 = _blake64(normalize_text_for_hash(txt))
+                if h64 in seen_hashes:
+                    filter_stats["duplicates_dropped"] += 1
+                    continue
+                seen_hashes.add(h64)
+
+                batch_docs.append((did, txt, src, lic))
+                if len(batch_docs) >= 256:
+                    _process_batch(batch_docs, train_goal=train_goal, val_goal=val_goal)
+                    batch_docs.clear()
+
+        if batch_docs and (
+            total_train_blocks < train_goal or (emit_val and len(val_blocks_raw) < val_goal)
+        ):
+            _process_batch(batch_docs, train_goal=train_goal, val_goal=val_goal)
             batch_docs.clear()
 
-    if batch_docs and (
-        total_train_blocks < target_train_blocks
-        or (emit_val and len(val_blocks_raw) < val_blocks_target)
-    ):
-        _process_batch(batch_docs)
-        batch_docs.clear()
+    if offline_synthetic:
+        _consume_stream(
+            _open_weighted_prose_streams(
+                seed=seed,
+                worker_id=worker_id,
+                num_workers=num_workers,
+                offline_synthetic=True,
+            ),
+            train_goal=target_train_blocks,
+            val_goal=val_blocks_target,
+        )
+    else:
+        weights = [int(s["weight"]) for s in MLM_SOURCE_SPECS]
+        train_budgets = _apportion_budgets(target_train_blocks, weights)
+        val_budgets = _apportion_budgets(val_blocks_target, weights) if emit_val else [0] * len(MLM_SOURCE_SPECS)
+
+        cum_train_goal = 0
+        cum_val_goal = 0
+        for s_idx, spec in enumerate(MLM_SOURCE_SPECS):
+            cum_train_goal += train_budgets[s_idx]
+            cum_val_goal += val_budgets[s_idx]
+            if total_train_blocks >= cum_train_goal and (
+                not emit_val or len(val_blocks_raw) >= cum_val_goal
+            ):
+                continue
+            _consume_stream(
+                _iter_source_prose_docs(
+                    spec,
+                    worker_id=worker_id,
+                    num_workers=num_workers,
+                ),
+                train_goal=cum_train_goal,
+                val_goal=cum_val_goal,
+            )
+
+        # Fallback pass in case any single source exhausted early.
+        if total_train_blocks < target_train_blocks or (emit_val and len(val_blocks_raw) < val_blocks_target):
+            for fallback_idx in (0, 2, 1):
+                if total_train_blocks >= target_train_blocks and (
+                    not emit_val or len(val_blocks_raw) >= val_blocks_target
+                ):
+                    break
+                _consume_stream(
+                    _iter_source_prose_docs(
+                        MLM_SOURCE_SPECS[fallback_idx],
+                        worker_id=worker_id,
+                        num_workers=num_workers,
+                    ),
+                    train_goal=target_train_blocks,
+                    val_goal=val_blocks_target,
+                )
 
     _flush_train_shard()
+    del train_blocks_np
 
     val_meta: dict[str, Any] | None = None
     if emit_val:
@@ -635,6 +872,9 @@ def _build_worker_shards(
                 "val",
                 val_path,
             )
+            del raw_v, masked_v, labels_v
+    gc.collect()
+    _release_arrow_memory()
 
     stats = {
         "schema_version": SCHEMA_VERSION,
@@ -724,6 +964,7 @@ def _build_decision_shards(
     offline_synthetic: bool,
 ) -> dict[str, Any]:
     """Combine all commercial-clean System One datasets and flush Zstd decision shards."""
+    _configure_arrow_system_pool()
     if not firewall_path.exists() or firewall_path.stat().st_size == 0:
         raise FileNotFoundError(f"Fail-closed: eval firewall missing or empty: {firewall_path}")
     fw_idx = EvalFirewallIndex.load(firewall_path)
@@ -903,6 +1144,7 @@ def _build_decision_shards(
         s_path = out_dir / f"decision_train_{s_idx:04d}.parquet"
         table = pa.Table.from_pylist(train_buf, schema=DECISION_SHARD_SCHEMA)
         pq.write_table(table, s_path, compression="zstd")
+        del table
         train_shards.append(
             {
                 "path": str(s_path),
@@ -913,6 +1155,7 @@ def _build_decision_shards(
         )
         train_buf = []
         gc.collect()
+        _release_arrow_memory()
 
     def _drain_pending(cands: list[DecisionCandidate], is_val: bool) -> None:
         nonlocal total_train_rows, noul_true, noul_false
