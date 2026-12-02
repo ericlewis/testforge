@@ -31,7 +31,9 @@ use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::media_cache::MediaContextCache;
-use crate::model::omni_v3::{EarlyInlineMediaConfig, FusionMode, SpatialBoxHeadV3};
+use crate::model::omni_v3::{
+    EarlyInlineMediaConfig, FusionMode, MediaModality, MediaSpan, PlaceholderSpan, SpatialBoxHeadV3,
+};
 use crate::model::span_head::{
     decode_spans, DecodeOptions, LoraPair, OffsetUnit, SpanAdapterWeights, SpanAnswer,
     SpanHeadConfig, TaskLoRARegistry,
@@ -1573,6 +1575,19 @@ impl HerbEngine {
         medias: &[Arc<MediaContext>],
         parse_json_state: bool,
     ) -> Result<Vec<BoxPrediction>> {
+        self.predict_box_batch_with_media_keys(state, questions, medias, None, parse_json_state)
+    }
+
+    /// Variant of `predict_box_batch_with_media` accepting per-question asset keys (`[chosen_key, exemplar_keys...]`)
+    /// so `EarlyInline` models can splice `<key>` placeholders inline via `omni_v3::splice_inline_media_embeds`.
+    pub fn predict_box_batch_with_media_keys(
+        &self,
+        state: &Value,
+        questions: &[Value],
+        medias: &[Arc<MediaContext>],
+        media_keys: Option<&[Vec<String>]>,
+        parse_json_state: bool,
+    ) -> Result<Vec<BoxPrediction>> {
         if questions.is_empty() {
             return Ok(Vec::new());
         }
@@ -1582,6 +1597,15 @@ impl HerbEngine {
                 questions.len(),
                 medias.len()
             );
+        }
+        if let Some(mk) = media_keys {
+            if mk.len() != questions.len() {
+                bail!(
+                    "predict_box_batch_with_media_keys media_keys mismatch: {} vs {}",
+                    mk.len(),
+                    questions.len()
+                );
+            }
         }
         if self.box_head.is_none() && self.box_head_v3.is_none() {
             bail!("This model does not have a box localization head configured.");
@@ -1593,6 +1617,155 @@ impl HerbEngine {
         } else {
             self.tokenizer.encode_state(state, parse_json_state)?
         };
+
+        let box_adapter = match (self.vision_lora_loaded, self.box_lora_loaded) {
+            (true, true) => Some("vision_box"),
+            (false, true) => Some("box"),
+            (true, false) => Some("vision"),
+            (false, false) => None,
+        };
+
+        if self.fusion_mode == FusionMode::EarlyInline {
+            if let Some(ref box_head_v3) = self.box_head_v3 {
+                let n = questions.len();
+                let prefix_insert_pos = usize::from(self.tokenizer.bos_id.is_some());
+                let mut spliced_list: Vec<(omni_v3::SplicedSequence, String)> =
+                    Vec::with_capacity(n);
+
+                for (i, (question, media)) in questions.iter().zip(medias.iter()).enumerate() {
+                    let prefix = media
+                        .prefix
+                        .as_ref()
+                        .context("MediaContext missing vision prefix for box prediction")?;
+                    let vis_grids = media
+                        .vis_grids
+                        .as_ref()
+                        .context("MediaContext missing vis_grids for box prediction")?;
+                    let vis_proj_shapes = media
+                        .vis_proj_shapes
+                        .as_ref()
+                        .context("MediaContext missing vis_proj_shapes for box prediction")?;
+                    if vis_grids.is_empty() || vis_grids.len() != vis_proj_shapes.len() {
+                        bail!("MediaContext vis_grids / vis_proj_shapes mismatch for inline box");
+                    }
+
+                    let q_text = render_value(question);
+                    let mut q_ids = self.tokenizer.encode_text(&q_text)?;
+                    if q_ids.is_empty() {
+                        q_ids.push(sep_id.unwrap_or(1));
+                    }
+                    let mut txt_ids: Vec<u32> = Vec::new();
+                    if let Some(bos) = self.tokenizer.bos_id {
+                        txt_ids.push(bos);
+                    }
+                    if !st_ids.is_empty() {
+                        txt_ids.extend(st_ids.iter().copied().take(512));
+                        if let Some(sep) = sep_id {
+                            txt_ids.push(sep);
+                        }
+                    }
+                    txt_ids.extend(q_ids.iter().copied().take(128));
+                    if let Some(sep) = sep_id {
+                        txt_ids.push(sep);
+                    }
+
+                    let mut media_spans: Vec<MediaSpan> = Vec::with_capacity(vis_grids.len());
+                    let mut offset = 0usize;
+                    for (idx, (&(hg, wg, proj_len), &(_, hp, wp))) in
+                        vis_proj_shapes.iter().zip(vis_grids.iter()).enumerate()
+                    {
+                        let chunk_len = 2 + proj_len;
+                        let chunk = prefix.narrow(0, offset, chunk_len)?;
+                        offset += chunk_len;
+                        let key = media_keys
+                            .and_then(|mk| mk.get(i))
+                            .and_then(|ks| ks.get(idx))
+                            .cloned()
+                            .unwrap_or_else(|| format!("__img_{idx}__"));
+                        let (chk_hg, chk_wg) = if proj_len == hg * wg {
+                            (hg, wg)
+                        } else {
+                            (0, 0)
+                        };
+                        media_spans.push(MediaSpan::new(
+                            key,
+                            MediaModality::Image,
+                            chunk,
+                            true,
+                            hp,
+                            wp,
+                            chk_hg,
+                            chk_wg,
+                        )?);
+                    }
+
+                    let target_key = media_spans[0].key.clone();
+                    let keys_for_ph: Vec<String> =
+                        media_spans.iter().map(|m| m.key.clone()).collect();
+                    let phs = find_placeholder_token_spans(
+                        &self.tokenizer,
+                        &txt_ids,
+                        &keys_for_ph,
+                    )?;
+                    let text_embeds = self.backbone.embed_ids(&txt_ids)?;
+                    let spliced = omni_v3::splice_inline_media_embeds(
+                        &text_embeds,
+                        &phs,
+                        &media_spans,
+                        prefix_insert_pos,
+                    )?;
+                    spliced_list.push((spliced, target_key));
+                }
+
+                let embed_refs: Vec<&Tensor> =
+                    spliced_list.iter().map(|(s, _)| &s.inputs_embeds).collect();
+                let last_h_vec = self
+                    .backbone
+                    .forward_last_hidden_embeds_with_adapter(&embed_refs, box_adapter)?;
+
+                let mut preds: Vec<BoxPrediction> = Vec::with_capacity(n);
+                for i in 0..n {
+                    let (ref spliced, ref target_key) = spliced_list[i];
+                    let coord = spliced.coord_for(target_key, 0)?;
+                    let vis_grids = medias[i].vis_grids.as_ref().expect("checked above");
+                    let vis_proj_shapes =
+                        medias[i].vis_proj_shapes.as_ref().expect("checked above");
+                    let (ref vis_out, hp, wp) = vis_grids[0];
+                    let (hg, wg, proj_len) = vis_proj_shapes[0];
+                    let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
+                    let ctx_vis = last_h_vec[i]
+                        .narrow(0, coord.content_start + usize::from(has_glob), hg * wg)?;
+
+                    let ref_grids_owned: Vec<(&Tensor, usize, usize)> = vis_grids[1..]
+                        .iter()
+                        .map(|(t, h, w)| (t, *h, *w))
+                        .collect();
+                    let has_ref_vis = !ref_grids_owned.is_empty();
+                    let ref_opt = has_ref_vis.then_some(ref_grids_owned.as_slice());
+
+                    let p3 = box_head_v3.forward_single_with_ref_grids(
+                        &ctx_vis,
+                        hg,
+                        wg,
+                        vis_out,
+                        hp,
+                        wp,
+                        None,
+                        has_ref_vis,
+                        ref_opt,
+                    )?;
+                    preds.push(BoxPrediction {
+                        top: p3.top,
+                        left: p3.left,
+                        bottom: p3.bottom,
+                        right: p3.right,
+                        confidence: p3.confidence,
+                        input_tokens: spliced.seq_len()?,
+                    });
+                }
+                return Ok(preds);
+            }
+        }
 
         let n = questions.len();
         let mut txt_ids_list: Vec<Vec<u32>> = Vec::with_capacity(n);
@@ -1645,12 +1818,6 @@ impl HerbEngine {
 
         // Single packed varlen FA2 (CUDA) or batched (CPU) backbone pass for all N box questions
         let txt_refs: Vec<&[u32]> = txt_ids_list.iter().map(|v| v.as_slice()).collect();
-        let box_adapter = match (self.vision_lora_loaded, self.box_lora_loaded) {
-            (true, true) => Some("vision_box"),
-            (false, true) => Some("box"),
-            (true, false) => Some("vision"),
-            (false, false) => None,
-        };
         let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
             &txt_refs,
             Some(&pref_refs),
@@ -2180,4 +2347,48 @@ impl HerbEngine {
         );
         Ok((ans, seq_len))
     }
+}
+
+/// Find exact token spans for `<key>` placeholders inside `input_ids` (matching Python
+/// `find_placeholder_token_spans`: checks both `"<{key}>"` and `" <{key}>"` tokenizations,
+/// sorted and deduplicated non-overlapping).
+pub fn find_placeholder_token_spans(
+    tokenizer: &TokenizerAdapter,
+    input_ids: &[u32],
+    asset_keys: &[String],
+) -> Result<Vec<PlaceholderSpan>> {
+    let mut spans: Vec<PlaceholderSpan> = Vec::new();
+    let n = input_ids.len();
+    for key in asset_keys {
+        let tag = format!("<{key}>");
+        let pat_plain = tokenizer.encode_text(&tag)?;
+        let pat_spaced = tokenizer.encode_text(&format!(" {tag}"))?;
+        let mut found = false;
+        for pat in [&pat_plain, &pat_spaced] {
+            let plen = pat.len();
+            if plen == 0 || plen > n {
+                continue;
+            }
+            for idx in 0..=(n - plen) {
+                if &input_ids[idx..idx + plen] == pat.as_slice() {
+                    spans.push(PlaceholderSpan::new(key.clone(), idx, idx + plen)?);
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+    }
+    spans.sort_by_key(|s| (s.start, s.end));
+    let mut clean: Vec<PlaceholderSpan> = Vec::with_capacity(spans.len());
+    let mut last_end = 0usize;
+    for sp in spans {
+        if sp.start >= last_end {
+            last_end = sp.end;
+            clean.push(sp);
+        }
+    }
+    Ok(clean)
 }

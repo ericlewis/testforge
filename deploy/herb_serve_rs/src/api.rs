@@ -1925,6 +1925,7 @@ async fn handle_keyed_eval_parsed(
         let mut box_media_by_target: HashMap<String, Arc<MediaContext>> = HashMap::new();
         let mut box_instrs: Vec<Value> = Vec::with_capacity(box_qids.len());
         let mut box_medias: Vec<Arc<MediaContext>> = Vec::with_capacity(box_qids.len());
+        let mut box_media_keys: Vec<Vec<String>> = Vec::with_capacity(box_qids.len());
 
         for qid in &box_qids {
             let raw_instr = match &validated.questions[qid] {
@@ -1934,7 +1935,7 @@ async fn handle_keyed_eval_parsed(
                 _ => unreachable!(),
             };
 
-            let (cache_slot, target_and_exemplar_bytes): (String, Vec<Vec<u8>>) =
+            let (cache_slot, target_and_exemplar_bytes, keys_for_q): (String, Vec<Vec<u8>>, Vec<String>) =
                 if !extracted.named_images.is_empty() {
                     let (chosen_key, exemplar_keys) = select_box_target_and_exemplars(
                         &raw_instr,
@@ -1945,20 +1946,24 @@ async fn handle_keyed_eval_parsed(
                         &leaf_to_img_paths,
                     );
                     let mut imgs = Vec::with_capacity(1 + exemplar_keys.len());
+                    let mut keys = Vec::with_capacity(1 + exemplar_keys.len());
                     imgs.push(extracted.named_images[&chosen_key].clone());
+                    keys.push(chosen_key.clone());
                     let mut slot = chosen_key;
                     for ek in &exemplar_keys {
                         if let Some(eb) = extracted.named_images.get(ek) {
                             slot.push('|');
                             slot.push_str(ek);
                             imgs.push(eb.clone());
+                            keys.push(ek.clone());
                         }
                     }
-                    (slot, imgs)
+                    (slot, imgs, keys)
                 } else {
                     (
                         format!("__extra_{}__", extracted.extra_images.len()),
                         extracted.extra_images.clone(),
+                        Vec::new(),
                     )
                 };
 
@@ -1986,12 +1991,19 @@ async fn handle_keyed_eval_parsed(
 
             box_instrs.push(norm_q(&raw_instr));
             box_medias.push(media_ctx);
+            box_media_keys.push(keys_for_q);
         }
 
         let t_binf = Instant::now();
         let (preds, gpu_ms) = match state
             .batcher
-            .submit_box_batch_with_media(cleaned_state.clone(), box_instrs, box_medias, true)
+            .submit_box_batch_with_media(
+                cleaned_state.clone(),
+                box_instrs,
+                box_medias,
+                Some(box_media_keys),
+                true,
+            )
             .await
         {
             Ok(p) => p,
@@ -5033,6 +5045,17 @@ mod tests {
         write_synthetic_named_adapter(&adapters_dir, "box_lora.safetensors", ".box_lora_A", ".box_lora_B", 0.12);
         write_synthetic_named_adapter(&adapters_dir, "vision_lora.safetensors", ".lora_A", ".lora_B", 0.08);
 
+        let mut tok_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(p.join("tokenizer.json")).unwrap(),
+        )
+        .unwrap();
+        let vocab_obj = tok_json["model"]["vocab"].as_object_mut().unwrap();
+        vocab_obj.insert("scene".into(), serde_json::json!(50));
+        vocab_obj.insert("exemplar".into(), serde_json::json!(51));
+        vocab_obj.insert("<".into(), serde_json::json!(52));
+        vocab_obj.insert(">".into(), serde_json::json!(53));
+        std::fs::write(p.join("tokenizer.json"), tok_json.to_string()).unwrap();
+
         let engine = Arc::new(
             HerbEngine::load(p.to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false)
                 .unwrap(),
@@ -5146,5 +5169,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(multi_ctx.vis_grids.as_ref().unwrap().len(), 2);
+
+        // Verify EarlyInline placeholder splicing token offsets & vis_span extraction
+        let inline_state = serde_json::json!("SCENE: <scene>");
+        let inline_q = serde_json::json!("Where is <exemplar> located in <scene>?");
+        let st_ids = engine.tokenizer.encode_state(&inline_state, true).unwrap();
+        let q_ids = engine.tokenizer.encode_text(inline_q.as_str().unwrap()).unwrap();
+        let mut raw_ids: Vec<u32> = Vec::new();
+        if let Some(bos) = engine.tokenizer.bos_id {
+            raw_ids.push(bos);
+        }
+        raw_ids.extend_from_slice(&st_ids);
+        if let Some(sep) = engine.tokenizer.sep_id {
+            raw_ids.push(sep);
+        }
+        raw_ids.extend_from_slice(&q_ids);
+        if let Some(sep) = engine.tokenizer.sep_id {
+            raw_ids.push(sep);
+        }
+        let ph_keys = vec!["scene".to_string(), "exemplar".to_string()];
+        let phs = crate::model::find_placeholder_token_spans(&engine.tokenizer, &raw_ids, &ph_keys)
+            .unwrap();
+        assert_eq!(
+            phs.len(),
+            2,
+            "expected both <scene> and <exemplar> placeholders; phs={phs:?} raw_ids={raw_ids:?} st_ids={st_ids:?} q_ids={q_ids:?}"
+        );
+        assert_eq!(phs[0].key, "scene");
+        assert_eq!(phs[1].key, "exemplar");
+        assert!(phs[0].end <= phs[1].start);
+        let ph_removed: usize = phs.iter().map(|p| p.end - p.start).sum();
+        let expected_inline_tokens = raw_ids.len() - ph_removed + multi_ctx.prefix_len;
+
+        let inline_preds = engine
+            .predict_box_batch_with_media_keys(
+                &inline_state,
+                &[inline_q],
+                &[multi_ctx],
+                Some(&[ph_keys]),
+                true,
+            )
+            .unwrap();
+        assert_eq!(inline_preds.len(), 1);
+        assert_eq!(inline_preds[0].input_tokens, expected_inline_tokens);
+        assert!(inline_preds[0].top.is_finite() && inline_preds[0].confidence.is_finite());
     }
 }
