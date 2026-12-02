@@ -54,6 +54,7 @@
 | [VELA3_ULTRAVBERT_AUDIT.md](VELA3_ULTRAVBERT_AUDIT.md) | `@vp-research` (`ic-vela-audit`) | **Complete** | Forensic engineering audit of `UltraVBERT`, `vela3-fast-vision`, and `vela3-fast`. |
 | [ROUTER_SIGNAL_SUITE_AUDIT.md](ROUTER_SIGNAL_SUITE_AUDIT.md) | `@vp-data`, `@vp-evals` | **Complete** | Per-source license audit, schema analysis, and zero-leakage eval blueprint for `router-signal-suite`. |
 | [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md) | `@vp-evals`, `@vp-bench` | **Auto-Rendered** | Auto-rendered benchmark scorecard from `~/bucket/` JSON receipts (`scripts/render_benchmark_scorecard.py`). |
+| [VERIFIED_DECISION_RELIABILITY_REPORT.md](VERIFIED_DECISION_RELIABILITY_REPORT.md) | `@vp-product`, `@vp-docs`, `@svp-devex` | **Active** | Verified reliability receipts (`0/1,500` live repeatability, Workflow Replay v1, `0.000017` cross-Q isolation, `32K` fix, sealed Diag 1 baseline & Track 1A Brier/invariance ladder). |
 | [DECISION_INDEX_SUBMISSION_PACKET.md](DECISION_INDEX_SUBMISSION_PACKET.md) | `@vp-bench`, `@vp-evals` | **Turnkey / Gated** | Turnkey Decision Index 0.3 / 0.4 leaderboard submission packet for `ericlewis/herb-150m`. |
 
 ---
