@@ -39,16 +39,19 @@ docker compose --profile flagship up -d
 # Optional: add Herb-Omni v3 multimodal tier (vision, audio, cross-ref 2D box) on :8002
 docker compose --profile multimodal up -d
 
-# Optional: CPU-only local dev / CI smoke on :8003 (no GPU required)
-docker compose --profile cpu up -d
+# Optional: CPU-only local dev / CI smoke on :8003 (pure CPU Dockerfile.cpu build, no NVIDIA GPU required)
+docker compose --profile cpu up -d --build
 ```
 
-### 3. Verify Health & Run the Zero-Dependency Smoke Test
+### 3. Verify Health, Run Smoke Test, & Wire OpenAI System One Guardrails
 
 ```bash
 curl -sS http://localhost:8000/health
 python3 examples/quickstart_systemone.py --base-url http://localhost:8000 --api-key "$HERB_API_KEY"
+python3 examples/openai_guardrail_quickstart.py --base-url http://localhost:8001 --api-key "$HERB_API_KEY"
 ```
+
+Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_systemone.py`](sdk/herb_systemone.py) and [`sdk/herb_systemone.ts`](sdk/herb_systemone.ts) with zero external package dependencies.
 
 ---
 
@@ -90,8 +93,12 @@ python3 examples/quickstart_systemone.py --base-url http://localhost:8000 --api-
 ## Included Files & Verification
 
 - [`docker-compose.yml`](docker-compose.yml) — Multi-profile VPC Compose stack (`herb-150m`, `flagship`, `multimodal`, `cpu`)
+- [`Dockerfile.cpu`](Dockerfile.cpu) — Pure-CPU Ubuntu 24.04 build (`--no-default-features`) with zero CUDA dependencies
 - [`.env.example`](.env.example) — Documented environment template
+- [`sdk/herb_systemone.py`](sdk/herb_systemone.py) & [`sdk/herb_systemone.ts`](sdk/herb_systemone.ts) — Zero-dependency `/v1/systemone` + `OpenAISystemOneGuard` SDKs
 - [`examples/quickstart_systemone.py`](examples/quickstart_systemone.py) — Zero-dependency Python smoke & onboarding client
+- [`examples/openai_guardrail_quickstart.py`](examples/openai_guardrail_quickstart.py) — OpenAI chat pre/post-flight System One guardrail wrapper demo
+- [`examples/merge_task_lora.py`](examples/merge_task_lora.py) — Offline zero-latency `TaskLoRA` merger + equivalence verifier (`0.00 ms` tax)
 - [`examples/custom_lora_workflow.md`](examples/custom_lora_workflow.md) — Merged `0 ms` & multi-adapter custom LoRA workflow
 - Canonical OpenAPI 3.1 contract: [`docs/openapi_systemone.yaml`](../../docs/openapi_systemone.yaml)
 - Automated contract test: `pytest tests/test_enterprise_kit.py -v`

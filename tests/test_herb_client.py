@@ -129,6 +129,14 @@ class _MockHerbServer:
                 self.send_header("X-Herb-Upstream", "herb-150m")
                 self.send_header("X-Herb-Upstream-Ms", "12.4")
                 self.send_header("X-Herb-Cache", "MISS")
+                if self.headers.get("TypeSafe-Danger-Zone-Long-Context") == "true":
+                    self.send_header("X-Herb-Truncated", "false")
+                    self.send_header("X-Herb-Max-Seq-Len", "32768")
+                    self.send_header("X-Herb-Dropped-State-Tokens", "0")
+                else:
+                    self.send_header("X-Herb-Truncated", "true")
+                    self.send_header("X-Herb-Max-Seq-Len", "14336")
+                    self.send_header("X-Herb-Dropped-State-Tokens", "128")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -210,11 +218,23 @@ class HerbClientTests(unittest.TestCase):
             self.assertEqual(result.upstream, "herb-150m")
             self.assertEqual(result.upstream_ms, 12.4)
             self.assertEqual(result.cache, "MISS")
+            self.assertFalse(result.truncated)
+            self.assertEqual(result.max_seq_len, 32768)
+            self.assertEqual(result.dropped_state_tokens, 0)
 
             sent_headers = srv.last_request["headers"]
             self.assertEqual(sent_headers["authorization"], "Bearer test-token")
             self.assertEqual(sent_headers["cache-control"], "no-store")
             self.assertEqual(sent_headers["typesafe-danger-zone-long-context"], "true")
+
+            trunc_res = client.evaluate(
+                model="herb-380m",
+                state="long context check",
+                questions={"hazard": {"type": "noul", "instructions": "Hazardous?"}},
+            )
+            self.assertTrue(trunc_res.truncated)
+            self.assertEqual(trunc_res.max_seq_len, 14336)
+            self.assertEqual(trunc_res.dropped_state_tokens, 128)
 
     def test_rejects_list_assets_and_surfaces_http_errors(self) -> None:
         with _MockHerbServer() as srv:

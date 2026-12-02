@@ -225,6 +225,9 @@ export interface SystemOneResult<
   upstream: string | null;
   upstreamMs: number | null;
   cache: string | null;
+  truncated: boolean | null;
+  maxSeqLen: number | null;
+  droppedStateTokens: number | null;
   status: number;
 }
 
@@ -448,6 +451,18 @@ export class HerbClient {
       upstreamMsRaw !== null && upstreamMsRaw.trim() !== "" && !Number.isNaN(Number(upstreamMsRaw))
         ? Number(upstreamMsRaw)
         : null;
+    const truncatedRaw = res.headers.get("x-herb-truncated");
+    const truncated = truncatedRaw === "true" ? true : truncatedRaw === "false" ? false : null;
+    const maxSeqLenRaw = res.headers.get("x-herb-max-seq-len");
+    const maxSeqLen =
+      maxSeqLenRaw !== null && maxSeqLenRaw.trim() !== "" && Number.isInteger(Number(maxSeqLenRaw))
+        ? Number(maxSeqLenRaw)
+        : null;
+    const droppedRaw = res.headers.get("x-herb-dropped-state-tokens");
+    const droppedStateTokens =
+      droppedRaw !== null && droppedRaw.trim() !== "" && Number.isInteger(Number(droppedRaw))
+        ? Number(droppedRaw)
+        : null;
 
     return {
       model: body.model,
@@ -457,6 +472,9 @@ export class HerbClient {
       upstream: res.headers.get("x-herb-upstream"),
       upstreamMs,
       cache: res.headers.get("x-herb-cache"),
+      truncated,
+      maxSeqLen,
+      droppedStateTokens,
       status: res.status,
     };
   }

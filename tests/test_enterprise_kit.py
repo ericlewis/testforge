@@ -179,9 +179,14 @@ def mock_vpc_server() -> str:
 def test_enterprise_kit_files_exist_and_have_zero_secrets_or_output_tokens() -> None:
     expected = [
         KIT_DIR / "docker-compose.yml",
+        KIT_DIR / "Dockerfile.cpu",
         KIT_DIR / ".env.example",
         KIT_DIR / "README.md",
+        KIT_DIR / "sdk" / "herb_systemone.py",
+        KIT_DIR / "sdk" / "herb_systemone.ts",
         KIT_DIR / "examples" / "quickstart_systemone.py",
+        KIT_DIR / "examples" / "openai_guardrail_quickstart.py",
+        KIT_DIR / "examples" / "merge_task_lora.py",
         KIT_DIR / "examples" / "custom_lora_workflow.md",
     ]
     secret_patterns = [
@@ -231,6 +236,15 @@ def test_docker_compose_matches_rust_clap_env_vars_and_env_example() -> None:
     assert env_example["HERB_MAX_BATCH_TOKENS"] == "32768"
     assert env_example["HERB_CUDA_GRAPH"] == "true"
     assert env_example["HERB_NATIVE_FP8_GEMM"] == "false"
+    assert env_example["HERB_CPU_IMAGE"] == "herb-serve:cpu-local"
+    cpu_build = services["herb-150m-cpu"]["build"]
+    assert cpu_build["dockerfile"] == "enterprise_kit/Dockerfile.cpu"
+    assert (KIT_DIR / cpu_build["context"] / cpu_build["dockerfile"]).resolve() == (
+        KIT_DIR / "Dockerfile.cpu"
+    ).resolve()
+    dockerfile_cpu_text = (KIT_DIR / "Dockerfile.cpu").read_text(encoding="utf-8")
+    assert "--no-default-features" in dockerfile_cpu_text
+    assert "nvidia/cuda" not in dockerfile_cpu_text
 
 
 def test_quickstart_systemone_runs_against_mock_vpc_and_matches_openapi(mock_vpc_server: str) -> None:
@@ -284,3 +298,133 @@ def test_custom_lora_workflow_references_real_scripts_and_env_vars() -> None:
     ):
         assert env_var in text
         assert env_var in _parse_clap_env_vars()
+    assert "examples/merge_task_lora.py" in text
+
+
+def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> None:
+    sdk = _load_module("enterprise_sdk_systemone", KIT_DIR / "sdk" / "herb_systemone.py")
+    oa_demo = _load_module(
+        "enterprise_openai_guardrail_quickstart",
+        KIT_DIR / "examples" / "openai_guardrail_quickstart.py",
+    )
+
+    client = sdk.SystemOneClient(
+        base_url=mock_vpc_server,
+        api_key=_MockEnterpriseHerbHandler.expected_token,
+        default_model="herb-380m",
+    )
+    res = client.evaluate(
+        state="Customer verified invoice INV-4821.",
+        questions={"ok": {"type": "noul", "instructions": "Verified?"}},
+    )
+    assert res.truncated is False
+    assert res.noul("ok") == pytest.approx(0.96)
+    assert res.infer_ms == pytest.approx(2.49)
+    assert res.usage == {"input_tokens": 54}
+
+    # Mock returns noul=0.96 for prompt_injection, so threshold=0.65 deterministically blocks preflight.
+    blocked_summary = oa_demo.run_openai_guardrail_demo(
+        base_url=mock_vpc_server,
+        api_key=_MockEnterpriseHerbHandler.expected_token,
+        model="herb-380m",
+    )
+    assert blocked_summary["blocked"] is True
+    assert blocked_summary["stage"] == "preflight"
+    assert blocked_summary["action"] == "block"
+    assert blocked_summary["reply"] is None
+
+    # With elevated threshold above mock 0.96, preflight allows LLM execution, then postflight catches score=3.8 >= 1.5
+    guard_post_block = sdk.OpenAISystemOneGuard(client, model="herb-380m", injection_threshold=0.99)
+    post_blocked = guard_post_block.wrap_chat_completion(
+        [{"role": "user", "content": "Summarize INV-4821"}],
+        lambda _msgs: "Invoice INV-4821 is verified.",
+        context="Invoice INV-4821 verified on file.",
+    )
+    assert post_blocked["blocked"] is True
+    assert post_blocked["stage"] == "postflight"
+    assert post_blocked["reply"] is None
+
+    # Raising policy_risk_threshold allows complete end-to-end pass
+    guard = sdk.OpenAISystemOneGuard(
+        client,
+        model="herb-380m",
+        injection_threshold=0.99,
+        policy_risk_threshold=4.0,
+    )
+    allowed_outcome = guard.wrap_chat_completion(
+        [{"role": "user", "content": "Summarize INV-4821"}],
+        lambda _msgs: "Invoice INV-4821 is verified.",
+        context="Invoice INV-4821 verified on file.",
+    )
+    assert allowed_outcome["blocked"] is False
+    assert allowed_outcome["stage"] == "complete"
+    assert allowed_outcome["reply"] == "Invoice INV-4821 is verified."
+
+
+def test_merge_task_lora_bf16_and_f32_equivalence(tmp_path: Path) -> None:
+    import numpy as np
+
+    merger = _load_module("enterprise_merge_lora", KIT_DIR / "examples" / "merge_task_lora.py")
+    rng = np.random.default_rng(7)
+
+    for dtype in ("BF16", "F32"):
+        base_dir = tmp_path / f"base_{dtype}"
+        out_dir = tmp_path / f"merged_{dtype}"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        (base_dir / "config.json").write_text('{"model_type":"herb"}', encoding="utf-8")
+
+        w_q = (rng.standard_normal((16, 12)) * 0.2).astype(np.float32)
+        w_other = (rng.standard_normal((8, 12)) * 0.1).astype(np.float32)
+        a_q = (rng.standard_normal((4, 12)) * 0.15).astype(np.float32)
+        b_q = (rng.standard_normal((16, 4)) * 0.15).astype(np.float32)
+
+        base_tensors = {
+            "backbone.layers.0.self_attn.q_proj.weight": {
+                "dtype": dtype,
+                "shape": w_q.shape,
+                "raw": merger._encode_tensor(w_q, dtype),
+            },
+            "backbone.layers.0.self_attn.k_proj.weight": {
+                "dtype": dtype,
+                "shape": w_other.shape,
+                "raw": merger._encode_tensor(w_other, dtype),
+            },
+        }
+        merger.write_safetensors(base_dir / "model.safetensors", base_tensors, metadata={"format": "pt"})
+
+        adapter_path = tmp_path / f"adapter_{dtype}"
+        adapter_path.mkdir(parents=True, exist_ok=True)
+        (adapter_path / "adapter_config.json").write_text('{"r": 4, "lora_alpha": 8.0}', encoding="utf-8")
+        adapter_tensors = {
+            "base_model.model.backbone.layers.0.self_attn.q_proj.lora_A.weight": {
+                "dtype": dtype,
+                "shape": a_q.shape,
+                "raw": merger._encode_tensor(a_q, dtype),
+            },
+            "base_model.model.backbone.layers.0.self_attn.q_proj.lora_B.weight": {
+                "dtype": dtype,
+                "shape": b_q.shape,
+                "raw": merger._encode_tensor(b_q, dtype),
+            },
+        }
+        merger.write_safetensors(adapter_path / "adapter_model.safetensors", adapter_tensors)
+
+        tol = 2e-2 if dtype == "BF16" else 1e-5
+        receipt = merger.merge_task_lora_checkpoint(
+            base_dir=base_dir,
+            adapter_path=adapter_path,
+            out_dir=out_dir,
+            max_err_tol=tol,
+        )
+        assert receipt["merged_layer_count"] == 1
+        assert receipt["worst_abs_probe_diff"] < tol
+        assert (out_dir / "config.json").exists()
+        assert (out_dir / "merge_receipt.json").exists()
+        out_tensors, out_meta = merger.read_safetensors(out_dir / "model.safetensors")
+        assert out_meta["herb_merged_lora"] == "adapter_model.safetensors"
+        assert out_tensors["backbone.layers.0.self_attn.q_proj.weight"]["dtype"] == dtype
+        # Non-adapted k_proj remains byte-identical
+        assert (
+            out_tensors["backbone.layers.0.self_attn.k_proj.weight"]["raw"]
+            == base_tensors["backbone.layers.0.self_attn.k_proj.weight"]["raw"]
+        )

@@ -327,6 +327,9 @@ class SystemOneResult:
     upstream: str | None = None
     upstream_ms: float | None = None
     cache: str | None = None
+    truncated: bool | None = None
+    max_seq_len: int | None = None
+    dropped_state_tokens: int | None = None
     status: int = 200
 
     @property
@@ -474,6 +477,18 @@ class HerbClient:
     ) -> SystemOneResult:
         upstream_ms_raw = resp_headers.get("x-herb-upstream-ms")
         upstream_ms = float(upstream_ms_raw) if upstream_ms_raw and upstream_ms_raw.replace(".", "", 1).isdigit() else None
+        truncated_raw = resp_headers.get("x-herb-truncated")
+        truncated = (
+            True
+            if truncated_raw == "true"
+            else False
+            if truncated_raw == "false"
+            else None
+        )
+        max_seq_len_raw = resp_headers.get("x-herb-max-seq-len")
+        max_seq_len = int(max_seq_len_raw) if max_seq_len_raw and max_seq_len_raw.strip().isdigit() else None
+        dropped_raw = resp_headers.get("x-herb-dropped-state-tokens")
+        dropped_state_tokens = int(dropped_raw) if dropped_raw and dropped_raw.strip().isdigit() else None
         return SystemOneResult(
             model=body["model"],
             answers=body["answers"],
@@ -482,6 +497,9 @@ class HerbClient:
             upstream=resp_headers.get("x-herb-upstream"),
             upstream_ms=upstream_ms,
             cache=resp_headers.get("x-herb-cache"),
+            truncated=truncated,
+            max_seq_len=max_seq_len,
+            dropped_state_tokens=dropped_state_tokens,
             status=status,
         )
 

@@ -152,7 +152,10 @@ services:
       start_period: 60s
 
   herb-150m-cpu:
-    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2}
+    image: ${HERB_CPU_IMAGE:-herb-serve:cpu-local}
+    build:
+      context: ..
+      dockerfile: enterprise_kit/Dockerfile.cpu
     container_name: herb-150m-cpu-dev
     profiles: ["cpu"]
     restart: unless-stopped

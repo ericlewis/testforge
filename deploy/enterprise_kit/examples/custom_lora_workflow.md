@@ -20,6 +20,19 @@ Train a LoRA adapter on your internal decision/invariance dataset and merge it d
 
 Mount `/srv/models/herb-150m-custom/hf_export` read-only at `/repository` in `docker-compose.yml` (`HF_MODEL_DIR=/repository`, `HF_HUB_OFFLINE=1`) and restart the container. Requests run at identical single-pass base latency (`2.32–2.51 ms` on L4) with zero adapter routing overhead.
 
+### Offline Merge Existing `*.safetensors` Adapters (`examples/merge_task_lora.py`)
+
+Already trained a BF16/F16/F32 TaskLoRA or PEFT adapter (`lora_A`, `lora_B`)? Fold `W_merged = W_base + (alpha / rank) * B @ A` offline using pure NumPy + `safetensors` framing (no PyTorch or GPU required) and verify numerical equivalence:
+
+```bash
+python3 examples/merge_task_lora.py \
+  --base-dir ./models/herb-150m \
+  --adapter ./adapters/custom_domain_lora.safetensors \
+  --out-dir ./models/herb-150m-custom
+```
+
+This writes `model.safetensors`, copies config/tokenizer metadata into `./models/herb-150m-custom`, and emits `merge_receipt.json` with per-layer `max_abs_probe_diff`.
+
 ---
 
 ## Path B: Isolated Multi-Adapter Hot-Switching (`0.000000` Off-Adapter Diff)

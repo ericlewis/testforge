@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1.7
+# Pure CPU Ubuntu 24.04 runtime image for Herb typed decision models (zero CUDA driver dependencies).
+# Build context should be `deploy/` (`docker compose --profile cpu build herb-150m-cpu`).
+
+FROM ubuntu:24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CARGO_HOME=/root/.cargo \
+    RUSTUP_HOME=/root/.rustup \
+    PATH="/root/.cargo/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable
+
+WORKDIR /build
+COPY herb_serve_rs/Cargo.toml herb_serve_rs/Cargo.lock ./
+COPY herb_serve_rs/src ./src
+
+RUN --mount=type=cache,id=herb-cargo-reg-cpu,target=/root/.cargo/registry \
+    --mount=type=cache,id=herb-target-cpu,target=/build/target \
+    set -eu; \
+    cargo build --release --no-default-features; \
+    cp /build/target/release/herb-serve /build/herb-serve; \
+    strip --strip-debug /build/herb-serve; \
+    test "$(stat -c%s /build/herb-serve)" -gt 5000000; \
+    grep -aq "Zero-Python Rust inference server" /build/herb-serve
+
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.source="https://github.com/ericlewis/testforge"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    HF_MODEL_DIR=/repository \
+    HOST=0.0.0.0 \
+    PORT=8000 \
+    HERB_DEVICE=cpu \
+    HERB_DTYPE=fp32 \
+    HERB_CUDA_GRAPH=false \
+    HERB_NATIVE_FP8_GEMM=false \
+    HERB_WARMUP=true \
+    HERB_BATCH_WAIT_US=500
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /build/herb-serve /usr/local/bin/herb-serve
+
+RUN ldd /usr/local/bin/herb-serve \
+    && ! (ldd /usr/local/bin/herb-serve | grep -E "libcuda|not found") \
+    && test "$(stat -c%s /usr/local/bin/herb-serve)" -gt 5000000 \
+    && grep -aq "Zero-Python Rust inference server" /usr/local/bin/herb-serve
+
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/herb-serve"]

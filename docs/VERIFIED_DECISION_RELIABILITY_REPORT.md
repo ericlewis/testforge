@@ -2,7 +2,8 @@
 
 > **Status:** **Baseline Certified (`2026-12-02`)** · Track 1A `arm0`/`arm1` Brier & invariance ladder actively training on `$0/hr` DGX Sparks (post-training slots explicitly marked `PENDING_TRACK_1A_CERT` — zero projected or unverified numbers).  
 > **Owners:** `@vp-product`, `@vp-docs`, `@svp-devex` · **Primary Receipts:** `@eng-eval` (`#1324`), `@vp-evals` (`#1338`), `@vp-data` (`#1337`, `#1345`), `@vp-bench` (`#1323`), `@eng-rust` (`#1328`).  
-> **Wire Contract:** `POST https://herb.ericlewis.ai/v1/systemone` ([openapi_systemone.yaml](openapi_systemone.yaml)) — `usage: {"input_tokens": N}` only (zero generated output tokens).
+> **Wire Contract:** `POST https://herb.ericlewis.ai/v1/systemone` ([openapi_systemone.yaml](openapi_systemone.yaml)) — `usage: {"input_tokens": N}` only (zero generated output tokens).  
+> **Interactive Showcase:** [Decision Reliability & Risk-Coverage Explorer (`herb.ericlewis.ai/reliability`)](https://herb.ericlewis.ai/reliability) · **Enterprise Self-Host Kit:** [`deploy/enterprise_kit/`](../deploy/enterprise_kit/README.md)
 
 ---
 
@@ -114,9 +115,9 @@ All Track 1A arms train exclusively on the independently certified, firewall-cle
 | Enterprise Requirement | Verified Herb Guarantee | Turnkey Deployment Path |
 | :--- | :--- | :--- |
 | **Audit-Grade Determinism** | `0 / 1,500` live flips (`max_abs_prob_diff = 0.0`) at `orders=1` — safe for regulated invoice approval, claims triage, and security policy gates where identical inputs must never diverge. | Hosted [`https://herb.ericlewis.ai/v1/systemone`](https://herb.ericlewis.ai/docs) or self-hosted VPC container (`deploy/enterprise_kit/`). |
-| **Predictable Unit Economics** | `$1.78 / 1M` typed decisions (`Herb-380M o1`, `28.2 ms` p50, `106.0 dec/s`), strict `usage: {"input_tokens": N}` schema with zero generated output tokens and zero JSON parse failures. | Single-binary Rust + Candle `herb-serve` (`HERB_CUDA_GRAPH=true`) on AWS L4 or on-prem GPU. |
-| **Fail-Loud Long Context & Packing** | `0 / 4` cross-question flips (`max_tv = 0.000017` on `herb-380m`), `1.88×–1.92×` GPU packing speedup at `14K+`, and explicit `X-Herb-Truncated` / `X-Herb-Max-Seq-Len` / `X-Herb-Dropped-State-Tokens` headers (`32,768` default). | Automatic on `herb-serve-rs` (`8e9eb49..986ce14`) and `cf_proxy` CORS (`0341c4f`). |
-| **Zero-Latency Domain Customization** | Custom domain calibration & invariance LoRAs merge cleanly into base weights (`--merge-lora-on-export`, `0 ms` serving tax), or hot-switch per request (`adapter: "router" \| "guardrail_tool"`, `0.000000` off-adapter diff). | `scripts/train_herb_invariance_o4_distill.py --merge-lora-on-export` + `deploy/enterprise_kit/examples/custom_lora_workflow.md`. |
+| **Predictable Unit Economics** | `$1.78 / 1M` typed decisions (`Herb-380M o1`, `28.2 ms` p50, `106.0 dec/s`), strict `usage: {"input_tokens": N}` schema with zero generated output tokens and zero JSON parse failures. | Single-binary Rust + Candle `herb-serve` (`HERB_CUDA_GRAPH=true` GPU or `--profile cpu` via [`Dockerfile.cpu`](../deploy/enterprise_kit/Dockerfile.cpu)) + [`sdk/herb_systemone.{py,ts}`](../deploy/enterprise_kit/sdk/herb_systemone.py). |
+| **Fail-Loud Long Context & Packing** | `0 / 4` cross-question flips (`max_tv = 0.000017` on `herb-380m`), `1.88×–1.92×` GPU packing speedup at `14K+`, and explicit `X-Herb-Truncated` / `X-Herb-Max-Seq-Len` / `X-Herb-Dropped-State-Tokens` headers (`32,768` default). | Automatic on `herb-serve-rs` (`8e9eb49..986ce14`), `cf_proxy` CORS (`0341c4f`), OpenAPI 3.1, and [`herb_client.{py,ts}`](../examples/clients/herb_client.py). |
+| **Zero-Latency Domain Customization** | Custom domain calibration & invariance LoRAs merge cleanly into base weights (`--merge-lora-on-export` or offline [`merge_task_lora.py`](../deploy/enterprise_kit/examples/merge_task_lora.py), `0 ms` serving tax), or hot-switch per request (`adapter: "router" \| "guardrail_tool"`, `0.000000` off-adapter diff). | `scripts/train_herb_invariance_o4_distill.py --merge-lora-on-export` + `deploy/enterprise_kit/examples/custom_lora_workflow.md`. |
 
 ---
 

@@ -355,6 +355,39 @@ class OpenApiSystemOneTests(unittest.TestCase):
         self.assertIn("herbOmniV3CrossRefBox", sys1_op["requestBody"]["content"]["application/json"]["examples"])
         self.assertIn("herbOmniV3CrossRefBoxResponse", sys1_op["responses"]["200"]["content"]["application/json"]["examples"])
 
+    def test_herb_380m_and_truncation_headers_coverage(self) -> None:
+        aliases_380m = {"herb-380m", "herb-380m-latest", "ericlewis/herb-380m"}
+        req_model_examples = set(
+            self.spec["components"]["schemas"]["SystemOneRequest"]["properties"]["model"]["examples"]
+        )
+        self.assertTrue(aliases_380m.issubset(req_model_examples))
+
+        health_model_examples = set(
+            self.spec["components"]["schemas"]["HealthResponse"]["properties"]["model"]["examples"]
+        )
+        self.assertIn("herb-380m", health_model_examples)
+
+        health_op = self.spec["paths"]["/health"]["get"]
+        self.assertTrue(aliases_380m.issubset(set(health_op["parameters"][0]["schema"]["examples"])))
+        self.assertIn("herb380m", health_op["responses"]["200"]["content"]["application/json"]["examples"])
+
+        models_ex = self.spec["paths"]["/v1/models"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["default"]["value"]["models"]
+        self.assertTrue(aliases_380m.issubset({m["name"] for m in models_ex}))
+
+        expected_headers = {
+            "X-Herb-Truncated": "#/components/headers/XHerbTruncated",
+            "X-Herb-Max-Seq-Len": "#/components/headers/XHerbMaxSeqLen",
+            "X-Herb-Dropped-State-Tokens": "#/components/headers/XHerbDroppedStateTokens",
+        }
+        headers_comp = self.spec["components"]["headers"]
+        self.assertIn("XHerbTruncated", headers_comp)
+        self.assertIn("XHerbMaxSeqLen", headers_comp)
+        self.assertIn("XHerbDroppedStateTokens", headers_comp)
+        for path_key in ("/v1/systemone", "/v1/predict"):
+            resp_headers = self.spec["paths"][path_key]["post"]["responses"]["200"]["headers"]
+            for h_name, ref in expected_headers.items():
+                self.assertEqual(resp_headers[h_name]["$ref"], ref)
+
 
 if __name__ == "__main__":
     unittest.main()
