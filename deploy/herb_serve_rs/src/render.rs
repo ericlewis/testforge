@@ -448,6 +448,31 @@ impl PreparedQuestionMeta {
             | Self::Score { input_tokens, .. } => *input_tokens,
         }
     }
+
+    pub fn is_truncated(&self) -> bool {
+        match self {
+            Self::Noul { truncated, .. }
+            | Self::Choice { truncated, .. }
+            | Self::Score { truncated, .. } => *truncated,
+        }
+    }
+
+    pub fn dropped_state_tokens(&self) -> usize {
+        match self {
+            Self::Noul {
+                dropped_state_tokens,
+                ..
+            }
+            | Self::Choice {
+                dropped_state_tokens,
+                ..
+            }
+            | Self::Score {
+                dropped_state_tokens,
+                ..
+            } => *dropped_state_tokens,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
