@@ -729,3 +729,46 @@ test("HERB_OMNI_V3_ENDPOINT_URL: optional herb-omni-v3 routing, /v1/models gatin
     globalThis.fetch = origFetch;
   }
 });
+
+test("X-Herb-Truncated and X-Herb-Max-Seq-Len are exposed via CORS and preserved across cache MISS and HIT", async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ model: "herb-150m", answers: { q: { type: "noul", noul: 0.9 } } }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Herb-Truncated": "true",
+        "X-Herb-Max-Seq-Len": "32768",
+        "X-Herb-Dropped-State-Tokens": "1200",
+        "Server-Timing": "infer;dur=2.40, total;dur=2.80",
+      },
+    });
+
+  try {
+    const reqInit = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "herb-150m", state: "long context doc", questions: { q: { type: "noul" } } }),
+    };
+
+    const rMiss = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/systemone", reqInit), ENV, CTX);
+    assert.equal(rMiss.status, 200);
+    assert.equal(rMiss.headers.get("X-Herb-Cache"), "MISS");
+    assert.equal(rMiss.headers.get("X-Herb-Truncated"), "true");
+    assert.equal(rMiss.headers.get("X-Herb-Max-Seq-Len"), "32768");
+    assert.equal(rMiss.headers.get("X-Herb-Dropped-State-Tokens"), "1200");
+    const exposed = rMiss.headers.get("Access-Control-Expose-Headers") || "";
+    assert.match(exposed, /\bX-Herb-Truncated\b/);
+    assert.match(exposed, /\bX-Herb-Max-Seq-Len\b/);
+    assert.match(exposed, /\bX-Herb-Dropped-State-Tokens\b/);
+
+    const rHit = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/systemone", reqInit), ENV, CTX);
+    assert.equal(rHit.status, 200);
+    assert.equal(rHit.headers.get("X-Herb-Cache"), "HIT");
+    assert.equal(rHit.headers.get("X-Herb-Truncated"), "true");
+    assert.equal(rHit.headers.get("X-Herb-Max-Seq-Len"), "32768");
+    assert.equal(rHit.headers.get("X-Herb-Dropped-State-Tokens"), "1200");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

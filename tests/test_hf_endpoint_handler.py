@@ -868,7 +868,7 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(plan380["repository"], "ericlewis/herb-380m")
             self.assertEqual(plan380["revision"], "deadbeef")
             self.assertEqual(plan380["runtime"], "rust")
-            self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-9ce0b6b")
+            self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-fc4b598")
             self.assertEqual(plan380["custom_image"]["port"], 8000)
             self.assertEqual(plan380["scaling"], {"min_replica": 1, "max_replica": 5, "scale_to_zero_timeout": None})
             self.assertEqual(plan380["env"]["HERB_WARMUP"], "true")
@@ -923,6 +923,27 @@ class TestEndpointHandler(unittest.TestCase):
         self.assertEqual(args.revision, "v1.1.4")
         self.assertEqual(args.work_dir, "/tmp/out_quants")
         self.assertFalse(args.push)
+
+    def test_deploy_max_seq_len_and_omni_v3_preset(self) -> None:
+        deploy_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "deploy.py"
+        deploy_mod = _load_module("hf_endpoint_deploy_max_seq_test", deploy_path)
+        args_380 = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--dry-run"])
+        env_380 = deploy_mod._parse_env_vars(args_380)
+        self.assertEqual(env_380["HERB_MAX_SEQ_LEN"], "32768")
+        self.assertEqual(env_380["HERB_WARMUP"], "true")
+
+        args_v3 = deploy_mod.parse_args(["--preset", "herb-omni-v3-rs", "--dry-run"])
+        env_v3 = deploy_mod._parse_env_vars(args_v3)
+        self.assertEqual(args_v3.repo, "ericlewis/herb-omni-v3")
+        self.assertEqual(args_v3.min_replica, 1)
+        self.assertEqual(env_v3["HERB_MAX_SEQ_LEN"], "32768")
+        self.assertEqual(env_v3["HERB_MODEL_ID"], "herb-omni-v3")
+        self.assertIn("herb-omni-v3-rs", deploy_mod.PRODUCTION_ALWAYS_ON_ENDPOINTS)
+
+        args_override = deploy_mod.parse_args(
+            ["--runtime", "rust", "--max-seq-len", "32768", "--name", "herb-150m-staging"]
+        )
+        self.assertEqual(deploy_mod._parse_env_vars(args_override)["HERB_MAX_SEQ_LEN"], "32768")
 
 
 @unittest.skipUnless(_HAS_FASTAPI_TESTCLIENT, "fastapi + httpx not installed")

@@ -16,7 +16,7 @@ const CORS_ALLOW_HEADERS = [
   "X-Scale-Up-Timeout",
 ].join(", ");
 const CORS_EXPOSE_HEADERS =
-  "X-Herb-Cache, X-Herb-Upstream, X-Herb-Upstream-Ms, X-Herb-Cache-Key, Server-Timing";
+  "X-Herb-Cache, X-Herb-Upstream, X-Herb-Upstream-Ms, X-Herb-Cache-Key, X-Herb-Truncated, X-Herb-Max-Seq-Len, X-Herb-Dropped-State-Tokens, Server-Timing";
 const FORWARDED_HEADER_NAMES = [
   "content-type",
   "content-encoding",
