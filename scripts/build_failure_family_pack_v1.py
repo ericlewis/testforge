@@ -1292,7 +1292,7 @@ def _build_recursive_eval_six_gram_firewall(
     def _seed_obj(obj: Mapping[str, Any]) -> int:
         cnt = 0
         for frag in extract_all_row_text_fragments(obj):
-            if not strip_template_boilerplate(frag):
+            if len(strip_template_boilerplate(frag).split()) < 6:
                 continue
             fw.add_protected(frag)
             cnt += 1
@@ -1358,7 +1358,7 @@ def _family_passes_firewall(
             fp = text_fingerprint(frag)
             if fp and fp in fw_idx.text_hashes:
                 return False, "eval_hash_collision"
-            if not strip_template_boilerplate(frag):
+            if len(strip_template_boilerplate(frag).split()) < 6:
                 continue
             hit, _ = six_fw.check_contaminated(frag, dedup_train=False)
             if hit:

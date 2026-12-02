@@ -323,12 +323,12 @@ def test_fail_closed_firewall_and_whole_family_drop(tmp_path: Path) -> None:
     assert not ok_nested
     assert reason_nested == "six_gram_collision"
 
-    # Pure non-ASCII CJK text must NOT falsely collide with another pure CJK string via norm_hash("")
+    # Pure non-ASCII CJK text & shared <6-word schema keys must NOT spuriously collide in SixGramFirewall
     cjk_spec = ffp.FamilySpec(
         family_id="ff_cjk_clean_0",
         slice_name="router",
         kind="noul",
-        state={"note": "韓国語の異なるテキスト文章"},
+        state={"note": "韓国語の異なるテキスト文章", "name": "nba_stats", "tier": "enterprise"},
         question="完全に別の質問テキストですか",
         paraphrased_question="もう一つの日本語の質問",
         canonical_options=(("true", "はい"), ("false", "いいえ")),
