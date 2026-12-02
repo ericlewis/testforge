@@ -1531,7 +1531,10 @@ class SpatialBoxHeadV3(nn.Module):
             peak_flat = int(mask_logits.detach().argmax().item())
             py_peak = (float(peak_flat // wp) + 0.5) / float(hp)
             px_peak = (float(peak_flat % wp) + 0.5) / float(wp)
-            max_r = 0.26
+            # Keep half-plane ordering (top <= py_peak <= bot, left <= px_peak <= right)
+            # while setting max_r=1.0 so full-frame real photographic objects (w/h > 0.52)
+            # are never clipped around the argmax peak (mirrored in omni_v3.rs MAX_R=1.0).
+            max_r = 1.0
             pen = 35.0
             y_top_w = y_top_logits - pen * F.relu(ys - py_peak) - pen * F.relu((py_peak - ys) - max_r)
             y_bot_w = y_bot_logits - pen * F.relu(py_peak - ys) - pen * F.relu((ys - py_peak) - max_r)

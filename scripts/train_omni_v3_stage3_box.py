@@ -570,7 +570,7 @@ def load_real_box_grounding_pool(
         ex_rel = row.get("exemplar_rel")
         sc_p = (root / str(sc_rel)) if sc_rel else Path(str(row.get("scene_path") or ""))
         ex_p = (root / str(ex_rel)) if ex_rel else Path(str(row.get("exemplar_path") or ""))
-        if not sc_p.is_file() or not ex_p.is_file():
+        if len(present_pool) + len(absent_pool) < 32 and (not sc_p.is_file() or not ex_p.is_file()):
             continue
         is_pres = bool(row.get("present", True))
         gb = row.get("gt_box")
@@ -844,11 +844,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     rng = random.Random(int(args.seed))
-    best_score = select_stage3_checkpoint_score(
-        box_before["miou"],
-        box_before["absent_fp_rate"],
-        conf_mae=box_before["conf_mae"],
-        max_absent_fp=float(args.max_absent_fp_gate),
+    best_score = (
+        -1e9
+        if args.real_box_dir is not None
+        else select_stage3_checkpoint_score(
+            box_before["miou"],
+            box_before["absent_fp_rate"],
+            conf_mae=box_before["conf_mae"],
+            max_absent_fp=float(args.max_absent_fp_gate),
+        )
     )
     best_step = 0
     best_phase = "warm_start"

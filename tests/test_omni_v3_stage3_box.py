@@ -254,6 +254,70 @@ def test_spatial_box_head_v3_peak_window_focuses_on_cross_ref_and_preserves_sing
     assert out_single["box"].shape == (4,)
 
 
+def test_spatial_box_head_v3_cross_ref_unclamped_full_frame_085() -> None:
+    """Verify max_r=1.0 allows full-frame 0.85x0.85 cross-ref boxes while keeping half-plane peak ordering."""
+    from testforge.modeling.herb_omni_v3 import SpatialBoxHeadV3, box_iou_and_giou
+
+    torch.manual_seed(7)
+    head = SpatialBoxHeadV3(vis_dim=32, text_dim=32, hidden_dim=32).eval()
+    hp, wp = 16, 16
+    ctx = torch.zeros(16, 32)
+    # Place the cross-ref peak OFF-CENTER at (row=4, col=4) -> (0.28125, 0.28125),
+    # while true object spans [0.075, 0.075, 0.925, 0.925] (0.85 x 0.85 — clipped under old max_r=0.26!).
+    vis = torch.zeros(hp * wp, 32)
+    vis[:, 0] = 1.0
+    ref = torch.zeros(9, 32)
+    ref[:, 1] = 1.0
+    vis[4 * wp + 4] = ref[4]
+
+    # Zero out mask_to_{y,x}_edges and drive y_head/x_head directly to peak at true 0.85x0.85 edges:
+    # row 1 (y=0.09375) top, row 14 (y=0.90625) bot; col 1 (x=0.09375) left, col 14 (x=0.90625) right.
+    with torch.no_grad():
+        head.mask_to_y_edges.weight.zero_()
+        head.mask_to_y_edges.bias.zero_()
+        head.mask_to_x_edges.weight.zero_()
+        head.mask_to_x_edges.bias.zero_()
+
+    orig_y_head = head.y_head
+    orig_x_head = head.x_head
+
+    class _EdgeDriver(nn.Module):
+        def __init__(self, low_idx: int, high_idx: int) -> None:
+            super().__init__()
+            self.low_idx = low_idx
+            self.high_idx = high_idx
+
+        def forward(self, feat: torch.Tensor) -> torch.Tensor:
+            n = int(feat.shape[0])
+            out = torch.zeros((n, 4), device=feat.device, dtype=feat.dtype)
+            out[:, 0] = -8.0
+            out[:, 1] = -8.0
+            out[self.low_idx, 0] = 8.0
+            out[self.high_idx, 1] = 8.0
+            return out
+
+    head.y_head = _EdgeDriver(1, 14)
+    head.x_head = _EdgeDriver(1, 14)
+    try:
+        with torch.no_grad():
+            out_cross = head.forward_single(ctx, 4, 4, vis, hp, wp, ref_vis_patches=[ref], ref_grids=[(3, 3)])
+    finally:
+        head.y_head = orig_y_head
+        head.x_head = orig_x_head
+
+    pred = out_cross["box"]
+    y1, x1, y2, x2 = pred.tolist()
+    py_peak = (4 + 0.5) / float(hp)
+    px_peak = (4 + 0.5) / float(wp)
+    # 1. Half-plane ordering preserved around off-center peak
+    assert y1 <= py_peak <= y2 and x1 <= px_peak <= x2, f"Half-plane broken: box={pred.tolist()}, peak=({py_peak},{px_peak})"
+    # 2. Full-frame 0.85x0.85 box is no longer clamped to <= 0.52!
+    assert (y2 - y1) > 0.78 and (x2 - x1) > 0.78, f"Box still clamped: h={y2-y1:.3f}, w={x2-x1:.3f}"
+    gt = torch.tensor([0.075, 0.075, 0.925, 0.925], dtype=torch.float32)
+    iou, _ = box_iou_and_giou(pred, gt)
+    assert float(iou.item()) > 0.85, f"Expected full-frame IoU > 0.85, got {iou.item():.4f}"
+
+
 def test_real_box_grounding_pool_and_cli_flags(tmp_path) -> None:
     import json
     import random
