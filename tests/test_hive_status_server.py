@@ -1,0 +1,226 @@
+"""Unit tests for `scripts/hive_status_server.py` (Bearer auth, secret scrubbing, status & SSE)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.hive_status_server import (
+    HiveStatusCollector,
+    HiveStatusServer,
+    sanitize_payload,
+    scrub_text,
+)
+
+
+def _start_test_server(
+    collector: HiveStatusCollector,
+    *,
+    token: str = "test-hive-bearer-secret",
+    poll_interval_s: float = 0.05,
+    heartbeat_interval_s: float = 0.1,
+    max_stream_events: int | None = 3,
+) -> tuple[HiveStatusServer, threading.Thread, str]:
+    server = HiveStatusServer(
+        ("127.0.0.1", 0),
+        collector=collector,
+        bearer_token=token,
+        poll_interval_s=poll_interval_s,
+        heartbeat_interval_s=heartbeat_interval_s,
+        max_stream_events=max_stream_events,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, thread, f"http://{host}:{port}"
+
+
+class HiveStatusServerTests(unittest.TestCase):
+    def test_fail_closed_requires_token_unless_dev_override(self) -> None:
+        with self.assertRaises(ValueError):
+            HiveStatusServer(
+                ("127.0.0.1", 0),
+                collector=HiveStatusCollector(),
+                bearer_token=None,
+                allow_insecure_no_auth=False,
+            )
+
+    def test_sanitize_payload_scrubs_keys_and_inline_tokens(self) -> None:
+        dirty = {
+            "api_key": "super-secret",
+            "hf_token": "hf_AbCdEfGhIjKlMnOpQrSt",
+            "nested": {
+                "authorization": "Bearer abcdefghijklmnop",
+                "headline": "Exported HF_TOKEN=hf_1234567890abcdef and sk-proj-1234567890abcdef1234",
+            },
+        }
+        clean = sanitize_payload(dirty)
+        self.assertEqual(clean["api_key"], "[REDACTED]")
+        self.assertEqual(clean["hf_token"], "[REDACTED]")
+        self.assertEqual(clean["nested"]["authorization"], "[REDACTED]")
+        self.assertNotIn("hf_1234567890abcdef", clean["nested"]["headline"])
+        self.assertNotIn("sk-proj-1234567890abcdef1234", clean["nested"]["headline"])
+        self.assertIn("[REDACTED]", clean["nested"]["headline"])
+        self.assertEqual(scrub_text("Bearer mySecretToken12345"), "[REDACTED]")
+
+    def test_bearer_auth_and_status_snapshot(self) -> None:
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc1234def", "short_head": "abc1234", "subject": "ok"},
+            vast_fn=lambda: [
+                {
+                    "id": "63599999",
+                    "label": "cluster-z",
+                    "status": "running",
+                    "gpu_name": "RTX PRO 6000 S",
+                    "num_gpus": 8,
+                    "dph_total": 12.5,
+                },
+                {
+                    "id": "kfih4amf4z50hf",
+                    "label": "reserved-prod",
+                    "status": "running",
+                    "gpu_name": "H100",
+                    "num_gpus": 8,
+                    "dph_total": 25.0,
+                },
+            ],
+            hf_fn=lambda: [
+                {
+                    "name": "herb-150m-rs",
+                    "status": "running",
+                    "model": "ericlewis/herb-150m",
+                    "accelerator": "gpu",
+                    "instance_type": "nvidia-l4",
+                    "instance_size": "x1",
+                    "min_replica": 1,
+                    "max_replica": 5,
+                    "ready_replica": 1,
+                    "est_dph": 0.80,
+                }
+            ],
+            ops_fn=lambda: (
+                [
+                    {"node": "banana", "owner": "vp-perf", "note": "bench", "claimed_at": "2026-12-02T20:00:00Z"},
+                    {"node": "bolt-1", "owner": "reserved", "note": "secret", "claimed_at": "2026-12-02T20:00:00Z"},
+                ],
+                [{"timestamp": "2026-12-02T20:50:00Z", "from": "coordinator", "to": "all", "headline": "All green hf_secretToken123456"}],
+            ),
+        )
+        server, thread, base = _start_test_server(collector)
+        try:
+            # /health is unauthenticated and exposes no fleet data
+            with urllib.request.urlopen(f"{base}/health", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "ok")
+
+            # Missing Bearer token -> 401
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"{base}/v1/hive/status", timeout=3.0)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # Wrong Bearer token -> 401
+            bad_req = urllib.request.Request(
+                f"{base}/v1/hive/status",
+                headers={"Authorization": "Bearer wrong-token"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                urllib.request.urlopen(bad_req, timeout=3.0)
+            self.assertEqual(ctx_bad.exception.code, 401)
+
+            # Valid Bearer token -> 200 sanitized JSON
+            good_req = urllib.request.Request(
+                f"{base}/v1/hive/status",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(good_req, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+
+            self.assertEqual(data["schema_version"], "hive_status_v1")
+            self.assertEqual(data["git"]["short_head"], "abc1234")
+            self.assertEqual(data["fleet_spend"]["vast_dph"], 12.5)
+            self.assertEqual(data["fleet_spend"]["hf_endpoints_dph"], 0.8)
+            self.assertEqual(data["fleet_spend"]["total_dph"], 13.3)
+            self.assertEqual(data["sparks"]["active_claims"], 1)
+            self.assertEqual(len(data["active_training_runs"]), 2)
+            self.assertNotIn("hf_secretToken123456", json.dumps(data))
+            self.assertIn("[REDACTED]", data["board_headlines"][0]["headline"])
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_sse_stream_emits_snapshot_delta_and_heartbeat(self) -> None:
+        state = {"dph": 10.0, "calls": 0}
+
+        def vast_fn() -> list[dict[str, object]]:
+            state["calls"] += 1
+            if state["calls"] >= 2:
+                state["dph"] = 0.0
+            return [
+                {
+                    "id": "63599999",
+                    "label": "cluster-z",
+                    "status": "running" if state["dph"] > 0 else "exited",
+                    "gpu_name": "RTX PRO 6000 S",
+                    "num_gpus": 8,
+                    "dph_total": state["dph"],
+                }
+            ]
+
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc1234", "short_head": "abc1234", "subject": "ok"},
+            vast_fn=vast_fn,
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+        )
+        server, thread, base = _start_test_server(
+            collector,
+            poll_interval_s=0.05,
+            heartbeat_interval_s=0.06,
+            max_stream_events=3,
+        )
+        try:
+            req = urllib.request.Request(
+                f"{base}/v1/hive/stream",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                lines: list[str] = []
+                while True:
+                    line = resp.readline().decode("utf-8")
+                    if not line:
+                        break
+                    lines.append(line)
+                    joined = "".join(lines)
+                    if (
+                        "event: snapshot\n" in joined
+                        and "event: delta\n" in joined
+                        and "event: heartbeat\n" in joined
+                    ):
+                        break
+                body = "".join(lines)
+
+            self.assertIn("event: snapshot\n", body)
+            self.assertIn("event: delta\n", body)
+            self.assertIn("event: heartbeat\n", body)
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+if __name__ == "__main__":
+    unittest.main()
