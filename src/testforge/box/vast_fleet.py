@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_IMAGE = "ghcr.io/ericlewis/testforge-train:cu132"
+HERB_TRAIN_IMAGE = "ghcr.io/ericlewis/herb-train:latest"
+PUBLIC_BASE_IMAGE = "vastai/pytorch:2.14.1-cu132-cuda-13.2-mini-py312-2026-11-20"
 DEFAULT_ONSTART_CMD = "/usr/local/bin/testforge-onstart.sh"
 DEFAULT_HF_BUCKET = "ericlewis/tern-decisions-master-v20-bucket"
 DEFAULT_GIT_REPO = "https://github.com/ericlewis/testforge.git"
@@ -419,16 +421,19 @@ def build_launch_args(
     label: str = "",
     onstart_cmd: str = DEFAULT_ONSTART_CMD,
     hf_bucket: str = DEFAULT_HF_BUCKET,
+    fast_cache_archives: str = "",
     git_repo: str = DEFAULT_GIT_REPO,
     git_ref: str = "main",
     ssh_pubkey: str | None = None,
     hf_token: str | None = None,
+    docker_login: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Builds `(exec_args, redacted_display_args)` for `vastai create instance`."""
     resolved_pubkey = ssh_pubkey if ssh_pubkey is not None else _read_default_ssh_pubkey()
 
     base_env: list[tuple[str, str]] = [
         ("HF_BUCKET", hf_bucket),
+        ("HF_FAST_CACHE_ARCHIVES", fast_cache_archives),
         ("TESTFORGE_GIT_REPO", git_repo),
         ("TESTFORGE_GIT_REF", git_ref),
     ]
@@ -441,7 +446,7 @@ def build_launch_args(
         exec_env.append(("HF_TOKEN", hf_token))
         display_env.append(("HF_TOKEN", "<REDACTED>"))
 
-    def _assemble(pairs: Sequence[tuple[str, str]]) -> list[str]:
+    def _assemble(pairs: Sequence[tuple[str, str]], login_val: str | None) -> list[str]:
         args = [
             "create",
             "instance",
@@ -457,11 +462,27 @@ def build_launch_args(
             "--env",
             _format_env_flag(pairs),
         ]
+        if login_val:
+            args.extend(["--login", login_val])
         if label.strip():
             args.extend(["--label", label.strip()])
         return args
 
-    return _assemble(exec_env), _assemble(display_env)
+    redacted_login = "<REDACTED>" if docker_login else None
+    return _assemble(exec_env, docker_login), _assemble(display_env, redacted_login)
+
+
+def resolve_docker_login(secrets_path: Path = DEFAULT_SECRETS_PATH) -> str | None:
+    """Resolves optional Vast Docker registry login (`registry user pass`) from env or secrets file."""
+    for var in ("VAST_DOCKER_LOGIN", "GHCR_PULL_AUTH"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    for var in ("VAST_DOCKER_LOGIN", "GHCR_PULL_AUTH"):
+        val = _read_secret_from_env_file(var, secrets_path)
+        if val:
+            return val
+    return None
 
 
 def launch_instance(
@@ -475,10 +496,12 @@ def launch_instance(
     label: str = "",
     onstart_cmd: str = DEFAULT_ONSTART_CMD,
     hf_bucket: str = DEFAULT_HF_BUCKET,
+    fast_cache_archives: str = "",
     git_repo: str = DEFAULT_GIT_REPO,
     git_ref: str = "main",
     ssh_pubkey: str | None = None,
     hf_token: str | None = None,
+    docker_login: str | None = None,
     api_key: str | None = None,
     runner: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -488,11 +511,15 @@ def launch_instance(
 
     target_offer = dict(offer) if offer is not None else None
     if target_offer is None:
-        raw_offers = run_vastai_json(
-            ["search", "offers", f"id={int(offer_id)}", "-o", "dph_total"],
-            api_key=api_key,
-            runner=runner,
-        )
+        raw_offers: Any = []
+        for q in (f"id={int(offer_id)}", f"ask_contract_id={int(offer_id)}"):
+            raw_offers = run_vastai_json(
+                ["search", "offers", q, "-o", "dph_total"],
+                api_key=api_key,
+                runner=runner,
+            )
+            if isinstance(raw_offers, list) and raw_offers:
+                break
         if not isinstance(raw_offers, list) or not raw_offers:
             raise VastCLIError(f"Offer {offer_id} was not found or is no longer rentable.")
         target_offer = dict(raw_offers[0])
@@ -505,10 +532,12 @@ def launch_instance(
         label=label,
         onstart_cmd=onstart_cmd,
         hf_bucket=hf_bucket,
+        fast_cache_archives=fast_cache_archives,
         git_repo=git_repo,
         git_ref=git_ref,
         ssh_pubkey=ssh_pubkey,
         hf_token=hf_token,
+        docker_login=docker_login,
     )
 
     plan: dict[str, Any] = {

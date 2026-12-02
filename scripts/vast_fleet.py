@@ -26,6 +26,7 @@ from testforge.box.vast_fleet import (  # noqa: E402
     destroy_instance,
     launch_instance,
     list_instances,
+    resolve_docker_login,
     resolve_hf_token,
     search_offers,
 )
@@ -138,6 +139,7 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         return 2
 
     hf_token = None if args.no_hf_token else resolve_hf_token()
+    docker_login = None if args.no_docker_login else (args.docker_login or resolve_docker_login())
     res = launch_instance(
         offer_id,
         execute=args.execute,
@@ -148,9 +150,11 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         label=args.label,
         onstart_cmd=args.onstart_cmd,
         hf_bucket=args.hf_bucket,
+        fast_cache_archives=args.fast_cache,
         git_repo=args.git_repo,
         git_ref=args.git_ref,
         hf_token=hf_token,
+        docker_login=docker_login,
     )
     print(json.dumps(res, indent=2))
     if not args.execute:
@@ -248,8 +252,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_launch.add_argument("--image", default=DEFAULT_IMAGE)
     sp_launch.add_argument("--onstart-cmd", default=DEFAULT_ONSTART_CMD)
     sp_launch.add_argument("--hf-bucket", default=DEFAULT_HF_BUCKET)
+    sp_launch.add_argument("--fast-cache", default="")
     sp_launch.add_argument("--git-repo", default=DEFAULT_GIT_REPO)
     sp_launch.add_argument("--git-ref", default="main")
+    sp_launch.add_argument("--docker-login", default=None)
+    sp_launch.add_argument("--no-docker-login", action="store_true")
     sp_launch.add_argument("--no-hf-token", action="store_true")
     sp_launch.add_argument("--execute", action="store_true")
     sp_launch.set_defaults(func=_cmd_launch)

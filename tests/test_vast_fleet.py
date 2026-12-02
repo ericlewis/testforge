@@ -115,13 +115,17 @@ def test_build_launch_args_and_redaction() -> None:
     exec_args, disp_args = vast_fleet.build_launch_args(
         987654,
         label="wave-v114",
+        fast_cache_archives="real_box_grounding_v1.tar.zst,audio_decision_v1.tar.zst",
         ssh_pubkey="ssh-ed25519 AAAA test@hub",
         hf_token="hf_supersecret123",
+        docker_login="ghcr.io user ghp_supersecretlogin",
     )
     assert exec_args[:3] == ["create", "instance", "987654"]
     assert vast_fleet.DEFAULT_IMAGE in exec_args
     assert "--ssh" in exec_args and "--direct" in exec_args
     assert "--label" in exec_args and "wave-v114" in exec_args
+    assert "--login" in exec_args and "ghcr.io user ghp_supersecretlogin" in exec_args
+    assert "--login" in disp_args and "ghp_supersecretlogin" not in " ".join(disp_args)
 
     exec_env = exec_args[exec_args.index("--env") + 1]
     disp_env = disp_args[disp_args.index("--env") + 1]
@@ -129,8 +133,38 @@ def test_build_launch_args_and_redaction() -> None:
     assert "hf_supersecret123" not in disp_env
     assert "<REDACTED>" in disp_env
     assert "HF_BUCKET=ericlewis/tern-decisions-master-v20-bucket" in disp_env
+    assert "HF_FAST_CACHE_ARCHIVES=real_box_grounding_v1.tar.zst,audio_decision_v1.tar.zst" in disp_env
     assert vast_fleet.DEFAULT_HF_BUCKET == "ericlewis/tern-decisions-master-v20-bucket"
     assert "SYNC_SSH_PUBKEY='ssh-ed25519 AAAA test@hub'" in disp_env
+
+
+def test_launch_offer_lookup_falls_back_to_ask_contract_id(monkeypatch) -> None:
+    monkeypatch.setattr(vast_fleet, "resolve_vastai_bin", lambda: "vastai")
+    monkeypatch.setattr(vast_fleet, "_has_default_vast_key_file", lambda *_: True)
+
+    seen_queries: list[str] = []
+
+    def fake_runner(cmd, **kwargs):
+        if cmd[:3] == ["vastai", "show", "instances"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[:3] == ["vastai", "search", "offers"]:
+            q = cmd[3]
+            seen_queries.append(q)
+            if q.startswith("id="):
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps([{"id": 61711632, "dph_total": 12.8, "verified": True, "gpu_name": "RTX PRO 6000 S", "num_gpus": 8}]),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    plan = vast_fleet.launch_instance(61711632, execute=False, runner=fake_runner)
+    assert plan["offer_id"] == 61711632
+    assert plan["gpu_name"] == "RTX PRO 6000 S"
+    assert any(q.startswith("id=61711632") for q in seen_queries)
+    assert any(q.startswith("ask_contract_id=61711632") for q in seen_queries)
 
 
 def test_launch_and_destroy_dry_run_and_execute(monkeypatch) -> None:

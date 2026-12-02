@@ -49,32 +49,42 @@ RUN FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]'); \
     esac
 
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
 
-# Persistent BuildKit caches keep downloaded crates, all ~350 compiled deps, candle-kernels,
-# and libflashattention.a hot across src/ and Cargo.toml edits.
-RUN --mount=type=cache,id=herb-cargo-reg,target=/root/.cargo/registry \
-    --mount=type=cache,id=herb-cargo-git,target=/root/.cargo/git \
-    --mount=type=cache,id=herb-target-sm${CUDA_COMPUTE_CAP}-${TARGET_CACHE_ID},target=/build/target \
-    --mount=type=cache,id=herb-fa2-sm${CUDA_COMPUTE_CAP},target=/build/.fa_cache \
-    set -eu; \
+# Pre-compile all ~350 Cargo deps + candle-kernels + trimmed libflashattention.a into an
+# image layer cached directly by BuildKit `type=gha,mode=max` (note: BuildKit `--mount=type=cache`
+# is ephemeral on GitHub-hosted runners and is NOT exported into `type=gha` caches).
+# Keeping /build/target, /build/.fa_cache, and /root/.cargo/registry in this layer means edits to
+# `src/**` skip dependency + CUDA kernel + FlashAttention-2 compilation completely.
+RUN set -eu; \
     FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]'); \
-    set -- --release --features "${FEATURES_CLEAN}"; \
+    mkdir -p /build/src; \
+    printf 'pub fn _herb_deps_cache_stub() {}\n' > /build/src/lib.rs; \
+    printf 'fn main() {}\n' > /build/src/main.rs; \
+    set -- --release --bin herb-serve --features "${FEATURES_CLEAN}"; \
     case ",${FEATURES_CLEAN}," in \
       *,flash-attn,*) \
-        TRIM_SHA=$(sha256sum /build/scripts/trim_fa2.py | awk '{print $1}'); \
-        if [ ! -f /build/.fa_cache/.trim_sha ] || [ "$(cat /build/.fa_cache/.trim_sha)" != "$TRIM_SHA" ]; then \
-          rm -rf /build/.fa_cache/* /build/.fa_cache/.trim_sha; \
-          printf '%s\n' "$TRIM_SHA" > /build/.fa_cache/.trim_sha; \
-          rm -rf /build/target/release/build/candle-flash-attn-* /build/target/release/.fingerprint/candle-flash-attn-*; \
-        fi; \
         set -- "$@" --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'; \
         ;; \
     esac; \
-    rm -rf /build/target/release/.fingerprint/herb-serve-* \
+    cargo build "$@"; \
+    rm -rf /build/src \
+           /build/target/release/.fingerprint/herb-serve-* \
            /build/target/release/herb-serve \
            /build/target/release/deps/herb_serve* \
-           /build/target/release/deps/libherb_serve*; \
+           /build/target/release/deps/libherb_serve*
+
+COPY src ./src
+
+# Incremental build of herb-serve crate only against cached dependencies (--frozen --offline).
+RUN set -eu; \
+    FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]'); \
+    touch /build/src/lib.rs /build/src/main.rs; \
+    set -- --release --frozen --offline --bin herb-serve --features "${FEATURES_CLEAN}"; \
+    case ",${FEATURES_CLEAN}," in \
+      *,flash-attn,*) \
+        set -- "$@" --config 'patch.crates-io.candle-flash-attn.path="/build/vendor/candle-flash-attn"'; \
+        ;; \
+    esac; \
     cargo build "$@"; \
     cp /build/target/release/herb-serve /build/herb-serve; \
     test "$(stat -c%s /build/herb-serve)" -gt 5000000; \
