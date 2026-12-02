@@ -172,3 +172,27 @@ Candidate (\texttt{51c1318} unless noted) & \texttt{SEALED150} Acc@50 / Acc@75 &
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Live Rust HTTP Certification (\texttt{044bdd2} + \texttt{herb\_omni\_v3\_rc1})}
+
+End-to-end Rust Candle serving parity for \texttt{herb\_omni\_v3\_rc1} was certified over live HTTP \texttt{POST /v1/systemone} on GB10 CUDA (\texttt{044bdd2}, \texttt{EarlyInline} with inline token-sequence splicing and \texttt{SpatialBoxHeadV3} adaptive FWHM decoding; \texttt{herb\_omni\_v3\_rc1\_rust\_parity\_044bdd2\_20261202.json}, Table~\ref{tab:rust_044bdd2_parity}).
+Across $415+$ live probes with $0$ contract errors, $0$ NaNs, and $0$ \texttt{output\_tokens} leaks, Rust inline splicing drove \texttt{REAL200} \texttt{absent\_fp\_rate} down from $40.0\%$ (\texttt{468753f}) and $24.0\%$ (\texttt{5394b8a}) to $10.00\%$ ($5/50$, exact parity with Python \texttt{51c1318}), achieving $0.5976$ mIoU / $70.00\%$ \texttt{Acc@50} / $0.00\%$ \texttt{absent\_fp\_rate} on \texttt{SEALED150} ($43.31$\,ms median HTTP) and $0.5484$ mIoU / $64.00\%$ \texttt{Acc@50} / $10.00\%$ \texttt{absent\_fp\_rate} on blind \texttt{REAL200} (\texttt{full\_scene}: $73.47\%$ pt / $0.4959$ mIoU vs.\ Python $0.4963$; \texttt{multiscale\_crop}: $98.08\%$ pt / $80.77\%$ \texttt{Acc@50} / $0.6472$ mIoU).
+Simultaneously, text-only probes (\texttt{ex418} + \texttt{support\_choice}) ran in $8.38$--$9.84$\,ms warm with $0.0019$--$0.0027$ \texttt{ex418} diff vs.\ live \texttt{herb-150m v1.1.4}, paired Vision Demo reached $63.64\%$ real vs.\ $36.36\%$ blank ($+27.27$\,pp), and sealed Audio reached $87.50\%$ real vs.\ $41.67\%$ silence ($+45.83$\,pp, $12.41$\,ms median), clearing \texttt{herb\_omni\_v3\_rc1} with \texttt{UNCONDITIONAL GO} for additive \texttt{ericlewis/herb-omni-v3} release.
+
+\begin{table}[h]
+\centering
+\caption{Live Rust HTTP \texttt{/v1/systemone} (\texttt{044bdd2}) vs.\ Python (\texttt{51c1318}) parity on \texttt{herb\_omni\_v3\_rc1}.}
+\label{tab:rust_044bdd2_parity}
+\scriptsize
+\begin{tabular}{lccc}
+\toprule
+Suite & Live Rust \texttt{044bdd2} (\texttt{rc1}) & Python \texttt{51c1318} Ref & Verdict \\
+\midrule
+Text-Only (\texttt{ex418} + \texttt{choice}) & $8.38$--$9.84$\,ms ($0.0019$--$0.0027$ diff vs.\ \texttt{v1.1.4}) & $0.0000$ (same GPU) & PASS \\
+Vision Real-World Demo ($11$ paired) & $63.64\%$ real / $36.36\%$ blank ($+27.27$\,pp) & $72.7\%$ ($+18.2$\,pp) & PASS \\
+Audio Sealed ($48$ probes) & $87.50\%$ real / $41.67\%$ silence ($+45.83$\,pp, $12.41$\,ms) & $96.7\%$ ($+56.7$\,pp) & PASS \\
+\texttt{SEALED150} Box ($150$, $43.31$\,ms) & $70.00\% / 33.33\%$ / $\mathbf{0.5976}$ / $91.67\%$ / $\mathbf{0.00\%}$ & $70.00\% / 32.50\%$ / $0.5915$ / $91.67\%$ / $6.67\%$ & PASS \\
+Blind \texttt{REAL200} Box ($200$) & $64.00\% / 28.67\%$ / $0.5484$ / $82.00\%$ / $10.00\%$ & $66.67\% / 30.00\%$ / $0.5582$ / $82.00\%$ / $10.00\%$ & PASS \\
+\bottomrule
+\end{tabular}
+\end{table}

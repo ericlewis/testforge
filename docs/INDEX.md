@@ -29,6 +29,7 @@
 | [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md) | `@vp-perf` | **Active** | `herb-serve` Rust/Candle inference performance report (delayed-ACK fix, FP8, GB10/L4). |
 | [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md) | `@vp-perf` | **Active** | NVIDIA T4 (`sm_75`) vs L4 (`sm_89`) FP8/BF16 COGS and cold-start fleet tiering analysis. |
 | [SWARM_HQ_RUNBOOK.md](SWARM_HQ_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Active** | Swarm HQ war-room control plane, `founder_inbox.jsonl` bridge, and webhook alerter runbook. |
+| [HIVE_STATUS_IOS.md](HIVE_STATUS_IOS.md) | `@eng-web`, `@vp-design`, `@vp-serving`, `@vp-docs`, `@svp-devex` | **Active** | Company Web Ops Dashboard (`GET /`, `GET /ops`), enriched `hive_status_v1` JSON + SSE API, systemd/Tailscale runbook (`scripts/ops_dashboard_ctl.sh`), and iOS Swift `AsyncBytes` client. |
 
 ---
 
@@ -76,6 +77,7 @@
 | `docs/SYSTEM_ONE_VS_GENERATIVE_EXTRACTORS.md` | `@vp-devrel`, `@vp-evals`, `@vp-bench` | **Active** | Latency, VRAM, and COGS comparison of zero-output-token System One vs 9B–27B autoregressive extractors (`Cloudflare/clairic-flash`). |
 | `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, Wave 7 `2.32–3.72 ms` L4, `router` + `span_*`). |
 | `docs/model_cards/herb-380m/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-380m` (`47.92 o1 / 48.64 o4` DI `0.3`, `4.34 ms` live AWS L4, rev `a5985448`). |
+| `docs/model_cards/herb-omni-v3/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-v3` (`70.00%` `SEALED150` / `64.00%` blind `REAL200`, `044bdd2` live Rust cert, rev `ec64f901`). |
 | `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
 | `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
 | `docs/model_cards/PUBLISH_CHECKLIST.md` | `@vp-devrel` | **Staged (Gated)** | Founder HF Hub release packet with SHA-256 inventory, receipts, and dry-run `hf upload` commands. |

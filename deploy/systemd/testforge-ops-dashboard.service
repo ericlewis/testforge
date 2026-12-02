@@ -1,0 +1,25 @@
+[Unit]
+Description=TestForge Executive Ops Mission Control & Hive Status SSE API
+Documentation=https://github.com/ericlewis/testforge/blob/main/docs/HIVE_STATUS_IOS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_DIR__
+# Secrets stay in ~/.config/testforge/secrets.env (chmod 600); never pass --token in ExecStart.
+EnvironmentFile=__SECRETS_ENV__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__PYTHON_BIN__ __REPO_DIR__/scripts/hive_status_server.py --host __BIND_HOST__ --port __BIND_PORT__ --poll-interval __POLL_INTERVAL__ --heartbeat-interval __HEARTBEAT_INTERVAL__
+Restart=on-failure
+RestartSec=3
+StartLimitBurst=5
+StartLimitIntervalSec=60
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

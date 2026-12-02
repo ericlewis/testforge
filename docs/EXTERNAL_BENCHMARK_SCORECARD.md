@@ -6,6 +6,8 @@
 
 | Model / Variant | Params / Size | Acc@50 | Acc@75 | PointAcc | mIoU | Absent FP (30 absent) | Source Receipt |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, `SEALED150`, `GO`)** | `herb-serve` Rust (`0.0019–0.0027` text diff) | **70.00%** | — | — | **0.5976** | **0.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |
+| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, blind `REAL200`, `GO`)** | `herb-serve` Rust (Vision `+27.3pp`, Audio `87.5% @ 12.4ms`) | **64.00%** | — | — | **0.5484** | **10.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |
 | **Herb `SpatialBoxHeadV3` + `box_lora` (`51c1318`, `SEALED150`, `GO`)** | `14.8 MB` LoRA (`0.0` drift) | **70.00%** | — | **91.67%** | **0.5915** | **6.67%** | `box_adaptive_51c1318_qa_cert_20261202.json` |
 | **Herb `SpatialBoxHeadV3` + `box_lora` (`51c1318`, blind `REAL200`, `GO`)** | `14.8 MB` LoRA (`0.0` drift) | **66.67%** (`16.7×`) | **30.00%** | — | **0.5582** (`3.03×`) | **10.00%** | `box_adaptive_51c1318_qa_cert_20261202.json` |
 | **Herb `SpatialBoxHead v2.5` (Rust-spec)** | `117K` (`459 KB`) | **—** | **—** | **—** | **—** | — | `pilot2_report.json` |
