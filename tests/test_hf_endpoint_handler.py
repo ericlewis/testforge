@@ -868,7 +868,7 @@ class TestEndpointHandler(unittest.TestCase):
             self.assertEqual(plan380["repository"], "ericlewis/herb-380m")
             self.assertEqual(plan380["revision"], "deadbeef")
             self.assertEqual(plan380["runtime"], "rust")
-            self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-fc4b598")
+            self.assertEqual(plan380["custom_image"]["url"], "ghcr.io/ericlewis/herb-serve:rust-sha-b016597")
             self.assertEqual(plan380["custom_image"]["port"], 8000)
             self.assertEqual(plan380["scaling"], {"min_replica": 1, "max_replica": 5, "scale_to_zero_timeout": None})
             self.assertEqual(plan380["env"]["HERB_WARMUP"], "true")
@@ -944,6 +944,172 @@ class TestEndpointHandler(unittest.TestCase):
             ["--runtime", "rust", "--max-seq-len", "32768", "--name", "herb-150m-staging"]
         )
         self.assertEqual(deploy_mod._parse_env_vars(args_override)["HERB_MAX_SEQ_LEN"], "32768")
+
+    def test_deploy_ensure_endpoint_merges_live_env_without_wiping_metadata(self) -> None:
+        captured: dict[str, object] = {}
+
+        class _FakeEndpoint:
+            def __init__(self, raw: dict) -> None:
+                self.status = "running"
+                self.url = "https://example.endpoints.huggingface.cloud"
+                self.raw = raw
+
+            def resume(self) -> None:
+                raise AssertionError("running endpoint should not be resumed")
+
+        class _FakeHfApi:
+            def update_inference_endpoint(self, **kwargs):
+                captured["update_kwargs"] = kwargs
+                return _FakeEndpoint(
+                    {
+                        "compute": {"scaling": {"minReplica": kwargs["min_replica"], "maxReplica": kwargs["max_replica"]}},
+                        "model": {"env": kwargs["env"]},
+                    }
+                )
+
+        live_omni_raw = {
+            "compute": {"scaling": {"minReplica": 1, "maxReplica": 5}},
+            "model": {
+                "env": {
+                    "HF_MODEL_DIR": "/repository",
+                    "HERB_DEVICE": "cuda",
+                    "HERB_DTYPE": "auto",
+                    "HERB_BATCH_WAIT_US": "500",
+                    "HERB_WARMUP": "true",
+                    "HERB_MAX_SEQ_LEN": "32768",
+                    "HERB_MODEL_ID": "herb-omni-v3",
+                    "HERB_MODEL_NAME": "herb-omni-v3",
+                    "HERB_MODEL_ALIASES": "herb-omni-v3,herb-omni-v3-latest,ericlewis/herb-omni-v3,herb-omni,herb-omni-latest,herb-omni-340m,herb-omni-340M",
+                    "HERB_MODEL_DESCRIPTION": "Herb-Omni v3 (EarlyInline + SpatialBoxHeadV3)",
+                    "HERB_MODEL_RELEASE_DATE": "2026-12-02",
+                    "HERB_MODEL_REVISION": "ec64f90",
+                    "HERB_CUDA_GRAPH": "false",
+                    "HERB_NATIVE_FP8_GEMM": "false",
+                    "CUSTOM_SECRET_TOKEN": "super-secret-value",
+                }
+            },
+        }
+
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.CommitOperationAdd = object
+        fake_hf.HfApi = _FakeHfApi
+        fake_hf.create_inference_endpoint = lambda *a, **kw: None
+        fake_hf.get_inference_endpoint = lambda **kw: _FakeEndpoint(live_omni_raw)
+        fake_hf.get_token = lambda: None
+        fake_hf_err = types.ModuleType("huggingface_hub.errors")
+        fake_hf_err.HfHubHTTPError = Exception
+
+        deploy_path = Path(__file__).resolve().parents[1] / "deploy" / "hf_endpoint" / "deploy.py"
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf, "huggingface_hub.errors": fake_hf_err}):
+            deploy_mod = _load_module("hf_endpoint_deploy_env_merge_test", deploy_path)
+
+            # 1. Verify updated DEPLOY_PRESETS defaults when creating fresh endpoints (existing_raw=None)
+            fresh_380 = deploy_mod._parse_env_vars(deploy_mod.parse_args(["--preset", "herb-380m-rs"]))
+            self.assertEqual(fresh_380["HERB_CUDA_GRAPH"], "true")
+            self.assertEqual(fresh_380["HERB_NATIVE_FP8_GEMM"], "false")
+            fresh_v3 = deploy_mod._parse_env_vars(deploy_mod.parse_args(["--preset", "herb-omni-v3-rs"]))
+            self.assertIn("herb-omni", fresh_v3["HERB_MODEL_ALIASES"].split(","))
+            self.assertIn("herb-omni-340M", fresh_v3["HERB_MODEL_ALIASES"].split(","))
+
+            # 2. Preset update preserves live endpoint metadata & full aliases while applying explicit CLI overrides
+            args_v3 = deploy_mod.parse_args(
+                [
+                    "--preset",
+                    "herb-omni-v3-rs",
+                    "--image-url",
+                    "ghcr.io/ericlewis/herb-serve:rust-sha-b016597",
+                    "--max-seq-len",
+                    "16384",
+                    "--env",
+                    "HERB_MODEL_REVISION=newsha1",
+                ]
+            )
+            stdout_buf = io.StringIO()
+            with patch("sys.stdout", stdout_buf):
+                deploy_mod.ensure_endpoint(_FakeHfApi(), args_v3, revision="ec64f90")
+            sent_env = captured["update_kwargs"]["env"]
+            self.assertEqual(sent_env["HERB_MODEL_DESCRIPTION"], "Herb-Omni v3 (EarlyInline + SpatialBoxHeadV3)")
+            self.assertEqual(sent_env["HERB_MODEL_RELEASE_DATE"], "2026-12-02")
+            self.assertEqual(
+                sent_env["HERB_MODEL_ALIASES"],
+                "herb-omni-v3,herb-omni-v3-latest,ericlewis/herb-omni-v3,herb-omni,herb-omni-latest,herb-omni-340m,herb-omni-340M",
+            )
+            self.assertEqual(sent_env["HERB_CUDA_GRAPH"], "false")
+            self.assertEqual(sent_env["HERB_NATIVE_FP8_GEMM"], "false")
+            # Explicit CLI flags override existing live values
+            self.assertEqual(sent_env["HERB_MAX_SEQ_LEN"], "16384")
+            self.assertEqual(sent_env["HERB_MODEL_REVISION"], "newsha1")
+            # Unredacted secret stays intact in API payload, never printed to stdout
+            self.assertEqual(sent_env["CUSTOM_SECRET_TOKEN"], "super-secret-value")
+            self.assertNotIn("super-secret-value", stdout_buf.getvalue())
+            self.assertIn("<redacted>", stdout_buf.getvalue())
+
+            # 2. build_deploy_plan with existing_raw applies identical merge and redacts secrets in plan JSON
+            plan_v3 = deploy_mod.build_deploy_plan(args_v3, revision="ec64f90", existing_raw=live_omni_raw)
+            self.assertEqual(plan_v3["env"]["HERB_MODEL_DESCRIPTION"], "Herb-Omni v3 (EarlyInline + SpatialBoxHeadV3)")
+            self.assertEqual(plan_v3["env"]["CUSTOM_SECRET_TOKEN"], "<redacted>")
+
+            # 3. 380m-rs preset + playground herb-150m-rs non-preset updates preserve live flags & adapters dir
+            live_380_raw = {
+                "compute": {"scaling": {"minReplica": 1, "maxReplica": 5}},
+                "model": {
+                    "env": {
+                        "HERB_CUDA_GRAPH": "true",
+                        "HERB_NATIVE_FP8_GEMM": "false",
+                        "HERB_MODEL_RELEASE_DATE": "2026-12-01",
+                        "HERB_MODEL_REVISION": "a598544",
+                    }
+                },
+            }
+            args_380 = deploy_mod.parse_args(["--preset", "herb-380m-rs", "--dry-run"])
+            plan_380 = deploy_mod.build_deploy_plan(args_380, existing_raw=live_380_raw)
+            self.assertEqual(plan_380["env"]["HERB_CUDA_GRAPH"], "true")
+            self.assertEqual(plan_380["env"]["HERB_NATIVE_FP8_GEMM"], "false")
+            self.assertEqual(plan_380["env"]["HERB_MODEL_RELEASE_DATE"], "2026-12-01")
+            self.assertEqual(plan_380["env"]["HERB_MODEL_REVISION"], "a598544")
+            self.assertEqual(plan_380["env"]["HERB_MAX_SEQ_LEN"], "32768")
+
+            live_150_raw = {
+                "compute": {"scaling": {"minReplica": 1, "maxReplica": 5}},
+                "model": {
+                    "env": {
+                        "HERB_CUDA_GRAPH": "true",
+                        "HERB_NATIVE_FP8_GEMM": "false",
+                        "HERB_SPAN_ADAPTERS_DIR": "/repository/adapters",
+                        "HERB_MODEL_RELEASE_DATE": "2026-12-01",
+                        "HERB_MODEL_REVISION": "33590c4",
+                        "HERB_MAX_SEQ_LEN": "32768",
+                        "HERB_WARMUP": "true",
+                    }
+                },
+            }
+            args_150 = deploy_mod.parse_args(
+                [
+                    "--name",
+                    "herb-150m-rs",
+                    "--runtime",
+                    "playground",
+                    "--image-url",
+                    "ghcr.io/ericlewis/typesafe-playground:herb-sha-f7fe974",
+                ]
+            )
+            plan_150 = deploy_mod.build_deploy_plan(args_150, existing_raw=live_150_raw)
+            self.assertEqual(plan_150["env"]["HERB_SPAN_ADAPTERS_DIR"], "/repository/adapters")
+            self.assertEqual(plan_150["env"]["HERB_CUDA_GRAPH"], "true")
+            self.assertEqual(plan_150["env"]["HERB_MODEL_REVISION"], "33590c4")
+            self.assertEqual(plan_150["env"]["HERB_WARMUP"], "true")
+
+            # 4. Older live endpoint missing HERB_MAX_SEQ_LEN still gets backfilled from preset without losing metadata
+            legacy_380_raw = {
+                "compute": {"scaling": {"minReplica": 1, "maxReplica": 5}},
+                "model": {"env": {"HERB_MODEL_REVISION": "oldrev1"}},
+            }
+            backfilled_380 = deploy_mod.build_deploy_plan(
+                deploy_mod.parse_args(["--preset", "herb-380m-rs", "--dry-run"]),
+                existing_raw=legacy_380_raw,
+            )
+            self.assertEqual(backfilled_380["env"]["HERB_MODEL_REVISION"], "oldrev1")
+            self.assertEqual(backfilled_380["env"]["HERB_MAX_SEQ_LEN"], "32768")
 
 
 @unittest.skipUnless(_HAS_FASTAPI_TESTCLIENT, "fastapi + httpx not installed")

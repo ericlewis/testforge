@@ -49,10 +49,15 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
         "max_replica": 5,
         "endpoint_type": "public",
         "runtime": "rust",
-        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-fc4b598",
+        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-b016597",
         "port": 8000,
         "health_route": "/health",
-        "env": ["HERB_WARMUP=true", "HERB_MAX_SEQ_LEN=32768"],
+        "env": [
+            "HERB_WARMUP=true",
+            "HERB_MAX_SEQ_LEN=32768",
+            "HERB_CUDA_GRAPH=true",
+            "HERB_NATIVE_FP8_GEMM=false",
+        ],
     },
     "herb-omni-v3-rs": {
         "repo": "ericlewis/herb-omni-v3",
@@ -66,7 +71,7 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
         "max_replica": 5,
         "endpoint_type": "public",
         "runtime": "rust",
-        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2",
+        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-b016597",
         "port": 8000,
         "health_route": "/health",
         "env": [
@@ -74,7 +79,7 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
             "HERB_MAX_SEQ_LEN=32768",
             "HERB_MODEL_ID=herb-omni-v3",
             "HERB_MODEL_NAME=herb-omni-v3",
-            "HERB_MODEL_ALIASES=herb-omni-v3,herb-omni-v3-latest,ericlewis/herb-omni-v3",
+            "HERB_MODEL_ALIASES=herb-omni-v3,herb-omni-v3-latest,ericlewis/herb-omni-v3,herb-omni,herb-omni-latest,herb-omni-340m,herb-omni-340M",
         ],
     },
 }
@@ -112,7 +117,44 @@ def fetch_endpoint_logs(namespace: str, name: str, token: str | None) -> str:
         return f"<unable to fetch logs: {exc}>"
 
 
-def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
+def _parse_kv_entries(items: list[str] | tuple[str, ...] | None) -> dict[str, str]:
+    """Parse `KEY=VAL` environment variable entries."""
+    parsed: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid --env entry {item!r}; expected KEY=VAL.")
+        k, v = item.split("=", 1)
+        parsed[k.strip()] = v
+    return parsed
+
+
+def _redact_env_for_display(env_vars: dict[str, str]) -> dict[str, str]:
+    """Return a copy of `env_vars` with secret-named values redacted for logs/dry-run plans."""
+    return {
+        k: ("<redacted>" if any(s in k.upper() for s in ("TOKEN", "KEY", "SECRET", "PASS")) else v)
+        for k, v in env_vars.items()
+    }
+
+
+def _extract_existing_env(existing_raw: dict[str, Any] | None) -> dict[str, str]:
+    """Extract live container env vars from `endpoint.raw['model']['env']`."""
+    if not isinstance(existing_raw, dict):
+        return {}
+    raw_env = (existing_raw.get("model") or {}).get("env")
+    if not isinstance(raw_env, dict):
+        return {}
+    return {
+        str(k).strip(): str(v)
+        for k, v in raw_env.items()
+        if k is not None and v is not None and str(k).strip()
+    }
+
+
+def _parse_env_vars(
+    args: argparse.Namespace,
+    existing_raw: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Resolve container env with precedence: runtime defaults < preset < live endpoint env < CLI flags."""
     env_vars: dict[str, str] = {}
     runtime = getattr(args, "runtime", "python")
     if runtime in ("rust", "playground"):
@@ -120,16 +162,23 @@ def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
         env_vars["HERB_DEVICE"] = "cuda"
         env_vars["HERB_DTYPE"] = "auto"
         env_vars["HERB_BATCH_WAIT_US"] = "500"
-    elif args.compile:
+    elif getattr(args, "compile", False):
         env_vars["HERB_COMPILE"] = "1"
         env_vars["HERB_COMPILE_MODE"] = args.compile_mode
+
+    preset_items = list(getattr(args, "_preset_env", []) or [])
+    all_env_items = list(getattr(args, "env", []) or [])
+    if preset_items and all_env_items[: len(preset_items)] == preset_items:
+        cli_items = all_env_items[len(preset_items) :]
+    else:
+        cli_items = all_env_items
+
+    env_vars.update(_parse_kv_entries(preset_items))
+    env_vars.update(_extract_existing_env(existing_raw))
+
     if getattr(args, "max_seq_len", None) is not None:
         env_vars["HERB_MAX_SEQ_LEN"] = str(args.max_seq_len)
-    for item in args.env or []:
-        if "=" not in item:
-            raise ValueError(f"Invalid --env entry {item!r}; expected KEY=VAL.")
-        k, v = item.split("=", 1)
-        env_vars[k.strip()] = v
+    env_vars.update(_parse_kv_entries(cli_items))
     return env_vars
 
 
@@ -238,7 +287,7 @@ def build_deploy_plan(
         if "password" in creds:
             creds["password"] = "<redacted>"
         redacted_image["credentials"] = creds
-    env_vars = _parse_env_vars(args)
+    env_vars = _redact_env_for_display(_parse_env_vars(args, existing_raw=existing_raw))
     min_r, max_r, s2z = _resolve_scaling(args, existing_raw)
     return {
         "dry_run": bool(getattr(args, "dry_run", False)),
@@ -263,17 +312,18 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
     """Updates an existing endpoint (via `api.update_inference_endpoint` so `env` is sent) or creates a new one."""
     validate_deploy_safety(args)
     custom_image, container_command, container_args = _custom_container_spec(args)
-    env_vars = _parse_env_vars(args)
     target_rev = revision or "main"
 
     try:
         ep = get_inference_endpoint(name=args.name, namespace=args.namespace)
-        min_r, max_r, s2z = _resolve_scaling(args, getattr(ep, "raw", None))
+        existing_raw = getattr(ep, "raw", None)
+        env_vars = _parse_env_vars(args, existing_raw=existing_raw)
+        min_r, max_r, s2z = _resolve_scaling(args, existing_raw)
         print(f"Found existing endpoint {args.namespace}/{args.name} (status={ep.status}, url={ep.url})")
         print(
             f"Updating endpoint to custom_image={args.image_url} runtime={args.runtime} prebuilt={args.prebuilt} "
             f"port={args.port} health_route={args.health_route} revision={target_rev} "
-            f"replicas={min_r}..{max_r} scale_to_zero={s2z}m env={env_vars}..."
+            f"replicas={min_r}..{max_r} scale_to_zero={s2z}m env={_redact_env_for_display(env_vars)}..."
         )
         update_custom_image = {("healthRoute" if k == "health_route" else k): v for k, v in custom_image.items()}
         try:
@@ -316,11 +366,12 @@ def ensure_endpoint(api: HfApi, args: argparse.Namespace, *, revision: str | Non
         if exc.response is None or exc.response.status_code != 404:
             raise
 
+    env_vars = _parse_env_vars(args)
     min_r, max_r, s2z = _resolve_scaling(args, None)
     print(
         f"Creating endpoint {args.namespace}/{args.name} for {args.repo} ({target_rev}) on "
         f"{args.vendor}/{args.region} {args.instance_type} ({args.instance_size}), "
-        f"image={args.image_url}, runtime={args.runtime}, prebuilt={args.prebuilt}, env={env_vars}, "
+        f"image={args.image_url}, runtime={args.runtime}, prebuilt={args.prebuilt}, env={_redact_env_for_display(env_vars)}, "
         f"replicas={min_r}..{max_r}, scale_to_zero={s2z}m, "
         f"type={args.endpoint_type}..."
     )
@@ -920,13 +971,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Override playground endpoint protection (allows replacing herb-150m-rs with a non-playground image).",
     )
     args = p.parse_args(argv)
+    cli_env = list(args.env or [])
+    args._preset_env = []
     if args.preset:
         preset_cfg = DEPLOY_PRESETS[args.preset]
         raw_argv = list(sys.argv[1:] if argv is None else argv)
         explicit_flags = {tok.split("=", 1)[0] for tok in raw_argv if tok.startswith("--")}
         for field, val in preset_cfg.items():
             if field == "env":
-                args.env = list(val) + list(args.env or [])
+                args._preset_env = list(val)
+                args.env = list(val) + cli_env
                 continue
             flag = "--" + field.replace("_", "-")
             if flag not in explicit_flags:
