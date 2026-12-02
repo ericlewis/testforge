@@ -28,6 +28,8 @@
 | `Cluster E di435 winner` (`o1`) | `True` | **42.80** | 57.07 | 38.36 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o1_winner/scored/scores.json` |
 | `Cluster E di435 winner` (`o4`) | `True` | **43.06** | 57.24 | 38.82 | `140,178` | `herb150m_cluster_e_di435_campaign/di03_full_o4_winner/scored/scores.json` |
 | **`Herb-380M Cluster H` (`soup_ch_380m_noul_repaired`, `o1`)** | `True` | **45.45** | 58.94 | 42.14 | `140,178` | `eval_harness/herb380m_cluster_h_repaired_di03_o1/scores.json` |
+| **`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o1`)** | `True` | **47.92** | 61.26 | 44.48 | `140,603` | `research/herb_380m_v3_campaign/di03_full_o1_winner/summary.json` |
+| **`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o4`)** | `True` | **48.64** | 61.77 | 45.17 | `140,603` | `research/herb_380m_v3_campaign/di03_full_o4_winner/summary.json` |
 
 ## 4. `vllm-sr/router-signal-suite` Zero-Shot Holdout Receipts (`41` `hold-*` splits, `herb-150m v1.1.4`)
 

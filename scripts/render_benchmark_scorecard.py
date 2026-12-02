@@ -81,6 +81,8 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_ce_o4_path = di_ce_o4_dir / "scores.json"
     di_ch_380m_dir = bucket_dir / "eval_harness" / "herb380m_cluster_h_repaired_di03_o1"
     di_ch_380m_path = di_ch_380m_dir / "scores.json"
+    di_cl_o1_path = bucket_dir / "research" / "herb_380m_v3_campaign" / "di03_full_o1_winner" / "summary.json"
+    di_cl_o4_path = bucket_dir / "research" / "herb_380m_v3_campaign" / "di03_full_o4_winner" / "summary.json"
     di_wise_path = bucket_dir / "research" / "omni_v3_wave2_8gpu_campaign" / "di03_full_o1_wise_a50" / "scored" / "scores.json"
     span_ev_v5_path = bucket_dir / "eval_harness" / "span_evidence_v5_sealed_grade_20261201.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
@@ -118,6 +120,8 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_ce_o1 = _load_json(di_ce_o1_path)
     di_ce_o4 = _load_json(di_ce_o4_path)
     di_ch_380m = _load_json(di_ch_380m_path)
+    di_cl_o1 = _load_json(di_cl_o1_path)
+    di_cl_o4 = _load_json(di_cl_o4_path)
     di_wise = _load_json(di_wise_path)
     span_ev_v5 = _load_json(span_ev_v5_path)
     router = _load_json(router_path)
@@ -217,6 +221,16 @@ def render_scorecard(bucket_dir: Path) -> str:
             sb = rec.get("scores") or {}
             lines.append(
                 f"| {label} | `{rec.get('complete')}` | **{rec.get('decision_index', sb.get('balanced_skill')):.2f}** | {sb.get('balanced_raw', 0.0):.2f} | {sb.get('breadth_skill', 0.0):.2f} | `{rec.get('completed', 0):,}` | `{rel_path}` |"
+            )
+
+    for label, rec, rel_path in (
+        ("**`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o1`)**", di_cl_o1, "research/herb_380m_v3_campaign/di03_full_o1_winner/summary.json"),
+        ("**`Herb-380M v3 Cluster L` (`soup_h380_v3_top3_wise95`, `o4`)**", di_cl_o4, "research/herb_380m_v3_campaign/di03_full_o4_winner/summary.json"),
+    ):
+        if rec:
+            ok = int((rec.get("counts") or {}).get("ok", 0))
+            lines.append(
+                f"| {label} | `True` | **{float(rec.get('balanced_skill', 0.0)):.2f}** | {float(rec.get('balanced_raw', 0.0)):.2f} | {float(rec.get('breadth_skill', 0.0)):.2f} | `{ok:,}` | `{rel_path}` |"
             )
 
     lines.extend(
