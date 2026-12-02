@@ -322,6 +322,74 @@ class TestLaunchFromScratchPhase1ClusterM(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
                 self.assertEqual((work / "campaign.done").read_text(encoding="utf-8").strip(), "OK")
 
+    def test_v2_1b_corpus_subpath_isolation_and_60_shard_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            # Pre-populate v1 manifest to prove CORPUS_SUBPATH=pretrain_shards/v2_1b isolates cleanly
+            v1_dir = work / "pretrain_shards" / "v1"
+            v1_dir.mkdir(parents=True, exist_ok=True)
+            (v1_dir / "manifest.json").write_text(json.dumps({"schema_version": "v1"}), encoding="utf-8")
+
+            v2_dir = work / "pretrain_shards" / "v2_1b"
+            v2_dir.mkdir(parents=True, exist_ok=True)
+            mlm_shards = []
+            for w in range(3):
+                for idx in range(15):
+                    name = f"mlm_train_w{w}_{idx:04d}.parquet"
+                    (v2_dir / name).write_bytes(b"PAR1")
+                    mlm_shards.append({"path": name, "rows": 50000})
+            dec_shards = []
+            for idx in range(11):
+                name = f"decision_train_{idx:04d}.parquet"
+                (v2_dir / name).write_bytes(b"PAR1")
+                dec_shards.append({"path": name, "rows": 20000})
+            (v2_dir / "mlm_val.parquet").write_bytes(b"PAR1")
+            (v2_dir / "decision_val.parquet").write_bytes(b"PAR1")
+            (v2_dir / "eval_firewall_receipt.json").write_text(
+                json.dumps(
+                    {
+                        "verdict": "GO",
+                        "total_violations": 0,
+                        "six_gram_collisions": 0,
+                        "karpo_kd_rows": 0,
+                        "firewall_text_hash_count": 37651,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (v2_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "pretrain_shards_v2_1b",
+                        "files": {
+                            "mlm_train_shards": mlm_shards,
+                            "mlm_val": {"path": "mlm_val.parquet"},
+                            "decision_train_shards": dec_shards,
+                            "decision_val": {"path": "decision_val.parquet"},
+                            "eval_firewall_receipt": {"path": "eval_firewall_receipt.json"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            res = _run_launcher(
+                ["--print-cmd-only"],
+                env_overrides={
+                    "WORK_ROOT": str(work),
+                    "CORPUS_SUBPATH": "pretrain_shards/v2_1b",
+                    "FORCE_SHM_AVAIL_GB": "120",
+                    "FORCE_GPU_VRAM_MIB": "97887",
+                    "TORCHRUN_BIN": "/bin/echo",
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            cmd_line = [ln for ln in res.stdout.strip().splitlines() if "train_from_scratch_herb_8gpu.py" in ln][-1]
+            tokens = shlex.split(cmd_line)
+            self.assertEqual(tokens[tokens.index("--corpus-dir") + 1], str(v2_dir))
+            self.assertEqual(tokens[tokens.index("--firewall-receipt") + 1], str(v2_dir / "eval_firewall_receipt.json"))
+
 
 if __name__ == "__main__":
     unittest.main()

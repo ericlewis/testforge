@@ -109,7 +109,9 @@ if [ "${SHM_AVAIL_GB:-0}" -lt "$MIN_SHM_GB" ] && [ "${WORK_ROOT}" = "/dev/shm/fr
   WORK_ROOT="${WORKSPACE_FALLBACK_ROOT:-/workspace/from_scratch_phase1_cluster_m}"
 fi
 
-CORPUS_DIR="${CORPUS_DIR:-$WORK_ROOT/pretrain_shards/v1}"
+CORPUS_SUBPATH="${CORPUS_SUBPATH:-pretrain_shards/v1}"
+BUCKET_OUT_SUBPATH="${BUCKET_OUT_REL:-${BUCKET_OUT_SUBPATH:-research/from_scratch_phase1_cluster_m}}"
+CORPUS_DIR="${CORPUS_DIR:-$WORK_ROOT/$CORPUS_SUBPATH}"
 OUT_DIR="${OUT_DIR:-$WORK_ROOT/out}"
 LOG_DIR="$OUT_DIR/logs"
 SENTINEL_FILE="${CAMPAIGN_DONE_PATH:-$WORK_ROOT/campaign.done}"
@@ -157,8 +159,6 @@ export PYTHONPATH="$REPO_DIR/src:$REPO_DIR:${PYTHONPATH:-}"
 
 TRAINER="${TRAINER:-$REPO_DIR/scripts/train_from_scratch_herb_8gpu.py}"
 B="${HF_BUCKET_URI:-hf://buckets/ericlewis/tern-decisions-master-v20-bucket}"
-CORPUS_SUBPATH="${CORPUS_SUBPATH:-pretrain_shards/v1}"
-BUCKET_OUT_SUBPATH="${BUCKET_OUT_REL:-${BUCKET_OUT_SUBPATH:-research/from_scratch_phase1_cluster_m}}"
 
 if [ "$DRY_RUN" != "1" ] && [ "$PLAN_ONLY" != "1" ] && [ "$PRINT_CMD_ONLY" != "1" ]; then
   echo "[cluster-m] Waiting for pip bootstrap (if still running)..."
