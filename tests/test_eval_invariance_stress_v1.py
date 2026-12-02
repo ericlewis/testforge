@@ -96,8 +96,17 @@ def test_score_invariance_predictions_perfect_and_broken_models() -> None:
     assert ov["paraphrase_flip_rate"] == 0.0
     assert ov["cf_both_correct_flip_rate"] == 1.0
     assert ov["acc_all"] == 1.0
+    assert ov["nll_all"] > 0.0
     assert ov["risk_coverage_o1"]["aurc"] == 0.0
     assert rep_ok["gates"]["verdict"] == "GO"
+
+    # Verify score index-string ("0","1","2","3") extraction maps onto ordinal level labels
+    score_probs = inv.extract_slot_probs_from_answer(
+        {"type": "score", "probabilities": {"0": 0.05, "1": 0.10, "2": 0.25, "3": 0.60}},
+        "score",
+        {"low": "low", "moderate": "moderate", "high": "high", "critical": "critical"},
+    )
+    assert score_probs == {"low": 0.05, "moderate": 0.10, "high": 0.25, "critical": 0.60}
     assert set(rep_ok["by_mode"].keys()) == {"choice", "noul", "score"}
     assert len(ov["reliability_curve_10bin"]) == 10
 

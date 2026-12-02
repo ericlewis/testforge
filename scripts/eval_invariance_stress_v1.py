@@ -956,6 +956,7 @@ def _aggregate_group(
     qtypes_all: list[int] = []
     briers_all: list[float] = []
     briers_unif: list[float] = []
+    nlls_all: list[float] = []
     hits_all: list[int] = []
     confs_all: list[float] = []
     chance_all: list[float] = []
@@ -976,6 +977,7 @@ def _aggregate_group(
         qtypes_all.append(KIND_TO_TYPE_ID.get(str(r.get("kind", "choice")), 0))
         briers_all.append(_brier_multiclass(v, gidx))
         briers_unif.append(1.0 - 1.0 / k)  # exact uniform multiclass Brier = (1 - 1/K)
+        nlls_all.append(float(-math.log(max(float(v[gidx]), 1e-12))))
         hits_all.append(int(int(np.argmax(v)) == gidx))
         confs_all.append(float(np.max(v)))
         chance_all.append(1.0 / k)
@@ -1036,7 +1038,7 @@ def _aggregate_group(
         "brier_all": round(brier_all, 5),
         "brier_skill_score": round(brier_skill, 5),
         "ece_all": round(float(ev.get("ece", 0.0)), 5),
-        "nll_all": round(float(ev.get("nll", 0.0)), 5),
+        "nll_all": round(float(np.mean(nlls_all)) if nlls_all else 0.0, 5),
         "risk_coverage_o1": rc_o1,
         "risk_coverage_o4": rc_o4,
     }
@@ -1201,6 +1203,33 @@ def render_invariance_markdown(report: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def extract_slot_probs_from_answer(
+    ans: Mapping[str, Any],
+    kind: str,
+    options: Mapping[str, Any],
+) -> dict[str, float]:
+    """Extract slot-keyed probabilities from `HerbForDecisions.ask_many` across choice/noul/score."""
+    if kind == "noul":
+        if "noul" in ans:
+            p_t = max(0.0, min(1.0, float(ans["noul"])))
+        elif isinstance(ans.get("probabilities"), Mapping) and "true" in ans["probabilities"]:
+            p_t = max(0.0, min(1.0, float(ans["probabilities"]["true"])))
+        else:
+            p_t = 0.5
+        return {"false": 1.0 - p_t, "true": p_t}
+    raw_probs = dict(ans.get("probabilities") or {})
+    if kind == "score":
+        # HerbForDecisions.ask_many keys `score` probabilities by ordinal index strings ("0","1",...)
+        out: dict[str, float] = {}
+        for i, lk in enumerate(options.keys()):
+            if lk in raw_probs:
+                out[lk] = float(raw_probs[lk])
+            elif str(i) in raw_probs:
+                out[lk] = float(raw_probs[str(i)])
+        return out
+    return {str(k): float(v) for k, v in raw_probs.items()}
+
+
 def predict_rows_with_herb(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -1244,18 +1273,9 @@ def predict_rows_with_herb(
                 qspec["options"] = dict(row["options"])
             elif kind == "score":
                 qspec["levels"] = list(row["options"].keys())
-            ans_map = model.ask_many(row["state"], {"q": qspec}, orders=1)
-            ans = ans_map.get("q") or {}
-            if kind == "noul":
-                if "noul" in ans:
-                    p_t = max(0.0, min(1.0, float(ans["noul"])))
-                elif isinstance(ans.get("probabilities"), Mapping) and "true" in ans["probabilities"]:
-                    p_t = max(0.0, min(1.0, float(ans["probabilities"]["true"])))
-                else:
-                    p_t = 0.5
-                slot_probs = {"false": 1.0 - p_t, "true": p_t}
-            else:
-                slot_probs = dict(ans.get("probabilities") or {})
+            ans_raw = model.ask_many(row["state"], [qspec], orders=1)
+            ans = (ans_raw[0] if isinstance(ans_raw, list) and ans_raw else (ans_raw.get("q") if isinstance(ans_raw, Mapping) else {})) or {}
+            slot_probs = extract_slot_probs_from_answer(ans, kind, row["options"])
             preds[str(row["id"])] = map_slot_probs_to_choice_ids(slot_probs, row["slot_to_choice_id"])
             if progress_every > 0 and (idx % progress_every == 0 or idx == len(rows)):
                 print(
