@@ -149,3 +149,26 @@ Arm & Real Acc@50 & Real mIoU & Real Pt Acc & Real Absent FP & Sealed Acc@50 & S
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Dual-Domain Grounding Breakthrough: Mask-Adaptive 2D Peak Window (\texttt{51c1318})}
+
+Fixed peak-window radii proved structurally misaligned across domains: \texttt{MAX\_R=0.26} clipped full-frame real objects (\texttt{w35\_box\_warm}: $4.00\%$ \texttt{Acc@50} / $0.1842$ mIoU on blind \texttt{REAL200}), whereas fixed \texttt{MAX\_R=1.00} allowed 1D \texttt{y\_head}/\texttt{x\_head} marginals to bleed onto distant distractors on small synthetic \texttt{SEALED150} icons (\texttt{arm\_bliss\_from\_buttercup\_unclamped\_r1}: $28.33\%$ \texttt{Acc@50} / $0.3679$ mIoU).
+Introducing a zero-new-parameter Mask-Adaptive 2D 4-Connected FWHM Peak Window (\texttt{51c1318}, \texttt{rel\_ratio=0.50}, \texttt{abs\_min=0.20}, \texttt{pad=0.06}, \texttt{min\_r=0.14}) derives per-side decoding radii directly from the \texttt{mask\_prob} connected component around \texttt{(py\_peak, px\_peak)}, keeping tight bounds on small icons while opening to full frame on large real photographs.
+Across all three warm-started \texttt{shard\_00..03} ($16{,}000$ rows, \texttt{shard\_04} strictly held out) \texttt{box\_lora} checkpoints (\texttt{box\_adaptive\_51c1318\_qa\_cert\_20261202.json}, Table~\ref{tab:adaptive_fwhm_51c1318}), every arm simultaneously cleared $\ge 0.55$ mIoU and $\le 10.0\%$ \texttt{absent\_fp\_rate} on both \texttt{SEALED150} and blind \texttt{REAL200} with exact $0.0/0.0$ text and VQA drift (\texttt{336} BF16 \texttt{box\_lora} + \texttt{85} BF16 \texttt{box\_head} tensors), led by champion \texttt{arm\_bliss\_from\_buttercup\_unclamped\_r1} at $70.00\%$ \texttt{Acc@50} / $0.5915$ mIoU on \texttt{SEALED150} and $66.67\%$ \texttt{Acc@50} ($16.7\times$) / $0.5582$ mIoU ($3.03\times$) on blind \texttt{REAL200} (\texttt{UNCONDITIONAL GO}).
+
+\begin{table}[h]
+\centering
+\caption{Dual-domain \texttt{box\_lora} certification under Mask-Adaptive 2D FWHM decoding (\texttt{51c1318}) vs.\ fixed \texttt{MAX\_R=0.26} (\texttt{0.0/0.0} text/VQA drift).}
+\label{tab:adaptive_fwhm_51c1318}
+\scriptsize
+\begin{tabular}{lcccc}
+\toprule
+Candidate (\texttt{51c1318} unless noted) & \texttt{SEALED150} Acc@50 / Acc@75 & \texttt{SEALED150} mIoU / Pt / AFP & Blind \texttt{REAL200} Acc@50 / Acc@75 & Blind \texttt{REAL200} mIoU / Pt / AFP \\
+\midrule
+\textbf{\texttt{arm\_bliss\_from\_buttercup\_unclamped\_r1}} & $\mathbf{70.00\%} / \mathbf{32.50\%}$ & $\mathbf{0.5915} / \mathbf{91.67\%} / 6.67\%$ & $\mathbf{66.67\%} / \mathbf{30.00\%}$ & $\mathbf{0.5582} / 82.00\% / 10.00\%$ \\
+\texttt{arm\_buttercup\_lr6e5\_p70} & $67.50\% / 30.83\%$ & $0.5698 / 87.50\% / 10.00\%$ & $64.00\% / 27.33\%$ & $0.5527 / 81.33\% / \mathbf{8.00\%}$ \\
+\texttt{arm\_bliss\_unclamped\_r1} & $65.00\% / 24.17\%$ & $0.5567 / 89.17\% / \mathbf{3.33\%}$ & $66.00\% / 25.33\%$ & $0.5538 / \mathbf{84.00\%} / 10.00\%$ \\
+\texttt{w35\_box\_warm} (\texttt{MAX\_R=0.26} inc.) & $55.00\% / 20.83\%$ & $0.5100 / 88.33\% / 6.67\%$ & $4.00\% / \text{---}$ & $0.1842 / 78.67\% / 10.00\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
