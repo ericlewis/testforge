@@ -34,7 +34,7 @@ DEFAULT_MIN_REPLICA = 1
 DEFAULT_MAX_REPLICA = 5
 DEFAULT_SCALE_TO_ZERO_TIMEOUT = 15
 PLAYGROUND_PROTECTED_ENDPOINTS = frozenset({"herb-150m-rs"})
-PRODUCTION_ALWAYS_ON_ENDPOINTS = frozenset({"herb-150m-rs", "herb-omni", "herb-380m-rs"})
+PRODUCTION_ALWAYS_ON_ENDPOINTS = frozenset({"herb-150m-rs", "herb-omni", "herb-380m-rs", "herb-omni-v3-rs"})
 
 DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
     "herb-380m-rs": {
@@ -49,10 +49,33 @@ DEPLOY_PRESETS: dict[str, dict[str, Any]] = {
         "max_replica": 5,
         "endpoint_type": "public",
         "runtime": "rust",
-        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-9ce0b6b",
+        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-fc4b598",
         "port": 8000,
         "health_route": "/health",
-        "env": ["HERB_WARMUP=true"],
+        "env": ["HERB_WARMUP=true", "HERB_MAX_SEQ_LEN=32768"],
+    },
+    "herb-omni-v3-rs": {
+        "repo": "ericlewis/herb-omni-v3",
+        "name": "herb-omni-v3-rs",
+        "namespace": "ericlewis",
+        "vendor": "aws",
+        "region": "us-east-1",
+        "instance_type": "nvidia-l4",
+        "instance_size": "x1",
+        "min_replica": 1,
+        "max_replica": 5,
+        "endpoint_type": "public",
+        "runtime": "rust",
+        "image_url": "ghcr.io/ericlewis/herb-serve:rust-sha-044bdd2",
+        "port": 8000,
+        "health_route": "/health",
+        "env": [
+            "HERB_WARMUP=true",
+            "HERB_MAX_SEQ_LEN=32768",
+            "HERB_MODEL_ID=herb-omni-v3",
+            "HERB_MODEL_NAME=herb-omni-v3",
+            "HERB_MODEL_ALIASES=herb-omni-v3,herb-omni-v3-latest,ericlewis/herb-omni-v3",
+        ],
     },
 }
 
@@ -100,6 +123,8 @@ def _parse_env_vars(args: argparse.Namespace) -> dict[str, str]:
     elif args.compile:
         env_vars["HERB_COMPILE"] = "1"
         env_vars["HERB_COMPILE_MODE"] = args.compile_mode
+    if getattr(args, "max_seq_len", None) is not None:
+        env_vars["HERB_MAX_SEQ_LEN"] = str(args.max_seq_len)
     for item in args.env or []:
         if "=" not in item:
             raise ValueError(f"Invalid --env entry {item!r}; expected KEY=VAL.")
@@ -878,6 +903,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--prebuilt", action="store_true", help="Image already contains server.py + requirements; skip pip install.")
     p.add_argument("--compile", action="store_true", help="Enable HERB_COMPILE=1 on the endpoint.")
     p.add_argument("--compile-mode", default="reduce-overhead")
+    p.add_argument("--max-seq-len", type=int, default=None, help="Set HERB_MAX_SEQ_LEN (e.g. 32768) on the endpoint.")
     p.add_argument("--env", action="append", default=[], help="Extra KEY=VAL container environment variable.")
     p.add_argument("--registry-username", default=None)
     p.add_argument("--registry-password", default=None)
