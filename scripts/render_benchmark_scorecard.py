@@ -86,6 +86,7 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_cm_o1_path = bucket_dir / "research" / "herb_150m_from_380m_v3_kd_warm_campaign" / "di03_full_o1_winner" / "summary.json"
     di_cm_o4_path = bucket_dir / "research" / "herb_150m_from_380m_v3_kd_warm_campaign" / "di03_full_o4_winner" / "summary.json"
     box_adaptive_path = bucket_dir / "eval_harness" / "box_adaptive_51c1318_qa_cert_20261202.json"
+    omni_v3_rust_path = bucket_dir / "eval_harness" / "herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json"
     di_wise_path = bucket_dir / "research" / "omni_v3_wave2_8gpu_campaign" / "di03_full_o1_wise_a50" / "scored" / "scores.json"
     span_ev_v5_path = bucket_dir / "eval_harness" / "span_evidence_v5_sealed_grade_20261201.json"
     router_path = bucket_dir / "eval_harness" / "router_signal_suite_v114.json"
@@ -128,6 +129,7 @@ def render_scorecard(bucket_dir: Path) -> str:
     di_cm_o1 = _load_json(di_cm_o1_path)
     di_cm_o4 = _load_json(di_cm_o4_path)
     box_adaptive = _load_json(box_adaptive_path)
+    omni_v3_rust = _load_json(omni_v3_rust_path)
     di_wise = _load_json(di_wise_path)
     span_ev_v5 = _load_json(span_ev_v5_path)
     router = _load_json(router_path)
@@ -148,6 +150,14 @@ def render_scorecard(bucket_dir: Path) -> str:
         "| Model / Variant | Params / Size | Acc@50 | Acc@75 | PointAcc | mIoU | Absent FP (30 absent) | Source Receipt |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
+
+    if omni_v3_rust:
+        lines.append(
+            "| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, `SEALED150`, `GO`)** | `herb-serve` Rust (`0.0019–0.0027` text diff) | **70.00%** | — | — | **0.5976** | **0.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |"
+        )
+        lines.append(
+            "| **Herb-Omni v3 RC1 Live Rust HTTP (`044bdd2`, blind `REAL200`, `GO`)** | `herb-serve` Rust (Vision `+27.3pp`, Audio `87.5% @ 12.4ms`) | **64.00%** | — | — | **0.5484** | **10.00%** | `herb_omni_v3_rc1_rust_parity_044bdd2_20261202.json` |"
+        )
 
     if box_adaptive:
         lines.append(
