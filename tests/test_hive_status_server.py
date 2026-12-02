@@ -18,6 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
 from scripts.hive_status_server import (
     HiveStatusCollector,
     HiveStatusServer,
+    SparkGpuCache,
     sanitize_payload,
     scrub_text,
 )
@@ -52,10 +53,21 @@ class HiveStatusServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             HiveStatusServer(
                 ("127.0.0.1", 0),
-                collector=HiveStatusCollector(edge_health_fn=lambda: []),
+                collector=HiveStatusCollector(
+                    edge_health_fn=lambda: [],
+                    spark_gpu_fn=lambda: {},
+                    diagnostics_fn=lambda: {},
+                ),
                 bearer_token=None,
                 allow_insecure_no_auth=False,
             )
+
+    def test_spark_gpu_cache_excludes_bolt_nodes(self) -> None:
+        cache = SparkGpuCache()
+        node, entry = cache._probe_one("bolt-1")
+        self.assertEqual(node, "bolt-1")
+        self.assertEqual(entry["gpu_probe_status"], "excluded")
+        self.assertIsNone(entry["gpu_util_pct"])
 
     def test_sanitize_payload_scrubs_keys_and_inline_tokens(self) -> None:
         dirty = {
@@ -90,6 +102,8 @@ class HiveStatusServerTests(unittest.TestCase):
                 hf_fn=lambda: [],
                 ops_fn=lambda: ([], []),
                 edge_health_fn=lambda: [],
+                spark_gpu_fn=lambda: {},
+                diagnostics_fn=lambda: {},
             )
             server, thread, base = _start_test_server(collector, dashboard_dir=dash_dir)
             try:
@@ -187,6 +201,19 @@ class HiveStatusServerTests(unittest.TestCase):
             edge_health_fn=lambda: [
                 {"model": "herb-150m", "status": "ok", "http_status": 200, "rtt_ms": 41.2, "backend": "rust-candle", "checked_at": "2026-12-02T21:30:00Z"}
             ],
+            spark_gpu_fn=lambda: {
+                "banana": {
+                    "gpu_util_pct": 97,
+                    "vram_used_mb": 42100,
+                    "vram_total_mb": 122880,
+                    "gpu_checked_at": "2026-12-02T21:52:00Z",
+                    "gpu_probe_status": "ok",
+                }
+            },
+            diagnostics_fn=lambda: {
+                "diagnostic_1": {"name": "Diagnostic 1", "status": "active", "owner": "vp-evals", "metrics": {}},
+                "diagnostic_2": {"name": "Diagnostic 2", "status": "active", "owner": "vp-perf", "metrics": {"max_seq_len": 16384}},
+            },
         )
         server, thread, base = _start_test_server(collector)
         try:
@@ -228,9 +255,14 @@ class HiveStatusServerTests(unittest.TestCase):
             roster_by_node = {r["node"]: r for r in data["sparks"]["roster"]}
             self.assertEqual(len(roster_by_node), 8)
             self.assertEqual(roster_by_node["banana"]["status"], "claimed")
+            self.assertEqual(roster_by_node["banana"]["gpu_util_pct"], 97)
+            self.assertEqual(roster_by_node["banana"]["vram_used_mb"], 42100)
+            self.assertEqual(roster_by_node["banana"]["gpu_probe_status"], "ok")
             self.assertEqual(roster_by_node["breeze"]["status"], "resident")
             self.assertNotIn("bolt-1", roster_by_node)
             self.assertEqual(data["edge_health"][0]["model"], "herb-150m")
+            self.assertEqual(data["diagnostics"]["diagnostic_2"]["metrics"]["max_seq_len"], 16384)
+            self.assertGreaterEqual(len(data["pod_activity"]), 2)
             self.assertGreaterEqual(len(data["benchmarks"]), 3)
             raw_json = json.dumps(data)
             self.assertNotIn("hf_secretToken123456", raw_json)
@@ -267,6 +299,8 @@ class HiveStatusServerTests(unittest.TestCase):
             hf_fn=lambda: [],
             ops_fn=lambda: ([], []),
             edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
         )
         server, thread, base = _start_test_server(
             collector,

@@ -377,6 +377,74 @@ html, body {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+.spark-metrics {
+  display: grid;
+  gap: 4px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(203, 235, 134, 0.08);
+}
+.spark-metric-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.spark-bar-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+.spark-bar-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--emerald), var(--lime));
+  transition: width 0.35s ease;
+}
+.spark-bar-fill.is-warn { background: var(--warn); }
+.spark-bar-fill.is-danger { background: var(--coral); }
+
+/* Diagnostics 1 & 2 Scoreboard */
+.diag-grid {
+  display: grid;
+  gap: 10px;
+}
+.diag-card {
+  background: var(--well);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 7px;
+}
+.diag-card.is-pass { border-color: rgba(60, 208, 140, 0.36); }
+.diag-card.is-warn { border-color: rgba(245, 184, 65, 0.38); }
+.diag-card.is-running { border-color: rgba(90, 200, 250, 0.36); }
+.diag-headline {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.diag-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.diag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+.diag-chip strong { color: var(--lime); }
 
 /* Ops Feed */
 .feed-list {
