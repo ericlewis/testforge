@@ -106,6 +106,14 @@ ARMS=(
   "ch150_kd_s3000_wsd1_s8"
 )
 
+EXTRA_KD_ARGS=()
+if [ -n "${HERB_150M_KD_STEPS:-}" ]; then
+  EXTRA_KD_ARGS+=(--steps "$HERB_150M_KD_STEPS")
+fi
+if [ -n "${HERB_150M_KD_HEAD_WARMUP_STEPS:-}" ]; then
+  EXTRA_KD_ARGS+=(--head-warmup-steps "$HERB_150M_KD_HEAD_WARMUP_STEPS")
+fi
+
 echo "[h150-kd] Stage 1: Launching 8 Parallel Phase B 380M->150M KD Arms at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 PIDS=()
 for gpu in "${!ARMS[@]}"; do
@@ -119,6 +127,7 @@ for gpu in "${!ARMS[@]}"; do
     --bucket-root "$PACK_DIR" \
     --grad-accum "${HERB_150M_KD_GRAD_ACCUM:-16}" \
     --max-seq-len "${HERB_150M_KD_MAX_SEQ_LEN:-4096}" \
+    "${EXTRA_KD_ARGS[@]}" \
     --out-dir "$OUT_DIR/$arm" \
     > "$OUT_DIR/${arm}.log" 2>&1 &
   PIDS+=($!)
@@ -194,8 +203,8 @@ for jh in sorted(out.glob("*/joint_head.safetensors")):
 print(f"[h150-kd] Verified scalar rank_gate () across {checked} exported checkpoints (PASS)")
 PYEOF
 
-# Run grade_v115_candidate.py on soup_h150_v2_kd_top3 + top-3 individuals
-if [ -f "$GRADER" ]; then
+# Run grade_v115_candidate.py on soup_h150_v2_kd_top3 + top-3 individuals unless skipped
+if [ "${SKIP_GRADE_V115:-0}" != "1" ] && [ -f "$GRADER" ]; then
   INC_JSON="$OUT_DIR/grades/incumbent_v114_baseline.json"
   CUDA_VISIBLE_DEVICES=0 "$PY_BIN" "$GRADER" --baseline-only \
     --entity-other-sealed "$DATA_DIR/data_packs/entity_other_v1/eval_sealed.jsonl" \
