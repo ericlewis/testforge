@@ -351,6 +351,130 @@ impl UltrabertLayer {
     }
 
     #[cfg(feature = "flash-attn")]
+    fn forward_varlen_prefix_kv(
+        &self,
+        hidden_states: &Tensor, // [S, hidden_size]
+        cos_tok: &Tensor,       // [S, head_dim / 2]
+        sin_tok: &Tensor,       // [S, head_dim / 2]
+        cu_seqlens: &Tensor,    // [2] U32 ([0, S])
+        prefix_len: usize,
+        adapter_name: Option<&str>,
+    ) -> Result<(Tensor, (Tensor, Tensor))> {
+        let residual = hidden_states;
+        let normed = rms_norm(hidden_states, &self.input_layernorm, self.rms_norm_eps)?;
+        let q = self
+            .q_proj
+            .forward(&normed, adapter_name)?
+            .reshape((1, prefix_len, self.num_heads, self.head_dim))?
+            .contiguous()?;
+        let k = self
+            .k_proj
+            .forward(&normed, adapter_name)?
+            .reshape((1, prefix_len, self.num_kv_heads, self.head_dim))?
+            .contiguous()?;
+        let v = self
+            .v_proj
+            .forward(&normed, adapter_name)?
+            .reshape((prefix_len, self.num_kv_heads, self.head_dim))?
+            .contiguous()?;
+        let q = rotary_emb::rope_thd(&q, cos_tok, sin_tok)?.squeeze(0)?;
+        let k = rotary_emb::rope_thd(&k, cos_tok, sin_tok)?.squeeze(0)?;
+
+        let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+        let attn_out = candle_flash_attn::flash_attn_varlen_windowed(
+            &q,
+            &k,
+            &v,
+            cu_seqlens,
+            cu_seqlens,
+            prefix_len,
+            prefix_len,
+            scale,
+            self.local_window,
+            self.local_window,
+        )?;
+        let attn_out = attn_out.reshape((prefix_len, self.num_heads * self.head_dim))?;
+        let attn_out = self.o_proj.forward(&attn_out, adapter_name)?;
+        let hidden_states = (residual + attn_out)?;
+        let residual = &hidden_states;
+        let normed = rms_norm(&hidden_states, &self.post_attention_layernorm, self.rms_norm_eps)?;
+        let mlp_out = self.mlp(&normed, adapter_name)?;
+        Ok(((residual + mlp_out)?, (k, v)))
+    }
+
+    #[cfg(feature = "flash-attn")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_varlen_with_prefix_kv(
+        &self,
+        hidden_states: &Tensor, // [total_q, hidden_size]
+        cos_tok: &Tensor,       // [total_q, head_dim / 2]
+        sin_tok: &Tensor,       // [total_q, head_dim / 2]
+        k_prefix: &Tensor,      // [S, num_kv_heads, head_dim]
+        v_prefix: &Tensor,      // [S, num_kv_heads, head_dim]
+        q_ranges: &[(usize, usize)],
+        cu_seqlens_q: &Tensor,
+        cu_seqlens_k: &Tensor,
+        max_seqlen_q: usize,
+        max_seqlen_k: usize,
+        adapter_name: Option<&str>,
+    ) -> Result<Tensor> {
+        let (total_q, _) = hidden_states.dims2()?;
+        let residual = hidden_states;
+        let normed = rms_norm(hidden_states, &self.input_layernorm, self.rms_norm_eps)?;
+        let q = self
+            .q_proj
+            .forward(&normed, adapter_name)?
+            .reshape((1, total_q, self.num_heads, self.head_dim))?
+            .contiguous()?;
+        let k_q = self
+            .k_proj
+            .forward(&normed, adapter_name)?
+            .reshape((1, total_q, self.num_kv_heads, self.head_dim))?
+            .contiguous()?;
+        let v_q = self
+            .v_proj
+            .forward(&normed, adapter_name)?
+            .reshape((total_q, self.num_kv_heads, self.head_dim))?
+            .contiguous()?;
+        let q = rotary_emb::rope_thd(&q, cos_tok, sin_tok)?.squeeze(0)?;
+        let k_q = rotary_emb::rope_thd(&k_q, cos_tok, sin_tok)?.squeeze(0)?;
+
+        let mut k_parts: Vec<Tensor> = Vec::with_capacity(q_ranges.len() * 2);
+        let mut v_parts: Vec<Tensor> = Vec::with_capacity(q_ranges.len() * 2);
+        for &(qs, ql) in q_ranges {
+            k_parts.push(k_prefix.clone());
+            v_parts.push(v_prefix.clone());
+            if ql > 0 {
+                k_parts.push(k_q.narrow(0, qs, ql)?);
+                v_parts.push(v_q.narrow(0, qs, ql)?);
+            }
+        }
+        let k_all = Tensor::cat(&k_parts, 0)?;
+        let v_all = Tensor::cat(&v_parts, 0)?;
+
+        let scale = (1.0 / (self.head_dim as f64).sqrt()) as f32;
+        let attn_out = candle_flash_attn::flash_attn_varlen_windowed(
+            &q,
+            &k_all,
+            &v_all,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seqlen_q,
+            max_seqlen_k,
+            scale,
+            self.local_window,
+            self.local_window,
+        )?;
+        let attn_out = attn_out.reshape((total_q, self.num_heads * self.head_dim))?;
+        let attn_out = self.o_proj.forward(&attn_out, adapter_name)?;
+        let hidden_states = (residual + attn_out)?;
+        let residual = &hidden_states;
+        let normed = rms_norm(&hidden_states, &self.post_attention_layernorm, self.rms_norm_eps)?;
+        let mlp_out = self.mlp(&normed, adapter_name)?;
+        Ok((residual + mlp_out)?)
+    }
+
+    #[cfg(feature = "flash-attn")]
     fn forward_varlen(
         &self,
         hidden_states: &Tensor, // [total_tokens, hidden_size]
@@ -1788,6 +1912,159 @@ impl UltrabertBackbone {
             total_qo_tokens,
         })
     }
+
+    #[cfg(feature = "flash-attn")]
+    pub fn encode_state_prefix_kv(
+        &self,
+        prefix_ids: &[u32],
+        adapter_name: Option<&str>,
+    ) -> Result<StatePrefixKv> {
+        let prefix_len = prefix_ids.len();
+        if prefix_len == 0 || prefix_len > self.max_pos {
+            anyhow::bail!("Invalid prefix_len={prefix_len} (max_pos={})", self.max_pos);
+        }
+        let ids_t = Tensor::from_vec(prefix_ids.to_vec(), prefix_len, &self.device)?;
+        let mut hidden = self.embed_tokens.forward(&ids_t)?;
+        let cu_seqlens = Tensor::from_vec(vec![0u32, prefix_len as u32], 2, &self.device)?;
+        let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
+        for (&key, cache) in &self.rope_caches {
+            rope_tok.insert(
+                key,
+                (
+                    cache.cos.narrow(0, 0, prefix_len)?.contiguous()?,
+                    cache.sin.narrow(0, 0, prefix_len)?.contiguous()?,
+                ),
+            );
+        }
+        let mut layer_kv = Vec::with_capacity(self.num_layers);
+        for layer in &self.layers {
+            let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
+            let (next_h, kv) = layer.forward_varlen_prefix_kv(
+                &hidden,
+                cos_t,
+                sin_t,
+                &cu_seqlens,
+                prefix_len,
+                adapter_name,
+            )?;
+            hidden = next_h;
+            layer_kv.push(kv);
+        }
+        Ok(StatePrefixKv {
+            prefix_len,
+            layer_kv,
+        })
+    }
+
+    #[cfg(feature = "flash-attn")]
+    pub fn forward_tapped_spans_with_prefix_kv(
+        &self,
+        prefix_kv: &StatePrefixKv,
+        suffix_passes: &[SequencePass],
+        selected_indices: &[usize],
+        adapter_name: Option<&str>,
+    ) -> Result<PackedTappedSpans> {
+        let b_sz = suffix_passes.len();
+        if b_sz == 0 {
+            return Ok(PackedTappedSpans {
+                layer_taps: Vec::new(),
+                stacked_bf16_taps: None,
+                item_windows: Vec::new(),
+                total_qo_tokens: 0,
+            });
+        }
+        let s_len = prefix_kv.prefix_len;
+        let mut flat_ids: Vec<u32> = Vec::new();
+        let mut flat_pos: Vec<u32> = Vec::new();
+        let mut q_ranges: Vec<(usize, usize)> = Vec::with_capacity(b_sz);
+        let mut cu_q_vec: Vec<u32> = Vec::with_capacity(b_sz + 1);
+        let mut cu_k_vec: Vec<u32> = Vec::with_capacity(b_sz + 1);
+        cu_q_vec.push(0);
+        cu_k_vec.push(0);
+        let mut max_seqlen_q = 0usize;
+        let mut total_k = 0usize;
+        let mut item_windows: Vec<(usize, usize, usize)> = Vec::with_capacity(b_sz);
+
+        for pass in suffix_passes {
+            let ql = pass.unpadded_len;
+            if s_len + ql > self.max_pos {
+                anyhow::bail!("s_len + ql ({}) exceeds max_pos={}", s_len + ql, self.max_pos);
+            }
+            let qs = flat_ids.len();
+            flat_ids.extend_from_slice(&pass.input_ids[..ql]);
+            for pos in s_len..(s_len + ql) {
+                flat_pos.push(pos as u32);
+            }
+            q_ranges.push((qs, ql));
+            item_windows.push((qs, 0, ql));
+            max_seqlen_q = max_seqlen_q.max(ql);
+            cu_q_vec.push(flat_ids.len() as u32);
+            total_k += s_len + ql;
+            cu_k_vec.push(total_k as u32);
+        }
+
+        let total_q = flat_ids.len();
+        let max_seqlen_k = s_len + max_seqlen_q;
+        let ids_t = Tensor::from_vec(flat_ids, total_q, &self.device)?;
+        let mut hidden = self.embed_tokens.forward(&ids_t)?;
+        let cu_q = Tensor::from_vec(cu_q_vec, b_sz + 1, &self.device)?;
+        let cu_k = Tensor::from_vec(cu_k_vec, b_sz + 1, &self.device)?;
+        let pos_ids = Tensor::from_vec(flat_pos, total_q, &self.device)?;
+        let mut rope_tok: HashMap<u64, (Tensor, Tensor)> = HashMap::new();
+        for (&key, cache) in &self.rope_caches {
+            rope_tok.insert(
+                key,
+                (
+                    cache.cos.index_select(&pos_ids, 0)?.contiguous()?,
+                    cache.sin.index_select(&pos_ids, 0)?.contiguous()?,
+                ),
+            );
+        }
+
+        let wanted: HashSet<usize> = selected_indices.iter().copied().collect();
+        let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(selected_indices.len());
+        let last_idx = self.num_layers.saturating_sub(1);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (cos_t, sin_t) = &rope_tok[&layer.rope_key];
+            let (ref kp, ref vp) = prefix_kv.layer_kv[i];
+            hidden = layer.forward_varlen_with_prefix_kv(
+                &hidden,
+                cos_t,
+                sin_t,
+                kp,
+                vp,
+                &q_ranges,
+                &cu_q,
+                &cu_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                adapter_name,
+            )?;
+            if i < last_idx && wanted.contains(&i) {
+                captured.insert(i, hidden.to_dtype(DType::F32)?);
+            }
+        }
+        if wanted.contains(&last_idx) {
+            let tap = rms_norm(&hidden, &self.norm, self.rms_norm_eps)?.to_dtype(DType::F32)?;
+            captured.insert(last_idx, tap);
+        }
+        let mut layer_taps = Vec::with_capacity(selected_indices.len());
+        for &idx in selected_indices {
+            layer_taps.push(captured[&idx].clone());
+        }
+        Ok(PackedTappedSpans {
+            layer_taps,
+            stacked_bf16_taps: None,
+            item_windows,
+            total_qo_tokens: total_q,
+        })
+    }
+}
+
+#[cfg(feature = "flash-attn")]
+pub struct StatePrefixKv {
+    pub prefix_len: usize,
+    pub layer_kv: Vec<(Tensor, Tensor)>,
 }
 
 #[cfg(test)]

@@ -1565,6 +1565,46 @@ impl HerbEngine {
         Ok(out)
     }
 
+    #[cfg(feature = "flash-attn")]
+    pub fn encode_state_prefix_kv(&self, prefix_ids: &[u32]) -> Result<ultrabert::StatePrefixKv> {
+        self.backbone.encode_state_prefix_kv(prefix_ids, None)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    pub fn score_batch_with_prefix_kv(
+        &self,
+        prefix_kv: &ultrabert::StatePrefixKv,
+        suffix_passes: &[SequencePass],
+        calibrate: bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        if suffix_passes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let packed_taps = self.backbone.forward_tapped_spans_with_prefix_kv(
+            prefix_kv,
+            suffix_passes,
+            &self.head.selected_indices,
+            None,
+        )?;
+        let q_spans: Vec<(usize, usize)> = suffix_passes.iter().map(|p| p.q_span).collect();
+        let o_spans: Vec<Vec<(usize, usize)>> =
+            suffix_passes.iter().map(|p| p.o_spans.clone()).collect();
+        let q_types: Vec<usize> = suffix_passes.iter().map(|p| p.q_type_id).collect();
+        let head_out =
+            self.head
+                .score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
+        let logits_rows: Vec<Vec<f32>> = head_out.logits_2d.to_vec2()?;
+        let mut out = Vec::with_capacity(suffix_passes.len());
+        for (b, row) in logits_rows.into_iter().enumerate() {
+            let mut slice = row[..head_out.k_list[b]].to_vec();
+            if calibrate {
+                self.apply_calibrator(&mut slice, q_types[b], false, false);
+            }
+            out.push(slice);
+        }
+        Ok(out)
+    }
+
     /// Run a batch of bounding-box questions sharing cached `MediaContext`(s) in a SINGLE
     /// varlen FlashAttention-2 UltraBERT backbone pass, while also deduplicating `state`
     /// tokenization and image-only `BoxImageStaticFeats` per unique `MediaContext`.

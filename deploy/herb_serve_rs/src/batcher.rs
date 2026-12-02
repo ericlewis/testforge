@@ -38,9 +38,9 @@ impl Default for BatcherConfig {
 struct BatchItem {
     pass: SequencePass,
     calibrate: bool,
-    /// Reply carries `(logits, pure_gpu_batch_ms)` so `Server-Timing` can report
-    /// `queue;dur` (channel + coalesce wait) separately from `infer;dur` (GPU `score_batch`).
-    reply: oneshot::Sender<Result<(Vec<f32>, f64)>>,
+    /// Reply carries `(logits, batch_id, pure_gpu_batch_ms)` so `Server-Timing` can
+    /// deduplicate shared micro-batches and sum split micro-batches accurately.
+    reply: oneshot::Sender<Result<(Vec<f32>, u64, f64)>>,
 }
 
 struct MediaEncodeJob {
@@ -275,19 +275,25 @@ impl DynamicBatcher {
             .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
 
         let mut results = Vec::with_capacity(receivers.len());
-        let mut gpu_ms: f64 = 0.0;
+        let mut timing_samples: Vec<(u64, f64)> = Vec::with_capacity(receivers.len());
         for rx in receivers {
-            let (logits, batch_gpu_ms) = rx
+            let (logits, batch_id, batch_gpu_ms) = rx
                 .await
                 .map_err(|_| anyhow!("inference batcher dropped response channel"))??;
-            // All items in a single-batch request share the same batch_gpu_ms; take max across items.
-            if batch_gpu_ms > gpu_ms {
-                gpu_ms = batch_gpu_ms;
-            }
+            timing_samples.push((batch_id, batch_gpu_ms));
             results.push(logits);
         }
+        let gpu_ms = aggregate_batch_gpu_ms(&timing_samples);
         Ok((results, gpu_ms))
     }
+}
+
+fn aggregate_batch_gpu_ms(samples: &[(u64, f64)]) -> f64 {
+    let mut seen: HashMap<u64, f64> = HashMap::new();
+    for &(batch_id, ms) in samples {
+        seen.entry(batch_id).or_insert(ms);
+    }
+    seen.values().sum()
 }
 
 fn fits_token_budget(
@@ -353,6 +359,7 @@ fn worker_loop(
     let mut pending: Option<WorkerMsg> = None;
     let mut score_backlog: VecDeque<BatchItem> = VecDeque::new();
     let mut concurrent_until: Option<Instant> = None;
+    let mut next_score_batch_id: u64 = 1;
 
     loop {
         let had_prequeued = !score_backlog.is_empty() || pending.is_some();
@@ -653,11 +660,13 @@ fn worker_loop(
                 replies.push(item.reply);
             }
             let t_gpu = Instant::now();
+            let batch_id = next_score_batch_id;
+            next_score_batch_id = next_score_batch_id.wrapping_add(1).max(1);
             match engine.score_batch(&passes, calibrate) {
                 Ok(all_logits) => {
                     let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
                     for (reply, logits) in replies.into_iter().zip(all_logits.into_iter()) {
-                        let _ = reply.send(Ok((logits, gpu_ms)));
+                        let _ = reply.send(Ok((logits, batch_id, gpu_ms)));
                     }
                 }
                 Err(err) => {
@@ -671,5 +680,20 @@ fn worker_loop(
         if !rx.is_empty() || !score_backlog.is_empty() || pending.is_some() {
             concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aggregate_batch_gpu_ms;
+
+    #[test]
+    fn test_aggregate_batch_gpu_ms_sums_split_microbatches() {
+        // 4 items split across 2 micro-batches (batch_id 1 and 2): deduplicate within batch, sum across batches
+        let total = aggregate_batch_gpu_ms(&[(1, 590.0), (1, 590.0), (2, 610.0), (2, 610.0)]);
+        assert!((total - 1200.0).abs() < 1e-9);
+        // Single micro-batch of 4 items: deduplicated to 1x
+        let single = aggregate_batch_gpu_ms(&[(7, 42.5), (7, 42.5), (7, 42.5), (7, 42.5)]);
+        assert!((single - 42.5).abs() < 1e-9);
     }
 }
