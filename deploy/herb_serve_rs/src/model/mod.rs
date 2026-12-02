@@ -1702,10 +1702,8 @@ impl HerbEngine {
                 let has_ref_vis = !ref_grids_owned.is_empty();
                 let ref_opt = has_ref_vis.then_some(ref_grids_owned.as_slice());
                 for &i in idxs {
-                    let (q_s, q_e) = q_spans[i];
                     let last_h = &last_h_vec[i];
                     let ctx_vis = last_h.narrow(0, vis_off, hg * wg)?;
-                    let q_toks = last_h.narrow(0, m_len + q_s, q_e - q_s)?;
                     let p3 = box_head_v3.forward_single_with_ref_grids(
                         &ctx_vis,
                         hg,
@@ -1713,7 +1711,7 @@ impl HerbEngine {
                         vis_out,
                         hp,
                         wp,
-                        Some(&q_toks),
+                        None,
                         has_ref_vis,
                         ref_opt,
                     )?;
@@ -1923,7 +1921,7 @@ impl HerbEngine {
                 vis_out,
                 hp,
                 wp,
-                Some(&q_toks),
+                None,
                 false,
             )?;
             return Ok(BoxPrediction {
