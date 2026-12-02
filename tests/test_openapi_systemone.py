@@ -327,6 +327,34 @@ class OpenApiSystemOneTests(unittest.TestCase):
         with self.assertRaises(jsonschema.ValidationError):
             resp_val.validate(bad_score_resp)
 
+    def test_herb_omni_v3_coverage(self) -> None:
+        v3_aliases = {"herb-omni-v3", "herb-omni-v3-latest", "ericlewis/herb-omni-v3"}
+        req_model_examples = set(
+            self.spec["components"]["schemas"]["SystemOneRequest"]["properties"]["model"]["examples"]
+        )
+        self.assertTrue(v3_aliases.issubset(req_model_examples))
+        self.assertIn("herb-omni", req_model_examples)
+
+        health_model_examples = set(
+            self.spec["components"]["schemas"]["HealthResponse"]["properties"]["model"]["examples"]
+        )
+        self.assertIn("herb-omni-v3", health_model_examples)
+        self.assertIn("herb-omni", health_model_examples)
+
+        health_op = self.spec["paths"]["/health"]["get"]
+        health_param_examples = set(health_op["parameters"][0]["schema"]["examples"])
+        self.assertTrue(v3_aliases.issubset(health_param_examples))
+        self.assertIn("herbOmniV3", health_op["responses"]["200"]["content"]["application/json"]["examples"])
+
+        models_ex = self.spec["paths"]["/v1/models"]["get"]["responses"]["200"]["content"]["application/json"]["examples"]["default"]["value"]["models"]
+        model_names = {m["name"] for m in models_ex}
+        self.assertTrue(v3_aliases.issubset(model_names))
+        self.assertIn("herb-omni", model_names)
+
+        sys1_op = self.spec["paths"]["/v1/systemone"]["post"]
+        self.assertIn("herbOmniV3CrossRefBox", sys1_op["requestBody"]["content"]["application/json"]["examples"])
+        self.assertIn("herbOmniV3CrossRefBoxResponse", sys1_op["responses"]["200"]["content"]["application/json"]["examples"])
+
 
 if __name__ == "__main__":
     unittest.main()
