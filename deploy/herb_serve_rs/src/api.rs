@@ -1651,6 +1651,8 @@ async fn handle_keyed_eval_parsed(
 
     let mut answers_by_qid: HashMap<String, Value> = HashMap::new();
     let mut total_input_tokens: usize = 0;
+    let mut any_truncated = false;
+    let mut max_dropped_state_tokens: usize = 0;
 
     let norm_q = |v: &Value| -> Value {
         normalize_question_media_refs(
@@ -1890,6 +1892,8 @@ async fn handle_keyed_eval_parsed(
 
         for (idx, (qid, meta, start, end, _deferred)) in prepared.into_iter().enumerate() {
             total_input_tokens += meta.input_tokens();
+            any_truncated |= meta.is_truncated();
+            max_dropped_state_tokens = max_dropped_state_tokens.max(meta.dropped_state_tokens());
             let combined_logits: Vec<Vec<f32>>;
             let slice_ref: &[Vec<f32>] = if let Some(&(es, ee)) = extra_ranges.get(&idx) {
                 let mut merged = Vec::with_capacity((end - start) + (ee - es));
@@ -2092,7 +2096,7 @@ async fn handle_keyed_eval_parsed(
         }
     }
 
-    let resp = Json(serde_json::json!({
+    let mut resp = Json(serde_json::json!({
         "model": state.engine.catalog.model_name,
         "answers": Value::Object(answers_map),
         "usage": {
@@ -2100,6 +2104,20 @@ async fn handle_keyed_eval_parsed(
         }
     }))
     .into_response();
+    if let Ok(hv) = HeaderValue::from_str(if any_truncated { "true" } else { "false" }) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-herb-truncated"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&seq_limit.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-herb-max-seq-len"), hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&max_dropped_state_tokens.to_string()) {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-herb-dropped-state-tokens"),
+            hv,
+        );
+    }
     attach_server_timing(resp, req_start, &timings)
 }
 
@@ -5213,5 +5231,90 @@ mod tests {
         assert_eq!(inline_preds.len(), 1);
         assert_eq!(inline_preds[0].input_tokens, expected_inline_tokens);
         assert!(inline_preds[0].top.is_finite() && inline_preds[0].confidence.is_finite());
+    }
+
+    #[tokio::test]
+    async fn test_systemone_truncation_diagnostic_headers() {
+        let (_dir, state) = make_test_state(vec![]);
+        let app = build_router(state);
+
+        // 1. Short state fits within max_seq_len=256 -> X-Herb-Truncated: false
+        let short_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": { "status": "paid" },
+            "questions": {
+                "q1": { "type": "noul", "instructions": "Is it paid?" }
+            }
+        });
+        let resp_short = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(short_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_short.status(), StatusCode::OK);
+        assert_eq!(
+            resp_short.headers().get("x-herb-truncated").unwrap(),
+            "false"
+        );
+        assert_eq!(
+            resp_short.headers().get("x-herb-max-seq-len").unwrap(),
+            "256"
+        );
+        assert_eq!(
+            resp_short
+                .headers()
+                .get("x-herb-dropped-state-tokens")
+                .unwrap(),
+            "0"
+        );
+
+        // 2. Oversized state exceeds max_seq_len=256 -> X-Herb-Truncated: true, dropped > 0
+        let long_text = (0..300)
+            .map(|i| format!("tok{}", 3 + (i % 50)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let long_req = serde_json::json!({
+            "model": "herb-150m",
+            "state": long_text,
+            "questions": {
+                "q1": { "type": "noul", "instructions": "Is it paid?" }
+            }
+        });
+        let resp_long = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(long_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_long.status(), StatusCode::OK);
+        assert_eq!(
+            resp_long.headers().get("x-herb-truncated").unwrap(),
+            "true"
+        );
+        assert_eq!(
+            resp_long.headers().get("x-herb-max-seq-len").unwrap(),
+            "256"
+        );
+        let dropped: usize = resp_long
+            .headers()
+            .get("x-herb-dropped-state-tokens")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(dropped > 0, "expected dropped_state_tokens > 0, got {dropped}");
     }
 }

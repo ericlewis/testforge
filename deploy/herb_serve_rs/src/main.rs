@@ -465,7 +465,7 @@ async fn main() -> Result<()> {
     let max_seq_len = args
         .max_seq_len
         .or(engine.decision_config.max_seq_len)
-        .unwrap_or(16384);
+        .unwrap_or(engine.backbone.max_pos);
     let long_context_max_seq_len = args
         .long_context_max_seq_len
         .or(engine.decision_config.max_position_window)
