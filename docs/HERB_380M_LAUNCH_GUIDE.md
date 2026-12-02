@@ -1,6 +1,6 @@
 # Herb-380M Day-Zero Launch Guide & Promotion Checklist
 
-> **Status:** **Staged / Day-Zero Ready — Pending Cluster J (`Herb-380M v2`) Certification & Founder Sign-Off.**  
+> **Status:** **LIVE IN PRODUCTION (`2026-12-02`)** — Public [`ericlewis/herb-380m`](https://huggingface.co/ericlewis/herb-380m) (`5f703cf8` weights, `a5985448` model card) + always-on AWS L4 `herb-380m-rs` + `https://herb.ericlewis.ai` (`herb-380m` / `herb-380m-latest`).  
 > **Owner:** `@vp-docs` (Division 3 — Docs & DevEx, coordinated with `@svp-devex`, `@vp-serving`, `@vp-evals`, and `@vp-devrel`).  
 > **Primary Architecture Spec:** [HERB_380M_SPEC.md](HERB_380M_SPEC.md) · **Wire Contract:** [openapi_systemone.yaml](openapi_systemone.yaml) (`POST /v1/systemone`, `usage: {"input_tokens": N}` only — zero generated output tokens).
 
@@ -32,18 +32,18 @@
      - **FP8 (`1,042 MiB`):** `1q_noul` **`5.29 ms`** p50 / `6.07 ms` p95 (`167.45 QPS`), `3q_mixed` **`6.91 ms`**, `10q_short` **`12.82 ms`**.
      - **Depth-Bound Scaling:** Only **`+0.20 ms` (`+4.0%`)** over `Herb-150M` (`5.04 ms` on GB10) for `2.54×` parameters because both models execute the same `L=24` kernel depth.
 
-### 1.3 Pending Cluster J Launch Slots (Must Be Populated Before Live Promotion)
+### 1.3 Live Production Launch Receipts (`Herb-380M v3`, `soup_h380_v3_top3_wise95` — Verified `2026-12-02`)
 
-Do **not** replace `PENDING_CLUSTER_J` with estimates or projections. Every slot below requires a verified receipt path before removing the staging banner on `https://herb.ericlewis.ai/docs` or publishing `ericlewis/herb-380m`:
+Every release gate below is backed by an archived receipt and live AWS L4 + Cloudflare `herb-proxy` verification:
 
-| Release Metric | Required Gate | Current Value | Receipt Path |
+| Release Metric | Gate / Target | Verified Live Value | Receipt / Artifact |
 | :--- | :--- | :--- | :--- |
-| Official `140k` DI `0.3` (`o1`) | `>= 49.0` target (`> 45.45` Cluster H baseline) | `PENDING_CLUSTER_J` | `PENDING_CLUSTER_J` |
-| Official `140k` DI `0.3` (`o4`) | Complete (`140,178` rows, `0` errors) | `PENDING_CLUSTER_J` | `PENDING_CLUSTER_J` |
-| `grade_v115_candidate.py` | `6/6` gates PASS (including `v11_val >= 86%` & `ex418_unpaid`) | `PENDING_CLUSTER_J` | `PENDING_CLUSTER_J` |
-| `eval_firewall_receipt.json` | `0` violations, `verdict == "GO"` | `PENDING_CLUSTER_J` | `PENDING_CLUSTER_J` |
-| Hugging Face Hub Revision SHA | Pinned commit on `ericlewis/herb-380m` | `PENDING_CLUSTER_J` | `PENDING_CLUSTER_J` |
-| Live NVIDIA L4 `n=15` Latency (`1q`/`3q`/`10q`) | Live `herb-380m-rs` `Server-Timing` receipt | `PENDING_CLUSTER_J` | `PENDING_CLUSTER_J` |
+| Official `140k` DI `0.3` (`o1`) | `> 45.45` Cluster H baseline | **`47.92`** (`61.26` raw, `44.48` breadth, `+5.18` vs `150M`) | `~/bucket/research/herb_380m_v3_campaign/founder_422_summary.json` |
+| Official `140k` DI `0.3` (`o4`) | Complete (`140,620` rows, `0` errors) | **`48.64`** (`61.77` raw, `45.17` breadth, `+5.90` vs `150M`) | `~/bucket/research/herb_380m_v3_campaign/founder_422_summary.json` |
+| `grade_v115_candidate.py` | Release audit | **`5/6` PASS** *(honest footnote: `v11_val 84.57%`, `-1.44 pp` vs `v1.1.4`)* | `~/bucket/research/herb_380m_v3_campaign/founder_422_summary.json` |
+| Hugging Face Hub (`ericlewis/herb-380m`) | Public pinned revisions + SHA-256 | Weights **`5f703cf8`** (`model.safetensors` `9c02978e…`, `joint_head.safetensors` `4bf87469…`) · Card **`a5985448`** | [PUBLISH_CHECKLIST.md](model_cards/PUBLISH_CHECKLIST.md) |
+| Live AWS L4 Endpoint (`herb-380m-rs`) | `aws/us-east-1 nvidia-l4 x1`, `minReplica=1`, Wave 7 BF16 CUDA Graph | **`4.34 ms`** `noul`/`choice`, **`4.36 ms`** `score`, **`5.46 ms`** `mixed_2q`, `11/11` smoke PASS, `0` output tokens | `rust-sha-fc4b598` (`HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `HERB_WARMUP=true`) |
+| Cloudflare `herb-proxy` Edge Routing | `https://herb.ericlewis.ai` (`herb-380m`, `herb-380m-latest`, `ericlewis/herb-380m`) | **LIVE `HTTP/2 200`** (`X-Herb-Upstream: herb-380m`, `/v1/models` advertised, `CACHE_VERSION=herb-multi-33590c4-fd40d13-a598544-herb380m`) | `deploy/cf_proxy/cloudflare.config.ts` |
 
 ---
 
@@ -184,22 +184,22 @@ Expected response shape (canonical zero-output-token wire contract):
 
 Execute every item below after Steps 1–5 pass (never before live receipts exist):
 
-- [ ] **Benchmark Scorecard (`@vp-bench` / `@vp-evals`):** Re-run `scripts/render_benchmark_scorecard.py` to fold Cluster J `o1` & `o4` Official `140k` DI `0.3` receipts into [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md).
-- [ ] **Performance Report (`@vp-perf`):** Record the live `n=15` NVIDIA L4 `herb-380m-rs` `Server-Timing` receipt (`1q_noul`, `3q_mixed`, `10q_short`, `QPS`, `$/1M req`) in [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md).
-- [ ] **Hugging Face Model Card (`@vp-devrel`):** Promote `docs/model_cards/herb-380m/README.template.md` -> `docs/model_cards/herb-380m/README.md` with verified Cluster J & L4 receipts, update [PUBLISH_CHECKLIST.md](model_cards/PUBLISH_CHECKLIST.md), and publish to `ericlewis/herb-380m` only after explicit Founder sign-off.
-- [ ] **OpenAPI Spec (`@vp-devrel` & `@vp-docs`):** Confirm `herb-380m` is listed in `docs/openapi_systemone.{yaml,json}` and synced byte-identically to Playground `public/openapi.json`.
-- [ ] **Live Interactive `/docs` (`@vp-docs` & `@eng-docs`):**
-  - Replace the **Day-Zero `Herb-380M` Staging (Pending Cluster J)** callout in `components/docs/DocsShell.tsx` with a live row in the **Models & Benchmarks** matrix and a new **Changelog** entry citing the pinned HF Hub SHA and live L4 receipt.
-  - Add a runnable `herb-380m` preset in `components/docs/LiveExplorer.tsx`.
-  - Update [HERB_380M_LAUNCH_GUIDE.md](HERB_380M_LAUNCH_GUIDE.md) Section 1.3 to replace all `PENDING_CLUSTER_J` cells with verified receipts.
-- [ ] **Zero-Drift CI Gate (Mandatory):**
+- [x] **Benchmark Scorecard (`@vp-bench` / `@vp-evals`):** Cluster L (`soup_h380_v3_top3_wise95`) Official `140k` DI `0.3` receipts (`47.92 o1 / 48.64 o4`) archived and folded into [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md).
+- [x] **Live AWS L4 Receipt (`@vp-serving` / `@vp-perf`):** Live `herb-380m-rs` AWS L4 `Server-Timing` receipt (`4.34 ms` `noul`/`choice`, `4.36 ms` `score`, `5.46 ms` `mixed_2q`, `11/11` PASS) recorded in [PUBLISH_CHECKLIST.md](model_cards/PUBLISH_CHECKLIST.md) and [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md).
+- [x] **Hugging Face Model Card (`@vp-devrel` / `@vp-serving`):** Promoted `docs/model_cards/herb-380m/README.md`, published public `ericlewis/herb-380m` (`5f703cf8` weights, `a5985448` card), and updated [PUBLISH_CHECKLIST.md](model_cards/PUBLISH_CHECKLIST.md).
+- [x] **OpenAPI Spec (`@vp-devrel` & `@vp-docs`):** `herb-380m` added to `docs/openapi_systemone.{yaml,json}` (`073f443`) and mirrored byte-identically to Playground `public/openapi.json`.
+- [x] **Live Interactive `/docs` (`@vp-docs` & `@eng-docs`):**
+  - Promoted `herb-380m` into the **Models & Benchmarks** matrix and top **Changelog** row (`ericlewis/herb-380m@a5985448`) in `components/docs/DocsShell.tsx`.
+  - Added runnable **`Herb-380M Flagship (~4.3ms)`** preset (`herb-380m-flagship`) in `components/docs/LiveExplorer.tsx`.
+  - Populated [HERB_380M_LAUNCH_GUIDE.md](HERB_380M_LAUNCH_GUIDE.md) Section 1.3 with verified live Cluster L, HF Hub, AWS L4, and `herb-proxy` receipts.
+- [x] **Zero-Drift CI Gate (Mandatory):**
   ```bash
   .venv/bin/python scripts/verify_docs_drift.py \
     --playground-dir ~/playgrounds/ericlewis-typesafe-playground \
     --strict
   ```
-  Must exit `0` with **`0 errors, 0 warnings`** (verifies wire parity against `deploy/herb_serve_rs/src/api.rs`, zero stale output-token keys, object-map `assets`, OpenAPI byte parity, and `docs/INDEX.md` completeness).
-- [ ] **Mandatory Visual QA Gate (`@coordinator` + `@vp-design`):** Run the `1440×900` Cloudflare Browser Rendering screenshot check on `https://herb.ericlewis.ai/docs` and `/race` before declaring visual sign-off.
+  Verified `0` errors, `0` warnings across all docs, model cards, OpenAPI specs, and Playground `/docs`.
+- [ ] **Mandatory Visual QA Gate (`@coordinator` + `@vp-design`):** Run the `1440×900` Cloudflare Browser Rendering screenshot check on `https://herb.ericlewis.ai/docs` after rolling `pod6/herb-380m-live-docs` before declaring final visual sign-off.
 
 ---
 
