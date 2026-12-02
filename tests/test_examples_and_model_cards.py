@@ -152,7 +152,7 @@ def test_typescript_cookbooks_exist_and_have_no_output_tokens() -> None:
 
 
 def test_staged_hf_model_cards_frontmatter_and_contracts() -> None:
-    cards = ["herb-150m", "herb-omni-fp8", "herb-240m-vl"]
+    cards = ["herb-150m", "herb-380m", "herb-omni-fp8", "herb-240m-vl"]
     for name in cards:
         path = MODEL_CARDS_DIR / name / "README.md"
         assert path.exists(), f"Missing model card {path}"
@@ -196,7 +196,7 @@ def test_cookbooks_and_model_cards_match_openapi_schema() -> None:
     assert mm_payload["model"] == "herb-omni"
     req_val.validate(mm_payload)
 
-    for name in ("herb-150m", "herb-omni-fp8", "herb-240m-vl"):
+    for name in ("herb-150m", "herb-380m", "herb-omni-fp8", "herb-240m-vl"):
         content = (MODEL_CARDS_DIR / name / "README.md").read_text(encoding="utf-8")
         for block in re.findall(r"```json\n(.*?)\n```", content, flags=re.DOTALL):
             resp_val.validate(json.loads(block))
