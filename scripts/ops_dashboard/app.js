@@ -316,6 +316,156 @@
     });
   }
 
+  const DEFAULT_DIAGNOSTICS = [
+    {
+      id: "diagnostic_1",
+      title: "Diagnostic 1 · Sealed Invariance & Repeatability",
+      status: "running",
+      headline: "Slot reorder/rename, paraphrase, UUID noise, counterfactuals & 1,500-pair exact repeatability",
+      metrics: [
+        { k: "Scope", v: "Choice · Noul · Score" },
+        { k: "Compare", v: "o1 vs o4 (150M & 380M)" },
+        { k: "Nodes", v: "buttercup · blossom" },
+      ],
+    },
+    {
+      id: "diagnostic_2",
+      title: "Diagnostic 2 · 1Q vs 4Q Packing & 32K Needle",
+      status: "running",
+      headline: "1Q vs 4Q serial/concurrent/packed latency, cross-Q isolation & 32,768-tok needle",
+      metrics: [
+        { k: "150M Catch", v: "16K silent trunc" },
+        { k: "Targets", v: "150M · 380M · Omni v3" },
+        { k: "Nodes", v: "banana · bubbles" },
+      ],
+    },
+  ];
+
+  function renderDiagnostics(snap) {
+    const grid = $("diagnostics-grid");
+    if (!grid) return;
+    clearNode(grid);
+
+    const raw = snap.diagnostics;
+    let items = [];
+    if (Array.isArray(raw) && raw.length) {
+      items = raw;
+    } else if (raw && typeof raw === "object" && Object.keys(raw).length) {
+      items = Object.entries(raw).map(([k, v]) => {
+        if (v && typeof v === "object") {
+          return Object.assign({ id: k, title: v.title || k }, v);
+        }
+        return { id: k, title: k, status: "info", headline: String(v), metrics: [] };
+      });
+    } else {
+      items = DEFAULT_DIAGNOSTICS;
+    }
+
+    const doneCount = items.filter((d) => ["pass", "done", "complete", "go"].includes(String(d.status || "").toLowerCase())).length;
+    const badge = $("diag-badge");
+    if (badge) {
+      badge.textContent = doneCount + " / " + items.length + " complete";
+      badge.className = "badge " + (doneCount === items.length && items.length > 0 ? "badge-ok" : "badge-sky");
+    }
+
+    items.forEach((d) => {
+      const st = String(d.status || "running").toLowerCase();
+      const cardCls = st === "pass" || st === "go" || st === "done" || st === "complete"
+        ? "is-pass"
+        : (st === "warn" || st === "fail" || st === "no-go" ? "is-warn" : "is-running");
+      const badgeCls = cardCls === "is-pass" ? "badge-ok" : (cardCls === "is-warn" ? "badge-coral" : "badge-sky");
+
+      const card = el("div", "diag-card " + cardCls);
+      const head = el("div", "spark-head");
+      head.appendChild(el("span", "spark-name", d.name || d.title || d.id || "Diagnostic"));
+      head.appendChild(el("span", "badge " + badgeCls, st.toUpperCase()));
+      card.appendChild(head);
+
+      const subLine = d.headline || d.summary || (d.owner ? ("Owner: " + d.owner) : "");
+      if (subLine) {
+        card.appendChild(el("div", "diag-headline", subLine));
+      }
+
+      const metricsRow = el("div", "diag-metrics");
+      const mList = Array.isArray(d.metrics)
+        ? d.metrics
+        : (d.metrics && typeof d.metrics === "object"
+          ? Object.entries(d.metrics).map(([k, v]) => ({ k, v }))
+          : []);
+      mList.forEach((m) => {
+        const chip = el("span", "diag-chip mono");
+        chip.appendChild(document.createTextNode((m.k || m.label || "") + " "));
+        chip.appendChild(el("strong", "", m.v ?? m.value ?? "—"));
+        metricsRow.appendChild(chip);
+      });
+      if (metricsRow.childNodes.length) card.appendChild(metricsRow);
+      grid.appendChild(card);
+    });
+  }
+
+  function renderPodActivity(snap) {
+    const list = $("pods-list");
+    if (!list) return;
+    clearNode(list);
+
+    let pods = Array.isArray(snap.pod_activity) ? snap.pod_activity : [];
+    if (!pods.length) {
+      // Derive live pod activity cleanly from claimed Sparks + active Vast runs
+      const claims = Array.isArray(snap.sparks?.claims) ? snap.sparks.claims : [];
+      const vast = Array.isArray(snap.fleet_spend?.vast_clusters) ? snap.fleet_spend.vast_clusters : [];
+      pods = [];
+      vast.forEach((c) => {
+        if (["running", "loading", "created", "starting"].includes(String(c.status || "").toLowerCase())) {
+          pods.push({
+            pod: "Vast Cluster",
+            owner: c.label || ("#" + c.id),
+            node: (c.num_gpus || 0) + "× " + (c.gpu_name || "GPU"),
+            status: "active",
+            summary: fmtUsd(c.dph_total) + "/hr · " + (c.status || "running"),
+          });
+        }
+      });
+      claims.forEach((c) => {
+        if (c && c.node && !String(c.node).toLowerCase().includes("bolt")) {
+          pods.push({
+            pod: c.owner || "spark-job",
+            owner: c.owner || "ops",
+            node: c.node,
+            status: "active",
+            summary: c.note || "Active Spark workload",
+          });
+        }
+      });
+    }
+
+    const badge = $("pods-badge");
+    if (badge) {
+      badge.textContent = pods.length + " active";
+      badge.className = "badge " + (pods.length > 0 ? "badge-lime" : "badge-neutral");
+    }
+
+    if (!pods.length) {
+      list.appendChild(el("div", "empty-state", "All compute pods parked cleanly on $0/hr wait."));
+      return;
+    }
+
+    pods.slice(0, 8).forEach((p) => {
+      const card = el("div", "row-card");
+      const left = el("div", "row-main");
+      left.appendChild(el("div", "row-title", p.pod || p.owner || "Pod"));
+      left.appendChild(el("div", "row-meta", p.headline || p.summary || p.note || ""));
+      const right = el("div", "row-right");
+      const targetNode = p.spark || p.node;
+      if (targetNode) right.appendChild(el("span", "badge badge-neutral mono", targetNode));
+      const st = String(p.status || "active").toLowerCase();
+      const bCls = st === "done" || st === "pass" ? "badge-ok" : (st === "blocked" ? "badge-coral" : "badge-sky");
+      right.appendChild(el("span", "badge " + bCls, st.toUpperCase()));
+      card.appendChild(left);
+      card.appendChild(right);
+      list.appendChild(card);
+    });
+  }
+
   function renderSparks(snap) {
     const grid = $("sparks-grid");
     clearNode(grid);
@@ -360,6 +510,48 @@
       tile.appendChild(head);
       const sub = r.owner ? ("@" + r.owner + (r.note ? " · " + r.note : "")) : (r.note || r.role || "Available");
       tile.appendChild(el("div", "spark-note", sub));
+
+      // Live GPU Util % & VRAM / Unified Mem Telemetry (15s TTL SSH probe)
+      const util = r.gpu_util_pct;
+      const vUsedMib = r.vram_used_mb ?? r.vram_used_mib;
+      const vTotMib = r.vram_total_mb ?? r.vram_total_mib;
+      const mUsedGib = r.mem_used_gib;
+      const mTotGib = r.mem_total_gib;
+      const hasTelemetry = typeof util === "number" || typeof vUsedMib === "number" || typeof mUsedGib === "number";
+      if (hasTelemetry) {
+        const metrics = el("div", "spark-metrics");
+        const pct = typeof util === "number" ? Math.max(0, Math.min(100, Math.round(util))) : 0;
+        const row = el("div", "spark-metric-row mono");
+        row.appendChild(el("span", "", "GPU " + (typeof util === "number" ? pct + "%" : "—")));
+        let memTxt = "";
+        if (typeof vUsedMib === "number" && typeof vTotMib === "number" && vTotMib > 0) {
+          memTxt = (vUsedMib / 1024).toFixed(1) + "/" + (vTotMib / 1024).toFixed(0) + "G";
+        } else if (typeof mUsedGib === "number" && typeof mTotGib === "number" && mTotGib > 0) {
+          memTxt = mUsedGib.toFixed(1) + "/" + mTotGib.toFixed(0) + "G";
+        } else if (typeof vUsedMib === "number") {
+          memTxt = Math.round(vUsedMib) + " MiB";
+        }
+        if (typeof r.gpu_temp_c === "number") {
+          memTxt = (memTxt ? memTxt + " · " : "") + Math.round(r.gpu_temp_c) + "°C";
+        }
+        row.appendChild(el("span", "", memTxt));
+        metrics.appendChild(row);
+
+        const track = el("div", "spark-bar-track");
+        const fill = el("div", "spark-bar-fill" + (pct >= 85 ? " is-danger" : (pct >= 55 ? " is-warn" : "")));
+        fill.style.width = pct + "%";
+        track.appendChild(fill);
+        metrics.appendChild(track);
+        tile.appendChild(metrics);
+      } else if (r.gpu_probe_status === "unreachable") {
+        const metrics = el("div", "spark-metrics");
+        const row = el("div", "spark-metric-row mono");
+        row.appendChild(el("span", "", "GPU probe"));
+        row.appendChild(el("span", "", "unreachable"));
+        metrics.appendChild(row);
+        tile.appendChild(metrics);
+      }
+
       grid.appendChild(tile);
     });
   }
@@ -395,6 +587,8 @@
     $("snapshot-ts").textContent = "Updated " + String(snap.timestamp || "").replace("T", " ").replace("Z", " UTC");
 
     renderFinOps(snap);
+    renderDiagnostics(snap);
+    renderPodActivity(snap);
     renderEndpoints(snap);
     renderBenchmarks(snap);
     renderVast(snap);
