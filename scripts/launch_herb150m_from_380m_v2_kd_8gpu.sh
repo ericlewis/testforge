@@ -45,14 +45,18 @@ HF_BIN="${HF_BIN:-/venv/main/bin/hf}"
 REPO_DIR="${REPO_DIR:-/workspace/testforge}"
 export PYTHONPATH="$REPO_DIR/src:$REPO_DIR:${PYTHONPATH:-}"
 
-echo "[h150-kd] Waiting for pip bootstrap (if still running)..."
-for _i in $(seq 1 90); do
-  [ -f /tmp/pip_onstart.done ] && break
-  sleep 2
-done
+if [ "${SKIP_PIP_WAIT:-0}" != "1" ]; then
+  echo "[h150-kd] Waiting for pip bootstrap (if still running)..."
+  for _i in $(seq 1 90); do
+    [ -f /tmp/pip_onstart.done ] && break
+    sleep 2
+  done
+fi
 
 B="${HF_BUCKET_URI:-hf://buckets/ericlewis/tern-decisions-master-v20-bucket}"
 TEACHER_BUCKET_SUBPATH="${TEACHER_BUCKET_SUBPATH:-research/herb_380m_v2_campaign/soup_h380_v2_top3}"
+PACK_BUCKET_SUBPATH="${PACK_BUCKET_SUBPATH:-data_packs/herb_380m_v2_pack}"
+OUT_BUCKET_SUBPATH="${OUT_BUCKET_SUBPATH:-research/herb_150m_from_380m_v2_kd_campaign}"
 PACK_MANIFEST="$PACK_DIR/manifest.json"
 FIREWALL_JSON="$DATA_DIR/eval_harness/eval_firewall_v1.json"
 TRAINER="$REPO_DIR/scripts/train_herb_150m_from_380m_kd.py"
@@ -60,9 +64,9 @@ SOUP_HELPER="$REPO_DIR/scripts/train_herb_380m_8gpu.py"
 GRADER="$REPO_DIR/scripts/grade_v115_candidate.py"
 DI03_GATE_THRESHOLD="${DI03_GATE_THRESHOLD:-43.0}"
 
-echo "[h150-kd] Stage 0: Staging 380M teacher ($TEACHER_BUCKET_SUBPATH), v2 pack, and eval suites into /dev/shm..."
+echo "[h150-kd] Stage 0: Staging 380M teacher ($TEACHER_BUCKET_SUBPATH), pack ($PACK_BUCKET_SUBPATH), and eval suites into /dev/shm..."
 [ -f "$TEACHER_DIR/model.safetensors" ] || "$HF_BIN" buckets sync "$B/$TEACHER_BUCKET_SUBPATH" "$TEACHER_DIR"
-[ -f "$PACK_MANIFEST" ] || "$HF_BIN" buckets sync "$B/data_packs/herb_380m_v2_pack" "$PACK_DIR"
+[ -f "$PACK_MANIFEST" ] || "$HF_BIN" buckets sync "$B/$PACK_BUCKET_SUBPATH" "$PACK_DIR"
 [ -f "$WORK_ROOT/eval_dir/fixed-1k.jsonl.gz" ] || "$HF_BIN" buckets cp "$B/eval_harness/eval/fixed-1k.jsonl.gz" "$WORK_ROOT/eval_dir/fixed-1k.jsonl.gz"
 [ -f "$FIREWALL_JSON" ] || "$HF_BIN" buckets cp "$B/eval_harness/eval_firewall_v1.json" "$FIREWALL_JSON"
 [ -f "$DATA_DIR/data_packs/entity_other_v1/eval_sealed.jsonl" ] || "$HF_BIN" buckets cp "$B/data_packs/entity_other_v1/eval_sealed.jsonl" "$DATA_DIR/data_packs/entity_other_v1/eval_sealed.jsonl"
@@ -249,8 +253,8 @@ if [ -n "$WINNER" ] && [ -d "$WINNER" ]; then
     --suite-dir "$SUITE_DIR" --kit-dir "$KIT_DIR"
 fi
 
-echo "[h150-kd] Stage 3: Syncing Herb-150M KD results directly to HF Bucket..."
-"$HF_BIN" buckets sync "$OUT_DIR" "$B/research/herb_150m_from_380m_v2_kd_campaign" \
+echo "[h150-kd] Stage 3: Syncing Herb-150M KD results directly to HF Bucket ($OUT_BUCKET_SUBPATH)..."
+"$HF_BIN" buckets sync "$OUT_DIR" "$B/$OUT_BUCKET_SUBPATH" \
   --exclude "shards/*" --exclude "*/shards/*" --exclude "di1k/*/shards/*" --exclude "*/ckpt_step_*/*"
 
 echo "OK" > "$WORK_ROOT/campaign.done"
