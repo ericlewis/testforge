@@ -17,7 +17,7 @@ This report consolidates **four independent empirical diagnostics** run against 
 | **Live Exact Repeatability (`orders=1`)** | **`0 / 1,500` flips (`0.00%`)**, **`max_abs_prob_diff = 0.0`** on **BOTH** `herb-150m` and `herb-380m` (`6,000` live HTTPS requests) | vs. Jev `23 / 1,500` flips (`1.53%`) | `eval_harness/repeatability_1500_live_20261202.json` |
 | **Enterprise Workflow Replay (`Herb-380M o1`)** | **`95.83%` Decisive Acc**, **`81.25%` Action Acc**, **`0.00%` Over-Deferral**, `1.09%` Catastrophic Err (`28.2 ms` p50, **`$1.78 / 1M`** dec.) | vs. `Herb-150M v1.1.4`: `53.12%` Decisive, `20.83%` Over-Deferral, `8.70%` Catastrophic (`$2.19 / 1M`) | `eval_harness/workflow_replay_v1/herb380m_v3_o1.json` |
 | **Cross-Question Packing Isolation (`1Q` vs `4Q` + adversarial 5th Q)** | **`0 / 4` flips** across all 3 live AWS L4 endpoints (**`herb-380m` `max_tv = 0.000017`**, `herb-omni` `0.000277`, `herb-150m` `0.000287`) | `1.88×–1.92×` GPU speedup (`4.62×–9.7×` E2E vs serial) at `14K+` ctx | `eval_harness/diagnostic2_live_l4_{herb150m,herb380m,herbomni}_20261202.json` |
-| **`32K` Long-Context Needle & Truncation Safety** | Caught silent `16,384` tok/Q cap across all 3 live endpoints (`4/4` on `start`/`middle`, `0` lost-in-the-middle); fixed in `8e9eb49` (`32,768` default + `X-Herb-Truncated` header) | Eliminates silent tail amputation on `16K–32K` documents | `deploy/herb_serve_rs/src/{api,main,render}.rs` (`8e9eb49`, `67/67` `cargo test` PASS) |
+| **`32K` Long-Context Needle & Truncation Safety** | Caught silent `16,384` tok/Q cap across all 3 live endpoints (`4/4` on `start`/`middle`, `0` lost-in-the-middle); fixed in `8e9eb49` (`32,768` default + `X-Herb-Truncated` header) | Eliminates silent tail amputation on `16K–32K` documents | `deploy/herb_serve_rs/src/{api,main,render,batcher}.rs` (`8e9eb49..986ce14`, `68/68` `cargo test` PASS) |
 | **Sealed Invariance & Calibration Audit (`250` Families / `2,250` Rows)** | Exact Repeatability **`0.00%` PASS**, Choice-Order **`2.40%` (`380M`)**; **Honest FAILs exposed:** UUID noise (`14.0% / 7.6%`), Paraphrase (`14.4% / 16.4%`), Counterfactual (`60.4% / 70.4%`), ECE (`0.1125 / 0.0816`) | Targeted directly by Track 1A (`CE + 0.5*Brier` + JS invariance + CF margin) | `eval_harness/eval_invariance_gate_v1/baseline_{herb150m_v114,herb380m_v3}_20261202.json` |
 
 ---
@@ -44,7 +44,7 @@ Evaluated via `scripts/eval_workflow_replay_v1.py` (`29bfc90`) across four fixed
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`Herb-150M v1.1.4` (`o1`)** | `49.22%` | `53.12%` | `37.50%` | `20.83%` | `8.70%` | `0.2755` | `2.516` | `0.7307` | `0.2881` (`0.4382`) | `34.8 ms` (`86.3 dec/s`, `$2.19 / 1M`) |
 | **`Herb-380M v3` (`o1`)** | **`81.25%`** | **`95.83%`** | `37.50%` | **`0.00%`** | **`1.09%`** | **`0.1036`** | **`1.062`** | **`0.6179`** | `0.2834` (`0.4904`) | **`28.2 ms`** (`106.0 dec/s`, **`$1.78 / 1M`**) |
-| **`Herb-380M v3` (`o4`)** | `72.66%` | — | **`50.00%`** | — | — | — | — | — | — | `4×` forward passes (`security_triage 100%`) |
+| **`Herb-380M v3` (`o4`)** | `72.66%` | `80.21%` | **`50.00%`** | **`0.00%`** | `8.70%` | **`0.0989`** | `1.109` | `0.6352` | `0.2984` (`0.4904`) | `60.8 ms` (`49.3 dec/s`, `$3.83 / 1M`; `security_triage 100%`) |
 
 **Key Empirical Insights:**
 1. **Immediate Enterprise Step-Function (`Herb-380M o1`):** Upgrading from `150M` -> `380M` cuts catastrophic policy errors **`8×`** (`8.70% -> 1.09%`), eliminates over-deferral (`20.83% -> 0.00%`), hits **`100%`** on `agent_trace_observability` and **`95.83%`** decisive accuracy, and lowers cost per 1M decisions (`$1.78 / 1M`) at `28.2 ms` p50.
@@ -60,7 +60,7 @@ Measured live across all three AWS L4 production endpoints (`herb-150m`, `herb-3
 
 | Live AWS L4 Endpoint | Isolation `1Q` vs `4Q` + Adv. 5th Q (`max_tv` / Flips) | `256`-Tok `1Q` vs `4Q_packed` (`infer` p50) | `8K`-Tok `1Q` vs `4Q_packed` (`infer` p50) | `14K+`-Tok `1Q` vs `4Q_packed` (`infer` p50) | GPU Speedup (`14K+`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`herb-150m`** | `0.000287` (`0 / 4` flips) | Sub-4 ms packed | — | — | Verified zero leakage |
+| **`herb-150m`** | `0.000287` (`0 / 4` flips) | `3.71 ms` / `11.16 ms` (`3.62×` E2E vs serial) | `109.99 ms` / `369.13 ms` (`1.18×` GPU) | `237.64 ms` / `505.85 ms` (vs `949.88 ms` serial) | **`1.88×` GPU** |
 | **`herb-380m`** | **`0.000017`** (`0 / 4` flips) | `7.23 ms` / `22.72 ms` (`4.62×` E2E vs serial) | `237.5 ms` / `751.7 ms` (`1.26×` GPU) | `463.1 ms` / `964.6 ms` (vs `1,853.9 ms` serial) | **`1.92×` GPU** |
 | **`herb-omni`** | `0.000277` (`0 / 4` flips) | `4.88 ms` / `11.60 ms` (`9.7×` E2E vs serial) | `111.1 ms` / `368.8 ms` | `238.4 ms` / `508.3 ms` (vs `954.2 ms` serial) | **`1.88×` GPU** |
 
@@ -109,7 +109,62 @@ All Track 1A arms train exclusively on the independently certified, firewall-cle
 
 ---
 
-## 7. Reproducibility & Verification Commands
+## 7. Enterprise Deployment & Product Reliability Guarantees
+
+| Enterprise Requirement | Verified Herb Guarantee | Turnkey Deployment Path |
+| :--- | :--- | :--- |
+| **Audit-Grade Determinism** | `0 / 1,500` live flips (`max_abs_prob_diff = 0.0`) at `orders=1` — safe for regulated invoice approval, claims triage, and security policy gates where identical inputs must never diverge. | Hosted [`https://herb.ericlewis.ai/v1/systemone`](https://herb.ericlewis.ai/docs) or self-hosted VPC container (`deploy/enterprise_kit/`). |
+| **Predictable Unit Economics** | `$1.78 / 1M` typed decisions (`Herb-380M o1`, `28.2 ms` p50, `106.0 dec/s`), strict `usage: {"input_tokens": N}` schema with zero generated output tokens and zero JSON parse failures. | Single-binary Rust + Candle `herb-serve` (`HERB_CUDA_GRAPH=true`) on AWS L4 or on-prem GPU. |
+| **Fail-Loud Long Context & Packing** | `0 / 4` cross-question flips (`max_tv = 0.000017` on `herb-380m`), `1.88×–1.92×` GPU packing speedup at `14K+`, and explicit `X-Herb-Truncated` / `X-Herb-Max-Seq-Len` / `X-Herb-Dropped-State-Tokens` headers (`32,768` default). | Automatic on `herb-serve-rs` (`8e9eb49..986ce14`) and `cf_proxy` CORS (`0341c4f`). |
+| **Zero-Latency Domain Customization** | Custom domain calibration & invariance LoRAs merge cleanly into base weights (`--merge-lora-on-export`, `0 ms` serving tax), or hot-switch per request (`adapter: "router" \| "guardrail_tool"`, `0.000000` off-adapter diff). | `scripts/train_herb_invariance_o4_distill.py --merge-lora-on-export` + `deploy/enterprise_kit/examples/custom_lora_workflow.md`. |
+
+---
+
+## 8. Live Verification `curl` & Reproducibility Commands
+
+### 8.1 Live `herb-380m` Determinism Smoke (`https://herb.ericlewis.ai/v1/systemone`)
+
+```bash
+# Run twice back-to-back with Cache-Control: no-store to verify bit-for-bit determinism
+curl -sS -i https://herb.ericlewis.ai/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -H 'Cache-Control: no-store' \
+  -d '{
+    "model": "herb-380m",
+    "state": {
+      "invoice_id": "INV-2026-8841",
+      "vendor": "Northstar Cloud Corp",
+      "amount_usd": 4250.00,
+      "po_matched": true,
+      "region": "eu_central",
+      "payment_rail": "ach"
+    },
+    "questions": {
+      "approve_auto": {
+        "type": "noul",
+        "instructions": "Is this invoice eligible for automated payment without manual review?"
+      },
+      "payment_rail": {
+        "type": "choice",
+        "instructions": "Which payment rail should process this invoice?",
+        "criteria": {
+          "ach": "Standard automated clearing house settlement",
+          "wire": "Urgent same-day wire transfer",
+          "check": "Manual paper check",
+          "escalate_review": "Hold for finance team approval"
+        }
+      }
+    }
+  }'
+```
+
+**Verified live response (`2026-12-02`, bit-for-bit identical across back-to-back `no-store` runs, `Server-Timing: parse;dur=0.01, decode;dur=0.00, media_pre;dur=0.00, media_enc;dur=0.00, queue;dur=0.05, infer;dur=6.32, total;dur=6.64`):**
+
+```json
+{"answers":{"approve_auto":{"noul":0.9181101931167982,"type":"noul"},"payment_rail":{"choice":"ach","confidence":0.9999510366046725,"probabilities":{"ach":0.9999632774535044,"check":6.113338388368991e-06,"escalate_review":1.6658968891756185e-05,"wire":1.3950239215290976e-05},"type":"choice"}},"model":"herb-380m","usage":{"input_tokens":248}}
+```
+
+### 8.2 Offline Harness & Zero-Drift Docs Verification
 
 ```bash
 # 1. Verify reliability evaluation harnesses & firewall tests
