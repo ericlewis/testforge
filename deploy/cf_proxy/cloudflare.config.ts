@@ -21,7 +21,8 @@ export default {
     UPSTREAM_URL: "https://6b0c764581550df2d53e491b.endpoints.huggingface.cloud",
     OMNI_UPSTREAM_URL: "https://6b0ce5d8938ee8479c2356b9.endpoints.huggingface.cloud",
     HERB_380M_ENDPOINT_URL: "https://6b0f67b377a347334142cc2f.endpoints.huggingface.cloud",
-    CACHE_VERSION: "herb-multi-33590c4-fd40d13-a598544-herb380m",
+    HERB_OMNI_V3_ENDPOINT_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
+    CACHE_VERSION: "herb-multi-33590c4-fd40d13-a598544-herb380m-044bdd2-omniv3",
     CACHE_TTL_SECONDS: "86400",
   },
 };

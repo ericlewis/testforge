@@ -35,6 +35,11 @@ const OMNI_MODEL_NAMES = new Set([
   "ericlewis/herb-omni",
   "herb-omni-latest",
 ]);
+const OMNI_V3_MODEL_NAMES = new Set([
+  "herb-omni-v3",
+  "herb-omni-v3-latest",
+  "ericlewis/herb-omni-v3",
+]);
 const VL_MODEL_NAMES = new Set(["herb-240m-vl", "ericlewis/herb-240m-vl", "herb-vl-latest"]);
 const HERB_380M_MODEL_NAMES = new Set(["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]);
 const DROPIN_ALIAS_NAMES = new Set(["jev-latest", "jev"]);
@@ -122,6 +127,9 @@ function rewrittenUpstreamModel(rawModel, selected) {
   if (typeof rawModel !== "string") return null;
   const norm = rawModel.trim().toLowerCase();
   if (!norm) return null;
+  if (selected.target === "herb-omni-v3") {
+    return norm === "herb-omni-v3" ? null : "herb-omni-v3";
+  }
   if (selected.target === "herb-omni") {
     return OMNI_MODEL_NAMES.has(norm) ? null : "herb-omni";
   }
@@ -140,6 +148,7 @@ function cleanBaseUrl(raw) {
 
 /**
  * Selects the upstream HF Dedicated Endpoint base URL and label for a model name.
+ * Routes explicit `herb-omni-v3` aliases to `HERB_OMNI_V3_ENDPOINT_URL` when bound.
  * Auto-routes multimodal payloads (`assets`/`images`/`audio`/`box`) to `OMNI_UPSTREAM_URL`
  * even when the caller specifies `herb-latest`, `herb-150m`, `herb-380m`, or `jev-latest`.
  * Routes `herb-380m` aliases to `HERB_380M_ENDPOINT_URL` only when bound.
@@ -150,11 +159,15 @@ function cleanBaseUrl(raw) {
  */
 export function resolveUpstream(modelName, env, opts = {}) {
   const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
+  const omniV3Base = cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL);
   const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
   const vlBase = cleanBaseUrl(env.VL_UPSTREAM_URL);
   const herb380mBase = cleanBaseUrl(env.HERB_380M_ENDPOINT_URL);
   const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
 
+  if (OMNI_V3_MODEL_NAMES.has(norm) && omniV3Base) {
+    return { base: omniV3Base, target: "herb-omni-v3" };
+  }
   if (OMNI_MODEL_NAMES.has(norm) && omniBase) {
     return { base: omniBase, target: "herb-omni" };
   }
@@ -172,6 +185,25 @@ export function resolveUpstream(modelName, env, opts = {}) {
 
 function buildStaticModelEntries(env) {
   const entries = [];
+  if (cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL)) {
+    entries.push(
+      {
+        name: "herb-omni-v3",
+        description: "herb-omni-v3 multimodal decision model (text, vision, audio, cross-ref box; noul, choice, score, box).",
+        release_date: "2026-12-02",
+      },
+      {
+        name: "herb-omni-v3-latest",
+        description: "Alias for herb-omni-v3.",
+        release_date: "2026-12-02",
+      },
+      {
+        name: "ericlewis/herb-omni-v3",
+        description: "Alias for herb-omni-v3.",
+        release_date: "2026-12-02",
+      }
+    );
+  }
   if (cleanBaseUrl(env.HERB_380M_ENDPOINT_URL)) {
     entries.push(
       {
