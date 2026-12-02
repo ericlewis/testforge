@@ -256,7 +256,9 @@ def _collect_ops_board(limit: int = 8) -> tuple[list[dict[str, Any]], list[dict[
         import scripts.ops_board as ops_board
 
         ops_dir = ops_board.resolve_ops_dir()
-        claims_raw, msgs_raw = ops_board.read_status(ops_dir)
+        claims_dir, _messages_dir = ops_board._ensure_layout(ops_dir)
+        claims_raw = ops_board._read_json_dir(claims_dir)
+        msgs_raw = ops_board.read_inbox(ops_dir, limit=limit)
     except Exception:
         return [], []
 
@@ -270,7 +272,7 @@ def _collect_ops_board(limit: int = 8) -> tuple[list[dict[str, Any]], list[dict[
                 "node": node,
                 "owner": scrub_text(str(c.get("owner") or ""), max_len=48),
                 "note": scrub_text(str(c.get("note") or ""), max_len=140),
-                "claimed_at": str(c.get("claimed_at") or ""),
+                "claimed_at": str(c.get("claimed_at") or c.get("updated_at") or ""),
             }
         )
 

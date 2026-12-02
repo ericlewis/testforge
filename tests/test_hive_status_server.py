@@ -15,6 +15,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import scripts.hive_status_server as hs
 from scripts.hive_status_server import (
     HiveStatusCollector,
     HiveStatusServer,
@@ -339,6 +340,33 @@ class HiveStatusServerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+
+
+
+    def test_collect_ops_board_reads_real_ops_board_layout(self) -> None:
+        import os
+        import tempfile
+        import scripts.ops_board as ops_board
+
+        with tempfile.TemporaryDirectory() as td:
+            ops_dir = Path(td)
+            ops_board.claim_node(ops_dir, node="banana", owner="vp-perf", note="Diag 2")
+            (ops_dir / "claims" / "bolt-1.json").write_text(json.dumps({"node": "bolt-1", "owner": "teammate", "note": "secret"}), encoding="utf-8")
+            ops_board.post_message(ops_dir, sender="coordinator", recipient="all", msg="hello hive")
+            old_env = os.environ.get("TESTFORGE_OPS_DIR")
+            os.environ["TESTFORGE_OPS_DIR"] = str(ops_dir)
+            try:
+                claims, headlines = hs._collect_ops_board(limit=5)
+            finally:
+                if old_env is None:
+                    os.environ.pop("TESTFORGE_OPS_DIR", None)
+                else:
+                    os.environ["TESTFORGE_OPS_DIR"] = old_env
+        self.assertEqual([c["node"] for c in claims], ["banana"])
+        self.assertEqual(claims[0]["owner"], "vp-perf")
+        self.assertTrue(claims[0]["claimed_at"])
+        self.assertEqual(len(headlines), 1)
+        self.assertEqual(headlines[0]["headline"], "hello hive")
 
 
 if __name__ == "__main__":
