@@ -23,6 +23,7 @@ train/val disjointness, and fails closed against `eval_firewall_v1.json`,
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -48,10 +49,11 @@ from build_commercial_clean_broad_qa_pack import (  # noqa: E402
     DEFAULT_EVAL_CAL_DIR,
     DEFAULT_FIREWALL_PATH,
     DEFAULT_FIXED1K_PATH,
-    _extract_eval_text_fragments,
-    build_eval_six_gram_firewall,
+    EVAL_CAL_SEED_FILES,
     load_fail_closed_firewall,
 )
+from build_commercial_clean_reasoning_v2_pack import extract_all_row_text_fragments  # noqa: E402
+from testforge.data.firewall import SixGramFirewall, strip_template_boilerplate  # noqa: E402
 from testforge.eval.di_herb_engine import apply_spark_triton_guard  # noqa: E402
 from testforge.eval.eval_firewall import (  # noqa: E402
     EvalFirewallIndex,
@@ -1261,13 +1263,77 @@ def _discover_extra_gate_paths(gate_dir: Path | None, explicit_paths: Sequence[P
     if gate_dir is not None:
         gdir = Path(gate_dir).expanduser()
         if gdir.is_dir():
-            for pat in ("eval_invariance_gate*.jsonl*", "eval_invariance_gate*.parquet"):
-                found.extend(sorted(gdir.glob(pat)))
+            for pat in (
+                "eval_invariance_gate*.jsonl*",
+                "eval_invariance_gate*.parquet",
+                "eval_invariance_gate*/*.jsonl*",
+                "eval_invariance_gate*/*.parquet",
+            ):
+                for match in sorted(gdir.glob(pat)):
+                    if match.is_file() and match not in found:
+                        found.append(match)
     for p in explicit_paths:
         ep = Path(p).expanduser()
         if ep.is_file() and ep not in found:
             found.append(ep)
     return found
+
+
+def _build_recursive_eval_six_gram_firewall(
+    *,
+    fixed1k_path: Path | None = None,
+    eval_cal_dir: Path | None = None,
+    extra_eval_paths: Sequence[Path] = (),
+) -> tuple[SixGramFirewall, dict[str, int]]:
+    """Seed `SixGramFirewall` recursively across all nested lists/dicts, skipping empty ASCII normalizations."""
+    fw = SixGramFirewall(n=6, max_eval_df_frac=0.05)
+    seed_counts: dict[str, int] = {}
+
+    def _seed_obj(obj: Mapping[str, Any]) -> int:
+        cnt = 0
+        for frag in extract_all_row_text_fragments(obj):
+            if len(strip_template_boilerplate(frag).split()) < 6:
+                continue
+            fw.add_protected(frag)
+            cnt += 1
+        return cnt
+
+    eval_files: list[Path] = []
+    if fixed1k_path is not None:
+        fx = Path(fixed1k_path).expanduser()
+        if fx.is_file():
+            eval_files.append(fx)
+    if eval_cal_dir is not None:
+        ec_dir = Path(eval_cal_dir).expanduser()
+        for fname in EVAL_CAL_SEED_FILES:
+            p = ec_dir / fname
+            if p.is_file():
+                eval_files.append(p)
+    for ep in extra_eval_paths:
+        p = Path(ep).expanduser()
+        if p.is_file() and p not in eval_files:
+            eval_files.append(p)
+
+    for p in eval_files:
+        cnt = 0
+        suf = p.suffix.lower()
+        if suf in (".jsonl", ".ndjson", ".gz"):
+            opener = gzip.open if suf == ".gz" else Path.open
+            with opener(p, "rt", encoding="utf-8") as fh:  # type: ignore[arg-type]
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        cnt += _seed_obj(json.loads(line))
+        elif suf == ".parquet":
+            import pyarrow.parquet as pq
+
+            pf = pq.ParquetFile(str(p))
+            for batch in pf.iter_batches(batch_size=4096):
+                for row in batch.to_pylist():
+                    cnt += _seed_obj(row)
+        seed_counts[p.name] = cnt
+
+    return fw, seed_counts
 
 
 def _family_passes_firewall(
@@ -1279,10 +1345,11 @@ def _family_passes_firewall(
     for row in views:
         if str(row.get("id") or "") in fw_idx.case_ids or str(row.get("family_id") or "") in fw_idx.case_ids:
             return False, "eval_case_id_collision"
-        frags = _extract_eval_text_fragments(
+        frags = extract_all_row_text_fragments(
             {
                 "state": row["state"],
-                "questions": {"q0": {"instructions": row["question"], "criteria": row["options"]}},
+                "question": row["question"],
+                "options": row["options"],
             }
         )
         if not frags:
@@ -1291,6 +1358,8 @@ def _family_passes_firewall(
             fp = text_fingerprint(frag)
             if fp and fp in fw_idx.text_hashes:
                 return False, "eval_hash_collision"
+            if len(strip_template_boilerplate(frag).split()) < 6:
+                continue
             hit, _ = six_fw.check_contaminated(frag, dedup_train=False)
             if hit:
                 return False, "six_gram_collision"
@@ -1326,7 +1395,7 @@ def build_failure_family_pack_v1(
         raise ValueError("--mock-teacher and --no-teacher cannot both be enabled")
     fw_idx, fw_sha = load_fail_closed_firewall(firewall_path)
     extra_eval = _discover_extra_gate_paths(gate_dir, extra_six_gram_eval)
-    six_fw, six_seed_counts = build_eval_six_gram_firewall(
+    six_fw, six_seed_counts = _build_recursive_eval_six_gram_firewall(
         fixed1k_path=fixed1k_path,
         eval_cal_dir=eval_cal_dir,
         extra_eval_paths=extra_eval,

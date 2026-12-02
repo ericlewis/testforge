@@ -277,6 +277,70 @@ def test_fail_closed_firewall_and_whole_family_drop(tmp_path: Path) -> None:
     assert not ok2
     assert reason2 == "eval_hash_collision"
 
+    # Nested list[dict] ToolRet-style 6-gram collision MUST drop whole family
+    nested_gate = tmp_path / "eval_invariance_gate_v1"
+    nested_gate.mkdir(parents=True)
+    nested_jsonl = nested_gate / "sealed_gate.jsonl"
+    nested_jsonl.write_text(
+        json.dumps(
+            {
+                "case_id": "nested_toolret_0",
+                "state": {
+                    "available_tools": [
+                        {"name": "nba_stats", "description": "Retrieve player per-36 career regular season statistics quickly."}
+                    ]
+                },
+            }
+        )
+        + "\n"
+        + json.dumps({"case_id": "cjk_eval", "state": {"note": "日本語のテストツール説明文"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    discovered = ffp._discover_extra_gate_paths(tmp_path, ())
+    assert nested_jsonl in discovered
+    rec_fw, _ = ffp._build_recursive_eval_six_gram_firewall(extra_eval_paths=discovered)
+    nested_spec = ffp.FamilySpec(
+        family_id="ff_nested_collide_0",
+        slice_name="when2call",
+        kind="choice",
+        state={
+            "prompt": "Fetch stats",
+            "available_tools": [
+                {"name": "nba", "description": "Updates and retrieve player per-36 career regular season statistics quickly."}
+            ],
+        },
+        question="Pick action",
+        paraphrased_question="Choose the right action",
+        canonical_options=(("call", "call tool"), ("ask", "ask user")),
+        gold_id="call",
+    )
+    ok_nested, reason_nested = ffp._family_passes_firewall(
+        ffp.expand_family_to_views(nested_spec, num_shuffles=1, rng=random.Random(3)),
+        fw_idx=fw_idx,
+        six_fw=rec_fw,
+    )
+    assert not ok_nested
+    assert reason_nested == "six_gram_collision"
+
+    # Pure non-ASCII CJK text & shared <6-word schema keys must NOT spuriously collide in SixGramFirewall
+    cjk_spec = ffp.FamilySpec(
+        family_id="ff_cjk_clean_0",
+        slice_name="router",
+        kind="noul",
+        state={"note": "韓国語の異なるテキスト文章", "name": "nba_stats", "tier": "enterprise"},
+        question="完全に別の質問テキストですか",
+        paraphrased_question="もう一つの日本語の質問",
+        canonical_options=(("true", "はい"), ("false", "いいえ")),
+        gold_id="true",
+    )
+    ok_cjk, reason_cjk = ffp._family_passes_firewall(
+        ffp.expand_family_to_views(cjk_spec, num_shuffles=1, rng=random.Random(3)),
+        fw_idx=fw_idx,
+        six_fw=rec_fw,
+    )
+    assert ok_cjk and reason_cjk is None
+
 
 def test_build_pack_end_to_end_mock_and_no_teacher_cli(tmp_path: Path) -> None:
     fixtures = _write_real_fixtures(tmp_path / "real")

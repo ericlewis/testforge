@@ -47,6 +47,8 @@ FORBIDDEN_EXTERNAL_REPOS_AND_SPLITS: dict[str, tuple[str, ...]] = {
 LOCAL_SEALED_EVAL_PATHS: dict[str, str] = {
     "multi_image_box_sealed_v1": "eval_harness/multi_image_box_sealed_v1/manifest_sealed_v1.jsonl",
     "span_eval_sealed_v1": "eval_harness/span_eval_sealed_v1/manifest_sealed_v1.jsonl",
+    "eval_invariance_gate_v1": "eval_harness/eval_invariance_gate_v1/sealed_gate.jsonl",
+    "eval_invariance_cal_v1": "eval_harness/eval_invariance_gate_v1/calibration_split.jsonl",
     "entity_other_v1_sealed": "data_packs/entity_other_v1/eval_sealed.jsonl",
     "eval_cal_amber_gold_val": "eval_cal/amber_gold_val.parquet",
     "eval_cal_nli_144_confirmation": "eval_cal/nli_144_confirmation.parquet",
@@ -61,6 +63,7 @@ _FORBIDDEN_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(^|/)eval_cal(/|$)", re.I),
     re.compile(r"(^|/)eval_harness(/|$)", re.I),
     re.compile(r"eval_sealed", re.I),
+    re.compile(r"eval_invariance_gate", re.I),
     re.compile(r"sealed_v\d+", re.I),
     re.compile(r"(^|/)hold-[^/]+", re.I),
     re.compile(r"(^|/)fresh-[^/]+", re.I),
@@ -293,7 +296,7 @@ def _extract_row_fingerprints(row: Mapping[str, Any]) -> tuple[list[str], list[s
     hashes: list[str] = []
     ids: list[str] = []
 
-    for id_k in ("case_id", "id", "example_id", "question_id"):
+    for id_k in ("case_id", "id", "example_id", "question_id", "family_id"):
         val = row.get(id_k)
         if isinstance(val, str) and len(val.strip()) >= 6:
             ids.append(val.strip())
@@ -366,7 +369,7 @@ def build_firewall_index(
             import pyarrow.parquet as pq
 
             pf = pq.ParquetFile(path)
-            cols = [c for c in pf.schema_arrow.names if c in ("id", "case_id", "state", "questions", "question", "text", "instructions")]
+            cols = [c for c in pf.schema_arrow.names if c in ("id", "case_id", "family_id", "state", "questions", "question", "text", "instructions")]
             tbl = pq.read_table(path, columns=cols or None)
             n_rows = tbl.num_rows
             for row in tbl.to_pylist():
