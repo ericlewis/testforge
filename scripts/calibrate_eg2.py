@@ -316,9 +316,19 @@ def collect_raw_eg2_logits(
     q_types_all: list[int] = []
     kept_items: list[dict[str, Any]] = []
 
+    # Sort items by approximate text length so chunk padding is minimal (order-agnostic for calibration fitting)
+    def _approx_len(it: Mapping[str, Any]) -> int:
+        st = it.get("state")
+        st_l = len(st) if isinstance(st, str) else len(json.dumps(st, ensure_ascii=False)) if st is not None else 0
+        op = it.get("options") or {}
+        op_l = sum(len(str(v)) for v in (op.values() if isinstance(op, Mapping) else op))
+        has_mm = 100000 if (it.get("audio") is not None or it.get("images") is not None) else 0
+        return has_mm + st_l + len(str(it.get("question") or "")) + op_l
+
+    sorted_items = sorted(items, key=_approx_len)
     use_bf16 = device.type == "cuda"
-    for start in range(0, len(items), max(1, int(batch_size))):
-        chunk = items[start : start + max(1, int(batch_size))]
+    for start in range(0, len(sorted_items), max(1, int(batch_size))):
+        chunk = sorted_items[start : start + max(1, int(batch_size))]
         # Audio/image heterogenous chunks safely fall back to batch_size=1 if mixed
         sub_chunks: list[Sequence[Mapping[str, Any]]]
         has_aud = any(it.get("audio") is not None for it in chunk)
