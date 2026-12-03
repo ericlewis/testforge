@@ -104,6 +104,8 @@ jobs:
             tests/test_finops_cost_tracker.py \
             tests/test_verify_papers_lint.py \
             tests/test_check_live_fleet_slo.py \
+            tests/test_verify_branch_hygiene.py \
+            tests/test_audit_live_endpoints.py \
             tests/test_spark_stage0_audit.py \
             tests/test_fast_prefetch.py \
             tests/test_verify_triton_flex_parity.py; do
