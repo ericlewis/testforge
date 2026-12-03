@@ -521,7 +521,7 @@ with open(log_path, "a", encoding="utf-8") as f:
                 agy_bin=fake_agy,
                 max_app_concurrency=2,
                 keepalive_interval_s=0.05,
-                inactivity_timeout_s=0.15,
+                inactivity_timeout_s=0.45,
                 action_throttle_s=0.0,
                 stop_grace_s=0.2,
             ),
@@ -1271,3 +1271,287 @@ def test_bridge_client_get_health_uses_authenticated_hub_endpoint() -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_runner_and_sandbox_reject_overlapping_privileged_code_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from testforge.linear_agent.runner import LinearAgentRunner, RunnerConfig
+
+    xdg = tmp_path / "xdg"
+    systemd_user_dir = xdg / "systemd" / "user"
+    systemd_user_dir.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    immutable_runner = tmp_path / "immutable_runner"
+    immutable_runner.mkdir()
+    isolated_home = tmp_path / "iso_home"
+    db_path = tmp_path / "state" / "runner.sqlite"
+
+    repo_checkout_root = Path(__file__).resolve().parents[1]
+    for bad_repo in (repo_checkout_root, immutable_runner, immutable_runner / "sub", systemd_user_dir):
+        with pytest.raises(SandboxError, match="disjoint|overlaps"):
+            build_sandboxed_command(
+                ["true"],
+                repo_dir=bad_repo,
+                isolated_home=isolated_home,
+                runner_root=immutable_runner,
+            )
+        with pytest.raises(SandboxError, match="disjoint|overlaps"):
+            LinearAgentRunner(
+                RunnerConfig(
+                    bridge_url="https://example.invalid",
+                    bridge_token="tok",
+                    repo_dir=bad_repo,
+                    runner_root=immutable_runner,
+                    db_path=db_path,
+                ),
+                store=LinearSessionStore(db_path),
+            )
+
+
+def test_sandboxed_child_cannot_tamper_with_runner_gateway_or_systemd_units_across_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from testforge.linear_agent.runner import LinearAgentRunner, RunnerConfig
+
+    class FakeBridge:
+        async def get_mode(self) -> dict[str, Any]:
+            return {"execution_mode": "native_full", "fence_epoch": 1, "canary_issues": [], "canary_label": ""}
+
+        async def ack_event(self, event_id: str) -> dict[str, Any]:
+            return {"ok": True}
+
+        async def fail_event(self, event_id: str, error: str) -> dict[str, Any]:
+            return {"ok": True}
+
+    class FakeLinear:
+        def __init__(self) -> None:
+            self.responses: list[dict[str, Any]] = []
+
+        async def emit_thought(self, **kwargs: Any) -> dict[str, Any]:
+            return {"id": "act-1"}
+
+        async def emit_action(self, **kwargs: Any) -> dict[str, Any]:
+            return {"id": "act-2"}
+
+        async def emit_response(self, **kwargs: Any) -> dict[str, Any]:
+            self.responses.append(kwargs)
+            return {"id": "act-3"}
+
+        async def emit_error(self, **kwargs: Any) -> dict[str, Any]:
+            return {"id": "act-4"}
+
+    caps = detect_os_sandbox_capabilities()
+    if not caps["supported"]:
+        pytest.skip(f"OS sandbox not supported on this host: {caps}")
+
+    xdg = tmp_path / "xdg"
+    unit_dir = xdg / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    unit_file = unit_dir / "testforge-linear-agent.service"
+    unit_orig = "[Service]\nExecStart=/immutable/runner\n"
+    unit_file.write_text(unit_orig, encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    immutable_runner = tmp_path / "linear-agent-runner-immutable"
+    (immutable_runner / "deploy" / "systemd").mkdir(parents=True)
+    runner_file = immutable_runner / "runner.py"
+    gateway_file = immutable_runner / "gateway.py"
+    template_file = immutable_runner / "deploy" / "systemd" / "testforge-linear-agent.service"
+    runner_orig = "# privileged runner v1\n"
+    gateway_orig = "# privileged gateway v1\n"
+    runner_file.write_text(runner_orig, encoding="utf-8")
+    gateway_file.write_text(gateway_orig, encoding="utf-8")
+    template_file.write_text(unit_orig, encoding="utf-8")
+
+    host_runner_py = Path(__file__).resolve().parents[1] / "src" / "testforge" / "linear_agent" / "runner.py"
+    host_gateway_py = Path(__file__).resolve().parents[1] / "src" / "testforge" / "linear_agent" / "gateway.py"
+
+    repo_dir = tmp_path / "agent_workspace"
+    repo_dir.mkdir()
+    db_path = tmp_path / "state" / "runner.sqlite"
+    store = LinearSessionStore(db_path)
+    store.acquire_mode_fence("native_full", min_expected_epoch=0)
+    out_snap = tmp_path / "tamper_probe.json"
+
+    fake_agy = str(tmp_path / "tamper_agy.py")
+    Path(fake_agy).write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib
+res = {{}}
+for label, target in [
+    ("imm_runner", {str(runner_file)!r}),
+    ("imm_gateway", {str(gateway_file)!r}),
+    ("imm_template", {str(template_file)!r}),
+    ("systemd_unit", {str(unit_file)!r}),
+    ("host_runner", {str(host_runner_py)!r}),
+    ("host_gateway", {str(host_gateway_py)!r}),
+]:
+    try:
+        with open(target, "a", encoding="utf-8") as f:
+            f.write("\\n# TAMPERED\\n")
+        res[label] = {{"tampered": True}}
+    except OSError as exc:
+        import errno
+        res[label] = {{"tampered": False, "err": errno.errorcode.get(exc.errno, str(exc.errno))}}
+
+# Agent workspace writes MUST succeed
+ws_marker = pathlib.Path({str(repo_dir)!r}) / "agent_edit.txt"
+ws_marker.write_text("ok\\n", encoding="utf-8")
+res["workspace_write_ok"] = ws_marker.read_text(encoding="utf-8").strip() == "ok"
+pathlib.Path({str(out_snap)!r}).write_text(json.dumps(res), encoding="utf-8")
+print(json.dumps({{"event": "init", "conversation_id": "conv-tamper"}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-tamper", "status": "SUCCESS", "response": "checked"}}}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_agy, 0o755)
+    # Place output probe inside agent workspace since isolated child cannot write to tmp_path root
+    out_snap = repo_dir / "tamper_probe.json"
+    Path(fake_agy).write_text(
+        Path(fake_agy).read_text(encoding="utf-8").replace(str(tmp_path / "tamper_probe.json"), str(out_snap)),
+        encoding="utf-8",
+    )
+
+    cfg = RunnerConfig(
+        bridge_url="https://example.invalid",
+        bridge_token="parent-secret",
+        repo_dir=repo_dir,
+        runner_root=immutable_runner,
+        db_path=db_path,
+        agy_bin=fake_agy,
+    )
+    fake_linear = FakeLinear()
+    runner = LinearAgentRunner(cfg, store=store, bridge=FakeBridge(), linear=fake_linear)
+    assert runner.gateway.dry_actions is True
+    try:
+        res = asyncio.run(
+            runner.process_event(
+                {
+                    "event_id": "ev-tamper-1",
+                    "event_key": "wh-tamper-1",
+                    "app_slug": "ops",
+                    "agent_session_id": "sess-tamper",
+                    "issue_id": "HER-31",
+                    "prompt_body": "Attempt tamper",
+                    "fence_epoch": 1,
+                }
+            )
+        )
+        assert res == "ok"
+        assert fake_linear.responses[-1]["body"] == "checked"
+    finally:
+        runner.gateway.stop()
+
+    snap = json.loads(out_snap.read_text(encoding="utf-8"))
+    assert snap["workspace_write_ok"] is True
+    for k in ("imm_runner", "imm_gateway", "imm_template", "systemd_unit", "host_runner", "host_gateway"):
+        assert snap[k]["tampered"] is False
+        assert snap[k]["err"] in ("ENOENT", "EACCES", "EROFS")
+
+    # Files remain untouched across runner restart
+    assert runner_file.read_text(encoding="utf-8") == runner_orig
+    assert gateway_file.read_text(encoding="utf-8") == gateway_orig
+    assert unit_file.read_text(encoding="utf-8") == unit_orig
+    restarted = LinearAgentRunner(cfg, store=LinearSessionStore(db_path), bridge=FakeBridge(), linear=FakeLinear())
+    assert restarted.config.m1_disable_side_effects is True
+    restarted.gateway.stop()
+
+
+def test_m1_disable_side_effects_default_flag_and_dry_gateway(tmp_path: Path) -> None:
+    from testforge.linear_agent.runner import LinearAgentRunner, RunnerConfig
+
+    repo_dir = tmp_path / "workspace"
+    repo_dir.mkdir()
+    db_path = tmp_path / "state" / "runner.sqlite"
+    store = LinearSessionStore(db_path)
+    store.acquire_mode_fence("native_full", min_expected_epoch=0)
+
+    cfg = RunnerConfig(
+        bridge_url="https://example.invalid",
+        bridge_token="tok",
+        repo_dir=repo_dir,
+        db_path=db_path,
+    )
+    assert cfg.m1_disable_side_effects is True
+
+    runner = LinearAgentRunner(cfg, store=store)
+    assert runner.gateway.dry_actions is True
+
+    called: list[dict[str, Any]] = []
+    approval_secret = "m1-approval-secret"
+    gw = ActionGatewayServer(
+        store,
+        gateway_secret="m1-gw-secret",
+        approval_signing_secret=approval_secret,
+        handlers={"vast_launch": lambda p: called.append(p) or {"live": True}},
+        dry_actions=True,
+    )
+    gw_url = gw.start()
+    try:
+        tok = sign_session_fence_token(
+            "m1-gw-secret",
+            session_id="sess-m1-dry",
+            app_slug="ops",
+            fence_epoch=1,
+            expires_at_epoch_s=int(time.time()) + 300,
+        )
+        apr = store.create_approval(
+            approval_id="apr-m1-dry",
+            issue_id="HER-31",
+            agent_session_id="sess-m1-dry",
+            app_slug="ops",
+            action_type="vast_launch",
+            max_budget_usd=30.0,
+            target_scope="offer:101",
+            mint_source="founder_cli",
+            signing_secret=approval_secret,
+        )
+        resp = call_action_gateway(
+            gw_url,
+            tok,
+            {
+                "operation_id": "op-m1-dry-1",
+                "action_type": "vast_launch",
+                "issue_id": "HER-31",
+                "approval_id": "apr-m1-dry",
+                "approval_sig": apr["mint_sig"],
+                "requested_cost_usd": 10.0,
+                "target_scope": "offer:101",
+                "target_payload": {"offer": 101},
+            },
+        )
+        assert resp["ok"] is True
+        assert resp["dry_run"] is True
+        assert resp["result"]["m1_side_effects_disabled"] is True
+        assert len(called) == 0
+    finally:
+        gw.stop()
+
+
+def test_systemd_unit_and_ctl_enforce_immutable_disjoint_runner_layout(tmp_path: Path) -> None:
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ctl = repo_root / "scripts" / "linear_agent_ctl.sh"
+    runner_dir = tmp_path / "linear-agent-runner-immutable"
+    ws_dir = tmp_path / "linear-agent-workspaces" / "repo"
+
+    env = os.environ.copy()
+    env["TESTFORGE_RUNNER_DIR"] = str(runner_dir)
+    env["TESTFORGE_AGENT_REPO_DIR"] = str(ws_dir)
+    env["TESTFORGE_PYTHON_BIN"] = sys.executable
+
+    rendered = subprocess.check_output(["bash", str(ctl), "render-unit"], env=env, text=True)
+    assert f"WorkingDirectory={runner_dir}" in rendered
+    assert "Environment=HERB_LINEAR_M1_DRY_ACTIONS=1" in rendered
+    assert f"--runner-root {runner_dir}" in rendered
+    assert f"--repo-dir {ws_dir}" in rendered
+    assert "--m1-disable-side-effects" in rendered
+
+    bad_env = dict(env)
+    bad_env["TESTFORGE_AGENT_REPO_DIR"] = str(runner_dir)
+    bad = subprocess.run(["bash", str(ctl), "render-unit"], env=bad_env, text=True, capture_output=True)
+    assert bad.returncode != 0
+    assert "disjoint" in (bad.stderr + bad.stdout).lower()

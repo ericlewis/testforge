@@ -5,11 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=__REPO_DIR__
+WorkingDirectory=__RUNNER_DIR__
 Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=__REPO_DIR__/src
+Environment=PYTHONPATH=__RUNNER_DIR__/src
+Environment=HERB_LINEAR_M1_DRY_ACTIONS=1
 EnvironmentFile=__SECRETS_ENV__
-ExecStart=__PYTHON_BIN__ __REPO_DIR__/scripts/linear_agent_cli.py --secrets-env __SECRETS_ENV__ run --repo-dir __REPO_DIR__
+ExecStart=__PYTHON_BIN__ __RUNNER_DIR__/scripts/linear_agent_cli.py --secrets-env __SECRETS_ENV__ run --runner-root __RUNNER_DIR__ --repo-dir __WORKSPACE_REPO_DIR__ --m1-disable-side-effects
 Restart=always
 RestartSec=3
 StartLimitIntervalSec=0

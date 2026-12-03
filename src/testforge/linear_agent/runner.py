@@ -20,7 +20,11 @@ from testforge.linear_agent.prompts import (
     normalize_bridge_event,
     parse_elicitation_block,
 )
-from testforge.linear_agent.sandbox import build_sandboxed_command, detect_os_sandbox_capabilities
+from testforge.linear_agent.sandbox import (
+    assert_disjoint_code_roots,
+    build_sandboxed_command,
+    detect_os_sandbox_capabilities,
+)
 from testforge.linear_agent.security import (
     build_isolated_child_env,
     scrub_secrets,
@@ -51,7 +55,9 @@ class RunnerConfig:
     approval_signing_secret: str | None = None
     gateway_secret: str = ""
     isolated_runtime_root: Path | None = None
+    runner_root: Path | None = None
     enforce_os_sandbox: bool = True
+    m1_disable_side_effects: bool = True
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -76,6 +82,7 @@ class LinearAgentRunner:
         gateway: ActionGatewayServer | None = None,
     ) -> None:
         self.config = config
+        assert_disjoint_code_roots(config.repo_dir, runner_root=config.runner_root)
         self.store = store or LinearSessionStore(config.db_path)
         self.bridge = bridge or BridgeClient(config.bridge_url, config.bridge_token)
         self.linear = linear or LinearGraphQLClient(bridge_client=self.bridge)
@@ -85,6 +92,7 @@ class LinearAgentRunner:
             self.store,
             gateway_secret=self._gateway_secret,
             approval_signing_secret=config.approval_signing_secret,
+            dry_actions=bool(config.m1_disable_side_effects),
         )
 
         self._session_locks: dict[str, asyncio.Lock] = {}
@@ -573,6 +581,7 @@ class LinearAgentRunner:
                 repo_dir=self.config.repo_dir,
                 isolated_home=isolated_home,
                 db_dir=self.config.db_path.parent,
+                runner_root=self.config.runner_root,
             )
             if self.config.enforce_os_sandbox
             else cmd

@@ -212,10 +212,14 @@ async def _cmd_run(args: argparse.Namespace, env: dict[str, str]) -> int:
     if not bridge_token:
         raise SystemExit("HUB_BRIDGE_TOKEN missing; cannot connect to Cloudflare Bridge DO")
 
+    dry_env = env.get("HERB_LINEAR_M1_DRY_ACTIONS", "1").strip().lower() not in {"0", "false", "no", "off"}
+    m1_dry = dry_env if args.m1_disable_side_effects is None else bool(args.m1_disable_side_effects)
+
     cfg = RunnerConfig(
         bridge_url=bridge_url,
         bridge_token=bridge_token,
         repo_dir=Path(args.repo_dir).resolve(),
+        runner_root=Path(args.runner_root).resolve() if args.runner_root else None,
         db_path=Path(args.db_path),
         agy_bin=args.agy_bin,
         max_app_concurrency=args.max_app_concurrency,
@@ -225,6 +229,7 @@ async def _cmd_run(args: argparse.Namespace, env: dict[str, str]) -> int:
         heartbeat_interval_s=args.heartbeat_interval,
         pull_interval_s=args.pull_interval,
         approval_signing_secret=env.get("APPROVAL_SIGNING_SECRET") or None,
+        m1_disable_side_effects=m1_dry,
     )
     runner = LinearAgentRunner(cfg)
 
@@ -320,7 +325,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_mode.add_argument("--canary-label", default="")
 
     p_run = sub.add_parser("run", help="Run the persistent Hub Linear Agent daemon")
-    p_run.add_argument("--repo-dir", type=Path, default=Path(__file__).resolve().parents[1])
+    p_run.add_argument(
+        "--repo-dir",
+        type=Path,
+        default=Path.home() / "linear-agent-workspaces" / "repo",
+        help="Agent-writable workspace checkout (must be disjoint from privileged runner checkout)",
+    )
+    p_run.add_argument(
+        "--runner-root",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="Immutable privileged runner checkout root",
+    )
+    p_run.add_argument(
+        "--m1-disable-side-effects",
+        dest="m1_disable_side_effects",
+        action="store_true",
+        default=None,
+        help="Disable real external side effects in M1 canary (default-safe; dummy gateway responses only)",
+    )
+    p_run.add_argument(
+        "--m1-enable-side-effects",
+        dest="m1_disable_side_effects",
+        action="store_false",
+        help="Explicitly enable live external side-effect handlers after M1 gate approval",
+    )
     p_run.add_argument("--agy-bin", default="/home/ericlewis777_gmail_com/.local/bin/agy")
     p_run.add_argument("--max-app-concurrency", type=int, default=2)
     p_run.add_argument("--print-timeout", type=int, default=1800)

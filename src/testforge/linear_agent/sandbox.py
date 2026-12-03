@@ -121,17 +121,76 @@ def detect_os_sandbox_capabilities() -> dict[str, Any]:
     }
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra = a.expanduser().resolve()
+    rb = b.expanduser().resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def default_privileged_code_roots(*, runner_root: Path | None = None) -> tuple[Path, ...]:
+    """Return privileged runner, gateway, and systemd paths that must stay outside agent-writable repos."""
+    pkg_dir = Path(__file__).resolve().parent
+    checkout_root = Path(__file__).resolve().parents[3]
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    roots: list[Path] = [
+        pkg_dir,
+        checkout_root,
+        checkout_root / "scripts",
+        checkout_root / "deploy" / "systemd",
+        xdg_config / "systemd" / "user",
+        Path("/etc/systemd/system"),
+    ]
+    if runner_root is not None:
+        rr = runner_root.expanduser().resolve()
+        roots.extend([rr, rr / "src" / "testforge" / "linear_agent", rr / "scripts", rr / "deploy" / "systemd"])
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for r in roots:
+        res = r.expanduser().resolve()
+        if res not in seen:
+            seen.add(res)
+            deduped.append(res)
+    return tuple(deduped)
+
+
+def assert_disjoint_code_roots(
+    repo_dir: Path,
+    *,
+    privileged_roots: tuple[Path, ...] = (),
+    runner_root: Path | None = None,
+) -> tuple[Path, ...]:
+    """Fail closed if agent-writable `repo_dir` overlaps runner, gateway, or systemd directories."""
+    repo_res = repo_dir.expanduser().resolve()
+    all_roots = list(default_privileged_code_roots(runner_root=runner_root)) + [
+        p.expanduser().resolve() for p in privileged_roots
+    ]
+    deduped: list[Path] = []
+    seen: set[Path] = set()
+    for root in all_roots:
+        if root not in seen:
+            seen.add(root)
+            deduped.append(root)
+        if _paths_overlap(repo_res, root):
+            raise SandboxError(
+                f"Agent-writable repo_dir ({repo_res}) overlaps privileged root ({root}); "
+                "privileged runner, gateway, and systemd units must reside in a separate read-only checkout."
+            )
+    return tuple(deduped)
+
+
 def _collect_sensitive_host_dirs(
     *,
     host_home: Path,
     repo_dir: Path,
     isolated_home: Path,
     extra_overmounts: tuple[Path, ...] = (),
+    protect_runtime_paths: tuple[Path, ...] = (),
 ) -> list[str]:
     targets: list[str] = []
     seen: set[str] = set()
     repo_res = repo_dir.resolve()
     iso_res = isolated_home.resolve()
+    protected = [p.resolve() for p in protect_runtime_paths]
     candidates = [host_home / rel for rel in DEFAULT_SENSITIVE_SUBDIRS] + list(extra_overmounts)
     for cand in candidates:
         if not cand.exists() or not cand.is_dir():
@@ -140,6 +199,8 @@ def _collect_sensitive_host_dirs(
         if res == repo_res or res in repo_res.parents or repo_res in res.parents:
             continue
         if res == iso_res or res in iso_res.parents or iso_res in res.parents:
+            continue
+        if any(_paths_overlap(res, p) and (p == res or res in p.parents) for p in protected):
             continue
         s = str(res)
         if s not in seen:
@@ -154,12 +215,20 @@ def build_sandboxed_command(
     repo_dir: Path,
     isolated_home: Path,
     db_dir: Path | None = None,
+    runner_root: Path | None = None,
+    privileged_roots: tuple[Path, ...] = (),
     extra_ro_paths: tuple[Path, ...] = (),
 ) -> list[str]:
     """Wrap `cmd` in `unshare --user --map-root-user --mount --pid --fork --mount-proc` + Landlock launcher.
 
-    Fail closed with `SandboxError` if kernel Landlock ABI >= 1 or `unshare` is unavailable.
+    Fail closed with `SandboxError` if kernel Landlock ABI >= 1 or `unshare` is unavailable,
+    or if `repo_dir` overlaps privileged runner/gateway/systemd directories.
     """
+    priv_roots = assert_disjoint_code_roots(
+        repo_dir,
+        privileged_roots=privileged_roots,
+        runner_root=runner_root,
+    )
     caps = detect_os_sandbox_capabilities()
     unshare_bin = caps["unshare_bin"]
     if not unshare_bin or caps["landlock_abi"] < 1:
@@ -176,13 +245,19 @@ def build_sandboxed_command(
     os.chmod(empty_ro_dir, 0o555)
     (isolated_home / "tmp").mkdir(parents=True, exist_ok=True)
 
+    python_runtime_paths = tuple(
+        p
+        for p in (Path(sys.executable), Path(sys.executable).resolve(), Path(sys.prefix), Path(sys.base_prefix), Path(cmd[0]))
+        if p.exists()
+    )
     host_home = Path.home()
-    extra_overmounts = (db_dir,) if db_dir is not None else ()
+    extra_overmounts = ((db_dir,) if db_dir is not None else ()) + priv_roots
     overmounts = _collect_sensitive_host_dirs(
         host_home=host_home,
         repo_dir=repo_dir,
         isolated_home=isolated_home,
         extra_overmounts=extra_overmounts,
+        protect_runtime_paths=python_runtime_paths,
     )
 
     ro_paths: list[str] = [

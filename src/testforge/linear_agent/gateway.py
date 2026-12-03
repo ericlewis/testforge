@@ -30,12 +30,14 @@ class ActionGatewayServer:
         approval_signing_secret: str | None = None,
         handlers: dict[str, ActionHandler] | None = None,
         require_approval_for: frozenset[str] = frozenset({"vast_launch", "cf_deploy", "hf_deploy", "spark_claim"}),
+        dry_actions: bool = False,
     ) -> None:
         self.store = store
         self.gateway_secret = gateway_secret
         self.approval_signing_secret = approval_signing_secret
         self.handlers: dict[str, ActionHandler] = dict(handlers or {})
         self.require_approval_for = require_approval_for
+        self.dry_actions = bool(dry_actions)
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -152,6 +154,22 @@ class ActionGatewayServer:
 
         if not started:
             return 200, {"ok": True, "deduplicated": True, "existing": existing}
+
+        if self.dry_actions:
+            dry_result = {
+                "dry_run": True,
+                "m1_side_effects_disabled": True,
+                "action_type": action_type,
+                "operation_id": operation_id,
+                "issue_id": issue_id,
+            }
+            self.store.complete_external_action(
+                operation_id,
+                status="dry_run",
+                result=dry_result,
+                expected_fence_epoch=expected_epoch,
+            )
+            return 200, {"ok": True, "dry_run": True, "deduplicated": False, "result": dry_result}
 
         handler = self.handlers.get(action_type)
         if handler is None:

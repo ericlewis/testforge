@@ -7,6 +7,7 @@ from testforge.linear_agent.gateway import (
 )
 from testforge.linear_agent.sandbox import (
     SandboxError,
+    assert_disjoint_code_roots,
     build_sandboxed_command,
     detect_os_sandbox_capabilities,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "GatewayDeniedError",
     "LinearSessionStore",
     "SandboxError",
+    "assert_disjoint_code_roots",
     "build_isolated_child_env",
     "build_sandboxed_command",
     "call_action_gateway",
