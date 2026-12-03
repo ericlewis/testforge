@@ -14,6 +14,11 @@
    - **Learn-Then-Test (LTT):** Finite-sample Clopper-Pearson threshold guarantees (`P(Risk <= alpha) >= 1 - delta`).
    - **$O(K)$ RPS Conformal Sets:** Guaranteed contiguous ordinal intervals (e.g., `{B1, B2}`) on `score`.
 
+### 1.1 Grounding Calibration, Hidden Abstention Trap & Zero-Error Negative Floor (`stage2_ab_results.json`)
+
+- **Separate Geometry From Dev-Frozen Gated Operating Points:** Geometry-only `SEALED150` `Acc@50` (`84.17%` Phase 1 / `83.33%` Stage `2.0a` on EG2 Arm 2) must never be conflated with deployable detection. At uncalibrated `p=0.50` ($\text{logit}=0.0$), Arm 2's **`0/30` (`0.00%`) absent FP masked `100.0%` positive abstention (`0/120 = 0.00%` recall)** because all positive logits sat below zero ($\mu = -0.3485$); under zero-leak dev-frozen threshold `tau_dev_0fp_frozen`, Arm 2 reached **`68/120 = 56.67%` gated `Acc@50` @ `1/30 = 3.33%` absent FP** (`AUROC = 0.92639`, dev-only / no promotion vs live `herb-omni-v3` at `70.00%` @ `0.00%` FP). Contrastive mixing (Arm 3) shifted confidence logits (`+2.08` pos / `+3.12` neg) and dropped AUROC `-12.36 pp` (`0.80278`), causing `30/30` (`100.0%`) absent FP at `p=0.50`. Disjoint-dev Platt scaling reduced `SEALED150` box confidence `ECE` `11.8×` on Arm 2 (`0.46166 → 0.03901`, `Brier 0.28588 → 0.05558`).
+- **Clopper–Pearson Zero-Error Negative Floor:** Even **`0/30` absent FP carries an exact 95% one-sided upper risk bound of $1 - 0.05^{1/30} = 9.50\%$**; certifying $\le 1\%$ absent FP at 95% confidence requires **$\ge 299$ independent negative cases** ($\lceil \ln(0.05)/\ln(0.99) \rceil = 299$).
+
 ---
 
 ## 2. Two Receipts, Four Separate Claims & Three Menu Denominators
@@ -59,3 +64,5 @@ Judge the miniature company as a whole by three numbers:
 - **Production Host Isolation:** Never modify active production training runs (`kfih4amf4z50hf`) without explicit human sign-off; run exploratory Gates 0–2 and Gate 4 dry-runs strictly on the study host (`68.209.74.85`) or local Mac.
 - **Host Owns Gates:** Agents may summarize diagnostics and propose falsifiable hypotheses in the append-only ledger; host code exclusively computes metrics, enforces `mix_heldout` isolation, checks budgets, and evaluates multi-metric promotion bars.
 - **Mandatory Human Pause Gates:** Stop and emit JSON + Markdown reports after Gate 0, Gate 1, Gate 2, Gate 3 (pre-`mix_heldout`), and Gate 4 dry-run.
+- **Serving Parity Guardrail (`HERB_PREFIX_KV`, `986ce14` / `fdd54c3`):** Keep opt-in state-prefix KV caching **OFF by default** (`HERB_PREFIX_KV=false` in `deploy/herb_serve_rs/src/config.rs`) on all bidirectionally trained weights (`1/4` needle flip, `max_tv = 0.6826–0.8428`) until causal-prefix models restore exact parity.
+- **Distributed Mutex Rule (`HER-30`, `scripts/ops_board.py`, `AGENTS.md`):** Never use `hf-mount` (`~/bucket/ops/`, FUSE/NFS eventual consistency and last-writer-wins semantics) as a cross-host lockfile or distributed mutex; keep transactional SQLite on hub-local `ext4` disk (`testforge-hub`) as single authoritative lease/claim writer and treat `~/bucket/ops/BOARD.md` strictly as a rendered view.

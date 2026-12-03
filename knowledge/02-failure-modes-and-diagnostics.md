@@ -51,6 +51,16 @@ Per-mechanism original accuracy (`/36`) and decisive-edit pairs correct (`dec_bo
 
 ---
 
+## 1.2 Multimodal Conflict, Long-Context Readout & Prefix-KV Forensics (Dec 2–3, 2026)
+
+| Observation & Receipt | Verified Evidence | Operating Rule |
+| :--- | :--- | :--- |
+| **Vision-Tower Contrastive Gradient Conflict (`stage2_ab_results.json`, EG2 Arm 2)** | Over `8` real CUDA batches, `global_infonce` directly conflicts inside `vision_tower_167m` (`167.8M` params) against **`vision_qa` ($\cos = -0.1728$, `75.0%` neg batches)** and **`box` ($\cos = -0.0534$, `87.5%` neg)**, and across `full_backbone_744m` (`box vs global_infonce` $= -0.0423$ on `8/8 = 100.0%` neg batches; `vision_qa vs global_infonce` $= -0.1020$). Conversely, **`box vs vision_qa` ($+0.0026$ tower / $+0.0054$ full)** and **`box vs failure_family` ($+0.0032$ LM trunk)** show near-zero conflict. | Never mix naive embedding-level `global_infonce` straight into shared visual localization towers alongside microstep weight dilution (Arm 3 `16.67% → 12.99%` box share, `-12.36 pp` AUROC drift); decouple or stop-grad global contrastive losses from localization/vision towers. |
+| **Un-Pretrained `query_sandwich` Collapse (`stage2_c_results.json`, `N=240` `2K–32K`)** | On frozen `full_unified_32k` (`20`-pos grid), `[Q]+[state]+[Q]` formatting degraded every frozen readout: `all_layer_scalar_mix` (`79.17% → 38.75%`, **`-40.42 pp`**), `final_layer_only` (`71.67% → 39.17%`, **`-32.50 pp`**), and `global_layers_only` (`68.33% → 40.00%`, **`-28.33 pp`**). On normal prompts, `all_layer_scalar_mix` led (`79.17% [73.6, 83.8]` vs `global_layers_only` `68.33% [62.2, 73.9]`, `0.30 pp` CI overlap; `36/60` vs `34/60` at `30.7K`). | Never apply `[Q]+[state]+[Q]` query-sandwich duplication at inference/probe time unless the trunk was pretrained with bidirectional query-sandwich formatting. |
+| **`1×` Prefix KV Bidirectional Mismatch (`986ce14`, `fdd54c3`, `VERIFIED_DECISION_RELIABILITY_REPORT.md`)** | Caching state-only prefix KV (`StatePrefixKv` / `PrefixKvCache`) sped up `32K` inference (`3.21×` cold / `17.06×` warm on `banana` GB10 BF16; `3.37×` / `21.21×` `Herb-380M` at `32.6K`), yet dropped suffix-to-prefix backward attention and caused **`1/4` middle/end needle flips** (`max_tv = 0.6826–0.8428`), whereas bidirectional varlen packing preserves `0/4` flips (`max_tv = 0.000017`). | Keep **`HERB_PREFIX_KV=false` (opt-in OFF by default** in `deploy/herb_serve_rs/src/config.rs`) on all bidirectionally trained weights until causal-prefix models pass `0/4` needle parity. |
+
+---
+
 ## 2. Structural & Robustness Failure Catalog
 
 1. **Weight-Decay Erosion of `logit_scale`:** Raw scale hit `6.8857` (vs. `6.8897` decay-only prediction), starving 20-way softmax headroom (`36.9%` max confidence at $\Delta_c=0.35$) and forcing a `0.45 → 0.48` clamp hack. Fix: strict `weight_decay = 0.0` on scales, slopes, gates, norms, biases, mix weights, and pool queries.
