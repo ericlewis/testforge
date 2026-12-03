@@ -347,6 +347,7 @@ export class SystemOneClient {
       ...(payload.high_res !== undefined ? { high_res: payload.high_res } : {}),
       ...(payload.max_patches !== undefined ? { max_patches: payload.max_patches } : {}),
       ...(payload.sampling_rate !== undefined ? { sampling_rate: payload.sampling_rate } : {}),
+      ...(payload.include_evidence_span !== undefined ? { include_evidence_span: Boolean(payload.include_evidence_span) } : {}),
     };
 
     const extraHeaders = { ...(options.extraHeaders ?? {}) };

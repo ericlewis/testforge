@@ -36,6 +36,7 @@
 | [SWARM_HQ_RUNBOOK.md](SWARM_HQ_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Active** | Swarm HQ war-room control plane, `founder_inbox.jsonl` bridge, and webhook alerter runbook. |
 | [LINEAR_AGENTS_M1_RUNBOOK.md](LINEAR_AGENTS_M1_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Pre-Canary (`legacy_mcp`)** | Founder M1 dry-action canary runbook, OAuth manifest bootstrap, immutable runner setup, and `<60s` rollback (`HER-31`). |
 | [HIVE_STATUS_IOS.md](HIVE_STATUS_IOS.md) | `@eng-web`, `@vp-design`, `@vp-serving`, `@vp-docs`, `@svp-devex` | **Active** | Company Web Ops Dashboard (`GET /`, `GET /ops`), enriched `hive_status_v1` JSON + SSE API, systemd/Tailscale runbook (`scripts/ops_dashboard_ctl.sh`), and iOS Swift `AsyncBytes` client. |
+| [HERB_SIDE_QUESTIONS_KIT.md](HERB_SIDE_QUESTIONS_KIT.md) | `@vp-product`, `@vp-research`, `@vp-docs` | **Active (`HER-61`)** | `HerbSideQuestionsRunner`, zero-dep regularized Glass-Box `SideQuestionCombiner` (`w_i * p(sq_i)` + optional `evidence_span`), DSPy-compatible `Noul` adapter (`{py,mjs,d.ts}`), quickstart, and `1q` vs `1+10q` `bench_side_questions.py` harness. |
 
 ---
 
