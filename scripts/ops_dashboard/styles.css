@@ -133,6 +133,29 @@ html, body {
 .pill-locked .pill-dot { background: var(--coral); }
 .pill-neutral { color: var(--muted); font-weight: 600; }
 
+/* Live Fleet SLO Strip */
+.slo-strip {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.slo-strip-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.slo-strip-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
 .btn {
   display: inline-flex;
   align-items: center;

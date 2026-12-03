@@ -881,10 +881,139 @@
     }
   }
 
+  function fmtAgeShort(ageS) {
+    if (ageS === null || ageS === undefined || !Number.isFinite(Number(ageS))) return "";
+    const sec = Math.max(0, Math.floor(Number(ageS)));
+    if (sec < 60) return sec + "s";
+    if (sec < 3600) return Math.floor(sec / 60) + "m";
+    return Math.floor(sec / 3600) + "h";
+  }
+
+  function sloPresentation(slo) {
+    const st = String(slo?.status || "unconfigured");
+    const summary = slo?.summary || null;
+    const counts = summary ? `${summary.passed ?? 0}/${summary.total ?? 0}` : "";
+    if (st === "ok") {
+      return {
+        pillState: "live",
+        pillLabel: counts ? `SLO ${counts}` : "SLO OK",
+        badgeClass: "badge badge-ok mono",
+        badgeText: `/api/slo · ok${counts ? " (" + counts + ")" : ""}`,
+      };
+    }
+    if (st === "stale") {
+      return {
+        pillState: "reconnecting",
+        pillLabel: counts ? `SLO STALE ${counts}` : "SLO STALE",
+        badgeClass: "badge badge-warn mono",
+        badgeText: "/api/slo · stale (>30m)",
+      };
+    }
+    if (st === "degraded") {
+      return {
+        pillState: "locked",
+        pillLabel: counts ? `SLO ${counts}` : "SLO DEGRADED",
+        badgeClass: "badge badge-coral mono",
+        badgeText: `/api/slo · degraded${counts ? " (" + counts + ")" : ""}`,
+      };
+    }
+    if (st === "error") {
+      return {
+        pillState: "locked",
+        pillLabel: "SLO ERROR",
+        badgeClass: "badge badge-coral mono",
+        badgeText: "/api/slo · error",
+      };
+    }
+    return {
+      pillState: "neutral",
+      pillLabel: "SLO UNCONFIGURED",
+      badgeClass: "badge badge-neutral mono",
+      badgeText: "/api/slo · unconfigured",
+    };
+  }
+
+  function renderSloSummary(slo) {
+    const pres = sloPresentation(slo);
+    const pill = $("slo-pill");
+    const pillLabel = $("slo-label");
+    const pillAge = $("slo-age");
+    if (pill && pillLabel) {
+      pill.className = "pill pill-" + pres.pillState;
+      pillLabel.textContent = pres.pillLabel;
+    }
+    const ageLabel = fmtAgeShort(slo?.age_s);
+    if (pillAge) pillAge.textContent = ageLabel;
+
+    const badge = $("slo-strip-badge");
+    if (badge) {
+      badge.className = pres.badgeClass;
+      badge.textContent = pres.badgeText;
+    }
+
+    const summaryEl = $("slo-strip-summary");
+    if (summaryEl) {
+      const st = String(slo?.status || "unconfigured");
+      if (st === "unconfigured") {
+        summaryEl.textContent = "No fleet_slo_latest.json receipt yet (timer inactive).";
+      } else if (st === "error") {
+        summaryEl.textContent = String(slo?.error || "Unable to parse SLO receipt.");
+      } else {
+        const s = slo?.summary || {};
+        const ageText = ageLabel ? `age ${ageLabel}` : "age —";
+        const tsText = slo?.generated_at_utc ? ` · ${slo.generated_at_utc}` : "";
+        summaryEl.textContent = `${s.passed ?? 0}/${s.total ?? 0} passed · ${ageText}${tsText}`;
+      }
+    }
+
+    const chips = $("slo-checks-chips");
+    if (!chips) return;
+    clearNode(chips);
+    const checks = Array.isArray(slo?.checks) ? slo.checks : [];
+    for (const c of checks) {
+      const label = String(c?.model || c?.name || c?.service || "check");
+      let metric = c?.status_code ? `HTTP ${c.status_code}` : "—";
+      if (c?.infer_dur_ms !== null && c?.infer_dur_ms !== undefined && Number.isFinite(Number(c.infer_dur_ms))) {
+        metric = Number(c.infer_dur_ms).toFixed(2) + "ms";
+      } else if (c?.wall_ms !== null && c?.wall_ms !== undefined && Number.isFinite(Number(c.wall_ms))) {
+        metric = Math.round(Number(c.wall_ms)) + "ms";
+      }
+      const cls = c?.passed ? "badge badge-ok mono" : "badge badge-coral mono";
+      chips.appendChild(el("span", cls, `${label}: ${metric}`));
+    }
+  }
+
+  async function fetchSloOnce() {
+    const resp = await fetch("/api/slo", {
+      headers: authHeaders(),
+      cache: "no-store",
+    });
+    if (resp.status === 401) return false;
+    if (!resp.ok) {
+      renderSloSummary({ status: "error", error: "HTTP " + resp.status, checks: [] });
+      return false;
+    }
+    const payload = await resp.json();
+    renderSloSummary(payload);
+    return true;
+  }
+
+  function startSlowPollers() {
+    void fetchFinOpsOnce().catch(() => {});
+    void fetchSloOnce().catch(() => {});
+    if (!finopsPollTimer) {
+      finopsPollTimer = setInterval(() => {
+        void fetchFinOpsOnce().catch(() => {});
+        void fetchSloOnce().catch(() => {});
+      }, 60000);
+    }
+  }
+
   async function bootstrap() {
     $("btn-refresh")?.addEventListener("click", () => {
       void fetchSnapshotOnce().catch(() => {});
       void fetchFinOpsOnce().catch(() => {});
+      void fetchSloOnce().catch(() => {});
     });
 
     $("btn-lock")?.addEventListener("click", () => {
@@ -898,6 +1027,7 @@
       lastHeartbeatAt = null;
       updateHeartbeatAge();
       setSseState("locked", "LOCKED");
+      renderSloSummary({ status: "unconfigured", checks: [] });
       showAuthModal("");
     });
 
@@ -911,8 +1041,7 @@
       try {
         const ok = await fetchSnapshotOnce();
         if (ok) {
-          void fetchFinOpsOnce();
-          if (!finopsPollTimer) finopsPollTimer = setInterval(() => void fetchFinOpsOnce(), 60000);
+          startSlowPollers();
           void startStream();
         }
       } catch (err) {
@@ -926,8 +1055,7 @@
       const ok = await fetchSnapshotOnce();
       if (ok) {
         if (!getToken()) insecureDevMode = true;
-        void fetchFinOpsOnce();
-        if (!finopsPollTimer) finopsPollTimer = setInterval(() => void fetchFinOpsOnce(), 60000);
+        startSlowPollers();
         void startStream();
       }
     } catch (_) {

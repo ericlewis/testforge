@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -37,6 +40,8 @@ def _start_test_server(
     max_stream_events: int | None = 3,
     dashboard_dir: Path | None = None,
     finops_cache: FinOpsCache | None = None,
+    slo_receipt_path: Path | str | None = None,
+    slo_stale_after_s: float = hs.SLO_STALE_AFTER_S,
 ) -> tuple[HiveStatusServer, threading.Thread, str]:
     server = HiveStatusServer(
         ("127.0.0.1", 0),
@@ -47,6 +52,8 @@ def _start_test_server(
         max_stream_events=max_stream_events,
         dashboard_dir=dashboard_dir,
         finops_cache=finops_cache,
+        slo_receipt_path=slo_receipt_path,
+        slo_stale_after_s=slo_stale_after_s,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -594,16 +601,226 @@ class HiveStatusServerTests(unittest.TestCase):
                 html = resp.read().decode("utf-8")
             self.assertIn("finops-efficiency-panel", html)
             self.assertIn("finops-campaigns-body", html)
+            self.assertIn("slo-pill", html)
+            self.assertIn("slo-summary-row", html)
             self.assertNotIn("test-hive-bearer-secret", html)
 
             with urllib.request.urlopen(f"{base}/ops/assets/app.js", timeout=3.0) as resp_js:
                 js_text = resp_js.read().decode("utf-8")
             self.assertIn("/api/finops", js_text)
+            self.assertIn("/api/slo", js_text)
+            self.assertIn("renderSloSummary", js_text)
+
+            with urllib.request.urlopen(f"{base}/ops/assets/styles.css", timeout=3.0) as resp_css:
+                css_text = resp_css.read().decode("utf-8")
+            self.assertIn(".slo-strip", css_text)
         finally:
             server.shutdown_event.set()
             server.shutdown()
             server.server_close()
             thread.join(timeout=2.0)
+
+    def _minimal_collector(self) -> HiveStatusCollector:
+        return HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+
+    def test_slo_endpoint_requires_bearer_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_receipt = Path(td) / "missing_slo.json"
+            server, thread, base = _start_test_server(
+                self._minimal_collector(),
+                slo_receipt_path=missing_receipt,
+            )
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/slo", timeout=3.0)
+                self.assertEqual(ctx.exception.code, 401)
+                self.assertIn("Bearer", ctx.exception.headers.get("WWW-Authenticate", ""))
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_slo_endpoint_unconfigured_when_receipt_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_receipt = Path(td) / "fleet_slo_latest.json"
+            server, thread, base = _start_test_server(
+                self._minimal_collector(),
+                slo_receipt_path=missing_receipt,
+            )
+            try:
+                req = urllib.request.Request(
+                    f"{base}/api/slo",
+                    headers={"Authorization": "Bearer test-hive-bearer-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["status"], "unconfigured")
+                self.assertIsNone(data["ok"])
+                self.assertFalse(data["stale"])
+                self.assertIsNone(data["summary"])
+                self.assertEqual(data["checks"], [])
+                self.assertEqual(data["receipt_file"], "fleet_slo_latest.json")
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_slo_endpoint_fresh_receipt_and_zero_secret_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            receipt = Path(td) / "fleet_slo_latest.json"
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            receipt.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "fleet_slo_report_v1",
+                        "generated_at_utc": now_iso,
+                        "ok": True,
+                        "no_store": True,
+                        "secret_env": "sk-FakeOpenAIKeyShouldNotLeak123456",
+                        "summary": {"total": 2, "passed": 2, "failed": 0},
+                        "checks": [
+                            {
+                                "name": "herb-150m",
+                                "service": "herb-embed",
+                                "model": "herb-150m",
+                                "passed": True,
+                                "status_code": 200,
+                                "wall_ms": 14.2,
+                                "infer_dur_ms": 3.75,
+                                "slo_infer_ms": 20.0,
+                                "detail": "ok hf_FakeSloTokenShouldScrub1234567890",
+                                "failures": ["Authorization: Bearer FakeSloBearerSecret987654"],
+                            },
+                            {
+                                "name": "linear-agents-health",
+                                "service": "linear-agents",
+                                "model": None,
+                                "passed": True,
+                                "status_code": 200,
+                                "wall_ms": 9.1,
+                                "detail": '{"ok":true}',
+                                "failures": [],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            server, thread, base = _start_test_server(
+                self._minimal_collector(),
+                slo_receipt_path=receipt,
+            )
+            try:
+                req = urllib.request.Request(
+                    f"{base}/api/slo",
+                    headers={"Authorization": "Bearer test-hive-bearer-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    raw_body = resp.read().decode("utf-8")
+                    data = json.loads(raw_body)
+                self.assertEqual(data["status"], "ok")
+                self.assertTrue(data["ok"])
+                self.assertTrue(data["receipt_ok"])
+                self.assertFalse(data["stale"])
+                self.assertEqual(data["summary"], {"total": 2, "passed": 2, "failed": 0})
+                self.assertEqual(len(data["checks"]), 2)
+                self.assertNotIn("hf_FakeSloTokenShouldScrub1234567890", raw_body)
+                self.assertNotIn("FakeSloBearerSecret987654", raw_body)
+                self.assertNotIn("sk-FakeOpenAIKeyShouldNotLeak123456", raw_body)
+                self.assertNotIn("test-hive-bearer-secret", raw_body)
+                self.assertNotIn(td, raw_body)
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_slo_endpoint_stale_over_30m_degraded_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            receipt = Path(td) / "slo_env_receipt.json"
+            stale_iso = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            receipt.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "fleet_slo_report_v1",
+                        "generated_at_utc": stale_iso,
+                        "ok": True,
+                        "summary": {"total": 1, "passed": 1, "failed": 0},
+                        "checks": [
+                            {
+                                "name": "herb-380m",
+                                "service": "herb-embed",
+                                "model": "herb-380m",
+                                "passed": True,
+                                "status_code": 200,
+                                "infer_dur_ms": 5.54,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {hs.SLO_PATH_ENV_VAR: str(receipt)}, clear=False):
+                server, thread, base = _start_test_server(self._minimal_collector())
+                try:
+                    req = urllib.request.Request(
+                        f"{base}/api/slo",
+                        headers={"Authorization": "Bearer test-hive-bearer-secret"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(data["status"], "stale")
+                    self.assertTrue(data["stale"])
+                    self.assertFalse(data["ok"])
+                    self.assertTrue(data["receipt_ok"])
+                    self.assertGreater(data["age_s"], 1800.0)
+                    self.assertEqual(data["summary"], {"total": 1, "passed": 1, "failed": 0})
+
+                    # Fresh degraded receipt flips to degraded status.
+                    fresh_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    receipt.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": "fleet_slo_report_v1",
+                                "generated_at_utc": fresh_iso,
+                                "ok": False,
+                                "summary": {"total": 1, "passed": 0, "failed": 1},
+                                "checks": [{"name": "drive", "service": "drive", "passed": False, "status_code": 502}],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp_deg:
+                        deg = json.loads(resp_deg.read().decode("utf-8"))
+                    self.assertEqual(deg["status"], "degraded")
+                    self.assertFalse(deg["stale"])
+                    self.assertFalse(deg["ok"])
+                    self.assertFalse(deg["receipt_ok"])
+
+                    # Corrupt JSON returns error safely without crashing handler.
+                    receipt.write_text("{not-json", encoding="utf-8")
+                    with urllib.request.urlopen(req, timeout=3.0) as resp_err:
+                        err = json.loads(resp_err.read().decode("utf-8"))
+                    self.assertEqual(err["status"], "error")
+                    self.assertFalse(err["ok"])
+                    self.assertIn("invalid_receipt", err["error"])
+                finally:
+                    server.shutdown_event.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

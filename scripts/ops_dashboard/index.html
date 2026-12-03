@@ -25,6 +25,11 @@
         <span id="sse-label">LOCKED</span>
         <span id="sse-age" class="mono muted"></span>
       </div>
+      <div id="slo-pill" class="pill pill-neutral" role="status" aria-live="polite" title="Live Fleet SLO Receipt (/api/slo)">
+        <span class="pill-dot" aria-hidden="true"></span>
+        <span id="slo-label">SLO —</span>
+        <span id="slo-age" class="mono muted"></span>
+      </div>
       <div id="git-pill" class="pill pill-neutral mono" title="Repository HEAD">
         <span id="git-head">main · —</span>
       </div>
@@ -143,6 +148,14 @@
         </table>
       </div>
       <div id="finops-storage-chips" class="diag-metrics"></div>
+      <div id="slo-summary-row" class="slo-strip" aria-label="Live Fleet SLO Summary">
+        <div class="slo-strip-meta">
+          <span class="slo-strip-title">Live Fleet SLO</span>
+          <span id="slo-strip-badge" class="badge badge-neutral mono">/api/slo · pending</span>
+          <span id="slo-strip-summary" class="mono muted">Awaiting /api/slo receipt…</span>
+        </div>
+        <div id="slo-checks-chips" class="diag-metrics"></div>
+      </div>
     </section>
 
     <!-- Section 2: Diagnostics 1 & 2 Live Scoreboard & Swarm Pod Activity -->
