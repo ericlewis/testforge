@@ -1555,3 +1555,139 @@ def test_systemd_unit_and_ctl_enforce_immutable_disjoint_runner_layout(tmp_path:
     bad = subprocess.run(["bash", str(ctl), "render-unit"], env=bad_env, text=True, capture_output=True)
     assert bad.returncode != 0
     assert "disjoint" in (bad.stderr + bad.stdout).lower()
+
+
+def test_m1_readiness_checker_and_runbook_validate_perms_ro_runner_and_live_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import verify_linear_agent_m1_readiness as m1  # noqa: E402
+
+    runbook = Path(__file__).resolve().parents[1] / "docs" / "LINEAR_AGENTS_M1_RUNBOOK.md"
+    runbook_text = runbook.read_text(encoding="utf-8")
+    for required in (
+        "secrets.env",
+        "bootstrap_linear_agents.py --manifest-urls",
+        "/oauth/install/chief",
+        "sync-immutable-runner",
+        "HERB_LINEAR_M1_DRY_ACTIONS=1",
+        "legacy_mcp",
+    ):
+        assert required in runbook_text
+
+    secrets_file = tmp_path / "secrets.env"
+    secret_val = "super-secret-value-never-print-9999"
+    secrets_file.write_text(
+        f"HUB_BRIDGE_TOKEN={secret_val}\nAPPROVAL_SIGNING_SECRET={secret_val}\n",
+        encoding="utf-8",
+    )
+    os.chmod(secrets_file, 0o600)
+
+    runner_dir = tmp_path / "runner_immutable"
+    (runner_dir / "scripts").mkdir(parents=True)
+    cli_py = runner_dir / "scripts" / "linear_agent_cli.py"
+    cli_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    os.chmod(cli_py, 0o444)
+    os.chmod(runner_dir / "scripts", 0o555)
+    os.chmod(runner_dir, 0o555)
+
+    workspace_dir = tmp_path / "agent_ws"
+    workspace_dir.mkdir()
+    unit_path = tmp_path / "testforge-linear-agent.service"
+    unit_path.write_text(
+        "[Service]\nEnvironment=HERB_LINEAR_M1_DRY_ACTIONS=1\nExecStart=/bin/py runner --m1-disable-side-effects\n",
+        encoding="utf-8",
+    )
+
+    def ok_http(url: str, _hdrs: Any, _timeout: float) -> tuple[int, str]:
+        if url.endswith("/hub/health"):
+            return 401, json.dumps({"error": "Unauthorized"})
+        return 200, json.dumps({"ok": True})
+
+    try:
+        rep = m1.run_readiness_checks(
+            secrets_env=secrets_file,
+            runner_dir=runner_dir,
+            workspace_repo_dir=workspace_dir,
+            unit_path=unit_path,
+            check_live=True,
+            http_get=ok_http,
+        )
+        assert rep["ok"] is True
+        dumped = json.dumps(rep)
+        assert secret_val not in dumped
+
+        # Bad perms (0644) -> fail closed
+        os.chmod(secrets_file, 0o644)
+        bad_perm = m1.run_readiness_checks(
+            secrets_env=secrets_file,
+            runner_dir=runner_dir,
+            workspace_repo_dir=workspace_dir,
+            unit_path=unit_path,
+            check_live=False,
+        )
+        assert bad_perm["ok"] is False
+        assert bad_perm["checks"]["secrets_permissions"]["ok"] is False
+        os.chmod(secrets_file, 0o600)
+
+        # Writable runner file or overlapping workspace -> fail closed
+        os.chmod(runner_dir, 0o755)
+        os.chmod(runner_dir / "scripts", 0o755)
+        os.chmod(cli_py, 0o644)
+        bad_ro = m1.run_readiness_checks(
+            secrets_env=secrets_file,
+            runner_dir=runner_dir,
+            workspace_repo_dir=workspace_dir,
+            unit_path=unit_path,
+            check_live=False,
+        )
+        assert bad_ro["ok"] is False
+        assert bad_ro["checks"]["immutable_runner_disjoint_readonly"]["read_only"] is False
+
+        # Leaky public /health -> fail closed
+        def leaky_http(url: str, _hdrs: Any, _timeout: float) -> tuple[int, str]:
+            if url.endswith("/hub/health"):
+                return 200, json.dumps({"ok": True})
+            return 200, json.dumps({"ok": True, "allowed_apps": ["chief"]})
+
+        os.chmod(cli_py, 0o444)
+        os.chmod(runner_dir / "scripts", 0o555)
+        os.chmod(runner_dir, 0o555)
+        bad_live = m1.run_readiness_checks(
+            secrets_env=secrets_file,
+            runner_dir=runner_dir,
+            workspace_repo_dir=workspace_dir,
+            unit_path=unit_path,
+            check_live=True,
+            http_get=leaky_http,
+        )
+        assert bad_live["ok"] is False
+        assert bad_live["checks"]["live_bridge"]["public_health_minimal_ok_only"] is False
+        assert bad_live["checks"]["live_bridge"]["hub_health_fail_closed"] is False
+
+        # CLI table exit code 1 when unit missing / invalid
+        assert (
+            m1.main(
+                [
+                    "--secrets-env",
+                    str(secrets_file),
+                    "--runner-dir",
+                    str(runner_dir),
+                    "--workspace-dir",
+                    str(runner_dir),  # overlapping -> fail
+                    "--skip-unit",
+                    "--format",
+                    "table",
+                ]
+            )
+            == 1
+        )
+        table_out = capsys.readouterr().out
+        assert "HER-31 M1 Readiness: FAIL" in table_out
+        assert secret_val not in table_out
+    finally:
+        os.chmod(runner_dir, 0o755)
+        os.chmod(runner_dir / "scripts", 0o755)
+        os.chmod(cli_py, 0o644)
