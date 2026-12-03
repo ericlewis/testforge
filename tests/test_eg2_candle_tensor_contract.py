@@ -245,6 +245,21 @@ def test_her23_cross_division_api_parity_contracts() -> None:
     assert '"prefix_kv_supported": false' in spec_md
 
 
+def test_ha_retention_triggers_and_hypothetical_economics_documented() -> None:
+    """Lock HER-16 operational oversight: hypothetical 3->1 COGS & explicit HA triggers."""
+    spec_md = (_REPO_ROOT / "docs" / "HER_16_EG2_CANDLE_SERVING_SPEC.md").read_text(
+        encoding="utf-8"
+    )
+    assert "hypothetical" in spec_md.lower()
+    assert "matched service demand" in spec_md.lower()
+    assert "2nd-Replica / HA Retention Triggers" in spec_md
+    assert "min_replica=2" in spec_md
+    assert "$1.60/hr" in spec_md
+    assert "zero-downtime rolling deploys" in spec_md.lower()
+    assert "queue wait" in spec_md.lower()
+    assert "tail-latency isolation" in spec_md.lower()
+
+
 def test_vram_budget_invariants_fit_single_24gib_l4() -> None:
     fixture = _load_fixture()
     counts = fixture["expected_counts"]
