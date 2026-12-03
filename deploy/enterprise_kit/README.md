@@ -112,7 +112,7 @@ Full turnkey workflow from drop-in SDKs through shadow evaluation, board readout
 | Stage | Component (`deploy/enterprise_kit/`) | Purpose |
 | :--- | :--- | :--- |
 | **1. SDKs** | [`sdk/herb_systemone.py`](sdk/herb_systemone.py) · `sdk/herb_systemone.mjs` + `.d.ts` | Zero-dependency Python & ESM/TypeScript clients (`Cache-Control: no-store`, `Server-Timing`, `X-Herb-*`) |
-| **2. Router Middleware** | [`examples/frontier_router_middleware.py`](examples/frontier_router_middleware.py) | Pre-flight jailbreak block, high-confidence local short-circuit, `fail_open` fallback & JSONL shadow telemetry |
+| **2. Router Middleware** | [`examples/frontier_router_middleware.py`](examples/frontier_router_middleware.py) · `examples/frontier_router_middleware.mjs` | Pre-flight jailbreak block, high-confidence local short-circuit, `fail_open` / `failOpen` fallback & JSONL shadow telemetry |
 | **3. Pilot Readout** | `pilot_report_generator.py` | Turnkey 1-page board readout (`p50`/`p95`/`p99`, `100%` `no_store_verified`, confusion matrix, Go/No-Go) |
 | **4. Economics & TCO** | `roi_calculator.py` | Multi-tier AWS L4 vs frontier API TCO, break-even volume, sensitivity band & latency reduction calculator |
 | **5. Security & Briefs** | `CASE_STUDY_FRONTIER_ROUTING.md` · `SECURITY_AND_COMPLIANCE_FAQ.md` | External technical case study (`70.8%–72.7%` call avoidance) & zero-retention / air-gap compliance FAQ |
