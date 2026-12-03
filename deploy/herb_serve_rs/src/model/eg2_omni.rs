@@ -966,21 +966,33 @@ impl Eg2OmniRuntime {
             let id_t = Tensor::from_vec(llm_ids, (1, l_i), &self.device)?;
             let mut emb = self.text_model.embed_tokens_scaled(&id_t)?;
             if let Some(ref m) = p.media {
-                if !m.eg2_image_embeds.is_empty() {
+                let non_empty_imgs: Vec<Tensor> = m
+                    .eg2_image_embeds
+                    .iter()
+                    .filter(|t| t.dim(0).unwrap_or(0) > 0)
+                    .cloned()
+                    .collect();
+                if !non_empty_imgs.is_empty() {
                     let (spliced, _) = splice_eg2_image_embeds(
                         &emb,
                         &p.input_ids,
                         self.image_token_id,
-                        &m.eg2_image_embeds,
+                        &non_empty_imgs,
                     )?;
                     emb = spliced;
                 }
-                if !m.eg2_audio_embeds.is_empty() {
+                let non_empty_auds: Vec<Tensor> = m
+                    .eg2_audio_embeds
+                    .iter()
+                    .filter(|t| t.dim(0).unwrap_or(0) > 0)
+                    .cloned()
+                    .collect();
+                if !non_empty_auds.is_empty() {
                     let (spliced, _) = splice_eg2_image_embeds(
                         &emb,
                         &p.input_ids,
                         self.audio_token_id,
-                        &m.eg2_audio_embeds,
+                        &non_empty_auds,
                     )?;
                     emb = spliced;
                 }

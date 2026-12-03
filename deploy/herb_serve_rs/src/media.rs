@@ -616,7 +616,15 @@ pub fn eg2_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
 
     let consts = eg2_mel_constants();
     let orig_len = wav_16k.len().min(MAX_SAMPLES);
-    let eff_len = orig_len.max(1);
+    // HF Gemma4AudioFeatureExtractor needs >= PAD_LEFT + 1 samples (161 @ 16kHz = ~10ms)
+    // for frame 0's mask end_idx (320) to fall inside valid samples. Right-pad ultra-short
+    // non-empty clips cleanly to 161 valid mask samples while leaving >=161 bit-identical.
+    let mask_valid_len = if orig_len == 0 {
+        0
+    } else {
+        orig_len.max(PAD_LEFT + 1)
+    };
+    let eff_len = mask_valid_len.max(1);
     let padded_speech_len = eff_len.div_ceil(PAD_MULT) * PAD_MULT;
     let total_len = PAD_LEFT + padded_speech_len;
 
@@ -625,7 +633,7 @@ pub fn eg2_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
         padded_wav[PAD_LEFT..PAD_LEFT + orig_len].copy_from_slice(&wav_16k[..orig_len]);
     }
     let mut mask = vec![false; total_len];
-    for m in &mut mask[PAD_LEFT..PAD_LEFT + orig_len] {
+    for m in &mut mask[PAD_LEFT..PAD_LEFT + mask_valid_len] {
         *m = true;
     }
 
@@ -782,5 +790,15 @@ mod tests {
             }
         }
         assert!((12..=24).contains(&best_m), "unexpected 440Hz peak mel bin: {best_m}");
+    }
+
+    #[test]
+    fn test_eg2_mel_ultra_short_4_sample_clip_yields_one_valid_frame() {
+        let short = [0.0_f32, 0.05, -0.05, 0.02];
+        let (mel, t_mel, valid) = eg2_log_mel_single(&short).unwrap();
+        assert_eq!(t_mel, 1);
+        assert_eq!(valid, 1);
+        assert_eq!(mel.len(), 128);
+        assert!(mel.iter().all(|v| v.is_finite()));
     }
 }
