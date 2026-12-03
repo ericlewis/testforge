@@ -29,6 +29,13 @@ jobs:
       - name: Run verify_docs_drift.py --strict
         run: python scripts/verify_docs_drift.py --strict
 
+      - name: Run papers-lint (verify_papers_lint.py --strict) when present
+        id: papers-lint
+        run: |
+          if [ -f scripts/verify_papers_lint.py ]; then
+            python scripts/verify_papers_lint.py --strict
+          fi
+
   python-unit:
     name: Python Unit & Contract Tests
     runs-on: ubuntu-latest
@@ -88,6 +95,18 @@ jobs:
         run: |
           if [ -f src/testforge/ops/leases.py ]; then
             pytest -q tests/test_ops_board.py
+          fi
+
+      - name: Run FinOps cost tracker unit tests when present
+        run: |
+          if [ -f tests/test_finops_cost_tracker.py ]; then
+            pytest -q tests/test_finops_cost_tracker.py
+          fi
+
+      - name: Run papers-lint unit tests when present
+        run: |
+          if [ -f tests/test_verify_papers_lint.py ]; then
+            pytest -q tests/test_verify_papers_lint.py
           fi
 
   cf-workers-tests:
