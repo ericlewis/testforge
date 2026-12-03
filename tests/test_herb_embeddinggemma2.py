@@ -728,6 +728,170 @@ def test_eval_cert_v2_eg2_end_to_end_mock_and_prod_table(tmp_path: Path) -> None
         ece2.move_model_inputs = orig_move
 
 
+def test_bench_frozen_activation_reuse_and_stage2_1_arms_smoke(tmp_path: Path) -> None:
+    from bench_frozen_activation_reuse import _run_synthetic_smoke, format_benchmark_markdown
+    from train_embeddinggemma2_omni import (
+        apply_pcgrad_and_set_grads,
+        collect_task_param_grads,
+        compute_box_distill_and_margin_loss,
+        run_synthetic_smoke,
+    )
+
+    bench = _run_synthetic_smoke()
+    assert bench["fidelity"]["forward_logit_max_abs_diff"] < 0.02
+    assert bench["steady_state_per_epoch"]["steady_state_epoch_speedup_x"] > 1.0
+    assert "Numerical Fidelity" in format_benchmark_markdown(bench)
+
+    # Verify PCGrad explicitly detects & projects opposing task gradients on shared param
+    w = torch.nn.Parameter(torch.tensor([1.0, -2.0]))
+    l1 = (w * torch.tensor([1.0, 0.0])).sum()
+    l2 = (w * torch.tensor([-2.0, 1.0])).sum()
+    tg1 = collect_task_param_grads(l1, [w])
+    tg2 = collect_task_param_grads(l2, [w])
+    stats = apply_pcgrad_and_set_grads([w], [tg1, tg2], shared_param_ids={id(w)}, apply_pcgrad=True)
+    assert stats["conflicts_resolved"] >= 1
+    assert w.grad is not None and torch.isfinite(w.grad).all()
+
+    # Verify Arm 2D asymmetric negative margin loss penalizes positive absent logit & zero when below margin
+    st_high = {"mask_logits": torch.zeros((4, 4)), "box": torch.tensor([0.1, 0.1, 0.5, 0.5]), "conf_logit": torch.tensor(0.5)}
+    te_low = {"mask_logits": torch.zeros((4, 4)), "box": torch.tensor([0.1, 0.1, 0.5, 0.5]), "conf_logit": torch.tensor(-2.0)}
+    kd_bad = compute_box_distill_and_margin_loss(st_high, te_low, present=False, neg_margin=-1.5)
+    assert float(kd_bad["margin"].item()) > 1.9
+
+    for arm in ("stage2_1_control", "stage2_1_pcgrad_contrastive", "stage2_1_grounding_distill"):
+        res = run_synthetic_smoke(arm=arm, steps=2)
+        assert res["arm"] == arm
+        assert res["counts"]["trainable_params"] > 0
+
+
+def test_her20_failure_slice_diag_and_cert_v2_operating_points_and_confirm_exclusions(tmp_path: Path) -> None:
+    from build_real_box_cert_v2 import build_real_box_cert_v2_from_rows
+    from diag_her20_failure_slices import analyze_her20_failure_slices, format_failure_slice_markdown
+    from PIL import Image
+    import io
+    from summarize_cert_v2_operating_points import build_operating_point_report, render_operating_point_markdown
+
+    # 1. Failure-slice analyzer test with deterministic 4-slice disjoint ordinal data
+    sb = tmp_path / "step_b"
+    sb.mkdir()
+    for mk in ("base", "control_hf", "replacement_hf"):
+        fams = []
+        for i in range(4):
+            ok = 0 if (i % 2 == 0) else 1
+            fams.append(
+                {
+                    "family_id": f"f_{i}",
+                    "area": "ordinal_scoring",
+                    "acc_o1_base": ok,
+                    "acc_o4": ok,
+                    "cf_target_ok": ok,
+                    "cf_both_ok": ok,
+                    "cf_any_flip": 1,
+                    "rename_flip": 1 if i == 0 else 0,
+                    "order_flip": 0,
+                    "brier_o1_base": 0.1 if ok else 0.9,
+                }
+            )
+        (sb / f"{mk}__disjoint.json").write_text(json.dumps({"metrics": {"per_family": fams}}), encoding="utf-8")
+        (sb / f"{mk}__sealed_gate.json").write_text(json.dumps({"metrics": {"per_family": []}}), encoding="utf-8")
+    diag_rep = analyze_her20_failure_slices(sb)
+    assert diag_rep["her21_and_stage2_1_arm2b_gate"] == "HOLD_STOP_NO_GO"
+    assert diag_rep["by_split"]["disjoint"]["ordinal_scoring"]["subslices"]["s0_low_to_s2_high"]["base"]["acc_o1_hits"] == 0
+    assert "HOLD_STOP_NO_GO" in format_failure_slice_markdown(diag_rep)
+
+    # 2. Operating-point report helper test
+    def _mk_panel(acc: float, fp_k: int, fp_n: int) -> dict:
+        return {
+            "raw_metrics": {"n_present": 10, "n_absent": fp_n, "acc50": acc, "absent_fp_rate": fp_k / fp_n, "miou": 0.55},
+            "absent_fp_050_k": fp_k,
+            "absent_fp_050_n": fp_n,
+            "absent_fp_050_cp95_upper": 0.1,
+            "auroc": 0.9,
+            "threshold_audit": {
+                "before_default_p05": {
+                    "threshold_logit": 0.0,
+                    "threshold_prob": 0.5,
+                    "raw_acc50": acc,
+                    "gated_acc50": acc - 0.1,
+                    "pos_abstain_rate": 0.2,
+                    "absent_fp_count": f"{fp_k}/{fp_n}",
+                    "absent_fp_rate": fp_k / fp_n,
+                }
+            },
+            "disjoint_dev_transfer": {
+                "sealed_zero_leak_transfer": {
+                    "tau_dev_0fp_frozen": {
+                        "threshold_logit": -0.2,
+                        "threshold_prob": 0.45,
+                        "raw_acc50": acc,
+                        "gated_acc50": acc - 0.05,
+                        "pos_abstain_rate": 0.1,
+                        "absent_fp_count": f"{fp_k}/{fp_n}",
+                        "absent_fp_rate": fp_k / fp_n,
+                    }
+                }
+            },
+        }
+
+    def _mk_doc() -> dict:
+        dev_op = {
+            "threshold_logit": -0.2,
+            "threshold_prob": 0.45,
+            "raw_acc50": 0.7,
+            "gated_acc50": 0.65,
+            "pos_abstain_rate": 0.1,
+            "absent_fp_count": "0/30",
+            "absent_fp_rate": 0.0,
+        }
+        return {
+            "dev_cal_v2": {
+                "raw_metrics": {"n_present": 120, "n_absent": 30, "acc50": 0.7, "miou": 0.55},
+                "auroc": 0.95,
+                "threshold_audit": {"before_default_p05": dev_op, "after_absent_fp_0pct": dev_op},
+            },
+            "real_box_cert_v2": _mk_panel(0.7, 10, 320),
+            "multi_image_box_cert_v2": _mk_panel(0.78, 0, 200),
+            "combined_box_cert_v2": _mk_panel(0.74, 10, 520),
+        }
+
+    op_rep = build_operating_point_report(_mk_doc(), _mk_doc())
+    assert op_rep["panel_role"]["cert_suite_v2_confirm"] == "RESERVED_UNTOUCHED_CONFIRMATION_TRANCHE"
+    assert "Ungated Localization Geometry" in render_operating_point_markdown(op_rep)
+
+    # 3. Verify `extra_excluded_coco_ids` blocks reuse of COCO scenes in confirmation builder
+    fw = tmp_path / "fw.json"
+    fw.write_text(json.dumps({"case_ids": ["dummy_case"], "text_hashes": ["dummy_hash"], "image_hashes": []}), encoding="utf-8")
+    rows = []
+    for idx, cid in enumerate(("000100", "000200", "000300", "000400", "000500", "000600", "000700")):
+        im = Image.new("RGB", (240, 200), (20 + idx * 30, 60 + idx * 20, 40))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG")
+        rows.append(
+            {
+                "file_name": f"COCO_val2014_{cid}_0.jpg",
+                "image": {"bytes": buf.getvalue()},
+                "bbox": [40, 40, 80, 60],
+                "answer": [f"tokenalpha{idx} objectbeta{idx} labelgamma{idx}"],
+                "iscrowd": "0",
+                "source_split": "val",
+            }
+        )
+    rec = build_real_box_cert_v2_from_rows(
+        rows=rows,
+        out_dir=tmp_path / "rbox_confirm",
+        firewall_path=fw,
+        extra_excluded_coco_ids={"COCO_val2014_000100", "COCO_val2014_000200"},
+        n_present=2,
+        n_absent_hard=1,
+        n_absent_cross=1,
+        seed=20261231,
+    )
+    assert rec["drop_stats_during_selection"]["excluded_coco_id"] == 2
+    assert rec["total_cases"] == 4
+    built_ids = {json.loads(ln)["coco_image_id"] for ln in (tmp_path / "rbox_confirm" / "manifest_cert_v2.jsonl").read_text().splitlines() if ln.strip()}
+    assert built_ids.isdisjoint({"COCO_val2014_000100", "COCO_val2014_000200"})
+
+
 
 
 

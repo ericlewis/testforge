@@ -780,9 +780,18 @@ class HerbEmbeddingGemma2(nn.Module):
 
 
 def configure_trainable_arm(model: HerbEmbeddingGemma2, arm: str) -> dict[str, int]:
-    """Configure requires_grad strictly per ablation arm: ``head_only`` vs ``full_unified*``."""
+    """Configure requires_grad strictly per ablation arm: ``head_only``, ``full_unified*``, or ``stage2_1_*``."""
     arm_l = str(arm).strip().lower()
-    if arm_l not in {"head_only", "full_unified", "full_unified_contrastive", "full_unified_32k"}:
+    valid_arms = {
+        "head_only",
+        "full_unified",
+        "full_unified_contrastive",
+        "full_unified_32k",
+        "stage2_1_control",
+        "stage2_1_pcgrad_contrastive",
+        "stage2_1_grounding_distill",
+    }
+    if arm_l not in valid_arms:
         raise ValueError(f"Unsupported ablation arm: {arm!r}")
 
     if arm_l == "head_only":
@@ -797,7 +806,7 @@ def configure_trainable_arm(model: HerbEmbeddingGemma2, arm: str) -> dict[str, i
     else:
         for p in model.parameters():
             p.requires_grad_(True)
-        model.logit_scale.requires_grad_(arm_l == "full_unified_contrastive")
+        model.logit_scale.requires_grad_(arm_l in {"full_unified_contrastive", "stage2_1_pcgrad_contrastive"})
 
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)

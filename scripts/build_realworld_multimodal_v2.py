@@ -132,6 +132,7 @@ def build_realworld_multimodal_v2_from_sources(
     fixed1k_path: Path | None = None,
     eval_cal_dir: Path | None = None,
     extra_excluded_image_hashes: set[str] | None = None,
+    extra_excluded_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Assemble disjoint `realworld_multimodal_v2` panel across 4 real-world multimodal sources."""
     fw_idx, fw_sha = load_fail_closed_firewall(firewall_path)
@@ -144,7 +145,7 @@ def build_realworld_multimodal_v2_from_sources(
     # Reconstruct exact `vision_ood_gate.py` excluded sets (`DEFAULT_SEED=20261201`)
     excluded_raw_sha: set[str] = set(fw_idx.image_hashes) | set(extra_excluded_image_hashes or ())
     excluded_rgb_sha: set[str] = set(fw_idx.image_hashes) | set(extra_excluded_image_hashes or ())
-    excluded_ids: set[str] = set(fw_idx.case_ids)
+    excluded_ids: set[str] = set(fw_idx.case_ids) | {str(x) for x in (extra_excluded_ids or ()) if x}
 
     def _register_ood_exclusion(rows: Sequence[Mapping[str, Any]], n: int, *, filter_human: bool = False) -> None:
         if not rows:
@@ -440,9 +441,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--firewall", type=Path, required=True)
     ap.add_argument("--fixed1k", type=Path, default=None)
     ap.add_argument("--eval-cal-dir", type=Path, default=None)
+    ap.add_argument("--exclude-manifest", type=Path, action="append", default=[])
     ap.add_argument("--per-source", type=int, default=40)
     ap.add_argument("--seed", type=int, default=20261226)
     args = ap.parse_args(argv)
+
+    extra_imgs: set[str] = set()
+    extra_ids: set[str] = set()
+    for ep in args.exclude_manifest:
+        if ep.is_file():
+            for ln in ep.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                er = json.loads(ln)
+                for k in ("item_id", "question_id", "case_id"):
+                    if er.get(k):
+                        extra_ids.add(str(er[k]))
+                for k in ("image_raw_sha256", "image_rgb_sha256", "scene_raw_sha256", "scene_rgb_sha256", "exemplar_raw_sha256"):
+                    if er.get(k):
+                        extra_imgs.add(str(er[k]))
 
     hub = args.hf_hub_cache.expanduser()
     mme_rows = _load_parquet_rows(sorted(hub.glob("datasets--lmms-lab--MME/snapshots/*/data/test-*.parquet")))
@@ -466,6 +483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         fixed1k_path=args.fixed1k,
         eval_cal_dir=args.eval_cal_dir,
+        extra_excluded_image_hashes=extra_imgs,
+        extra_excluded_ids=extra_ids,
     )
     print(json.dumps(rec, indent=2), flush=True)
     return 0 if rec["verdict"] == "GO" else 1

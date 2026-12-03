@@ -91,6 +91,8 @@ def build_real_box_cert_v2_from_rows(
     sealed_box_dir: Path | None = None,
     fixed1k_path: Path | None = None,
     realworld_v2_dir: Path | None = None,
+    extra_excluded_coco_ids: set[str] | None = None,
+    extra_excluded_image_hashes: set[str] | None = None,
     n_present: int = 160,
     n_absent_hard: int = 160,
     n_absent_cross: int = 160,
@@ -104,6 +106,9 @@ def build_real_box_cert_v2_from_rows(
         extra_eval_paths=[],
     )
     img_denylist, sealed_text_hashes = load_sealed_and_ood_image_hashes(sealed_box_dir=sealed_box_dir)
+    if extra_excluded_image_hashes:
+        img_denylist.update(str(x) for x in extra_excluded_image_hashes if x)
+    excluded_coco_ids: set[str] = {str(x) for x in (extra_excluded_coco_ids or ()) if x}
 
     if realworld_v2_dir is not None and (Path(realworld_v2_dir) / "manifest.jsonl").is_file():
         for ln in (Path(realworld_v2_dir) / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
@@ -138,6 +143,9 @@ def build_real_box_cert_v2_from_rows(
         fn = str(r.get("file_name") or "").strip()
         coco_id = _parse_coco_prefix(fn)
         if not coco_id:
+            continue
+        if coco_id in excluded_coco_ids:
+            drop_stats["excluded_coco_id"] += 1
             continue
         raw_img = r.get("image")
         ib = raw_img.get("bytes") if isinstance(raw_img, Mapping) else raw_img
@@ -463,11 +471,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--sealed-box-dir", type=Path, default=None)
     ap.add_argument("--fixed1k", type=Path, default=None)
     ap.add_argument("--realworld-v2-dir", type=Path, default=None)
+    ap.add_argument("--exclude-manifest", type=Path, action="append", default=[])
     ap.add_argument("--n-present", type=int, default=160)
     ap.add_argument("--n-absent-hard", type=int, default=160)
     ap.add_argument("--n-absent-cross", type=int, default=160)
     ap.add_argument("--seed", type=int, default=20261226)
     args = ap.parse_args(argv)
+
+    extra_coco: set[str] = set()
+    extra_imgs: set[str] = set()
+    for ep in args.exclude_manifest:
+        if ep.is_file():
+            for ln in ep.read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                er = json.loads(ln)
+                for k in ("coco_image_id", "exemplar_coco_image_id"):
+                    if er.get(k):
+                        extra_coco.add(str(er[k]))
+                for k in ("scene_raw_sha256", "scene_rgb_sha256", "exemplar_raw_sha256", "image_raw_sha256", "image_rgb_sha256"):
+                    if er.get(k):
+                        extra_imgs.add(str(er[k]))
 
     rows = _load_refcocoplus_val_test_rows(args.hf_hub_cache)
     rec = build_real_box_cert_v2_from_rows(
@@ -478,6 +502,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         sealed_box_dir=args.sealed_box_dir,
         fixed1k_path=args.fixed1k,
         realworld_v2_dir=args.realworld_v2_dir,
+        extra_excluded_coco_ids=extra_coco,
+        extra_excluded_image_hashes=extra_imgs,
         n_present=args.n_present,
         n_absent_hard=args.n_absent_hard,
         n_absent_cross=args.n_absent_cross,

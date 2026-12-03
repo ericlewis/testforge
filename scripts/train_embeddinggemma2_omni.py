@@ -61,6 +61,7 @@ from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
     HerbEmbeddingGemma2Config,
     build_eg2_param_groups,
     configure_trainable_arm,
+    load_eg2_checkpoint,
     move_model_inputs,
     ordered_option_pairs,
     prepare_eg2_box_input,
@@ -84,6 +85,9 @@ ARMS: tuple[str, ...] = (
     "full_unified",
     "full_unified_contrastive",
     "full_unified_32k",
+    "stage2_1_control",
+    "stage2_1_pcgrad_contrastive",
+    "stage2_1_grounding_distill",
 )
 
 
@@ -543,6 +547,118 @@ def _compute_family_invariance_loss(
     return ld["loss"]
 
 
+def compute_box_distill_and_margin_loss(
+    student_out: Mapping[str, torch.Tensor],
+    teacher_out: Mapping[str, torch.Tensor],
+    *,
+    present: bool,
+    pos_margin: float = 1.0,
+    neg_margin: float = -1.5,
+    margin_weight: float = 0.50,
+) -> dict[str, torch.Tensor]:
+    """Arm 2D spatial mask/box grounding distillation + asymmetric confidence margin hinge."""
+    s_mask = student_out["mask_logits"].float()
+    t_prob = torch.sigmoid(teacher_out["mask_logits"].detach().float())
+    if t_prob.shape != s_mask.shape:
+        t_prob = F.interpolate(
+            t_prob.unsqueeze(0).unsqueeze(0),
+            size=s_mask.shape,
+            mode="bilinear",
+            align_corners=False,
+        ).squeeze(0).squeeze(0)
+    mask_kd = F.binary_cross_entropy_with_logits(s_mask, t_prob)
+
+    s_conf = student_out["conf_logit"].float()
+    t_conf = teacher_out["conf_logit"].detach().float()
+    conf_kd = F.smooth_l1_loss(s_conf, t_conf, beta=0.25)
+
+    if present:
+        box_kd = F.smooth_l1_loss(student_out["box"].float(), teacher_out["box"].detach().float(), beta=0.05)
+        margin_loss = F.relu(float(pos_margin) - s_conf)
+    else:
+        box_kd = s_conf.new_zeros(())
+        margin_loss = F.relu(s_conf - float(neg_margin))
+
+    total = mask_kd + box_kd + 0.5 * conf_kd + float(margin_weight) * margin_loss
+    return {"loss": total, "mask_kd": mask_kd, "box_kd": box_kd, "conf_kd": conf_kd, "margin": margin_loss}
+
+
+def collect_task_param_grads(
+    loss: torch.Tensor,
+    params: Sequence[nn.Parameter],
+    *,
+    retain_graph: bool = False,
+) -> dict[int, torch.Tensor]:
+    """Extract compact per-task gradient tensors (BF16 on large weights, FP32 on small tensors)."""
+    raw_grads = torch.autograd.grad(
+        loss,
+        list(params),
+        retain_graph=retain_graph,
+        allow_unused=True,
+    )
+    out: dict[int, torch.Tensor] = {}
+    for p, g in zip(params, raw_grads):
+        if g is None:
+            continue
+        gd = g.detach()
+        out[id(p)] = gd.to(torch.bfloat16) if (gd.is_cuda and gd.numel() > 4096) else gd.float()
+    return out
+
+
+def apply_pcgrad_and_set_grads(
+    params: Sequence[nn.Parameter],
+    task_grads: Sequence[Mapping[int, torch.Tensor]],
+    *,
+    shared_param_ids: set[int],
+    apply_pcgrad: bool = True,
+    rng: random.Random | None = None,
+) -> dict[str, int]:
+    """Optionally project conflicting task gradients on shared params (Yu et al., 2020) and write `.grad`."""
+    projected: list[dict[int, torch.Tensor]] = [
+        {pid: g.float() for pid, g in tg.items()} for tg in task_grads
+    ]
+    conflicts = 0
+    pairs_checked = 0
+
+    if apply_pcgrad and len(projected) >= 2:
+        n_tasks = len(projected)
+        order_base = list(range(n_tasks))
+        for i in range(n_tasks):
+            others = [j for j in order_base if j != i]
+            if rng is not None:
+                rng.shuffle(others)
+            gi = projected[i]
+            for j in others:
+                gj = projected[j]
+                common = [pid for pid in gi if pid in gj and pid in shared_param_ids]
+                if not common:
+                    continue
+                pairs_checked += 1
+                dot = sum(float((gi[pid] * gj[pid]).sum().item()) for pid in common)
+                if dot < 0.0:
+                    norm_sq = sum(float((gj[pid] * gj[pid]).sum().item()) for pid in common)
+                    if norm_sq > 1e-12:
+                        coeff = dot / (norm_sq + 1e-12)
+                        for pid in common:
+                            gi[pid] = gi[pid] - coeff * gj[pid]
+                        conflicts += 1
+
+    p_by_id = {id(p): p for p in params}
+    accum: dict[int, torch.Tensor] = {}
+    for tg in projected:
+        for pid, g in tg.items():
+            if pid not in accum:
+                accum[pid] = g.clone()
+            else:
+                accum[pid].add_(g)
+    for pid, p in p_by_id.items():
+        if pid in accum:
+            p.grad = accum[pid].to(device=p.device, dtype=p.dtype)
+        else:
+            p.grad = None
+    return {"conflicts_resolved": conflicts, "pairs_checked": pairs_checked}
+
+
 # ---------------------------------------------------------------------------
 # Fast Offline CPU Smoke Test (All 4 Arms, Real Tiny EmbeddingGemma2Model)
 # ---------------------------------------------------------------------------
@@ -769,7 +885,7 @@ def run_synthetic_smoke(arm: str = "full_unified", *, steps: int = 3) -> dict[st
         lb = compute_stage3_box_loss(box_out, [0.2, 0.2, 0.6, 0.6], present=True, step=step)["loss"]
         total = lt + lv + la + 0.5 * lb
 
-        if arm == "full_unified_contrastive":
+        if arm in {"full_unified_contrastive"}:
             lc, _ = _compute_contrastive_vision_loss(model, model, proc, vis_batch, out_v, device=dev)
             lf = _compute_family_invariance_loss(model, proc, fam, device=dev)
             total = total + 0.25 * lc + 0.5 * lf
@@ -777,8 +893,43 @@ def run_synthetic_smoke(arm: str = "full_unified", *, steps: int = 3) -> dict[st
             needle_items = make_disjoint_needle_batch(rng, target_tokens=256)
             ln, _ = _compute_decision_batch_loss(model, proc, needle_items, device=dev, max_seq_len=512)
             total = total + ln
+        elif arm == "stage2_1_grounding_distill":
+            import copy as _copy
+            teacher_m = _copy.deepcopy(model).eval()
+            for tp in teacher_m.parameters():
+                tp.requires_grad_(False)
+            with torch.no_grad():
+                t_out = teacher_m(
+                    mode="box",
+                    model_inputs=box_in["model_inputs"],
+                    scene_image_idx=box_in["scene_image_idx"],
+                    ref_image_indices=box_in["ref_image_indices"],
+                    question_span=box_in["question_span"],
+                )
+            kd = compute_box_distill_and_margin_loss(box_out, t_out, present=True)["loss"]
+            lf = _compute_family_invariance_loss(model, proc, fam, device=dev)
+            total = total + 0.75 * kd + 0.5 * lf
 
-        total.backward()
+        if arm == "stage2_1_pcgrad_contrastive":
+            trainable = [p for p in model.parameters() if p.requires_grad]
+            shared_ids = {
+                id(p) for n, p in model.named_parameters()
+                if p.requires_grad and not n.startswith(("head.", "box_head.", "logit_scale"))
+            }
+            lc, _ = _compute_contrastive_vision_loss(model, model, proc, vis_batch, out_v, device=dev)
+            lf = _compute_family_invariance_loss(model, proc, fam, device=dev)
+            t_grads = [
+                collect_task_param_grads(lt, trainable),
+                collect_task_param_grads(lv, trainable, retain_graph=True),
+                collect_task_param_grads(0.35 * lc, trainable),
+                collect_task_param_grads(la, trainable),
+                collect_task_param_grads(0.5 * lb, trainable),
+                collect_task_param_grads(0.5 * lf, trainable),
+            ]
+            apply_pcgrad_and_set_grads(trainable, t_grads, shared_param_ids=shared_ids, apply_pcgrad=True, rng=rng)
+            total = total + 0.35 * lc + 0.5 * lf
+        else:
+            total.backward()
         opt.step()
         losses.append(float(total.detach().item()))
 
@@ -819,27 +970,52 @@ def _train_and_certify(args: argparse.Namespace) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         print(f"[eg2-omni] arm={args.arm} world_size={world_size} model={args.model_path} out={out_dir}", flush=True)
 
-    proc = AutoProcessor.from_pretrained(str(args.model_path))
+    load_src = args.resume_from if args.resume_from is not None else args.init_ckpt
+    bb_dtype = torch.bfloat16 if args.arm == "head_only" else torch.float32
+    if load_src is not None:
+        raw_model, proc = load_eg2_checkpoint(
+            Path(load_src).expanduser(),
+            fallback_backbone_path=str(args.model_path),
+            dtype=bb_dtype,
+            device=device,
+        )
+        if args.grad_checkpoint and args.arm != "head_only" and hasattr(raw_model.backbone, "gradient_checkpointing_enable"):
+            raw_model.backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    else:
+        proc = AutoProcessor.from_pretrained(str(args.model_path))
+        backbone = AutoModel.from_pretrained(str(args.model_path), dtype=bb_dtype).to(device)
+        if args.grad_checkpoint and args.arm != "head_only" and hasattr(backbone, "gradient_checkpointing_enable"):
+            backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+            backbone.config,
+            backbone_name_or_path=str(args.model_path),
+            scalar_mix_stride=int(args.scalar_mix_stride),
+        )
+        raw_model = HerbEmbeddingGemma2(backbone, cfg).to(device)
+
     needle_filler_density = max(
         0.5,
         float(len(proc(text=[make_filler_tokens(200)], padding=False)["input_ids"][0])) / 200.0,
     )
-    # Keep FP32 master weights on trainable arms under BF16 autocast (UltraBERT-JEV Sec 5.3)
-    bb_dtype = torch.bfloat16 if args.arm == "head_only" else torch.float32
-    backbone = AutoModel.from_pretrained(str(args.model_path), dtype=bb_dtype).to(device)
-    if args.grad_checkpoint and args.arm != "head_only" and hasattr(backbone, "gradient_checkpointing_enable"):
-        backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-
-    cfg = HerbEmbeddingGemma2Config.from_backbone_config(
-        backbone.config,
-        backbone_name_or_path=str(args.model_path),
-        scalar_mix_stride=int(args.scalar_mix_stride),
-    )
-    raw_model = HerbEmbeddingGemma2(backbone, cfg).to(device)
     raw_model.head.float()
     if raw_model.box_head is not None:
         raw_model.box_head.float()
     counts = configure_trainable_arm(raw_model, args.arm)
+
+    teacher_model: HerbEmbeddingGemma2 | None = None
+    if args.arm == "stage2_1_grounding_distill":
+        if args.teacher_ckpt is None:
+            raise ValueError("--teacher-ckpt is required for stage2_1_grounding_distill")
+        t_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        teacher_model, _ = load_eg2_checkpoint(
+            Path(args.teacher_ckpt).expanduser(),
+            fallback_backbone_path=str(args.model_path),
+            dtype=t_dtype,
+            device=device,
+        )
+        teacher_model.eval()
+        for tp in teacher_model.parameters():
+            tp.requires_grad_(False)
 
     if is_dist:
         for p in raw_model.parameters():
@@ -871,32 +1047,64 @@ def _train_and_certify(args: argparse.Namespace) -> int:
     model: nn.Module = raw_model
     rng = random.Random(seed + 1009)
     all_trainable = [p for p in raw_model.parameters() if p.requires_grad]
+    shared_param_ids = {
+        id(p) for n, p in raw_model.named_parameters()
+        if p.requires_grad and not n.startswith(("head.", "box_head.", "logit_scale"))
+    }
+    start_step = 1
+    if args.resume_from is not None:
+        st_path = Path(args.resume_from).expanduser() / "trainer_state.pt"
+        if st_path.is_file():
+            st = torch.load(st_path, map_location="cpu", weights_only=False)
+            optimizer.load_state_dict(st["optimizer"])
+            start_step = int(st["step"]) + 1
+            if "py_rng" in st:
+                rng.setstate(st["py_rng"])
+            if "np_rng" in st:
+                np.random.set_state(st["np_rng"])
+            if "torch_rng" in st:
+                torch.set_rng_state(st["torch_rng"])
+            if rank == 0:
+                print(f"[eg2-omni] Resumed trainer_state from step {start_step - 1} -> next step {start_step}", flush=True)
 
+    last_losses: dict[str, float] = {}
     model.train()
-    for step in range(1, int(args.steps) + 1):
+    for step in range(start_step, int(args.steps) + 1):
         mult = sched.multiplier(step - 1, int(args.steps))
         for g in optimizer.param_groups:
             g["lr"] = float(g["base_lr"]) * mult
 
         optimizer.zero_grad(set_to_none=True)
+        use_pcgrad_collect = args.arm == "stage2_1_pcgrad_contrastive"
+        task_grads: list[dict[int, torch.Tensor]] = []
 
         # 1. Text core batch
         txt_items = [rng.choice(pools["text"]) for _ in range(int(args.batch_text))]
         loss_txt, out_txt = _compute_decision_batch_loss(model, proc, txt_items, device=device, max_seq_len=2048)
-        loss_txt.backward()
+        if use_pcgrad_collect:
+            task_grads.append(collect_task_param_grads(loss_txt, all_trainable))
+        else:
+            loss_txt.backward()
 
-        # 2. Vision batch (+ Arm 3 contrastive real/blank/swap + InfoNCE)
+        # 2. Vision batch (+ Arm 3 / Arm 2C task-conditioned contrastive real/blank/swap + InfoNCE)
         vis_raw = [rng.choice(pools["vision"]) for _ in range(int(args.batch_vision))]
         vis_items = [{**r, "images": [_open_vision_image(r)]} for r in vis_raw]
         loss_vis, out_vis = _compute_decision_batch_loss(model, proc, vis_items, device=device, max_seq_len=2048)
         vis_extras: dict[str, float] = {}
-        if args.arm == "full_unified_contrastive":
+        if args.arm in {"full_unified_contrastive", "stage2_1_pcgrad_contrastive"}:
             l_con, vis_extras = _compute_contrastive_vision_loss(
                 model, raw_model, proc, vis_items, out_vis, device=device
             )
-            (loss_vis + float(args.contrastive_weight) * l_con).backward()
+            if use_pcgrad_collect:
+                task_grads.append(collect_task_param_grads(loss_vis, all_trainable, retain_graph=True))
+                task_grads.append(collect_task_param_grads(float(args.contrastive_weight) * l_con, all_trainable))
+            else:
+                (loss_vis + float(args.contrastive_weight) * l_con).backward()
         else:
-            loss_vis.backward()
+            if use_pcgrad_collect:
+                task_grads.append(collect_task_param_grads(loss_vis, all_trainable))
+            else:
+                loss_vis.backward()
 
         # 3. Audio / AV batch (single item safely supports optional image + wav)
         aud_r = rng.choice(pools["audio"])
@@ -914,7 +1122,10 @@ def _train_and_certify(args: argparse.Namespace) -> int:
         if aud_r.get("image_path"):
             aud_item["images"] = [Image.open(str(aud_r["image_path"])).convert("RGB")]
         loss_aud, out_aud = _compute_decision_batch_loss(model, proc, [aud_item], device=device, max_seq_len=2048)
-        (0.5 * loss_aud).backward()
+        if use_pcgrad_collect:
+            task_grads.append(collect_task_param_grads(0.5 * loss_aud, all_trainable))
+        else:
+            (0.5 * loss_aud).backward()
 
         # 4. Box grounding pair (75% real photographic, 25% procedural shelf/clutter; ~65% present, ~35% absent)
         bsamp = sample_real_or_procedural_box_pair(
@@ -931,24 +1142,53 @@ def _train_and_certify(args: argparse.Namespace) -> int:
             exemplar_image=bsamp["exemplar"],
             instructions="Locate the matching exemplar object in the target scene.",
         )
+        box_dev_in = move_model_inputs(box_in["model_inputs"], device)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
             box_out = model(
                 mode="box",
-                model_inputs=move_model_inputs(box_in["model_inputs"], device),
+                model_inputs=box_dev_in,
                 scene_image_idx=box_in["scene_image_idx"],
                 ref_image_indices=box_in["ref_image_indices"],
                 question_span=box_in["question_span"],
             )
         loss_box = compute_stage3_box_loss(box_out, bsamp.get("gt_box"), present=use_pres, step=step)["loss"]
-        (float(args.box_weight) * loss_box).backward()
+        box_total = float(args.box_weight) * loss_box
 
-        # 5. Arm-specific microsteps (Arm 3 Invariance/CF or Arm 4 16K-32K needle)
         extra_log = ""
-        if args.arm == "full_unified_contrastive":
+        if args.arm == "stage2_1_grounding_distill" and teacher_model is not None:
+            with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                t_box_out = teacher_model(
+                    mode="box",
+                    model_inputs=box_dev_in,
+                    scene_image_idx=box_in["scene_image_idx"],
+                    ref_image_indices=box_in["ref_image_indices"],
+                    question_span=box_in["question_span"],
+                )
+            kd = compute_box_distill_and_margin_loss(
+                box_out,
+                t_box_out,
+                present=use_pres,
+                pos_margin=float(args.pos_conf_margin),
+                neg_margin=float(args.neg_conf_margin),
+                margin_weight=float(args.distill_margin_weight),
+            )
+            box_total = box_total + float(args.distill_weight) * kd["loss"]
+            extra_log += f" kd={kd['loss'].item():.4f} margin={kd['margin'].item():.4f}"
+
+        if use_pcgrad_collect:
+            task_grads.append(collect_task_param_grads(box_total, all_trainable))
+        else:
+            box_total.backward()
+
+        # 5. Arm-specific microsteps (Arm 3 / 2C / 2D Invariance/CF or Arm 4 16K-32K needle)
+        if args.arm in {"full_unified_contrastive", "stage2_1_pcgrad_contrastive", "stage2_1_grounding_distill"}:
             fam = rng.choice(pools["families"])
             loss_fam = _compute_family_invariance_loss(model, proc, fam, device=device)
-            (float(args.invariance_weight) * loss_fam).backward()
-            extra_log = f" inv={loss_fam.item():.4f} cos_rb={vis_extras.get('cos_rb', 0):.3f}"
+            if use_pcgrad_collect:
+                task_grads.append(collect_task_param_grads(float(args.invariance_weight) * loss_fam, all_trainable))
+            else:
+                (float(args.invariance_weight) * loss_fam).backward()
+            extra_log += f" inv={loss_fam.item():.4f} cos_rb={vis_extras.get('cos_rb', 0):.3f}"
         elif args.arm == "full_unified_32k":
             n_toks = rng.randint(int(args.needle_min_tokens), int(args.needle_max_tokens))
             n_items = make_disjoint_needle_batch(
@@ -958,7 +1198,17 @@ def _train_and_certify(args: argparse.Namespace) -> int:
             )
             loss_n, _ = _compute_decision_batch_loss(model, proc, n_items, device=device, max_seq_len=32768)
             (float(args.needle_weight) * loss_n).backward()
-            extra_log = f" needle({n_toks})={loss_n.item():.4f}"
+            extra_log += f" needle({n_toks})={loss_n.item():.4f}"
+
+        if use_pcgrad_collect:
+            pcg_stats = apply_pcgrad_and_set_grads(
+                all_trainable,
+                task_grads,
+                shared_param_ids=shared_param_ids,
+                apply_pcgrad=bool(args.pcgrad),
+                rng=rng,
+            )
+            extra_log += f" pcgrad={int(bool(args.pcgrad))} conflicts={pcg_stats['conflicts_resolved']}/{pcg_stats['pairs_checked']}"
 
         if is_dist:
             for p in all_trainable:
@@ -970,12 +1220,36 @@ def _train_and_certify(args: argparse.Namespace) -> int:
         torch.nn.utils.clip_grad_norm_(all_trainable, 1.0)
         optimizer.step()
 
-        if rank == 0 and (step == 1 or step % int(args.log_every) == 0 or step == int(args.steps)):
+        last_losses = {
+            "txt": round(float(loss_txt.detach().item()), 4),
+            "vis": round(float(loss_vis.detach().item()), 4),
+            "aud": round(float(loss_aud.detach().item()), 4),
+            "box": round(float(loss_box.detach().item()), 4),
+        }
+        if rank == 0 and (step == start_step or step % int(args.log_every) == 0 or step == int(args.steps)):
             print(
                 f"[{args.arm}] step {step}/{args.steps} lr={optimizer.param_groups[0]['lr']:.2e} "
-                f"txt={loss_txt.item():.4f} vis={loss_vis.item():.4f} aud={loss_aud.item():.4f} box={loss_box.item():.4f}{extra_log}",
+                f"txt={last_losses['txt']:.4f} vis={last_losses['vis']:.4f} aud={last_losses['aud']:.4f} box={last_losses['box']:.4f}{extra_log}",
                 flush=True,
             )
+        if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < int(args.steps):
+            if rank == 0:
+                step_dir = out_dir / f"ckpt_step_{step}"
+                save_eg2_checkpoint(raw_model, step_dir, extra_meta={"arm": args.arm, "step": int(step)})
+                torch.save(
+                    {
+                        "step": int(step),
+                        "arm": str(args.arm),
+                        "optimizer": optimizer.state_dict(),
+                        "py_rng": rng.getstate(),
+                        "np_rng": np.random.get_state(),
+                        "torch_rng": torch.get_rng_state(),
+                    },
+                    step_dir / "trainer_state.pt",
+                )
+                print(f"[eg2-omni] Saved resumable checkpoint -> {step_dir}", flush=True)
+            if is_dist:
+                dist.barrier()
 
     if is_dist:
         dist.barrier()
@@ -989,37 +1263,42 @@ def _train_and_certify(args: argparse.Namespace) -> int:
         save_eg2_checkpoint(raw_model, out_dir / "checkpoint", extra_meta={"arm": args.arm, "steps": int(args.steps)})
         eval_report: dict[str, Any] = {
             "arm": args.arm,
+            "start_step": int(start_step),
             "steps": int(args.steps),
             "counts": counts,
+            "last_losses": last_losses,
             "train_sec": round(time.time() - t0, 2),
         }
-        # End-of-arm comprehensive certification
-        raw_model.eval()
-        eval_report["vision"] = eval_eg2_vision_real_blank_swapped(
-            raw_model,
-            proc,
-            device=device,
-            include_ood_hf=bool(args.eval_ood_hf),
-            ood_max_per_bench=int(args.ood_max_per_bench),
-        )
-        if args.audio_eval_dir is not None and Path(args.audio_eval_dir).exists():
-            eval_report["audio_sealed"] = eval_eg2_audio_sealed(
-                raw_model, proc, Path(args.audio_eval_dir), device=device
+        if bool(args.end_cert):
+            # End-of-arm comprehensive certification
+            raw_model.eval()
+            eval_report["vision"] = eval_eg2_vision_real_blank_swapped(
+                raw_model,
+                proc,
+                device=device,
+                include_ood_hf=bool(args.eval_ood_hf),
+                ood_max_per_bench=int(args.ood_max_per_bench),
             )
-        if args.box_eval_manifest is not None and Path(args.box_eval_manifest).is_file():
-            eval_report["box_sealed_150"] = eval_eg2_box_sealed(
-                raw_model, proc, Path(args.box_eval_manifest), device=device
+            if args.audio_eval_dir is not None and Path(args.audio_eval_dir).exists():
+                eval_report["audio_sealed"] = eval_eg2_audio_sealed(
+                    raw_model, proc, Path(args.audio_eval_dir), device=device
+                )
+            if args.box_eval_manifest is not None and Path(args.box_eval_manifest).is_file():
+                eval_report["box_sealed_150"] = eval_eg2_box_sealed(
+                    raw_model, proc, Path(args.box_eval_manifest), device=device
+                )
+            if args.invariance_eval_manifest is not None and Path(args.invariance_eval_manifest).is_file():
+                eval_report["invariance_gate_v1"] = eval_eg2_invariance_gate(
+                    raw_model, proc, Path(args.invariance_eval_manifest), device=device
+                )
+            eval_report["needle_32k"] = eval_eg2_needle_32k(
+                raw_model, proc, device=device, long_tokens=int(args.eval_needle_tokens)
             )
-        if args.invariance_eval_manifest is not None and Path(args.invariance_eval_manifest).is_file():
-            eval_report["invariance_gate_v1"] = eval_eg2_invariance_gate(
-                raw_model, proc, Path(args.invariance_eval_manifest), device=device
+            eval_report["latency_ms"] = eval_eg2_latency_ms(
+                raw_model, proc, device=device, seq_lengths=(256, 2048, 8192)
             )
-        eval_report["needle_32k"] = eval_eg2_needle_32k(
-            raw_model, proc, device=device, long_tokens=int(args.eval_needle_tokens)
-        )
-        eval_report["latency_ms"] = eval_eg2_latency_ms(
-            raw_model, proc, device=device, seq_lengths=(256, 2048, 8192)
-        )
+        else:
+            eval_report["end_cert_skipped"] = True
         (out_dir / "eval_summary.json").write_text(json.dumps(eval_report, indent=2) + "\n", encoding="utf-8")
         print(f"[eg2-omni] DONE {args.arm} in {time.time() - t0:.1f}s -> {out_dir / 'eval_summary.json'}", flush=True)
 
@@ -1061,6 +1340,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-ood-hf", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ood-max-per-bench", type=int, default=100)
     p.add_argument("--eval-needle-tokens", type=int, default=32768)
+    # Stage 2.1 checkpointing, teacher distillation, and PCGrad controls
+    p.add_argument("--init-ckpt", type=Path, default=None)
+    p.add_argument("--teacher-ckpt", type=Path, default=None)
+    p.add_argument("--resume-from", type=Path, default=None)
+    p.add_argument("--save-every", type=int, default=0)
+    p.add_argument("--pcgrad", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--distill-weight", type=float, default=0.75)
+    p.add_argument("--distill-margin-weight", type=float, default=0.50)
+    p.add_argument("--pos-conf-margin", type=float, default=1.0)
+    p.add_argument("--neg-conf-margin", type=float, default=-1.5)
+    p.add_argument("--end-cert", action=argparse.BooleanOptionalAction, default=True)
     return p
 
 
