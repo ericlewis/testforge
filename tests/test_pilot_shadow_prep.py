@@ -154,3 +154,71 @@ def test_shadow_prep_refuses_box_data_dir_and_runs_mock_herb_adapter(tmp_path: P
     assert cand["promotion_gate_status"]["use_gate_passed"] is False
     md = mod.format_markdown_summary(report)
     assert "workflow_only_evaluation" in md
+
+
+def test_partner_intake_validator_csv_jsonl_and_seal_admission_guards(tmp_path: Path) -> None:
+    mod = _load_pilot_mod()
+    jsonl_fixture = REPO_ROOT / "tests" / "fixtures" / "her32_partner_intake_sample.jsonl"
+    csv_fixture = REPO_ROOT / "tests" / "fixtures" / "her32_partner_intake_sample.csv"
+
+    res_jsonl = mod.validate_partner_intake_file(jsonl_fixture, repo_root=REPO_ROOT, export_target="public_release")
+    res_csv = mod.validate_partner_intake_file(csv_fixture, repo_root=REPO_ROOT, export_target="public_release")
+    for res in (res_jsonl, res_csv):
+        assert res["passed"] is True, res["schema_errors"] + res["seal"]["errors"]
+        assert res["dataset_summary"]["total_rows"] == 4
+        assert res["dataset_summary"]["unique_families"] == 3
+        assert res["dataset_summary"]["shadow_fresh_families"] == 3
+        assert res["dataset_summary"]["underpowered_for_2pct_gate"] is True
+        assert res["dataset_summary"]["required_zero_error_families_95_ucb_2pct"] == 149
+        assert res["seal"]["admitted_count"] == 4
+        assert res["seal"]["quarantined_count"] == 0
+
+    # JSONL and CSV exports of identical partner records must normalize & seal identically
+    assert res_jsonl["seal"]["seal_sha256"] == res_csv["seal"]["seal_sha256"]
+    assert res_jsonl["normalized_requests"] == res_csv["normalized_requests"]
+
+    # Validated partner intake runs cleanly in an isolated shadow directory
+    shadow_rep = mod.run_isolated_shadow_prep(
+        shadow_dir=tmp_path / "partner_shadow",
+        repo_root=REPO_ROOT,
+        intake_path=csv_fixture,
+        export_target="public_release",
+    )
+    assert shadow_rep["prod_pointer_mutated"] is False
+    assert shadow_rep["dataset"]["total_requests"] == 4
+    assert shadow_rep["dataset"]["unique_families"] == 3
+    assert shadow_rep["intake_validation"]["passed"] is True
+
+    # Adversarial cases: split-crossing family, private/revoked export leak, zero-mass quarantine, bad action & pair split
+    bad_rows = [json.loads(line) for line in jsonl_fixture.read_text(encoding="utf-8").splitlines() if line.strip()]
+    # 1. Crossed source_family_id across splits
+    split_cross = [dict(r) for r in bad_rows]
+    split_cross[1]["split"] = "development"
+    rep_split = mod.validate_partner_intake_records(split_cross, repo_root=REPO_ROOT)
+    assert rep_split["passed"] is False
+    assert any("Crossed source_family_id" in e for e in rep_split["seal"]["errors"])
+
+    # 2. Private row blocked from public_release export
+    priv_rows = [dict(r) for r in bad_rows]
+    priv_rows[0]["permission_scope"] = "private_local"
+    rep_priv_pub = mod.validate_partner_intake_records(priv_rows, repo_root=REPO_ROOT, export_target="public_release")
+    assert rep_priv_pub["passed"] is False
+    assert rep_priv_pub["seal"]["error_count"] >= 1
+
+    # 3. Zero-mass target quarantined by SealAdmissionValidator
+    zero_rows = [dict(r) for r in bad_rows]
+    zero_rows[2]["target_probs"] = [0.0, 0.0]
+    rep_zero = mod.validate_partner_intake_records(zero_rows, repo_root=REPO_ROOT)
+    assert rep_zero["passed"] is False
+    assert rep_zero["seal"]["quarantined_count"] == 1
+
+    # 4. Pair crossing distinct families, duplicate request_id, and invalid workflow action
+    bad_schema = [dict(r) for r in bad_rows]
+    bad_schema[1]["source_family_id"] = "fam_different_from_pair"
+    bad_schema[2]["request_id"] = bad_schema[0]["request_id"]
+    bad_schema[3]["expected_policy_action"] = "invented_action"
+    rep_schema = mod.validate_partner_intake_records(bad_schema, repo_root=REPO_ROOT)
+    assert rep_schema["passed"] is False
+    assert any("pair_id" in e for e in rep_schema["schema_errors"])
+    assert any("duplicate request_id" in e for e in rep_schema["schema_errors"])
+    assert any("invalid expected_policy_action" in e for e in rep_schema["schema_errors"])

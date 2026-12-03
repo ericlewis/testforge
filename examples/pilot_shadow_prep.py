@@ -18,17 +18,19 @@ Enforces strict no-cost / no-prod guardrails:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from testforge.box.cases import SealAdmissionValidator  # noqa: E402
 from testforge.box.engines import DecisionEngine, HerbSystemOneEngineAdapter  # noqa: E402
 from testforge.box.identities import (  # noqa: E402
     compute_source_family_id,
@@ -97,9 +99,13 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _load_workflows_map(repo_root: Path) -> dict[str, WorkflowPackage]:
+    return {wf.workflow_id: wf for wf in list_workflows(repo_root / "workflows")}
+
+
 def load_repo_shadow_dataset(repo_root: Path = REPO_ROOT) -> tuple[dict[str, WorkflowPackage], list[dict[str, Any]], list[dict[str, Any]]]:
     """Assemble deduplicated blind requests + sealed keys strictly from existing repo fixtures."""
-    workflows = {wf.workflow_id: wf for wf in list_workflows(repo_root / "workflows")}
+    workflows = _load_workflows_map(repo_root)
     requests_by_id: dict[str, dict[str, Any]] = {}
     keys_by_id: dict[str, dict[str, Any]] = {}
 
@@ -295,6 +301,338 @@ def _percentile(values: Sequence[float], pct: float) -> float:
     return float(ordered[lo] + frac * (ordered[hi] - ordered[lo]))
 
 
+_VALID_PARTNER_SPLITS = frozenset(
+    {"train", "development", "selection", "calibration", "confirmation", "shadow_fresh"}
+)
+_VALID_PARTNER_ROLES = frozenset(
+    {"ordinary", "minimal_repro", "decisive_edit", "irrelevant_edit", "ambiguous_case", "independent_transfer"}
+)
+_VALID_PERMISSION_SCOPES = frozenset({"private_local", "consented_public_transfer", "revoked"})
+_WORKFLOW_STATE_KEYS: dict[str, tuple[str, ...]] = {
+    "repair_triage": (
+        "ticket_id",
+        "customer_serial",
+        "loaner_serial",
+        "warranty_active",
+        "customer_message",
+        "technician_notes",
+    ),
+    "invoice_matching": (
+        "invoice_id",
+        "invoice_po_ref",
+        "other_po_ref",
+        "invoice_amount_usd",
+        "vendor_note",
+        "approval_memo",
+    ),
+}
+
+
+def _parse_bool_flag(raw: Any, *, default: bool = True) -> bool:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return raw
+    txt = str(raw).strip().lower()
+    if txt in ("true", "1", "yes"):
+        return True
+    if txt in ("false", "0", "no"):
+        return False
+    raise ValueError(f"Invalid boolean flag value: {raw!r}")
+
+
+def _parse_float_list(raw: Any) -> list[float]:
+    if raw is None or raw == "":
+        return []
+    parsed = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(parsed, Sequence) or isinstance(parsed, (str, bytes)):
+        raise ValueError(f"target_probs must be a JSON array, got {raw!r}")
+    return [float(x) for x in parsed]
+
+
+def _coerce_csv_state(row: Mapping[str, str], workflow_id: str) -> dict[str, Any]:
+    raw_state = (row.get("state") or "").strip()
+    state: dict[str, Any] = json.loads(raw_state) if raw_state else {}
+    if not isinstance(state, dict):
+        raise ValueError("CSV 'state' column must decode to a JSON object.")
+
+    for key in _WORKFLOW_STATE_KEYS.get(workflow_id, ()):
+        val = row.get(key)
+        if val is None or val == "":
+            continue
+        if key == "warranty_active":
+            state[key] = _parse_bool_flag(val)
+        elif key == "invoice_amount_usd":
+            state[key] = float(val)
+        else:
+            state[key] = str(val)
+
+    for col, val in row.items():
+        if col.startswith("state.") and val not in (None, ""):
+            subkey = col[len("state.") :]
+            if subkey == "warranty_active":
+                state[subkey] = _parse_bool_flag(val)
+            elif subkey == "invoice_amount_usd":
+                state[subkey] = float(val)
+            else:
+                state[subkey] = str(val)
+    return state
+
+
+def load_partner_intake_records(intake_path: str | Path) -> list[dict[str, Any]]:
+    """Load candidate external workflow intake rows from `.jsonl` or `.csv` without mutating prod state."""
+    path = Path(intake_path)
+    suffix = path.suffix.lower()
+    if suffix == ".jsonl":
+        records: list[dict[str, Any]] = []
+        for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            obj = json.loads(stripped)
+            if not isinstance(obj, dict):
+                raise ValueError(f"{path}:{line_no}: expected JSON object row.")
+            records.append(obj)
+        return records
+
+    if suffix == ".csv":
+        rows: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                wf_id = str(row.get("workflow_id") or "").strip()
+                exp_opt = row.get("expected_option_id")
+                pair_id = row.get("pair_id")
+                rows.append(
+                    {
+                        "request_id": str(row.get("request_id") or "").strip(),
+                        "workflow_id": wf_id,
+                        "qid": str(row.get("qid") or "").strip(),
+                        "state": _coerce_csv_state(row, wf_id),
+                        "expected_policy_action": str(row.get("expected_policy_action") or "").strip(),
+                        "expected_option_id": exp_opt.strip() if exp_opt and exp_opt.strip() else None,
+                        "source_family_id": str(row.get("source_family_id") or "").strip(),
+                        "split": str(row.get("split") or "shadow_fresh").strip(),
+                        "permission_scope": str(row.get("permission_scope") or "private_local").strip(),
+                        "role": str(row.get("role") or "ordinary").strip(),
+                        "pair_id": pair_id.strip() if pair_id and pair_id.strip() else None,
+                        "target_probs": _parse_float_list(row.get("target_probs")),
+                        "target_semantics": str(row.get("target_semantics") or "").strip() or None,
+                        "knowable": _parse_bool_flag(row.get("knowable"), default=True),
+                        "candidate_in_menu": _parse_bool_flag(row.get("candidate_in_menu"), default=True),
+                        "score_complete": _parse_bool_flag(row.get("score_complete"), default=True),
+                    }
+                )
+        return rows
+
+    raise ValueError(f"Unsupported partner intake extension '{path.suffix}'; expected '.jsonl' or '.csv'.")
+
+
+def validate_partner_intake_records(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: Path = REPO_ROOT,
+    export_target: Literal["private_local", "public_release"] = "private_local",
+    min_independent_families: int = 149,
+) -> dict[str, Any]:
+    """Validate external pilot intake schema, SealAdmissionValidator invariants, and >=149 family power."""
+    workflows = _load_workflows_map(repo_root)
+    schema_errors: list[str] = []
+    warnings: list[str] = []
+    seen_request_ids: set[str] = set()
+    pair_families: dict[str, set[str]] = {}
+    seal_records: list[dict[str, Any]] = []
+    normalized_requests: list[dict[str, Any]] = []
+    normalized_keys: list[dict[str, Any]] = []
+    families_by_split: dict[str, set[str]] = {}
+    families_by_workflow: dict[str, set[str]] = {}
+
+    if not records:
+        schema_errors.append("Partner intake contains zero records.")
+
+    for idx, rec in enumerate(records):
+        rid = str(rec.get("request_id") or "").strip()
+        wf_id = str(rec.get("workflow_id") or "").strip()
+        qid = str(rec.get("qid") or "").strip()
+        fam_id = str(rec.get("source_family_id") or "").strip()
+        split = str(rec.get("split") or "shadow_fresh").strip()
+        role = str(rec.get("role") or "ordinary").strip()
+        perm = str(rec.get("permission_scope") or "private_local").strip()
+        exp_act = str(rec.get("expected_policy_action") or "").strip()
+        pair_id = str(rec.get("pair_id")).strip() if rec.get("pair_id") else None
+        state = rec.get("state")
+
+        row_err = False
+        if not rid:
+            schema_errors.append(f"Row {idx}: missing required 'request_id'.")
+            row_err = True
+        elif rid in seen_request_ids:
+            schema_errors.append(f"Row {idx}: duplicate request_id '{rid}'.")
+            row_err = True
+        else:
+            seen_request_ids.add(rid)
+
+        wf = workflows.get(wf_id)
+        if wf is None:
+            schema_errors.append(f"Row {idx} ({rid}): unknown workflow_id '{wf_id}'.")
+            row_err = True
+
+        if not isinstance(state, Mapping) or not state:
+            schema_errors.append(f"Row {idx} ({rid}): 'state' must be a non-empty JSON object.")
+            row_err = True
+
+        if not fam_id:
+            schema_errors.append(f"Row {idx} ({rid}): missing required independent 'source_family_id'.")
+            row_err = True
+        elif pair_id:
+            pair_families.setdefault(pair_id, set()).add(fam_id)
+
+        if split not in _VALID_PARTNER_SPLITS:
+            schema_errors.append(f"Row {idx} ({rid}): invalid split '{split}'.")
+            row_err = True
+        if role not in _VALID_PARTNER_ROLES:
+            schema_errors.append(f"Row {idx} ({rid}): invalid role '{role}'.")
+            row_err = True
+        if perm not in _VALID_PERMISSION_SCOPES:
+            schema_errors.append(f"Row {idx} ({rid}): invalid permission_scope '{perm}'.")
+            row_err = True
+
+        qspec: WorkflowQuestionSpec | None = None
+        if wf is not None:
+            q_by_id = {q.qid: q for q in wf.questions}
+            qspec = q_by_id.get(qid)
+            if qspec is None:
+                schema_errors.append(f"Row {idx} ({rid}): unknown qid '{qid}' for workflow '{wf_id}'.")
+                row_err = True
+            allowed_actions = set(wf.cost_matrix.keys()) | {"propose_review_omitted_candidate"}
+            if exp_act not in allowed_actions:
+                schema_errors.append(
+                    f"Row {idx} ({rid}): invalid expected_policy_action '{exp_act}' for '{wf_id}'."
+                )
+                row_err = True
+
+        try:
+            score_complete = _parse_bool_flag(rec.get("score_complete", True), default=True)
+            tprobs = _parse_float_list(rec.get("target_probs"))
+        except (TypeError, ValueError) as exc:
+            schema_errors.append(f"Row {idx} ({rid}): {exc}")
+            score_complete = False
+            tprobs = []
+            row_err = True
+
+        if qspec is not None and score_complete and len(tprobs) != len(qspec.options):
+            schema_errors.append(
+                f"Row {idx} ({rid}): target_probs length {len(tprobs)} != {len(qspec.options)} options for '{qid}'."
+            )
+            row_err = True
+
+        exp_opt = rec.get("expected_option_id")
+        if qspec is not None and exp_opt is not None:
+            valid_opts = {str(opt.id) for opt in qspec.options}
+            if str(exp_opt) not in valid_opts:
+                schema_errors.append(
+                    f"Row {idx} ({rid}): expected_option_id '{exp_opt}' not in options {sorted(valid_opts)}."
+                )
+                row_err = True
+
+        seal_records.append(
+            {
+                "variant_id": rid or f"row_{idx}",
+                "decision_id": rid or f"row_{idx}",
+                "source_family_id": fam_id,
+                "split": split,
+                "permission_scope": perm,
+                "target_probs": tprobs,
+                "score_complete": score_complete,
+            }
+        )
+
+        if fam_id:
+            families_by_split.setdefault(split, set()).add(fam_id)
+            if wf_id:
+                families_by_workflow.setdefault(wf_id, set()).add(fam_id)
+
+        if not row_err and wf is not None and qspec is not None:
+            knowable = _parse_bool_flag(rec.get("knowable"), default=(role != "ambiguous_case"))
+            in_menu = _parse_bool_flag(
+                rec.get("candidate_in_menu"),
+                default=(exp_act != "propose_review_omitted_candidate"),
+            )
+            tsem = str(rec.get("target_semantics") or qspec.target_semantics)
+            normalized_requests.append({"request_id": rid, "workflow_id": wf_id, "state": dict(state)})
+            normalized_keys.append(
+                {
+                    "request_id": rid,
+                    "qid": qid,
+                    "expected_option_id": str(exp_opt) if exp_opt is not None else None,
+                    "expected_policy_action": exp_act,
+                    "source_family_id": fam_id,
+                    "pair_id": pair_id,
+                    "role": role,
+                    "target_probs": tprobs,
+                    "target_semantics": tsem,
+                    "knowable": knowable,
+                    "candidate_in_menu": in_menu,
+                }
+            )
+
+    for pid, fams in sorted(pair_families.items()):
+        if len(fams) > 1:
+            schema_errors.append(
+                f"pair_id '{pid}' crosses distinct source_family_ids {sorted(fams)}; paired edits must share 1 source_family_id."
+            )
+
+    seal = SealAdmissionValidator.validate_and_seal(seal_records, export_target=export_target)
+    all_fams = set().union(*families_by_split.values()) if families_by_split else set()
+    shadow_fams = len(families_by_split.get("shadow_fresh", set()))
+    underpowered = shadow_fams < min_independent_families
+    passed = len(schema_errors) == 0 and bool(seal["passed"])
+    if passed and underpowered:
+        warnings.append(
+            f"Valid schema/seal, but shadow_fresh independent families ({shadow_fams}) < {min_independent_families}; "
+            "remains offline/underpowered for <2% 95% upper risk gate."
+        )
+
+    return {
+        "passed": passed,
+        "export_target": export_target,
+        "schema_error_count": len(schema_errors),
+        "schema_errors": schema_errors,
+        "warnings": warnings,
+        "seal": seal,
+        "dataset_summary": {
+            "total_rows": len(records),
+            "unique_families": len(all_fams),
+            "families_by_split": {k: len(v) for k, v in sorted(families_by_split.items())},
+            "families_by_workflow": {k: len(v) for k, v in sorted(families_by_workflow.items())},
+            "shadow_fresh_families": shadow_fams,
+            "required_zero_error_families_95_ucb_2pct": min_independent_samples_for_risk_bound(0.02, confidence=0.95),
+            "underpowered_for_2pct_gate": underpowered,
+        },
+        "normalized_requests": normalized_requests,
+        "normalized_keys": normalized_keys,
+    }
+
+
+def validate_partner_intake_file(
+    intake_path: str | Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    export_target: Literal["private_local", "public_release"] = "private_local",
+    min_independent_families: int = 149,
+) -> dict[str, Any]:
+    """Load `.jsonl` or `.csv` partner intake export and validate schema, seal invariants, and family power."""
+    records = load_partner_intake_records(intake_path)
+    out = validate_partner_intake_records(
+        records,
+        repo_root=repo_root,
+        export_target=export_target,
+        min_independent_families=min_independent_families,
+    )
+    out["intake_path"] = str(intake_path)
+    return out
+
+
 def _assert_isolated_shadow_dir(shadow_dir: Path, repo_root: Path) -> None:
     resolved_shadow = shadow_dir.resolve()
     resolved_box = (repo_root / "box_data").resolve()
@@ -313,13 +651,37 @@ def run_isolated_shadow_prep(
     model_name: str = "herb-150m",
     base_url: str = "https://herb.ericlewis.ai/v1/systemone",
     live_candidate: bool = False,
+    intake_path: str | Path | None = None,
+    export_target: Literal["private_local", "public_release"] = "private_local",
 ) -> dict[str, Any]:
-    """Run deterministic code baseline and optional isolated shadow incumbent against frozen repo fixtures."""
+    """Run deterministic code baseline and optional isolated shadow incumbent against frozen fixtures or validated partner intake."""
     out_dir = Path(shadow_dir)
     _assert_isolated_shadow_dir(out_dir, repo_root)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    workflows, blind_requests, answer_rows = load_repo_shadow_dataset(repo_root)
+    intake_summary: dict[str, Any] | None = None
+    if intake_path is not None:
+        intake_rep = validate_partner_intake_file(
+            intake_path,
+            repo_root=repo_root,
+            export_target=export_target,
+        )
+        if not intake_rep["passed"]:
+            raise ValueError(
+                f"Partner intake failed validation: errors={intake_rep['schema_errors'] + intake_rep['seal']['errors']}, "
+                f"quarantined={intake_rep['seal']['quarantined']}"
+            )
+        workflows = _load_workflows_map(repo_root)
+        blind_requests = intake_rep["normalized_requests"]
+        answer_rows = intake_rep["normalized_keys"]
+        intake_summary = {
+            k: v
+            for k, v in intake_rep.items()
+            if k not in ("normalized_requests", "normalized_keys")
+        }
+    else:
+        workflows, blind_requests, answer_rows = load_repo_shadow_dataset(repo_root)
+
     key_path = out_dir / "sealed_key.jsonl"
     key_path.write_text(
         "\n".join(json.dumps(r, sort_keys=True, ensure_ascii=False) for r in answer_rows) + "\n",
@@ -364,6 +726,8 @@ def run_isolated_shadow_prep(
             "scoped_auto_risk": base_scoped,
         },
     }
+    if intake_summary is not None:
+        report["intake_validation"] = intake_summary
 
     cand = candidate_engine
     if cand is None and live_candidate:
@@ -453,20 +817,53 @@ def format_markdown_summary(report: Mapping[str, Any]) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run no-cost External Workflow Pilot prep in isolated temp dir.")
+    parser = argparse.ArgumentParser(description="Run no-cost External Workflow Pilot prep or validate partner intake.")
     parser.add_argument("--shadow-dir", default="", help="Isolated output directory (defaults to secure /tmp dir).")
+    parser.add_argument("--intake", default="", help="Optional validated partner CSV/JSONL intake file for isolated shadow run.")
+    parser.add_argument(
+        "--validate-intake",
+        default="",
+        help="Validate a partner .jsonl or .csv intake file against SealAdmissionValidator and exit.",
+    )
+    parser.add_argument(
+        "--export-target",
+        choices=("private_local", "public_release"),
+        default="private_local",
+        help="Admission permission policy enforced by SealAdmissionValidator.",
+    )
     parser.add_argument("--live", action="store_true", help="Also run isolated shadow smoke via HerbSystemOneEngineAdapter.")
     parser.add_argument("--model", default="herb-150m", help="Certified incumbent model for --live shadow smoke.")
     parser.add_argument("--base-url", default="https://herb.ericlewis.ai/v1/systemone")
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
 
+    if args.validate_intake:
+        intake_rep = validate_partner_intake_file(args.validate_intake, export_target=args.export_target)
+        out_rep = {k: v for k, v in intake_rep.items() if k not in ("normalized_requests", "normalized_keys")}
+        if args.as_json:
+            print(json.dumps(out_rep, indent=2))
+        else:
+            print(
+                f"Intake validation passed={out_rep['passed']} · rows={out_rep['dataset_summary']['total_rows']} · "
+                f"families={out_rep['dataset_summary']['unique_families']} · "
+                f"underpowered_for_2pct={out_rep['dataset_summary']['underpowered_for_2pct_gate']} · "
+                f"seal_sha256={out_rep['seal']['seal_sha256'][:12]}"
+            )
+            for err in out_rep["schema_errors"] + out_rep["seal"]["errors"]:
+                print(f"ERROR: {err}", file=sys.stderr)
+        if not out_rep["passed"]:
+            raise SystemExit(1)
+        return
+
+    intake_arg: str | None = args.intake or None
     if args.shadow_dir:
         report = run_isolated_shadow_prep(
             shadow_dir=args.shadow_dir,
             live_candidate=args.live,
             model_name=args.model,
             base_url=args.base_url,
+            intake_path=intake_arg,
+            export_target=args.export_target,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="herb_pilot_shadow_") as tmp_dir:
@@ -475,6 +872,8 @@ def main() -> None:
                 live_candidate=args.live,
                 model_name=args.model,
                 base_url=args.base_url,
+                intake_path=intake_arg,
+                export_target=args.export_target,
             )
     if args.as_json:
         print(json.dumps(report, indent=2))

@@ -59,3 +59,20 @@ Executed in an isolated `/tmp` directory via `examples/pilot_shadow_prep.py --li
 | `herb-380m-o1-shadow` (live `/v1/systemone`) | `50.0%` | `40.0%` | `13.3%` | `4` / `5` | `0.8107` | `offline_research_verdict_only_underpowered` (`p50=144.3 ms` fresh-TCP) |
 
 Both live shadow runs remain properly gated at `offline_research_verdict_only_underpowered` (`n <= 5 << 149` and non-zero multi-hop/calibration misses), confirming the safety gates block premature production claims until `>= 149` independent external families pass under founder-approved pilot execution.
+
+---
+
+## 5. Offline Partner Intake Format & Validator (`--validate-intake`)
+
+Before accepting any partner-exported `.jsonl` or `.csv` pilot batch, validate it offline through [`examples/pilot_shadow_prep.py`](../examples/pilot_shadow_prep.py) (`validate_partner_intake_file` delegating split-locks, permission scopes, zero-mass quarantine, and deterministic `seal_sha256` digests to [`SealAdmissionValidator`](../src/testforge/box/cases.py)):
+
+```bash
+# Validate synthetic JSONL or CSV partner intake fixtures (public_release or private_local)
+.venv/bin/python examples/pilot_shadow_prep.py --validate-intake tests/fixtures/her32_partner_intake_sample.jsonl --export-target public_release --json
+.venv/bin/python examples/pilot_shadow_prep.py --validate-intake tests/fixtures/her32_partner_intake_sample.csv --export-target public_release --json
+```
+
+Reference fixtures ([`her32_partner_intake_sample.jsonl`](../tests/fixtures/her32_partner_intake_sample.jsonl) and [`her32_partner_intake_sample.csv`](../tests/fixtures/her32_partner_intake_sample.csv)) enforce:
+1. Registered `workflow_id` (`repair_triage`, `invoice_matching`), valid `qid`, allowed `expected_policy_action`, unique `request_id`, non-empty `state`, and matching `target_probs` cardinality.
+2. Same `source_family_id` across counterfactual `pair_id` edits, zero cross-split `source_family_id` leakage, `permission_scope` admission (`consented_public_transfer` required for `public_release`, zero `revoked` rows), and zero-mass quarantine.
+3. Explicit underpowered warning whenever `shadow_fresh` independent families `< 149` (`min_independent_samples_for_risk_bound(0.02, 0.95) == 149`).
