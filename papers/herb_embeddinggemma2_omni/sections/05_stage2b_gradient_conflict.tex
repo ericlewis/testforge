@@ -23,6 +23,7 @@ This directly explains why Arm~3 (\texttt{full\_unified\_contrastive}) jumped $+
 \caption{Stage~\texttt{2.0b} mean per-batch trunk gradient cosine matrices over $8$ CUDA batches on Arm~2 \texttt{full\_unified} (\texttt{stage2\_ab\_summary.md}).}
 \label{tab:stage2b_grad}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lccc|ccccc@{}}
 \toprule
  & \multicolumn{3}{c|}{\textbf{\texttt{vision\_tower\_167m} ($3\times 3$)}} & \multicolumn{5}{c}{\textbf{\texttt{full\_backbone\_744m} ($5\times 5$)}} \\
@@ -36,6 +37,7 @@ This directly explains why Arm~3 (\texttt{full\_unified\_contrastive}) jumped $+
 \bottomrule
 \multicolumn{9}{l}{\footnotesize $^*$\texttt{box vs global\_infonce} on \texttt{full\_backbone\_744m} is negative on $8/8$ ($100.0\%$) batches; \texttt{vision\_tower} $-0.0534$ is negative on $7/8$ ($87.5\%$).}
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \begin{table}[t]
@@ -43,6 +45,7 @@ This directly explains why Arm~3 (\texttt{full\_unified\_contrastive}) jumped $+
 \caption{Stage~\texttt{2.0b} $6\times 6$ gradient cosine matrix inside the $130{,}099{,}200$-param \texttt{lm\_trunk\_130m} ($8$ CUDA batches).}
 \label{tab:stage2b_lm6}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
 \textbf{\texttt{lm\_trunk\_130m\_6x6}} & \textbf{\texttt{box}} & \textbf{\texttt{vision\_qa}} & \textbf{\texttt{audio}} & \textbf{\texttt{text\_core}} & \textbf{\texttt{failure\_family}} & \textbf{\texttt{global\_infonce}} \\
@@ -55,4 +58,5 @@ This directly explains why Arm~3 (\texttt{full\_unified\_contrastive}) jumped $+
 \textbf{\texttt{global\_infonce}} & $-0.0060$ & $-0.0178$ & $-0.0018$ & $+0.0048$ & $+0.0051$ & $+1.0000$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}

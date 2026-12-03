@@ -9,6 +9,7 @@ Table~\ref{tab:gb10-wave1} compares Wave~1 (\texttt{02bdc60}, \texttt{gb10\_wave
 \small
 \caption{Wave~1 GB10 head-to-head (\texttt{gb10\_base.json} vs.\ \texttt{gb10\_wave1\_v2.json}).}
 \label{tab:gb10-wave1}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
 Case & Base p50 & Wave~1 p50 & Speedup & QPS (Base $\to$ W1) \\
@@ -25,6 +26,7 @@ Case & Base p50 & Wave~1 p50 & Speedup & QPS (Base $\to$ W1) \\
 \texttt{burst\_c16}          & 37.65 ms & \textbf{23.68 ms} & \textbf{1.59$\times$} & 400.4 $\to$ \textbf{593.5} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Live Production Progression (\texttt{https://herb.ericlewis.ai/v1/systemone})}
@@ -35,6 +37,7 @@ Table~\ref{tab:live-prog} tracks end-to-end live NVIDIA L4 performance (\texttt{
 \small
 \caption{Live NVIDIA L4 progression on \texttt{herb-omni} (\texttt{no-store}).}
 \label{tab:live-prog}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}llrrrr@{}}
 \toprule
 Case & Stage & E2E p50 & \texttt{parse} p50 & \texttt{infer} p50 & QPS \\
@@ -52,6 +55,7 @@ Case & Stage & E2E p50 & \texttt{parse} p50 & \texttt{infer} p50 & QPS \\
                           & Wave~4  & 30.13 ms  & 0.21 ms  & 4.16 ms & 28.33 \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Omni v3 $<25\text{ms}$ L4 Token-Budget Matrix}
@@ -62,6 +66,7 @@ To guide Omni~v3 early-fusion training, Table~\ref{tab:omni-budget} measures liv
 \small
 \caption{Live L4 token-budget matrix (\texttt{omni\_v3\_l4\_token\_budget\_20261201.json}).}
 \label{tab:omni-budget}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
 Context Budget & $1\text{q}$ (ms) & $6\text{q}$ Naive & $6\text{q}$ Packed & Speedup \\
@@ -72,10 +77,11 @@ $\sim 956$ tok ($768$ budget)  & 8.36  & 43.23 ms & \textbf{10.34 ms} & \textbf{
 $\sim 1271$ tok ($1024$ budget) & 11.64 & 59.42 ms & \textbf{13.04 ms} & \textbf{4.6$\times$} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Track~1 (\texttt{span}), Track~2 (\texttt{router}), \& Wave~5 Sub-4ms Multi-Adapter Evaluation}
-Table~\ref{tab:lora-premerge} tracks multi-adapter \texttt{infer p50} across three consecutive serving waves on \texttt{https://herb.ericlewis.ai/v1/systemone} (live NVIDIA L4, \texttt{Cache-Control: no-store}, $n=15$) alongside NVIDIA GB10 certification receipts:
+Table~\ref{tab:lora-premerge} tracks multi-adapter \texttt{infer p50} across three consecutive serving waves on \url{https://herb.ericlewis.ai/v1/systemone} (live NVIDIA L4, \texttt{Cache-Control: no-store}, $n=15$) alongside NVIDIA GB10 certification receipts:
 (i)~Track~1 unmerged runtime LoRA (\texttt{herb-sha-4059360}),
 (ii)~Track~2 load-time FP32 pre-merged \texttt{TaskLoRALinear} (\texttt{ee42e21} / \texttt{herb-sha-1f3163d}), and
 (iii)~Wave~5 \texttt{SpanLabelProtoCache} plus sparse candidate-only \texttt{SpanBilinearHead} (\texttt{19a35e6} / \texttt{herb-sha-5909b25}, \texttt{live\_l4\_wave5\_sub5ms\_span\_and\_router\_herb\_sha\_5909b25.json}), which eliminates the redundant base-backbone label pass on repeated multi-label schemas (and skips it entirely on single-label \texttt{hallucination}) while restricting cosine label scoring from $[1, L, L, 192]$ to only the $M$ candidate pairs passing threshold.
@@ -87,6 +93,7 @@ Together, Track~2 + Wave~5 bring \textbf{every single System~One primitive below
 \small
 \caption{Live NVIDIA L4 (\texttt{no-store}, $n=15$) and GB10 Wave~5 multi-adapter \texttt{infer p50} (ms) from Track~1 (\texttt{4059360}) through Track~2 FP32 pre-merge (\texttt{1f3163d}) to Wave~5 \texttt{SpanLabelProtoCache} + sparse head (\texttt{5909b25}).}
 \label{tab:lora-premerge}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
 Case / Metric & GB10 Wave~5 & Live L4 T1 & Live L4 T2 & Live L4 Wave~5 \\
@@ -103,6 +110,7 @@ Off-adapter / iso $|\Delta|$   & \textbf{0.0} & ---      & \textbf{0.0} & \textb
 \texttt{span} contract viol.   & \textbf{0}   & 0        & \textbf{0} & \textbf{0} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Empirical NVIDIA T4 (\texttt{sm\_75}) Staging Qualification vs.\ L4 (\texttt{sm\_89})}
@@ -115,6 +123,7 @@ Wave~1--6b eliminated delayed-ACK stalls on T4 (\texttt{parse > 20ms}: $13.3$--$
 \small
 \caption{Empirical T4 (\texttt{sm\_75}, \texttt{t4-sha-ae8c052}) staging qualification vs.\ pre-Wave-1 T4 and live L4 (\texttt{sm\_89}).}
 \label{tab:t4-qual}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
 Case (\texttt{infer} p50 / QPS) & T4 Pre-W1 & T4 Wave~6b & Live L4 \\
@@ -131,6 +140,7 @@ Case (\texttt{infer} p50 / QPS) & T4 Pre-W1 & T4 Wave~6b & Live L4 \\
 Cost / 1M req @ cap.          & \$1.71   & \$1.06                 & \textbf{$\le \$0.37$} ($\ge 2.84\times$ cheaper) \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Opt-In $1\times$ Shared-State Prefix KV Caching (\texttt{986ce14}, \texttt{fdd54c3})}
@@ -142,6 +152,7 @@ To eliminate $Q\times$ redundant prefix encoding when scoring multiple questions
 \small
 \caption{Opt-in $1\times$ shared-state \texttt{StatePrefixKv} speedup on NVIDIA GB10 (\texttt{bunny}, \texttt{986ce14} \& \texttt{fdd54c3}, \texttt{HER-10}).}
 \label{tab:prefix-kv}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
 Benchmark (\texttt{bunny} GB10 CUDA/FA2) & Baseline (OFF) & Prefix KV Cold & Prefix KV Warm \\
@@ -151,6 +162,7 @@ Benchmark (\texttt{bunny} GB10 CUDA/FA2) & Baseline (OFF) & Prefix KV Cold & Pre
 \texttt{Herb-150M} HTTP $3\text{Q}$ \texttt{o4} (\texttt{fdd54c3}) & 300.75 ms & 145.46 ms (\textbf{2.07$\times$}) & \textbf{31.75 ms} (\textbf{9.47$\times$}) \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 As Table~\ref{tab:prefix-kv} shows, single-pass prefix encoding accelerates $32.6\text{k}$ four-question inference by \textbf{$3.37\times$ cold / $21.21\times$ warm} on \texttt{Herb-380M} ($3{,}829 \to 1{,}137 \to 180.6\text{ms}$) and live HTTP \texttt{/v1/systemone} (\texttt{Herb-150M}, $3\text{Q}$, \texttt{orders=4}) by \textbf{$2.07\times$ cold / $9.47\times$ warm} ($300.75 \to 145.46 \to 31.75\text{ms}$), with exact cold-vs.-warm bit-identical outputs ($70/70$ release + $72/72$ CUDA+FA2 Rust tests pass). Crucially, however, \texttt{eval} verification (\texttt{diag2\_query\_sandwich\_32k\_20261202.json}, \texttt{HER-10}) surfaced \textbf{$1/4$ middle/end needle flips} when forcing causal prefix reuse onto bidirectionally trained weights. In contrast, standard bidirectional varlen packing keeps \textbf{$0/4$ cross-question flips} ($\max\text{TV} = 0.000017$ on \texttt{Herb-380M}, \texttt{8e9eb49}). Consequently, \texttt{HERB\_PREFIX\_KV} remains \textbf{strictly opt-in and OFF in production} until future checkpoints are trained with prefix-isolated attention.

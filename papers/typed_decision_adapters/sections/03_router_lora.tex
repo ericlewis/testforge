@@ -13,6 +13,7 @@ Before training \texttt{router\_lora}, we audited all $139$ sources ($600,959$ t
 \centering
 \small
 \setlength{\tabcolsep}{4pt}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lcccc}
 \toprule
 \textbf{Signal (Splits)} & \textbf{Base} & \textbf{+\texttt{router\_lora} v1} & \textbf{Vela 2.0} & \textbf{Route-0.6B} \\
@@ -32,6 +33,7 @@ Before training \texttt{router\_lora}, we audited all $139$ sources ($600,959$ t
 \textbf{8-Sig Macro}$^\S$   & 0.7141 & \textbf{0.7489} & 0.7406 & 0.7694 \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \caption{Independent 41-split ($58,100$ rows) \texttt{hold-*} audit of \texttt{router\_lora} v1 ($16.91$\,MB) vs.\ \textsc{Herb-150M} zero-shot, \texttt{Vela 2.0}, and \texttt{Decision-1.0-Route-0.6B}. $^\dagger$Modality regression fixed in v2 (Section~\ref{subsec:router_v2}). $^\ddagger$Unweighted macro across all 36 non-modality splits ($+4.91$\,pp). $^\S$Signal-balanced macro across 8 signals covered by \texttt{Vela 2.0} (excl.\ \texttt{modality}, \texttt{tool\_need}).}
 \label{tab:router_v1}
 \end{table}

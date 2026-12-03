@@ -1,12 +1,11 @@
-\documentclass[11pt,twocolumn]{article}
-\usepackage[margin=0.85in]{geometry}
-\usepackage{booktabs}
-\usepackage{amsmath}
-\usepackage{hyperref}
+\documentclass[10pt]{article}
+\usepackage{../herb_paper}
+
+\herbSetMeta{TestForge Research Technical Report \#4}{Verified Receipts}
 
 \title{Breaking Encoder Decision Ceilings via WiSE-FT, Cross-Basin Born-Again Distillation, and Protected Replay}
-\author{Herb AI \& Science Team}
-\date{Living Draft v0.2 --- 2026-12-03}
+\author{TestForge Research}
+\date{December 3, 2026}
 
 \begin{document}
 \maketitle
@@ -26,6 +25,7 @@ Interpolating \texttt{joint\_f4\_s1100\_lr11e6/raw} back toward the \texttt{v1.1
 \begin{table}[t]
 \centering
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lccccc}
 \toprule
 \textbf{Model} & \textbf{DI 0.3} & \textbf{DI-1k} & \textbf{H2} & \textbf{Dec.\ Pair} & \textbf{v11\_val} \\
@@ -37,6 +37,7 @@ Interpolating \texttt{joint\_f4\_s1100\_lr11e6/raw} back toward the \texttt{v1.1
 \texttt{ba\_wisea50\_f0\_s1000}     & 42.50 / 42.81\textsuperscript{\dag} & 42.99 & 79.25\% & 75.0\% & 85.94\% \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \caption{WiSE-FT and Cross-Basin Born-Again KD receipts (\texttt{o1}, \texttt{complete: true}, 140,178 rows; \textsuperscript{\dag}\texttt{o4} = 42.81, raw 57.00, breadth 38.59). \texttt{wise\_a50} recovers $+0.37$ over raw ($42.38 \to 42.75$) while keeping 100\% decisive pairs.}
 \label{tab:wiseft}
 \end{table}
@@ -78,7 +79,7 @@ Combining the Cluster H+J scaling laws---\texttt{llrd} $\in \{0.98, 1.00\}$ + \t
 \label{sec:phaseb_kd}
 Distilling the certified \textbf{48.64}-DI \textsc{Herb-380M v3} teacher (\texttt{soup\_h380\_v3\_top3\_wise95}) back into \textsc{Herb-150M} on Cluster M (8$\times$ RTX PRO 6000 S, receipt: \texttt{\textasciitilde/bucket/research/herb\_150m\_from\_380m\_v3\_kd\_warm\_campaign/}) lifted \texttt{di\_fixed1k} to \textbf{43.91} (\texttt{wise\_hid20\_w35}), yet full 140,620-row official Decision Index 0.3 evaluation landed at \textbf{42.67} (\texttt{o1}) / \textbf{42.81} (\texttt{o4})---confirming clean negative transfer relative to \texttt{v1.1.4} (\texttt{42.94} \texttt{o1}) and reinforcing the Cluster E finding that 152.9M encoder capacity saturates near $\sim 43$ DI 0.3 while 380M breaks cleanly into the high-40s (\textbf{48.64}).
 
-\bibliographystyle{plain}
+\bibliographystyle{plainnat}
 \bibliography{refs}
 
 \end{document}

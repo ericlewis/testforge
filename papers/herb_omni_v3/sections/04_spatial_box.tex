@@ -9,6 +9,7 @@ To evaluate multi-image cross-reference grounding (e.g., localizing a reference 
 \caption{Multi-image cross-reference grounding on \texttt{multi\_image\_box\_sealed\_v1} ($150$ pairs; receipts \texttt{pilot2\_report.json}, \texttt{vela3\_head\_to\_head\_20261201.json}).}
 \label{tab:box_pilot}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrrrr@{}}
 \toprule
 \textbf{Method} & \textbf{Acc@50} & \textbf{Acc@75} & \textbf{PointAcc} & \textbf{mIoU} & \textbf{Abs.\ FP} & \textbf{Dist.\ Conf.} \\
@@ -21,6 +22,7 @@ To evaluate multi-image cross-reference grounding (e.g., localizing a reference 
 \texttt{v25\_full\_adapter} ($6.25$M) & $62.50\%$ & $12.50\%$ & $81.67\%$ & $0.5102$ & $13.33\%$ & $1.67\%$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{\texttt{SpatialBoxHeadV3} Center-Collapse Diagnosis and 1D Edge Fix}

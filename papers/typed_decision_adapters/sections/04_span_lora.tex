@@ -9,6 +9,7 @@ We evaluate all four \texttt{"type": "span"} adapters (\texttt{pii}, \texttt{ner
 \centering
 \small
 \setlength{\tabcolsep}{3.5pt}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lcccc}
 \toprule
 \textbf{\texttt{span\_pii} Configuration} & \textbf{Exact F1} & \textbf{Soft-IoU50} & \textbf{Char F1} & \textbf{Gate} \\
@@ -18,6 +19,7 @@ Unnormalized focal loss & 0.2222 & --- & --- & NO-GO \\
 + Whitespace span merge (v3) & \textbf{1.0000} & \textbf{1.0000} & \textbf{1.0000} & \textbf{6/6 GO} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \caption{Ablation progression on \texttt{span\_pii} (\texttt{span\_eval\_sealed\_v1}, $n=40$). Positive-normalized focal loss (\texttt{5baeeb9}) and horizontal-whitespace adjacent span merging (\texttt{3b23bc5}) lift Exact F1 from $0.2222 \to 0.7481 \to 1.0000$.}
 \label{tab:pii_ablation}
 \end{table}
@@ -32,9 +34,10 @@ Table~\ref{tab:pii_ablation} isolates the two structural fixes that drove \textt
 \label{subsec:span_results}
 Table~\ref{tab:span_4mode} reports the full 4-mode evaluation across \texttt{span\_eval\_sealed\_v1}.
 
-\begin{table*}[t]
+\begin{table}[t]
 \centering
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lccccccc}
 \toprule
 \textbf{Adapter (17.90\,MB)} & \textbf{Exact F1} & \textbf{Soft-IoU50} & \textbf{Char F1} & \textbf{AUROC} & \textbf{ECE} & \textbf{Abs.\ FP} & \textbf{Status} \\
@@ -49,9 +52,10 @@ Table~\ref{tab:span_4mode} reports the full 4-mode evaluation across \texttt{spa
 \texttt{span\_halluc.} v4 (IoU-ign) & 0.6974 & --- & --- & \textbf{1.0000} & --- & 0.00\% (0/10) & Neg.\ Abl. \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \caption{4-mode \texttt{span\_lora} certification on \texttt{span\_eval\_sealed\_v1} ($160$ cases, $40$/mode; Track~3A \texttt{span\_evidence} v5 certified in \texttt{span\_evidence\_v5\_sealed\_grade\_20261201.json}). Pre-v5 v3/v6 achieved $\max|\Delta p_{\text{base}}|=0.00000000$, $1.0000$ abstention AUROC, $0.00\%$ absent FP, and $0$ contract/UTF-16 errors across $117$ emitted emoji spans ($60$ \texttt{pii}, $25$ \texttt{ner}, $28$ \texttt{hallucination}, $4$ \texttt{evidence}); Track~3A v5 resolves \texttt{evidence} to $0.9123$ Exact F1 with $0$ violations.}
 \label{tab:span_4mode}
-\end{table*}
+\end{table}
 
 \begin{itemize}
     \item \textbf{\texttt{span\_pii} v3 (\texttt{cal\_span\_T=1.24339}):} Perfect $1.0000$ Exact F1, Soft-IoU50, and Char F1, with $\text{ECE}=0.0083$ and $0/10$ absent FPs.

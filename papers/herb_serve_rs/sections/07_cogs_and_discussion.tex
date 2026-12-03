@@ -9,6 +9,7 @@ Grounded in \texttt{docs/HERB\_T4\_VS\_L4\_COGS\_ANALYSIS.md} and the empirical 
 \small
 \caption{Empirical T4 (\texttt{sm\_75}) vs.\ L4 (\texttt{sm\_89}) hardware and unit-economics profile.}
 \label{tab:cogs}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrr@{}}
 \toprule
 Metric & NVIDIA T4 & NVIDIA L4 & Empirical Delta \\
@@ -23,6 +24,7 @@ Varlen FA2 (\texttt{sm\_80+}) & No (dense FP16) & \textbf{Yes} & $O(L^2)$ cliff 
 Cost / 1M Req (at cap.) & \$1.06 / 1M & \textbf{$\le \$0.37$ / 1M} & \textbf{L4 $\ge 2.84\times$ cheaper} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \paragraph{Why the Naive Bandwidth Roofline Failed on T4.} Before qualification, a simple memory-bandwidth roofline ($\sim 300\text{ MB}$ weights at $320\text{ GB/s}$ on T4 vs.\ $300\text{ GB/s}$ on L4) predicted $\sim 4.5$--$6.5\text{ms}$ short-prompt latency on T4 and $-37.5\%$ COGS. Live staging measurements (\texttt{t4\_qual.json}) \emph{falsified} that prediction: at $B=1, L=40$, 24-layer UltraBERT is bounded by small-GEMM dispatch and SM throughput ($40$ Turing SMs at $65\text{ TFLOPS}$ vs.\ $58$ Ada Lovelace SMs at $121\text{ TFLOPS}$), causing T4 to run $3.35\times$ slower ($11.98\text{ms}$ vs.\ $3.58\text{ms}$) and saturate at $130.67\text{ QPS}$ ($2.84\times$ \emph{more} expensive per $1\text{M}$ requests than L4). Without FlashAttention-2, dense FP16 SDPA also introduces a $6$--$9\times$ cliff at $1.5\text{k}$--$4\text{k}$ tokens ($80.92$--$303.03\text{ms}$; $2.50\text{s}$ on \texttt{multi\_q\_10q\_med}) and OOMs at $32\text{k}$ ($25.6\text{ GB} > 16\text{ GB}$).

@@ -15,6 +15,7 @@ At first glance, Phase~1 raw \texttt{eval\_summary.json} suggested contradictory
 \caption{Stage~\texttt{2.0a} operating-point calibration sweep on \texttt{SEALED150} (\texttt{stage2\_ab\_summary.md}). Notice Arm~2's geometry is preserved inside its logits, whereas \texttt{tau\_dev\_0fp\_frozen} limits zero-leak deployable gated \texttt{Acc@50} to $56.67\%$ ($68/120$) at $1/30$ ($3.33\%$) absent FP.}
 \label{tab:stage2a_thresholds}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}llccccc@{}}
 \toprule
 \textbf{Arm} & \textbf{Operating Threshold Regime} & \textbf{Logit $\tau$ ($\sigma(\tau)$)} & \textbf{Absent FP} & \textbf{Gated \texttt{Acc@50}} & \textbf{Pos Abstain} & \textbf{Gated \texttt{PointAcc}} \\
@@ -35,6 +36,7 @@ At first glance, Phase~1 raw \texttt{eval\_summary.json} suggested contradictory
  & Zero-Leak \texttt{platt\_p05\_frozen} & $+1.3702$ ($0.797$) & $60.00\%$ ($18/30$) & $72.50\%$ ($87/120$) & $4.17\%$ & $82.50\%$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \begin{table}[t]
@@ -42,6 +44,7 @@ At first glance, Phase~1 raw \texttt{eval\_summary.json} suggested contradictory
 \caption{Stage~\texttt{2.0a} loss-weight share audit (\texttt{arm2\_vs\_arm3\_sampling\_audit}, \texttt{train\_embeddinggemma2\_omni.py:866--944}).}
 \label{tab:stage2a_sampling}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lccccccccc@{}}
 \toprule
 \textbf{Arm} & \textbf{Microsteps} & \textbf{Items/Step} & $\sum w$ & \textbf{\texttt{text}} & \textbf{\texttt{vision\_qa}} & \textbf{\texttt{contrastive}} & \textbf{\texttt{audio}} & \textbf{\texttt{invariance}} & \textbf{\texttt{box} Share} \\
@@ -50,4 +53,5 @@ Arm~2 (\texttt{full\_unified}) & $4$ & $\sim 11$ & $3.00$ & $33.33\%$ & $33.33\%
 Arm~3 (\texttt{contrastive}) & $5$ & $\sim 19$ & $3.85$ & $25.97\%$ & $25.97\%$ & $9.09\%$ & $12.99\%$ & $12.99\%$ & \textbf{12.99\%} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}

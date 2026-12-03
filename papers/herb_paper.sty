@@ -1,0 +1,125 @@
+% Shared TestForge Research Technical Report House Style
+% Strictly external-safe (contains zero internal research codenames).
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{herb_paper}[2026/12/03 TestForge Research Unified Technical Report Style]
+
+% Page geometry & core typography
+\RequirePackage[margin=0.85in,headheight=14pt,headsep=16pt,footskip=24pt]{geometry}
+\RequirePackage[utf8]{inputenc}
+\RequirePackage[T1]{fontenc}
+\RequirePackage{lmodern}
+\RequirePackage{microtype}
+\RequirePackage{parskip}
+
+% Math, tables, graphics, lists, URLs
+\RequirePackage{amsmath,amssymb}
+\RequirePackage{booktabs}
+\RequirePackage{array}
+\RequirePackage{multirow}
+\RequirePackage{tabularx}
+\RequirePackage{adjustbox}
+\RequirePackage{graphicx}
+\RequirePackage{xcolor}
+\RequirePackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\RequirePackage{enumitem}
+\RequirePackage{caption}
+\RequirePackage{fancyhdr}
+\RequirePackage{lastpage}
+\RequirePackage{titlesec}
+\RequirePackage{xurl}
+\RequirePackage[numbers,sort&compress]{natbib}
+\RequirePackage[colorlinks=true,linkcolor=herbBlue,citecolor=herbBlue,urlcolor=herbBlue]{hyperref}
+
+% Palette
+\definecolor{herbBlue}{RGB}{24,78,136}
+\definecolor{herbSlate}{RGB}{72,84,96}
+\definecolor{herbRule}{RGB}{205,214,224}
+\definecolor{herbBg}{RGB}{247,249,252}
+\definecolor{herbWarn}{RGB}{166,38,38}
+\definecolor{herbWarnBg}{RGB}{253,242,242}
+
+% Zero-overflow typography & breakable underscores in \texttt
+\emergencystretch=3em
+\tolerance=1000
+\hbadness=2500
+\hfuzz=2pt
+\renewcommand{\_}{\textunderscore\allowbreak}
+\renewcommand{\arraystretch}{1.12}
+
+% Consistent captions & lists
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\setlist{nosep,leftmargin=*}
+
+% Clean sans-serif section headings with subtle hierarchy
+\titleformat{\section}{\large\sffamily\bfseries\color{herbBlue}}{\thesection}{0.6em}{}[\vspace{2pt}\color{herbRule}\titlerule]
+\titleformat{\subsection}{\normalsize\sffamily\bfseries\color{black!88}}{\thesubsection}{0.5em}{}
+\titleformat{\subsubsection}{\small\sffamily\bfseries\color{herbSlate}}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 2pt}{4pt}
+\titlespacing*{\subsubsection}{0pt}{8pt plus 2pt minus 1pt}{3pt}
+
+% Running headers & footers
+\newcommand{\@herbSeriesTag}{TestForge Research Technical Report}
+\newcommand{\@herbStatusTag}{Verified Receipts}
+\newcommand{\herbSetMeta}[2]{%
+  \renewcommand{\@herbSeriesTag}{#1}%
+  \renewcommand{\@herbStatusTag}{#2}%
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{herbSlate}\@herbSeriesTag}
+\fancyhead[R]{\footnotesize\sffamily\color{herbSlate}\@herbStatusTag}
+\fancyfoot[L]{\footnotesize\sffamily\color{herbSlate}TestForge Research \textperiodcentered{} \url{https://herb.ericlewis.ai/v1/systemone}}
+\fancyfoot[R]{\footnotesize\sffamily\color{herbSlate}Page \thepage{} of \pageref{LastPage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{herbRule}\leaders\hrule height \headrulewidth\hfill}}
+\renewcommand{\footrule}{\hbox to\headwidth{\color{herbRule}\leaders\hrule height \footrulewidth\hfill}}
+
+\fancypagestyle{plain}{%
+  \fancyhf{}
+  \fancyfoot[L]{\footnotesize\sffamily\color{herbSlate}TestForge Research \textperiodcentered{} \url{https://herb.ericlewis.ai/v1/systemone}}
+  \fancyfoot[R]{\footnotesize\sffamily\color{herbSlate}Page \thepage{} of \pageref{LastPage}}
+  \renewcommand{\headrulewidth}{0pt}
+  \renewcommand{\footrulewidth}{0.4pt}
+}
+
+% Clean, consistent technical-report title block
+\renewcommand{\maketitle}{%
+  \thispagestyle{plain}%
+  \begingroup
+    \noindent{\small\sffamily\bfseries\color{herbBlue}\@herbSeriesTag\hfill\color{herbSlate}\@herbStatusTag}\par
+    \vspace{4pt}%
+    {\color{herbBlue}\hrule height 1.2pt}\par
+    \vspace{10pt}%
+    \noindent{\LARGE\sffamily\bfseries\raggedright \@title\par}%
+    \vspace{8pt}%
+    \noindent{\small\sffamily\color{herbSlate}\@author \quad\textperiodcentered\quad \@date\par}%
+    \vspace{6pt}%
+    {\color{herbRule}\hrule height 0.6pt}\par
+    \vspace{10pt}%
+  \endgroup
+}
+
+% Optional prominent Internal / Dev-Only banner
+\newcommand{\herbInternalBanner}[1]{%
+  \noindent\fcolorbox{herbWarn}{herbWarnBg}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}{%
+      \small\sffamily\bfseries\color{herbWarn}#1%
+    }%
+  }\par\vspace{8pt}%
+}
+
+% Clean technical-report abstract block
+\renewenvironment{abstract}{%
+  \par\vspace{2pt}%
+  \noindent{\small\sffamily\bfseries\color{herbBlue}ABSTRACT}\par\vspace{3pt}%
+  \begingroup\small\setlength{\parskip}{4pt}%
+}{%
+  \par\endgroup
+  \vspace{6pt}{\color{herbRule}\hrule height 0.5pt}\vspace{8pt}%
+}
+
+\endinput

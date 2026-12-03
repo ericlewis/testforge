@@ -11,7 +11,7 @@ Herb-EmbeddingGemma2 (\texttt{0634155}, \texttt{abcad68}, \texttt{e7f3f8b}, \tex
 \subsection{HER-20 Step A, Step B \& Failure-Slice Diagnostic (\texttt{abcad68}, \texttt{e7f3f8b}, \texttt{900c5db})}
 Before deciding whether to expand failure-family supervision in Stage~\texttt{2.1} Arm~\texttt{2B}, \texttt{HER-20 Step A} audited end-to-end training-pack ingestion, slot ordering, and loss wiring (\texttt{abcad68}; receipts: \texttt{\textasciitilde/bucket/research/embeddinggemma2\_omni\_v2/stage\_2\_0/her20\_wire\_trace.json}, \texttt{17.01\,s} \texttt{real\_checkpoint\_cuda}, and \texttt{cert\_suite\_v2\_and\_rfc.json}), followed by the pre-registered \texttt{HER-20 Step B} matched Spark data-replacement control (\texttt{e7f3f8b}) and paired failure-slice root-cause diagnostic (\texttt{900c5db}):
 \begin{enumerate}[leftmargin=*,nosep]
-  \item \textbf{Alphabetical \texttt{FamilyView.ordered\_slot\_keys} Score Inversion Bug:} In \texttt{src/testforge/training/invariance\_losses.py}, \texttt{FamilyView.ordered\_slot\_keys} sorted non-\texttt{noul} keys alphabetically, silently inverting ordinal rubrics such as \texttt{["low", "moderate", "high", "critical"]} into \texttt{["critical", "high", "low", "moderate"]} and corrupting ordinal \texttt{gold\_idx} and ranked probability score (\texttt{RPS}) targets. Commit \texttt{abcad68} preserves insertion order for \texttt{score} (paired with \texttt{\_extract\_gold\_id}, \texttt{\_extract\_gold\_target\_vector}, and \texttt{\_adapt\_stage\_questions} fixes across \texttt{scripts/train\_embeddinggemma2\_omni.py}, \texttt{src/testforge/data/master\_pack.py}, and \texttt{scripts/build\_failure\_family\_pack\_v1.py}). On the live wire-trace (\texttt{her20\_wire\_trace.json}, \texttt{status: PASS}), $3/3$ \texttt{stage\_edge\_traces} flipped \texttt{old\_target\_kept=false} $\rightarrow$ \texttt{new\_target\_kept=true}, $4/4$ \texttt{score\_order\_checks} passed \texttt{ordinal\_rank\_aligned=true} with \texttt{track1a\_clef\_score\_preserved\_order} = \texttt{["low", "moderate", "high", "critical"]} and \texttt{rps\_ordinal\_distance\_delta} $= 0.45868$, and probe evaluation lifted \texttt{evidence\_grounding} (\texttt{acc\_all} $0.25 \rightarrow 0.3333$, \texttt{cf\_target\_acc} $0.25 \rightarrow 0.50$) and \texttt{ordinal\_scoring} (\texttt{acc\_all} $0.25 \rightarrow 0.4167$).
+  \item \textbf{Alphabetical \texttt{FamilyView.ordered\_slot\_keys} Score Inversion Bug:} In \texttt{src/testforge/training/invariance\_losses.py}, \texttt{FamilyView.ordered\_slot\_keys} sorted non-\texttt{noul} keys alphabetically, silently inverting ordinal rubrics such as \texttt{["low", "moderate", "high", "critical"]} into \texttt{["critical", "high", "low", "moderate"]} and corrupting ordinal \texttt{gold\_idx} and ranked probability score (\texttt{RPS}) targets. Commit \texttt{abcad68} preserves insertion order for \texttt{score} (paired with \texttt{\_extract\_gold\_id}, \texttt{\_extract\_gold\_target\_vector}, and \texttt{\_adapt\_stage\_questions} fixes across \path{scripts/train_embeddinggemma2_omni.py}, \path{src/testforge/data/master_pack.py}, and \path{scripts/build_failure_family_pack_v1.py}). On the live wire-trace (\texttt{her20\_wire\_trace.json}, \texttt{status: PASS}), $3/3$ \texttt{stage\_edge\_traces} flipped \texttt{old\_target\_kept=false} $\rightarrow$ \texttt{new\_target\_kept=true}, $4/4$ \texttt{score\_order\_checks} passed \texttt{ordinal\_rank\_aligned=true} with \texttt{track1a\_clef\_score\_preserved\_order} = \texttt{["low", "moderate", "high", "critical"]} and \texttt{rps\_ordinal\_distance\_delta} $= 0.45868$, and probe evaluation lifted \texttt{evidence\_grounding} (\texttt{acc\_all} $0.25 \rightarrow 0.3333$, \texttt{cf\_target\_acc} $0.25 \rightarrow 0.50$) and \texttt{ordinal\_scoring} (\texttt{acc\_all} $0.25 \rightarrow 0.4167$).
   \item \textbf{Commercial-Clean \& Failure-Family Corpus Audit:} Auditing the Phase~1 data pools confirms zero silent parser row drops alongside two structural coverage gaps:
   \begin{itemize}[leftmargin=*,nosep]
     \item \texttt{herb\_380m\_v3\_commercial\_clean.parquet}: \textbf{$176{,}791$ total rows} ($128{,}437$ \texttt{choice}, $43{,}494$ \texttt{noul}, $4{,}860$ \texttt{score} all from \texttt{nvidia\_helpsteer2}), \textbf{$0$ silent drops} (\texttt{pre\_fix\_drops = \{\}}, \texttt{post\_fix\_drops = \{\}}, $176{,}791$ kept), and \textbf{\texttt{explicit\_evidence\_source\_rows = 0}}.
@@ -53,6 +53,7 @@ Under \texttt{HER-26} (\texttt{e7f3f8b}; \texttt{scripts/diag\_eg2\_stage2\_d.py
 \caption{Apples-to-apples Cert Suite v2 comparison (\texttt{e73d7c2}, $\$0.00/\text{hr}$): live Prod \texttt{herb-omni-v3} vs.\ EG2 Phase~1 Arm~2 (\texttt{full\_unified}, strictly \textbf{Dev-Only / No Promotion}). Box comparison reflects a precision-recall operating-point trade (not a quality win); Cert Suite v2 stays locked as a longitudinal diagnostic with \texttt{cert\_suite\_v2\_confirm} reserved prior to Stage~\texttt{2.1} selection. Frozen \texttt{dev\_cal\_v2} threshold: $\tau_{\text{dev\_0fp}} = -0.34365$.}
 \label{tab:cert_v2_baseline}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lccc@{}}
 \toprule
 \textbf{Panel \& Metric} & \textbf{Live \texttt{herb-omni-v3}} & \textbf{EG2 Phase~1 Arm~2} & \textbf{Delta (EG2 $-$ Prod)} \\
@@ -79,6 +80,7 @@ Under \texttt{HER-26} (\texttt{e7f3f8b}; \texttt{scripts/diag\_eg2\_stage2\_d.py
 \quad $\tau_{\text{dev\_0fp}}$ Gated \texttt{Acc@50} @ FP (UB) & \textbf{$65.00\%$} @ $71/520$ ($13.65\%$) & $57.50\%$ @ \textbf{$24/520$ ($4.62\%$, UB $6.43\%$)} & $-7.50$\,pp Acc / \textbf{$-9.03$\,pp FP} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{\texttt{HER-30} Frozen-Activation Reuse \& Lean Stage~\texttt{2.1} Pre-Flight (\texttt{900c5db})}
@@ -86,7 +88,7 @@ Under \texttt{HER-26} (\texttt{e7f3f8b}; \texttt{scripts/diag\_eg2\_stage2\_d.py
 Prior to launching paid Vast Stage~\texttt{2.1} (\texttt{HER-27}) runs, Model Science completed two $\$0.00/\text{hr}$ \texttt{buttercup} engineering and pre-flight deliverables verified in commit \texttt{900c5db} ($29/29$ tests PASS in \texttt{tests/test\_herb\_embeddinggemma2.py}):
 \begin{itemize}[leftmargin=*,nosep]
   \item \textbf{\texttt{HER-30} Frozen-Activation Cache Benchmark (\texttt{scripts/bench\_frozen\_activation\_reuse.py}):} Strictly for \textbf{repeated frozen-head sweeps} (not general full-backbone training), caching frozen backbone suffix activations via \texttt{extract\_suffix\_layer\_cache} and training/evaluating \texttt{HybridSetAttentionHead} with \texttt{forward\_head\_from\_cached\_item} across $2\text{K}\text{--}16\text{K}$ delivers \textbf{$67.42\times$ steady-state per-epoch speedup} ($36.51\text{ s} \rightarrow 0.54\text{ s}$), \textbf{$15.74\times$ cold $20$-epoch speedup} ($730.1\text{ s} \rightarrow 46.4\text{ s}$ including extraction; \textbf{$10.8\text{ s}$} warm cache reuse), \textbf{$\text{break-even} = 0.99$ epochs}, and \textbf{$5\times$ lower peak GPU VRAM} ($7{,}856\text{ MB} \rightarrow 1{,}570\text{ MB}$). Enclosing \texttt{forward\_head\_from\_cached\_item} in \texttt{torch.autocast("cuda", bfloat16)} eliminated an initial $0.028$ BF16-vs-FP32 casting mismatch, yielding \textbf{$0.0$ max abs diff} across forward logits, typed proper scoring loss, and $1$-step AdamW parameters (\texttt{grad\_max\_abs\_diff} $= 2\times 10^{-7}$).
-  \item \textbf{Lean 3-Arm Stage~\texttt{2.1} Pre-Flight (\texttt{scripts/train\_embeddinggemma2\_omni.py}, \texttt{src/testforge/modeling/herb\_embeddinggemma2.py}):} With Arm~\texttt{2B} remaining \texttt{HOLD\_STOP\_NO\_GO}, all three lean \texttt{HER-27} Stage~\texttt{2.1} arms (\texttt{stage2\_1\_control} \texttt{2A}, \texttt{stage2\_1\_pcgrad\_contrastive} \texttt{2C}, and \texttt{stage2\_1\_grounding\_distill} \texttt{2D}) pass pre-flight smoke checks: bit-for-bit \texttt{ckpt\_step\_3} + \texttt{trainer\_state.pt} resume on \texttt{2A}, active \texttt{apply\_pcgrad\_and\_set\_grads} shared-trunk projection resolving $4/30\text{--}20/30$ task gradient conflicts per step on \texttt{2C}, and active \texttt{compute\_box\_distill\_and\_margin\_loss} spatial mask/box KD $+$ asymmetric confidence margin hinge on \texttt{2D}.
+  \item \textbf{Lean 3-Arm Stage~\texttt{2.1} Pre-Flight (\path{scripts/train_embeddinggemma2_omni.py}, \path{src/testforge/modeling/herb_embeddinggemma2.py}):} With Arm~\texttt{2B} remaining \texttt{HOLD\_STOP\_NO\_GO}, all three lean \texttt{HER-27} Stage~\texttt{2.1} arms (\texttt{stage2\_1\_control} \texttt{2A}, \texttt{stage2\_1\_pcgrad\_contrastive} \texttt{2C}, and \texttt{stage2\_1\_grounding\_distill} \texttt{2D}) pass pre-flight smoke checks: bit-for-bit \texttt{ckpt\_step\_3} + \texttt{trainer\_state.pt} resume on \texttt{2A}, active \texttt{apply\_pcgrad\_and\_set\_grads} shared-trunk projection resolving $4/30\text{--}20/30$ task gradient conflicts per step on \texttt{2C}, and active \texttt{compute\_box\_distill\_and\_margin\_loss} spatial mask/box KD $+$ asymmetric confidence margin hinge on \texttt{2D}.
 \end{itemize}
 
 Per strict provenance rules, Table~\ref{tab:eg2_pending} separates completed baseline/parity gates from remaining Stage~\texttt{2.1/2.2} trained runs and serving benchmarks still awaiting verified cluster JSONs:
@@ -96,6 +98,7 @@ Per strict provenance rules, Table~\ref{tab:eg2_pending} separates completed bas
 \caption{\texttt{HER-16} M5b (\texttt{fc45498}) \& M5c (\texttt{1e1d285}) CUDA \texttt{BF16} bursts and frozen trace receipts on \texttt{codex-bunny} (\texttt{GB10 sm\_121}, no FlashAttn) and \texttt{HER-39} real $1\times$ \texttt{NVIDIA L4} (\texttt{sm\_89}, $23{,}034\text{ MiB}$, CUDA $12.6.85$, \texttt{--features cuda,flash-attn}, $<\$0.10$): \textbf{Dev-Only, consolidation gate CLOSED}. Single uncached ViT$+$Conformer encodes take $\sim 507\text{ ms}$ (\texttt{head\_dim}=256/512 tiled matmul SDPA outside slim \texttt{flash-attn}, no CUDA graphs), imposing a $\sim 520\text{--}530\text{ ms}$ shared-stream blocking floor.}
 \label{tab:her16_gb10_preview}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lcccc@{}}
 \toprule
 \textbf{Burst / Trace / Restart Regime} & \textbf{HTTP / Parity} & \textbf{Queue / AV / RPS} & \textbf{Text Wall \texttt{p50} / \texttt{p95}} & \textbf{Peak VRAM} \\
@@ -112,6 +115,7 @@ L4 \texttt{HER-39} throughput, floor \& restart & \multicolumn{4}{l}{Text RPS $1
 L4 \texttt{HER-39} \texttt{SIGTERM} restart smoke & \multicolumn{4}{l}{Exit $0.364\text{ s}$; ready $2.91\text{ s}$; first \texttt{200 OK} $45.26\text{ ms}$ (restart smoke only; $\sim 507\text{ ms}$ media encode)} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \begin{table}[h]
@@ -119,6 +123,7 @@ L4 \texttt{HER-39} \texttt{SIGTERM} restart smoke & \multicolumn{4}{l}{Exit $0.3
 \caption{Status of \texttt{HER-26} Cert Suite v2 harvests \& baselines, \texttt{HER-20 Step B}, \texttt{HER-16 M4b--M5c}, \texttt{HER-39} L4 trace, lean Stage~\texttt{2.1} (\texttt{HER-27}), and remaining \texttt{HER-16}/\texttt{HER-28}/\texttt{HER-40} gates.}
 \label{tab:eg2_pending}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lll@{}}
 \toprule
 \textbf{Stage / Deliverable} & \textbf{Receipt Scope / Specification} & \textbf{Receipt Status} \\
@@ -138,4 +143,5 @@ Stage~\texttt{2.1/2.2} (Lean \textbf{\texttt{2A/2C/2D}}, \texttt{2E--2G}) & \tex
 \texttt{HER-28} Trained Weights \& L4 HA Cert & Py+Rust R6 \texttt{SpanBilinearHead} wired (\texttt{1cc0cfd}, \texttt{6dbae92}) + \texttt{TaskLoRA} (\texttt{fc60010}); F1 \& HA/stream isolation & \texttt{[PENDING RECEIPT]} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}

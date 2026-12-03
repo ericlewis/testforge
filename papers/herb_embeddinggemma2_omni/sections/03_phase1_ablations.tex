@@ -17,6 +17,7 @@ Table~\ref{tab:phase1_multimodal} summarizes non-box decision performance direct
 \caption{Phase~1 4-arm non-box evaluation summary (direct receipts: \texttt{embeddinggemma2\_omni\_v1/<arm>/eval\_summary.json}). All vision OOD verdicts remain \texttt{NO-GO}.}
 \label{tab:phase1_multimodal}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
 \textbf{Metric} & \textbf{Arm~1} (\texttt{head\_only}) & \textbf{Arm~2} (\texttt{full\_unified}) & \textbf{Arm~3} (\texttt{contrastive}) & \textbf{Arm~4} (\texttt{32k}) \\
@@ -45,6 +46,7 @@ Trainable Params / Time & $4.21$\,M / $412$\,s & $748.58$\,M / $993$\,s & $748.5
 \quad Exact 4Q Acc & $25\% / 25\% / 25\% / 25\%$ & $75\% / 25\% / 25\% / 50\%$ & $75\% / 50\% / 25\% / 50\%$ & $100\% / 100\% / 0\% / 100\%$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Spatial Box Grounding: Geometry-Only vs.\ Gated Operating Points}
@@ -65,6 +67,7 @@ As shown in Table~\ref{tab:phase1_box}, Arm~2 (\texttt{full\_unified}) attains s
 \caption{Phase~1 \texttt{SEALED150} box localization ($120$ present, $30$ absent): explicit separation between geometry-only scores (\texttt{eval\_summary.json}) and Stage~\texttt{2.0a} dev-frozen gated performance (\texttt{stage2\_ab\_results.json}).}
 \label{tab:phase1_box}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
 \textbf{Model / Arm} & \textbf{Geometry \texttt{Acc@50}} & \textbf{Raw \texttt{PointAcc}} & \textbf{Raw \texttt{mIoU}} & \textbf{Raw $p=0.5$ Absent FP} & \textbf{Dev-Frozen Gated \texttt{Acc@50}} & \textbf{Status} \\
@@ -78,4 +81,5 @@ Arm~4 (\texttt{full\_unified\_32k}) & $45.83\%$ & $58.33\%$ & $0.3534$ & $30.00\
 \bottomrule
 \multicolumn{7}{l}{\footnotesize $^\dagger$Stage~\texttt{2.0a} deterministic re-eval (\texttt{stage2\_ab\_summary.md}). Notice Arm~2's dev-frozen threshold uses \texttt{tau\_dev\_0fp\_frozen} (\texttt{p\_raw}=0.4149).}
 \end{tabular}
+\end{adjustbox}
 \end{table}

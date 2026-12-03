@@ -22,6 +22,7 @@ Evaluating $B$ \texttt{box} grounding questions over an image initially executed
 \small
 \caption{4-question multi-\texttt{box} progression (cache HIT \texttt{infer} p50, ms).}
 \label{tab:multibox}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}llrrr@{}}
 \toprule
 Stage & Execution Pattern & GB10 (ms) & Live L4 (ms) & Speedup \\
@@ -31,6 +32,7 @@ Wave~3a & $+1\times$ varlen UB + \texttt{StaticFeats} & 61.77 & ---   & $1.22\ti
 Wave~3b & $+$ batched \texttt{SpatialBoxHead} & \textbf{25.93} & \textbf{25.62} & \textbf{2.90$\times$ / 3.28$\times$} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Wave~4: \texttt{type:"span"} and Backtick Normalization}

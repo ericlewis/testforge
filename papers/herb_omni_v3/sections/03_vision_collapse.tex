@@ -9,6 +9,7 @@ Standard VQA accuracy alone can mask vision blindness when priors in text questi
 \caption{Paired real-vs-blank OOD vision gate (\texttt{vision\_ood\_gate\_v211\_baseline.json}, \texttt{vision\_ood\_gate\_clusterA\_armA\_r64.json}, \texttt{vision\_ood\_gate\_wave2\_top3\_summary.json}). All frozen-Stage-1 models fail $0/8$ gates (\texttt{NO-GO}); shorter 100-step Stage~1 retains $10$--$30\times$ higher visual flip rate on \texttt{MME}/\texttt{GQA-Verify} ($28.0\%$--$34.2\%$) than 250-step Stage~1 ($0.6\%$--$2.8\%$).}
 \label{tab:ood_gate}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
 \textbf{Model / Arm} & \textbf{MME} (R/B, $\Delta$, Flip) & \textbf{MMStar} ($\Delta$, Flip) & \textbf{GQA-Verify} ($\Delta$, Flip) & \textbf{ChartQA-Hard} ($\Delta$) & \textbf{Sanity noul} ($\Delta$, Flip) & \textbf{Gates} \\
@@ -23,6 +24,7 @@ C3 \texttt{w2\_uvb\_r32\_bal} (S1=250) & $49.67 / 50.17$ ($-0.50$, $0.8\%$) & $+
 \textbf{C-F \texttt{w25\_lora\_r64\_ince1200\_hi256}} & $\mathbf{49.83 / 48.50}$ ($\mathbf{+1.33}$, $45.7\%$) & $\mathbf{+6.80}$\,pp ($65.0\%$) & $\mathbf{+2.60}$\,pp ($32.2\%$) & $\mathbf{+17.75}$\,pp ($61.3\%$) & $\mathbf{+25.00}$\,pp ($50.0\%$) & \textbf{5/5 $\Delta>0$} \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Cluster A 8-Arm DGX Spark Campaign}
@@ -33,6 +35,7 @@ We trained 8 arms in parallel on DGX Spark (\texttt{cluster\_a\_summary.json}), 
 \caption{Cluster A 8-arm summary (\texttt{cluster\_a\_summary.json}). \texttt{Text Diff} is \texttt{max\_abs\_logit\_diff} on text-only calls.}
 \label{tab:cluster_a}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrrrrr@{}}
 \toprule
 \textbf{Arm} & \textbf{Text Diff} & \textbf{Text v11} & \textbf{Audio ESC-50} (ECE) & \textbf{Joint AV} & \textbf{Vision A-OKVQA} & \textbf{Box PointAcc} & \textbf{Abs.\ FP} \\
@@ -47,6 +50,7 @@ We trained 8 arms in parallel on DGX Spark (\texttt{cluster\_a\_summary.json}), 
 \texttt{armC\_ultravbert\_box50} & $0.000000$ & $85.67\%$ & $93.5\%$ ($0.0517$) & $100.0\%$ & $26.5\%$ & $5.83\%$ & $1.00$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Smoking-Gun SVD Root-Cause Discovery and Anti-Collapse Fix}

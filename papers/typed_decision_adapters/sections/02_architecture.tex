@@ -19,6 +19,7 @@ Because \texttt{task\_lora\_context(None)} bypasses adapter arithmetic completel
 \centering
 \small
 \setlength{\tabcolsep}{4pt}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lcc}
 \toprule
 \textbf{Dimension} & \textbf{\texttt{vela3-fast}} & \textbf{\textsc{Herb-150M} + \texttt{TaskLoRA}} \\
@@ -31,6 +32,7 @@ Vocab Mutation & $+8$ marker tokens ($49160$) & Zero resize ($49152$) \\
 Base Parity & Separate passes & Bit-identical ($\max|\Delta p|=0.0$) \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \caption{Architectural comparison between \texttt{vllm-sr/vela3-fast} and ContextVar-gated \texttt{TaskLoRALinear} on \textsc{Herb-150M}.}
 \label{tab:arch_compare}
 \end{table}

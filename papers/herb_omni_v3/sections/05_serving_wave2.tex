@@ -20,6 +20,7 @@ Cluster~C (\texttt{63433535}, $8\times$ RTX PRO 6000 WS, destroyed at zero idle 
 \caption{Cluster C Wave 2 8-arm summary (\texttt{omni\_v3\_wave2\_8gpu\_campaign/*/omni\_v3\_wave2\_report.json}). Every arm verified \texttt{max\_abs\_logit\_diff} $= 0.000000$; all 8/8 arms collapsed $4.4\times\text{--}13.3\times$ during frozen Stage~1 (\texttt{h0} $\to$ \texttt{h1}).}
 \label{tab:wave2_slots}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrrrrr@{}}
 \toprule
 \textbf{Wave 2 Arm} & \textbf{S1} & \textbf{Step-0 $\Delta$} & \textbf{Post-S1 $\Delta$} & \textbf{Final $\Delta$} & \textbf{Box mIoU} & \textbf{Box PtAcc} & \textbf{Text Diff} \\
@@ -34,6 +35,7 @@ Cluster~C (\texttt{63433535}, $8\times$ RTX PRO 6000 WS, destroyed at zero idle 
 \texttt{w2\_cont\_r64\_hi256\_noul15} & 100 & $0.02211$ & $0.00306$ & $0.00255$ & $0.0626$ & $5.83\%$ & $0.000000$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Cluster F Wave 2.5 Breakthrough: Backbone-Through Symmetric InfoNCE (\texttt{63444140})}
@@ -52,6 +54,7 @@ Applying the two-regime Backbone-Through Symmetric InfoNCE schedule (Section~\re
 \caption{Cluster F Wave 2.5 8-arm verified receipts (\texttt{omni\_v3\_wave25\_infonce\_8gpu\_campaign/*/\{omni\_v3\_wave2\_report,vision\_ood\_gate,realworld\_demo\_card\}.json}). Every arm prevented projector collapse ($\text{Final }\Delta \ge 0.011$); gated \texttt{w25\_lora\_r64\_ince1200\_hi256} achieved $+10.70$\,pp mean OOD lift across 5/5 benchmarks with exact $0.000000$ text diff.}
 \label{tab:wave25_cluster_f}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrrrrrr@{}}
 \toprule
 \textbf{Wave 2.5 Arm} & \textbf{Text Diff} & \textbf{Final $\Delta$} & \textbf{R@5} & \textbf{Sanity $\Delta$} & \textbf{ChartQA $\Delta$} & \textbf{MMStar $\Delta$} & \textbf{MME $\Delta$} & \textbf{Mean OOD $\Delta$} \\
@@ -67,6 +70,7 @@ Applying the two-regime Backbone-Through Symmetric InfoNCE schedule (Section~\re
 \texttt{w25\_topk6\_ince800\_lwf} & $1.182824$ & $0.01229$ & $37.1\%$ & $-21.88$ & $-21.25$ & $+3.80$ & $+3.00$ & $-6.59$\,pp \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Wave 3 Commercial-Clean Pack and Decoupled \texttt{box\_lora} Readiness}
@@ -91,6 +95,7 @@ Executing the Wave~3 8-GPU campaign on Cluster~I (\texttt{63504556}, $8\times$ R
 \caption{Cluster I Wave~3 Stage-2 OOD summary (top 3 of 8 arms vs.\ Wave~2.5 champion) and Stage-3 decoupled \texttt{box\_lora} dual zero-drift receipts (\texttt{omni\_v3\_wave3\_8gpu\_campaign/}). Every arm verified exact $0.000000$ text diff; Stage-3 verified $0.000000$ drift on both text and VQA.}
 \label{tab:wave3_cluster_i}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrrrrr@{}}
 \toprule
 \textbf{Stage-2 Arm / Stage-3 Base} & \textbf{R@1 / R@5} & \textbf{MME} & \textbf{GQA} & \textbf{ChartQA} & \textbf{Mean OOD $\Delta$} & \textbf{S3 Box mIoU / PtAcc} & \textbf{Text / VQA Diff} \\
@@ -101,6 +106,7 @@ Executing the Wave~3 8-GPU campaign on Cluster~I (\texttt{63504556}, $8\times$ R
 \texttt{w3\_lora64\_t144\_i4000\_kl25} & $37.1 / 69.5$ & $49.5\%$ ($\mathbf{+7.0}$) & $\mathbf{56.8\%}$ ($+2.8$) & $25.2\%$ ($-23.2$) & $-0.74$\,pp & $0.2804$ / $42.5\%$ & $0.0$ / $0.0$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Cluster K Wave 3.5 (8-GPU): 72.7\% Real-World Demo and Two-Phase \texttt{box\_lora}}
@@ -115,6 +121,7 @@ Notably, \texttt{--reinit-box-head=True} wiped \texttt{omni\_v21}'s pretrained b
 \caption{Cluster~K Wave~3.5 (8-GPU) Stage-2 OOD/demo and Stage-3 two-phase \texttt{box\_lora} receipts ($0.0/0.0$ text/VQA drift).}
 \label{tab:wave35_cluster_k}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lccccccc}
 \toprule
 Arm & Demo Real / Blank & Mean OOD ($\Delta$) & MME ($\Delta$) & ChartQA-H ($\Delta$) & mIoU (P1 Peak) & Acc@50 / Pt & Absent FP \\
@@ -124,6 +131,7 @@ Arm & Demo Real / Blank & Mean OOD ($\Delta$) & MME ($\Delta$) & ChartQA-H ($\De
 \texttt{w35\_lora64\_t64\_i1400\_s1400\_nce35} & --- & --- & --- & --- & $0.4191$ ($0.4585$) & $47.50\% / 72.50\%$ & $\mathbf{3.33\%}$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Cluster N Wave 4 (8$\times$ RTX 5090): Real-Photo Grounding Transfer and Photographic Vision Lift}
@@ -138,6 +146,7 @@ Because all Wave~4 arms remained $0/8$ on hard OOD production thresholds, \textt
 \caption{Cluster~N Wave~4 real-photo RefCOCO+ grounding (\texttt{unseen\_real\_shard04\_200}, $20\%$ \texttt{shard\_00} only) vs.\ synthetic \texttt{SEALED150} ($0.0/0.0$ text/VQA drift).}
 \label{tab:wave4_cluster_n_box}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lccccccc}
 \toprule
 Arm & Real Acc@50 & Real mIoU & Real Pt Acc & Real Absent FP & Sealed Acc@50 & Sealed mIoU & Sealed Absent FP \\
@@ -148,6 +157,7 @@ Arm & Real Acc@50 & Real mIoU & Real Pt Acc & Real Absent FP & Sealed Acc@50 & S
 \texttt{cn\_box\_warm\_lr5e5\_s1800} & $16.67\%$ & $0.3189$ & $81.33\%$ & $16.00\%$ & $52.50\%$ & $0.4601$ & $3.33\%$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Dual-Domain Grounding Breakthrough: Mask-Adaptive 2D Peak Window (\texttt{51c1318})}
@@ -161,6 +171,7 @@ Across all three warm-started \texttt{shard\_00..03} ($16{,}000$ rows, \texttt{s
 \caption{Dual-domain \texttt{box\_lora} certification under Mask-Adaptive 2D FWHM decoding (\texttt{51c1318}) vs.\ fixed \texttt{MAX\_R=0.26} (\texttt{0.0/0.0} text/VQA drift).}
 \label{tab:adaptive_fwhm_51c1318}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lcccc}
 \toprule
 Candidate (\texttt{51c1318} unless noted) & \texttt{SEALED150} Acc@50 / Acc@75 & \texttt{SEALED150} mIoU / Pt / AFP & Blind \texttt{REAL200} Acc@50 / Acc@75 & Blind \texttt{REAL200} mIoU / Pt / AFP \\
@@ -171,6 +182,7 @@ Candidate (\texttt{51c1318} unless noted) & \texttt{SEALED150} Acc@50 / Acc@75 &
 \texttt{w35\_box\_warm} (\texttt{MAX\_R=0.26} inc.) & $55.00\% / 20.83\%$ & $0.5100 / 88.33\% / 6.67\%$ & $4.00\% / \text{---}$ & $0.1842 / 78.67\% / 10.00\%$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Live Rust HTTP Certification (\texttt{044bdd2} + \texttt{herb\_omni\_v3\_rc1})}
@@ -184,6 +196,7 @@ Simultaneously, text-only probes (\texttt{ex418} + \texttt{support\_choice}) ran
 \caption{Live Rust HTTP \texttt{/v1/systemone} (\texttt{044bdd2}) vs.\ Python (\texttt{51c1318}) parity on \texttt{herb\_omni\_v3\_rc1}.}
 \label{tab:rust_044bdd2_parity}
 \scriptsize
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{lccc}
 \toprule
 Suite & Live Rust \texttt{044bdd2} (\texttt{rc1}) & Python \texttt{51c1318} Ref & Verdict \\
@@ -195,4 +208,5 @@ Audio Sealed ($48$ probes) & $87.50\%$ real / $41.67\%$ silence ($+45.83$\,pp, $
 Blind \texttt{REAL200} Box ($200$) & $64.00\% / 28.67\%$ / $0.5484$ / $82.00\%$ / $10.00\%$ & $66.67\% / 30.00\%$ / $0.5582$ / $82.00\%$ / $10.00\%$ & PASS \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}

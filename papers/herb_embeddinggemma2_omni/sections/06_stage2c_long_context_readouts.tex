@@ -17,6 +17,7 @@ Comparing Factor~A across both frozen trunks (Table~\ref{tab:stage2c_readouts}) 
 \caption{Stage~\texttt{2.0c} Factor~A across \emph{both} frozen trunks (normal prompt format, $N=240$, \texttt{stage2\_c\_results.json}). CIs retain $0.30$\,pp overlap on \texttt{full\_unified\_32k} (scalar mix vs.\ global-only) and $5.56$\,pp overlap overall on \texttt{full\_unified} (query-conditioned vs.\ scalar mix).}
 \label{tab:stage2c_readouts}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
 \textbf{Frozen-Trunk Readout} & \textbf{Zero-Shot} & \textbf{Probe All [$95\%$ CI]} & \textbf{$2\text{K}$ ($1.87\text{K}$)} & \textbf{$8\text{K}$ ($7.65\text{K}$)} & \textbf{$16\text{K}$ ($15.32\text{K}$)} & \textbf{$32\text{K}$ ($30.70\text{K}$)} \\
@@ -37,6 +38,7 @@ Comparing Factor~A across both frozen trunks (Table~\ref{tab:stage2c_readouts}) 
 \bottomrule
 \multicolumn{7}{l}{\footnotesize $^\dagger$At $32\text{K}$ on \texttt{full\_unified}, \texttt{choice} reaches $95.0\%$ under \texttt{5\_query\_conditioned\_selection} vs.\ $45.0\%$ under \texttt{1\_all\_layer\_scalar\_mix}.}
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Factor B: Orthogonal Query-Sandwich Failure Across Both Trunks \& Runtime}
@@ -52,6 +54,7 @@ Because neither Phase~1 trunk saw query-sandwich training examples, frozen $5:1$
 \caption{Stage~\texttt{2.0c} Factor~B: paired normal vs.\ \texttt{[Q]+[state]+[Q]} sandwich probes across both frozen trunks ($N=240$, \texttt{stage2\_c\_results.json}).}
 \label{tab:stage2c_sandwich}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}llcccc@{}}
 \toprule
 \textbf{Trunk} & \textbf{Base Layer Readout} & \textbf{Normal [$95\%$ CI]} & \textbf{Sandwich [$95\%$ CI]} & \textbf{Overall $\Delta$} & \textbf{Per-Length $\Delta$ ($2\text{K} / 8\text{K} / 16\text{K} / 32\text{K}$)} \\
@@ -65,4 +68,5 @@ Because neither Phase~1 trunk saw query-sandwich training examples, frozen $5:1$
 \texttt{full\_unified} & \texttt{final\_layer\_only} & $54.17\%$ [$47.9, 60.4$] & $47.08\%$ [$40.9, 53.4$] & \textbf{$-7.09$\,pp} & $-23.33 / +6.67 / -13.34 / +1.67$\,pp \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}

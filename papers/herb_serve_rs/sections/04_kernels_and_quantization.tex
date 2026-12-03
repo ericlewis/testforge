@@ -19,6 +19,7 @@ We evaluated a broad set of systems micro-optimizations against our GPU-bound pr
 \small
 \caption{External Rust systems review Keep vs.\ Skip verdict (\texttt{83f5ec7}).}
 \label{tab:rust-review}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lp{0.58\columnwidth}@{}}
 \toprule
 Decision & Item \& Empirical Rationale \\
@@ -27,6 +28,7 @@ Decision & Item \& Empirical Rationale \\
 \textbf{SKIP} & \texttt{panic="abort"} (risks whole-server crash on worker panic), \texttt{lto="fat"} (high CI cost, zero GPU gain), \texttt{mimalloc} (new dep, GPU-bound), blind \texttt{MAX\_BATCH\_TOKENS>32768} (T4 OOM risk), text/media worker split (single CUDA stream/thread; \texttt{MediaContextCache} already cuts hit \texttt{media\_enc} to $0.00\text{ms}$). \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \subsection{Universal Lazy \texttt{SimpleBackend} FP8/INT8 (\texttt{model/quant.rs})}
@@ -37,6 +39,7 @@ Decision & Item \& Empirical Rationale \\
 \small
 \caption{Native FP8/INT8 quantization vs.\ BF16 on GB10 (\texttt{quant\_and\_cache\_receipt.json}, \texttt{wave2\_omni\_and\_o2\_receipt.json}).}
 \label{tab:quant}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}llrrrr@{}}
 \toprule
 Model & Dtype & Size (MB) & Ready (ms) & \texttt{infer} (ms) & $|\Delta|$ vs.\ BF16 \\
@@ -49,6 +52,7 @@ Model & Dtype & Size (MB) & Ready (ms) & \texttt{infer} (ms) & $|\Delta|$ vs.\ B
 \texttt{herb-omni} & FP8  & \textbf{556.8} (-19.0\%) & \textbf{2,530.3} (\textbf{3.6$\times$}) & 12.55 & $\le 0.0036$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 As Table~\ref{tab:quant} shows, \texttt{herb-150m} FP8 shrinks by $-37.3\%$ with $5.08\text{ms}$ \texttt{infer} (vs.\ $5.11\text{ms}$ BF16) and $|\Delta|\le 0.0014$ (\texttt{method=ach} $0.9894$ vs.\ $0.9880$). On \texttt{herb-omni}, FP8 shrinks weights from $687.3\text{ MB}$ to $556.8\text{ MB}$ and accelerates cold \texttt{/health} readiness by \textbf{$3.6\times$} ($9.23\text{s} \to 2.53\text{s}$ on NFS) with $|\Delta|\le 0.0036$.

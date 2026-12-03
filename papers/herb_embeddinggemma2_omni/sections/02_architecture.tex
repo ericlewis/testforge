@@ -13,6 +13,7 @@ Crucially, native \texttt{EmbeddingGemma2Model} terminates in an asymmetric $512
 
 \begin{figure}[t]
 \centering
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}[
   node distance=0.42cm and 0.55cm,
   box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, inner sep=4pt, minimum height=0.72cm},
@@ -45,6 +46,7 @@ Crucially, native \texttt{EmbeddingGemma2Model} terminates in an asymmetric $512
   \draw[arr] (vctx) -- (boxh);
   \draw[arr, dashed] (vis.south east) .. controls +(0.2,-1.3) and +(-1.8,0.8) .. (vctx.north west);
 \end{tikzpicture}
+\end{adjustbox}
 \caption{Herb-EmbeddingGemma2 native bridge-free architecture (\texttt{herb\_embeddinggemma2.py}, \texttt{0634155}). Typed decisions hook stride-2 uniform $512$-d pre-projection text layers into \texttt{HybridSetAttentionHead}, contrastive losses supervise the post-projection $768$-d embedding head, and \texttt{SpatialBoxHeadV3} reads layer-$23$ inline image tokens alongside pre-pool \texttt{vision\_tower.encoder} patches.}
 \label{fig:eg2_arch}
 \end{figure}

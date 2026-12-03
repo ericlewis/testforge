@@ -11,6 +11,7 @@ Herb-Omni v3 removes \texttt{VisionCrossAttnBridge} and \texttt{AudioCrossAttnBr
 
 \begin{figure}[t]
 \centering
+\begin{adjustbox}{max width=\linewidth}
 \begin{tikzpicture}[
   node distance=0.45cm and 0.6cm,
   box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, inner sep=4pt, minimum height=0.75cm},
@@ -42,6 +43,7 @@ Herb-Omni v3 removes \texttt{VisionCrossAttnBridge} and \texttt{AudioCrossAttnBr
   \draw[arr] (ub.south) -- ++(0,-0.22) -| (dhead.north);
   \draw[arr] (ub.south) -- ++(0,-0.22) -| (bhead.north);
 \end{tikzpicture}
+\end{adjustbox}
 \caption{Herb-Omni v3 inline no-bridge architecture (\texttt{herb\_omni\_v3.py}). Visual and audio spans are projected, boundary-wrapped, and spliced directly into \texttt{UltraBERT-150M}. Text-only requests bypass \texttt{ModalityLoRALinear} deltas via \texttt{modality\_lora\_context(active=False)}.}
 \label{fig:arch}
 \end{figure}
@@ -57,6 +59,7 @@ For multi-question \texttt{noul}/\texttt{choice}/\texttt{score} payloads sharing
 \caption{Live NVIDIA L4 context scaling (\texttt{Server-Timing: infer}, receipt \texttt{omni\_v3\_l4\_token\_budget\_20261201.json}).}
 \label{tab:l4_latency}
 \small
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrrr@{}}
 \toprule
 \textbf{Context Budget} & \textbf{$1q$ Tokens} & \textbf{$1q$ p50 (ms)} & \textbf{$6q$ Naive p50 (ms)} & \textbf{$6q$ Packed p50 (ms)} & \textbf{Speedup} \\
@@ -67,6 +70,7 @@ $T \approx 768$ & $956$ & $8.36$ & $43.23$ ($5{,}766$ tok) & $10.34$ ($1{,}181$ 
 $T \approx 1024$ & $1{,}271$ & $11.64$ & $59.42$ ($7{,}656$ tok) & $13.04$ ($1{,}496$ tok) & $4.6\times$ \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 Crucially, because \texttt{SpatialBoxHeadV3} reads contextualized target-scene visual tokens from the prefix, \texttt{select\_serving\_attention\_path} enforces the \texttt{\#175} invariant: every \texttt{type: "box"} query MUST dispatch on \texttt{full\_bidirectional\_box} (never inside a prefix-isolated mask, which would blind visual patches to the box prompt).

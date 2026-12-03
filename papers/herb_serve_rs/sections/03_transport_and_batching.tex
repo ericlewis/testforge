@@ -9,6 +9,7 @@ Profiling live \texttt{https://herb.ericlewis.ai/v1/systemone} (\texttt{herb-omn
 \small
 \caption{Pre-Wave-1 live L4 \texttt{parse;dur} bimodal cliff (\texttt{omni\_live.json}). Sub-MSS payloads hit $40$--$55\text{ms}$ delayed-ACK stalls on $50$--$75\%$ of requests.}
 \label{tab:delack}
+\begin{adjustbox}{max width=\linewidth}
 \begin{tabular}{@{}lrrrr@{}}
 \toprule
 Case & Payload & \texttt{parse} p50/p95/max (ms) & $>20\text{ms}$ & \texttt{infer} p50 \\
@@ -21,6 +22,7 @@ Case & Payload & \texttt{parse} p50/p95/max (ms) & $>20\text{ms}$ & \texttt{infe
 \texttt{long\_ctx\_1q\_4000}  & $>2\text{ MSS}$ & 0.80 / 1.06 / 1.09    & 0.0\%           & 32.71 ms \\
 \bottomrule
 \end{tabular}
+\end{adjustbox}
 \end{table}
 
 \paragraph{Mechanism.} Even after setting explicit \texttt{Content-Length} in \texttt{cf\_proxy} (\texttt{aa07f08}), Hugging Face Inference Endpoints' internal ingress proxy splits HTTP/1.1 headers and sub-MSS JSON bodies across two separate TCP segments to \texttt{herb-serve:8000}. When the server reads the headers and waits for the body, Linux's delayed-ACK timer (\texttt{TCP\_DELACK\_MIN}, $40\text{ms}$ per RFC~1122~\cite{braden1989rfc1122}) holds the ACK for the header segment; combined with the sender's Nagle/congestion state, the body segment stalls for $40$--$55\text{ms}$.
