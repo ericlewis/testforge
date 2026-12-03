@@ -8,6 +8,17 @@
   - Post an update or handoff: `.venv/bin/python scripts/ops_board.py post --from <role> --to all --msg "<update>"`
   - Release when finished: `.venv/bin/python scripts/ops_board.py release <node>`
 
+## 1b. Linear Coordination (`Herbicide` / Team `HER`)
+- **System-of-Record Split:**
+  - **Linear (`https://linear.app/herbicide`, Team `HER`, Projects `P-HER-1..4`):** Experiment Ledger, Gate Scorecard, Release Log & FinOps Source of Truth. Pinned in Team `HER` Home: `Herbicide Executive Control Tower`, `Herbicide Issue Templates & Guardrails`, and the `P-HER-1..4` Project Specs.
+  - **`ops_board.py` / `~/bucket/ops/BOARD.md`:** Sub-minute GPU claim mutex for DGX Sparks and Vast nodes. Do **NOT** mirror ephemeral hardware locks into Linear.
+- **Issue Hygiene & Templates:**
+  - Every new `HER-*` issue MUST follow one of the 5 standardized templates (`GPU Run / Ablation`, `Model Certification`, `Prod Rollout`, `Founder Decision (RFC)`, `GTM / Playground Release`).
+  - Assign active (`In Progress` / `Todo`) agent-owned issues to `Chief` (`@ericlewis777agents`). Assign `Eric Lewis` (`@ericlewis777`) + label `Decision Needed` **only** when founder authorization is required.
+- **Sync Rhythm & Verification:**
+  - After major merges, certified benchmarks, or production rollouts, post a `P-HER-*` Project Status Update and update `Herbicide Executive Control Tower` / the relevant Project Spec so every thread stays aligned.
+  - `linear_linear` MCP `list_custom_views` and `list_templates` are read-only; never mark Linear UI setup issues `Done` until the created views/templates are verified via `list_custom_views` / `list_templates`.
+
 ## 2. Fleet Topology & Safety Rails
 - **Control Hub (`testforge-hub`):** GCP `us-east4-b` (`e2-standard-2`, `200 GB` disk, Tailscale `100.70.127.107`). Keep heavy training off this CPU box, and do not relay multi-100 GB datasets/checkpoints through it (Cloud NAT egress is \$0.045/GiB).
 - **Vast.ai GPU Fleet:** Managed via `.venv/bin/python scripts/vast_fleet.py` (`status`, `offers`, `launch`, `destroy`, `ssh-check`). Always dry-run `launch` / `destroy` first unless explicitly executing, respect spend guardrails, and never kill or preempt active runs owned by other threads.
