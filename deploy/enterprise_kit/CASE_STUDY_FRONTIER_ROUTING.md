@@ -13,7 +13,7 @@ Most enterprise LLM pipelines route 100% of classification, policy enforcement, 
 
 - **70.8%–72.7% Frontier Call Avoidance Without Accuracy Loss:** In controlled equal-access agent routing and unseen-schema evaluations, `herb-380m` eliminates **`72.7%`** of LLM calls on core routing/guardrail workloads (`83.3%` vs. `79.2%` baseline success) and **`70.8%`** of LLM calls across novel unseen approval schemas (`95.8%` task success, `$0.00114` vs. `$0.00373` cost per correct task).
 - **Sub-6 ms Production Tail Latency:** Always-on NVIDIA L4 endpoints (`$0.80/hr` per GPU, `$576/mo` per active endpoint, `$1,728/mo` full 3-endpoint fleet) resolve hot-path decisions at **`3.75 ms`** (`herb-150m-rs`), **`5.54 ms`** (`herb-380m-rs`), and **`4.30 ms`** (`herb-omni-v3-rs`) with **zero generated tokens**.
-- **`$57.3K–$78.7K/mo` Net TCO Savings at 1M Requests/Day:** A hybrid deployment breaks even at just **`7,163 req/day`** (`claude-sonnet-4`, single endpoint) or **`9,755 req/day`** (`gpt-4o`, single endpoint)—delivering **`68.7%–69.3%` net monthly savings** across a full 3-endpoint production fleet (`$687.8K–$944.2K/yr`).
+- **Illustrative Scenario (not measured savings): `$57.3K–$78.7K/mo` Modeled Net GPU-Only TCO Delta (`1M req/day`, `512` in / `150` out, `70.8%` assumed avoidance):** Assuming GPU compute only (`$0.80/hr` L4; excluding matched correctness / wrong-action cost and non-GPU ops overhead), a hybrid deployment breaks even in compute-only modeling at **`7,163 req/day`** (`claude-sonnet-4`, `1` endpoint) or **`9,755 req/day`** (`gpt-4o`, `1` endpoint)—modeling **`68.7%–69.3%`** (`$687.8K–$944.2K/yr`) vs. a **Zero-Savings / Negative-Savings Case (`0%` avoidance = `-$576/mo` to `-$1,728/mo` net GPU spend)**. An illustrative scenario links to a pilot receipt **only once wrong actions and cost per correctly completed workflow are measured at comparable error/coverage**.
 
 ---
 
@@ -60,18 +60,21 @@ Enterprise deployments run cleanly either inside private VPC Docker Compose (`de
 
 ---
 
-## 5. Production TCO & Break-Even Economics (`1M req/day`, `512` In / `150` Out, `70.8%` Avoidance)
+## 5. Illustrative TCO & Break-Even Scenario (Not Measured Savings: `1M req/day`, `512` In / `150` Out, `70.8%` Assumed Avoidance)
 
-Modeled with `deploy/enterprise_kit/roi_calculator.py` using NVIDIA L4 GPU rent (`$0.80/hr` = `$576/mo` per replica, `$1,728/mo` full 3-endpoint fleet, `720 hr/mo`):
+> **Illustrative Scenario (not measured savings):** Modeled with `deploy/enterprise_kit/roi_calculator.py` assuming `1M req/day`, `512` input / `150` output tokens, `70.8%` assumed avoidance, and NVIDIA L4 GPU compute only (`$0.80/hr` = `$576/mo` per replica, `$1,728/mo` full 3-endpoint fleet, `720 hr/mo`) plus remaining API tokens — excluding matched correctness / wrong-action cost and non-GPU ops overhead.  
+> **Pilot Qualification Caveat:** An illustrative scenario links to a pilot receipt **only once wrong actions and cost per correctly completed workflow are measured at comparable error/coverage**.
 
-| Frontier Baseline (`$/1M` In / Out) | Frontier-Only Monthly TCO | 3-Endpoint Herb Hybrid TCO | Net Monthly Savings (`%`) | Net Annual Savings (`12×`) | Break-Even (`1` / `3` L4s) |
+| Frontier Baseline (`$/1M` In / Out) | Frontier-Only Monthly TCO | 3-Endpoint Herb Hybrid TCO | Illustrative Net Monthly Savings (not measured) (`%`) | Illustrative Net Annual Savings (`12×`) | Illustrative Break-Even (`1` / `3` L4s) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **`claude-sonnet-4`** (`$3.00 / $15.00`) | `$113,580.00` | `$34,893.36` | **`$78,686.64`** (`69.3%`) | **`$944,239.68`** | **`7,163`** / **`21,489`** req/day |
 | **`gpt-4o`** (`$2.50 / $10.00`) | `$83,400.00` | `$26,080.80` | **`$57,319.20`** (`68.7%`) | **`$687,830.40`** | **`9,755`** / **`29,265`** req/day |
 | **`gpt-5`** (`$1.25 / $10.00`) | `$64,200.00` | `$20,474.40` | **`$43,725.60`** (`68.1%`) | **`$524,707.20`** | **`12,673`** / **`38,017`** req/day |
 | **`gpt-4o-mini`** (`$0.15 / $0.60`) | `$5,004.00` | `$3,189.17` | **`$1,814.83`** (`36.3%`) | **`$21,777.98`** | **`162,582`** / **`487,746`** req/day |
 
-- **Avoidance Sensitivity Band (`60%–73%`):** On `claude-sonnet-4` at `1M req/day`, net monthly savings span **`$66,420.00/mo` (`58.5%`)** at `60%` avoidance to **`$81,185.40/mo` (`71.5%`)** at `73%` avoidance, while cutting resolved hot-path p95 latency from `1,400 ms` to **`<= 5.54 ms`** (`-99.60%`).
+- **Zero-Savings / Negative-Savings Case (`0%` Avoidance):** If zero frontier calls are avoided, hybrid GPU compute only adds fixed capacity with **`-$576/mo`** (`1`-endpoint) to **`-$1,728/mo`** (`3`-endpoint) net GPU spend (`N/A` break-even), before accounting for wrong-action or non-GPU ops cost.
+- **Avoidance Sensitivity Band (`60%–73%`, Illustrative Scenario):** On `claude-sonnet-4` at `1M req/day` (`512` in / `150` out, GPU compute only), modeled net monthly savings span **`$66,420.00/mo` (`58.5%`)** at `60%` avoidance to **`$81,185.40/mo` (`71.5%`)** at `73%` avoidance (vs. **`-$576/mo`** to **`-$1,728/mo`** at `0%` avoidance), while cutting resolved hot-path p95 latency from `1,400 ms` to **`<= 5.54 ms`** (`-99.60%`).
+- **Measured Receipts vs. Modeled Economics:** An illustrative scenario links to a pilot receipt **only once wrong actions and cost per correctly completed workflow are measured at comparable error/coverage** during the design partner's zero-retention shadow pilot.
 
 ---
 

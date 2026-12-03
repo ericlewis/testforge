@@ -127,6 +127,21 @@ class EnterpriseCaseStudyTests(unittest.TestCase):
         self.assertIn(f"${net_60:,.2f}/mo", self.text)
         self.assertIn(f"${net_73:,.2f}/mo", self.text)
 
+    def test_illustrative_scenario_caveats_and_zero_savings_downside(self) -> None:
+        lower = self.text.lower()
+        for expected in (
+            "illustrative scenario (not measured savings)",
+            "1m req/day",
+            "gpu compute only",
+            "wrong-action cost",
+            "non-gpu ops overhead",
+            "zero-savings / negative-savings case",
+            "-$576/mo",
+            "-$1,728/mo",
+            "only once wrong actions and cost per correctly completed workflow are measured at comparable error/coverage",
+        ):
+            self.assertIn(expected, lower)
+
 
 if __name__ == "__main__":
     unittest.main()
