@@ -55,6 +55,7 @@
 | [ROUTER_SIGNAL_SUITE_AUDIT.md](ROUTER_SIGNAL_SUITE_AUDIT.md) | `@vp-data`, `@vp-evals` | **Complete** | Per-source license audit, schema analysis, and zero-leakage eval blueprint for `router-signal-suite`. |
 | [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md) | `@vp-evals`, `@vp-bench` | **Auto-Rendered** | Auto-rendered benchmark scorecard from `~/bucket/` JSON receipts (`scripts/render_benchmark_scorecard.py`). |
 | [VERIFIED_DECISION_RELIABILITY_REPORT.md](VERIFIED_DECISION_RELIABILITY_REPORT.md) | `@vp-product`, `@vp-docs`, `@svp-devex` | **Active** | Verified reliability receipts (`0/1,500` live repeatability, Workflow Replay v1, `0.000017` cross-Q isolation, `32K` fix, sealed Diag 1 baseline & Track 1A Brier/invariance ladder). |
+| [EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md) | `@vp-product` | **Prep Ready (`HER-32`)** | Pre-registered External Workflow Pilot protocol, deterministic code baseline, scoped `149`-family Use denominator rules, and isolated shadow prep receipts (founder-gated). |
 | [DECISION_INDEX_SUBMISSION_PACKET.md](DECISION_INDEX_SUBMISSION_PACKET.md) | `@vp-bench`, `@vp-evals` | **Turnkey / Gated** | Turnkey Decision Index 0.3 / 0.4 leaderboard submission packet for `ericlewis/herb-150m`. |
 
 ---
@@ -82,7 +83,7 @@
 | `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
 | `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
 | `docs/model_cards/PUBLISH_CHECKLIST.md` | `@vp-devrel` | **Staged (Gated)** | Founder HF Hub release packet with SHA-256 inventory, receipts, and dry-run `hf upload` commands. |
-| `examples/` (`clients/`, `middleware/`, `benchmark_systemone_latency.py`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel`, `@eng-devrel` | **Active** | Zero-dependency Python/TS clients, drop-in LangGraph / Python ASGI / TS Edge / Cloudflare AI Gateway middleware, live latency vs. 9B foil benchmark script, and runnable cookbooks. |
+| `examples/` (`clients/`, `middleware/`, `benchmark_systemone_latency.py`, `pilot_shadow_prep.py`, `efficiency_frontier_harness.py`, `agent_call_reduction_eval.py`, `router_10_signal/`, `span_pii_hallucination_guard/`, `multimodal_image_qa_box/`) | `@vp-devrel`, `@eng-devrel`, `@vp-product` | **Active** | Zero-dependency Python/TS clients, drop-in LangGraph / Python ASGI / TS Edge / Cloudflare AI Gateway middleware, live latency & `o1` efficiency frontier harnesses, isolated shadow pilot prep, agent call-reduction eval, and runnable cookbooks. |
 | `docs/CLAIRIC_TEACHER_RESEARCH_PLAN.md` | `@vp-research` | **Active** | Apache-2.0 `Cloudflare/clairic` teacher distillation plan for verbatim span & contrastive vision pairs. |
 
 ---

@@ -121,6 +121,42 @@ All Track 1A arms train exclusively on the independently certified, firewall-cle
 
 ---
 
+## 7.5 One-Pass (`o1`) Efficiency Frontier, Client E2E Overhead & Agent Call-Reduction Proof (`HER-32` / `HER-33`)
+
+> **Claim Boundary:** Production enterprise efficiency is standardized on **one-pass (`o1`)** inference (`HERB_DEFAULT_ORDERS=1`, ignoring client `orders` overrides on strict `/v1/systemone`). Neither the isolated shadow workflow prep ([EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md)) nor the reproducible agent stub below substitutes for a founder-approved external customer pilot.
+
+### 7.5.1 Sealed Workflow Replay Cost-per-Correct-Accepted Frontier (`o1` vs. `o4`)
+
+Computed from `~/bucket/eval_harness/workflow_replay_v1/` (`n=128` scenarios / `384` decisions) via [`examples/efficiency_frontier_harness.py`](../examples/efficiency_frontier_harness.py) reporting **coverage**, **cost per accepted decision**, and **cost per correct accepted decision** together so excess abstention cannot game the frontier:
+
+| Run | Action Acc | `AURC` | `p50/p95` Episode | Esc Slice | Coverage | Accepted Acc | `$/1M` Accepted | `$/1M` Correct Accepted |
+| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
+| **`herb-150m` (`v1.1.4 o1`)** | `49.22%` | `0.2755` | `34.8 / 35.3 ms` | `cov_100pct` / `esc_20pct` | `100.0%` / `79.7%` | `49.2%` / `50.0%` | `$2.19` / `$2.75` | **`$4.45` / `$5.49`** |
+| **`herb-380m` (`v3 o1`, Canonical)** | **`81.25%`** | `0.1036` | **`28.2 / 31.1 ms`** | `cov_100pct` / `esc_20pct` | `100.0%` / `79.7%` | `81.2%` / `79.4%` | **`$1.78` / `$2.24`** | **`$2.19` / `$2.82`** |
+| `herb-380m` (`v3 o4`, Server Multi-Order) | `72.66%` | `0.0989` | `60.8 / 67.3 ms` (`2.16×`) | `cov_100pct` / `esc_20pct` | `100.0%` / `79.7%` | `72.7%` / `75.5%` | `$3.83` / `$4.81` | `$5.27` / `$6.37` |
+
+### 7.5.2 Client E2E Wall-Time vs. Server `infer` & Host/Transport Overhead (`2026-12-02`, Live AWS L4)
+
+Measured from `testforge-hub` to `https://herb.ericlewis.ai/v1/systemone` (`Cache-Control: no-store`, `3Q` typed repair workflow payload, `o1` single pass vs. `o4` client-averaged `4` option permutations):
+
+| Model & Mode | Cold First E2E | Warm Keep-Alive E2E `p50/p95` | Fresh-TCP E2E `p50` | Server `total` `p50` | GPU `infer` `p50/p95` | Transport Overhead `p50` | Server `dec/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`herb-150m` (`o1`, `3Q`)** | `85.2 ms` | `63.04 / 95.72 ms` | `92.7 ms` | `5.43 ms` | **`4.95 / 5.04 ms`** | `57.57 ms` | **`606.1`** |
+| `herb-150m` (`o4` client `4×`, `3Q`) | `462.7 ms` | `299.20 / 333.78 ms` (`4.75×`) | `428.3 ms` | `22.50 ms` | `19.94 / 20.29 ms` | `276.53 ms` | `150.4` |
+| **`herb-380m` (`o1`, `3Q`)** | `102.8 ms` | `41.10 / 139.66 ms` | `99.0 ms` | `10.39 ms` | **`9.44 / 9.48 ms`** | `30.36 ms` | **`317.8`** |
+| `herb-380m` (`o4` client `4×`, `3Q`) | `453.4 ms` | `159.66 / 187.13 ms` (`3.88×`) | `435.6 ms` | `42.04 ms` | `37.72 / 37.79 ms` | `117.91 ms` | `79.5` |
+
+### 7.5.3 Supplemental Agent Call-Reduction Eval (`examples/agent_call_reduction_eval.py`)
+
+Evaluated `no_herb` vs. `herb_assisted` (`router` + `span` via [`langgraph_herb_nodes.py`](../examples/middleware/langgraph_router_guard/langgraph_herb_nodes.py)) on `n=24` balanced paired tasks under an identical deterministic reasoning LLM stub (`$0.00` API spend, `$0.00373` / `1,200 ms` reference call parameters, live `https://herb.ericlewis.ai` `herb-150m` calls):
+
+- **`no_herb` baseline:** `54.2%` task success (`13/24`), `23` reasoning calls (`0.96/task`), `1200.0 ms` p50, `$0.08579` total (`$0.00660 / correct task`).
+- **`herb_assisted` (`router` + `span`):** **`87.5%`** task success (`21/24` with strict over-escalation penalty), **`9`** reasoning calls (`0.38/task`, **`60.9%` calls avoided**, 95% paired bootstrap CI `[-0.792, -0.375]`), `8.3%` escalation, **`164.4 / 1418.1 ms`** E2E p50/p95, **`$0.03361`** total (`60.8%` cost saved, `$0.00160 / correct task`; paired task-success delta `+0.333`, 95% CI `[+0.124, +0.542]`).
+
+For the no-cost pilot baseline & scoped `149`-family denominator rules (`repair_triage` + `invoice_matching`), see [EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md) and [`examples/pilot_shadow_prep.py`](../examples/pilot_shadow_prep.py).
+
+---
+
 ## 8. Live Verification `curl` & Reproducibility Commands
 
 ### 8.1 Live `herb-380m` Determinism Smoke (`https://herb.ericlewis.ai/v1/systemone`)
