@@ -254,62 +254,91 @@ class HerbEG2Engine(_BaseEngine):
             "spark_triton_guard": self.spark_triton_guard,
         }
 
-    def _run_items(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, float]]:
-        if not items:
-            return []
+    def _run_chunk(self, chunk: Sequence[Mapping[str, Any]], *, allow_split_on_oom: bool = True) -> list[dict[str, float]]:
         dev = torch.device(self.device)
         use_bf16_amp = dev.type == "cuda" and self.dtype in ("bfloat16", "bf16")
         cfg = getattr(self.model, "config", None)
         cal_a = getattr(cfg, "cal_a", (0.0, 0.0, 0.0)) if cfg is not None else (0.0, 0.0, 0.0)
         cal_b = getattr(cfg, "cal_b", (0.0, 0.0, 0.0)) if cfg is not None else (0.0, 0.0, 0.0)
 
+        try:
+            # Strictly pass max_seq_len=None & max_state_chars=0 so state is NEVER truncated.
+            batch = prepare_eg2_decision_batch(
+                self.processor,
+                chunk,
+                max_state_chars=0,
+                max_seq_len=None,
+            )
+        except ValueError as exc:
+            if _is_capacity_overflow(exc):
+                raise Unsupported(str(exc)) from exc
+            raise
+
+        seq_len = int(batch["model_inputs"]["input_ids"].shape[1])
+        if seq_len > self.max_seq_len:
+            raise Unsupported(
+                f"Input ({seq_len} tokens) exceeds max_seq_len={self.max_seq_len} (on_overflow='error')."
+            )
+
+        # Prevent massive OOMs on multi-question long-context rows (e.g., 31 ToolRet questions * ~10k tokens).
+        token_budget = 24576 if dev.type == "cuda" else 65536
+        if len(chunk) > 1 and (len(chunk) * seq_len) > token_budget:
+            del batch
+            sub_bs = max(1, min(len(chunk) // 2, token_budget // max(seq_len, 1)))
+            out_probs: list[dict[str, float]] = []
+            for s in range(0, len(chunk), sub_bs):
+                out_probs.extend(self._run_chunk(chunk[s : s + sub_bs], allow_split_on_oom=allow_split_on_oom))
+            return out_probs
+
+        dev_in = None
+        try:
+            dev_in = move_model_inputs(batch["model_inputs"], dev)
+            amp_ctx = (
+                torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
+                if use_bf16_amp
+                else nullcontext()
+            )
+            with amp_ctx:
+                out = self.model(
+                    mode="decisions",
+                    model_inputs=dev_in,
+                    question_spans=batch["question_spans"],
+                    option_spans=batch["option_spans"],
+                    q_types=batch["q_types"].to(device=dev),
+                )
+            logits = out["logits"].detach().float().cpu()
+            opt_mask = out["opt_mask"].detach().cpu()
+            del out, dev_in
+        except torch.OutOfMemoryError:
+            del batch, dev_in
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
+            if allow_split_on_oom and len(chunk) > 1:
+                mid = max(1, len(chunk) // 2)
+                return self._run_chunk(chunk[:mid], allow_split_on_oom=True) + self._run_chunk(
+                    chunk[mid:], allow_split_on_oom=True
+                )
+            raise
+
+        if self.calibrate:
+            logits = apply_eg2_type_calibrator(logits, batch["q_types"], opt_mask, cal_a, cal_b)
+        chunk_probs: list[dict[str, float]] = []
+        for bi, keys in enumerate(batch["opt_keys"]):
+            k = len(keys)
+            valid_logits = logits[bi, :k].masked_fill(~opt_mask[bi, :k], -1e4)
+            probs = torch.softmax(valid_logits, dim=-1).tolist()
+            chunk_probs.append({str(key): float(p) for key, p in zip(keys, probs)})
+        return chunk_probs
+
+    def _run_items(self, items: Sequence[Mapping[str, Any]]) -> list[dict[str, float]]:
+        if not items:
+            return []
         self.model.eval()
         all_probs: list[dict[str, float]] = []
         with torch.inference_mode():
             for start in range(0, len(items), self.batch_size):
                 chunk = items[start : start + self.batch_size]
-                try:
-                    # Strictly pass max_seq_len=None & max_state_chars=0 so state is NEVER truncated.
-                    batch = prepare_eg2_decision_batch(
-                        self.processor,
-                        chunk,
-                        max_state_chars=0,
-                        max_seq_len=None,
-                    )
-                except ValueError as exc:
-                    if _is_capacity_overflow(exc):
-                        raise Unsupported(str(exc)) from exc
-                    raise
-
-                seq_len = int(batch["model_inputs"]["input_ids"].shape[1])
-                if seq_len > self.max_seq_len:
-                    raise Unsupported(
-                        f"Input ({seq_len} tokens) exceeds max_seq_len={self.max_seq_len} (on_overflow='error')."
-                    )
-
-                dev_in = move_model_inputs(batch["model_inputs"], dev)
-                amp_ctx = (
-                    torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
-                    if use_bf16_amp
-                    else nullcontext()
-                )
-                with amp_ctx:
-                    out = self.model(
-                        mode="decisions",
-                        model_inputs=dev_in,
-                        question_spans=batch["question_spans"],
-                        option_spans=batch["option_spans"],
-                        q_types=batch["q_types"].to(device=dev),
-                    )
-                logits = out["logits"].detach().float().cpu()
-                opt_mask = out["opt_mask"].detach().cpu()
-                if self.calibrate:
-                    logits = apply_eg2_type_calibrator(logits, batch["q_types"], opt_mask, cal_a, cal_b)
-                for bi, keys in enumerate(batch["opt_keys"]):
-                    k = len(keys)
-                    valid_logits = logits[bi, :k].masked_fill(~opt_mask[bi, :k], -1e4)
-                    probs = torch.softmax(valid_logits, dim=-1).tolist()
-                    all_probs.append({str(key): float(p) for key, p in zip(keys, probs)})
+                all_probs.extend(self._run_chunk(chunk, allow_split_on_oom=True))
         return all_probs
 
     def __call__(self, state: Any, questions: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, Any], None]:
