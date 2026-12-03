@@ -496,6 +496,7 @@ def compute_text_kd_step_loss(
     rps_weight: float = 0.25,
     js_weight: float = 0.35,
     js_pairs: int = 4,
+    backward_scale: float | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute Track 1A proper scoring + Born-Again KL + optional permutation JS consistency."""
     prepped_items = [_maybe_permute_choice_item(it, rng) for it in chunk]
@@ -542,9 +543,15 @@ def compute_text_kd_step_loss(
 
     kd_frac = float(has_teacher.float().mean().item())
     eff_beta = float(beta_kd) * kd_frac
-    total = (1.0 - eff_beta) * psr + eff_beta * kd
+    main_loss = (1.0 - eff_beta) * psr + eff_beta * kd
+    stats = {"psr": float(psr.item()), "kd": float(kd.item()), "js": 0.0, "kd_frac": kd_frac}
 
-    js_val = 0.0
+    if backward_scale is not None:
+        (main_loss * float(backward_scale)).backward()
+        total = main_loss.detach()
+    else:
+        total = main_loss
+
     if float(js_weight) > 0.0 and int(js_pairs) > 0:
         cands_choice = [it for it in chunk if it["kind"] == "choice" and len(it["options"]) >= 2][: int(js_pairs)]
         cands_state = [
@@ -562,10 +569,15 @@ def compute_text_kd_step_loss(
                 rng=rng,
                 max_seq_len=max_seq_len,
             )
-            total = total + float(js_weight) * l_js
-            js_val = float(l_js.item())
+            stats["js"] = float(l_js.item())
+            scaled_js = float(js_weight) * l_js
+            if backward_scale is not None:
+                (scaled_js * float(backward_scale)).backward()
+                total = total + scaled_js.detach()
+            else:
+                total = total + scaled_js
 
-    return total, {"psr": float(psr.item()), "kd": float(kd.item()), "js": js_val, "kd_frac": kd_frac}
+    return total, stats
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -708,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             chunk = batches[b_idx]
             b_idx += 1
 
-            loss, st = compute_text_kd_step_loss(
+            _loss, st = compute_text_kd_step_loss(
                 model,
                 processor,
                 chunk,
@@ -721,8 +733,8 @@ def main(argv: list[str] | None = None) -> int:
                 rps_weight=float(args.rps_weight),
                 js_weight=float(args.js_weight),
                 js_pairs=int(args.js_pairs),
+                backward_scale=1.0 / float(accum),
             )
-            (loss / float(accum)).backward()
             for k in agg_stats:
                 agg_stats[k] += st[k] / float(accum)
 
