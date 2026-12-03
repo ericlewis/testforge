@@ -211,12 +211,16 @@ def extract_suffix_layer_cache(
     *,
     device: torch.device,
     sandwich: bool = False,
+    extract_dtype: torch.dtype | None = None,
+    storage_dtype: torch.dtype = torch.bfloat16,
 ) -> list[dict[str, Any]]:
     """Run frozen backbone ONCE per item and slice all hooked layers over Question+Options suffix."""
     model.eval()
     layers = model.backbone.language_model.layers
     n_layers = len(layers)
     cache: list[dict[str, Any]] = []
+    ac_dtype = extract_dtype if extract_dtype is not None else (torch.bfloat16 if device.type == "cuda" else torch.float32)
+    use_autocast = device.type == "cuda" and ac_dtype in (torch.bfloat16, torch.float16)
 
     t_ext = time.time()
     for idx_it, it in enumerate(items, start=1):
@@ -240,14 +244,14 @@ def extract_suffix_layer_cache(
             handles.append(layers[li].register_forward_hook(_mk(li)))
 
         try:
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            with torch.autocast(device_type=device.type, dtype=ac_dtype, enabled=use_autocast):
                 _ = model.backbone(**dev_in, output_hidden_states=False, return_dict=True)
         finally:
             for h in handles:
                 h.remove()
 
-        # Stack [N_layers, L_suf, H] on CPU in bfloat16 (~1.4 MB/item)
-        stacked = torch.stack([captured[li][0] for li in range(n_layers)], dim=0).cpu().to(torch.bfloat16)
+        # Stack [N_layers, L_suf, H] on CPU in requested storage_dtype (default bfloat16, ~1.4 MB/item)
+        stacked = torch.stack([captured[li][0] for li in range(n_layers)], dim=0).cpu().to(storage_dtype)
         q_rel = (int(q_sp[0] - suf_start), int(q_sp[1] - suf_start))
         o_rel = [(int(s - suf_start), int(e - suf_start)) for s, e in o_sps]
         cache.append(
