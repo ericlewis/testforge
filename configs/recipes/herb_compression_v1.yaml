@@ -1,0 +1,400 @@
+# Herb Training & Data-Pipeline Compression Recipe v1 (`HER-60`)
+# ============================================================
+# STRICT SCOPE DEFINITION:
+#   Here "compression" means TRAINING-CYCLE & DATA-PIPELINE COMPRESSION
+#   — NOT weight quantization (FP8/INT8) or weight pruning.
+#
+#   Two pillars compress multi-week fresh-backbone training down to hours:
+#     1. Streamlining training data: Prune low-signal bloat and non-English
+#        dead weight down to compact, slice-complete, English-primary packs
+#        without gradient-fighting filler or sqrt(N) micro-shard dilution.
+#     2. Crossing models: Cross-Basin Born-Again KD (transferring calibrated
+#        o4 soft targets from an incumbent encoder basin such as ModernBERT /
+#        UltraBERT herb-380m + herb-omni-v3 into a fresh backbone basin like
+#        EmbeddingGemma2) + WiSE-FT / specialist weight-space souping across
+#        gradient-isolated modality passes.
+
+schema_version: "herb.compression_recipe.v1"
+recipe_id: "herb_compression_v1"
+recipe_version: "1.0.0"
+owner: "vp-research"
+status: "canonical_v1"
+
+compression_scope:
+  definition: "training_cycle_and_data_pipeline_compression_only"
+  not_weight_quantization_or_pruning: true
+  excludes:
+    - "post_training_weight_quantization"
+    - "structured_or_unstructured_weight_pruning"
+  pillars:
+    - id: "streamlining_training_data"
+      summary: >-
+        Prune low-signal bloat, zero-KD filler, and non-English dead weight down
+        to compact, slice-complete, English-primary high-leverage datapacks with
+        zero gradient-fighting filler and protected #343 replay floors.
+    - id: "crossing_models"
+      summary: >-
+        Cross-Basin Born-Again KD transferring calibrated o4 teacher soft
+        targets from an existing encoder basin (e.g., UltraBERT/ModernBERT
+        herb-380m + herb-omni-v3) into any fresh target backbone basin (e.g.,
+        EG2), paired with WiSE-FT and specialist weight-space souping across
+        gradient-isolated passes so a new backbone reaches full capability in
+        hours instead of weeks.
+
+backbone_contract:
+  description: >-
+    Backbone-agnostic interface binding any bidirectional/hybrid encoder
+    (UltraBERT, ModernBERT, DeBERTa, EmbeddingGemma2, or future backbones)
+    without hardcoding depth, width, or vocabulary assumptions.
+  geometry_placeholders:
+    family: "${backbone.family}"
+    model_id_or_path: "${backbone.model_id_or_path}"
+    hidden_size: "${backbone.hidden_size}"
+    num_layers: "${backbone.num_layers}"
+    intermediate_size: "${backbone.intermediate_size}"
+    num_attention_heads: "${backbone.num_attention_heads}"
+    head_dim: "${backbone.head_dim}"
+    vocab_size: "${backbone.vocab_size}"
+    max_seq_len: "${backbone.max_seq_len}"
+  dynamic_layer_resolution:
+    resolve_depth_from_config: true
+    forbid_hardcoded_layer_count: true
+    scalar_mix_stride: 2
+  r6_pre_projection_tap:
+    required: true
+    tap_tensor: "${backbone.pre_projection_last_hidden_state}"
+    canonical_layer_name: "language_model.layers[-1]"
+    invariant_to_embedding_projection: true
+    purpose: >-
+      Downstream SpanBilinearHead and FlipExplainerHead consume raw hidden
+      states prior to any pooling/embedding projection (R6 invariant).
+  tokenizer_and_offset_contract:
+    raw_unescaped_target_text: true
+    emit_unicode_scalar_offsets: true
+    emit_utf16_offsets: true
+    canonical_noul_order: ["true", "false"]
+    canonical_noul_gold_index:
+      "true": 0
+      "false": 1
+    sort_choice_keys_canonically: true
+    preserve_score_insertion_order: true
+    forbid_literal_placeholder_prompts: true
+  eval_firewall_policy:
+    manifest_rel_path: "eval_harness/eval_firewall_v1.json"
+    required_verdict: "GO"
+    max_violations: 0
+    require_six_gram_decontamination: true
+    max_six_gram_collisions: 0
+    blocked_split_roles: ["eval_only"]
+  data_streamlining_policy:
+    english_primary_focus: true
+    prune_non_english_dead_weight: true
+    prune_zero_signal_filler: true
+    sampling_mode: "proportional_two_tier"
+    forbid_sqrt_n_microshard_dilution: true
+    min_broad_commercial_qa_bootstrap_for_clean_runs: true
+    protected_replay_floors:
+      tool_calling: 0.04
+      high_k_intent: 0.05
+      calibration_hallucination: 0.03
+      state_machine_16k: 0.06
+
+stage_order:
+  - "stage_1_pass_a"
+  - "stage_2_pass_b"
+  - "stage_3_soup_and_wise"
+  - "stage_4_calibration"
+  - "stage_5_gated_evaluation"
+  - "stage_6_frozen_downstream"
+
+stages:
+  stage_1_pass_a:
+    stage_number: 1
+    stage_name: "Pass A — English-Primary Cross-Basin Born-Again KD & Multimodal VQA/Audio"
+    purpose: >-
+      Transfer high-signal calibrated o4 decision geometry from incumbent basin
+      teachers into the target backbone under English-primary data compression,
+      training text invariance, VQA, and Audio without box/InfoNCE conflict.
+    teacher_regime:
+      kind: "cross_basin_born_again_kd"
+      teacher_target_type: "o4_calibrated_soft_targets"
+      target_semantics: "teacher_estimate"
+      supports_cross_tokenizer_or_basin: true
+      reference_teacher_examples:
+        - "ericlewis/herb-380m (o4=48.64 DI 0.3)"
+        - "ericlewis/herb-omni-v3"
+      student_basin: "${backbone.family}"
+    modalities:
+      - "text"
+      - "vision_qa"
+      - "audio"
+    exclude_heads_from_pass:
+      - "SpatialBoxHeadV3"
+    gradient_isolation:
+      isolate_global_infonce_from_box: true
+      global_infonce_paired_with_box: false
+      rationale: >-
+        Stage 2.0b proved global_infonce negatively fights SpatialBoxHeadV3
+        (vision_tower_167m cos=-0.0534, 87.5% neg; full_backbone cos=-0.0423,
+        8/8 neg) while box vs vision_qa is orthogonal/positive (+0.0026/+0.0054).
+    losses:
+      calibration_mode: "nll_brier"
+      w_cal: 1.0
+      w_brier: 0.5
+      unclamped_log_softmax: true
+      forbid_log_prob_floor_clamp: true
+      w_o4_kl: 1.0
+      inv_metric: "js"
+      w_inv: 1.0
+      w_cf: 1.0
+      cf_flip_margin: 0.35
+      cf_min_tv: 0.40
+      w_ref_kl: 0.15
+    optimizer_and_schedule:
+      scheduler: "wsd_1sqrt"
+      wsd_warmup_frac: 0.03
+      wsd_stable_frac: 0.77
+      wsd_cooldown_frac: 0.20
+      llrd_min: 0.98
+      llrd_max: 1.00
+      weight_decay_zero_exemptions:
+        - "LayerNorm"
+        - "RMSNorm"
+        - "bias"
+        - "logit_scale"
+        - "LayerScalarMix"
+        - "PoolQueries"
+        - "head_gates"
+    key_ordering_guards:
+      noul_canonical_order: ["true", "false"]
+      preserve_score_insertion_order: true
+      sort_choice_keys_canonically: true
+
+  stage_2_pass_b:
+    stage_number: 2
+    stage_name: "Pass B — Gradient-Isolated Box Grounding + Long Context (16K-32K) + Light Replay"
+    purpose: >-
+      Adapt SpatialBoxHeadV3 localization + absent abstention margins, extend
+      effective sequence handling to 16K-32K context, and retain #343 text/MM
+      capabilities via light protected replay without destructive interference.
+    modalities:
+      - "box"
+      - "text_long_context"
+      - "protected_replay"
+    box_grounding:
+      head_class: "SpatialBoxHeadV3"
+      objective_fn: "compute_box_distill_and_margin_loss"
+      mask_kd_loss: "binary_cross_entropy_with_logits"
+      box_kd_loss: "smooth_l1_beta_0.05"
+      conf_kd_loss: "smooth_l1_beta_0.25"
+      conf_kd_weight: 0.5
+      margin_weight: 0.50
+      pos_conf_margin: 1.0
+      neg_conf_margin: -1.5
+    gradient_isolation:
+      disallow_joint_global_infonce_on_box: true
+      global_infonce_paired_with_box: false
+      require_pcgrad_when_auxiliary_contrastive_branch: true
+      pcgrad_default: true
+    long_context:
+      min_tokens: 16384
+      max_tokens: 32768
+      strided_scalar_mix_stride: 2
+      prefix_kv_cache_allowed: false
+      serving_env_guard: "HERB_PREFIX_KV=false"
+      disallow_unconditioned_query_sandwich: true
+      unconditioned_query_sandwich_anti_pattern: >-
+        Degrades both non-32K (-7.09 to -21.67 pp) and 32K (-28.33 to -40.42 pp
+        on all_layer_scalar_mix) frozen long-context readouts without dedicated
+        sandwich pretraining.
+    replay_policy:
+      light_replay_only: true
+      forbid_uncontrolled_equal_row_replacement: true
+      protected_replay_floors:
+        tool_calling: 0.04
+        high_k_intent: 0.05
+        calibration_hallucination: 0.03
+        state_machine_16k: 0.06
+      anti_pattern_ref: "HER-20 Step B matched Spark replacement STOP_NO_GO (-27.5 pp base acc / -42.5 pp cf_both)"
+
+  stage_3_soup_and_wise:
+    stage_number: 3
+    stage_name: "WiSE-FT / Multi-Specialist Model Souping on Locked Longitudinal Diagnostic"
+    purpose: >-
+      Combine anchor stability and specialist Pass A/B runs via EMA, uniform
+      souping, and WiSE-FT interpolation selected exclusively on the locked
+      longitudinal diagnostic suite before final calibration.
+    averaging_methods:
+      - "wise_ft"
+      - "top_k_uniform_soup"
+      - "edm2_dual_ema"
+    edm2_dual_ema:
+      gamma1: 16.97
+      gamma2: 6.94
+      overflow_safe_kkt_projection: true
+    wise_ft:
+      alpha_sweep_range: [0.50, 0.95]
+      reference_receipts:
+        herb_150m_wise_a50_di03: 42.75
+        herb_380m_v3_soup_top3_wise95_o1: 47.92
+        herb_380m_v3_soup_top3_wise95_o4: 48.64
+    selection_benchmark: "cert_suite_v2"
+    selection_role: "LOCKED_LONGITUDINAL_DIAGNOSTIC"
+    separate_photo_vs_procedural_curves: true
+    separated_operating_panels:
+      photographic_panel: "real_box_cert_v2"
+      procedural_panel: "multi_image_box_cert_v2"
+    confirm_tranche_isolation:
+      forbid_tuning_on_confirm: true
+      reserved_confirm_tranche: "cert_suite_v2_confirm"
+
+  stage_4_calibration:
+    stage_number: 4
+    stage_name: "Monotone 6-Parameter Post-Hoc Thermometer Calibration & OOD NLL Gate"
+    purpose: >-
+      Calibrate raw model logits post-merge without changing argmax or harming
+      OOD NLL via FP64 L-BFGS-B log-cardinality temperature scaling on a broad
+      OOD-inclusive calibration split with strict non-sharpening score guards.
+    calibrator:
+      implementation: "testforge.calibration.calibrator.LogCardinalityTemperatureCalibrator"
+      formula: "log(T(type, K)) = a[type] + b[type] * log(max(2, K) / 2.0)"
+      parameter_count: 6
+      vectors:
+        cal_a: 3
+        cal_b: 3
+      q_type_indices:
+        choice: 0
+        score: 1
+        noul: 2
+      optimizer: "L-BFGS-B"
+      precision: "fp64"
+      brier_weight: 0.25
+      l2_reg: 0.0001
+      bounds:
+        a: [-2.5, 2.5]
+        b: [-1.5, 1.5]
+      log_t_clamp: [-2.5, 2.5]
+    fit_target_weights: "ema_or_merged_post_training_weights_only"
+    fit_split_policy:
+      require_broad_ood_inclusive_split: true
+      forbid_narrow_single_benchmark_fit: true
+      min_slope_samples: 50
+      disjoint_dev_transfer_only: true
+    non_sharpening_guards:
+      enforce_non_sharpening_score: true
+      score_cal_a_min: 0.0
+      audio_cal_a_min: 0.0
+      omni_cal_a_min: 0.0
+      inherit_vision_noul_from_text: true
+      inherit_score_from_text_when_unfitted: true
+      guardrail_refs: ["#38", "#151"]
+    ood_nll_non_regression_gate:
+      enabled: true
+      max_ood_nll_delta: 0.0
+      require_out_of_sample_validation: true
+    absent_fp_certification:
+      min_negatives: 299
+      max_clopper_pearson_upper_bound_alpha95: 0.01
+
+  stage_5_gated_evaluation:
+    stage_number: 5
+    stage_name: "English-Primary Gated Evaluation & Untouched Confirm Tranche Firewall"
+    purpose: >-
+      Gate promotion on zero-leakage firewall checks, overall + English vs
+      Non-English DI 0.3 reporting, ordinal score key integrity, and a strictly
+      one-shot pass on the untouched confirmation tranche.
+    primary_benchmark:
+      name: "Decision Index 0.3"
+      canonical_kit_rows_example: 140620
+      report_overall: true
+      required_language_breakout:
+        - "english"
+        - "non_english"
+      primary_selection_slice: "english"
+    eval_firewall:
+      manifest_rel_path: "eval_harness/eval_firewall_v1.json"
+      required_verdict: "GO"
+      max_violations: 0
+    confirm_tranche_firewall:
+      tranche_id: "cert_suite_v2_confirm"
+      one_shot_only: true
+      max_evaluations_per_candidate: 1
+      require_zero_overlap_verdict: "FULL_GO_ZERO_OVERLAP"
+    score_order_invariant:
+      preserve_score_insertion_order: true
+      forbid_alphabetical_score_sort: true
+
+  stage_6_frozen_downstream:
+    stage_number: 6
+    stage_name: "HER-30 Frozen-Activation Reuse for Span, Flip Explainer & TaskLoRA Adapters"
+    purpose: >-
+      Reuse cached pre-projection layer activations extracted once under
+      CUDA BF16 autocast to train downstream heads and isolated LoRA adapters
+      at 67.42x steady-state epoch speedup with zero base-model regression.
+    cache_extraction:
+      task_ref: "HER-30"
+      extractor_fn: "diag_eg2_stage2_c.extract_suffix_layer_cache"
+      cache_autocast_dtype: "bfloat16"
+      require_cuda_bf16_autocast_parity: true
+      verified_benchmark_metrics:
+        steady_state_epoch_speedup: 67.42
+        cold_20_epoch_speedup: 15.74
+        break_even_epochs: 0.99
+        vram_reduction_factor: 5.0
+        cached_grad_max_abs_diff: 2.0e-7
+    downstream_targets:
+      SpanBilinearHead:
+        task_ref: "HER-28"
+        tap: "r6_pre_projection_last_hidden_state"
+        span_proj_dim: 192
+        span_max_tokens: 64
+      FlipExplainerHead:
+        task_ref: "HER-58"
+        spec_ref: "docs/HERB_FLIP_EXPLAINER_API_SPEC.md"
+        single_pass_flag: "include_evidence_span"
+        require_causal_verification_contract: true
+      TaskLoRA:
+        adapters:
+          - "router"
+          - "guardrail_tool"
+          - "span_pii"
+          - "span_ner"
+          - "span_evidence"
+          - "span_hallucination"
+        serving_env_premerge: "HERB_LORA_PREMERGE=true"
+        max_off_adapter_diff: 0.0
+
+finops_and_hygiene:
+  dry_run_first: true
+  cli_guards:
+    - "scripts/vast_fleet.py"
+    - "scripts/vast_run_and_reap.sh"
+  trap_cleanup_exit: "trap cleanup EXIT INT TERM"
+  verify_instance_destroyed_post_reap: true
+  dual_watchdog_policy:
+    node_local_watchdog:
+      enabled: true
+      purpose: "Terminate stalled/idle workers and enforce bounded wallclock inside remote node."
+      stall_timeout_sec: 900
+      max_wallclock_sec: 14400
+      keep_on_fail_default: false
+    hub_side_reaper:
+      enabled: true
+      purpose: "Control-hub spend enforcement and orphaned-instance reaping."
+      max_dph_usd: 18.0
+      max_clusters: 4
+      max_fleet_dph_usd: 45.0
+      verified_only: true
+      min_reliability: 0.97
+      reap_orphans_on_exit: true
+  sha256_digest_manifests:
+    enabled: true
+    filename: "SHA256SUMS"
+    require_all_bundle_files: true
+  preserve_score_insertion_order: true
+  storage_and_sync:
+    stage_hot_loops_in_dev_shm: true
+    hf_bucket_uri: "hf://buckets/ericlewis/tern-decisions-master-v20-bucket"
+    hf_xet_high_performance: 1
+    forbid_hub_checkpoint_relay: true
+    forbid_live_sqlite_or_git_or_venv_in_bucket: true
