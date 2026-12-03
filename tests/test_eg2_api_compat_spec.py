@@ -32,6 +32,7 @@ SPEC_MD_PATH = REPO_ROOT / "docs" / "EG2_SYSTEMONE_API_COMPATIBILITY_SPEC.md"
 DOCS_INDEX_PATH = REPO_ROOT / "docs" / "INDEX.md"
 OPENAPI_YAML_PATH = REPO_ROOT / "docs" / "openapi_systemone.yaml"
 WORKER_JS_PATH = REPO_ROOT / "deploy" / "cf_proxy" / "src" / "worker.js"
+CF_CONFIG_PATH = REPO_ROOT / "deploy" / "cf_proxy" / "cloudflare.config.ts"
 DEPLOY_PY_PATH = REPO_ROOT / "deploy" / "hf_endpoint" / "deploy.py"
 RENDER_RS_PATH = REPO_ROOT / "deploy" / "herb_serve_rs" / "src" / "render.rs"
 EG2_PY_PATH = REPO_ROOT / "src" / "testforge" / "modeling" / "herb_embeddinggemma2.py"
@@ -287,6 +288,72 @@ class Eg2ApiCompatibilitySpecTests(unittest.TestCase):
         self.assertIn('("true".to_string(), Some(t_val))', render_rs)
         self.assertIn('[(low["false"], raw[low["false"]]), (low["true"], raw[low["true"]])]', eg2_py)
         self.assertIn("noul` Binary Polarity Inversion", self.spec_md)
+
+    def test_worker_js_cache_isolation_headers_and_cloudflare_config_rollback(self) -> None:
+        cf_cfg = CF_CONFIG_PATH.read_text(encoding="utf-8")
+
+        # 1. Danger-Zone, Cache-Control, and X-Herb-* headers match worker.js CORS + forwarding allowlists
+        for hdr in (
+            "typesafe-danger-zone-images",
+            "typesafe-danger-zone-audio",
+            "typesafe-danger-zone-long-context",
+            "content-encoding",
+            "x-herb-model",
+        ):
+            self.assertIn(hdr, self.worker_js)
+        for expose_hdr in (
+            "X-Herb-Cache",
+            "X-Herb-Cache-Key",
+            "X-Herb-Upstream",
+            "X-Herb-Upstream-Ms",
+            "X-Herb-Truncated",
+            "X-Herb-Max-Seq-Len",
+            "X-Herb-Dropped-State-Tokens",
+            "Server-Timing",
+        ):
+            self.assertIn(expose_hdr, self.worker_js)
+
+        # 2. Cache isolation keyPayload hashes CACHE_VERSION + selected.target + Danger-Zone headers + body
+        for token in (
+            "v: cacheVersion",
+            "u: selected.target",
+            "p: url.pathname",
+            "q: url.search",
+            "body: canonicalize(parsed)",
+            "__herb_cache/systemone/",
+            "__herb_cache/models/",
+            'cacheControl.includes("no-store")',
+            'cacheLabel: "BYPASS"',
+            "forceNoStore: true",
+            "rewrittenUpstreamModel",
+            "hasMultimodalHeaders",
+        ):
+            self.assertIn(token, self.worker_js)
+
+        # 3. cloudflare.config.ts defines all 4 upstream bindings, CACHE_VERSION, and aws:us-east-1 placement
+        for var_name in (
+            "UPSTREAM_URL",
+            "OMNI_UPSTREAM_URL",
+            "HERB_380M_ENDPOINT_URL",
+            "HERB_OMNI_V3_ENDPOINT_URL",
+            "CACHE_VERSION",
+            "CACHE_TTL_SECONDS",
+            "aws:us-east-1",
+        ):
+            self.assertIn(var_name, cf_cfg)
+
+        # 4. Spec records Evangeline HER-16 HA bounds, HER-28 router gate, and zstd/cache cutover safeguards
+        for phrase in (
+            "min_replica=2",
+            "-33%",
+            "hypothetical single-replica GPU compute upper bound",
+            "4336a3e",
+            "20.8% -> 8.3%",
+            "25.0%",
+            "OMNI_UPSTREAM_URL",
+            "X-Herb-Cache-Key",
+        ):
+            self.assertIn(phrase, self.spec_md)
 
 
 if __name__ == "__main__":
