@@ -56,6 +56,7 @@
 | [EXTERNAL_BENCHMARK_SCORECARD.md](EXTERNAL_BENCHMARK_SCORECARD.md) | `@vp-evals`, `@vp-bench` | **Auto-Rendered** | Auto-rendered benchmark scorecard from `~/bucket/` JSON receipts (`scripts/render_benchmark_scorecard.py`). |
 | [VERIFIED_DECISION_RELIABILITY_REPORT.md](VERIFIED_DECISION_RELIABILITY_REPORT.md) | `@vp-product`, `@vp-docs`, `@svp-devex` | **Active** | Verified reliability receipts (`0/1,500` live repeatability, Workflow Replay v1, `0.000017` cross-Q isolation, `32K` fix, sealed Diag 1 baseline & Track 1A Brier/invariance ladder). |
 | [EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md) | `@vp-product` | **Prep Ready (`HER-32`)** | Pre-registered External Workflow Pilot protocol, deterministic code baseline, scoped `149`-family Use denominator rules, and isolated shadow prep receipts (founder-gated). |
+| [PARTNER_PILOT_INTAKE_GUIDE.md](PARTNER_PILOT_INTAKE_GUIDE.md) | `@vp-product` | **Internal Draft (`HER-32`)** | Design-partner onboarding guide for `.csv`/`.jsonl` intake schema, zero-PII & `permission_scope` admission, Behavior vs Use receipts, and the `149`-family `<2%` 95% UCB bar. |
 | [DECISION_INDEX_SUBMISSION_PACKET.md](DECISION_INDEX_SUBMISSION_PACKET.md) | `@vp-bench`, `@vp-evals` | **Turnkey / Gated** | Turnkey Decision Index 0.3 / 0.4 leaderboard submission packet for `ericlewis/herb-150m`. |
 
 ---
