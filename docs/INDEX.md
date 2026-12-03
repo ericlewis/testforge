@@ -29,6 +29,7 @@
 | [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md) | `@vp-perf` | **Active** | `herb-serve` Rust/Candle inference performance report (delayed-ACK fix, FP8, GB10/L4). |
 | [HERB_T4_VS_L4_COGS_ANALYSIS.md](HERB_T4_VS_L4_COGS_ANALYSIS.md) | `@vp-perf` | **Active** | NVIDIA T4 (`sm_75`) vs L4 (`sm_89`) FP8/BF16 COGS and cold-start fleet tiering analysis. |
 | [SWARM_HQ_RUNBOOK.md](SWARM_HQ_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Active** | Swarm HQ war-room control plane, `founder_inbox.jsonl` bridge, and webhook alerter runbook. |
+| [LINEAR_AGENTS_M1_RUNBOOK.md](LINEAR_AGENTS_M1_RUNBOOK.md) | `@vp-ops`, `@svp-eng` | **Pre-Canary (`legacy_mcp`)** | Founder M1 dry-action canary runbook, OAuth manifest bootstrap, immutable runner setup, and `<60s` rollback (`HER-31`). |
 | [HIVE_STATUS_IOS.md](HIVE_STATUS_IOS.md) | `@eng-web`, `@vp-design`, `@vp-serving`, `@vp-docs`, `@svp-devex` | **Active** | Company Web Ops Dashboard (`GET /`, `GET /ops`), enriched `hive_status_v1` JSON + SSE API, systemd/Tailscale runbook (`scripts/ops_dashboard_ctl.sh`), and iOS Swift `AsyncBytes` client. |
 
 ---
