@@ -133,6 +133,29 @@ html, body {
 .pill-locked .pill-dot { background: var(--coral); }
 .pill-neutral { color: var(--muted); font-weight: 600; }
 
+/* Live Fleet SLO Strip */
+.slo-strip {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.slo-strip-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.slo-strip-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -214,6 +237,36 @@ html, body {
 .badge-coral { background: rgba(242, 106, 65, 0.16); color: var(--coral); border-color: rgba(242, 106, 65, 0.38); }
 .badge-sky { background: rgba(90, 200, 250, 0.14); color: var(--sky); border-color: rgba(90, 200, 250, 0.34); }
 .badge-neutral { background: var(--well); color: var(--muted); }
+
+/* FinOps Efficiency Table */
+.finops-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--well);
+}
+.finops-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.finops-table th,
+.finops-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(203, 235, 134, 0.08);
+  text-align: left;
+  white-space: nowrap;
+}
+.finops-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.02);
+}
+.finops-table tr:last-child td { border-bottom: 0; }
+.finops-table .num { text-align: right; }
 
 /* FinOps KPIs */
 .kpi-grid {

@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import scripts.finops_cost_tracker as finops
 import scripts.hive_status_server as hs
 from scripts.hive_status_server import (
+    FinOpsCache,
     HiveStatusCollector,
     HiveStatusServer,
     SparkGpuCache,
@@ -34,6 +39,9 @@ def _start_test_server(
     heartbeat_interval_s: float = 0.1,
     max_stream_events: int | None = 3,
     dashboard_dir: Path | None = None,
+    finops_cache: FinOpsCache | None = None,
+    slo_receipt_path: Path | str | None = None,
+    slo_stale_after_s: float = hs.SLO_STALE_AFTER_S,
 ) -> tuple[HiveStatusServer, threading.Thread, str]:
     server = HiveStatusServer(
         ("127.0.0.1", 0),
@@ -43,6 +51,9 @@ def _start_test_server(
         heartbeat_interval_s=heartbeat_interval_s,
         max_stream_events=max_stream_events,
         dashboard_dir=dashboard_dir,
+        finops_cache=finops_cache,
+        slo_receipt_path=slo_receipt_path,
+        slo_stale_after_s=slo_stale_after_s,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -395,6 +406,421 @@ class HiveStatusServerTests(unittest.TestCase):
         self.assertTrue(claims[0]["claimed_at"])
         self.assertEqual(len(headlines), 1)
         self.assertEqual(headlines[0]["headline"], "hello hive")
+
+    def test_api_finops_auth_60s_nonblocking_cache_and_schema(self) -> None:
+        import time
+
+        calls = {"n": 0}
+        gate_release = threading.Event()
+
+        def finops_fn() -> dict[str, object]:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                # Simulate slow refresh that must not block stale callers.
+                gate_release.wait(timeout=2.0)
+            return finops.build_finops_report(
+                ledger_spec=[
+                    {
+                        "campaign_id": "span_v5",
+                        "label": "Span Evidence v5",
+                        "cert_gates_passed": 6,
+                        "cert_gates_total": 6,
+                        "capability_delta_pp": 21.23,
+                        "bucket_prefixes": ["research/span_lora_v1/"],
+                        "runs": [
+                            {"run_id": "vast_1", "provider": "vast", "settled_cost_usd": 60.0}
+                        ],
+                    }
+                ],
+                storage_source="none",
+                vast_fn=lambda: [],
+                hf_endpoints_fn=lambda: [
+                    {"name": "herb-150m-rs", "status": "running", "instance_type": "nvidia-l4", "min_replica": 1, "ready_replica": 1}
+                ],
+                ops_claims_fn=lambda: [],
+                bucket_objects_fn=lambda: [finops.StorageObject("research/span_lora_v1/adapter.safetensors", finops.GIB_BYTES)],
+            )
+
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc1234", "short_head": "abc1234", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        cache = FinOpsCache(finops_fn=finops_fn, ttl_s=0.08, initial_wait_s=2.0)
+        server, thread, base = _start_test_server(collector, finops_cache=cache)
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"{base}/api/finops", timeout=3.0)
+            self.assertEqual(ctx.exception.code, 401)
+
+            req = urllib.request.Request(
+                f"{base}/api/finops",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as r1:
+                self.assertEqual(r1.status, 200)
+                d1 = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual(d1["schema_version"], "finops_ledger_v1")
+            self.assertEqual(d1["cache"]["status"], "miss")
+            self.assertFalse(d1["cache"]["cached"])
+            self.assertEqual(d1["cache"]["ttl_s"], 0.08)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(d1["provider_rates"]["quoted_steady_state"]["dph_usd"], 2.47)
+            self.assertEqual(d1["campaign_efficiency"]["summary"]["blended_cost_per_cert_gate_usd"], 10.0)
+            self.assertEqual(d1["bucket_storage"]["total_gib"], 1.0)
+
+            with urllib.request.urlopen(req, timeout=3.0) as r2:
+                d2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(d2["cache"]["status"], "hit")
+            self.assertTrue(d2["cache"]["cached"])
+            self.assertEqual(calls["n"], 1)
+
+            time.sleep(0.10)
+            t0 = time.monotonic()
+            with urllib.request.urlopen(req, timeout=3.0) as r3:
+                d3 = json.loads(r3.read().decode("utf-8"))
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 200.0)
+            self.assertEqual(d3["cache"]["status"], "stale_refreshing")
+            self.assertTrue(d3["cache"]["refreshing"])
+            gate_release.set()
+        finally:
+            gate_release.set()
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_api_finops_rate_limited_never_fabricates_zero_and_scrubs_secrets(self) -> None:
+        fake_lin = "lin_" + "api_" + "FinOpsDummyToken1234567890"
+        fake_hf = "hf_" + "FinOpsDummyTokenSecret987654"
+        fake_vast_kv = "VAST_API_KEY=" + "dummy_vast_secret_xyz"
+
+        def _rate_limited_report() -> dict[str, object]:
+            return finops.build_finops_report(
+                ledger_spec=[],
+                storage_source="none",
+                vast_fn=lambda: [],
+                hf_endpoints_fn=lambda: (_ for _ in ()).throw(
+                    RuntimeError(f"429 Too Many Requests {fake_hf}")
+                ),
+                ops_claims_fn=lambda: [
+                    {"node": "bunny", "owner": "ops", "note": f"{fake_lin} {fake_vast_kv}"}
+                ],
+            )
+
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        cache_partial = FinOpsCache(finops_fn=_rate_limited_report, ttl_s=60.0)
+        server, thread, base = _start_test_server(collector, finops_cache=cache_partial)
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/finops",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            obs = data["provider_rates"]["observed"]
+            self.assertEqual(obs["status"], "partial")
+            self.assertEqual(obs["providers"]["hf_endpoints"]["status"], "rate_limited")
+            self.assertIsNone(obs["providers"]["hf_endpoints"]["observed_dph"])
+            self.assertIsNone(obs["direct_observed_compute"]["dph_usd"])
+            self.assertEqual(data["provider_rates"]["quoted_steady_state"]["dph_usd"], 2.47)
+
+            raw_text = json.dumps(data)
+            self.assertNotIn("FinOpsDummyToken1234567890", raw_text)
+            self.assertNotIn("FinOpsDummyTokenSecret987654", raw_text)
+            self.assertNotIn("dummy_vast_secret_xyz", raw_text)
+            self.assertIn("[REDACTED]", raw_text)
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        def _hard_exception_fn() -> dict[str, object]:
+            raise RuntimeError(f"429 Too Many Requests with {fake_hf}")
+
+        collector2 = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        cache_err = FinOpsCache(finops_fn=_hard_exception_fn, ttl_s=60.0)
+        server2, thread2, base2 = _start_test_server(collector2, finops_cache=cache_err)
+        try:
+            req2 = urllib.request.Request(
+                f"{base2}/api/finops",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req2, timeout=3.0) as resp2:
+                d_err = json.loads(resp2.read().decode("utf-8"))
+            self.assertEqual(d_err["provider_rates"]["observed"]["status"], "rate_limited")
+            self.assertIsNone(d_err["provider_rates"]["observed"]["providers"]["vast"]["observed_dph"])
+            self.assertIsNone(d_err["provider_rates"]["observed"]["providers"]["hf_endpoints"]["observed_dph"])
+            self.assertIsNone(d_err["provider_rates"]["observed"]["direct_observed_compute"]["dph_usd"])
+            self.assertNotIn("FinOpsDummyTokenSecret987654", json.dumps(d_err))
+        finally:
+            server2.shutdown_event.set()
+            server2.shutdown()
+            server2.server_close()
+            thread2.join(timeout=2.0)
+
+    def test_real_ops_dashboard_static_shell_exposes_finops_panel_with_zero_leaks(self) -> None:
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        server, thread, base = _start_test_server(
+            collector,
+            finops_cache=FinOpsCache(finops_fn=lambda: finops.build_finops_report(ledger_spec=[], storage_source="none", allow_live=False)),
+        )
+        try:
+            with urllib.request.urlopen(f"{base}/ops", timeout=3.0) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertIn("finops-efficiency-panel", html)
+            self.assertIn("finops-campaigns-body", html)
+            self.assertIn("slo-pill", html)
+            self.assertIn("slo-summary-row", html)
+            self.assertNotIn("test-hive-bearer-secret", html)
+
+            with urllib.request.urlopen(f"{base}/ops/assets/app.js", timeout=3.0) as resp_js:
+                js_text = resp_js.read().decode("utf-8")
+            self.assertIn("/api/finops", js_text)
+            self.assertIn("/api/slo", js_text)
+            self.assertIn("renderSloSummary", js_text)
+
+            with urllib.request.urlopen(f"{base}/ops/assets/styles.css", timeout=3.0) as resp_css:
+                css_text = resp_css.read().decode("utf-8")
+            self.assertIn(".slo-strip", css_text)
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def _minimal_collector(self) -> HiveStatusCollector:
+        return HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+
+    def test_slo_endpoint_requires_bearer_auth(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_receipt = Path(td) / "missing_slo.json"
+            server, thread, base = _start_test_server(
+                self._minimal_collector(),
+                slo_receipt_path=missing_receipt,
+            )
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/slo", timeout=3.0)
+                self.assertEqual(ctx.exception.code, 401)
+                self.assertIn("Bearer", ctx.exception.headers.get("WWW-Authenticate", ""))
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_slo_endpoint_unconfigured_when_receipt_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_receipt = Path(td) / "fleet_slo_latest.json"
+            server, thread, base = _start_test_server(
+                self._minimal_collector(),
+                slo_receipt_path=missing_receipt,
+            )
+            try:
+                req = urllib.request.Request(
+                    f"{base}/api/slo",
+                    headers={"Authorization": "Bearer test-hive-bearer-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(data["status"], "unconfigured")
+                self.assertIsNone(data["ok"])
+                self.assertFalse(data["stale"])
+                self.assertIsNone(data["summary"])
+                self.assertEqual(data["checks"], [])
+                self.assertEqual(data["receipt_file"], "fleet_slo_latest.json")
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_slo_endpoint_fresh_receipt_and_zero_secret_leaks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            receipt = Path(td) / "fleet_slo_latest.json"
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            receipt.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "fleet_slo_report_v1",
+                        "generated_at_utc": now_iso,
+                        "ok": True,
+                        "no_store": True,
+                        "secret_env": "sk-FakeOpenAIKeyShouldNotLeak123456",
+                        "summary": {"total": 2, "passed": 2, "failed": 0},
+                        "checks": [
+                            {
+                                "name": "herb-150m",
+                                "service": "herb-embed",
+                                "model": "herb-150m",
+                                "passed": True,
+                                "status_code": 200,
+                                "wall_ms": 14.2,
+                                "infer_dur_ms": 3.75,
+                                "slo_infer_ms": 20.0,
+                                "detail": "ok hf_FakeSloTokenShouldScrub1234567890",
+                                "failures": ["Authorization: Bearer FakeSloBearerSecret987654"],
+                            },
+                            {
+                                "name": "linear-agents-health",
+                                "service": "linear-agents",
+                                "model": None,
+                                "passed": True,
+                                "status_code": 200,
+                                "wall_ms": 9.1,
+                                "detail": '{"ok":true}',
+                                "failures": [],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            server, thread, base = _start_test_server(
+                self._minimal_collector(),
+                slo_receipt_path=receipt,
+            )
+            try:
+                req = urllib.request.Request(
+                    f"{base}/api/slo",
+                    headers={"Authorization": "Bearer test-hive-bearer-secret"},
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    raw_body = resp.read().decode("utf-8")
+                    data = json.loads(raw_body)
+                self.assertEqual(data["status"], "ok")
+                self.assertTrue(data["ok"])
+                self.assertTrue(data["receipt_ok"])
+                self.assertFalse(data["stale"])
+                self.assertEqual(data["summary"], {"total": 2, "passed": 2, "failed": 0})
+                self.assertEqual(len(data["checks"]), 2)
+                self.assertNotIn("hf_FakeSloTokenShouldScrub1234567890", raw_body)
+                self.assertNotIn("FakeSloBearerSecret987654", raw_body)
+                self.assertNotIn("sk-FakeOpenAIKeyShouldNotLeak123456", raw_body)
+                self.assertNotIn("test-hive-bearer-secret", raw_body)
+                self.assertNotIn(td, raw_body)
+            finally:
+                server.shutdown_event.set()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2.0)
+
+    def test_slo_endpoint_stale_over_30m_degraded_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            receipt = Path(td) / "slo_env_receipt.json"
+            stale_iso = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            receipt.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "fleet_slo_report_v1",
+                        "generated_at_utc": stale_iso,
+                        "ok": True,
+                        "summary": {"total": 1, "passed": 1, "failed": 0},
+                        "checks": [
+                            {
+                                "name": "herb-380m",
+                                "service": "herb-embed",
+                                "model": "herb-380m",
+                                "passed": True,
+                                "status_code": 200,
+                                "infer_dur_ms": 5.54,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {hs.SLO_PATH_ENV_VAR: str(receipt)}, clear=False):
+                server, thread, base = _start_test_server(self._minimal_collector())
+                try:
+                    req = urllib.request.Request(
+                        f"{base}/api/slo",
+                        headers={"Authorization": "Bearer test-hive-bearer-secret"},
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(data["status"], "stale")
+                    self.assertTrue(data["stale"])
+                    self.assertFalse(data["ok"])
+                    self.assertTrue(data["receipt_ok"])
+                    self.assertGreater(data["age_s"], 1800.0)
+                    self.assertEqual(data["summary"], {"total": 1, "passed": 1, "failed": 0})
+
+                    # Fresh degraded receipt flips to degraded status.
+                    fresh_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    receipt.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": "fleet_slo_report_v1",
+                                "generated_at_utc": fresh_iso,
+                                "ok": False,
+                                "summary": {"total": 1, "passed": 0, "failed": 1},
+                                "checks": [{"name": "drive", "service": "drive", "passed": False, "status_code": 502}],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with urllib.request.urlopen(req, timeout=3.0) as resp_deg:
+                        deg = json.loads(resp_deg.read().decode("utf-8"))
+                    self.assertEqual(deg["status"], "degraded")
+                    self.assertFalse(deg["stale"])
+                    self.assertFalse(deg["ok"])
+                    self.assertFalse(deg["receipt_ok"])
+
+                    # Corrupt JSON returns error safely without crashing handler.
+                    receipt.write_text("{not-json", encoding="utf-8")
+                    with urllib.request.urlopen(req, timeout=3.0) as resp_err:
+                        err = json.loads(resp_err.read().decode("utf-8"))
+                    self.assertEqual(err["status"], "error")
+                    self.assertFalse(err["ok"])
+                    self.assertIn("invalid_receipt", err["error"])
+                finally:
+                    server.shutdown_event.set()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

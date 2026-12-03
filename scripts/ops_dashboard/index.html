@@ -25,6 +25,11 @@
         <span id="sse-label">LOCKED</span>
         <span id="sse-age" class="mono muted"></span>
       </div>
+      <div id="slo-pill" class="pill pill-neutral" role="status" aria-live="polite" title="Live Fleet SLO Receipt (/api/slo)">
+        <span class="pill-dot" aria-hidden="true"></span>
+        <span id="slo-label">SLO —</span>
+        <span id="slo-age" class="mono muted"></span>
+      </div>
       <div id="git-pill" class="pill pill-neutral mono" title="Repository HEAD">
         <span id="git-head">main · —</span>
       </div>
@@ -92,6 +97,65 @@
       </div>
 
       <div id="optimization-hints" class="hints-strip" hidden></div>
+    </section>
+
+    <!-- Section 1B: FinOps Efficiency & $/cert-gate Ledger (/api/finops, 60s cached) -->
+    <section id="finops-efficiency-panel" class="panel" aria-label="FinOps Efficiency and Cost per Certified Gate">
+      <div class="panel-head">
+        <h2>FinOps Efficiency &amp; $/cert-gate Ledger</h2>
+        <span id="finops-api-badge" class="badge badge-neutral mono">/api/finops · pending</span>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-lbl">Observed Compute vs Quoted</span>
+          <strong id="finops-obs-dph" class="kpi-val mono">—</strong>
+          <span id="finops-obs-sub" class="kpi-sub">Awaiting /api/finops…</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-lbl">Cost / Certified Gate</span>
+          <strong id="finops-cpg" class="kpi-val mono">—</strong>
+          <span id="finops-cpg-sub" class="kpi-sub">Settled vs estimated</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-lbl">Cost / Capability Point ($/pp)</span>
+          <strong id="finops-cpp" class="kpi-val mono">—</strong>
+          <span id="finops-cpp-sub" class="kpi-sub">Verified capability gains</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-lbl">Retained Bucket Storage</span>
+          <strong id="finops-bucket-gib" class="kpi-val mono">—</strong>
+          <span id="finops-bucket-sub" class="kpi-sub">HF Bucket attribution</span>
+        </div>
+      </div>
+      <div class="finops-table-wrap">
+        <table class="finops-table" aria-label="Campaign Cost per Certified Capability Improvement">
+          <thead>
+            <tr>
+              <th>Campaign</th>
+              <th>Basis</th>
+              <th class="num">Settled</th>
+              <th class="num">Estimated</th>
+              <th class="num">Gates</th>
+              <th class="num">Gain</th>
+              <th class="num">$/cert-gate</th>
+              <th class="num">$/pp</th>
+              <th class="num">Retained GiB</th>
+            </tr>
+          </thead>
+          <tbody id="finops-campaigns-body">
+            <tr><td colspan="9" class="muted">Awaiting /api/finops ledger…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="finops-storage-chips" class="diag-metrics"></div>
+      <div id="slo-summary-row" class="slo-strip" aria-label="Live Fleet SLO Summary">
+        <div class="slo-strip-meta">
+          <span class="slo-strip-title">Live Fleet SLO</span>
+          <span id="slo-strip-badge" class="badge badge-neutral mono">/api/slo · pending</span>
+          <span id="slo-strip-summary" class="mono muted">Awaiting /api/slo receipt…</span>
+        </div>
+        <div id="slo-checks-chips" class="diag-metrics"></div>
+      </div>
     </section>
 
     <!-- Section 2: Diagnostics 1 & 2 Live Scoreboard & Swarm Pod Activity -->
