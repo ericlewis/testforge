@@ -998,95 +998,151 @@ impl Eg2OmniRuntime {
         }
         let h = self.text_model.config.hidden_size;
 
-        let mut flat_mask = Vec::with_capacity(bsz * max_len);
         let mut q_spans = Vec::with_capacity(bsz);
         let mut o_spans_list = Vec::with_capacity(bsz);
         let mut q_types = Vec::with_capacity(bsz);
+        for p in passes {
+            q_spans.push(p.q_span);
+            o_spans_list.push(p.o_spans.clone());
+            q_types.push(p.q_type_id);
+        }
 
         let all_text_only = passes.iter().all(|p| p.media.is_none());
-        let batch_embeds = if all_text_only {
-            let mut flat_ids = Vec::with_capacity(bsz * max_len);
-            for p in passes {
-                let l_i = p.input_ids.len();
-                for &id in &p.input_ids {
-                    if id == self.image_token_id || id == self.audio_token_id {
-                        flat_ids.push(self.pad_token_id);
-                    } else {
-                        flat_ids.push(id);
-                    }
-                }
-                flat_ids.resize(flat_ids.len() + (max_len - l_i), self.pad_token_id);
-                flat_mask.resize(flat_mask.len() + l_i, 1_u32);
-                flat_mask.resize(flat_mask.len() + (max_len - l_i), 0_u32);
-                q_spans.push(p.q_span);
-                o_spans_list.push(p.o_spans.clone());
-                q_types.push(p.q_type_id);
-            }
-            let id_t = Tensor::from_vec(flat_ids, (bsz, max_len), &self.device)?;
-            self.text_model.embed_tokens_scaled(&id_t)?
-        } else {
-            let mut item_embeds = Vec::with_capacity(bsz);
-            for p in passes {
-                let l_i = p.input_ids.len();
-                let llm_ids: Vec<u32> = p
-                    .input_ids
-                    .iter()
-                    .map(|&id| {
-                        if id == self.image_token_id || id == self.audio_token_id {
-                            self.pad_token_id
-                        } else {
-                            id
-                        }
-                    })
-                    .collect();
-                let id_t = Tensor::from_vec(llm_ids, (1, l_i), &self.device)?;
-                let mut emb = self.text_model.embed_tokens_scaled(&id_t)?;
-                if let Some(ref m) = p.media {
-                    let non_empty_imgs: Vec<Tensor> = m
-                        .eg2_image_embeds
+        if all_text_only {
+            let clean_ids: Vec<Vec<u32>> = passes
+                .iter()
+                .map(|p| {
+                    p.input_ids
                         .iter()
-                        .filter(|t| t.dim(0).unwrap_or(0) > 0)
-                        .cloned()
-                        .collect();
-                    if !non_empty_imgs.is_empty() {
-                        let (spliced, _) = splice_eg2_image_embeds(
-                            &emb,
-                            &p.input_ids,
-                            self.image_token_id,
-                            &non_empty_imgs,
-                        )?;
-                        emb = spliced;
-                    }
-                    let non_empty_auds: Vec<Tensor> = m
-                        .eg2_audio_embeds
-                        .iter()
-                        .filter(|t| t.dim(0).unwrap_or(0) > 0)
-                        .cloned()
-                        .collect();
-                    if !non_empty_auds.is_empty() {
-                        let (spliced, _) = splice_eg2_image_embeds(
-                            &emb,
-                            &p.input_ids,
-                            self.audio_token_id,
-                            &non_empty_auds,
-                        )?;
-                        emb = spliced;
-                    }
-                }
-                if l_i < max_len {
-                    let pad = Tensor::zeros((1, max_len - l_i, h), emb.dtype(), &self.device)?;
-                    emb = Tensor::cat(&[&emb, &pad], 1)?;
-                }
-                item_embeds.push(emb.squeeze(0)?);
+                        .map(|&id| {
+                            if id == self.image_token_id || id == self.audio_token_id {
+                                self.pad_token_id
+                            } else {
+                                id
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
 
-                flat_mask.resize(flat_mask.len() + l_i, 1_u32);
-                flat_mask.resize(flat_mask.len() + (max_len - l_i), 0_u32);
-                q_spans.push(p.q_span);
-                o_spans_list.push(p.o_spans.clone());
-                q_types.push(p.q_type_id);
+            let shared_state_enabled = std::env::var("HERB_EG2_SHARED_STATE")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false);
+            let shared_max_len = std::env::var("HERB_EG2_SHARED_STATE_MAX_LEN")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1024);
+
+            let packed = if shared_state_enabled && bsz >= 2 {
+                let earliest_span = q_spans
+                    .iter()
+                    .map(|&(s, _)| s)
+                    .chain(o_spans_list.iter().flatten().map(|&(s, _)| s))
+                    .min()
+                    .unwrap_or(0);
+                let min_len = clean_ids
+                    .iter()
+                    .map(|v| v.len().saturating_sub(1))
+                    .min()
+                    .unwrap_or(0)
+                    .min(earliest_span);
+                let mut lcp = 0usize;
+                while lcp < min_len
+                    && clean_ids.iter().all(|v| v[lcp] == clean_ids[0][lcp])
+                {
+                    lcp += 1;
+                }
+                let total_shared_len =
+                    lcp + clean_ids.iter().map(|v| v.len().saturating_sub(lcp)).sum::<usize>();
+                if lcp >= 16 && total_shared_len <= shared_max_len {
+                    let prefix = &clean_ids[0][..lcp];
+                    let suffixes: Vec<&[u32]> = clean_ids.iter().map(|v| &v[lcp..]).collect();
+                    self.text_model.forward_shared_state_packed(
+                        prefix,
+                        &suffixes,
+                        &self.selected_indices,
+                    )?
+                } else {
+                    let slices: Vec<&[u32]> = clean_ids.iter().map(Vec::as_slice).collect();
+                    self.text_model
+                        .forward_text_ids_packed(&slices, &self.selected_indices)?
+                }
+            } else {
+                let slices: Vec<&[u32]> = clean_ids.iter().map(Vec::as_slice).collect();
+                self.text_model
+                    .forward_text_ids_packed(&slices, &self.selected_indices)?
+            };
+
+            let mut raw_logits =
+                self.head
+                    .score_packed_batch(&packed, &q_spans, &o_spans_list, &q_types)?;
+            if calibrate {
+                for (i, logits) in raw_logits.iter_mut().enumerate() {
+                    apply_type_calibrator(logits, q_types[i], &self.cal_a, &self.cal_b);
+                }
             }
-            Tensor::stack(&item_embeds, 0)?
-        };
+            return Ok(raw_logits);
+        }
+
+        let mut flat_mask = Vec::with_capacity(bsz * max_len);
+        let mut item_embeds = Vec::with_capacity(bsz);
+        for p in passes {
+            let l_i = p.input_ids.len();
+            let llm_ids: Vec<u32> = p
+                .input_ids
+                .iter()
+                .map(|&id| {
+                    if id == self.image_token_id || id == self.audio_token_id {
+                        self.pad_token_id
+                    } else {
+                        id
+                    }
+                })
+                .collect();
+            let id_t = Tensor::from_vec(llm_ids, (1, l_i), &self.device)?;
+            let mut emb = self.text_model.embed_tokens_scaled(&id_t)?;
+            if let Some(ref m) = p.media {
+                let non_empty_imgs: Vec<Tensor> = m
+                    .eg2_image_embeds
+                    .iter()
+                    .filter(|t| t.dim(0).unwrap_or(0) > 0)
+                    .cloned()
+                    .collect();
+                if !non_empty_imgs.is_empty() {
+                    let (spliced, _) = splice_eg2_image_embeds(
+                        &emb,
+                        &p.input_ids,
+                        self.image_token_id,
+                        &non_empty_imgs,
+                    )?;
+                    emb = spliced;
+                }
+                let non_empty_auds: Vec<Tensor> = m
+                    .eg2_audio_embeds
+                    .iter()
+                    .filter(|t| t.dim(0).unwrap_or(0) > 0)
+                    .cloned()
+                    .collect();
+                if !non_empty_auds.is_empty() {
+                    let (spliced, _) = splice_eg2_image_embeds(
+                        &emb,
+                        &p.input_ids,
+                        self.audio_token_id,
+                        &non_empty_auds,
+                    )?;
+                    emb = spliced;
+                }
+            }
+            if l_i < max_len {
+                let pad = Tensor::zeros((1, max_len - l_i, h), emb.dtype(), &self.device)?;
+                emb = Tensor::cat(&[&emb, &pad], 1)?;
+            }
+            item_embeds.push(emb.squeeze(0)?);
+
+            flat_mask.resize(flat_mask.len() + l_i, 1_u32);
+            flat_mask.resize(flat_mask.len() + (max_len - l_i), 0_u32);
+        }
+        let batch_embeds = Tensor::stack(&item_embeds, 0)?;
         let mask_u32 = Tensor::from_vec(flat_mask, (bsz, max_len), &self.device)?;
         let has_padding = passes.iter().any(|p| p.input_ids.len() < max_len);
         let mask_opt = if has_padding { Some(&mask_u32) } else { None };

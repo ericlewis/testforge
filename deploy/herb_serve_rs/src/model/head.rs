@@ -119,33 +119,6 @@ impl LayerScalarMix {
     /// Vectorized mix over packed `[total_qo_tokens, H]` FP32 taps for all items in a batch.
     /// Runs `O(n_sel)` fused kernels instead of `O(B * n_sel)`.
     fn mix_packed(&self, packed: &PackedTappedSpans, q_types: &[usize]) -> Result<Tensor> {
-        #[cfg(feature = "cuda")]
-        if let Some(ref stacked_bf16) = packed.stacked_bf16_taps {
-            if packed.item_windows.len() == 1 && stacked_bf16.device().is_cuda() {
-                let (_, w_start, w_len) = packed.item_windows[0];
-                let row_idx = if self.per_type {
-                    q_types.first().copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                return scalar_mix_rmsnorm_bf16_to_f32(
-                    stacked_bf16,
-                    &self.norms_stacked,
-                    &self.weights_gpu[row_idx],
-                    w_start,
-                    w_len,
-                    1e-6,
-                );
-            }
-        }
-        let n_sel = packed.layer_taps.len();
-        if n_sel == 0 {
-            bail!("LayerScalarMix received zero taps");
-        }
-        if packed.total_qo_tokens == 0 {
-            return Ok(packed.layer_taps[0].clone());
-        }
-
         let uniform_row = if !self.per_type {
             Some(0usize)
         } else if let Some(&first_qt) = q_types.first() {
@@ -157,6 +130,54 @@ impl LayerScalarMix {
         } else {
             Some(0usize)
         };
+
+        #[cfg(feature = "cuda")]
+        if let Some(ref stacked_bf16) = packed.stacked_bf16_taps {
+            if stacked_bf16.device().is_cuda() {
+                if packed.item_windows.len() == 1 {
+                    let (_, w_start, w_len) = packed.item_windows[0];
+                    let row_idx = if self.per_type {
+                        q_types.first().copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    return scalar_mix_rmsnorm_bf16_to_f32(
+                        stacked_bf16,
+                        &self.norms_stacked,
+                        &self.weights_gpu[row_idx],
+                        w_start,
+                        w_len,
+                        1e-6,
+                    );
+                }
+                if let Some(row_idx) = uniform_row {
+                    let cap = stacked_bf16.dim(1)?;
+                    if packed.total_qo_tokens > 0
+                        && packed.total_qo_tokens <= cap
+                        && packed
+                            .item_windows
+                            .iter()
+                            .all(|&(off, _, len)| off + len <= packed.total_qo_tokens)
+                    {
+                        return scalar_mix_rmsnorm_bf16_to_f32(
+                            stacked_bf16,
+                            &self.norms_stacked,
+                            &self.weights_gpu[row_idx],
+                            0,
+                            packed.total_qo_tokens,
+                            1e-6,
+                        );
+                    }
+                }
+            }
+        }
+        let n_sel = packed.layer_taps.len();
+        if n_sel == 0 {
+            bail!("LayerScalarMix received zero taps");
+        }
+        if packed.total_qo_tokens == 0 {
+            return Ok(packed.layer_taps[0].clone());
+        }
 
         if let Some(row_idx) = uniform_row {
             let w = &self.weights[row_idx];
@@ -762,6 +783,15 @@ impl HybridSetAttentionHead {
         Ok(arc)
     }
 
+    fn extract_logits_list(out_batch: &HeadBatchOutputs) -> Result<Vec<Vec<f32>>> {
+        let logits_2d: Vec<Vec<f32>> = out_batch.logits_2d.to_vec2()?;
+        let mut out = Vec::with_capacity(out_batch.k_list.len());
+        for (b, row) in logits_2d.into_iter().enumerate() {
+            out.push(row[..out_batch.k_list[b]].to_vec());
+        }
+        Ok(out)
+    }
+
     pub fn score_tapped_batch(
         &self,
         item_taps: &[(usize, Vec<Tensor>)],
@@ -773,12 +803,22 @@ impl HybridSetAttentionHead {
             return Ok(Vec::new());
         }
         let out_batch = self.score_tapped_batch_with_vecs(item_taps, q_spans, o_spans_list, q_types)?;
-        let logits_2d: Vec<Vec<f32>> = out_batch.logits_2d.to_vec2()?;
-        let mut out = Vec::with_capacity(out_batch.k_list.len());
-        for (b, row) in logits_2d.into_iter().enumerate() {
-            out.push(row[..out_batch.k_list[b]].to_vec());
+        Self::extract_logits_list(&out_batch)
+    }
+
+    /// Batched hot-path scoring directly from [`PackedTappedSpans`].
+    pub fn score_packed_batch(
+        &self,
+        packed: &PackedTappedSpans,
+        q_spans: &[(usize, usize)],
+        o_spans_list: &[Vec<(usize, usize)>],
+        q_types: &[usize],
+    ) -> Result<Vec<Vec<f32>>> {
+        if packed.item_windows.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let out_batch = self.score_packed_batch_with_vecs(packed, q_spans, o_spans_list, q_types)?;
+        Self::extract_logits_list(&out_batch)
     }
 
     /// Batched hot-path scoring directly from `PackedTappedSpans`.
@@ -793,11 +833,16 @@ impl HybridSetAttentionHead {
             Some(sm) => sm.mix_packed(packed, q_types)?,
             None => {
                 if let Some(ref stacked) = packed.stacked_bf16_taps {
-                    let (_, w_start, w_len) = packed.item_windows[0];
                     let n_taps = stacked.dim(0)?;
+                    let (start, len) = if packed.item_windows.len() == 1 {
+                        let (_, ws, wl) = packed.item_windows[0];
+                        (ws, wl)
+                    } else {
+                        (0, packed.total_qo_tokens)
+                    };
                     stacked
                         .i(n_taps - 1)?
-                        .narrow(0, w_start, w_len)?
+                        .narrow(0, start, len)?
                         .contiguous()?
                         .to_dtype(DType::F32)?
                 } else {

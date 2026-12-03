@@ -15,18 +15,36 @@
 //!   `language_model.norm` + `embedding_projection` (`[B, L, 768]`) and `pool_embedding_768` (`[B, 768]`).
 
 use anyhow::{bail, Context, Result};
-use candle_core::{DType, Device, Tensor, D};
+use candle_core::{DType, Device, IndexOp, Tensor, D};
 use candle_nn::{embedding, rotary_emb, Embedding, Linear, Module, VarBuilder};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+use std::sync::Mutex;
 use std::sync::{Arc, RwLock};
 
-use crate::config::Eg2TextConfig;
+use crate::config::{AccelConfig, Eg2TextConfig};
 use crate::model::nn_ops::l2_normalize_last_dim;
+use crate::model::omni_v3::build_shared_state_block_diag_mask;
+#[cfg(feature = "cuda")]
+use crate::model::quant::cuda_graph::disable_single_stream_event_tracking;
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+use crate::model::quant::cuda_graph::{
+    select_seq_bucket, select_strict_seq_bucket, CudaGraphBucketCache, GraphBucketKey,
+    DEFAULT_SEQ_BUCKETS,
+};
+use crate::model::quant::cuda_graph::is_capture_safe_device;
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+use crate::model::quant::fp8_gemm::copy_bf16_into_view;
 use crate::model::quant::{try_rmsnorm_bf16_cuda, Eg2Fp8Workspace, Eg2Linear};
+use crate::model::ultrabert::PackedTappedSpans;
 
 const DEFAULT_SDPA_Q_BLOCK: usize = 256;
 const DEFAULT_SDPA_KV_BLOCK: usize = 512;
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+const BATCH_VARLEN_BUCKETS: &[usize] = &[96, 128, 192, 256, 384, 512, 768, 1024];
+#[cfg(all(feature = "cuda", feature = "flash-attn"))]
+const BATCH_MAX_SEG_BUCKETS: &[usize] = &[64, 128, 256, 384, 512, 1024];
 
 fn rms_norm_unit_var(x: &Tensor, eps: f64) -> Result<(Tensor, DType)> {
     let orig_dtype = x.dtype();
@@ -996,20 +1014,37 @@ impl Eg2TextAttention {
         pad_mask: Option<&Tensor>,
         pre_norm: Option<&Eg2RmsNorm>,
     ) -> Result<Tensor> {
+        self.forward_with_pre_norm_window(hidden_states, cos, sin, pad_mask, true, pre_norm)
+    }
+
+    pub fn forward_with_pre_norm_window(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        pad_mask: Option<&Tensor>,
+        enforce_sliding_window: bool,
+        pre_norm: Option<&Eg2RmsNorm>,
+    ) -> Result<Tensor> {
         let (b, l, _h) = hidden_states.dims3()?;
         let (q, k, v) = self.compute_qkv_and_norms(hidden_states, pre_norm)?;
+        let win = if enforce_sliding_window {
+            self.sliding_window
+        } else {
+            None
+        };
 
         #[cfg(feature = "flash-attn")]
         if pad_mask.is_none()
             && hidden_states.device().is_cuda()
             && q.dtype() == DType::BF16
-            && ((self.head_dim == 256) || (self.head_dim == 512 && self.sliding_window.is_none()))
+            && ((self.head_dim == 256) || (self.head_dim == 512 && win.is_none()))
         {
             let q = rotary_emb::rope_thd(&q.contiguous()?, cos, sin)?;
             let k = rotary_emb::rope_thd(&k.contiguous()?, cos, sin)?;
             let v = v.contiguous()?;
             // Because q_norm and k_norm normalize Q/K to unit RMS, EmbeddingGemma2Attention sets scaling=1.0.
-            let attn_out = match self.sliding_window {
+            let attn_out = match win {
                 Some(w) => candle_flash_attn::flash_attn_windowed(
                     &q,
                     &k,
@@ -1032,16 +1067,32 @@ impl Eg2TextAttention {
         let k = rotary_emb::rope(&k, cos, sin)?;
 
         // Because q_norm and k_norm normalize Q/K to unit RMS, EmbeddingGemma2Attention sets scaling=1.0.
-        let attn = tiled_sdpa_bidirectional(
-            &q,
-            &k,
-            &v,
-            pad_mask,
-            self.sliding_window,
-            1.0,
-            DEFAULT_SDPA_Q_BLOCK,
-            DEFAULT_SDPA_KV_BLOCK,
-        )?;
+        let attn = if !enforce_sliding_window
+            && pad_mask.is_some()
+            && hidden_states.device().is_cuda()
+            && l <= 1024
+        {
+            let k_exp = expand_kv_block_for_mqa(&k, self.num_heads, self.num_kv_heads)?;
+            let v_exp = expand_kv_block_for_mqa(&v, self.num_heads, self.num_kv_heads)?;
+            let scores32 = q
+                .matmul(&k_exp.transpose(2, 3)?.contiguous()?)?
+                .to_dtype(DType::F32)?;
+            let mask_f32 = pad_mask.unwrap().to_dtype(DType::F32)?;
+            let probs = candle_nn::ops::softmax_last_dim(&scores32.broadcast_add(&mask_f32)?)?
+                .to_dtype(q.dtype())?;
+            probs.matmul(&v_exp)?
+        } else {
+            tiled_sdpa_bidirectional(
+                &q,
+                &k,
+                &v,
+                pad_mask,
+                win,
+                1.0,
+                DEFAULT_SDPA_Q_BLOCK,
+                DEFAULT_SDPA_KV_BLOCK,
+            )?
+        };
         let attn = attn
             .transpose(1, 2)?
             .contiguous()?
@@ -1176,6 +1227,25 @@ impl Eg2EncoderLayer {
         self.forward_post_attn(hidden_states, &attn, per_layer_input)
     }
 
+    pub fn forward_custom_mask(
+        &self,
+        hidden_states: &Tensor,
+        per_layer_input: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: &Tensor,
+    ) -> Result<Tensor> {
+        let attn = self.self_attn.forward_with_pre_norm_window(
+            hidden_states,
+            cos,
+            sin,
+            Some(mask),
+            false,
+            Some(&self.norms.input_layernorm),
+        )?;
+        self.forward_post_attn(hidden_states, &attn, per_layer_input)
+    }
+
     #[cfg(feature = "flash-attn")]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_varlen(
@@ -1260,6 +1330,15 @@ pub struct Eg2TextModel {
     pub norm: Eg2RmsNorm,
     pub embedding_projection: Linear,
     rope_cache: RwLock<HashMap<(usize, u64), (Tensor, Tensor)>>,
+    #[allow(dead_code)]
+    rope_bucket_cache: RwLock<HashMap<usize, HashMap<(usize, u64), (Tensor, Tensor)>>>,
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    taps_arena_cache: Mutex<HashMap<(Vec<usize>, usize), Tensor>>,
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    graph_cache: Mutex<CudaGraphBucketCache<GraphBucketKey>>,
+    cuda_graph_enabled: bool,
+    #[allow(dead_code)]
+    native_fp8_enabled: bool,
     pub dtype: DType,
     pub device: Device,
 }
@@ -1314,6 +1393,23 @@ impl Eg2TextModel {
         let proj_vb = f32_vb.map(resolve_eg2_root).unwrap_or_else(|| root_vb.clone());
         let dtype = root_vb.dtype();
         let device = root_vb.device().clone();
+        let accel = AccelConfig::from_env();
+        #[cfg(feature = "cuda")]
+        if accel.cuda_graph && device.is_cuda() {
+            // SAFETY: herb-serve executes all CUDA work on a single dedicated stream/worker.
+            unsafe {
+                let _ = disable_single_stream_event_tracking(&device);
+            }
+        }
+        let native_fp8_enabled = fp8_ws.is_some();
+        let cuda_graph_enabled = accel.cuda_graph
+            && !native_fp8_enabled
+            && device.is_cuda()
+            && dtype == DType::BF16
+            && is_capture_safe_device(&device);
+        if cuda_graph_enabled {
+            tracing::info!("Enabled CUDA Graph bucket capture on EG2 text backbone");
+        }
 
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, root_vb.pp("embed_tokens"))
             .context("loading language_model.embed_tokens")?;
@@ -1394,6 +1490,13 @@ impl Eg2TextModel {
             norm,
             embedding_projection,
             rope_cache: RwLock::new(HashMap::new()),
+            rope_bucket_cache: RwLock::new(HashMap::new()),
+            #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+            taps_arena_cache: Mutex::new(HashMap::new()),
+            #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+            graph_cache: Mutex::new(CudaGraphBucketCache::new(32)),
+            cuda_graph_enabled,
+            native_fp8_enabled,
             dtype,
             device,
         })
@@ -1402,8 +1505,7 @@ impl Eg2TextModel {
     /// Embed `[B, L]` token IDs and apply EG2 `sqrt(hidden_size)` scaling in `embed_tokens` dtype.
     pub fn embed_tokens_scaled(&self, input_ids: &Tensor) -> Result<Tensor> {
         let emb = self.embed_tokens.forward(input_ids)?;
-        let scale = Tensor::new(self.embed_scale as f32, emb.device())?.to_dtype(emb.dtype())?;
-        Ok(emb.broadcast_mul(&scale)?)
+        Ok(emb.affine(self.embed_scale, 0.0)?)
     }
 
     fn rope_for_spec(&self, head_dim: usize, theta: f64, seq_len: usize) -> Result<(Tensor, Tensor)> {
@@ -1652,6 +1754,560 @@ impl Eg2TextModel {
             }
         };
         Ok(l2_normalize_last_dim(&pooled, 1e-6)?)
+    }
+
+    pub fn is_cuda_graph_enabled(&self) -> bool {
+        self.cuda_graph_enabled
+    }
+
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    fn get_or_alloc_taps_arena(
+        &self,
+        tap_indices: &[usize],
+        seq_bucket: usize,
+    ) -> Result<Tensor> {
+        let mut guard = self
+            .taps_arena_cache
+            .lock()
+            .map_err(|e| anyhow::anyhow!("taps_arena_cache poisoned: {e}"))?;
+        let key = (tap_indices.to_vec(), seq_bucket);
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+        let t = Tensor::zeros(
+            (tap_indices.len(), seq_bucket, self.config.hidden_size),
+            DType::BF16,
+            &self.device,
+        )?;
+        guard.insert(key, t.clone());
+        Ok(t)
+    }
+
+    fn validate_tap_indices(&self, tap_indices: &[usize]) -> Result<()> {
+        if tap_indices.is_empty() {
+            bail!("Eg2TextModel requires at least one tap index");
+        }
+        for &idx in tap_indices {
+            if idx >= self.layers.len() {
+                bail!(
+                    "Requested layer tap {idx} >= num_hidden_layers {}",
+                    self.layers.len()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn can_use_fa2_varlen(&self) -> bool {
+        cfg!(feature = "flash-attn")
+            && self.device.is_cuda()
+            && self.dtype == DType::BF16
+            && self.layers.iter().all(|layer| {
+                layer.self_attn.head_dim == 256
+                    || (layer.self_attn.head_dim == 512 && layer.self_attn.sliding_window.is_none())
+            })
+    }
+
+    fn rope_all_specs(&self, seq_len: usize) -> Result<HashMap<(usize, u64), (Tensor, Tensor)>> {
+        let mut out = HashMap::new();
+        for layer in &self.layers {
+            let key = (layer.self_attn.head_dim, layer.self_attn.rope_theta.to_bits());
+            if let std::collections::hash_map::Entry::Vacant(e) = out.entry(key) {
+                e.insert(self.rope_for_spec(
+                    layer.self_attn.head_dim,
+                    layer.self_attn.rope_theta,
+                    seq_len,
+                )?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    fn cached_rope_for_bucket(
+        &self,
+        seq_bucket: usize,
+    ) -> Result<HashMap<(usize, u64), (Tensor, Tensor)>> {
+        {
+            let guard = self.rope_bucket_cache.read().unwrap();
+            if let Some(hit) = guard.get(&seq_bucket) {
+                return Ok(hit.clone());
+            }
+        }
+        let fresh = self.rope_all_specs(seq_bucket)?;
+        let mut guard = self.rope_bucket_cache.write().unwrap();
+        Ok(guard.entry(seq_bucket).or_insert_with(|| fresh.clone()).clone())
+    }
+
+    fn pack_taps_to_span_bundle(
+        &self,
+        taps_2d: Vec<Tensor>, // each [total_tokens, H]
+        total_qo_tokens: usize,
+        item_windows: Vec<(usize, usize, usize)>,
+    ) -> Result<PackedTappedSpans> {
+        if self.device.is_cuda() && self.dtype == DType::BF16 {
+            let stacked = Tensor::stack(&taps_2d, 0)?.contiguous()?;
+            Ok(PackedTappedSpans {
+                layer_taps: Vec::new(),
+                stacked_bf16_taps: Some(stacked),
+                item_windows,
+                total_qo_tokens,
+            })
+        } else {
+            let mut layer_taps = Vec::with_capacity(taps_2d.len());
+            for t in taps_2d {
+                layer_taps.push(t.to_dtype(DType::F32)?);
+            }
+            Ok(PackedTappedSpans {
+                layer_taps,
+                stacked_bf16_taps: None,
+                item_windows,
+                total_qo_tokens,
+            })
+        }
+    }
+
+    /// Forward pass returning only pre-projection [`PackedTappedSpans`] for decision heads
+    /// (skips `language_model.norm` + `embedding_projection` and uses CUDA Graph buckets for `B=1`).
+    pub fn forward_text_ids_packed(
+        &self,
+        pass_ids: &[&[u32]],
+        tap_indices: &[usize],
+    ) -> Result<PackedTappedSpans> {
+        self.validate_tap_indices(tap_indices)?;
+        if pass_ids.is_empty() {
+            bail!("forward_text_ids_packed requires non-empty pass_ids");
+        }
+        let wanted_set: HashSet<usize> = tap_indices.iter().copied().collect();
+
+        if pass_ids.len() == 1 {
+            let ids = pass_ids[0];
+            let len = ids.len();
+            if len == 0 {
+                bail!("Empty token slice passed to EG2");
+            }
+            if len > self.config.max_position_embeddings {
+                bail!(
+                    "Sequence length {len} exceeds EG2 max_position_embeddings {}",
+                    self.config.max_position_embeddings
+                );
+            }
+
+            #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+            if self.cuda_graph_enabled && self.can_use_fa2_varlen() {
+                if let Some(seq_bucket) = select_strict_seq_bucket(len, DEFAULT_SEQ_BUCKETS) {
+                    if seq_bucket <= self.config.max_position_embeddings {
+                        let mut padded_ids = Vec::with_capacity(seq_bucket);
+                        padded_ids.extend_from_slice(ids);
+                        padded_ids.resize(seq_bucket, 0);
+                        let cu_arr = [0u32, len as u32, seq_bucket as u32];
+                        let rope_tok = self.cached_rope_for_bucket(seq_bucket)?;
+                        let n_taps = tap_indices.len();
+                        let taps_arena = self.get_or_alloc_taps_arena(tap_indices, seq_bucket)?;
+                        let mut layer_to_tap_slot: HashMap<usize, usize> =
+                            HashMap::with_capacity(n_taps);
+                        for (slot, &idx) in tap_indices.iter().enumerate() {
+                            layer_to_tap_slot.insert(idx, slot);
+                        }
+                        let tag = tap_indices
+                            .iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let key = GraphBucketKey::new(Some(&tag), 1, seq_bucket);
+                        let mut cache = self
+                            .graph_cache
+                            .lock()
+                            .map_err(|e| anyhow::anyhow!("eg2 graph_cache lock poisoned: {e}"))?;
+                        cache.run_or_capture_u32_slices_static_out(
+                            key,
+                            &self.device,
+                            &padded_ids,
+                            &cu_arr,
+                            &taps_arena,
+                            |ids_v, cu_v| {
+                                let mut h = self.embed_tokens_scaled(ids_v)?.unsqueeze(0)?;
+                                let per_layer_inputs = self.ple.forward(&h)?;
+                                for (idx, layer) in self.layers.iter().enumerate() {
+                                    let ple_i =
+                                        PleModelProjection::slice_layer(&per_layer_inputs, idx)?;
+                                    let spec_key = (
+                                        layer.self_attn.head_dim,
+                                        layer.self_attn.rope_theta.to_bits(),
+                                    );
+                                    let (cos_t, sin_t) = &rope_tok[&spec_key];
+                                    h = layer.forward_varlen(
+                                        &h,
+                                        &ple_i,
+                                        cos_t,
+                                        sin_t,
+                                        cu_v,
+                                        seq_bucket,
+                                    )?;
+                                    if let Some(&slot) = layer_to_tap_slot.get(&idx) {
+                                        copy_bf16_into_view(&h.squeeze(0)?, &taps_arena.i(slot)?)?;
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        return Ok(PackedTappedSpans {
+                            layer_taps: Vec::new(),
+                            stacked_bf16_taps: Some(taps_arena),
+                            item_windows: vec![(0, 0, len)],
+                            total_qo_tokens: len,
+                        });
+                    }
+                }
+            }
+
+            let ids_t = Tensor::from_slice(ids, (1, len), &self.device)?;
+            let mut hidden_states = self.embed_tokens_scaled(&ids_t)?;
+            let per_layer_inputs = self.ple.forward(&hidden_states)?;
+            let rope_by_spec = self.rope_all_specs(len)?;
+            let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(wanted_set.len());
+            for (idx, layer) in self.layers.iter().enumerate() {
+                let ple_i = PleModelProjection::slice_layer(&per_layer_inputs, idx)?;
+                let spec_key = (layer.self_attn.head_dim, layer.self_attn.rope_theta.to_bits());
+                let (cos, sin) = rope_by_spec.get(&spec_key).expect("RoPE spec");
+                hidden_states = layer.forward(&hidden_states, &ple_i, cos, sin, None)?;
+                if wanted_set.contains(&idx) {
+                    captured.insert(idx, hidden_states.squeeze(0)?);
+                }
+            }
+            let mut ordered = Vec::with_capacity(tap_indices.len());
+            for &idx in tap_indices {
+                ordered.push(captured.remove(&idx).context("missing tap")?);
+            }
+            return self.pack_taps_to_span_bundle(ordered, len, vec![(0, 0, len)]);
+        }
+
+        // B > 1 packed varlen path (zero [B, max_len] padding or embedding projection)
+        #[cfg(feature = "flash-attn")]
+        if self.can_use_fa2_varlen() {
+            let bsz = pass_ids.len();
+            let mut flat_ids: Vec<u32> = Vec::new();
+            let mut pos_ids: Vec<u32> = Vec::new();
+            let mut cu_vec: Vec<u32> = Vec::with_capacity(bsz + 2);
+            cu_vec.push(0);
+            let mut max_seqlen = 0usize;
+            let mut item_windows = Vec::with_capacity(bsz);
+            for ids in pass_ids {
+                let len = ids.len();
+                if len > self.config.max_position_embeddings {
+                    bail!(
+                        "Sequence length {len} exceeds EG2 max_position_embeddings {}",
+                        self.config.max_position_embeddings
+                    );
+                }
+                let off = flat_ids.len();
+                flat_ids.extend_from_slice(ids);
+                for p in 0..len {
+                    pos_ids.push(p as u32);
+                }
+                max_seqlen = max_seqlen.max(len);
+                cu_vec.push(flat_ids.len() as u32);
+                item_windows.push((off, 0, len));
+            }
+            let total_valid = flat_ids.len();
+
+            #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+            if self.cuda_graph_enabled && self.can_use_fa2_varlen() && bsz <= 32 {
+                if let Some(seq_bucket) = select_strict_seq_bucket(total_valid, BATCH_VARLEN_BUCKETS)
+                {
+                    let tail_len = seq_bucket - total_valid;
+                    let seg_max = max_seqlen.max(tail_len);
+                    if let Some(max_seg_bucket) = select_seq_bucket(seg_max, BATCH_MAX_SEG_BUCKETS)
+                        .filter(|&m| m <= self.config.max_position_embeddings)
+                    {
+                        let mut packed_in = Vec::with_capacity(2 * seq_bucket);
+                        packed_in.extend_from_slice(&flat_ids);
+                        packed_in.resize(seq_bucket, 0);
+                        packed_in.extend_from_slice(&pos_ids);
+                        packed_in.resize(2 * seq_bucket, 0);
+                        let mut cu_arr = cu_vec.clone();
+                        cu_arr.push(seq_bucket as u32);
+
+                        let rope_base = self.cached_rope_for_bucket(max_seg_bucket)?;
+                        let n_taps = tap_indices.len();
+                        let taps_arena = self.get_or_alloc_taps_arena(tap_indices, seq_bucket)?;
+                        let mut layer_to_tap_slot: HashMap<usize, usize> =
+                            HashMap::with_capacity(n_taps);
+                        for (slot, &idx) in tap_indices.iter().enumerate() {
+                            layer_to_tap_slot.insert(idx, slot);
+                        }
+                        let tag = format!(
+                            "{}_m{}",
+                            tap_indices
+                                .iter()
+                                .map(|i| i.to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            max_seg_bucket
+                        );
+                        let key = GraphBucketKey::new(Some(&tag), bsz, seq_bucket);
+                        let mut cache = self
+                            .graph_cache
+                            .lock()
+                            .map_err(|e| anyhow::anyhow!("eg2 graph_cache lock poisoned: {e}"))?;
+                        cache.run_or_capture_u32_slices_static_out(
+                            key,
+                            &self.device,
+                            &packed_in,
+                            &cu_arr,
+                            &taps_arena,
+                            |in_a_v, cu_v| {
+                                let ids_v = in_a_v.narrow(0, 0, seq_bucket)?;
+                                let pos_v = in_a_v.narrow(0, seq_bucket, seq_bucket)?;
+                                let mut packed_rope = HashMap::with_capacity(rope_base.len());
+                                for (&spec_key, (c, s)) in &rope_base {
+                                    packed_rope.insert(
+                                        spec_key,
+                                        (
+                                            c.index_select(&pos_v, 0)?,
+                                            s.index_select(&pos_v, 0)?,
+                                        ),
+                                    );
+                                }
+                                let mut h = self.embed_tokens_scaled(&ids_v)?.unsqueeze(0)?;
+                                let per_layer_inputs = self.ple.forward(&h)?;
+                                for (idx, layer) in self.layers.iter().enumerate() {
+                                    let ple_i =
+                                        PleModelProjection::slice_layer(&per_layer_inputs, idx)?;
+                                    let spec_key = (
+                                        layer.self_attn.head_dim,
+                                        layer.self_attn.rope_theta.to_bits(),
+                                    );
+                                    let (cos_p, sin_p) = &packed_rope[&spec_key];
+                                    h = layer.forward_varlen(
+                                        &h,
+                                        &ple_i,
+                                        cos_p,
+                                        sin_p,
+                                        cu_v,
+                                        max_seg_bucket,
+                                    )?;
+                                    if let Some(&slot) = layer_to_tap_slot.get(&idx) {
+                                        copy_bf16_into_view(&h.squeeze(0)?, &taps_arena.i(slot)?)?;
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        return Ok(PackedTappedSpans {
+                            layer_taps: Vec::new(),
+                            stacked_bf16_taps: Some(taps_arena),
+                            item_windows,
+                            total_qo_tokens: total_valid,
+                        });
+                    }
+                }
+            }
+
+            let ids_t = Tensor::from_vec(flat_ids, total_valid, &self.device)?;
+            let pos_t = Tensor::from_vec(pos_ids, total_valid, &self.device)?;
+            let cu_t = Tensor::from_vec(cu_vec, pass_ids.len() + 1, &self.device)?;
+            let rope_base = self.rope_all_specs(max_seqlen)?;
+            let mut packed_rope = HashMap::with_capacity(rope_base.len());
+            for (&key, (c, s)) in &rope_base {
+                packed_rope.insert(
+                    key,
+                    (
+                        c.index_select(&pos_t, 0)?.contiguous()?,
+                        s.index_select(&pos_t, 0)?.contiguous()?,
+                    ),
+                );
+            }
+            let mut hidden_states = self.embed_tokens_scaled(&ids_t)?.unsqueeze(0)?;
+            let per_layer_inputs = self.ple.forward(&hidden_states)?;
+            let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(wanted_set.len());
+            for (idx, layer) in self.layers.iter().enumerate() {
+                let ple_i = PleModelProjection::slice_layer(&per_layer_inputs, idx)?;
+                let spec_key = (layer.self_attn.head_dim, layer.self_attn.rope_theta.to_bits());
+                let (cos_p, sin_p) = packed_rope.get(&spec_key).expect("packed RoPE spec");
+                hidden_states = layer.forward_varlen(
+                    &hidden_states,
+                    &ple_i,
+                    cos_p,
+                    sin_p,
+                    &cu_t,
+                    max_seqlen,
+                )?;
+                if wanted_set.contains(&idx) {
+                    captured.insert(idx, hidden_states.squeeze(0)?);
+                }
+            }
+            let mut ordered = Vec::with_capacity(tap_indices.len());
+            for &idx in tap_indices {
+                ordered.push(captured.remove(&idx).context("missing varlen tap")?);
+            }
+            return self.pack_taps_to_span_bundle(ordered, total_valid, item_windows);
+        }
+
+        // Generic CPU / F32 fallback
+        let bsz = pass_ids.len();
+        let max_len = pass_ids.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut flat_ids = Vec::with_capacity(bsz * max_len);
+        let mut flat_mask = Vec::with_capacity(bsz * max_len);
+        let mut item_windows = Vec::with_capacity(bsz);
+        let mut total_valid = 0usize;
+        for ids in pass_ids {
+            let l_i = ids.len();
+            flat_ids.extend_from_slice(ids);
+            flat_ids.resize(flat_ids.len() + (max_len - l_i), 0);
+            flat_mask.resize(flat_mask.len() + l_i, 1_u32);
+            flat_mask.resize(flat_mask.len() + (max_len - l_i), 0_u32);
+            item_windows.push((total_valid, 0, l_i));
+            total_valid += l_i;
+        }
+        let ids_t = Tensor::from_vec(flat_ids, (bsz, max_len), &self.device)?;
+        let mask_t = Tensor::from_vec(flat_mask, (bsz, max_len), &self.device)?;
+        let out = self.forward_with_taps(&ids_t, Some(&mask_t), Some(tap_indices))?;
+        let mut packed_taps = Vec::with_capacity(out.tapped_layers.len());
+        for (_, t) in out.tapped_layers {
+            let mut rows = Vec::with_capacity(bsz);
+            for (b, ids) in pass_ids.iter().enumerate() {
+                rows.push(t.i(b)?.narrow(0, 0, ids.len())?.contiguous()?);
+            }
+            packed_taps.push(Tensor::cat(&rows, 0)?);
+        }
+        self.pack_taps_to_span_bundle(packed_taps, total_valid, item_windows)
+    }
+
+    /// Packed single-pass shared-state forward for sibling decision questions sharing `[0..prefix_len)`.
+    ///
+    /// Isolates `prefix` attention to `[0..prefix_len)` while letting each `suffix_k` attend to
+    /// `prefix` + itself with logical RoPE positions `prefix_len..prefix_len + ql_k` and window masking.
+    pub fn forward_shared_state_packed(
+        &self,
+        prefix_ids: &[u32],
+        suffixes: &[&[u32]],
+        tap_indices: &[usize],
+    ) -> Result<PackedTappedSpans> {
+        self.validate_tap_indices(tap_indices)?;
+        if prefix_ids.is_empty() || suffixes.is_empty() {
+            bail!("forward_shared_state_packed requires non-empty prefix and suffixes");
+        }
+        let prefix_len = prefix_ids.len();
+        let q_lens: Vec<usize> = suffixes.iter().map(|s| s.len()).collect();
+        let sum_suffix: usize = q_lens.iter().sum();
+        let total_len = prefix_len + sum_suffix;
+        let max_logical_len = prefix_len + q_lens.iter().copied().max().unwrap_or(0);
+        if max_logical_len > self.config.max_position_embeddings {
+            bail!(
+                "Shared-state logical length {max_logical_len} exceeds EG2 max_position_embeddings {}",
+                self.config.max_position_embeddings
+            );
+        }
+
+        let mut all_ids = Vec::with_capacity(total_len);
+        all_ids.extend_from_slice(prefix_ids);
+        let mut pos_ids = Vec::with_capacity(total_len);
+        for p in 0..prefix_len {
+            pos_ids.push(p as u32);
+        }
+        let mut item_windows = Vec::with_capacity(suffixes.len());
+        let mut off = 0usize;
+        for s in suffixes {
+            all_ids.extend_from_slice(s);
+            for q in 0..s.len() {
+                pos_ids.push((prefix_len + q) as u32);
+            }
+            item_windows.push((off, prefix_len, s.len()));
+            off += s.len();
+        }
+
+        let full_mask = build_shared_state_block_diag_mask(prefix_len, &q_lens, &self.device)?;
+        let min_sliding = self
+            .layers
+            .iter()
+            .filter_map(|l| l.self_attn.sliding_window)
+            .min();
+        let win_mask = match min_sliding {
+            Some(w) if max_logical_len > w + 1 => {
+                // Build exact block-diag AND logical sliding-window mask when sequence > w.
+                let mut data = vec![-1e9_f32; total_len * total_len];
+                for r in 0..prefix_len {
+                    let row = r * total_len;
+                    for c in 0..prefix_len {
+                        if r.abs_diff(c) <= w {
+                            data[row + c] = 0.0;
+                        }
+                    }
+                }
+                let mut cursor = prefix_len;
+                for &ql in &q_lens {
+                    let end = cursor + ql;
+                    for r in cursor..end {
+                        let row = r * total_len;
+                        let pr = pos_ids[r] as usize;
+                        for c in 0..prefix_len {
+                            if pr.abs_diff(c) <= w {
+                                data[row + c] = 0.0;
+                            }
+                        }
+                        for c in cursor..end {
+                            let pc = pos_ids[c] as usize;
+                            if pr.abs_diff(pc) <= w {
+                                data[row + c] = 0.0;
+                            }
+                        }
+                    }
+                    cursor = end;
+                }
+                Some(Tensor::from_vec(
+                    data,
+                    (1, 1, total_len, total_len),
+                    &self.device,
+                )?)
+            }
+            _ => None,
+        };
+
+        let pos_t = Tensor::from_vec(pos_ids, total_len, &self.device)?;
+        let rope_base = self.rope_all_specs(max_logical_len)?;
+        let mut packed_rope = HashMap::with_capacity(rope_base.len());
+        for (&key, (c, s)) in &rope_base {
+            packed_rope.insert(
+                key,
+                (
+                    c.index_select(&pos_t, 0)?.contiguous()?,
+                    s.index_select(&pos_t, 0)?.contiguous()?,
+                ),
+            );
+        }
+
+        let ids_t = Tensor::from_vec(all_ids, (1, total_len), &self.device)?;
+        let mut hidden_states = self.embed_tokens_scaled(&ids_t)?;
+        let per_layer_inputs = self.ple.forward(&hidden_states)?;
+        let wanted_set: HashSet<usize> = tap_indices.iter().copied().collect();
+        let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(wanted_set.len());
+
+        for (idx, layer) in self.layers.iter().enumerate() {
+            let ple_i = PleModelProjection::slice_layer(&per_layer_inputs, idx)?;
+            let spec_key = (layer.self_attn.head_dim, layer.self_attn.rope_theta.to_bits());
+            let (cos_p, sin_p) = packed_rope.get(&spec_key).expect("shared RoPE spec");
+            let mask_ref = if layer.self_attn.sliding_window.is_some() {
+                win_mask.as_ref().unwrap_or(&full_mask)
+            } else {
+                &full_mask
+            };
+            hidden_states = layer.forward_custom_mask(&hidden_states, &ple_i, cos_p, sin_p, mask_ref)?;
+            if wanted_set.contains(&idx) {
+                let suffix_only = hidden_states
+                    .squeeze(0)?
+                    .narrow(0, prefix_len, sum_suffix)?
+                    .contiguous()?;
+                captured.insert(idx, suffix_only);
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(tap_indices.len());
+        for &idx in tap_indices {
+            ordered.push(captured.remove(&idx).context("missing shared-state tap")?);
+        }
+        self.pack_taps_to_span_bundle(ordered, sum_suffix, item_windows)
     }
 }
 
@@ -2503,6 +3159,97 @@ mod tests {
                     "varlen FA2 batch row {bi} tap {ti} cos={tap_cos}, max_diff={tap_diff}, scale={tap_scale}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    #[test]
+    fn cuda_graph_eg2_single_and_varlen_batch_bit_identical() -> Result<()> {
+        let dev = Device::new_cuda_with_stream(0)?;
+        let mut cfg = tiny_eg2_text_config(6, 512);
+        cfg.vocab_size = 256;
+        cfg.hidden_size = 512;
+        cfg.embedding_dim = 768;
+        cfg.intermediate_size = 1024;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+        cfg.hidden_size_per_layer_input = 512;
+        cfg.max_position_embeddings = 2048;
+        cfg.per_layer_config.clear();
+        cfg.per_layer_config.insert(
+            "05".into(),
+            Eg2PerLayerConfig {
+                head_dim: Some(512),
+                num_key_value_heads: Some(1),
+            },
+        );
+
+        let raw_f32 = build_synthetic_eg2_tensors(&cfg, &dev)?;
+        let mut bf16_map = HashMap::with_capacity(raw_f32.len());
+        for (k, v) in &raw_f32 {
+            bf16_map.insert(k.clone(), v.to_dtype(DType::BF16)?);
+        }
+        let vb_bf16 = VarBuilder::from_tensors(bf16_map, DType::BF16, &dev);
+        let vb_f32 = VarBuilder::from_tensors(raw_f32, DType::F32, &dev);
+
+        let eager = Eg2TextModel::load_with_f32_head_proj_and_fp8(
+            &cfg,
+            vb_bf16.clone(),
+            Some(vb_f32.clone()),
+            None,
+        )?;
+        let mut graph = Eg2TextModel::load_with_f32_head_proj_and_fp8(
+            &cfg,
+            vb_bf16,
+            Some(vb_f32),
+            None,
+        )?;
+        unsafe {
+            let _ = disable_single_stream_event_tracking(&dev);
+        }
+        graph.cuda_graph_enabled = true;
+
+        let taps = [1usize, 3, 5];
+        // 1. B=1 capture + second request replay with different length in same bucket (<=80)
+        let s1: Vec<u32> = (0..67).map(|i| ((i * 7 + 5) % 250 + 1) as u32).collect();
+        let s2: Vec<u32> = (0..73).map(|i| ((i * 11 + 3) % 250 + 1) as u32).collect();
+        for tok in [&s1, &s2] {
+            let e_out = eager.forward_text_ids_packed(&[tok.as_slice()], &taps)?;
+            let g_out = graph.forward_text_ids_packed(&[tok.as_slice()], &taps)?;
+            let es = e_out.stacked_bf16_taps.unwrap().to_dtype(DType::F32)?;
+            let gs = g_out
+                .stacked_bf16_taps
+                .unwrap()
+                .narrow(1, 0, tok.len())?
+                .to_dtype(DType::F32)?;
+            let diff = (&es - &gs)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(diff < 1e-4, "B=1 EG2 CUDA graph mismatch: diff={diff}");
+        }
+
+        // 2. B=3 varlen batch capture + replay with altered token lengths in same bucket
+        let b1_a: Vec<u32> = (0..45).map(|i| ((i * 3 + 7) % 250 + 1) as u32).collect();
+        let b1_b: Vec<u32> = (0..70).map(|i| ((i * 5 + 9) % 250 + 1) as u32).collect();
+        let b1_c: Vec<u32> = (0..110).map(|i| ((i * 13 + 1) % 250 + 1) as u32).collect();
+        let b2_a: Vec<u32> = (0..52).map(|i| ((i * 9 + 2) % 250 + 1) as u32).collect();
+        let b2_b: Vec<u32> = (0..61).map(|i| ((i * 17 + 4) % 250 + 1) as u32).collect();
+        let b2_c: Vec<u32> = (0..98).map(|i| ((i * 19 + 8) % 250 + 1) as u32).collect();
+        for batch in [
+            [b1_a.as_slice(), b1_b.as_slice(), b1_c.as_slice()],
+            [b2_a.as_slice(), b2_b.as_slice(), b2_c.as_slice()],
+        ] {
+            let e_out = eager.forward_text_ids_packed(&batch, &taps)?;
+            let g_out = graph.forward_text_ids_packed(&batch, &taps)?;
+            assert_eq!(e_out.total_qo_tokens, g_out.total_qo_tokens);
+            let es = e_out.stacked_bf16_taps.unwrap().to_dtype(DType::F32)?;
+            let gs = g_out
+                .stacked_bf16_taps
+                .unwrap()
+                .narrow(1, 0, g_out.total_qo_tokens)?
+                .to_dtype(DType::F32)?;
+            let diff = (&es - &gs)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(diff < 1e-4, "B=3 varlen EG2 CUDA graph mismatch: diff={diff}");
         }
         Ok(())
     }
