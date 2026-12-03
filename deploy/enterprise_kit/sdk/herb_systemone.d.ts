@@ -6,11 +6,15 @@
 export type AnswerType = "noul" | "choice" | "score" | "box" | "span";
 export type SpanMode = "ner" | "pii" | "evidence" | "hallucination" | "custom";
 export type KnownAdapter = "router" | "guardrail_tool" | (string & {});
+export type CacheStatus = "HIT" | "MISS" | "BYPASS" | "PASS" | "SKIP" | (string & {});
 
 export interface ImageAsset {
   type: "image";
   format?: "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | null;
   data_base64?: string | null;
+  base64?: string | null;
+  b64?: string | null;
+  part?: string | null;
   url?: string | null;
   multipart_field?: string | null;
 }
@@ -19,7 +23,10 @@ export interface AudioAsset {
   type: "audio";
   format?: "wav" | "flac" | "mp3" | "ogg" | "webm" | "pcm" | null;
   data_base64?: string | null;
-  array?: number[] | null;
+  base64?: string | null;
+  b64?: string | null;
+  part?: string | null;
+  array?: number[] | number[][] | null;
   sampling_rate?: number | null;
   url?: string | null;
   multipart_field?: string | null;
@@ -82,6 +89,9 @@ export interface SystemOneRequest {
   state: unknown;
   assets?: Record<string, SystemOneAsset> | null;
   questions: Record<string, SystemOneQuestion>;
+  high_res?: boolean | null;
+  max_patches?: number | null;
+  sampling_rate?: number | null;
 }
 
 export interface Usage {
@@ -165,7 +175,8 @@ export interface SystemOneClientResult extends SystemOneResponse {
   headerModel: string | null;
   upstream: string | null;
   upstreamMs: number | null;
-  cache: string | null;
+  cache: CacheStatus | null;
+  cacheKey: string | null;
   noul(key: string): number;
   choice(key: string): string;
   score(key: string): number;
@@ -179,7 +190,7 @@ export interface ModelCapabilities {
   box: boolean;
   span: boolean;
   router: boolean;
-  guardrail_tool?: boolean;
+  guardrail_tool: boolean;
 }
 
 export interface HealthResponse {
@@ -188,6 +199,10 @@ export interface HealthResponse {
   backend: string;
   model: string;
   capabilities: ModelCapabilities;
+  cuda_graph: boolean;
+  native_fp8: boolean;
+  prefix_kv: boolean;
+  prefix_kv_supported: boolean;
 }
 
 export interface ModelMetadata {

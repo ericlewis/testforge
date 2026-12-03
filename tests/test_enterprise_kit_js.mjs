@@ -94,6 +94,7 @@ test("question builders and decide() cover all 5 primitives, adapters, no-store,
         "x-herb-upstream": "herb-omni-v3-rs",
         "x-herb-upstream-ms": "4.45",
         "x-herb-cache": "BYPASS",
+        "x-herb-cache-key": "deadbeef1234",
       },
     );
   };
@@ -156,6 +157,7 @@ test("question builders and decide() cover all 5 primitives, adapters, no-store,
   assert.equal(result.upstream, "herb-omni-v3-rs");
   assert.equal(result.upstreamMs, 4.45);
   assert.equal(result.cache, "BYPASS");
+  assert.equal(result.cacheKey, "deadbeef1234");
   assert.equal(result.usage.input_tokens, 144);
 
   assert.equal(result.noul("jailbreak"), 0.02);
@@ -177,6 +179,10 @@ test("health(), models(), noStore override, array asset guard, and evaluate() al
         device: "cuda:0",
         backend: "rust-candle",
         model: "herb-150m",
+        cuda_graph: true,
+        native_fp8: false,
+        prefix_kv: false,
+        prefix_kv_supported: true,
         capabilities: { vision: false, audio: false, box: false, span: true, router: true, guardrail_tool: true },
       });
     }
@@ -194,6 +200,10 @@ test("health(), models(), noStore override, array asset guard, and evaluate() al
 
   const client = new SystemOneClient({ baseUrl: "http://127.0.0.1:8000", fetchImpl: mockFetch });
   const health = await client.health();
+  assert.equal(health.cuda_graph, true);
+  assert.equal(health.native_fp8, false);
+  assert.equal(health.prefix_kv, false);
+  assert.equal(health.prefix_kv_supported, true);
   assert.equal(health.capabilities.guardrail_tool, true);
   assert.equal(seen[0].headers["Cache-Control"], "no-store");
 
@@ -296,6 +306,45 @@ test("parseServerTiming handles valid and empty inputs", () => {
   });
 });
 
+test("edge cache variants (HIT/MISS/BYPASS/PASS/SKIP), cacheKey, and audio sampling_rate parity", async () => {
+  const seen = [];
+  const cacheModes = ["HIT", "MISS", "BYPASS", "PASS", "SKIP"];
+  let idx = 0;
+  const mockFetch = async (_url, init) => {
+    seen.push({ headers: init.headers, body: JSON.parse(init.body) });
+    const cacheStatus = cacheModes[idx];
+    idx += 1;
+    return makeResponse(
+      200,
+      {
+        model: "herb-omni-v3",
+        answers: { audio_ok: { type: "noul", noul: 0.94 } },
+        usage: { input_tokens: 64 },
+      },
+      {
+        "x-herb-cache": cacheStatus,
+        "x-herb-cache-key": `ck_${cacheStatus.toLowerCase()}`,
+      },
+    );
+  };
+
+  const client = new SystemOneClient({ baseUrl: "https://herb.example.internal", fetchImpl: mockFetch });
+  for (const mode of cacheModes) {
+    const res = await client.decide({
+      model: "herb-omni-v3",
+      sampling_rate: 16000,
+      assets: { clip: { type: "audio", array: [0.0, 0.1, -0.1], sampling_rate: 16000 } },
+      state: { clip: "<clip>" },
+      questions: { audio_ok: noulQuestion("Clear speech?") },
+    });
+    assert.equal(res.cache, mode);
+    assert.equal(res.cacheKey, `ck_${mode.toLowerCase()}`);
+    assert.equal(res.noul("audio_ok"), 0.94);
+  }
+  assert.equal(seen[0].headers["TypeSafe-Danger-Zone-Audio"], "true");
+  assert.equal(seen[0].body.sampling_rate, 16000);
+});
+
 test("TypeScript declarations and runtime ESM enforce strict OpenAPI & stealth hygiene", () => {
   const mjsText = readFileSync(MJS_PATH, "utf-8");
   const dtsText = readFileSync(DTS_PATH, "utf-8");
@@ -303,6 +352,7 @@ test("TypeScript declarations and runtime ESM enforce strict OpenAPI & stealth h
 
   for (const sym of [
     "interface SystemOneRequest",
+    "sampling_rate?: number | null;",
     "interface SystemOneResponse",
     "interface NoulAnswer",
     "interface ChoiceAnswer",
@@ -310,6 +360,13 @@ test("TypeScript declarations and runtime ESM enforce strict OpenAPI & stealth h
     "interface BoxAnswer",
     "interface SpanAnswer",
     "interface HealthResponse",
+    "cuda_graph: boolean;",
+    "native_fp8: boolean;",
+    "prefix_kv: boolean;",
+    "prefix_kv_supported: boolean;",
+    "guardrail_tool: boolean;",
+    "cacheKey: string | null;",
+    '"HIT" | "MISS" | "BYPASS" | "PASS" | "SKIP"',
     "interface Usage",
     "readonly input_tokens: number;",
     "class SystemOneClient",

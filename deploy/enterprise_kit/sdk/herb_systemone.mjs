@@ -220,6 +220,7 @@ function wrapResponse(body, status, headers) {
     upstream: headers.get("x-herb-upstream") ?? null,
     upstreamMs: parseOptionalFloat(headers.get("x-herb-upstream-ms")),
     cache: headers.get("x-herb-cache") ?? null,
+    cacheKey: headers.get("x-herb-cache-key") ?? null,
     noul(key) {
       return Number(getTypedAnswer(key, "noul").noul);
     },
@@ -343,6 +344,9 @@ export class SystemOneClient {
       questions: payload.questions,
       ...(payload.adapter !== undefined ? { adapter: payload.adapter } : {}),
       ...(payload.assets !== undefined ? { assets: payload.assets } : {}),
+      ...(payload.high_res !== undefined ? { high_res: payload.high_res } : {}),
+      ...(payload.max_patches !== undefined ? { max_patches: payload.max_patches } : {}),
+      ...(payload.sampling_rate !== undefined ? { sampling_rate: payload.sampling_rate } : {}),
     };
 
     const extraHeaders = { ...(options.extraHeaders ?? {}) };
