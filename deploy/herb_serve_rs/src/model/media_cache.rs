@@ -187,6 +187,25 @@ pub fn raw_media_job_key(
     h.finalize()
 }
 
+/// Deterministic SHA-256 content key for a single image payload + vision preprocessing params.
+pub fn raw_image_asset_key(image_bytes: &[u8], patch_size: usize, patch_cap: usize) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"herb-raw-img-v1");
+    h.update_usize(patch_size);
+    h.update_usize(patch_cap);
+    h.update_usize(image_bytes.len());
+    h.update(image_bytes);
+    h.finalize()
+}
+
+/// Deterministic SHA-256 content key for a single decoded 16 kHz audio payload.
+pub fn raw_audio_asset_key(audio: &DecodedAudio) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"herb-raw-aud-v1");
+    h.update_f32_slice(&audio.samples_16k);
+    h.finalize()
+}
+
 /// Deterministic SHA-256 content key covering all preprocessed image patches/dims and audio mels.
 pub fn media_job_key(
     images: &[PreprocessedImage],
@@ -440,6 +459,32 @@ mod tests {
             prefix_kv_cache_key(&ids_a, Some("router")),
             prefix_kv_cache_key(&ids_a, Some("guardrail_tool"))
         );
+    }
+
+    #[test]
+    fn raw_single_asset_keys_distinguish_payloads_and_caps() {
+        let img_a = vec![1u8, 2, 3];
+        let img_b = vec![1u8, 2, 4];
+        let aud_a = DecodedAudio {
+            samples_16k: vec![0.1, -0.2],
+        };
+        let aud_b = DecodedAudio {
+            samples_16k: vec![0.1, -0.3],
+        };
+        assert_eq!(
+            raw_image_asset_key(&img_a, 16, 2520),
+            raw_image_asset_key(&img_a, 16, 2520)
+        );
+        assert_ne!(
+            raw_image_asset_key(&img_a, 16, 2520),
+            raw_image_asset_key(&img_b, 16, 2520)
+        );
+        assert_ne!(
+            raw_image_asset_key(&img_a, 16, 2520),
+            raw_image_asset_key(&img_a, 16, 512)
+        );
+        assert_eq!(raw_audio_asset_key(&aud_a), raw_audio_asset_key(&aud_a));
+        assert_ne!(raw_audio_asset_key(&aud_a), raw_audio_asset_key(&aud_b));
     }
 
     #[test]

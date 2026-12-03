@@ -17,6 +17,7 @@ use candle_nn::VarBuilder;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 
@@ -356,6 +357,8 @@ pub struct Eg2OmniRuntime {
     pub eoa_token_id: u32,
     pub audio_token_id: u32,
     pub pad_token_id: u32,
+    pub vision_encode_count: AtomicUsize,
+    pub audio_encode_count: AtomicUsize,
     pub device: Device,
     pub dtype: DType,
 }
@@ -492,9 +495,19 @@ impl Eg2OmniRuntime {
             eoa_token_id,
             audio_token_id,
             pad_token_id,
+            vision_encode_count: AtomicUsize::new(0),
+            audio_encode_count: AtomicUsize::new(0),
             device: device.clone(),
             dtype,
         })
+    }
+
+    pub fn vision_encode_count(&self) -> usize {
+        self.vision_encode_count.load(Ordering::Relaxed)
+    }
+
+    pub fn audio_encode_count(&self) -> usize {
+        self.audio_encode_count.load(Ordering::Relaxed)
     }
 
     pub fn num_layers(&self) -> usize {
@@ -543,6 +556,7 @@ impl Eg2OmniRuntime {
                     }
                 }
                 let pos_ids = Tensor::from_vec(pos_flat, (1, n_patches, 2), &self.device)?;
+                self.vision_encode_count.fetch_add(1, Ordering::Relaxed);
                 let vis_out = self.vision_model.forward_patches(&pv, &pos_ids)?;
                 let grid = *vis_out.grids.first().context("empty EG2 vision output")?;
                 let pre = vis_out
@@ -566,6 +580,7 @@ impl Eg2OmniRuntime {
                 let n_mels = if *t_mel > 0 { mel.len() / *t_mel } else { 128 };
                 let feat = Tensor::from_vec(mel.clone(), (1, *t_mel, n_mels), &self.device)?;
                 let mask_row: Vec<bool> = (0..*t_mel).map(|i| i < *valid_frames).collect();
+                self.audio_encode_count.fetch_add(1, Ordering::Relaxed);
                 let a_out = self.audio_model.forward_features(&feat, Some(&[mask_row]))?;
                 let emb = a_out
                     .valid_audio_embeds

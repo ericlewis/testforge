@@ -102,12 +102,14 @@ enum WorkerMsg {
 #[derive(Clone)]
 pub struct DynamicBatcher {
     tx: mpsc::Sender<WorkerMsg>,
+    drop_tx: std::sync::mpsc::Sender<Vec<Arc<MediaContext>>>,
 }
 
 impl DynamicBatcher {
     pub fn spawn(engine: Arc<HerbEngine>, cfg: BatcherConfig) -> Self {
         let cap = cfg.queue_capacity.max(64);
         let (tx, rx) = mpsc::channel::<WorkerMsg>(cap);
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<Vec<Arc<MediaContext>>>();
         let is_varlen = !engine.is_eg2()
             && cfg!(feature = "flash-attn")
             && engine.device.is_cuda()
@@ -118,10 +120,18 @@ impl DynamicBatcher {
 
         std::thread::Builder::new()
             .name("herb-batch-worker".to_string())
-            .spawn(move || worker_loop(engine, rx, cfg, is_varlen))
+            .spawn(move || worker_loop(engine, rx, drop_rx, cfg, is_varlen))
             .expect("failed to spawn herb-batch-worker thread");
 
-        Self { tx }
+        Self { tx, drop_tx }
+    }
+
+    /// Hand `Arc<MediaContext>` ownership back to the single CUDA batcher worker thread so
+    /// CUDA tensor drops (`CudaSlice::drop`) never execute on un-bound Tokio HTTP threads.
+    pub fn retire_media(&self, contexts: Vec<Arc<MediaContext>>) {
+        if !contexts.is_empty() {
+            let _ = self.drop_tx.send(contexts);
+        }
     }
 
     pub async fn encode_media(
@@ -387,253 +397,126 @@ fn drain_backlog_into_batch(
     }
 }
 
-fn worker_loop(
-    engine: Arc<HerbEngine>,
-    mut rx: mpsc::Receiver<WorkerMsg>,
-    cfg: BatcherConfig,
-    is_varlen: bool,
-) {
-    let max_b = cfg.max_batch_size.max(1);
-    let max_toks = cfg.max_batch_tokens.max(1);
-    let wait_dur = Duration::from_micros(cfg.batch_wait_us);
-    let mut pending: Option<WorkerMsg> = None;
-    let mut score_backlog: VecDeque<BatchItem> = VecDeque::new();
-    let mut concurrent_until: Option<Instant> = None;
-    let mut next_score_batch_id: u64 = 1;
+/// Anti-starvation cap: maximum consecutive infer rounds that may preempt waiting `EncodeMedia`
+/// before forcing 1 media encode step forward.
+const MAX_MEDIA_PREEMPT_ROUNDS: usize = 4;
+/// Anti-starvation wall-clock bound for a waiting `EncodeMedia` head job.
+const MAX_MEDIA_PREEMPT_WAIT: Duration = Duration::from_millis(600);
 
-    loop {
-        let had_prequeued = !score_backlog.is_empty() || pending.is_some();
-        let first_msg = if !score_backlog.is_empty() {
-            WorkerMsg::ScoreMany(Vec::new())
-        } else {
-            match pending.take() {
-                Some(msg) => msg,
-                None => match rx.blocking_recv() {
-                    Some(msg) => msg,
-                    None => break,
-                },
-            }
-        };
+struct WorkerBacklogs {
+    text_score: VecDeque<BatchItem>,
+    mm_score: VecDeque<BatchItem>,
+    prefix_score: VecDeque<PrefixScoreJob>,
+    box_single: VecDeque<BoxJob>,
+    box_media: VecDeque<BoxMediaJob>,
+    box_batch: VecDeque<BoxMediaBatchJob>,
+    span: VecDeque<SpanJob>,
+    media_encode: VecDeque<MediaEncodeJob>,
+}
 
-        if had_prequeued {
-            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+impl WorkerBacklogs {
+    fn new() -> Self {
+        Self {
+            text_score: VecDeque::new(),
+            mm_score: VecDeque::new(),
+            prefix_score: VecDeque::new(),
+            box_single: VecDeque::new(),
+            box_media: VecDeque::new(),
+            box_batch: VecDeque::new(),
+            span: VecDeque::new(),
+            media_encode: VecDeque::new(),
         }
-        let mut coalescing_active = concurrent_until
-            .map(|until| Instant::now() < until)
-            .unwrap_or(false);
+    }
 
-        match first_msg {
-            WorkerMsg::EncodeMedia(first_job) => {
-                const MAX_MEDIA_ITEMS: usize = 16;
-                let mut jobs = Vec::with_capacity(max_b.min(MAX_MEDIA_ITEMS));
-                let mut cur_imgs = first_job.images.len();
-                let mut cur_auds = first_job.audios.len();
-                jobs.push(first_job);
+    fn is_empty(&self) -> bool {
+        self.text_score.is_empty()
+            && self.mm_score.is_empty()
+            && self.prefix_score.is_empty()
+            && self.box_single.is_empty()
+            && self.box_media.is_empty()
+            && self.box_batch.is_empty()
+            && self.span.is_empty()
+            && self.media_encode.is_empty()
+    }
 
-                // Drain immediately queued EncodeMedia jobs without waiting
-                while jobs.len() < max_b && cur_imgs < MAX_MEDIA_ITEMS && cur_auds < MAX_MEDIA_ITEMS
-                {
-                    match rx.try_recv() {
-                        Ok(WorkerMsg::EncodeMedia(job)) => {
-                            coalescing_active = true;
-                            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                            if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
-                                && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
-                            {
-                                cur_imgs += job.images.len();
-                                cur_auds += job.audios.len();
-                                jobs.push(job);
-                            } else {
-                                pending = Some(WorkerMsg::EncodeMedia(job));
-                                break;
-                            }
-                        }
-                        Ok(other) => {
-                            coalescing_active = true;
-                            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                            pending = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
+    fn has_ready_infer(&self) -> bool {
+        !self.text_score.is_empty()
+            || !self.mm_score.is_empty()
+            || !self.box_batch.is_empty()
+            || !self.box_media.is_empty()
+            || !self.box_single.is_empty()
+            || !self.span.is_empty()
+            || !self.prefix_score.is_empty()
+    }
 
-                // Coalesce concurrent media bursts only when true concurrency is active
-                let media_wait = wait_dur.min(Duration::from_micros(250));
-                if coalescing_active
-                    && pending.is_none()
-                    && jobs.len() < max_b
-                    && cur_imgs < MAX_MEDIA_ITEMS
-                    && cur_auds < MAX_MEDIA_ITEMS
-                    && !media_wait.is_zero()
-                {
-                    let deadline = Instant::now() + media_wait;
-                    while jobs.len() < max_b
-                        && cur_imgs < MAX_MEDIA_ITEMS
-                        && cur_auds < MAX_MEDIA_ITEMS
-                        && Instant::now() < deadline
-                    {
-                        match rx.try_recv() {
-                            Ok(WorkerMsg::EncodeMedia(job)) => {
-                                concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                                if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
-                                    && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
-                                {
-                                    cur_imgs += job.images.len();
-                                    cur_auds += job.audios.len();
-                                    jobs.push(job);
-                                } else {
-                                    pending = Some(WorkerMsg::EncodeMedia(job));
-                                    break;
-                                }
-                            }
-                            Ok(other) => {
-                                concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                                pending = Some(other);
-                                break;
-                            }
-                            Err(mpsc::error::TryRecvError::Empty) => {
-                                let rem = deadline.saturating_duration_since(Instant::now());
-                                if rem.is_zero() {
-                                    break;
-                                }
-                                std::thread::sleep(rem.min(Duration::from_micros(50)));
-                            }
-                            Err(mpsc::error::TryRecvError::Disconnected) => break,
-                        }
-                    }
-                }
-
-                let refs: Vec<(&[PreprocessedImage], &[(Vec<f32>, usize, usize)])> = jobs
-                    .iter()
-                    .map(|j| (j.images.as_slice(), j.audios.as_slice()))
-                    .collect();
-                match engine.encode_preprocessed_media_batch(&refs) {
-                    Ok(ctxs) => {
-                        for (job, ctx) in jobs.into_iter().zip(ctxs.into_iter()) {
-                            if let (Some(k), Some(ref c)) = (job.cache_key, &ctx) {
-                                engine.media_cache.insert(k, c.clone());
-                            }
-                            let _ = job.reply.send(Ok(ctx));
-                        }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        for job in jobs {
-                            let _ = job.reply.send(Err(anyhow!("{msg}")));
-                        }
-                    }
-                }
-                if !rx.is_empty() {
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                }
-                continue;
-            }
-            WorkerMsg::Box(job) => {
-                let res = engine.predict_box_preprocessed(
-                    &job.state,
-                    &job.question,
-                    &job.image,
-                    job.parse_json_state,
-                );
-                let _ = job.reply.send(res);
-                if !rx.is_empty() {
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                }
-                continue;
-            }
-            WorkerMsg::BoxWithMedia(job) => {
-                let t_gpu = Instant::now();
-                let res = engine.predict_box_with_media(
-                    &job.state,
-                    &job.question,
-                    &job.media,
-                    job.parse_json_state,
-                );
-                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-                let _ = job.reply.send(res.map(|p| (p, gpu_ms)));
-                if !rx.is_empty() {
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                }
-                continue;
-            }
-            WorkerMsg::BoxBatchWithMedia(job) => {
-                let t_gpu = Instant::now();
-                let res = engine.predict_box_batch_with_media_keys(
-                    &job.state,
-                    &job.questions,
-                    &job.medias,
-                    job.media_keys.as_deref(),
-                    job.parse_json_state,
-                );
-                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-                let _ = job.reply.send(res.map(|ps| (ps, gpu_ms)));
-                if !rx.is_empty() {
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                }
-                continue;
-            }
-            WorkerMsg::Span(job) => {
-                let t_gpu = Instant::now();
-                let res = engine.predict_span(&job.req);
-                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-                let _ = job
-                    .reply
-                    .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
-                if !rx.is_empty() {
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                }
-                continue;
-            }
-            WorkerMsg::ScoreWithPrefix(job) => {
-                let t_gpu = Instant::now();
-                let res = {
-                    #[cfg(feature = "flash-attn")]
-                    {
-                        engine
-                            .encode_state_prefix_kv_for_adapter(
-                                &job.prefix_ids,
-                                job.adapter.as_deref(),
-                            )
-                            .and_then(|kv| {
-                                engine.score_batch_with_prefix_kv_for_adapter(
-                                    &kv,
-                                    &job.suffix_passes,
-                                    job.calibrate,
-                                    job.adapter.as_deref(),
-                                )
-                            })
-                    }
-                    #[cfg(not(feature = "flash-attn"))]
-                    {
-                        let _ = &job;
-                        Err(anyhow!(
-                            "1x prefix KV requires `--features cuda,flash-attn`"
-                        ))
-                    }
-                };
-                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-                let _ = job.reply.send(res.map(|logits| (logits, gpu_ms)));
-                if !rx.is_empty() {
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                }
-                continue;
-            }
+    fn push(&mut self, msg: WorkerMsg) {
+        match msg {
             WorkerMsg::ScoreMany(items) => {
-                score_backlog.extend(items);
+                for item in items {
+                    if !item.pass.use_vision() && !item.pass.use_audio() {
+                        self.text_score.push_back(item);
+                    } else {
+                        self.mm_score.push_back(item);
+                    }
+                }
             }
+            WorkerMsg::EncodeMedia(job) => self.media_encode.push_back(job),
+            WorkerMsg::Box(job) => self.box_single.push_back(job),
+            WorkerMsg::BoxWithMedia(job) => self.box_media.push_back(job),
+            WorkerMsg::BoxBatchWithMedia(job) => self.box_batch.push_back(job),
+            WorkerMsg::Span(job) => self.span.push_back(job),
+            WorkerMsg::ScoreWithPrefix(job) => self.prefix_score.push_back(job),
         }
+    }
 
-        if score_backlog.is_empty() {
-            continue;
+    fn drain_channel(&mut self, rx: &mut mpsc::Receiver<WorkerMsg>) -> bool {
+        let mut got_any = false;
+        while let Ok(msg) = rx.try_recv() {
+            got_any = true;
+            self.push(msg);
         }
+        got_any
+    }
+}
 
-        let mut batch = Vec::with_capacity(max_b);
-        let mut cur_max_len = 0usize;
-        let mut cur_sum_len = 0usize;
+fn should_force_media_encode(
+    media_waiting: bool,
+    preempt_elapsed: Option<Duration>,
+    media_preempted_rounds: usize,
+) -> bool {
+    media_waiting
+        && (media_preempted_rounds >= MAX_MEDIA_PREEMPT_ROUNDS
+            || preempt_elapsed
+                .map(|d| d >= MAX_MEDIA_PREEMPT_WAIT)
+                .unwrap_or(false))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn run_score_queue(
+    engine: &HerbEngine,
+    backlogs: &mut WorkerBacklogs,
+    prioritize_text: bool,
+    rx: &mut mpsc::Receiver<WorkerMsg>,
+    coalescing_active: &mut bool,
+    concurrent_until: &mut Option<Instant>,
+    max_b: usize,
+    max_toks: usize,
+    wait_dur: Duration,
+    is_varlen: bool,
+    next_score_batch_id: &mut u64,
+) {
+    let mut batch = Vec::with_capacity(max_b);
+    let mut cur_max_len = 0usize;
+    let mut cur_sum_len = 0usize;
+
+    {
+        let q = if prioritize_text {
+            &mut backlogs.text_score
+        } else {
+            &mut backlogs.mm_score
+        };
         drain_backlog_into_batch(
-            &mut score_backlog,
+            q,
             &mut batch,
             &mut cur_max_len,
             &mut cur_sum_len,
@@ -641,16 +524,68 @@ fn worker_loop(
             max_toks,
             is_varlen,
         );
+    }
 
-        // Drain any immediately queued ScoreMany messages without sleeping
-        while score_backlog.is_empty() && batch.len() < max_b && pending.is_none() {
+    // Drain any immediately queued channel items without sleeping
+    loop {
+        let q_empty = if prioritize_text {
+            backlogs.text_score.is_empty()
+        } else {
+            backlogs.mm_score.is_empty()
+        };
+        if !q_empty || batch.len() >= max_b {
+            break;
+        }
+        if backlogs.drain_channel(rx) {
+            *coalescing_active = true;
+            *concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+            let q = if prioritize_text {
+                &mut backlogs.text_score
+            } else {
+                &mut backlogs.mm_score
+            };
+            drain_backlog_into_batch(
+                q,
+                &mut batch,
+                &mut cur_max_len,
+                &mut cur_sum_len,
+                max_b,
+                max_toks,
+                is_varlen,
+            );
+        } else {
+            break;
+        }
+    }
+
+    // Coalescing window ONLY when real C>=2 concurrency is active (0us sleep on C=1)
+    let q_empty = if prioritize_text {
+        backlogs.text_score.is_empty()
+    } else {
+        backlogs.mm_score.is_empty()
+    };
+    if *coalescing_active && q_empty && batch.len() < max_b && !wait_dur.is_zero() {
+        let deadline = Instant::now() + wait_dur;
+        while batch.len() < max_b && Instant::now() < deadline {
+            let still_empty = if prioritize_text {
+                backlogs.text_score.is_empty()
+            } else {
+                backlogs.mm_score.is_empty()
+            };
+            if !still_empty {
+                break;
+            }
             match rx.try_recv() {
-                Ok(WorkerMsg::ScoreMany(items)) => {
-                    coalescing_active = true;
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                    score_backlog.extend(items);
+                Ok(msg) => {
+                    *concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                    backlogs.push(msg);
+                    let q = if prioritize_text {
+                        &mut backlogs.text_score
+                    } else {
+                        &mut backlogs.mm_score
+                    };
                     drain_backlog_into_batch(
-                        &mut score_backlog,
+                        q,
                         &mut batch,
                         &mut cur_max_len,
                         &mut cur_sum_len,
@@ -659,99 +594,376 @@ fn worker_loop(
                         is_varlen,
                     );
                 }
-                Ok(other) => {
-                    coalescing_active = true;
-                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                    pending = Some(other);
-                    break;
-                }
-                Err(_) => break,
-            }
-        }
-
-        // Coalescing window ONLY when real C>=2 concurrency is active (0us sleep on C=1)
-        if coalescing_active
-            && score_backlog.is_empty()
-            && pending.is_none()
-            && batch.len() < max_b
-            && !wait_dur.is_zero()
-        {
-            let deadline = Instant::now() + wait_dur;
-            while score_backlog.is_empty()
-                && batch.len() < max_b
-                && pending.is_none()
-                && Instant::now() < deadline
-            {
-                match rx.try_recv() {
-                    Ok(WorkerMsg::ScoreMany(items)) => {
-                        concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                        score_backlog.extend(items);
-                        drain_backlog_into_batch(
-                            &mut score_backlog,
-                            &mut batch,
-                            &mut cur_max_len,
-                            &mut cur_sum_len,
-                            max_b,
-                            max_toks,
-                            is_varlen,
-                        );
-                    }
-                    Ok(other) => {
-                        concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
-                        pending = Some(other);
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
                         break;
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        std::thread::sleep(rem.min(Duration::from_micros(50)));
-                    }
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    std::thread::sleep(rem.min(Duration::from_micros(50)));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+
+    // Group by (use_vision, use_audio, calibrate) so pure text runs first cleanly
+    let mut groups_map: HashMap<(bool, bool, bool), Vec<BatchItem>> = HashMap::new();
+    for item in batch {
+        groups_map
+            .entry((
+                item.pass.use_vision(),
+                item.pass.use_audio(),
+                item.calibrate,
+            ))
+            .or_default()
+            .push(item);
+    }
+    let mut groups: Vec<((bool, bool, bool), Vec<BatchItem>)> = groups_map.into_iter().collect();
+    groups.sort_by_key(|(k, _)| *k);
+
+    for ((_vis, _aud, calibrate), mut group) in groups {
+        if group.is_empty() {
+            continue;
+        }
+        group.sort_by_key(|it| it.pass.total_len());
+        let mut passes: Vec<SequencePass> = Vec::with_capacity(group.len());
+        let mut replies = Vec::with_capacity(group.len());
+        for item in group {
+            passes.push(item.pass);
+            replies.push(item.reply);
+        }
+        let t_gpu = Instant::now();
+        let batch_id = *next_score_batch_id;
+        *next_score_batch_id = next_score_batch_id.wrapping_add(1).max(1);
+        match engine.score_batch(&passes, calibrate) {
+            Ok(all_logits) => {
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                for (reply, logits) in replies.into_iter().zip(all_logits.into_iter()) {
+                    let _ = reply.send(Ok((logits, batch_id, gpu_ms)));
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for reply in replies {
+                    let _ = reply.send(Err(anyhow!("{msg}")));
                 }
             }
         }
+    }
+}
 
-        // Group by (calibrate, use_vision, use_audio) so homogeneous batches run in a single GPU pass
-        let mut groups: HashMap<(bool, bool, bool), Vec<BatchItem>> = HashMap::new();
-        for item in batch {
-            groups
-                .entry((item.calibrate, item.pass.use_vision(), item.pass.use_audio()))
-                .or_default()
-                .push(item);
+fn run_media_encode_step(
+    engine: &HerbEngine,
+    backlogs: &mut WorkerBacklogs,
+    rx: &mut mpsc::Receiver<WorkerMsg>,
+    coalescing_active: bool,
+    concurrent_until: &mut Option<Instant>,
+    max_b: usize,
+    wait_dur: Duration,
+) {
+    let Some(first_job) = backlogs.media_encode.pop_front() else {
+        return;
+    };
+    // EG2 encodes 1 image/audio tensor at a time internally, so capping batch size at 1
+    // avoids coalescing multiple heavy ViT/Conformer passes and lets waiting text jump in
+    // between every single media encode (~150-320ms bound instead of seconds).
+    if engine.is_eg2() {
+        let refs = [(first_job.images.as_slice(), first_job.audios.as_slice())];
+        match engine.encode_preprocessed_media_batch(&refs) {
+            Ok(mut ctxs) => {
+                let ctx = ctxs.pop().flatten();
+                if let (Some(k), Some(ref c)) = (first_job.cache_key, &ctx) {
+                    engine.media_cache.insert(k, c.clone());
+                }
+                let _ = first_job.reply.send(Ok(ctx));
+            }
+            Err(err) => {
+                let _ = first_job.reply.send(Err(anyhow!("{err}")));
+            }
         }
+        return;
+    }
 
-        for ((calibrate, _, _), mut group) in groups {
-            if group.is_empty() {
-                continue;
+    const MAX_MEDIA_ITEMS: usize = 16;
+    let mut jobs = Vec::with_capacity(max_b.min(MAX_MEDIA_ITEMS));
+    let mut cur_imgs = first_job.images.len();
+    let mut cur_auds = first_job.audios.len();
+    jobs.push(first_job);
+
+    // Pull additional already-queued EncodeMedia jobs up to MAX_MEDIA_ITEMS when no text/infer awaits
+    while jobs.len() < max_b && cur_imgs < MAX_MEDIA_ITEMS && cur_auds < MAX_MEDIA_ITEMS {
+        let Some(next_job) = backlogs.media_encode.front() else {
+            break;
+        };
+        if cur_imgs + next_job.images.len() <= MAX_MEDIA_ITEMS
+            && cur_auds + next_job.audios.len() <= MAX_MEDIA_ITEMS
+        {
+            let job = backlogs.media_encode.pop_front().unwrap();
+            cur_imgs += job.images.len();
+            cur_auds += job.audios.len();
+            jobs.push(job);
+        } else {
+            break;
+        }
+    }
+
+    let media_wait = wait_dur.min(Duration::from_micros(250));
+    if coalescing_active
+        && !backlogs.has_ready_infer()
+        && backlogs.media_encode.is_empty()
+        && jobs.len() < max_b
+        && cur_imgs < MAX_MEDIA_ITEMS
+        && cur_auds < MAX_MEDIA_ITEMS
+        && !media_wait.is_zero()
+    {
+        let deadline = Instant::now() + media_wait;
+        while jobs.len() < max_b
+            && cur_imgs < MAX_MEDIA_ITEMS
+            && cur_auds < MAX_MEDIA_ITEMS
+            && Instant::now() < deadline
+        {
+            match rx.try_recv() {
+                Ok(WorkerMsg::EncodeMedia(job)) => {
+                    *concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                    if cur_imgs + job.images.len() <= MAX_MEDIA_ITEMS
+                        && cur_auds + job.audios.len() <= MAX_MEDIA_ITEMS
+                    {
+                        cur_imgs += job.images.len();
+                        cur_auds += job.audios.len();
+                        jobs.push(job);
+                    } else {
+                        backlogs.media_encode.push_back(job);
+                        break;
+                    }
+                }
+                Ok(other) => {
+                    *concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                    backlogs.push(other);
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(rem.min(Duration::from_micros(50)));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
-            group.sort_by_key(|it| it.pass.total_len());
-            let mut passes: Vec<SequencePass> = Vec::with_capacity(group.len());
-            let mut replies = Vec::with_capacity(group.len());
-            for item in group {
-                passes.push(item.pass);
-                replies.push(item.reply);
+        }
+    }
+
+    let refs: Vec<(&[PreprocessedImage], &[(Vec<f32>, usize, usize)])> = jobs
+        .iter()
+        .map(|j| (j.images.as_slice(), j.audios.as_slice()))
+        .collect();
+    match engine.encode_preprocessed_media_batch(&refs) {
+        Ok(ctxs) => {
+            for (job, ctx) in jobs.into_iter().zip(ctxs.into_iter()) {
+                if let (Some(k), Some(ref c)) = (job.cache_key, &ctx) {
+                    engine.media_cache.insert(k, c.clone());
+                }
+                let _ = job.reply.send(Ok(ctx));
             }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            for job in jobs {
+                let _ = job.reply.send(Err(anyhow!("{msg}")));
+            }
+        }
+    }
+}
+
+fn worker_loop(
+    engine: Arc<HerbEngine>,
+    mut rx: mpsc::Receiver<WorkerMsg>,
+    drop_rx: std::sync::mpsc::Receiver<Vec<Arc<MediaContext>>>,
+    cfg: BatcherConfig,
+    is_varlen: bool,
+) {
+    #[cfg(feature = "cuda")]
+    if let candle_core::Device::Cuda(ref cdev) = engine.device {
+        let _ = cdev.cuda_stream().context().bind_to_thread();
+    }
+    let max_b = cfg.max_batch_size.max(1);
+    let max_toks = cfg.max_batch_tokens.max(1);
+    let wait_dur = Duration::from_micros(cfg.batch_wait_us);
+    let mut backlogs = WorkerBacklogs::new();
+    let mut concurrent_until: Option<Instant> = None;
+    let mut next_score_batch_id: u64 = 1;
+    let mut media_preempted_rounds: usize = 0;
+    let mut preempt_started_at: Option<Instant> = None;
+    let mut just_ran_media = false;
+
+    loop {
+        while let Ok(retired) = drop_rx.try_recv() {
+            drop(retired);
+        }
+        let had_prequeued = !backlogs.is_empty();
+        if !had_prequeued {
+            match rx.blocking_recv() {
+                Some(msg) => backlogs.push(msg),
+                None => break,
+            }
+        }
+        while let Ok(retired) = drop_rx.try_recv() {
+            drop(retired);
+        }
+        if backlogs.drain_channel(&mut rx) || had_prequeued {
+            concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+        }
+        let mut coalescing_active = concurrent_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+
+        let preempt_elapsed = preempt_started_at.map(|t| t.elapsed());
+        let force_media = !just_ran_media
+            && should_force_media_encode(
+                !backlogs.media_encode.is_empty(),
+                preempt_elapsed,
+                media_preempted_rounds,
+            );
+
+        let mut note_infer_step = |backlogs: &WorkerBacklogs| {
+            just_ran_media = false;
+            if !backlogs.media_encode.is_empty() {
+                media_preempted_rounds += 1;
+                preempt_started_at.get_or_insert_with(Instant::now);
+            } else {
+                media_preempted_rounds = 0;
+                preempt_started_at = None;
+            }
+        };
+
+        if force_media {
+            run_media_encode_step(
+                &engine,
+                &mut backlogs,
+                &mut rx,
+                coalescing_active,
+                &mut concurrent_until,
+                max_b,
+                wait_dur,
+            );
+            media_preempted_rounds = 0;
+            preempt_started_at = None;
+            just_ran_media = true;
+        } else if !backlogs.text_score.is_empty() {
+            run_score_queue(
+                &engine,
+                &mut backlogs,
+                true,
+                &mut rx,
+                &mut coalescing_active,
+                &mut concurrent_until,
+                max_b,
+                max_toks,
+                wait_dur,
+                is_varlen,
+                &mut next_score_batch_id,
+            );
+            note_infer_step(&backlogs);
+        } else if !backlogs.mm_score.is_empty() {
+            run_score_queue(
+                &engine,
+                &mut backlogs,
+                false,
+                &mut rx,
+                &mut coalescing_active,
+                &mut concurrent_until,
+                max_b,
+                max_toks,
+                wait_dur,
+                is_varlen,
+                &mut next_score_batch_id,
+            );
+            note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.box_batch.pop_front() {
             let t_gpu = Instant::now();
-            let batch_id = next_score_batch_id;
-            next_score_batch_id = next_score_batch_id.wrapping_add(1).max(1);
-            match engine.score_batch(&passes, calibrate) {
-                Ok(all_logits) => {
-                    let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-                    for (reply, logits) in replies.into_iter().zip(all_logits.into_iter()) {
-                        let _ = reply.send(Ok((logits, batch_id, gpu_ms)));
-                    }
+            let res = engine.predict_box_batch_with_media_keys(
+                &job.state,
+                &job.questions,
+                &job.medias,
+                job.media_keys.as_deref(),
+                job.parse_json_state,
+            );
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            let _ = job.reply.send(res.map(|ps| (ps, gpu_ms)));
+            note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.box_media.pop_front() {
+            let t_gpu = Instant::now();
+            let res = engine.predict_box_with_media(
+                &job.state,
+                &job.question,
+                &job.media,
+                job.parse_json_state,
+            );
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            let _ = job.reply.send(res.map(|p| (p, gpu_ms)));
+            note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.box_single.pop_front() {
+            let res = engine.predict_box_preprocessed(
+                &job.state,
+                &job.question,
+                &job.image,
+                job.parse_json_state,
+            );
+            let _ = job.reply.send(res);
+            note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.span.pop_front() {
+            let t_gpu = Instant::now();
+            let res = engine.predict_span(&job.req);
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            let _ = job
+                .reply
+                .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
+            note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.prefix_score.pop_front() {
+            let t_gpu = Instant::now();
+            let res = {
+                #[cfg(feature = "flash-attn")]
+                {
+                    engine
+                        .encode_state_prefix_kv_for_adapter(&job.prefix_ids, job.adapter.as_deref())
+                        .and_then(|kv| {
+                            engine.score_batch_with_prefix_kv_for_adapter(
+                                &kv,
+                                &job.suffix_passes,
+                                job.calibrate,
+                                job.adapter.as_deref(),
+                            )
+                        })
                 }
-                Err(err) => {
-                    let msg = err.to_string();
-                    for reply in replies {
-                        let _ = reply.send(Err(anyhow!("{msg}")));
-                    }
+                #[cfg(not(feature = "flash-attn"))]
+                {
+                    let _ = &job;
+                    Err(anyhow!(
+                        "1x prefix KV requires `--features cuda,flash-attn`"
+                    ))
                 }
-            }
+            };
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            let _ = job.reply.send(res.map(|logits| (logits, gpu_ms)));
+            note_infer_step(&backlogs);
+        } else if !backlogs.media_encode.is_empty() {
+            run_media_encode_step(
+                &engine,
+                &mut backlogs,
+                &mut rx,
+                coalescing_active,
+                &mut concurrent_until,
+                max_b,
+                wait_dur,
+            );
+            media_preempted_rounds = 0;
+            preempt_started_at = None;
+            just_ran_media = true;
+        } else {
+            just_ran_media = false;
         }
-        if !rx.is_empty() || !score_backlog.is_empty() || pending.is_some() {
+
+        if !rx.is_empty() || !backlogs.is_empty() {
             concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
         }
     }
@@ -759,7 +971,8 @@ fn worker_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::aggregate_batch_gpu_ms;
+    use super::*;
+    use candle_core::{DType, Device};
 
     #[test]
     fn test_aggregate_batch_gpu_ms_sums_split_microbatches() {
@@ -769,5 +982,107 @@ mod tests {
         // Single micro-batch of 4 items: deduplicated to 1x
         let single = aggregate_batch_gpu_ms(&[(7, 42.5), (7, 42.5), (7, 42.5), (7, 42.5)]);
         assert!((single - 42.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_should_force_media_encode_respects_anti_starvation_bounds() {
+        assert!(!should_force_media_encode(false, Some(Duration::from_secs(5)), 99));
+        assert!(!should_force_media_encode(true, Some(Duration::from_millis(10)), 0));
+        assert!(!should_force_media_encode(
+            true,
+            Some(Duration::from_millis(100)),
+            MAX_MEDIA_PREEMPT_ROUNDS - 1
+        ));
+        assert!(should_force_media_encode(
+            true,
+            Some(Duration::from_millis(10)),
+            MAX_MEDIA_PREEMPT_ROUNDS
+        ));
+        assert!(should_force_media_encode(
+            true,
+            Some(MAX_MEDIA_PREEMPT_WAIT),
+            0
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_eg2_text_score_preempts_queued_media_encodes_hol_mitigation() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::eg2_omni::write_synthetic_eg2_full_bundle(dir.path()).unwrap();
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let eg2 = engine.eg2.as_ref().unwrap();
+        let mut png24 = Vec::new();
+        let img24 = image::RgbImage::from_fn(24, 24, |x, y| {
+            image::Rgb([(x * 9 % 255) as u8, (y * 9 % 255) as u8, 80])
+        });
+        image::DynamicImage::ImageRgb8(img24)
+            .write_to(&mut std::io::Cursor::new(&mut png24), image::ImageFormat::Png)
+            .unwrap();
+        let pre_img = engine.preprocess_raw_image(&png24, 256).unwrap();
+        let state_v = serde_json::json!("State alpha beta");
+        let (_meta, passes) = eg2
+            .prepare_noul_passes(
+                &state_v,
+                Some(&Value::String("Healthy?".into())),
+                None,
+                None,
+                256,
+                crate::render::OverflowPolicy::Truncate,
+                None,
+            )
+            .unwrap();
+
+        let completion_order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut futs = Vec::new();
+        for idx in 0..4 {
+            let b = batcher.clone();
+            let img = pre_img.clone();
+            let log = completion_order.clone();
+            futs.push(tokio::spawn(async move {
+                b.encode_media(vec![img], vec![]).await.unwrap();
+                log.lock().unwrap().push(format!("media_{idx}"));
+            }));
+        }
+        // Let worker start media_0 and queue media_1..media_3 ahead of text
+        tokio::task::yield_now().await;
+        let b_txt = batcher.clone();
+        let log_txt = completion_order.clone();
+        let txt_handle = tokio::spawn(async move {
+            b_txt.submit_many_timed(passes, true).await.unwrap();
+            log_txt.lock().unwrap().push("text".to_string());
+        });
+
+        txt_handle.await.unwrap();
+        for h in futs {
+            h.await.unwrap();
+        }
+        let order = completion_order.lock().unwrap().clone();
+        let text_pos = order.iter().position(|s| s == "text").expect("text completed");
+        assert!(
+            text_pos < 4,
+            "expected text to preempt queued EG2 media encodes (completion order: {order:?})"
+        );
     }
 }

@@ -22,7 +22,7 @@ use crate::assets::{
 use crate::batcher::DynamicBatcher;
 use crate::media::DecodedAudio;
 use crate::model::box_head::BoxPrediction;
-use crate::model::media_cache::raw_media_job_key;
+use crate::model::media_cache::{raw_audio_asset_key, raw_image_asset_key, raw_media_job_key};
 use crate::model::{HerbEngine, SpanRequest};
 use crate::render::{
     format_legacy_answer, format_systemone_answer, prepare_choice_passes_with_media,
@@ -1227,33 +1227,262 @@ fn attach_server_timing(mut resp: Response, req_start: Instant, t: &RequestTimin
     resp
 }
 
-async fn preprocess_and_encode_media(
+/// Check if an incoming HTTP request opts out of persistent cross-request caching (`no-store`).
+fn request_disallows_cache(headers: &HeaderMap, payload: Option<&Value>) -> bool {
+    let header_no_store = headers.get_all(header::CACHE_CONTROL).iter().any(|val| {
+        val.to_str()
+            .map(|s| {
+                s.split(',')
+                    .any(|dir| dir.trim().eq_ignore_ascii_case("no-store"))
+            })
+            .unwrap_or(false)
+    });
+    let body_no_store = payload
+        .and_then(|v| v.get("no_store"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    header_no_store || body_no_store
+}
+
+/// Request-scoped ephemeral media pool guaranteeing intra-request deduplication across all
+/// R4 question groups and `box` questions even when `no_store` disables cross-request LRU storage,
+/// and retiring CUDA-backed `MediaContext` handles back to the GPU worker thread on drop.
+struct RequestMediaPool {
+    no_store: bool,
+    local: HashMap<[u8; 32], Arc<MediaContext>>,
+    retired: Vec<Arc<MediaContext>>,
+    batcher: DynamicBatcher,
+}
+
+impl RequestMediaPool {
+    fn new(no_store: bool, batcher: DynamicBatcher) -> Self {
+        Self {
+            no_store,
+            local: HashMap::new(),
+            retired: Vec::new(),
+            batcher,
+        }
+    }
+}
+
+impl Drop for RequestMediaPool {
+    fn drop(&mut self) {
+        let mut ctxs: Vec<Arc<MediaContext>> =
+            std::mem::take(&mut self.local).into_values().collect();
+        ctxs.append(&mut self.retired);
+        self.batcher.retire_media(ctxs);
+    }
+}
+
+fn compose_eg2_media_context(
+    imgs: &[Arc<MediaContext>],
+    auds: &[Arc<MediaContext>],
+) -> Option<Arc<MediaContext>> {
+    if imgs.is_empty() && auds.is_empty() {
+        return None;
+    }
+    let mut vis_grids = Vec::with_capacity(imgs.len());
+    let mut vis_proj_shapes = Vec::with_capacity(imgs.len());
+    let mut eg2_image_embeds = Vec::with_capacity(imgs.len());
+    for m in imgs {
+        if let Some(ref vg) = m.vis_grids {
+            vis_grids.extend(vg.iter().cloned());
+        }
+        if let Some(ref vp) = m.vis_proj_shapes {
+            vis_proj_shapes.extend(vp.iter().cloned());
+        }
+        eg2_image_embeds.extend(m.eg2_image_embeds.iter().cloned());
+    }
+    let mut eg2_audio_embeds = Vec::with_capacity(auds.len());
+    for m in auds {
+        eg2_audio_embeds.extend(m.eg2_audio_embeds.iter().cloned());
+    }
+    Some(Arc::new(MediaContext {
+        prefix: None,
+        prefix_len: 0,
+        vis_grids: (!vis_grids.is_empty()).then_some(vis_grids),
+        vis_proj_shapes: (!vis_proj_shapes.is_empty()).then_some(vis_proj_shapes),
+        vis_pooled: None,
+        box_static_feats: Arc::new(std::sync::OnceLock::new()),
+        aud_seq: None,
+        eg2_image_embeds,
+        eg2_audio_embeds,
+        use_vision: !imgs.is_empty(),
+        use_audio: !auds.is_empty(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn preprocess_and_encode_media_eg2_pool(
     state: &Arc<AppState>,
     images: Vec<Vec<u8>>,
     audios: Vec<DecodedAudio>,
-    high_res: bool,
-    max_patches: Option<usize>,
+    patch_size: usize,
+    patch_cap: usize,
+    exemplar_cap: usize,
+    exemplars_default_res: bool,
+    pool: &mut RequestMediaPool,
     timings: &mut RequestTimings,
 ) -> Result<Option<Arc<MediaContext>>, Response> {
-    preprocess_and_encode_media_with_exemplars(
-        state,
-        images,
-        audios,
-        high_res,
-        max_patches,
-        false,
-        timings,
-    )
-    .await
+    let persistent_lru = !pool.no_store && state.engine.media_cache.is_enabled();
+
+    let mut img_slots: Vec<([u8; 32], Option<Arc<MediaContext>>)> = Vec::with_capacity(images.len());
+    let mut missing_imgs: Vec<([u8; 32], Vec<u8>, usize)> = Vec::new();
+    let mut queued_img_keys: HashSet<[u8; 32]> = HashSet::new();
+
+    for (idx, bytes) in images.into_iter().enumerate() {
+        let cap = if exemplars_default_res && idx > 0 {
+            exemplar_cap
+        } else {
+            patch_cap
+        };
+        let key = raw_image_asset_key(&bytes, patch_size, cap);
+        let hit = if let Some(m) = pool.local.get(&key) {
+            Some(m.clone())
+        } else if persistent_lru {
+            if let Some(m) = state.engine.media_cache.get(&key) {
+                pool.local.insert(key, m.clone());
+                Some(m)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if hit.is_none() && queued_img_keys.insert(key) {
+            missing_imgs.push((key, bytes, cap));
+        }
+        img_slots.push((key, hit));
+    }
+
+    let mut aud_slots: Vec<([u8; 32], Option<Arc<MediaContext>>)> = Vec::with_capacity(audios.len());
+    let mut missing_auds: Vec<([u8; 32], DecodedAudio)> = Vec::new();
+    let mut queued_aud_keys: HashSet<[u8; 32]> = HashSet::new();
+
+    for clip in audios {
+        let key = raw_audio_asset_key(&clip);
+        let hit = if let Some(m) = pool.local.get(&key) {
+            Some(m.clone())
+        } else if persistent_lru {
+            if let Some(m) = state.engine.media_cache.get(&key) {
+                pool.local.insert(key, m.clone());
+                Some(m)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if hit.is_none() && queued_aud_keys.insert(key) {
+            missing_auds.push((key, clip));
+        }
+        aud_slots.push((key, hit));
+    }
+
+    if !missing_imgs.is_empty() || !missing_auds.is_empty() {
+        let t_pre = Instant::now();
+        let engine_pre = state.engine.clone();
+        let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut pre_imgs = Vec::with_capacity(missing_imgs.len());
+            for (k, bytes, cap) in missing_imgs {
+                pre_imgs.push((k, engine_pre.preprocess_raw_image(&bytes, cap)?));
+            }
+            let mut pre_auds = Vec::with_capacity(missing_auds.len());
+            for (k, clip) in missing_auds {
+                pre_auds.push((k, engine_pre.preprocess_raw_audio(&clip.samples_16k)?));
+            }
+            Ok((pre_imgs, pre_auds))
+        })
+        .await
+        .map_err(|e| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "detail": format!("Media preprocessing join error: {e}") }),
+            )
+        })?;
+        timings.media_pre_ms += t_pre.elapsed().as_secs_f64() * 1000.0;
+
+        let (pre_imgs, pre_auds) = match pre_res {
+            Ok(v) => v,
+            Err(e) => return Err(bad_request(format!("Invalid media payload: {e}"))),
+        };
+
+        let t_enc = Instant::now();
+        for (k, pre_im) in pre_imgs {
+            let cache_k = persistent_lru.then_some(k);
+            let ctx = state
+                .batcher
+                .encode_media_cached(vec![pre_im], Vec::new(), cache_k)
+                .await
+                .map_err(|e| {
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": format!("Media encoding error: {e}") }),
+                    )
+                })?
+                .ok_or_else(|| {
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": "Empty vision MediaContext" }),
+                    )
+                })?;
+            pool.local.insert(k, ctx);
+        }
+        for (k, pre_au) in pre_auds {
+            let cache_k = persistent_lru.then_some(k);
+            let ctx = state
+                .batcher
+                .encode_media_cached(Vec::new(), vec![pre_au], cache_k)
+                .await
+                .map_err(|e| {
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": format!("Media encoding error: {e}") }),
+                    )
+                })?
+                .ok_or_else(|| {
+                    json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({ "detail": "Empty audio MediaContext" }),
+                    )
+                })?;
+            pool.local.insert(k, ctx);
+        }
+        timings.media_enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    let img_ctxs: Vec<Arc<MediaContext>> = img_slots
+        .into_iter()
+        .map(|(k, cached)| {
+            cached
+                .or_else(|| pool.local.get(&k).cloned())
+                .expect("encoded image asset missing from request pool")
+        })
+        .collect();
+    let aud_ctxs: Vec<Arc<MediaContext>> = aud_slots
+        .into_iter()
+        .map(|(k, cached)| {
+            cached
+                .or_else(|| pool.local.get(&k).cloned())
+                .expect("encoded audio asset missing from request pool")
+        })
+        .collect();
+    let composed = compose_eg2_media_context(&img_ctxs, &aud_ctxs);
+    if let Some(ref c) = composed {
+        pool.retired.push(c.clone());
+    }
+    Ok(composed)
 }
 
-async fn preprocess_and_encode_media_with_exemplars(
+#[allow(clippy::too_many_arguments)]
+async fn preprocess_and_encode_media_with_pool(
     state: &Arc<AppState>,
     images: Vec<Vec<u8>>,
     audios: Vec<DecodedAudio>,
     high_res: bool,
     max_patches: Option<usize>,
     exemplars_default_res: bool,
+    pool: &mut RequestMediaPool,
     timings: &mut RequestTimings,
 ) -> Result<Option<Arc<MediaContext>>, Response> {
     if images.is_empty() && audios.is_empty() {
@@ -1263,22 +1492,38 @@ async fn preprocess_and_encode_media_with_exemplars(
     let patch_cap = state.engine.resolve_max_patches(high_res, max_patches);
     let exemplar_cap = state.engine.resolve_max_patches(false, None);
 
-    // Check raw-asset LRU cache BEFORE image decode/resize (`media_pre`) and GPU encoding
-    // (`media_enc`) so repeated follow-up questions over the same media skip both stages.
-    let cache_key = if state.engine.media_cache.is_enabled() {
-        let effective_cap = if exemplars_default_res && images.len() > 1 {
-            patch_cap.saturating_add(exemplar_cap.saturating_mul(images.len() - 1))
-        } else {
-            patch_cap
-        };
-        let k = raw_media_job_key(&images, &audios, patch_size, effective_cap);
-        if let Some(hit) = state.engine.media_cache.get(&k) {
+    if state.engine.is_eg2() {
+        return preprocess_and_encode_media_eg2_pool(
+            state,
+            images,
+            audios,
+            patch_size,
+            patch_cap,
+            exemplar_cap,
+            exemplars_default_res,
+            pool,
+            timings,
+        )
+        .await;
+    }
+
+    let persistent_lru = !pool.no_store && state.engine.media_cache.is_enabled();
+    let effective_cap = if exemplars_default_res && images.len() > 1 {
+        patch_cap.saturating_add(exemplar_cap.saturating_mul(images.len() - 1))
+    } else {
+        patch_cap
+    };
+    let req_key = raw_media_job_key(&images, &audios, patch_size, effective_cap);
+    if let Some(hit) = pool.local.get(&req_key) {
+        return Ok(Some(hit.clone()));
+    }
+    if persistent_lru {
+        if let Some(hit) = state.engine.media_cache.get(&req_key) {
+            pool.local.insert(req_key, hit.clone());
             return Ok(Some(hit));
         }
-        Some(k)
-    } else {
-        None
-    };
+    }
+    let cache_key = persistent_lru.then_some(req_key);
 
     let t_pre = Instant::now();
     let engine_pre = state.engine.clone();
@@ -1313,7 +1558,7 @@ async fn preprocess_and_encode_media_with_exemplars(
     };
 
     let t_enc = Instant::now();
-    let res = state
+    let ctx_opt = state
         .batcher
         .encode_media_cached(pre_imgs, pre_auds, cache_key)
         .await
@@ -1322,9 +1567,12 @@ async fn preprocess_and_encode_media_with_exemplars(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::json!({ "detail": format!("Media encoding error: {e}") }),
             )
-        });
+        })?;
     timings.media_enc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
-    res
+    if let Some(ref ctx) = ctx_opt {
+        pool.local.insert(req_key, ctx.clone());
+    }
+    Ok(ctx_opt)
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1854,6 +2102,8 @@ async fn handle_keyed_eval_parsed(
 
     let caps = state.engine.capabilities;
     let payload_obj = parsed_json.as_object().unwrap();
+    let no_store = request_disallows_cache(&headers, Some(&parsed_json));
+    let mut req_media_pool = RequestMediaPool::new(no_store, state.batcher.clone());
     let t_dec = Instant::now();
     let extracted: ExtractedAssets =
         match extract_assets_from_payload(payload_obj, caps, &multipart_files) {
@@ -2070,12 +2320,14 @@ async fn handle_keyed_eval_parsed(
                     .collect();
                 group_auds.extend(extracted.extra_audios.iter().cloned());
 
-                let media_ctx = match preprocess_and_encode_media(
+                let media_ctx = match preprocess_and_encode_media_with_pool(
                     &state,
                     group_imgs,
                     group_auds,
                     high_res,
                     max_patches,
+                    false,
+                    &mut req_media_pool,
                     &mut timings,
                 )
                 .await
@@ -2268,13 +2520,14 @@ async fn handle_keyed_eval_parsed(
             let media_ctx = if let Some(cached) = box_media_by_target.get(&cache_slot) {
                 cached.clone()
             } else {
-                let encoded = match preprocess_and_encode_media_with_exemplars(
+                let encoded = match preprocess_and_encode_media_with_pool(
                     &state,
                     target_and_exemplar_bytes,
                     Vec::new(),
                     box_high_res,
                     max_patches,
                     true,
+                    &mut req_media_pool,
                     &mut timings,
                 )
                 .await
@@ -2836,6 +3089,8 @@ async fn handle_legacy_eval(
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
     let empty_files: HashMap<String, Vec<u8>> = HashMap::new();
+    let no_store = request_disallows_cache(&headers, Some(&parsed));
+    let mut req_media_pool = RequestMediaPool::new(no_store, state.batcher.clone());
 
     // 1. Heterogeneous batch: {"requests": [...]} or {"inputs": [{...}, ...]}
     let is_list_inputs = matches!(&raw_inputs, Some(Value::Array(arr)) if arr.iter().all(|x| x.is_object()));
@@ -2874,12 +3129,14 @@ async fn handle_legacy_eval(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .or(max_patches);
-            let media_ctx = match preprocess_and_encode_media(
+            let media_ctx = match preprocess_and_encode_media_with_pool(
                 &state,
                 imgs,
                 auds,
                 item_hr,
                 item_mp,
+                false,
+                &mut req_media_pool,
                 &mut timings,
             )
             .await
@@ -2963,12 +3220,14 @@ async fn handle_legacy_eval(
             imgs.extend(assets.extra_images);
             let mut auds: Vec<DecodedAudio> = assets.named_audios.into_values().collect();
             auds.extend(assets.extra_audios);
-            let media_ctx = match preprocess_and_encode_media(
+            let media_ctx = match preprocess_and_encode_media_with_pool(
                 &state,
                 imgs,
                 auds,
                 high_res,
                 max_patches,
+                false,
+                &mut req_media_pool,
                 &mut timings,
             )
             .await
@@ -3101,12 +3360,14 @@ async fn handle_legacy_eval(
         return attach_server_timing(Json(format_box_answer(&pred, false)).into_response(), req_start, &timings);
     }
 
-    let media_ctx = match preprocess_and_encode_media(
+    let media_ctx = match preprocess_and_encode_media_with_pool(
         &state,
         imgs,
         auds,
         high_res,
         max_patches,
+        false,
+        &mut req_media_pool,
         &mut timings,
     )
     .await
@@ -6314,5 +6575,188 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("flash-attn"));
+    }
+
+    #[tokio::test]
+    async fn test_eg2_intra_request_media_dedup_no_store_and_cross_request_lru_cache() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::eg2_omni::write_synthetic_eg2_full_bundle(dir.path()).unwrap();
+
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let eg2 = engine.eg2.as_ref().unwrap().clone();
+        assert!(engine.media_cache.is_enabled());
+
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine: engine.clone(),
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        let img24 = image::RgbImage::from_fn(24, 24, |x, y| {
+            image::Rgb([(x * 9 % 255) as u8, (y * 9 % 255) as u8, 80])
+        });
+        let mut png24 = Vec::new();
+        image::DynamicImage::ImageRgb8(img24)
+            .write_to(&mut std::io::Cursor::new(&mut png24), image::ImageFormat::Png)
+            .unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png24);
+        let img0_key = raw_image_asset_key(
+            &png24,
+            engine.vision_patch_size(),
+            engine.resolve_max_patches(false, None),
+        );
+
+        let wav0 = make_tiny_wav();
+        let mut wav1 = wav0.clone();
+        if let Some(last) = wav1.last_mut() {
+            *last ^= 0x3F;
+        }
+        let wav0_b64 = base64::engine::general_purpose::STANDARD.encode(&wav0);
+        let wav1_b64 = base64::engine::general_purpose::STANDARD.encode(&wav1);
+
+        let mk_r4_req = |aud_b64: &str| {
+            serde_json::json!({
+                "model": "herb-omni",
+                "state": { "scene": "img0", "clip": "aud0", "note": "Check" },
+                "assets": {
+                    "img0": { "type": "image", "format": "png", "data_base64": png_b64 },
+                    "aud0": { "type": "audio", "format": "wav", "data_base64": aud_b64 }
+                },
+                "questions": {
+                    "q_av": { "type": "noul", "instructions": "Healthy?" },
+                    "q_vis": { "type": "noul", "instructions": "Healthy `scene`?" },
+                    "q_aud": { "type": "noul", "instructions": "Audio `clip`?" },
+                    "q_box": { "type": "box", "instructions": "Locate `scene`" }
+                }
+            })
+        };
+
+        // 1. With `Cache-Control: no-store`: intra-request dedup encodes img0 + aud0 strictly 1x
+        // across all 4 heterogeneous R4/box groups, AND persists nothing into engine.media_cache.
+        let r4_req = mk_r4_req(&wav0_b64);
+        let (st1, ans1) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store")
+                .body(Body::from(r4_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "no-store req1 failed: {ans1}");
+        assert_eq!(eg2.vision_encode_count(), 1, "img0 must encode strictly 1x across R4+box");
+        assert_eq!(eg2.audio_encode_count(), 1, "aud0 must encode strictly 1x across R4");
+        assert!(
+            !engine.media_cache.contains(&img0_key),
+            "no-store request must NOT populate engine.media_cache"
+        );
+
+        // 2. Second `Cache-Control: no-store` request never hits cross-request cache,
+        // while STILL encoding img0 + aud0 only 1x within the request.
+        let (st2, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store")
+                .body(Body::from(r4_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(eg2.vision_encode_count(), 2);
+        assert_eq!(eg2.audio_encode_count(), 2);
+        assert!(!engine.media_cache.contains(&img0_key));
+
+        // 3. Caching enabled (no `no-store` header): populates per-asset MediaContextCache on miss.
+        let (st3, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(r4_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(eg2.vision_encode_count(), 3);
+        assert_eq!(eg2.audio_encode_count(), 3);
+        assert!(engine.media_cache.contains(&img0_key));
+
+        // 4. Repeat request without `no-store` hits MediaContextCache for both img0 & aud0 (0 new encodes)
+        // and produces identical answers.
+        let (st4, ans4) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(r4_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(eg2.vision_encode_count(), 3, "expected MediaContextCache vision hit");
+        assert_eq!(eg2.audio_encode_count(), 3, "expected MediaContextCache audio hit");
+        for qk in ["q_av", "q_vis", "q_aud"] {
+            let d = (ans1["answers"][qk]["noul"].as_f64().unwrap()
+                - ans4["answers"][qk]["noul"].as_f64().unwrap())
+            .abs();
+            assert!(d < 1e-6, "{qk} cached answer drift d={d}");
+        }
+
+        // 5. Partial reuse across requests: cached img0 + fresh aud1 hits img0 (0 ViT encode) & encodes only aud1.
+        let r4_new_aud = mk_r4_req(&wav1_b64);
+        let (st5, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(r4_new_aud.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st5, StatusCode::OK);
+        assert_eq!(eg2.vision_encode_count(), 3, "img0 should stay cached alongside new aud1");
+        assert_eq!(eg2.audio_encode_count(), 4, "fresh aud1 should encode strictly 1x");
     }
 }
