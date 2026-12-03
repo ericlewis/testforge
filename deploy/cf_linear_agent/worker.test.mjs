@@ -461,7 +461,15 @@ test("POST /webhook/:appSlug rejects bad sig / stale timestamp and acks valid ev
   assert.equal(dupResp.status, 200);
   assert.equal(gqlCalls.length, 1);
 
-  const healthResp = await h.callWorker(new Request("https://linear-agents.ericlewis.ai/health"));
+  const publicHealthResp = await h.callWorker(new Request("https://linear-agents.ericlewis.ai/health"));
+  assert.deepEqual(await publicHealthResp.json(), { ok: true });
+
+  const healthResp = await h.callWorker(
+    new Request("https://linear-agents.ericlewis.ai/hub/health", {
+      headers: { authorization: "Bearer hub-secret-token-xyz" },
+    }),
+  );
+  assert.equal(healthResp.status, 200);
   const health = await healthResp.json();
   assert.equal(health.queue_depth, 1);
   assert.deepEqual(health.apps_configured, ["chief", "ops"]);
@@ -732,7 +740,17 @@ test("Exclusive execution_mode defaults to legacy_mcp and blocks split-brain dra
   h.sockets.push(fakeWs);
 
   // Default & recovery mode MUST be legacy_mcp (zero native drain before explicit promotion)
-  const initialHealth = await (await h.callWorker(new Request("https://linear-agents.ericlewis.ai/health"))).json();
+  assert.deepEqual(
+    await (await h.callWorker(new Request("https://linear-agents.ericlewis.ai/health"))).json(),
+    { ok: true },
+  );
+  const initialHealth = await (
+    await h.callWorker(
+      new Request("https://linear-agents.ericlewis.ai/hub/health", {
+        headers: { authorization: "Bearer hub-secret-token-xyz" },
+      }),
+    )
+  ).json();
   assert.equal(initialHealth.execution_mode, "legacy_mcp");
   assert.equal(initialHealth.fence_epoch, 0);
 
@@ -832,4 +850,55 @@ test("Exclusive execution_mode defaults to legacy_mcp and blocks split-brain dra
   assert.equal(pullJson.fence_epoch, 2);
   assert.equal(pullJson.execution_mode, "legacy_mcp");
   assert.ok(sentFrames.some((f) => f.type === "mode_update" && f.fence_epoch === 2 && f.execution_mode === "legacy_mcp"));
+});
+
+
+test("Public GET /health leaks only {ok: true} and /hub/health enforces HUB_BRIDGE_TOKEN Bearer auth", async () => {
+  const h = makeHarness();
+  await h.init();
+
+  await h.callWorker(
+    new Request("https://linear-agents.ericlewis.ai/hub/mode", {
+      method: "POST",
+      headers: { authorization: "Bearer hub-secret-token-xyz", "content-type": "application/json" },
+      body: JSON.stringify({ execution_mode: "native_canary", canary_issues: ["HER-31"], canary_label: "native-agent" }),
+    }),
+  );
+
+  const pubResp = await h.callWorker(new Request("https://linear-agents.ericlewis.ai/health"));
+  assert.equal(pubResp.status, 200);
+  const pubJson = await pubResp.json();
+  assert.deepEqual(pubJson, { ok: true });
+  for (const hiddenKey of [
+    "allowed_apps",
+    "apps_configured",
+    "execution_mode",
+    "queue_depth",
+    "canary_issues",
+    "cron_checks_total",
+    "authorized_apps",
+  ]) {
+    assert.equal(Object.hasOwn(pubJson, hiddenKey), false);
+  }
+
+  const unauthResp = await h.callWorker(new Request("https://linear-agents.ericlewis.ai/hub/health"));
+  assert.equal(unauthResp.status, 401);
+
+  const badAuthResp = await h.callWorker(
+    new Request("https://linear-agents.ericlewis.ai/hub/health", {
+      headers: { authorization: "Bearer wrong-token" },
+    }),
+  );
+  assert.equal(badAuthResp.status, 401);
+
+  const authedResp = await h.callWorker(
+    new Request("https://linear-agents.ericlewis.ai/hub/health", {
+      headers: { authorization: "Bearer hub-secret-token-xyz" },
+    }),
+  );
+  assert.equal(authedResp.status, 200);
+  const authedJson = await authedResp.json();
+  assert.equal(authedJson.execution_mode, "native_canary");
+  assert.deepEqual(authedJson.canary_issues, ["HER-31"]);
+  assert.deepEqual(authedJson.allowed_apps, ["chief", "science", "ops", "gtm"]);
 });

@@ -1226,3 +1226,48 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
         assert len(dispatched) == 1
     finally:
         gw.stop()
+
+
+
+def test_bridge_client_get_health_uses_authenticated_hub_endpoint() -> None:
+    from testforge.linear_agent.linear_api import BridgeAPIError, BridgeClient
+
+    seen: list[tuple[str, str]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            auth = self.headers.get("Authorization", "")
+            seen.append((self.path, auth))
+            if self.path == "/health":
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+            elif self.path == "/hub/health" and auth == "Bearer secret-hub-tok":
+                body = json.dumps({"ok": True, "execution_mode": "legacy_mcp", "fence_epoch": 0}).encode("utf-8")
+                self.send_response(200)
+            else:
+                body = json.dumps({"error": "Unauthorized"}).encode("utf-8")
+                self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        base_url = f"http://127.0.0.1:{httpd.server_port}"
+        authed = BridgeClient(base_url, "secret-hub-tok")
+        res = asyncio.run(authed.get_health())
+        assert res["execution_mode"] == "legacy_mcp"
+        assert seen == [("/hub/health", "Bearer secret-hub-tok")]
+
+        unauthed = BridgeClient(base_url, "wrong-tok")
+        with pytest.raises(BridgeAPIError, match="401"):
+            asyncio.run(unauthed.get_health())
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

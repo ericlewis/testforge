@@ -1400,22 +1400,9 @@ export async function handleWorkerFetch(request, env, ctx, { doClient, fetchFn =
   const path = url.pathname;
   const method = request.method.toUpperCase();
 
-  // 1. Public health telemetry (no secrets)
+  // 1. Minimal public readiness probe (no internal telemetry or app/mode leakage)
   if (method === "GET" && path === "/health") {
-    const stats = await doClient.getHealth();
-    const allowed = getAllowedApps(env);
-    const appsConfigured = allowed.filter((slug) => {
-      const cfg = resolveAppConfig(slug, env);
-      return Boolean(cfg && cfg.clientId && cfg.clientSecret && cfg.webhookSecret);
-    });
-    return jsonResponse({
-      ok: true,
-      worker: "herb-linear-agents",
-      compatibility_date: "2026-12-03",
-      allowed_apps: allowed,
-      apps_configured: appsConfigured,
-      ...stats,
-    });
+    return jsonResponse({ ok: true });
   }
 
   // 2. Webhook ingestion: POST /webhook/:appSlug
@@ -1598,6 +1585,22 @@ export async function handleWorkerFetch(request, env, ctx, { doClient, fetchFn =
       return jsonResponse({ error: auth.error }, auth.status);
     }
 
+    if (method === "GET" && path === "/hub/health") {
+      const stats = await doClient.getHealth();
+      const allowed = getAllowedApps(env);
+      const appsConfigured = allowed.filter((slug) => {
+        const cfg = resolveAppConfig(slug, env);
+        return Boolean(cfg && cfg.clientId && cfg.clientSecret && cfg.webhookSecret);
+      });
+      return jsonResponse({
+        ok: true,
+        worker: "herb-linear-agents",
+        compatibility_date: "2026-12-03",
+        allowed_apps: allowed,
+        apps_configured: appsConfigured,
+        ...stats,
+      });
+    }
     if (method === "GET" && path === "/hub/stream") {
       return doClient.upgradeHubStream(request);
     }

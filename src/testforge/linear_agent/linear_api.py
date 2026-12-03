@@ -79,10 +79,14 @@ class BridgeClient:
 
     async def get_health(self) -> dict[str, Any]:
         status, data = await asyncio.to_thread(
-            _http_json_sync, f"{self.bridge_url}/health", method="GET", timeout=self.timeout
+            _http_json_sync,
+            f"{self.bridge_url}/hub/health",
+            method="GET",
+            headers=self._auth_headers(),
+            timeout=self.timeout,
         )
         if status >= 400:
-            raise BridgeAPIError(f"GET /health failed ({status}): {data}", status_code=status)
+            raise BridgeAPIError(f"GET /hub/health failed ({status}): {data}", status_code=status)
         return data
 
     async def get_mode(self) -> dict[str, Any]:
