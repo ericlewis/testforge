@@ -25,14 +25,17 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::{
     DecisionConfig, HerbMultimodalConfig, JointHeadConfig, ModelCapabilities, ModelCatalog,
-    ModelFiles, TokenizerConfig, UltrabertConfig,
+    ModelFamily, ModelFiles, TokenizerConfig, UltrabertConfig,
 };
 use crate::media::{
-    dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio, PreprocessedImage,
+    dasheng_log_mel_single, eg2_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio,
+    PreprocessedImage,
 };
 use crate::model::audio::{DashengAudioEncoder, DashengAudioProjector};
 use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
+use crate::model::eg2_omni::Eg2OmniRuntime;
+use crate::model::eg2_vision::preprocess_eg2_image_bytes;
 use crate::model::head::HybridSetAttentionHead;
 #[cfg(feature = "flash-attn")]
 use crate::model::media_cache::{prefix_kv_cache_from_env, prefix_kv_cache_key, PrefixKvCache};
@@ -331,8 +334,9 @@ impl SpanLabelProtoCache {
 }
 
 pub struct HerbEngine {
-    pub backbone: UltrabertBackbone,
-    pub head: HybridSetAttentionHead,
+    pub backbone: Option<UltrabertBackbone>,
+    pub head: Option<HybridSetAttentionHead>,
+    pub eg2: Option<Arc<Eg2OmniRuntime>>,
     pub vision_encoder: Option<Siglip2VisionEncoder>,
     pub vision_projector: Option<NaFlexPixelShuffleProjector>,
     pub vision_fusion: Option<VisionCrossAttnBridge>,
@@ -394,6 +398,42 @@ pub fn apply_type_calibrator(
 }
 
 impl HerbEngine {
+    pub fn ultrabert(&self) -> Result<&UltrabertBackbone> {
+        self.backbone
+            .as_ref()
+            .context("UltraBERT backbone not loaded (EG2 model active)")
+    }
+
+    pub fn head(&self) -> Result<&HybridSetAttentionHead> {
+        self.head
+            .as_ref()
+            .context("UltraBERT HybridSetAttentionHead not loaded (EG2 model active)")
+    }
+
+    pub fn num_layers(&self) -> usize {
+        if let Some(ref eg2) = self.eg2 {
+            eg2.num_layers()
+        } else if let Some(ref bb) = self.backbone {
+            bb.num_layers
+        } else {
+            0
+        }
+    }
+
+    pub fn is_eg2(&self) -> bool {
+        self.eg2.is_some()
+    }
+
+    pub fn max_pos(&self) -> usize {
+        if let Some(ref eg2) = self.eg2 {
+            eg2.max_pos()
+        } else if let Some(ref bb) = self.backbone {
+            bb.max_pos
+        } else {
+            32768
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         model_ref: &str,
@@ -502,6 +542,20 @@ impl HerbEngine {
         vision_adapter_path: Option<&Path>,
     ) -> Result<Self> {
         let files = ModelFiles::resolve(model_ref)?;
+        if files.model_family == ModelFamily::HerbEmbeddingGemma2 {
+            return Self::load_eg2_omni(
+                model_ref,
+                &files,
+                device,
+                dtype,
+                max_pos_override,
+                cli_model_name,
+                cli_model_aliases,
+                cli_model_description,
+                cli_model_release_date,
+                allow_any_model,
+            );
+        }
         if files.is_multimodal {
             return Self::load_multimodal(
                 model_ref,
@@ -630,8 +684,9 @@ impl HerbEngine {
         let cal_b = vec_to_cal3(&decision_config.cal_b);
 
         Ok(Self {
-            backbone,
-            head,
+            backbone: Some(backbone),
+            head: Some(head),
+            eg2: None,
             vision_encoder: None,
             vision_projector: None,
             vision_fusion: None,
@@ -663,6 +718,128 @@ impl HerbEngine {
             omni_cal_a: [0.0; 3],
             omni_cal_b: [0.0; 3],
             media_cache: MediaContextCache::new(0),
+            #[cfg(feature = "flash-attn")]
+            prefix_kv_cache: prefix_kv_cache_from_env(),
+            span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
+            device,
+            dtype,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_eg2_omni(
+        model_ref: &str,
+        files: &ModelFiles,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+    ) -> Result<Self> {
+        let bundle = files
+            .eg2_bundle
+            .as_ref()
+            .context("ModelFiles missing eg2_bundle for HerbEmbeddingGemma2")?;
+        let runtime =
+            Eg2OmniRuntime::load_from_bundle(bundle, &files.tokenizer_path, dtype, &device)?;
+
+        let mut decision_config: DecisionConfig = match &files.decision_config_path {
+            Some(p) => serde_json::from_str(
+                &std::fs::read_to_string(p)
+                    .with_context(|| format!("reading {}", p.display()))?,
+            )
+            .context("parsing decision_config.json")?,
+            None => DecisionConfig::default(),
+        };
+        if decision_config.backbone_id.is_none() {
+            decision_config.backbone_id = Some("herb-eg2-omni".to_string());
+        }
+        let max_pos = max_pos_override.unwrap_or_else(|| runtime.max_pos());
+        if decision_config.max_seq_len.is_none() {
+            decision_config.max_seq_len = Some(max_pos);
+        }
+        if decision_config.max_position_window.is_none() {
+            decision_config.max_position_window = Some(max_pos);
+        }
+
+        let k = runtime
+            .backbone_config
+            .vision_config
+            .pooling_kernel_size
+            .max(1);
+        let max_soft = if runtime.backbone_config.vision_config.default_output_length == 0 {
+            280
+        } else {
+            runtime.backbone_config.vision_config.default_output_length
+        };
+        let vision_max_num_patches = max_soft * k * k;
+
+        let capabilities = ModelCapabilities {
+            vision: true,
+            audio: true,
+            box_head: runtime.box_head.is_some(),
+            span: false,
+            router: false,
+            guardrail_tool: false,
+        };
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            model_ref,
+            &decision_config,
+            capabilities,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        );
+
+        let raw_tokenizer = runtime.tokenizer.clone();
+        let eos_fallback = raw_tokenizer.token_to_id("<eos>").or(Some(1));
+        let tokenizer = TokenizerAdapter::from_raw(
+            raw_tokenizer.clone(),
+            Some(2),
+            eos_fallback,
+            runtime.pad_token_id,
+        );
+
+        Ok(Self {
+            backbone: None,
+            head: None,
+            eg2: Some(Arc::new(runtime)),
+            vision_encoder: None,
+            vision_projector: None,
+            vision_fusion: None,
+            audio_encoder: None,
+            audio_projector: None,
+            audio_fusion: None,
+            box_head: None,
+            box_head_v3: None,
+            fusion_mode: FusionMode::EarlyInline,
+            span_registry: TaskLoRARegistry::default(),
+            text_adapters: HashSet::new(),
+            box_lora_loaded: false,
+            audio_lora_loaded: false,
+            vision_lora_loaded: false,
+            vision_max_num_patches,
+            vision_global_prefix: false,
+            vision_fusion_tok_attn: false,
+            capabilities,
+            tokenizer,
+            raw_tokenizer,
+            catalog,
+            decision_config,
+            cal_a: [0.0; 3],
+            cal_b: [0.0; 3],
+            vision_cal_a: [0.0; 3],
+            vision_cal_b: [0.0; 3],
+            audio_cal_a: [0.0; 3],
+            audio_cal_b: [0.0; 3],
+            omni_cal_a: [0.0; 3],
+            omni_cal_b: [0.0; 3],
+            media_cache: MediaContextCache::from_env(),
             #[cfg(feature = "flash-attn")]
             prefix_kv_cache: prefix_kv_cache_from_env(),
             span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
@@ -1021,8 +1198,9 @@ impl HerbEngine {
         let cal_b = vec_to_cal3(&mm_cfg.decision_config.cal_b);
 
         Ok(Self {
-            backbone,
-            head,
+            backbone: Some(backbone),
+            head: Some(head),
+            eg2: None,
             vision_encoder: Some(vision_encoder),
             vision_projector: Some(vision_projector),
             vision_fusion,
@@ -1063,6 +1241,12 @@ impl HerbEngine {
     }
 
     pub fn vision_patch_size(&self) -> usize {
+        if let Some(ref eg2) = self.eg2 {
+            return eg2
+                .backbone_config
+                .vision_config
+                .patch_size_or_default();
+        }
         self.vision_encoder
             .as_ref()
             .map(|v| v.patch_size)
@@ -1070,6 +1254,9 @@ impl HerbEngine {
     }
 
     pub fn resolve_max_patches(&self, high_res: bool, max_patches: Option<usize>) -> usize {
+        if self.eg2.is_some() {
+            return max_patches.unwrap_or(self.vision_max_num_patches);
+        }
         max_patches.unwrap_or_else(|| {
             if high_res {
                 512
@@ -1077,6 +1264,34 @@ impl HerbEngine {
                 self.vision_max_num_patches
             }
         })
+    }
+
+    pub fn preprocess_raw_image(&self, bytes: &[u8], cap: usize) -> Result<PreprocessedImage> {
+        if let Some(ref eg2) = self.eg2 {
+            let mut vcfg = eg2.backbone_config.vision_config.clone();
+            if cap > 0 {
+                let k = vcfg.pooling_kernel_size.max(1);
+                vcfg.default_output_length = (cap / (k * k)).max(1);
+            }
+            let (pv, _pos, grid) = preprocess_eg2_image_bytes(bytes, &vcfg, &Device::Cpu)?;
+            let img = image::load_from_memory(bytes).context("reading EG2 image dims")?;
+            let patches = pv.squeeze(0)?.flatten_all()?.to_vec1::<f32>()?;
+            return Ok(PreprocessedImage {
+                patches,
+                hp: grid.hp,
+                wp: grid.wp,
+                orig_w: img.width() as usize,
+                orig_h: img.height() as usize,
+            });
+        }
+        preprocess_siglip2_naflex_image(bytes, self.vision_patch_size(), cap)
+    }
+
+    pub fn preprocess_raw_audio(&self, samples_16k: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
+        if self.eg2.is_some() {
+            return eg2_log_mel_single(samples_16k);
+        }
+        dasheng_log_mel_single(samples_16k)
     }
 
     /// Encode already-preprocessed images & audio spectrograms into a shared `MediaContext`.
@@ -1098,9 +1313,13 @@ impl HerbEngine {
         &self,
         jobs: &[(&[PreprocessedImage], &[(Vec<f32>, usize, usize)])],
     ) -> Result<Vec<Option<Arc<MediaContext>>>> {
+        if let Some(ref eg2) = self.eg2 {
+            return eg2.encode_media_batch(jobs);
+        }
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
+        let bb_dtype = self.ultrabert()?.dtype;
 
         let mut results: Vec<Option<Arc<MediaContext>>> = vec![None; jobs.len()];
         let mut active_indices: Vec<usize> = Vec::new();
@@ -1180,7 +1399,7 @@ impl HerbEngine {
                     let proj_len = proj.dim(0)?;
                     let wrapped = v_proj
                         .wrap_with_boundaries(&proj)?
-                        .to_dtype(self.backbone.dtype)?;
+                        .to_dtype(bb_dtype)?;
                     v_chunks.push(wrapped);
                     if let (Some(vf), Some(ref mut plist)) = (&self.vision_fusion, &mut pooled_list)
                     {
@@ -1207,7 +1426,7 @@ impl HerbEngine {
                     let (_, _, actual_frames) = auds[offset];
                     let enc_h = &aud_outs[start + offset];
                     let (wrapped, raw_seq) = a_proj.project_single(enc_h, actual_frames)?;
-                    a_chunks.push(wrapped.to_dtype(self.backbone.dtype)?);
+                    a_chunks.push(wrapped.to_dtype(bb_dtype)?);
                     raw_seqs.push(raw_seq);
                 }
                 prefix_parts.push(Tensor::cat(&a_chunks, 0)?);
@@ -1224,6 +1443,8 @@ impl HerbEngine {
                 vis_pooled,
                 box_static_feats: Arc::new(std::sync::OnceLock::new()),
                 aud_seq,
+                eg2_image_embeds: Vec::new(),
+                eg2_audio_embeds: Vec::new(),
                 use_vision,
                 use_audio,
             });
@@ -1241,15 +1462,14 @@ impl HerbEngine {
         high_res: bool,
         max_patches: Option<usize>,
     ) -> Result<Option<Arc<MediaContext>>> {
-        let p_sz = self.vision_patch_size();
         let p_cap = self.resolve_max_patches(high_res, max_patches);
         let mut pre_imgs = Vec::with_capacity(images_bytes.len());
         for bytes in images_bytes {
-            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, p_sz, p_cap)?);
+            pre_imgs.push(self.preprocess_raw_image(bytes, p_cap)?);
         }
         let mut pre_auds = Vec::with_capacity(audios.len());
         for clip in audios {
-            pre_auds.push(dasheng_log_mel_single(&clip.samples_16k)?);
+            pre_auds.push(self.preprocess_raw_audio(&clip.samples_16k)?);
         }
         self.encode_preprocessed_media(&pre_imgs, &pre_auds)
     }
@@ -1274,9 +1494,14 @@ impl HerbEngine {
     }
 
     pub fn score_batch(&self, passes: &[SequencePass], calibrate: bool) -> Result<Vec<Vec<f32>>> {
+        if let Some(ref eg2) = self.eg2 {
+            return eg2.score_batch(passes, calibrate);
+        }
         if passes.is_empty() {
             return Ok(Vec::new());
         }
+        let backbone = self.ultrabert()?;
+        let head = self.head()?;
 
         let first_vis = passes[0].use_vision();
         let first_aud = passes[0].use_audio();
@@ -1337,9 +1562,9 @@ impl HerbEngine {
         });
         let eff_passes = auto_passes.as_deref().unwrap_or(passes);
 
-        let packed_taps = self.backbone.forward_tapped_spans_packed(
+        let packed_taps = backbone.forward_tapped_spans_packed(
             eff_passes,
-            &self.head.selected_indices,
+            &head.selected_indices,
             self.tokenizer.pad_id,
         )?;
         let q_spans: Vec<(usize, usize)> = passes.iter().map(|p| p.shifted_q_span()).collect();
@@ -1348,8 +1573,7 @@ impl HerbEngine {
         let q_types: Vec<usize> = passes.iter().map(|p| p.q_type_id).collect();
 
         let head_out =
-            self.head
-                .score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
+            head.score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
         let mut logits_2d = head_out.logits_2d;
 
         let vis_grids_batch: Vec<Option<&[(Tensor, usize, usize)]>> = passes
@@ -1375,7 +1599,7 @@ impl HerbEngine {
         if need_vis_fusion || need_aud_fusion {
             let bsz = passes.len();
             let max_k = head_out.k_list.iter().copied().max().unwrap_or(1).max(1);
-            let hidden_dim = self.backbone.hidden_size;
+            let hidden_dim = backbone.hidden_size;
             let use_tok_attn = self
                 .vision_fusion
                 .as_ref()
@@ -1404,8 +1628,7 @@ impl HerbEngine {
             }
             let q_refs: Vec<&[u32]> = q_only_seqs.iter().map(|s| s.as_slice()).collect();
             let q_lh_list =
-                self.backbone
-                    .forward_last_hidden(&q_refs, None, self.tokenizer.pad_id)?;
+                backbone.forward_last_hidden(&q_refs, None, self.tokenizer.pad_id)?;
 
             let mlq = q_only_seqs.iter().map(|s| s.len()).max().unwrap_or(1).max(1);
             let mut q_only_vecs_list = Vec::with_capacity(bsz);
@@ -1467,7 +1690,7 @@ impl HerbEngine {
             }
 
             let flat_emb = if !flat_ids.is_empty() {
-                Some(self.backbone.embed_ids(&flat_ids)?.to_dtype(DType::F32)?)
+                Some(backbone.embed_ids(&flat_ids)?.to_dtype(DType::F32)?)
             } else {
                 None
             };
@@ -1587,6 +1810,10 @@ impl HerbEngine {
     }
 
     pub fn supports_prefix_kv(&self) -> bool {
+        if self.eg2.is_some() {
+            // R5: EG2 uses bidirectional attention across shared contexts; PrefixKV is unsupported.
+            return false;
+        }
         cfg!(feature = "flash-attn")
             && self.device.is_cuda()
             && matches!(self.dtype, DType::BF16 | DType::F16)
@@ -1621,7 +1848,7 @@ impl HerbEngine {
 
     #[cfg(feature = "flash-attn")]
     pub fn encode_state_prefix_kv(&self, prefix_ids: &[u32]) -> Result<ultrabert::StatePrefixKv> {
-        self.backbone.encode_state_prefix_kv(prefix_ids, None)
+        self.ultrabert()?.encode_state_prefix_kv(prefix_ids, None)
     }
 
     #[cfg(feature = "flash-attn")]
@@ -1634,7 +1861,10 @@ impl HerbEngine {
         if let Some(hit) = self.prefix_kv_cache.get(&key) {
             return Ok(hit);
         }
-        let kv = Arc::new(self.backbone.encode_state_prefix_kv(prefix_ids, adapter_name)?);
+        let kv = Arc::new(
+            self.ultrabert()?
+                .encode_state_prefix_kv(prefix_ids, adapter_name)?,
+        );
         self.prefix_kv_cache.insert(key, kv.clone());
         Ok(kv)
     }
@@ -1667,10 +1897,12 @@ impl HerbEngine {
         {
             bail!("Mixed adapters in score_batch_with_prefix_kv_for_adapter; group suffix passes by adapter first");
         }
-        let packed_taps = self.backbone.forward_tapped_spans_with_prefix_kv(
+        let backbone = self.ultrabert()?;
+        let head = self.head()?;
+        let packed_taps = backbone.forward_tapped_spans_with_prefix_kv(
             prefix_kv,
             suffix_passes,
-            &self.head.selected_indices,
+            &head.selected_indices,
             eff_adapter,
         )?;
         let q_spans: Vec<(usize, usize)> = suffix_passes.iter().map(|p| p.q_span).collect();
@@ -1678,8 +1910,7 @@ impl HerbEngine {
             suffix_passes.iter().map(|p| p.o_spans.clone()).collect();
         let q_types: Vec<usize> = suffix_passes.iter().map(|p| p.q_type_id).collect();
         let head_out =
-            self.head
-                .score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
+            head.score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
         let logits_rows: Vec<Vec<f32>> = head_out.logits_2d.to_vec2()?;
         let mut out = Vec::with_capacity(suffix_passes.len());
         for (b, row) in logits_rows.into_iter().enumerate() {
@@ -1715,6 +1946,10 @@ impl HerbEngine {
         media_keys: Option<&[Vec<String>]>,
         parse_json_state: bool,
     ) -> Result<Vec<BoxPrediction>> {
+        if let Some(ref eg2) = self.eg2 {
+            return eg2.predict_box_batch(state, questions, medias, parse_json_state);
+        }
+        let backbone = self.ultrabert()?;
         if questions.is_empty() {
             return Ok(Vec::new());
         }
@@ -1834,7 +2069,7 @@ impl HerbEngine {
                         &txt_ids,
                         &keys_for_ph,
                     )?;
-                    let text_embeds = self.backbone.embed_ids(&txt_ids)?;
+                    let text_embeds = backbone.embed_ids(&txt_ids)?;
                     let spliced = omni_v3::splice_inline_media_embeds(
                         &text_embeds,
                         &phs,
@@ -1846,9 +2081,8 @@ impl HerbEngine {
 
                 let embed_refs: Vec<&Tensor> =
                     spliced_list.iter().map(|(s, _)| &s.inputs_embeds).collect();
-                let last_h_vec = self
-                    .backbone
-                    .forward_last_hidden_embeds_with_adapter(&embed_refs, box_adapter)?;
+                let last_h_vec =
+                    backbone.forward_last_hidden_embeds_with_adapter(&embed_refs, box_adapter)?;
 
                 let mut preds: Vec<BoxPrediction> = Vec::with_capacity(n);
                 for i in 0..n {
@@ -1945,7 +2179,7 @@ impl HerbEngine {
 
         // Single packed varlen FA2 (CUDA) or batched (CPU) backbone pass for all N box questions
         let txt_refs: Vec<&[u32]> = txt_ids_list.iter().map(|v| v.as_slice()).collect();
-        let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
+        let last_h_vec = backbone.forward_last_hidden_with_adapter(
             &txt_refs,
             Some(&pref_refs),
             self.tokenizer.pad_id,
@@ -1960,7 +2194,7 @@ impl HerbEngine {
             flat_q_ids.extend_from_slice(&txt_ids_list[i][q_s..q_e]);
             q_raw_ranges.push((off, flat_q_ids.len() - off));
         }
-        let flat_q_raw = self.backbone.embed_ids(&flat_q_ids)?.to_dtype(DType::F32)?;
+        let flat_q_raw = backbone.embed_ids(&flat_q_ids)?.to_dtype(DType::F32)?;
 
         // Group box questions by unique Arc<MediaContext> so all questions sharing the same image
         // execute SpatialBoxHead (`ctx_proj`, `xattn1`, `v_sattn`, `xattn2`, `conv1/2`, mask, edges,
@@ -2108,6 +2342,19 @@ impl HerbEngine {
         image: &PreprocessedImage,
         parse_json_state: bool,
     ) -> Result<BoxPrediction> {
+        if let Some(ref eg2) = self.eg2 {
+            let media = self
+                .encode_preprocessed_media(std::slice::from_ref(image), &[])?
+                .context("Failed to encode image for EG2 box prediction")?;
+            let mut preds = eg2.predict_box_batch(
+                state,
+                std::slice::from_ref(question),
+                &[media],
+                parse_json_state,
+            )?;
+            return preds.pop().context("Missing EG2 box prediction");
+        }
+        let backbone = self.ultrabert()?;
         let v_enc = self
             .vision_encoder
             .as_ref()
@@ -2122,7 +2369,7 @@ impl HerbEngine {
         let proj_len = vis_pref.dim(0)?;
         let prefix = v_proj
             .wrap_with_boundaries(&vis_pref)?
-            .to_dtype(self.backbone.dtype)?;
+            .to_dtype(backbone.dtype)?;
         self.predict_box_from_encoded(
             state,
             question,
@@ -2183,8 +2430,8 @@ impl HerbEngine {
         }
 
         let seq_len = m_len + txt_ids.len();
-        let q_raw_toks = self
-            .backbone
+        let backbone = self.ultrabert()?;
+        let q_raw_toks = backbone
             .embed_ids(&txt_ids[q_s..q_e])?
             .to_dtype(DType::F32)?;
 
@@ -2194,7 +2441,7 @@ impl HerbEngine {
             (true, false) => Some("vision"),
             (false, false) => None,
         };
-        let last_h_vec = self.backbone.forward_last_hidden_with_adapter(
+        let last_h_vec = backbone.forward_last_hidden_with_adapter(
             &[txt_ids.as_slice()],
             Some(&[Some(prefix)]),
             self.tokenizer.pad_id,
@@ -2280,7 +2527,8 @@ impl HerbEngine {
             ));
         }
 
-        let max_pos = self.backbone.max_pos;
+        let backbone = self.ultrabert()?;
+        let max_pos = backbone.max_pos;
         let ctx_trimmed = req
             .context
             .as_deref()
@@ -2423,7 +2671,7 @@ impl HerbEngine {
                     label_id_vecs.push(l_ids);
                 }
                 let label_slices: Vec<&[u32]> = label_id_vecs.iter().map(|v| v.as_slice()).collect();
-                let proto_h = self.backbone.forward_last_hidden_with_adapter(
+                let proto_h = backbone.forward_last_hidden_with_adapter(
                     &label_slices,
                     None,
                     self.tokenizer.pad_id,
@@ -2442,7 +2690,7 @@ impl HerbEngine {
         };
 
         // Full-bidirectional backbone pass with active mode-scoped TaskLoRA adapter.
-        let h_list = self.backbone.forward_last_hidden_with_adapter(
+        let h_list = backbone.forward_last_hidden_with_adapter(
             &[ids],
             None,
             self.tokenizer.pad_id,

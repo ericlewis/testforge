@@ -142,6 +142,19 @@ impl axum::serve::Listener for QuickAckTcpListener {
 }
 
 fn run_startup_warmup(engine: &HerbEngine) -> Result<()> {
+    if let Some(ref eg2) = engine.eg2 {
+        let (_meta, passes) = eg2.prepare_noul_passes(
+            &serde_json::json!("warmup state"),
+            Some(&serde_json::Value::String("Is this valid?".to_string())),
+            None,
+            None,
+            engine.max_pos(),
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let _ = eg2.score_batch(&passes, true)?;
+        return Ok(());
+    }
     let sep = engine.tokenizer.sep_id.unwrap_or(1);
     let bos = engine.tokenizer.bos_id.unwrap_or(sep);
     let ids = vec![
@@ -449,14 +462,15 @@ async fn main() -> Result<()> {
     info!(
         elapsed_ms = t0.elapsed().as_millis(),
         model = %engine.catalog.model_name,
-        layers = engine.backbone.num_layers,
+        layers = engine.num_layers(),
+        eg2_omni = engine.is_eg2(),
         fusion_mode = ?engine.fusion_mode,
         span_modes = ?engine.span_registry.modes(),
         router = engine.capabilities.router,
         guardrail_tool = engine.capabilities.guardrail_tool,
         vision_lora = engine.vision_lora_loaded,
         box_lora = engine.box_lora_loaded,
-        box_v3 = engine.box_head_v3.is_some(),
+        box_v3 = engine.box_head_v3.is_some() || engine.eg2.as_ref().is_some_and(|e| e.box_head.is_some()),
         audio_lora = engine.audio_lora_loaded,
         "Model loaded"
     );
@@ -473,11 +487,11 @@ async fn main() -> Result<()> {
     let max_seq_len = args
         .max_seq_len
         .or(engine.decision_config.max_seq_len)
-        .unwrap_or(engine.backbone.max_pos);
+        .unwrap_or_else(|| engine.max_pos());
     let long_context_max_seq_len = args
         .long_context_max_seq_len
         .or(engine.decision_config.max_position_window)
-        .or(Some(engine.backbone.max_pos));
+        .or_else(|| Some(engine.max_pos()));
 
     let mut api_keys = Vec::new();
     if let Some(k) = args.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

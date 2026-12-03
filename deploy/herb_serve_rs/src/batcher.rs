@@ -108,7 +108,8 @@ impl DynamicBatcher {
     pub fn spawn(engine: Arc<HerbEngine>, cfg: BatcherConfig) -> Self {
         let cap = cfg.queue_capacity.max(64);
         let (tx, rx) = mpsc::channel::<WorkerMsg>(cap);
-        let is_varlen = cfg!(feature = "flash-attn")
+        let is_varlen = !engine.is_eg2()
+            && cfg!(feature = "flash-attn")
             && engine.device.is_cuda()
             && matches!(
                 engine.dtype,
