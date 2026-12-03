@@ -1125,7 +1125,7 @@ from pathlib import Path
 
 def probe_denied_read(p_str):
     try:
-        with open(p_str, "r", encoding="utf-8") as fh:
+        with open(p_str, "rb") as fh:
             return {{"allowed": True, "len": len(fh.read())}}
     except OSError as exc:
         return {{"allowed": False, "errno": exc.errno, "err_name": errno.errorcode.get(exc.errno, str(exc.errno))}}
@@ -1181,6 +1181,8 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
         )
 
         sandbox_ok = _unshare_userns_supported()
+        gw_bridge = FakeBridge(mode="native_full", fence_epoch=1)
+        gw_linear = FakeLinear()
         runner = LinearAgentRunner(
             RunnerConfig(
                 bridge_url="https://example.invalid",
@@ -1193,8 +1195,8 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
                 enforce_os_sandbox=sandbox_ok,
             ),
             store=store,
-            bridge=FakeBridge(mode="native_full", fence_epoch=1),
-            linear=FakeLinear(),
+            bridge=gw_bridge,
+            linear=gw_linear,
             gateway=gw,
         )
         res = asyncio.run(
@@ -1210,7 +1212,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
                 }
             )
         )
-        assert res == "ok"
+        assert res == "ok", f"linear.errors={gw_linear.errors} bridge.nacks={gw_bridge.nacks}"
         snap = json.loads(observed_env_path.read_text(encoding="utf-8"))
         assert snap["VAST_API_KEY"] is None
         assert snap["HF_TOKEN"] is None
