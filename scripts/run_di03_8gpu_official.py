@@ -41,7 +41,10 @@ def shard_jsonl_round_robin(
     handles = [gzip.open(p, "wt", encoding="utf-8") for p in shard_paths]
     try:
         for idx, row in enumerate(rows):
-            rid = str(row["run_id"])
+            if "run_id" in row:
+                rid = str(row["run_id"])
+            else:
+                rid = str(row["_evaluation"]["run_id"])
             canonical_ids.append(rid)
             handles[idx % num_shards].write(json.dumps(row, separators=(",", ":")) + "\n")
     finally:
@@ -115,6 +118,7 @@ def build_shard_command(
     orders: int,
     engine: str = "testforge.eval.di_herb_engine:HerbEngine",
     batch_size: int | None = None,
+    compact: bool = False,
 ) -> list[str]:
     """Build the exact `decision_index run --edition 0.3` CLI command for one GPU shard."""
     cmd = [
@@ -139,17 +143,24 @@ def build_shard_command(
     ]
     if batch_size is not None:
         cmd.extend(["--option", f"batch_size={int(batch_size)}"])
+    if compact:
+        cmd.append("--compact")
     cmd.extend(["--out", str(shard_out_dir)])
     return cmd
 
 
 def _load_canonical_03_rows(suite_dir: Path, kit_dir: Path) -> Iterable[dict[str, Any]]:
-    """Load canonical 0.3 rows using `decision_index.editions`."""
+    """Load canonical 0.3 rows using `decision_index` Suite/editions."""
     if str(kit_dir) not in sys.path:
         sys.path.insert(0, str(kit_dir))
-    from decision_index.editions import iter_rows  # type: ignore
+    from decision_index import editions  # type: ignore
 
-    return iter_rows("0.3", suite_dir)
+    iter_fn = getattr(editions, "iter_rows", None)
+    if iter_fn is not None:
+        return iter_fn("0.3", suite_dir)
+    from decision_index.suite.io import Suite  # type: ignore
+
+    return Suite(suite_dir, edition="0.3").rows(apply_exclusions=False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -165,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--orders", type=int, default=1)
     p.add_argument("--engine", default="testforge.eval.di_herb_engine:HerbEngine")
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--compact", action="store_true")
     p.add_argument("--hardware", default="8x NVIDIA GPU (sharded 1 GPU/process)")
     p.add_argument("--kit-commit", default="<KIT_COMMIT_SHA>")
     p.add_argument("--dry-run", action="store_true", help="Shard rows and print worker commands without running")
@@ -195,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
             orders=args.orders,
             engine=args.engine,
             batch_size=args.batch_size,
+            compact=args.compact,
         )
         if args.dry_run:
             print(f"[DRY-RUN GPU {gpu_idx}] CUDA_VISIBLE_DEVICES={gpu_idx} " + " ".join(cmd))
