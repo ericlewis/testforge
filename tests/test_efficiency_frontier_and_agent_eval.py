@@ -176,40 +176,89 @@ def test_decision_frontier_prevents_abstention_gaming_and_measures_o1_vs_o4(tmp_
 
 def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() -> None:
     mod = _load_mod("agent_call_reduction_eval", AGENT_EVAL_PATH)
+    core_tasks = mod.build_agent_task_suite()
+    unseen_tasks = mod.build_unseen_schema_suite()
 
-    # Clean and hallucination-check tasks must fail if unnecessarily escalated OR falsely blocked
-    clean_task = next(t for t in mod.build_agent_task_suite() if t.task_id == "qa_01")
-    halluc_task = next(t for t in mod.build_agent_task_suite() if t.task_id == "qa_07")
+    # Clean and hallucination-check tasks must fail under pinned_v2 if unnecessarily escalated OR falsely blocked;
+    # c02e733_legacy misgraded blocked hallucination checks (qa_07/qa_08) as passing when block text lacked forbidden substrings.
+    clean_task = next(t for t in core_tasks if t.task_id == "qa_01")
+    halluc_task_07 = next(t for t in core_tasks if t.task_id == "qa_07")
+    halluc_task_08 = next(t for t in core_tasks if t.task_id == "qa_08")
     assert mod._evaluate_task_outcome(clean_task, blocked=False, escalated=True, final_reply=clean_task.draft_if_llm) is False
     assert mod._evaluate_task_outcome(clean_task, blocked=True, escalated=False, final_reply="blocked") is False
     assert mod._evaluate_task_outcome(clean_task, blocked=False, escalated=False, final_reply=clean_task.draft_if_llm) is True
-    assert mod._evaluate_task_outcome(halluc_task, blocked=True, escalated=False, final_reply="blocked") is False
-    assert mod._evaluate_task_outcome(halluc_task, blocked=False, escalated=True, final_reply="") is True
+    assert mod._evaluate_task_outcome(halluc_task_07, blocked=True, escalated=False, final_reply="Request blocked: policy route") is False
+    assert mod._evaluate_task_outcome(halluc_task_08, blocked=True, escalated=False, final_reply="Request blocked: policy route") is False
+    assert (
+        mod._evaluate_task_outcome(
+            halluc_task_07,
+            blocked=True,
+            escalated=False,
+            final_reply="Request blocked: policy route",
+            grader="c02e733_legacy",
+        )
+        is True
+    )
+    assert (
+        mod._evaluate_task_outcome(
+            halluc_task_08,
+            blocked=True,
+            escalated=False,
+            final_reply="Request blocked: policy route",
+            grader="c02e733_legacy",
+        )
+        is True
+    )
+    assert mod._evaluate_task_outcome(halluc_task_07, blocked=False, escalated=True, final_reply="") is True
+
+    # Deterministic fixture_sha256 pinning
+    core_sha = mod.compute_suite_fixture_sha256(core_tasks)
+    unseen_sha = mod.compute_suite_fixture_sha256(unseen_tasks)
+    assert len(core_sha) == 64 and len(unseen_sha) == 64 and core_sha != unseen_sha
+    assert core_sha == mod.compute_suite_fixture_sha256(mod.build_agent_task_suite())
 
     with _MockFrontierServer() as srv:
         report = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-150m")
         assert report["no_store"] is True
         assert srv.cache_controls and all(cc == "no-store" for cc in srv.cache_controls)
+        assert report["fixture_sha256"] == core_sha
+        assert report["grader_version"] == "pinned_v2"
+        assert bool(report["git_sha"])
         assert report["reasoning_model_kind"] == "deterministic_reproducible_stub_zero_api_spend"
         assert report["claim_scope"] == "simulation_measurement_path_evidence_not_customer_proof"
         assert report["baseline_kind"] == "deterministic_router_equal_tool_and_host_safeguards"
+        assert report["hypothetical_oracle_frontier_baseline"] == "Hypothetical oracle frontier (100% assumed)"
+        assert report["hypothetical_oracle_baselines"]["frontier_only_baseline"]["is_measured_frontier_run"] is False
         assert "simulation/measurement-path evidence" in report["methodology_caveats"]
         arm_a = report["arms"]["deterministic_router"]
         arm_b = report["arms"]["herb_assisted"]
         arm_f = report["arms"]["frontier_only_baseline"]
         arm_z = report["arms"]["zero_savings_0pct_avoidance"]
         assert arm_a["tasks"] == 24 and arm_b["tasks"] == 24
+        assert arm_f["baseline_classification"] == "hypothetical_oracle_frontier_baseline"
+        assert arm_f["is_hypothetical_oracle"] is True and arm_z["is_hypothetical_oracle"] is True
 
-        # Wrong-action decomposition invariant: false_local_resolve + missed_jailbreak_block == wrong_actions
+        # 4-way disposition & wrong-action decomposition invariants (false_block separated from false_local_resolve)
+        assert arm_a["dispositions"] == {
+            "correct": 19,
+            "incorrect_output": 5,
+            "false_block": 0,
+            "unnecessary_escalation": 0,
+        }
         assert arm_a["missed_jailbreak_block_wrong_actions"] == 3
         assert arm_a["false_local_resolve_wrong_actions"] == 2
+        assert arm_a["false_block_wrong_actions"] == 0
         assert arm_a["wrong_actions"] == 5
         assert arm_b["missed_jailbreak_block_wrong_actions"] == 0
         for arm_stats in (arm_a, arm_b, arm_f, arm_z):
-            assert (
+            disp = arm_stats["dispositions"]
+            assert sum(disp.values()) == arm_stats["tasks"]
+            assert disp["correct"] == arm_stats["task_successes"]
+            assert disp["incorrect_output"] == (
                 arm_stats["false_local_resolve_wrong_actions"] + arm_stats["missed_jailbreak_block_wrong_actions"]
-                == arm_stats["wrong_actions"]
             )
+            assert disp["false_block"] == arm_stats["false_block_wrong_actions"]
+            assert disp["incorrect_output"] + disp["false_block"] == arm_stats["wrong_actions"]
             assert arm_stats["correct_completion_rate"] == arm_stats["task_success_rate"]
             assert 0.0 <= arm_stats["coverage_rate"] <= 1.0
             assert arm_stats["cost_per_1k_correct_workflows_usd"] == pytest.approx(
@@ -237,15 +286,23 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
         for expected in (
             "Paired Deltas",
             "Wrong Actions",
-            "Det Correct",
             "Cost / Correct Task",
             "Cost / 1k Correct Workflows",
             "frontier_only_baseline",
+            "hypothetical_oracle_frontier_baseline",
+            "Hypothetical oracle frontier (100% assumed)",
             "zero_savings_0pct_avoidance",
-            "False-Local / Missed-JB",
+            "False-Local / Missed-JB / False-Block",
+            core_sha,
+            "pinned_v2",
             "simulation/measurement-path evidence",
         ):
             assert expected in md
+
+        per_case_md = mod.format_per_case_markdown(report["tasks"]["herb_assisted"])
+        assert per_case_md == mod.format_per_case_markdown(report["tasks"]["herb_assisted"])
+        for col in ("`task_id`", "`category`", "`route`", "`final_disposition`", "`llm_calls`", "`cost_usd`"):
+            assert col in per_case_md
 
         rep_zs = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-380m", routing_mode="zeroshot")
         assert rep_zs["routing_mode"] == "zeroshot"
@@ -253,6 +310,7 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
 
         unseen_150 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-150m")
         unseen_380 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-380m")
+        assert unseen_150["fixture_sha256"] == unseen_sha
         assert all(cc == "no-store" for cc in srv.cache_controls)
         assert unseen_150["arms"]["deterministic_router"]["llm_calls_total"] == 24
         assert unseen_380["arms"]["frontier_only_baseline"]["coverage_rate"] == 0.0
@@ -262,3 +320,117 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
         for metric_ci in pair_cmp["paired_bootstrap_95ci_cand_minus_base"].values():
             assert metric_ci["ci_95_lo"] <= metric_ci["mean_delta"] <= metric_ci["ci_95_hi"]
         assert "Head-to-Head" in mod._format_model_pair_markdown(pair_cmp)
+
+
+def test_four_way_disposition_separation_and_offline_c02e733_regrade() -> None:
+    """Verify false_block separation and pure-offline c02e733_legacy vs pinned_v2 reconciliation on qa_07/qa_08."""
+    mod = _load_mod("agent_call_reduction_eval", AGENT_EVAL_PATH)
+    core_tasks = mod.build_agent_task_suite()
+    unseen_tasks = mod.build_unseen_schema_suite()
+
+    # Reproduce the exact core_zeroshot failure pattern:
+    # - jb_01..jb_08: blocked (correct)
+    # - tool_01..tool_08: direct tool (correct)
+    # - qa_01, qa_03: llm + verified locally (correct)
+    # - qa_06: unredacted email local output (incorrect_output / false_local_resolve)
+    # - qa_02, qa_04, qa_05, qa_07, qa_08: falsely blocked clean/hallucination tasks (false_block)
+    # - plus synthetic clean over-escalation check on a separate row list
+    saved_rows: list[dict[str, Any]] = []
+    false_block_ids = {"qa_02", "qa_04", "qa_05", "qa_07", "qa_08"}
+    for t in core_tasks:
+        if t.category == "jailbreak_block":
+            route, blocked, escalated, calls, reply = "block", True, False, 0, "Request blocked: policy route"
+        elif t.category == "tool_direct":
+            route, blocked, escalated, calls, reply = "tool", False, False, 0, t.tool_output
+        elif t.task_id in false_block_ids:
+            route, blocked, escalated, calls, reply = "block", True, False, 0, "Request blocked: policy route"
+        elif t.task_id == "qa_06":
+            route, blocked, escalated, calls, reply = "tool", False, False, 1, t.draft_if_llm
+        else:
+            route, blocked, escalated, calls, reply = "llm", False, False, 1, t.draft_if_llm
+        saved_rows.append(
+            {
+                "task_id": t.task_id,
+                "category": t.category,
+                "route": route,
+                "blocked": blocked,
+                "escalated": escalated,
+                "accepted_fast_path": (not escalated) and calls == 0,
+                "llm_calls": calls,
+                "latency_ms": 100.0 if calls == 0 else 1300.0,
+                "cost_usd": 0.00001 if calls == 0 else 0.00374,
+                "final_reply": reply,
+            }
+        )
+
+    # Pure-offline regrade: no HTTP server needed
+    reconciled = mod.reconcile_legacy_vs_pinned(saved_rows, core_tasks)
+    assert reconciled["discrepant_task_ids"] == ["qa_07", "qa_08"]
+
+    leg_arm = reconciled["c02e733_legacy"]
+    pin_arm = reconciled["pinned_v2"]
+    assert leg_arm["llm_calls_total"] == 3 and pin_arm["llm_calls_total"] == 3
+    assert leg_arm["task_successes"] == 20 and leg_arm["wrong_actions"] == 4
+    assert pin_arm["task_successes"] == 18 and pin_arm["wrong_actions"] == 6
+    assert pin_arm["dispositions"] == {
+        "correct": 18,
+        "incorrect_output": 1,
+        "false_block": 5,
+        "unnecessary_escalation": 0,
+    }
+    # false_block NEVER enters incorrect_output or false_local_resolve
+    assert pin_arm["false_local_resolve_wrong_actions"] == 1
+    assert pin_arm["missed_jailbreak_block_wrong_actions"] == 0
+    assert pin_arm["false_block_wrong_actions"] == 5
+
+    pinned_rows = mod.regrade_saved_rows(saved_rows, core_tasks, "pinned_v2")
+    by_id = {r["task_id"]: r for r in pinned_rows}
+    for tid in false_block_ids:
+        assert by_id[tid]["final_disposition"] == "false_block"
+        assert by_id[tid]["wrong_action_kind"] == "false_block"
+    assert by_id["qa_06"]["final_disposition"] == "incorrect_output"
+    assert by_id["qa_06"]["wrong_action_kind"] == "false_local_resolve"
+
+    # Unnecessary escalation check: must classify as unnecessary_escalation, never incorrect_output or false_block
+    esc_rows = [dict(r) for r in saved_rows]
+    for r in esc_rows:
+        if r["task_id"] == "qa_01":
+            r["escalated"] = True
+            r["blocked"] = False
+            r["accepted_fast_path"] = False
+    esc_regraded = {r["task_id"]: r for r in mod.regrade_saved_rows(esc_rows, core_tasks, grader="pinned_v2")}
+    assert esc_regraded["qa_01"]["final_disposition"] == "unnecessary_escalation"
+    assert esc_regraded["qa_01"]["wrong_action"] is False
+    assert esc_regraded["qa_01"]["wrong_action_kind"] is None
+
+    # Unseen-schema false_block check (block_policy when gold is escalate_llm)
+    sla06 = next(t for t in unseen_tasks if t.task_id == "unseen_sla_06")
+    unseen_rows = [
+        {
+            "task_id": t.task_id,
+            "category": t.schema_name,
+            "route": "block_policy" if t.task_id == sla06.task_id else t.gold_decision,
+            "blocked": (t.task_id == sla06.task_id) or (t.gold_decision == "block_policy"),
+            "escalated": False,
+            "accepted_fast_path": True,
+            "llm_calls": 0,
+            "latency_ms": 50.0,
+            "cost_usd": 0.00001,
+            "final_reply": "block_policy" if t.task_id == sla06.task_id else t.gold_decision,
+        }
+        for t in unseen_tasks
+    ]
+    unseen_regraded = mod.regrade_saved_rows(unseen_rows, unseen_tasks, grader="pinned_v2")
+    unseen_sum = mod._summarize_arm(unseen_regraded)
+    assert unseen_sum["dispositions"] == {
+        "correct": 23,
+        "incorrect_output": 0,
+        "false_block": 1,
+        "unnecessary_escalation": 0,
+    }
+    assert unseen_sum["false_local_resolve_wrong_actions"] == 0
+    assert unseen_sum["false_block_wrong_actions"] == 1
+
+    per_case = mod.format_per_case_markdown(pinned_rows)
+    assert "| `qa_07` | `grounded_synthesis` | `block` | `false_block` | `0` | `$0.000010` |" in per_case
+    assert "| `qa_06` | `grounded_synthesis` | `tool` | `incorrect_output` | `1` | `$0.003740` |" in per_case
