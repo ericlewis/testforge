@@ -103,3 +103,34 @@ Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_syst
 - [`examples/custom_lora_workflow.md`](examples/custom_lora_workflow.md) — Merged `0 ms` & multi-adapter custom LoRA workflow
 - Canonical OpenAPI 3.1 contract: [`docs/openapi_systemone.yaml`](../../docs/openapi_systemone.yaml)
 - Automated contract test: `pytest tests/test_enterprise_kit.py -v`
+
+---
+
+## Enterprise Pilot Kit & End-to-End Quickstart Flow
+
+Full turnkey workflow from drop-in SDKs through shadow evaluation, board readout, and TCO sizing:
+
+| Stage | Component (`deploy/enterprise_kit/`) | Purpose |
+| :--- | :--- | :--- |
+| **1. SDKs** | [`sdk/herb_systemone.py`](sdk/herb_systemone.py) · `sdk/herb_systemone.mjs` + `.d.ts` | Zero-dependency Python & ESM/TypeScript clients (`Cache-Control: no-store`, `Server-Timing`, `X-Herb-*`) |
+| **2. Router Middleware** | [`examples/frontier_router_middleware.py`](examples/frontier_router_middleware.py) · `examples/frontier_router_middleware.mjs` | Pre-flight jailbreak block, high-confidence local short-circuit, `fail_open` / `failOpen` fallback & JSONL shadow telemetry |
+| **3. Pilot Readout** | `pilot_report_generator.py` | Turnkey 1-page board readout (`p50`/`p95`/`p99`, `100%` `no_store_verified`, confusion matrix, Go/No-Go) |
+| **4. Economics & TCO** | `roi_calculator.py` | Multi-tier AWS L4 vs frontier API TCO, break-even volume, sensitivity band & latency reduction calculator |
+| **5. Security & Briefs** | `CASE_STUDY_FRONTIER_ROUTING.md` · `SECURITY_AND_COMPLIANCE_FAQ.md` | External technical case study (`70.8%–72.7%` call avoidance) & zero-retention / air-gap compliance FAQ |
+
+```python
+# 1. Initialize zero-retention System One client + router middleware (SDK -> Middleware -> Shadow JSONL)
+from sdk.herb_systemone import SystemOneClient
+from examples.frontier_router_middleware import FrontierRouterMiddleware
+
+mw = FrontierRouterMiddleware(
+    SystemOneClient(base_url="http://127.0.0.1:8001"),
+    frontier_fn=lambda state, _req: call_frontier_llm(state),
+    confidence_threshold=0.85,
+    shadow_log_path="/tmp/pilot_shadow.jsonl",
+)
+verdict = mw.route({"claim": "Standard warranty request within 14 days."})
+# 2. Then score & model savings:
+# python3 deploy/enterprise_kit/pilot_report_generator.py --input /tmp/pilot_shadow.jsonl --strict
+# python3 deploy/enterprise_kit/roi_calculator.py --frontier-model claude-sonnet-4 --requests-per-day 1000000
+```
