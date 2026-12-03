@@ -53,6 +53,336 @@ pub fn render_value(value: &Value) -> String {
     }
 }
 
+pub const EG2_DEFAULT_IMAGE_TOKEN: &str = "<|image|>";
+pub const EG2_DEFAULT_AUDIO_TOKEN: &str = "<|audio|>";
+
+fn is_eg2_image_tag(inner: &str) -> bool {
+    if inner.eq_ignore_ascii_case("image")
+        || inner.eq_ignore_ascii_case("photo")
+        || inner.eq_ignore_ascii_case("img")
+        || inner.eq_ignore_ascii_case("scene")
+        || inner.eq_ignore_ascii_case("target")
+        || inner.eq_ignore_ascii_case("exemplar")
+        || inner.eq_ignore_ascii_case("ref")
+        || inner.eq_ignore_ascii_case("asset_key")
+        || inner.eq_ignore_ascii_case("visual")
+        || inner.eq_ignore_ascii_case("picture")
+    {
+        return true;
+    }
+    if inner.len() > 4 && inner[..4].eq_ignore_ascii_case("img_") {
+        return inner[4..].bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_eg2_audio_tag(inner: &str) -> bool {
+    inner.eq_ignore_ascii_case("audio")
+        || inner.eq_ignore_ascii_case("wav")
+        || inner.eq_ignore_ascii_case("clip")
+        || inner.eq_ignore_ascii_case("sound")
+}
+
+fn replace_media_placeholders_limited(
+    text: &str,
+    is_audio: bool,
+    token: &str,
+    max_count: usize,
+) -> (String, usize) {
+    if max_count == 0 || text.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut used = 0usize;
+    let mut i = 0usize;
+    let bracket_pat = if is_audio { "[audio]" } else { "[image]" };
+
+    while i < bytes.len() {
+        if used < max_count && bytes[i] == b'<' {
+            let mut close = None;
+            let search_end = (i + 32).min(bytes.len());
+            let mut j = i + 1;
+            while j < search_end {
+                if bytes[j] == b'<' || bytes[j] == b'\n' {
+                    break;
+                }
+                if bytes[j] == b'>' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = close {
+                if text.is_char_boundary(i + 1) && text.is_char_boundary(end_idx) {
+                    let inner = &text[i + 1..end_idx];
+                    let matched = if is_audio {
+                        is_eg2_audio_tag(inner)
+                    } else {
+                        is_eg2_image_tag(inner)
+                    };
+                    if matched {
+                        out.push_str(token);
+                        used += 1;
+                        i = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if used < max_count
+            && bytes[i] == b'['
+            && i + bracket_pat.len() <= bytes.len()
+            && text.is_char_boundary(i + bracket_pat.len())
+            && text[i..i + bracket_pat.len()].eq_ignore_ascii_case(bracket_pat)
+        {
+            out.push_str(token);
+            used += 1;
+            i += bracket_pat.len();
+            continue;
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, used)
+}
+
+/// Canonical `(slot_key, option_text)` pairs matching `herb_embeddinggemma2.py:ordered_option_pairs`.
+///
+/// For `noul`, canonical EG2 ordering is `["false", "true"]` (`R1`: resolve `p_true` strictly by key).
+pub fn eg2_ordered_option_pairs(
+    options: &IndexMap<String, Value>,
+    kind: &str,
+) -> Vec<(String, String)> {
+    let raw: Vec<(String, String)> = options
+        .iter()
+        .map(|(k, v)| (k.clone(), render_value(v)))
+        .collect();
+    let kind_norm = kind.trim().to_ascii_lowercase();
+    if kind_norm == "noul" {
+        let false_pair = raw.iter().find(|(k, _)| k.eq_ignore_ascii_case("false"));
+        let true_pair = raw.iter().find(|(k, _)| k.eq_ignore_ascii_case("true"));
+        if raw.len() == 2 {
+            if let (Some(fp), Some(tp)) = (false_pair, true_pair) {
+                return vec![fp.clone(), tp.clone()];
+            }
+        }
+        return raw;
+    }
+    if kind_norm == "score" {
+        return raw;
+    }
+    let mut sorted = raw;
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted
+}
+
+/// Rendered EG2 prompt matching `herb_embeddinggemma2.py:format_eg2_prompt` (`\nQuestion: ...\nOptions:\n- k: v`).
+///
+/// Byte spans match Rust `tokenizers::Encoding::get_offsets()` directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Eg2RenderedPrompt {
+    pub full_prompt: String,
+    pub suffix: String,
+    pub q_char_span: (usize, usize),
+    pub opt_char_spans: Vec<(usize, usize)>,
+    pub opt_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Eg2PromptRenderer {
+    pub image_token: String,
+    pub audio_token: String,
+}
+
+impl Default for Eg2PromptRenderer {
+    fn default() -> Self {
+        Self {
+            image_token: EG2_DEFAULT_IMAGE_TOKEN.to_string(),
+            audio_token: EG2_DEFAULT_AUDIO_TOKEN.to_string(),
+        }
+    }
+}
+
+impl Eg2PromptRenderer {
+    pub fn new(image_token: impl Into<String>, audio_token: impl Into<String>) -> Self {
+        Self {
+            image_token: image_token.into(),
+            audio_token: audio_token.into(),
+        }
+    }
+
+    pub fn render_prompt(
+        &self,
+        state: Option<&Value>,
+        question: &str,
+        options: &IndexMap<String, Value>,
+        kind: &str,
+        num_images: usize,
+        num_audios: usize,
+    ) -> Eg2RenderedPrompt {
+        let state_raw = state
+            .filter(|v| !v.is_null())
+            .map(render_value)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let (state_img, img_used_s) =
+            replace_media_placeholders_limited(&state_raw, false, &self.image_token, num_images);
+        let (state_str, aud_used_s) =
+            replace_media_placeholders_limited(&state_img, true, &self.audio_token, num_audios);
+
+        let q_raw = question.trim();
+        let (q_img, q_img_used) = replace_media_placeholders_limited(
+            q_raw,
+            false,
+            &self.image_token,
+            num_images.saturating_sub(img_used_s),
+        );
+        let img_used = img_used_s + q_img_used;
+        let (q_clean, q_aud_used) = replace_media_placeholders_limited(
+            &q_img,
+            true,
+            &self.audio_token,
+            num_audios.saturating_sub(aud_used_s),
+        );
+        let aud_used = aud_used_s + q_aud_used;
+
+        let mut missing_prefix: Vec<&str> = Vec::new();
+        for _ in img_used..num_images {
+            missing_prefix.push(&self.image_token);
+        }
+        for _ in aud_used..num_audios {
+            missing_prefix.push(&self.audio_token);
+        }
+
+        let mut prefix_parts: Vec<String> = Vec::new();
+        if !missing_prefix.is_empty() {
+            prefix_parts.push(missing_prefix.join(" "));
+        }
+        if !state_str.is_empty() {
+            prefix_parts.push(state_str);
+        }
+        let prefix = prefix_parts.join("\n");
+
+        let opt_pairs = eg2_ordered_option_pairs(options, kind);
+        let opt_keys: Vec<String> = opt_pairs.iter().map(|(k, _)| k.clone()).collect();
+
+        let mut suffix = String::from("\nQuestion: ");
+        let q_c_start = suffix.len();
+        suffix.push_str(&q_clean);
+        let q_c_end = suffix.len();
+        suffix.push_str("\nOptions:");
+
+        let mut opt_c_spans: Vec<(usize, usize)> = Vec::with_capacity(opt_pairs.len());
+        for (k, v) in &opt_pairs {
+            suffix.push_str("\n- ");
+            suffix.push_str(k);
+            suffix.push_str(": ");
+            let os = suffix.len();
+            if v.is_empty() {
+                suffix.push_str(k);
+            } else {
+                suffix.push_str(v);
+            }
+            let oe = suffix.len();
+            opt_c_spans.push((os, oe));
+        }
+
+        if prefix.is_empty() {
+            let trimmed = suffix.trim_start_matches('\n').to_string();
+            let shift = suffix.len() - trimmed.len();
+            Eg2RenderedPrompt {
+                full_prompt: trimmed.clone(),
+                suffix: trimmed,
+                q_char_span: (q_c_start - shift, q_c_end - shift),
+                opt_char_spans: opt_c_spans
+                    .into_iter()
+                    .map(|(a, b)| (a - shift, b - shift))
+                    .collect(),
+                opt_keys,
+            }
+        } else {
+            let full_prompt = format!("{prefix}{suffix}");
+            Eg2RenderedPrompt {
+                full_prompt,
+                suffix,
+                q_char_span: (q_c_start, q_c_end),
+                opt_char_spans: opt_c_spans,
+                opt_keys,
+            }
+        }
+    }
+
+    pub fn render_noul(
+        &self,
+        state: Option<&Value>,
+        instructions: Option<&Value>,
+        criteria_true: Option<&Value>,
+        criteria_false: Option<&Value>,
+        num_images: usize,
+        num_audios: usize,
+    ) -> Eg2RenderedPrompt {
+        let q_text = instructions
+            .filter(|v| !v.is_null())
+            .map(render_value)
+            .unwrap_or_default();
+        let t_val = criteria_true
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| Value::String("The proposition is true or the answer is yes.".into()));
+        let f_val = criteria_false
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or_else(|| Value::String("The proposition is false or the answer is no.".into()));
+        let mut options = IndexMap::new();
+        options.insert("false".to_string(), f_val);
+        options.insert("true".to_string(), t_val);
+        self.render_prompt(state, &q_text, &options, "noul", num_images, num_audios)
+    }
+
+    /// Map suffix byte offsets onto post-media-expansion token indices (`extract_spans_from_offsets`).
+    pub fn map_suffix_spans_from_offsets(
+        offsets: &[(usize, usize)],
+        seq_len: usize,
+        suffix_len_bytes: usize,
+        q_char_span: (usize, usize),
+        opt_char_spans: &[(usize, usize)],
+    ) -> ((usize, usize), Vec<(usize, usize)>) {
+        let max_char = offsets.iter().map(|&(_, b)| b).max().unwrap_or(0);
+        let suffix_base = max_char.saturating_sub(suffix_len_bytes);
+
+        let to_tok = |cs: usize, ce: usize| -> (usize, usize) {
+            let gc_s = suffix_base + cs;
+            let gc_e = suffix_base + ce;
+            let mut toks = Vec::new();
+            for (idx, &(ts, te)) in offsets.iter().enumerate() {
+                if te > ts && te > gc_s && ts < gc_e {
+                    toks.push(idx);
+                }
+            }
+            if let (Some(&first), Some(&last)) = (toks.first(), toks.last()) {
+                return (first, last + 1);
+            }
+            let real_last = offsets
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|&(_, &(ts, te))| te > ts)
+                .map(|(idx, _)| idx);
+            if let Some(last) = real_last {
+                return (last, last + 1);
+            }
+            (seq_len.saturating_sub(2), seq_len.saturating_sub(1).max(1))
+        };
+
+        let q_tok = to_tok(q_char_span.0, q_char_span.1);
+        let o_toks = opt_char_spans.iter().map(|&(a, b)| to_tok(a, b)).collect();
+        (q_tok, o_toks)
+    }
+}
+
 /// Match `modeling_herb.py:_option_orders`: up to `k` distinct canonical permutations (max 4).
 pub fn option_orders(n: usize, k: usize) -> Vec<Vec<usize>> {
     if n == 0 {
@@ -1050,6 +1380,62 @@ pub fn format_legacy_answer(
     }
 }
 
+pub fn resolve_noul_p_true(option_keys: &[String], probs: &[f64]) -> (f64, f64) {
+    let true_idx = option_keys
+        .iter()
+        .position(|k| k.trim().eq_ignore_ascii_case("true"));
+    let false_idx = option_keys
+        .iter()
+        .position(|k| k.trim().eq_ignore_ascii_case("false"));
+    if let Some(ti) = true_idx {
+        if let Some(&pt) = probs.get(ti) {
+            let pf = false_idx
+                .and_then(|fi| probs.get(fi).copied())
+                .unwrap_or(1.0 - pt);
+            return (pt, pf);
+        }
+    }
+    if let Some(fi) = false_idx {
+        if let Some(&pf) = probs.get(fi) {
+            return (1.0 - pf, pf);
+        }
+    }
+    let pt = probs.first().copied().unwrap_or(0.5);
+    let pf = probs.get(1).copied().unwrap_or(1.0 - pt);
+    (pt, pf)
+}
+
+pub fn format_eg2_noul_answer(
+    option_keys: &[String],
+    logits: &[f32],
+    input_tokens: usize,
+    truncated: bool,
+    dropped_state_tokens: usize,
+    strict: bool,
+) -> Result<Value> {
+    if logits.is_empty() {
+        bail!("missing EG2 noul logits");
+    }
+    let probs = softmax_f32(logits);
+    let (p_true, p_false) = resolve_noul_p_true(option_keys, &probs);
+    if strict {
+        Ok(serde_json::json!({
+            "type": "noul",
+            "noul": p_true,
+        }))
+    } else {
+        Ok(serde_json::json!({
+            "type": "noul",
+            "noul": p_true,
+            "value": p_true >= p_false,
+            "probabilities": { "true": p_true, "false": p_false },
+            "truncated": truncated,
+            "dropped_state_tokens": dropped_state_tokens,
+            "input_tokens": input_tokens,
+        }))
+    }
+}
+
 pub fn format_systemone_answer(
     meta: &PreparedQuestionMeta,
     logits_slice: &[Vec<f32>],
@@ -1065,8 +1451,8 @@ pub fn format_systemone_answer(
                 .first()
                 .context("missing noul logits")?;
             let probs = softmax_f32(logits);
-            let p_true = probs.first().copied().unwrap_or(0.5);
-            let p_false = probs.get(1).copied().unwrap_or(1.0 - p_true);
+            let default_keys = ["true".to_string(), "false".to_string()];
+            let (p_true, p_false) = resolve_noul_p_true(&default_keys, &probs);
             if strict {
                 Ok(serde_json::json!({
                     "type": "noul",
@@ -1325,5 +1711,104 @@ mod tests {
         assert_eq!(meta.input_tokens(), full.unpadded_len);
         assert!(meta.is_truncated());
         assert_eq!(meta.dropped_state_tokens(), 7);
+    }
+
+    #[test]
+    fn test_eg2_prompt_renderer_noul_r1_polarity_and_spans() {
+        let renderer = Eg2PromptRenderer::default();
+        let state = Value::String("Telemetry check on <image> and <audio>".to_string());
+        let rendered = renderer.render_noul(
+            Some(&state),
+            Some(&Value::String("Is the unit healthy?".to_string())),
+            Some(&Value::String("Unit passed all probes.".to_string())),
+            Some(&Value::String("Unit failed a probe.".to_string())),
+            1,
+            1,
+        );
+
+        assert_eq!(rendered.opt_keys, vec!["false".to_string(), "true".to_string()]);
+        assert!(rendered.full_prompt.contains("<|image|>"));
+        assert!(rendered.full_prompt.contains("<|audio|>"));
+        assert!(rendered.full_prompt.contains("\nQuestion: Is the unit healthy?\nOptions:\n- false: Unit failed a probe.\n- true: Unit passed all probes."));
+        assert_eq!(
+            &rendered.suffix[rendered.q_char_span.0..rendered.q_char_span.1],
+            "Is the unit healthy?"
+        );
+        assert_eq!(
+            &rendered.suffix[rendered.opt_char_spans[0].0..rendered.opt_char_spans[0].1],
+            "Unit failed a probe."
+        );
+        assert_eq!(
+            &rendered.suffix[rendered.opt_char_spans[1].0..rendered.opt_char_spans[1].1],
+            "Unit passed all probes."
+        );
+
+        // R1 Polarity check: EG2 outputs [false, true], so logits=[0.0, 2.0] means p_true > 0.88.
+        let ans = format_eg2_noul_answer(
+            &rendered.opt_keys,
+            &[0.0_f32, 2.0_f32],
+            64,
+            false,
+            0,
+            false,
+        )
+        .unwrap();
+        let p_true = ans["noul"].as_f64().unwrap();
+        assert!(p_true > 0.88, "expected p_true > 0.88, got {p_true}");
+        assert_eq!(ans["value"], Value::Bool(true));
+
+        // Direct key-based lookup stays invariant under ["true", "false"] vs ["false", "true"].
+        let (pt_eg2, pf_eg2) =
+            resolve_noul_p_true(&["false".into(), "true".into()], &[0.15, 0.85]);
+        let (pt_leg, pf_leg) =
+            resolve_noul_p_true(&["true".into(), "false".into()], &[0.85, 0.15]);
+        assert!((pt_eg2 - 0.85).abs() < 1e-9);
+        assert!((pf_eg2 - 0.15).abs() < 1e-9);
+        assert!((pt_leg - 0.85).abs() < 1e-9);
+        assert!((pf_leg - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_eg2_prompt_renderer_no_prefix_strip_and_offset_mapping() {
+        let renderer = Eg2PromptRenderer::default();
+        let mut opts = IndexMap::new();
+        opts.insert("b".into(), Value::String("Beta".into()));
+        opts.insert("a".into(), Value::String("Alpha".into()));
+        let rendered = renderer.render_prompt(None, "Pick one", &opts, "choice", 0, 0);
+        assert_eq!(rendered.opt_keys, vec!["a".to_string(), "b".to_string()]);
+        assert!(rendered.full_prompt.starts_with("Question: Pick one"));
+        assert_eq!(
+            &rendered.full_prompt[rendered.q_char_span.0..rendered.q_char_span.1],
+            "Pick one"
+        );
+        assert_eq!(
+            &rendered.full_prompt[rendered.opt_char_spans[0].0..rendered.opt_char_spans[0].1],
+            "Alpha"
+        );
+        assert_eq!(
+            &rendered.full_prompt[rendered.opt_char_spans[1].0..rendered.opt_char_spans[1].1],
+            "Beta"
+        );
+
+        // Simulated tokenized suffix with an extra BOS prefix token at offset (0, 0) + media span shift.
+        let q_bytes = &rendered.suffix;
+        let q_start = rendered.q_char_span.0 + 10;
+        let o0_start = rendered.opt_char_spans[0].0 + 10;
+        let offsets = vec![
+            (0usize, 0usize),
+            (0, 10),
+            (q_start, rendered.q_char_span.1 + 10),
+            (o0_start, rendered.opt_char_spans[0].1 + 10),
+            (rendered.opt_char_spans[1].0 + 10, rendered.opt_char_spans[1].1 + 10),
+        ];
+        let (q_tok, o_toks) = Eg2PromptRenderer::map_suffix_spans_from_offsets(
+            &offsets,
+            offsets.len(),
+            q_bytes.len(),
+            rendered.q_char_span,
+            &rendered.opt_char_spans,
+        );
+        assert_eq!(q_tok, (2, 3));
+        assert_eq!(o_toks, vec![(3, 4), (4, 5)]);
     }
 }

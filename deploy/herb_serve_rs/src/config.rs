@@ -692,9 +692,324 @@ impl ModelCatalog {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    UltrabertText,
+    HerbMultimodal,
+    HerbEmbeddingGemma2,
+}
+
+fn default_eg2_text_hidden_size() -> usize {
+    512
+}
+fn default_eg2_embedding_dim() -> usize {
+    768
+}
+fn default_eg2_num_layers() -> usize {
+    24
+}
+fn default_eg2_vision_hidden_size() -> usize {
+    768
+}
+fn default_eg2_pooling_kernel_size() -> usize {
+    3
+}
+fn default_eg2_init_scale() -> f64 {
+    12.0
+}
+fn default_eg2_box_head_dim() -> usize {
+    256
+}
+fn default_eg2_sliding_window() -> usize {
+    512
+}
+fn default_eg2_max_pos() -> usize {
+    262144
+}
+
+/// Top-level `herb_eg2_config.json` emitted by `HerbEmbeddingGemma2` checkpoints.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Eg2Config {
+    pub model_type: String,
+    #[serde(default)]
+    pub backbone_name_or_path: String,
+    #[serde(default = "default_eg2_text_hidden_size")]
+    pub text_hidden_size: usize,
+    #[serde(default = "default_eg2_embedding_dim")]
+    pub embedding_dim: usize,
+    #[serde(default = "default_eg2_num_layers")]
+    pub num_hidden_layers: usize,
+    #[serde(default = "default_eg2_vision_hidden_size")]
+    pub vision_hidden_size: usize,
+    #[serde(default = "default_eg2_pooling_kernel_size")]
+    pub pooling_kernel_size: usize,
+    #[serde(default = "default_width")]
+    pub head_width: usize,
+    #[serde(default = "default_sab_heads")]
+    pub sab_heads: usize,
+    #[serde(default = "default_sab_ffn")]
+    pub sab_ffn: usize,
+    #[serde(default = "default_scalar_mix_stride")]
+    pub scalar_mix_stride: usize,
+    #[serde(default = "default_true")]
+    pub use_scalar_mix: bool,
+    #[serde(default)]
+    pub per_type_scalar_mix: bool,
+    #[serde(default = "default_eg2_init_scale")]
+    pub init_scale: f64,
+    #[serde(default = "default_eg2_box_head_dim")]
+    pub box_head_dim: usize,
+    #[serde(default = "default_true")]
+    pub has_box_head: bool,
+    #[serde(default = "default_cal")]
+    pub cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub cal_b: Vec<f32>,
+}
+
+impl Eg2Config {
+    pub fn validate(&self) -> Result<()> {
+        if self.model_type != "herb_embeddinggemma2" {
+            bail!(
+                "Expected model_type='herb_embeddinggemma2', got {:?}",
+                self.model_type
+            );
+        }
+        if self.text_hidden_size == 0 || self.num_hidden_layers == 0 {
+            bail!("Eg2Config text_hidden_size and num_hidden_layers must be > 0");
+        }
+        if self.pooling_kernel_size == 0 {
+            bail!("Eg2Config pooling_kernel_size must be > 0");
+        }
+        if self.cal_a.len() != 3 || self.cal_b.len() != 3 {
+            bail!(
+                "Eg2Config cal_a/cal_b must have 3 elements (choice, score, noul), got {} and {}",
+                self.cal_a.len(),
+                self.cal_b.len()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn to_joint_head_config(&self) -> JointHeadConfig {
+        JointHeadConfig {
+            kind: default_head_kind(),
+            hidden_size: self.text_hidden_size,
+            num_layers: self.num_hidden_layers,
+            width: self.head_width,
+            sab_heads: self.sab_heads,
+            sab_ffn: self.sab_ffn,
+            scalar_mix_stride: self.scalar_mix_stride,
+            use_scalar_mix: self.use_scalar_mix,
+            per_type_scalar_mix: self.per_type_scalar_mix,
+            scalar_mix_layer_indices: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eg2PerLayerConfig {
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    #[serde(default)]
+    pub num_key_value_heads: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eg2RopeSpec {
+    #[serde(default = "default_eg2_rope_sliding")]
+    pub rope_theta: f64,
+    #[serde(default)]
+    pub rope_type: Option<String>,
+}
+
+fn default_eg2_rope_sliding() -> f64 {
+    10000.0
+}
+fn default_eg2_rope_full() -> f64 {
+    1_000_000.0
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Eg2RopeParameters {
+    #[serde(default)]
+    pub full_attention: Option<Eg2RopeSpec>,
+    #[serde(default)]
+    pub sliding_attention: Option<Eg2RopeSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eg2TextConfig {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub embedding_dim: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    #[serde(default = "default_eg2_text_hidden_size")]
+    pub hidden_size_per_layer_input: usize,
+    #[serde(default)]
+    pub layer_types: Vec<String>,
+    #[serde(default)]
+    pub per_layer_config: HashMap<String, Eg2PerLayerConfig>,
+    #[serde(default = "default_eg2_sliding_window")]
+    pub sliding_window: usize,
+    #[serde(default = "default_eg2_max_pos")]
+    pub max_position_embeddings: usize,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f64,
+    #[serde(default)]
+    pub rope_parameters: Eg2RopeParameters,
+    #[serde(default)]
+    pub bos_token_id: Option<u32>,
+    #[serde(default)]
+    pub eos_token_id: Option<u32>,
+    #[serde(default)]
+    pub pad_token_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Eg2LayerAttentionSpec {
+    pub is_full_attention: bool,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub sliding_window: Option<usize>,
+    pub rope_theta: f64,
+}
+
+impl Eg2TextConfig {
+    /// Resolve per-layer heterogeneous attention dimensions (`5:1` sliding-512 vs full-262K MQA).
+    pub fn layer_attention_spec(&self, idx: usize) -> Eg2LayerAttentionSpec {
+        let is_full = self
+            .layer_types
+            .get(idx)
+            .map(|t| t == "full_attention")
+            .unwrap_or_else(|| idx % 6 == 5);
+        let key_padded = format!("{idx:02}");
+        let key_plain = idx.to_string();
+        let override_cfg = self
+            .per_layer_config
+            .get(&key_padded)
+            .or_else(|| self.per_layer_config.get(&key_plain));
+
+        let head_dim = override_cfg
+            .and_then(|c| c.head_dim)
+            .unwrap_or(self.head_dim);
+        let num_kv_heads = override_cfg
+            .and_then(|c| c.num_key_value_heads)
+            .unwrap_or(self.num_key_value_heads);
+        let rope_theta = if is_full {
+            self.rope_parameters
+                .full_attention
+                .as_ref()
+                .map(|r| r.rope_theta)
+                .unwrap_or_else(default_eg2_rope_full)
+        } else {
+            self.rope_parameters
+                .sliding_attention
+                .as_ref()
+                .map(|r| r.rope_theta)
+                .unwrap_or_else(default_eg2_rope_sliding)
+        };
+
+        Eg2LayerAttentionSpec {
+            is_full_attention: is_full,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: num_kv_heads,
+            head_dim,
+            sliding_window: if is_full {
+                None
+            } else {
+                Some(self.sliding_window)
+            },
+            rope_theta,
+        }
+    }
+
+    /// R5: Full-bidirectional EG2 disables prefix-isolated StatePrefixKv caching by default.
+    pub fn supports_prefix_kv(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eg2VisionConfig {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    #[serde(default = "default_eg2_pooling_kernel_size")]
+    pub pooling_kernel_size: usize,
+    #[serde(default)]
+    pub default_output_length: usize,
+    #[serde(default)]
+    pub patch_size: usize,
+    #[serde(default)]
+    pub position_embedding_size: usize,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eg2AudioConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub output_proj_dims: usize,
+    pub conv_kernel_size: usize,
+    pub attention_chunk_size: usize,
+    pub attention_context_left: usize,
+    #[serde(default)]
+    pub attention_context_right: usize,
+    #[serde(default)]
+    pub attention_logit_cap: f64,
+    #[serde(default)]
+    pub use_clipped_linears: bool,
+    #[serde(default = "default_rms_norm_eps")]
+    pub rms_norm_eps: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Eg2BackboneConfig {
+    pub model_type: String,
+    pub text_config: Eg2TextConfig,
+    pub vision_config: Eg2VisionConfig,
+    pub audio_config: Eg2AudioConfig,
+    #[serde(default)]
+    pub boi_token_id: Option<u32>,
+    #[serde(default)]
+    pub eoi_token_id: Option<u32>,
+    #[serde(default)]
+    pub boa_token_id: Option<u32>,
+    #[serde(default)]
+    pub eoa_token_id: Option<u32>,
+    #[serde(default)]
+    pub image_token_id: Option<u32>,
+    #[serde(default)]
+    pub audio_token_id: Option<u32>,
+}
+
+/// Resolved file handles for a two-tier `HerbEmbeddingGemma2` bundle
+/// (`herb_eg2_config.json` + `herb_eg2_heads.safetensors` + `backbone/`).
+#[derive(Debug, Clone)]
+pub struct Eg2BundleFiles {
+    pub herb_eg2_config_path: PathBuf,
+    pub heads_safetensors: PathBuf,
+    pub backbone_dir: PathBuf,
+    pub backbone_config_path: PathBuf,
+    pub backbone_safetensors: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelFiles {
     pub is_multimodal: bool,
+    pub model_family: ModelFamily,
     pub config_path: PathBuf,
     pub backbone_safetensors: Vec<PathBuf>,
     pub joint_head_config_path: Option<PathBuf>,
@@ -702,6 +1017,7 @@ pub struct ModelFiles {
     pub tokenizer_path: PathBuf,
     pub decision_config_path: Option<PathBuf>,
     pub tokenizer_config_path: Option<PathBuf>,
+    pub eg2_bundle: Option<Eg2BundleFiles>,
 }
 
 fn detect_multimodal_config(config_path: &Path) -> Result<bool> {
@@ -716,6 +1032,28 @@ struct SafetensorsIndex {
     weight_map: HashMap<String, String>,
 }
 
+fn resolve_local_safetensors_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
+    let single_weights = dir.join("model.safetensors");
+    let index_file = dir.join("model.safetensors.index.json");
+    if single_weights.is_file() {
+        Ok(vec![single_weights])
+    } else if index_file.is_file() {
+        let idx: SafetensorsIndex = serde_json::from_str(
+            &std::fs::read_to_string(&index_file)
+                .with_context(|| format!("reading {}", index_file.display()))?,
+        )?;
+        let mut shard_names: Vec<String> = idx.weight_map.into_values().collect();
+        shard_names.sort();
+        shard_names.dedup();
+        Ok(shard_names.into_iter().map(|s| dir.join(s)).collect())
+    } else {
+        bail!(
+            "Could not find model.safetensors or model.safetensors.index.json in {}",
+            dir.display()
+        );
+    }
+}
+
 impl ModelFiles {
     pub fn resolve(model_ref: &str) -> Result<Self> {
         let local = Path::new(model_ref);
@@ -725,7 +1063,74 @@ impl ModelFiles {
         Self::from_hf_hub(model_ref)
     }
 
+    fn from_eg2_local_dir(dir: &Path) -> Result<Self> {
+        let eg2_cfg_path = dir.join("herb_eg2_config.json");
+        let heads_path = dir.join("herb_eg2_heads.safetensors");
+        let backbone_dir = dir.join("backbone");
+        let backbone_cfg_path = backbone_dir.join("config.json");
+        for (label, p) in [
+            ("herb_eg2_config.json", &eg2_cfg_path),
+            ("herb_eg2_heads.safetensors", &heads_path),
+            ("backbone/config.json", &backbone_cfg_path),
+        ] {
+            if !p.is_file() {
+                bail!("Missing required EG2 file {label} in {}", dir.display());
+            }
+        }
+
+        let root_tok = dir.join("tokenizer.json");
+        let bb_tok = backbone_dir.join("tokenizer.json");
+        let tokenizer_path = if root_tok.is_file() {
+            root_tok
+        } else if bb_tok.is_file() {
+            bb_tok
+        } else {
+            bail!(
+                "Missing required EG2 tokenizer.json (checked {} and {})",
+                dir.join("tokenizer.json").display(),
+                backbone_dir.join("tokenizer.json").display()
+            );
+        };
+
+        let backbone_safetensors = resolve_local_safetensors_in_dir(&backbone_dir)?;
+        let dc = dir.join("decision_config.json");
+        let tc_root = dir.join("tokenizer_config.json");
+        let tc_bb = backbone_dir.join("tokenizer_config.json");
+        let tokenizer_config_path = if tc_root.is_file() {
+            Some(tc_root)
+        } else if tc_bb.is_file() {
+            Some(tc_bb)
+        } else {
+            None
+        };
+
+        let bundle = Eg2BundleFiles {
+            herb_eg2_config_path: eg2_cfg_path.clone(),
+            heads_safetensors: heads_path.clone(),
+            backbone_dir,
+            backbone_config_path: backbone_cfg_path,
+            backbone_safetensors: backbone_safetensors.clone(),
+        };
+
+        Ok(Self {
+            is_multimodal: true,
+            model_family: ModelFamily::HerbEmbeddingGemma2,
+            config_path: eg2_cfg_path.clone(),
+            backbone_safetensors,
+            joint_head_config_path: Some(eg2_cfg_path),
+            joint_head_safetensors: Some(heads_path),
+            tokenizer_path,
+            decision_config_path: dc.is_file().then_some(dc),
+            tokenizer_config_path,
+            eg2_bundle: Some(bundle),
+        })
+    }
+
     fn from_local_dir(dir: &Path) -> Result<Self> {
+        if dir.join("herb_eg2_config.json").is_file() {
+            return Self::from_eg2_local_dir(dir);
+        }
+
         let config_path = dir.join("config.json");
         let tokenizer_path = dir.join("tokenizer.json");
         for (label, p) in [("config.json", &config_path), ("tokenizer.json", &tokenizer_path)] {
@@ -735,6 +1140,11 @@ impl ModelFiles {
         }
 
         let is_multimodal = detect_multimodal_config(&config_path)?;
+        let model_family = if is_multimodal {
+            ModelFamily::HerbMultimodal
+        } else {
+            ModelFamily::UltrabertText
+        };
         let (joint_head_config_path, joint_head_safetensors) = if is_multimodal {
             (None, None)
         } else {
@@ -751,31 +1161,13 @@ impl ModelFiles {
             (Some(jhc), Some(jhs))
         };
 
-        let single_weights = dir.join("model.safetensors");
-        let index_file = dir.join("model.safetensors.index.json");
-        let backbone_safetensors = if single_weights.is_file() {
-            vec![single_weights]
-        } else if index_file.is_file() {
-            let idx: SafetensorsIndex = serde_json::from_str(
-                &std::fs::read_to_string(&index_file)
-                    .with_context(|| format!("reading {}", index_file.display()))?,
-            )?;
-            let mut shard_names: Vec<String> = idx.weight_map.into_values().collect();
-            shard_names.sort();
-            shard_names.dedup();
-            shard_names.into_iter().map(|s| dir.join(s)).collect()
-        } else {
-            bail!(
-                "Could not find model.safetensors or model.safetensors.index.json in {}",
-                dir.display()
-            );
-        };
-
+        let backbone_safetensors = resolve_local_safetensors_in_dir(dir)?;
         let dc = dir.join("decision_config.json");
         let tc = dir.join("tokenizer_config.json");
 
         Ok(Self {
             is_multimodal,
+            model_family,
             config_path,
             backbone_safetensors,
             joint_head_config_path,
@@ -783,15 +1175,94 @@ impl ModelFiles {
             tokenizer_path,
             decision_config_path: dc.is_file().then_some(dc),
             tokenizer_config_path: tc.is_file().then_some(tc),
+            eg2_bundle: None,
         })
+    }
+
+    fn resolve_hf_safetensors_with<F>(fetch: &F, prefix: &str) -> Result<Vec<PathBuf>>
+    where
+        F: Fn(&str) -> Result<PathBuf>,
+    {
+        let single_key = format!("{prefix}model.safetensors");
+        let index_key = format!("{prefix}model.safetensors.index.json");
+        match fetch(&single_key) {
+            Ok(p) => Ok(vec![p]),
+            Err(_) => {
+                let index_path = fetch(&index_key).with_context(|| {
+                    format!("downloading {single_key} or {index_key}")
+                })?;
+                let idx: SafetensorsIndex =
+                    serde_json::from_str(&std::fs::read_to_string(&index_path)?)?;
+                let mut shard_names: Vec<String> = idx.weight_map.into_values().collect();
+                shard_names.sort();
+                shard_names.dedup();
+                let mut paths = Vec::with_capacity(shard_names.len());
+                for name in shard_names {
+                    let shard_key = format!("{prefix}{name}");
+                    paths.push(fetch(&shard_key)?);
+                }
+                Ok(paths)
+            }
+        }
     }
 
     fn from_hf_hub(repo_id: &str) -> Result<Self> {
         let api = hf_hub::api::sync::Api::new().context("initializing hf-hub API")?;
         let repo = api.model(repo_id.to_string());
+        let fetch = |key: &str| -> Result<PathBuf> {
+            repo.get(key)
+                .with_context(|| format!("downloading {key}"))
+        };
+
+        if let Ok(eg2_cfg_path) = repo.get("herb_eg2_config.json") {
+            let heads_path = repo
+                .get("herb_eg2_heads.safetensors")
+                .context("downloading herb_eg2_heads.safetensors")?;
+            let backbone_config_path = repo
+                .get("backbone/config.json")
+                .context("downloading backbone/config.json")?;
+            let tokenizer_path = repo
+                .get("tokenizer.json")
+                .or_else(|_| repo.get("backbone/tokenizer.json"))
+                .context("downloading tokenizer.json or backbone/tokenizer.json")?;
+            let backbone_safetensors = Self::resolve_hf_safetensors_with(&fetch, "backbone/")?;
+            let backbone_dir = backbone_config_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let decision_config_path = repo.get("decision_config.json").ok();
+            let tokenizer_config_path = repo
+                .get("tokenizer_config.json")
+                .or_else(|_| repo.get("backbone/tokenizer_config.json"))
+                .ok();
+            let bundle = Eg2BundleFiles {
+                herb_eg2_config_path: eg2_cfg_path.clone(),
+                heads_safetensors: heads_path.clone(),
+                backbone_dir,
+                backbone_config_path,
+                backbone_safetensors: backbone_safetensors.clone(),
+            };
+            return Ok(Self {
+                is_multimodal: true,
+                model_family: ModelFamily::HerbEmbeddingGemma2,
+                config_path: eg2_cfg_path.clone(),
+                backbone_safetensors,
+                joint_head_config_path: Some(eg2_cfg_path),
+                joint_head_safetensors: Some(heads_path),
+                tokenizer_path,
+                decision_config_path,
+                tokenizer_config_path,
+                eg2_bundle: Some(bundle),
+            });
+        }
 
         let config_path = repo.get("config.json").context("downloading config.json")?;
         let is_multimodal = detect_multimodal_config(&config_path)?;
+        let model_family = if is_multimodal {
+            ModelFamily::HerbMultimodal
+        } else {
+            ModelFamily::UltrabertText
+        };
         let tokenizer_path = repo
             .get("tokenizer.json")
             .context("downloading tokenizer.json")?;
@@ -808,33 +1279,13 @@ impl ModelFiles {
             (Some(jhc), Some(jhs))
         };
 
-        let backbone_safetensors = match repo.get("model.safetensors") {
-            Ok(p) => vec![p],
-            Err(_) => {
-                let index_path = repo
-                    .get("model.safetensors.index.json")
-                    .context("downloading model.safetensors or model.safetensors.index.json")?;
-                let idx: SafetensorsIndex =
-                    serde_json::from_str(&std::fs::read_to_string(&index_path)?)?;
-                let mut shard_names: Vec<String> = idx.weight_map.into_values().collect();
-                shard_names.sort();
-                shard_names.dedup();
-                let mut paths = Vec::with_capacity(shard_names.len());
-                for name in shard_names {
-                    paths.push(
-                        repo.get(&name)
-                            .with_context(|| format!("downloading shard {name}"))?,
-                    );
-                }
-                paths
-            }
-        };
-
+        let backbone_safetensors = Self::resolve_hf_safetensors_with(&fetch, "")?;
         let decision_config_path = repo.get("decision_config.json").ok();
         let tokenizer_config_path = repo.get("tokenizer_config.json").ok();
 
         Ok(Self {
             is_multimodal,
+            model_family,
             config_path,
             backbone_safetensors,
             joint_head_config_path,
@@ -842,6 +1293,178 @@ impl ModelFiles {
             tokenizer_path,
             decision_config_path,
             tokenizer_config_path,
+            eg2_bundle: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_eg2_config_json() -> &'static str {
+        r#"{
+          "model_type": "herb_embeddinggemma2",
+          "backbone_name_or_path": "google/embeddinggemma-2",
+          "text_hidden_size": 512,
+          "embedding_dim": 768,
+          "num_hidden_layers": 24,
+          "vision_hidden_size": 768,
+          "pooling_kernel_size": 3,
+          "head_width": 384,
+          "sab_heads": 6,
+          "sab_ffn": 768,
+          "scalar_mix_stride": 2,
+          "use_scalar_mix": true,
+          "per_type_scalar_mix": false,
+          "init_scale": 12.0,
+          "box_head_dim": 256,
+          "has_box_head": true,
+          "cal_a": [0.0, 0.0, 0.0],
+          "cal_b": [0.0, 0.0, 0.0]
+        }"#
+    }
+
+    fn sample_eg2_backbone_config_json() -> &'static str {
+        r#"{
+          "model_type": "embedding_gemma2",
+          "boi_token_id": 255999,
+          "boa_token_id": 256000,
+          "image_token_id": 258880,
+          "audio_token_id": 258881,
+          "eoi_token_id": 258882,
+          "eoa_token_id": 258883,
+          "text_config": {
+            "vocab_size": 262144,
+            "hidden_size": 512,
+            "embedding_dim": 768,
+            "intermediate_size": 2048,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "hidden_size_per_layer_input": 512,
+            "sliding_window": 512,
+            "max_position_embeddings": 262144,
+            "layer_types": [
+              "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+              "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+              "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention",
+              "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"
+            ],
+            "per_layer_config": {
+              "05": {"head_dim": 512, "num_key_value_heads": 1},
+              "11": {"head_dim": 512, "num_key_value_heads": 1},
+              "17": {"head_dim": 512, "num_key_value_heads": 1},
+              "23": {"head_dim": 512, "num_key_value_heads": 1}
+            },
+            "rope_parameters": {
+              "full_attention": {"rope_theta": 1000000.0, "rope_type": "default"},
+              "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"}
+            }
+          },
+          "vision_config": {
+            "hidden_size": 768,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 16,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 12,
+            "head_dim": 64,
+            "pooling_kernel_size": 3,
+            "default_output_length": 280,
+            "patch_size": 16,
+            "position_embedding_size": 10240
+          },
+          "audio_config": {
+            "hidden_size": 1024,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 8,
+            "output_proj_dims": 1536,
+            "conv_kernel_size": 5,
+            "attention_chunk_size": 12,
+            "attention_context_left": 13,
+            "attention_context_right": 0,
+            "attention_logit_cap": 50.0,
+            "use_clipped_linears": true
+          }
+        }"#
+    }
+
+    #[test]
+    fn test_eg2_config_heterogeneous_layers_and_joint_head() -> Result<()> {
+        let eg2: Eg2Config = serde_json::from_str(sample_eg2_config_json())?;
+        eg2.validate()?;
+        assert_eq!(eg2.pooling_kernel_size, 3);
+        let jhc = eg2.to_joint_head_config();
+        assert_eq!(jhc.hidden_size, 512);
+        assert_eq!(jhc.num_layers, 24);
+        assert_eq!(jhc.selected_indices().len(), 12);
+        assert!(!jhc.per_type_scalar_mix);
+
+        let bb: Eg2BackboneConfig = serde_json::from_str(sample_eg2_backbone_config_json())?;
+        assert_eq!(bb.model_type, "embedding_gemma2");
+        assert!(!bb.text_config.supports_prefix_kv());
+
+        let l0 = bb.text_config.layer_attention_spec(0);
+        assert!(!l0.is_full_attention);
+        assert_eq!(l0.head_dim, 256);
+        assert_eq!(l0.num_key_value_heads, 2);
+        assert_eq!(l0.sliding_window, Some(512));
+        assert_eq!(l0.rope_theta, 10000.0);
+
+        for full_idx in [5, 11, 17, 23] {
+            let lf = bb.text_config.layer_attention_spec(full_idx);
+            assert!(lf.is_full_attention);
+            assert_eq!(lf.head_dim, 512);
+            assert_eq!(lf.num_key_value_heads, 1);
+            assert_eq!(lf.sliding_window, None);
+            assert_eq!(lf.rope_theta, 1_000_000.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_model_files_discovers_two_tier_eg2_bundle_single_and_sharded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let bb_dir = root.join("backbone");
+        std::fs::create_dir_all(&bb_dir)?;
+
+        std::fs::write(root.join("herb_eg2_config.json"), sample_eg2_config_json())?;
+        std::fs::write(root.join("herb_eg2_heads.safetensors"), b"stub-heads")?;
+        std::fs::write(bb_dir.join("config.json"), sample_eg2_backbone_config_json())?;
+        std::fs::write(bb_dir.join("model.safetensors"), b"stub-bb")?;
+        std::fs::write(bb_dir.join("tokenizer.json"), b"{}")?;
+
+        let files = ModelFiles::resolve(&root.to_string_lossy())?;
+        assert_eq!(files.model_family, ModelFamily::HerbEmbeddingGemma2);
+        assert!(files.is_multimodal);
+        let bundle = files.eg2_bundle.as_ref().expect("expected eg2_bundle");
+        assert_eq!(bundle.heads_safetensors, root.join("herb_eg2_heads.safetensors"));
+        assert_eq!(bundle.backbone_safetensors, vec![bb_dir.join("model.safetensors")]);
+        assert_eq!(files.tokenizer_path, bb_dir.join("tokenizer.json"));
+
+        // Verify sharded backbone index resolution when model.safetensors is replaced by index JSON.
+        std::fs::remove_file(bb_dir.join("model.safetensors"))?;
+        std::fs::write(bb_dir.join("model-00001-of-00002.safetensors"), b"s1")?;
+        std::fs::write(bb_dir.join("model-00002-of-00002.safetensors"), b"s2")?;
+        std::fs::write(
+            bb_dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#,
+        )?;
+        let sharded = ModelFiles::resolve(&root.to_string_lossy())?;
+        let sb = sharded.eg2_bundle.as_ref().unwrap();
+        assert_eq!(
+            sb.backbone_safetensors,
+            vec![
+                bb_dir.join("model-00001-of-00002.safetensors"),
+                bb_dir.join("model-00002-of-00002.safetensors"),
+            ]
+        );
+
+        // Missing heads file must fail closed.
+        std::fs::remove_file(root.join("herb_eg2_heads.safetensors"))?;
+        assert!(ModelFiles::resolve(&root.to_string_lossy()).is_err());
+        Ok(())
     }
 }
