@@ -730,8 +730,19 @@ def test_eval_cert_v2_eg2_end_to_end_mock_and_prod_table(tmp_path: Path) -> None
 
 
 def test_bench_frozen_activation_reuse_and_stage2_1_arms_smoke(tmp_path: Path) -> None:
-    from bench_frozen_activation_reuse import _run_synthetic_smoke, format_benchmark_markdown
+    from bench_frozen_activation_reuse import (
+        CacheInvalidationError,
+        _run_synthetic_smoke,
+        build_frozen_cache_key,
+        format_benchmark_markdown,
+        load_frozen_activation_cache,
+        save_frozen_activation_cache,
+    )
+    from diag_eg2_stage2_c import extract_suffix_layer_cache
+    from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import EmbeddingGemma2Model
     from train_embeddinggemma2_omni import (
+        _SyntheticMultimodalProcessor,
+        _build_tiny_eg2_config,
         apply_pcgrad_and_set_grads,
         collect_task_param_grads,
         compute_box_distill_and_margin_loss,
@@ -739,9 +750,88 @@ def test_bench_frozen_activation_reuse_and_stage2_1_arms_smoke(tmp_path: Path) -
     )
 
     bench = _run_synthetic_smoke()
+    assert bench["scope"] == "repeated_frozen_head_sweeps_only"
+    assert bench["not_a_general_training_speedup"] is True
+    assert "eval_accuracy_check" not in bench
     assert bench["fidelity"]["forward_logit_max_abs_diff"] < 0.02
     assert bench["steady_state_per_epoch"]["steady_state_epoch_speedup_x"] > 1.0
-    assert "Numerical Fidelity" in format_benchmark_markdown(bench)
+    assert bench["matched_sweep"]["max_eval_acc_abs_diff"] == 0.0
+    assert bench["matched_sweep"]["max_eval_loss_abs_diff"] < 0.01
+    assert bench["cache_lifecycle"]["hydration_sec"] >= 0.0
+    assert bench["cache_lifecycle"]["validation_sec"] >= 0.0
+    md = format_benchmark_markdown(bench)
+    assert "Numerical Fidelity" in md
+    assert "Repeated Frozen-Head Sweeps Only" in md
+    assert "0.8333" not in md
+
+    # Verify explicit 4-axis cache invalidation (checkpoint, tokenizer/rendering, seq/attn, extraction precision)
+    torch.manual_seed(11)
+    hf_cfg = _build_tiny_eg2_config()
+    bb = EmbeddingGemma2Model(hf_cfg)
+    proc = _SyntheticMultimodalProcessor(hf_cfg)
+    cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+        hf_cfg, head_width=32, sab_heads=2, sab_ffn=64, box_head_dim=32, scalar_mix_stride=2
+    )
+    tiny_model = HerbEmbeddingGemma2(bb, cfg).eval()
+    probe_items = [
+        {
+            "id": "k_0",
+            "target_len": 128,
+            "pos_idx": 0,
+            "pos_frac": 0.1,
+            "pos_bucket": "start",
+            "kind": "choice",
+            "state": "Key probe state alpha",
+            "question": "Pick alpha?",
+            "options": {"A": "Yes", "B": "No"},
+            "opt_keys": ["A", "B"],
+            "gold_key": "A",
+            "target": [1.0, 0.0],
+        }
+    ]
+    cpu_dev = torch.device("cpu")
+    base_key = build_frozen_cache_key(tiny_model, proc, probe_items, device=cpu_dev, storage_dtype=torch.bfloat16)
+    raw_cache = extract_suffix_layer_cache(tiny_model, proc, probe_items, device=cpu_dev, storage_dtype=torch.bfloat16)
+    cache_path = tmp_path / "probe_cache.pt"
+    save_frozen_activation_cache(cache_path, raw_cache, base_key)
+    loaded, load_meta = load_frozen_activation_cache(cache_path, base_key, probe_items)
+    assert load_meta["valid"] is True and len(loaded) == 1
+
+    # Axis 1: checkpoint weight change invalidates cache
+    first_p = next(tiny_model.backbone.parameters())
+    with torch.no_grad():
+        first_p.add_(0.05)
+    k_ckpt = build_frozen_cache_key(tiny_model, proc, probe_items, device=cpu_dev, storage_dtype=torch.bfloat16)
+    with pytest.raises(CacheInvalidationError, match="checkpoint"):
+        load_frozen_activation_cache(cache_path, k_ckpt, probe_items)
+    with torch.no_grad():
+        first_p.sub_(0.05)
+
+    # Axis 2: tokenizer / rendering change invalidates cache
+    k_tok = build_frozen_cache_key(
+        tiny_model, proc, probe_items, device=cpu_dev, sandwich=True, storage_dtype=torch.bfloat16
+    )
+    with pytest.raises(CacheInvalidationError, match="tokenizer_rendering"):
+        load_frozen_activation_cache(cache_path, k_tok, probe_items)
+
+    # Axis 3: sequence / attention config change invalidates cache
+    k_seq = build_frozen_cache_key(
+        tiny_model, proc, probe_items, device=cpu_dev, max_seq_len=512, storage_dtype=torch.bfloat16
+    )
+    with pytest.raises(CacheInvalidationError, match="sequence_attention"):
+        load_frozen_activation_cache(cache_path, k_seq, probe_items)
+
+    # Axis 4: extraction / head precision change invalidates cache
+    k_prec = build_frozen_cache_key(
+        tiny_model,
+        proc,
+        probe_items,
+        device=cpu_dev,
+        extract_dtype=torch.bfloat16,
+        storage_dtype=torch.bfloat16,
+    )
+    with pytest.raises(CacheInvalidationError, match="extraction_precision"):
+        load_frozen_activation_cache(cache_path, k_prec, probe_items)
 
     # Verify PCGrad explicitly detects & projects opposing task gradients on shared param
     w = torch.nn.Parameter(torch.tensor([1.0, -2.0]))
