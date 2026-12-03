@@ -20,6 +20,7 @@ from testforge.linear_agent.prompts import (
     normalize_bridge_event,
     parse_elicitation_block,
 )
+from testforge.linear_agent.sandbox import build_sandboxed_command, detect_os_sandbox_capabilities
 from testforge.linear_agent.security import (
     build_isolated_child_env,
     scrub_secrets,
@@ -50,6 +51,7 @@ class RunnerConfig:
     approval_signing_secret: str | None = None
     gateway_secret: str = ""
     isolated_runtime_root: Path | None = None
+    enforce_os_sandbox: bool = True
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -134,6 +136,8 @@ class LinearAgentRunner:
             )
         except Exception:
             pass
+        rec["os_sandbox"] = detect_os_sandbox_capabilities()
+        self.startup_reconciliation = rec
         self.gateway.start()
         return rec
 
@@ -563,9 +567,19 @@ class LinearAgentRunner:
             gateway_url=gateway_url,
             session_fence_token=session_fence_token,
         )
+        launch_cmd = (
+            build_sandboxed_command(
+                cmd,
+                repo_dir=self.config.repo_dir,
+                isolated_home=isolated_home,
+                db_dir=self.config.db_path.parent,
+            )
+            if self.config.enforce_os_sandbox
+            else cmd
+        )
 
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            *launch_cmd,
             cwd=str(self.config.repo_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

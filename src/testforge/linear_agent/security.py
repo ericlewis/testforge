@@ -278,8 +278,10 @@ def build_isolated_child_env(
     os.chmod(isolated_home, 0o700)
     cfg_dir = isolated_home / ".config"
     cache_dir = isolated_home / ".cache"
+    tmp_dir = isolated_home / "tmp"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
     env: dict[str, str] = {}
     for key in SAFE_CHILD_PASSTHROUGH_KEYS:
@@ -293,6 +295,9 @@ def build_isolated_child_env(
             env.pop(key, None)
 
     env["HOME"] = str(isolated_home)
+    env["TMPDIR"] = str(tmp_dir)
+    env["TMP"] = str(tmp_dir)
+    env["TEMP"] = str(tmp_dir)
     env["XDG_CONFIG_HOME"] = str(cfg_dir)
     env["XDG_CACHE_HOME"] = str(cache_dir)
     env["HF_HOME"] = str(cache_dir / "huggingface")

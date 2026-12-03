@@ -25,8 +25,11 @@ from testforge.linear_agent import (
     FenceError,
     GatewayDeniedError,
     LinearSessionStore,
+    SandboxError,
     build_isolated_child_env,
+    build_sandboxed_command,
     call_action_gateway,
+    detect_os_sandbox_capabilities,
     scrub_secrets,
     sign_approval_token,
     sign_session_fence_token,
@@ -1003,13 +1006,28 @@ def test_credential_isolation_and_guarded_action_gateway(tmp_path: Path, monkeyp
     assert child_env["LINEAR_SESSION_FENCE_TOKEN"].startswith("v1|")
 
     # 2. Live child process spawned via LinearAgentRunner sees ONLY stripped env + gateway URL,
+    #    runs inside kernel unshare (user+mount+pid+mount-proc) + Landlock + PR_SET_NO_NEW_PRIVS,
+    #    gets EACCES/ENOENT on parent dummy secrets and /proc/<parent_pid>/environ,
     #    and Guarded Action Gateway denies missing/unapproved/stale-epoch/legacy_mcp bypasses!
+    caps = detect_os_sandbox_capabilities()
+    assert caps["supported"] is True and caps["landlock_abi"] >= 1
+
     monkeypatch.setenv("VAST_API_KEY", "leak-probe-vast")
     monkeypatch.setenv("HF_TOKEN", "hf_leak_probe_123456")
     monkeypatch.setenv("HUB_BRIDGE_TOKEN", "leak-probe-hub")
     monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
 
-    store = LinearSessionStore(tmp_path / "gw.sqlite")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    parent_secret_dir = tmp_path / "parent_secrets"
+    parent_secret_dir.mkdir(mode=0o700)
+    dummy_secret_file = parent_secret_dir / "dummy_secret.env"
+    dummy_secret_file.write_text("DUMMY_PARENT_SECRET=topsecret999\n", encoding="utf-8")
+    os.chmod(dummy_secret_file, 0o600)
+
+    db_dir = tmp_path / "state_db"
+    db_path = db_dir / "gw.sqlite"
+    store = LinearSessionStore(db_path)
     store.update_fence_state(execution_mode="native_full", fence_epoch=1)
 
     dispatched: list[dict] = []
@@ -1060,12 +1078,32 @@ def test_credential_isolation_and_guarded_action_gateway(tmp_path: Path, monkeyp
         with pytest.raises(GatewayDeniedError, match="403"):
             call_action_gateway(gw_url, "v1|sess-gw|ops|1|9999999999|deadbeef", {"operation_id": "op-1", "action_type": "vast_launch"})
 
-        # Child subprocess inspects isolated env cleanly and exercises valid gateway call
-        observed_env_path = tmp_path / "observed_child_env.json"
+        # Child subprocess probes isolated env, dummy parent secret, parent DB, /proc/<parent_pid>/environ,
+        # and writes probe results cleanly ONLY inside allowlisted repo_dir!
+        parent_pid = os.getpid()
+        observed_env_path = repo_dir / "observed_child_env.json"
+        host_secrets_path = Path.home() / ".config" / "testforge" / "secrets.env"
         fake_agy = _make_fake_agy_script(
             tmp_path,
             f"""
-import urllib.request
+import errno, urllib.request
+from pathlib import Path
+
+def probe_denied_read(p_str):
+    try:
+        with open(p_str, "r", encoding="utf-8") as fh:
+            return {{"allowed": True, "len": len(fh.read())}}
+    except OSError as exc:
+        return {{"allowed": False, "errno": exc.errno, "err_name": errno.errorcode.get(exc.errno, str(exc.errno))}}
+
+def probe_denied_write(p_str):
+    try:
+        with open(p_str, "w", encoding="utf-8") as fh:
+            fh.write("escaped")
+        return {{"allowed": True}}
+    except OSError as exc:
+        return {{"allowed": False, "errno": exc.errno, "err_name": errno.errorcode.get(exc.errno, str(exc.errno))}}
+
 snap = {{
     "HOME": os.environ.get("HOME"),
     "VAST_API_KEY": os.environ.get("VAST_API_KEY"),
@@ -1075,6 +1113,11 @@ snap = {{
     "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND"),
     "LINEAR_ACTION_GATEWAY_URL": os.environ.get("LINEAR_ACTION_GATEWAY_URL"),
     "HAS_FENCE_TOKEN": bool(os.environ.get("LINEAR_SESSION_FENCE_TOKEN")),
+    "dummy_secret_read": probe_denied_read({str(dummy_secret_file)!r}),
+    "dummy_secret_write": probe_denied_write({str(parent_secret_dir / "escape.txt")!r}),
+    "parent_db_read": probe_denied_read({str(db_path)!r}),
+    "parent_proc_env_read": probe_denied_read(f"/proc/{parent_pid}/environ"),
+    "host_secrets_read": probe_denied_read({str(host_secrets_path)!r}),
 }}
 req = urllib.request.Request(
     os.environ["LINEAR_ACTION_GATEWAY_URL"] + "/v1/action",
@@ -1107,8 +1150,8 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
             RunnerConfig(
                 bridge_url="https://example.invalid",
                 bridge_token="parent-only-secret",
-                repo_dir=tmp_path,
-                db_path=tmp_path / "gw.sqlite",
+                repo_dir=repo_dir,
+                db_path=db_path,
                 agy_bin=fake_agy,
                 approval_signing_secret=approval_secret,
                 gateway_secret=gw_secret,
@@ -1139,8 +1182,18 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
         assert snap["SSH_AUTH_SOCK"] == ""
         assert snap["GIT_SSH_COMMAND"] == "/bin/false"
         assert snap["HAS_FENCE_TOKEN"] is True
+        assert snap["dummy_secret_read"] == {"allowed": False, "errno": 13, "err_name": "EACCES"}
+        assert snap["dummy_secret_write"] == {"allowed": False, "errno": 13, "err_name": "EACCES"}
+        assert snap["parent_db_read"]["allowed"] is False and snap["parent_db_read"]["err_name"] in ("ENOENT", "EACCES")
+        assert snap["parent_proc_env_read"] == {"allowed": False, "errno": 2, "err_name": "ENOENT"}
+        assert snap["host_secrets_read"]["allowed"] is False and snap["host_secrets_read"]["err_name"] in ("ENOENT", "EACCES")
         assert snap["gw_resp"]["result"]["instance"] == "i-42"
         assert len(dispatched) == 1
+
+        # Fail-closed check when OS sandbox primitives are unavailable
+        monkeypatch.setattr("shutil.which", lambda _name: None)
+        with pytest.raises(SandboxError, match="Mandatory OS child sandbox unavailable"):
+            build_sandboxed_command(["true"], repo_dir=repo_dir, isolated_home=isolated_home)
 
         # Rollback / epoch advance -> stale child epoch-1 token MUST fail closed (403, handler NOT called)
         store.acquire_mode_fence("legacy_mcp", min_expected_epoch=1)
