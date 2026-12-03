@@ -49,6 +49,74 @@ def _logit_from_conf(conf: float) -> float:
     return float(math.log(p / (1.0 - p)))
 
 
+def summarize_box_eval_outputs(
+    cases: Sequence[Mapping[str, Any]],
+    preds: Mapping[str, Mapping[str, Any]],
+    records: Sequence[Mapping[str, Any]],
+    latencies: Sequence[float] = (),
+    *,
+    errors: int = 0,
+    log_prefix: str = "[cert_v2_prod]",
+) -> dict[str, Any]:
+    """Compute unified raw box geometry + AUROC + frozen-0.50 absent FP metrics."""
+    del log_prefix
+    summary = score_multi_image_box_predictions(cases, preds)
+    audit = summarize_box_confidence_audit(records)
+    lat_sorted = sorted(latencies)
+    p50 = round(lat_sorted[len(lat_sorted) // 2], 2) if lat_sorted else 0.0
+    n_neg = int(summary["n_absent"])
+    n_pos = int(summary["n_present"])
+    k_fp50 = sum(1 for r in records if not r["present"] and float(r["confidence"]) >= 0.5)
+    k_tp50 = sum(1 for r in records if r["present"] and float(r["iou"]) >= 0.5)
+    return {
+        "errors": errors,
+        "median_e2e_ms": p50,
+        "raw_metrics": summary,
+        "auroc": audit["auroc_pos_vs_neg"],
+        "raw_acc50_ci95": list(wilson_ci_95(k_tp50, max(1, n_pos))),
+        "absent_fp_050_k": k_fp50,
+        "absent_fp_050_n": n_neg,
+        "absent_fp_050_cp95_upper": clopper_pearson_one_sided_upper(k_fp50, max(1, n_neg), 0.05),
+        "threshold_audit": audit,
+    }
+
+
+def summarize_realworld_v2_report(
+    rw_res: dict[str, Any],
+    manifest_path: Path,
+) -> dict[str, Any]:
+    """Augment `evaluate_realworld_demo` output with Wilson 95% CIs and per-benchmark breakdown."""
+    n_rw = int(rw_res["n"])
+    rw_hits = int(round(rw_res["real_acc"] * n_rw))
+    rw_res["real_acc_ci95"] = list(wilson_ci_95(rw_hits, max(1, n_rw)))
+
+    rw_manifest_map = {
+        json.loads(ln)["item_id"]: json.loads(ln)["benchmark"]
+        for ln in Path(manifest_path).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    }
+    by_bench: dict[str, dict[str, int]] = {}
+    for ex in rw_res.get("examples") or []:
+        bm = rw_manifest_map.get(ex["item_id"], "unknown")
+        b = by_bench.setdefault(bm, {"n": 0, "real_ok": 0, "blank_ok": 0, "flips": 0})
+        b["n"] += 1
+        b["real_ok"] += int(bool(ex["real_ok"]))
+        b["blank_ok"] += int(bool(ex["blank_ok"]))
+        b["flips"] += int(bool(ex["flipped"]))
+    rw_res["by_benchmark"] = {
+        bm: {
+            "n": v["n"],
+            "real_acc": round(v["real_ok"] / max(1, v["n"]), 4),
+            "real_acc_ci95": list(wilson_ci_95(v["real_ok"], max(1, v["n"]))),
+            "blank_acc": round(v["blank_ok"] / max(1, v["n"]), 4),
+            "lift_pp": round(((v["real_ok"] - v["blank_ok"]) / max(1, v["n"])) * 100.0, 2),
+            "flip_rate": round(v["flips"] / max(1, v["n"]), 4),
+        }
+        for bm, v in sorted(by_bench.items())
+    }
+    return rw_res
+
+
 def _score_box_cases_http(
     cases: Sequence[Mapping[str, Any]],
     *,
@@ -122,25 +190,7 @@ def _score_box_cases_http(
         if idx % 100 == 0 or idx == len(cases):
             print(f"[cert_v2_prod] box {idx}/{len(cases)} (errors={errors})", flush=True)
 
-    summary = score_multi_image_box_predictions(cases, preds)
-    audit = summarize_box_confidence_audit(records)
-    lat_sorted = sorted(latencies)
-    p50 = round(lat_sorted[len(lat_sorted) // 2], 2) if lat_sorted else 0.0
-    n_neg = int(summary["n_absent"])
-    n_pos = int(summary["n_present"])
-    k_fp50 = sum(1 for r in records if not r["present"] and r["confidence"] >= 0.5)
-    k_tp50 = sum(1 for r in records if r["present"] and r["iou"] >= 0.5)
-    return preds, records, {
-        "errors": errors,
-        "median_e2e_ms": p50,
-        "raw_metrics": summary,
-        "auroc": audit["auroc_pos_vs_neg"],
-        "raw_acc50_ci95": list(wilson_ci_95(k_tp50, max(1, n_pos))),
-        "absent_fp_050_k": k_fp50,
-        "absent_fp_050_n": n_neg,
-        "absent_fp_050_cp95_upper": clopper_pearson_one_sided_upper(k_fp50, max(1, n_neg), 0.05),
-        "threshold_audit": audit,
-    }
+    return preds, records, summarize_box_eval_outputs(cases, preds, records, latencies, errors=errors)
 
 
 def _http_box_post_with_danger_zone(url: str, payload: Mapping[str, Any], *, api_key: str | None = None, timeout: float = 30.0):
@@ -203,38 +253,10 @@ def run_cert_v2_prod_eval(
         rw_items = load_realworld_v2_as_ood_items(rw_dir / "manifest.jsonl")
         rw_scorer = make_http_scorer(url, model=model_name, post_fn=_http_box_post_with_danger_zone)
         rw_res = evaluate_realworld_demo(rw_items, rw_scorer, label=model_name)
-        n_rw = int(rw_res["n"])
-        rw_hits = int(round(rw_res["real_acc"] * n_rw))
-        rw_res["real_acc_ci95"] = list(wilson_ci_95(rw_hits, n_rw))
     finally:
         vlp._post_systemone = vlp_orig
 
-    # Compute per-benchmark CI on realworld_multimodal_v2
-    rw_manifest_map = {
-        json.loads(ln)["item_id"]: json.loads(ln)["benchmark"]
-        for ln in (cert_dir / "realworld_multimodal_v2" / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    }
-    by_bench: dict[str, dict[str, int]] = {}
-    for ex in rw_res.get("examples") or []:
-        bm = rw_manifest_map.get(ex["item_id"], "unknown")
-        b = by_bench.setdefault(bm, {"n": 0, "real_ok": 0, "blank_ok": 0, "flips": 0})
-        b["n"] += 1
-        b["real_ok"] += int(bool(ex["real_ok"]))
-        b["blank_ok"] += int(bool(ex["blank_ok"]))
-        b["flips"] += int(bool(ex["flipped"]))
-    rw_by_benchmark = {
-        bm: {
-            "n": v["n"],
-            "real_acc": round(v["real_ok"] / max(1, v["n"]), 4),
-            "real_acc_ci95": list(wilson_ci_95(v["real_ok"], max(1, v["n"]))),
-            "blank_acc": round(v["blank_ok"] / max(1, v["n"]), 4),
-            "lift_pp": round(((v["real_ok"] - v["blank_ok"]) / max(1, v["n"])) * 100.0, 2),
-            "flip_rate": round(v["flips"] / max(1, v["n"]), 4),
-        }
-        for bm, v in sorted(by_bench.items())
-    }
-    rw_res["by_benchmark"] = rw_by_benchmark
+    summarize_realworld_v2_report(rw_res, cert_dir / "realworld_multimodal_v2" / "manifest.jsonl")
 
     report = {
         "schema_version": "cert_v2_prod_baseline_v1",
@@ -273,7 +295,7 @@ def run_cert_v2_prod_eval(
         "| Source Benchmark | N | Real Acc (95% CI) | Blank Acc | Lift (pp) | Flip Rate |",
         "|---|---:|---:|---:|---:|---:|",
     ]
-    for bm, v in rw_by_benchmark.items():
+    for bm, v in (rw_res.get("by_benchmark") or {}).items():
         md.append(
             f"| `{bm}` | {v['n']} | {v['real_acc']*100:.1f}% `[{v['real_acc_ci95'][0]*100:.1f},{v['real_acc_ci95'][1]*100:.1f}]` | {v['blank_acc']*100:.1f}% | {v['lift_pp']:+.1f}pp | {v['flip_rate']*100:.1f}% |"
         )

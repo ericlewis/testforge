@@ -620,6 +620,114 @@ def test_real_box_cert_v2_unique_scenes_and_zero_collision(tmp_path: Path) -> No
     assert "STOP_NO_GO" in format_stage2_d_markdown(spec)
 
 
+def test_eval_cert_v2_eg2_end_to_end_mock_and_prod_table(tmp_path: Path) -> None:
+    import io
+    from PIL import Image
+    import eval_cert_v2_eg2 as ece2
+
+    def _jpg(seed_i: int) -> bytes:
+        im = Image.new("RGB", (64, 64), (20 + seed_i * 15, 90, 140))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG")
+        return buf.getvalue()
+
+    cert_dir = tmp_path / "cert_suite_v2"
+    for sub in ("real_box_cert_v2/images", "multi_image_box_cert_v2/images", "realworld_multimodal_v2/images"):
+        (cert_dir / sub).mkdir(parents=True)
+
+    img_p = cert_dir / "real_box_cert_v2/images/x.jpg"
+    img_p.write_bytes(_jpg(1))
+    img_p2 = cert_dir / "multi_image_box_cert_v2/images/x.jpg"
+    img_p2.write_bytes(_jpg(2))
+    img_rw = cert_dir / "realworld_multimodal_v2/images/rw.jpg"
+    img_rw.write_bytes(_jpg(3))
+
+    box_rows = [
+        {"case_id": "p1", "present": True, "gt_box": [0.1, 0.1, 0.5, 0.5], "scene_path": str(img_p), "exemplar_path": str(img_p), "regime": "full_scene"},
+        {"case_id": "a1", "present": False, "gt_box": None, "scene_path": str(img_p), "exemplar_path": str(img_p), "regime": "same_scene_hard_neg"},
+    ]
+    (cert_dir / "real_box_cert_v2/manifest_cert_v2.jsonl").write_text("\n".join(json.dumps(r) for r in box_rows) + "\n", encoding="utf-8")
+    proc_rows = [{**r, "scene_path": str(img_p2), "exemplar_path": str(img_p2)} for r in box_rows]
+    (cert_dir / "multi_image_box_cert_v2/manifest_cert_v2.jsonl").write_text("\n".join(json.dumps(r) for r in proc_rows) + "\n", encoding="utf-8")
+    rw_rows = [
+        {"item_id": "rw1", "benchmark": "chartqa_val", "subtask": "chartqa_val", "kind": "choice", "state": "<image>", "question": "Q?", "options": {"A": "1", "B": "2"}, "option_keys": ["A", "B"], "gold_label": "A", "image_path": str(img_rw)},
+        {"item_id": "rw2", "benchmark": "textvqa_val", "subtask": "textvqa_val", "kind": "noul", "state": "<image>", "question": "Q2?", "options": {"false": "No", "true": "Yes"}, "option_keys": ["false", "true"], "gold_label": "true", "image_path": str(img_rw)},
+    ]
+    (cert_dir / "realworld_multimodal_v2/manifest.jsonl").write_text("\n".join(json.dumps(r) for r in rw_rows) + "\n", encoding="utf-8")
+
+    class _MockModel:
+        def eval(self) -> None:
+            pass
+
+        def __call__(self, *, mode: str, model_inputs: dict, **kwargs: object) -> dict:
+            is_pos = model_inputs["flag"]
+            logit = 2.0 if is_pos else -2.0
+            return {
+                "box": torch.tensor([0.1, 0.1, 0.5, 0.5]),
+                "conf_logit": torch.tensor(logit),
+                "confidence": torch.sigmoid(torch.tensor(logit)),
+                "mask_prob": torch.tensor([0.8 if is_pos else 0.1]),
+            }
+
+    orig_prep = ece2.prepare_eg2_box_input
+    orig_move = ece2.move_model_inputs
+    try:
+        ece2.prepare_eg2_box_input = lambda proc, *, scene_image, exemplar_image, instructions, state: {
+            "model_inputs": {"flag": "same_scene" not in state},
+            "scene_image_idx": 0,
+            "ref_image_indices": [1],
+            "question_span": (0, 1),
+        }
+        ece2.move_model_inputs = lambda mi, dev: mi
+        # Make negative cases distinguishable via state
+        for fn in ("real_box_cert_v2/manifest_cert_v2.jsonl", "multi_image_box_cert_v2/manifest_cert_v2.jsonl"):
+            rows = [json.loads(ln) for ln in (cert_dir / fn).read_text().splitlines() if ln.strip()]
+            for r in rows:
+                r["state"] = "same_scene <scene_image>" if not r["present"] else "<scene_image>"
+            (cert_dir / fn).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        prod_stub = tmp_path / "prod.json"
+        prod_stub.write_text(
+            json.dumps(
+                {
+                    "real_box_cert_v2": {
+                        "raw_metrics": {"acc50": 0.73, "point_acc": 0.9, "miou": 0.61},
+                        "auroc": 0.97,
+                        "absent_fp_050_k": 1,
+                        "absent_fp_050_n": 1,
+                        "disjoint_dev_transfer": {"sealed_zero_leak_transfer": {"tau_dev_0fp_frozen": {"gated_acc50": 0.71, "absent_fp_count": "1/1", "absent_fp_rate": 1.0}}},
+                    },
+                    "multi_image_box_cert_v2": {
+                        "raw_metrics": {"acc50": 0.72},
+                        "auroc": 0.93,
+                        "disjoint_dev_transfer": {"sealed_zero_leak_transfer": {"tau_dev_0fp_frozen": {"gated_acc50": 0.7, "absent_fp_count": "0/1"}}},
+                    },
+                    "combined_box_cert_v2": {"disjoint_dev_transfer": {"sealed_zero_leak_transfer": {"tau_dev_0fp_frozen": {"gated_acc50": 0.7, "absent_fp_count": "1/2", "absent_fp_rate": 0.5}}}},
+                    "realworld_multimodal_v2": {"real_acc": 0.45, "blank_acc": 0.46, "real_minus_blank_lift_pp": -1.0, "flip_rate": 0.3},
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_j = tmp_path / "out.json"
+        out_m = tmp_path / "out.md"
+        rep = ece2.run_cert_v2_eg2_eval(
+            ckpt_dir=tmp_path,
+            cert_dir=cert_dir,
+            out_json=out_j,
+            out_md=out_m,
+            prod_baseline_json=prod_stub,
+            device_str="cpu",
+            model_and_proc=(_MockModel(), None),
+            rw_score_override=lambda rows: [({"A": 0.9, "B": 0.1} if r["kind"] == "choice" else {"false": 0.1, "true": 0.9}) for r in rows],
+        )
+        assert rep["real_box_cert_v2"]["raw_metrics"]["acc50"] == 1.0
+        assert rep["realworld_multimodal_v2"]["real_acc"] == 1.0
+        assert "Apples-to-Apples Comparison" in out_m.read_text(encoding="utf-8")
+    finally:
+        ece2.prepare_eg2_box_input = orig_prep
+        ece2.move_model_inputs = orig_move
+
+
 
 
 
