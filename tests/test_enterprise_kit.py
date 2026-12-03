@@ -65,6 +65,8 @@ class _MockEnterpriseHerbHandler(http.server.BaseHTTPRequestHandler):
                 "model": "herb-150m",
                 "cuda_graph": True,
                 "native_fp8": False,
+                "prefix_kv": False,
+                "prefix_kv_supported": False,
                 "capabilities": {
                     "vision": False,
                     "audio": False,
@@ -149,13 +151,18 @@ class _MockEnterpriseHerbHandler(http.server.BaseHTTPRequestHandler):
                 "usage": {"input_tokens": 54},
             }
         ).encode("utf-8")
+        force_trunc = state == "__FORCE_TRUNCATE__" or (
+            isinstance(state, dict) and state.get("latest_user_message") == "__FORCE_TRUNCATE__"
+        )
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header(
             "Server-Timing",
             "parse;dur=0.02, decode;dur=0.00, media_pre;dur=0.00, media_enc;dur=0.00, queue;dur=0.03, infer;dur=2.49, total;dur=2.86",
         )
-        self.send_header("X-Herb-Truncated", "false")
+        self.send_header("X-Herb-Truncated", "true" if force_trunc else "false")
+        self.send_header("X-Herb-Max-Seq-Len", "14336" if force_trunc else "32768")
+        self.send_header("X-Herb-Dropped-State-Tokens", "256" if force_trunc else "0")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -194,12 +201,21 @@ def test_enterprise_kit_files_exist_and_have_zero_secrets_or_output_tokens() -> 
         re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
         re.compile(r"\bghp_[A-Za-z0-9]{16,}\b"),
     ]
+    stealth_patterns = [
+        re.compile(r"embeddinggemma", re.I),
+        re.compile(r"\beg2_omni\b", re.I),
+        re.compile(r"\bfull_unified", re.I),
+        re.compile(r"\bstage2_", re.I),
+        re.compile(r"\bpapers/"),
+    ]
     for path in expected:
         assert path.exists(), f"Missing enterprise kit deliverable: {path}"
         text = path.read_text(encoding="utf-8")
         assert "output_tokens" not in text, f"Forbidden output_tokens string in {path}"
         for pat in secret_patterns:
             assert pat.search(text) is None, f"Potential secret leaked in {path}"
+        for pat in stealth_patterns:
+            assert pat.search(text) is None, f"Internal stealth R&D reference leaked into enterprise kit {path}"
 
 
 def test_docker_compose_matches_rust_clap_env_vars_and_env_example() -> None:
@@ -260,6 +276,9 @@ def test_quickstart_systemone_runs_against_mock_vpc_and_matches_openapi(mock_vpc
     req_val = jsonschema.Draft202012Validator(
         {"$ref": f"{root_uri}#/components/schemas/SystemOneRequest"}, registry=registry
     )
+    health_val = jsonschema.Draft202012Validator(
+        {"$ref": f"{root_uri}#/components/schemas/HealthResponse"}, registry=registry
+    )
 
     qs = _load_module("enterprise_quickstart", KIT_DIR / "examples" / "quickstart_systemone.py")
     payloads = qs.build_vpc_smoke_payloads(model="herb-150m")
@@ -273,8 +292,11 @@ def test_quickstart_systemone_runs_against_mock_vpc_and_matches_openapi(mock_vpc
         api_key=_MockEnterpriseHerbHandler.expected_token,
         model="herb-150m",
     )
+    health_val.validate(summary["health"])
     assert summary["health"]["status"] == "ok"
     assert summary["health"]["cuda_graph"] is True
+    assert summary["health"]["prefix_kv"] is False
+    assert summary["health"]["prefix_kv_supported"] is False
     assert len(summary["checks"]) >= 4
     for case_name, rec in summary["checks"].items():
         assert rec["status"] == 200, f"Unexpected HTTP status in {case_name}"
@@ -313,14 +335,42 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
         api_key=_MockEnterpriseHerbHandler.expected_token,
         default_model="herb-380m",
     )
+    health = client.health()
+    assert health["prefix_kv"] is False
+    assert health["prefix_kv_supported"] is False
+
     res = client.evaluate(
         state="Customer verified invoice INV-4821.",
         questions={"ok": {"type": "noul", "instructions": "Verified?"}},
     )
     assert res.truncated is False
+    assert res.max_seq_len == 32768
+    assert res.dropped_state_tokens == 0
     assert res.noul("ok") == pytest.approx(0.96)
     assert res.infer_ms == pytest.approx(2.49)
     assert res.usage == {"input_tokens": 54}
+
+    trunc_res = client.evaluate(
+        state="__FORCE_TRUNCATE__",
+        questions={"ok": {"type": "noul", "instructions": "Verified?"}},
+    )
+    assert trunc_res.truncated is True
+    assert trunc_res.max_seq_len == 14336
+    assert trunc_res.dropped_state_tokens == 256
+
+    trunc_guard = sdk.OpenAISystemOneGuard(
+        client,
+        model="herb-380m",
+        injection_threshold=0.99,
+        fail_on_truncation=True,
+    )
+    trunc_verdict = trunc_guard.inspect_messages([{"role": "user", "content": "__FORCE_TRUNCATE__"}])
+    assert trunc_verdict.allowed is False
+    assert trunc_verdict.action == "block"
+    assert "context_truncated(dropped=256)" in trunc_verdict.reasons
+    assert sdk._parse_optional_bool(" True ") is True
+    assert sdk._parse_optional_bool("FALSE") is False
+    assert sdk._parse_optional_int(" 14336 ") == 14336
 
     # Mock returns noul=0.96 for prompt_injection, so threshold=0.65 deterministically blocks preflight.
     blocked_summary = oa_demo.run_openai_guardrail_demo(

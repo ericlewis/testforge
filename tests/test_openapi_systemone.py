@@ -75,9 +75,33 @@ class OpenApiSystemOneTests(unittest.TestCase):
         ):
             self.assertIn(field, config_rs)
         health_props = set(self.spec["components"]["schemas"]["HealthResponse"]["properties"].keys())
-        self.assertTrue({"cuda_graph", "native_fp8"}.issubset(health_props))
+        self.assertTrue({"cuda_graph", "native_fp8", "prefix_kv", "prefix_kv_supported"}.issubset(health_props))
         self.assertIn('"cuda_graph":', api_rs)
         self.assertIn('"native_fp8":', api_rs)
+        self.assertIn('"prefix_kv":', api_rs)
+        self.assertIn('"prefix_kv_supported":', api_rs)
+
+        health_val = _make_validator(self.spec, "HealthResponse")
+        health_val.validate(
+            {
+                "status": "ok",
+                "device": "cuda:0",
+                "backend": "rust-candle",
+                "model": "herb-150m",
+                "capabilities": {
+                    "vision": False,
+                    "audio": False,
+                    "box": False,
+                    "span": True,
+                    "router": True,
+                    "guardrail_tool": True,
+                },
+                "cuda_graph": True,
+                "native_fp8": False,
+                "prefix_kv": False,
+                "prefix_kv_supported": True,
+            }
+        )
 
         # 2. Usage strictly contains input_tokens only (no output_tokens in api.rs or OpenAPI)
         usage_schema = self.spec["components"]["schemas"]["Usage"]

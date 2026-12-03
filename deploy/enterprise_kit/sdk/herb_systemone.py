@@ -40,9 +40,12 @@ def parse_server_timing(header: str | None) -> dict[str, float]:
 
 
 def _parse_optional_bool(raw: str | None) -> bool | None:
-    if raw == "true":
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned == "true":
         return True
-    if raw == "false":
+    if cleaned == "false":
         return False
     return None
 

@@ -85,7 +85,8 @@ Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_syst
 
 - **Bearer Authentication:** Set `HERB_API_KEY` (or comma-separated `HERB_API_KEYS` for zero-downtime key rotation). `/health` remains unauthenticated for load-balancer probes; `/v1/systemone` and `/v1/models` enforce `Authorization: Bearer <token>`.
 - **`Server-Timing` Telemetry:** Every response emits `parse`, `decode`, `media_pre`, `media_enc`, `queue`, `infer`, and `total` durations in milliseconds for Prometheus / OpenTelemetry scraping.
-- **32K Context & Overflow Guard:** Default `HERB_MAX_SEQ_LEN=32768` and `HERB_MAX_BATCH_TOKENS=32768`. When `HERB_ON_OVERFLOW=truncate` clips an oversized state, `herb-serve` emits `X-Herb-Truncated: true` so callers can detect truncation deterministically (or set `HERB_ON_OVERFLOW=error` for strict `HTTP 400` rejection).
+- **`/health` Capability & Acceleration Discovery:** Unauthenticated `GET /health` reports `capabilities` plus acceleration flags `cuda_graph`, `native_fp8`, `prefix_kv`, and `prefix_kv_supported`. Experimental `1x` state-prefix KV reuse (`HERB_PREFIX_KV`) is **OFF (`false`) by default** for bidirectionally trained weights.
+- **32K Context & Overflow Headers:** Default `HERB_MAX_SEQ_LEN=32768` and `HERB_MAX_BATCH_TOKENS=32768`. When `HERB_ON_OVERFLOW=truncate` clips an oversized state, `herb-serve` emits `X-Herb-Truncated: true`, `X-Herb-Max-Seq-Len` (active token budget, e.g. `32768`), and `X-Herb-Dropped-State-Tokens` (count dropped; `0` when untruncated) so callers can detect truncation deterministically (or set `HERB_ON_OVERFLOW=error` for strict `HTTP 400` rejection).
 - **Zero-Latency Custom Domain LoRAs:** See [`examples/custom_lora_workflow.md`](examples/custom_lora_workflow.md) for merging custom domain LoRAs into drop-in checkpoints (`0.00 ms` tax) or hot-mounting isolated `adapters/*.safetensors`.
 
 ---

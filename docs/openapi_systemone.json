@@ -44,7 +44,7 @@
           "Metadata"
         ],
         "summary": "Server health and capability discovery",
-        "description": "Returns runtime status, device/backend info, active model name, acceleration flags (`cuda_graph`, `native_fp8`), and loaded capabilities (`vision`, `audio`, `box`, `span`, `router`, `guardrail_tool`).",
+        "description": "Returns runtime status, device/backend info, active model name, acceleration flags (`cuda_graph`, `native_fp8`, `prefix_kv` [OFF by default unless `HERB_PREFIX_KV=true`], `prefix_kv_supported`), and loaded capabilities (`vision`, `audio`, `box`, `span`, `router`, `guardrail_tool`).",
         "security": [],
         "parameters": [
           {
@@ -85,6 +85,8 @@
                       "model": "herb-150m",
                       "cuda_graph": true,
                       "native_fp8": false,
+                      "prefix_kv": false,
+                      "prefix_kv_supported": true,
                       "capabilities": {
                         "vision": false,
                         "audio": false,
@@ -104,6 +106,8 @@
                       "model": "herb-380m",
                       "cuda_graph": true,
                       "native_fp8": true,
+                      "prefix_kv": false,
+                      "prefix_kv_supported": true,
                       "capabilities": {
                         "vision": false,
                         "audio": false,
@@ -121,6 +125,8 @@
                       "device": "cuda:0",
                       "backend": "rust-candle",
                       "model": "herb-omni",
+                      "prefix_kv": false,
+                      "prefix_kv_supported": false,
                       "capabilities": {
                         "vision": true,
                         "audio": true,
@@ -137,6 +143,8 @@
                       "device": "cuda:0",
                       "backend": "rust-candle",
                       "model": "herb-omni-v3",
+                      "prefix_kv": false,
+                      "prefix_kv_supported": false,
                       "capabilities": {
                         "vision": true,
                         "audio": true,
@@ -1041,6 +1049,14 @@
           "native_fp8": {
             "type": "boolean",
             "description": "Whether native cuBLASLt FP8 E4M3FN GEMM (`HERB_NATIVE_FP8_GEMM=true`) is enabled on this server."
+          },
+          "prefix_kv": {
+            "type": "boolean",
+            "description": "Whether opt-in 1x shared-state prefix KV reuse (`HERB_PREFIX_KV=true`) is enabled (default `false` / OFF on bidirectionally trained weights)."
+          },
+          "prefix_kv_supported": {
+            "type": "boolean",
+            "description": "Whether the active engine backend supports opt-in prefix KV reuse (CUDA FlashAttention-2 BF16/F16)."
           }
         }
       },

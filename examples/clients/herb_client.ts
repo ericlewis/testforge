@@ -207,6 +207,8 @@ export interface HealthResponse {
   capabilities: ModelCapabilities;
   cuda_graph?: boolean;
   native_fp8?: boolean;
+  prefix_kv?: boolean;
+  prefix_kv_supported?: boolean;
 }
 
 export interface ModelMetadata {
