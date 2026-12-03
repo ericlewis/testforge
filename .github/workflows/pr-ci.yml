@@ -52,7 +52,7 @@ jobs:
       - name: Install package and dev test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]" pyyaml "jsonschema>=4.18" huggingface_hub
+          pip install -e ".[dev]" pyyaml "jsonschema>=4.18" huggingface_hub pillow
 
       - name: Run fast Python unit & contract suites
         run: |
@@ -121,12 +121,14 @@ jobs:
             tests/test_enterprise_case_study.py \
             tests/test_enterprise_router_middleware.py \
             tests/test_herb_compression_recipe.py \
-            tests/test_side_questions_kit.py \
-            tests/test_flip_explainer.py; do
+            tests/test_side_questions_kit.py; do
             if [ -f "$test_file" ]; then
               pytest -q "$test_file"
             fi
           done
+          if [ -f tests/test_flip_explainer.py ]; then
+            pytest -v tests/test_flip_explainer.py
+          fi
 
   cf-workers-tests:
     name: Cloudflare Workers & TS Client Tests
