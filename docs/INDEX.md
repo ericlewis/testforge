@@ -24,6 +24,7 @@
 | Document | Owner(s) | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [HERB_SPAN_API_CONTRACT.md](HERB_SPAN_API_CONTRACT.md) | `@vp-product`, `@vp-serving`, `@vp-research`, `@vp-design` | **Draft v1.0** | `/v1/systemone` 5th primitive `"type": "span"` API, offset safety, and UX contract. |
+| [HER_28_SPAN_AND_ADAPTER_PARITY_SPEC.md](HER_28_SPAN_AND_ADAPTER_PARITY_SPEC.md) | `@vp-docs`, `@vp-research`, `@vp-serving` | **Dev-Only Pre-Train (`HER-28`)** | `span` (`pii`/`ner`/`evidence`/`hallucination`) + `router`/`guardrail_tool` LoRA parity architecture (`H=512` `TaskLoRA` + `SpanBilinearHead`), SentencePiece offset alignment, L4 VRAM trade-offs, and `herb-150m-rs` retirement gate. |
 | [SPATIAL_BOX_V25_SERVING_SPEC.md](SPATIAL_BOX_V25_SERVING_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-evals` | **Active** | `SpatialBoxHead v2.5` multi-image cross-reference & zoom serving contract in `herb-serve`. |
 | [HERB_380M_LAUNCH_GUIDE.md](HERB_380M_LAUNCH_GUIDE.md) | `@vp-docs`, `@svp-devex`, `@vp-serving` | **Live (`2026-12-02`)** | `Herb-380M` launch runbook & live production receipts (`47.92 o1 / 48.64 o4` DI `0.3`, `4.34 ms` AWS L4, `ericlewis/herb-380m@a5985448`, `herb-proxy` routing). |
 | [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md) | `@vp-perf` | **Active** | `herb-serve` Rust/Candle inference performance report (delayed-ACK fix, FP8, GB10/L4). |
