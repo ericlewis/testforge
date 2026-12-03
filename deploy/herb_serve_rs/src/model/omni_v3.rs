@@ -56,7 +56,7 @@ pub struct EarlyInlineMediaConfig {
     pub highres_box_tokens: usize,
     #[serde(default = "default_shared_state_sdpa_max_len")]
     pub shared_state_sdpa_max_len: usize,
-    #[serde(default = "default_pixel_shuffle_factor")]
+    #[serde(alias = "pooling_kernel_size", default = "default_pixel_shuffle_factor")]
     pub vision_pixel_shuffle_factor: usize,
     #[serde(default)]
     pub has_vision_fusion: bool,
@@ -130,6 +130,25 @@ impl EarlyInlineMediaConfig {
         tok * self.vision_pixel_shuffle_factor * self.vision_pixel_shuffle_factor
     }
 
+    /// Spatial pooling kernel factor (`k=2` for Omni v3 PixelShuffle, `k=3` for Gemma4/EG2).
+    pub fn pooling_kernel_size(&self) -> usize {
+        self.vision_pixel_shuffle_factor
+    }
+
+    pub fn for_eg2(pooling_kernel_size: usize) -> Self {
+        Self {
+            fusion_mode: FusionMode::EarlyInline,
+            default_image_tokens: 280,
+            highres_box_tokens: 280,
+            shared_state_sdpa_max_len: SHARED_STATE_DENSE_SDPA_MAX_LEN,
+            vision_pixel_shuffle_factor: pooling_kernel_size.max(1),
+            has_vision_fusion: false,
+            has_audio_fusion: false,
+            box_head_version: 3,
+            box_head_dim: 256,
+        }
+    }
+
     pub fn select_attention_path(
         &self,
         total_len: usize,
@@ -137,6 +156,85 @@ impl EarlyInlineMediaConfig {
     ) -> ServingAttentionPath {
         select_serving_attention_path(total_len, self.shared_state_sdpa_max_len, question_type)
     }
+}
+
+/// High-resolution pre-pool (`hp x wp`) and contextualized pooled (`hg x wg`) grid geometry
+/// parameterized by `pooling_kernel_size` (`k=2` for Omni v3 vs `k=3` for EG2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpatialBoxGridShape {
+    pub hp: usize,
+    pub wp: usize,
+    pub hg: usize,
+    pub wg: usize,
+    pub pooling_kernel_size: usize,
+}
+
+impl SpatialBoxGridShape {
+    pub fn raw_patch_count(&self) -> usize {
+        self.hp * self.wp
+    }
+
+    pub fn pooled_token_count(&self) -> usize {
+        self.hg * self.wg
+    }
+
+    pub fn validate_contextual_len(&self, key: &str, actual: usize) -> Result<()> {
+        let expected = self.pooled_token_count();
+        if actual != expected {
+            bail!(
+                "Spliced target span {key:?} has {actual} tokens, expected hg*wg={expected} (hp={}, wp={}, k={})",
+                self.hp,
+                self.wp,
+                self.pooling_kernel_size
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Compute pooled `(hg, wg)` spatial grid dimensions from patch counts `(hp, wp)` and kernel size `k`.
+pub fn compute_spatial_box_grid(
+    hp: usize,
+    wp: usize,
+    pooling_kernel_size: usize,
+) -> Result<SpatialBoxGridShape> {
+    if hp == 0 || wp == 0 {
+        bail!("Spatial box grid requires hp > 0 and wp > 0, got ({hp}, {wp})");
+    }
+    if pooling_kernel_size == 0 {
+        bail!("pooling_kernel_size must be > 0");
+    }
+    let hg = (hp / pooling_kernel_size).max(1);
+    let wg = (wp / pooling_kernel_size).max(1);
+    Ok(SpatialBoxGridShape {
+        hp,
+        wp,
+        hg,
+        wg,
+        pooling_kernel_size,
+    })
+}
+
+/// Extract `(hp, wp, hg, wg)` from Gemma4/NaFlex 2D `(x, y)` patch coordinates, ignoring `(-1, -1)` pads.
+pub fn extract_spatial_box_grid_from_coords(
+    coords: &[(i64, i64)],
+    pooling_kernel_size: usize,
+) -> Result<SpatialBoxGridShape> {
+    if pooling_kernel_size == 0 {
+        bail!("pooling_kernel_size must be > 0");
+    }
+    let mut max_x: Option<i64> = None;
+    let mut max_y: Option<i64> = None;
+    for &(x, y) in coords {
+        if x < 0 || y < 0 {
+            continue;
+        }
+        max_x = Some(max_x.map_or(x, |m| m.max(x)));
+        max_y = Some(max_y.map_or(y, |m| m.max(y)));
+    }
+    let wp = (max_x.context("Image has zero valid patch coordinates")? + 1) as usize;
+    let hp = (max_y.context("Image has zero valid patch coordinates")? + 1) as usize;
+    compute_spatial_box_grid(hp, wp, pooling_kernel_size)
 }
 
 /// Select Candle serving attention path (`#136` Pin 4 + `#175` FullBidirectionalBox guard).
@@ -1500,6 +1598,44 @@ mod tests {
             select_serving_attention_path(1200, 1024, Some("score")),
             ServingAttentionPath::MediaCacheVarlen
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_pooling_kernel_size_k2_vs_k3() -> Result<()> {
+        let omni_grid = compute_spatial_box_grid(24, 24, 2)?;
+        assert_eq!(omni_grid.hg, 12);
+        assert_eq!(omni_grid.wg, 12);
+        assert_eq!(omni_grid.pooled_token_count(), 144);
+        assert_eq!(omni_grid.raw_patch_count(), 576);
+        omni_grid.validate_contextual_len("scene", 144)?;
+        assert!(omni_grid.validate_contextual_len("scene", 145).is_err());
+
+        // EG2 default: pooling_kernel_size=3 producing 14x20 = 280 tokens from 42x60=2520 patches.
+        let eg2_cfg = EarlyInlineMediaConfig::for_eg2(3);
+        eg2_cfg.validate()?;
+        assert_eq!(eg2_cfg.pooling_kernel_size(), 3);
+        assert_eq!(eg2_cfg.max_raw_patches_for_mode(false), 280 * 9);
+
+        let parsed_alias: EarlyInlineMediaConfig =
+            serde_json::from_str(r#"{"pooling_kernel_size":3}"#)?;
+        assert_eq!(parsed_alias.pooling_kernel_size(), 3);
+
+        let mut coords: Vec<(i64, i64)> = Vec::new();
+        for y in 0..42_i64 {
+            for x in 0..60_i64 {
+                coords.push((x, y));
+            }
+        }
+        coords.push((-1, -1));
+        coords.push((-1, -1));
+        let eg2_grid = extract_spatial_box_grid_from_coords(&coords, eg2_cfg.pooling_kernel_size())?;
+        assert_eq!(eg2_grid.hp, 42);
+        assert_eq!(eg2_grid.wp, 60);
+        assert_eq!(eg2_grid.hg, 14);
+        assert_eq!(eg2_grid.wg, 20);
+        assert_eq!(eg2_grid.pooled_token_count(), 280);
+        assert!(extract_spatial_box_grid_from_coords(&[(-1, -1)], 3).is_err());
         Ok(())
     }
 
