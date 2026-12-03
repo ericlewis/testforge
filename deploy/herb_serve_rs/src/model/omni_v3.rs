@@ -866,6 +866,21 @@ pub struct BoxPredictionV3 {
     pub mask_prob: Tensor,
 }
 
+impl BoxPredictionV3 {
+    pub fn box_xyxy(&self) -> [f64; 4] {
+        [self.left, self.top, self.right, self.bottom]
+    }
+
+    pub fn box_tlbr(&self) -> [f64; 4] {
+        [self.top, self.left, self.bottom, self.right]
+    }
+
+    pub fn conf_logit(&self) -> f64 {
+        let p = self.confidence.clamp(1e-7, 1.0 - 1e-7);
+        (p / (1.0 - p)).ln()
+    }
+}
+
 /// Bridge-free 2-level UNet/FPN high-res skip localization head (`box_head_version=3`).
 pub struct SpatialBoxHeadV3 {
     ctx_proj: LnLinear,

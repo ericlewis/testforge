@@ -3,6 +3,7 @@ pub mod audio_fusion;
 pub mod box_head;
 pub mod eg2_omni;
 pub mod eg2_text;
+pub mod eg2_vision;
 pub mod head;
 pub mod media_cache;
 pub mod nn_ops;

@@ -954,6 +954,27 @@ pub struct Eg2VisionConfig {
     pub position_embedding_size: usize,
     #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f64,
+    #[serde(default)]
+    pub standardize: bool,
+    #[serde(default)]
+    pub rope_parameters: Option<Eg2RopeSpec>,
+}
+
+impl Eg2VisionConfig {
+    pub fn patch_size_or_default(&self) -> usize {
+        if self.patch_size == 0 {
+            16
+        } else {
+            self.patch_size
+        }
+    }
+
+    pub fn rope_theta(&self) -> f64 {
+        self.rope_parameters
+            .as_ref()
+            .map(|r| r.rope_theta)
+            .unwrap_or(100.0)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
