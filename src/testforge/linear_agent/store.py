@@ -280,6 +280,18 @@ class LinearSessionStore:
                     (event_id, app_slug, event_key),
                 ).fetchone()
                 if dup is not None:
+                    if str(dup["status"]) == "interrupted":
+                        cur = conn.execute(
+                            """
+                            UPDATE processed_events
+                            SET event_id = ?, agent_session_id = ?, fence_epoch = ?, status = 'executing', error = NULL, updated_at = ?
+                            WHERE event_id = ? AND status = 'interrupted'
+                            """,
+                            (event_id, agent_session_id, int(fence_epoch), now, str(dup["event_id"])),
+                        )
+                        if cur.rowcount == 1:
+                            conn.execute("COMMIT")
+                            return ClaimResult(True, reason="reclaimed_interrupted")
                     conn.execute("ROLLBACK")
                     return ClaimResult(False, reason=f"duplicate({dup['status']})")
 
@@ -475,6 +487,107 @@ class LinearSessionStore:
             "used": False,
         }
 
+    def _validate_approval_row(
+        self,
+        row: sqlite3.Row | None,
+        *,
+        approval_id: str,
+        actor_user_id: str,
+        issue_id: str,
+        action_type: str,
+        requested_cost_usd: float,
+        target_scope: str,
+        founder_user_id: str,
+        signing_secret: str | None,
+        approval_sig: str | None,
+        allow_consumed: bool,
+        cur_time: datetime,
+    ) -> float:
+        """Validate founder actor, mint source, single-use state, scope, cost, expiry, and HMAC."""
+        if str(actor_user_id or "").strip() != founder_user_id:
+            raise ApprovalError(
+                f"Approval rejected: actor {actor_user_id!r} is not authorized founder {founder_user_id!r}"
+            )
+        req_cost = float(requested_cost_usd)
+        if req_cost < 0:
+            raise ApprovalError(f"Negative requested_cost_usd: {req_cost}")
+        if row is None:
+            raise ApprovalError(f"Unknown approval_id: {approval_id!r}")
+        if str(row["mint_source"] or "") not in VALID_APPROVAL_MINT_SOURCES:
+            raise ApprovalError(f"Approval {approval_id!r} minted from disallowed source {row['mint_source']!r}")
+        if not allow_consumed and int(row["used"]) != 0:
+            raise ApprovalError(f"Approval {approval_id!r} already consumed (single-use)")
+        if _parse_iso(row["expires_at"]) <= cur_time:
+            raise ApprovalError(f"Approval {approval_id!r} expired at {row['expires_at']}")
+        if row["issue_id"] != issue_id:
+            raise ApprovalError(
+                f"Approval scope mismatch: bound to issue {row['issue_id']!r}, got {issue_id!r}"
+            )
+        if row["action_type"] != action_type:
+            raise ApprovalError(
+                f"Approval action mismatch: bound to {row['action_type']!r}, got {action_type!r}"
+            )
+        if row["target_scope"] != target_scope:
+            raise ApprovalError(
+                f"Approval target mismatch: bound to {row['target_scope']!r}, got {target_scope!r}"
+            )
+        if req_cost > float(row["max_budget_usd"]):
+            raise ApprovalError(
+                f"Requested spend ${req_cost:.2f} exceeds approved cap ${float(row['max_budget_usd']):.2f}"
+            )
+
+        sig_to_check = approval_sig or row["mint_sig"]
+        if signing_secret or row["mint_sig"] is not None or approval_sig is not None:
+            if not signing_secret or not sig_to_check or not row["nonce"]:
+                raise ApprovalError(f"Approval {approval_id!r} missing valid founder HMAC signature")
+            if not verify_approval_token(
+                signing_secret,
+                str(sig_to_check),
+                approval_id=approval_id,
+                issue_id=issue_id,
+                action_type=action_type,
+                max_budget_usd=float(row["max_budget_usd"]),
+                target_scope=target_scope,
+                nonce=str(row["nonce"]),
+            ):
+                raise ApprovalError(f"Approval {approval_id!r} failed founder HMAC signature verification")
+        return req_cost
+
+    def verify_consumed_replay_approval(
+        self,
+        approval_id: str,
+        *,
+        actor_user_id: str,
+        issue_id: str,
+        action_type: str,
+        requested_cost_usd: float,
+        target_scope: str,
+        founder_user_id: str = ERIC_LINEAR_USER_ID,
+        signing_secret: str | None = None,
+        approval_sig: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Re-verify approval scope/actor/HMAC on crash replay of an already-recorded external_action."""
+        cur = now or _utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+            ).fetchone()
+            self._validate_approval_row(
+                row,
+                approval_id=approval_id,
+                actor_user_id=actor_user_id,
+                issue_id=issue_id,
+                action_type=action_type,
+                requested_cost_usd=requested_cost_usd,
+                target_scope=target_scope,
+                founder_user_id=founder_user_id,
+                signing_secret=signing_secret,
+                approval_sig=approval_sig,
+                allow_consumed=True,
+                cur_time=cur,
+            )
+
     def consume_approval(
         self,
         approval_id: str,
@@ -492,75 +605,32 @@ class LinearSessionStore:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Atomically verify & consume a single-use founder-authorized scoped approval."""
-        if str(actor_user_id or "").strip() != founder_user_id:
-            raise ApprovalError(
-                f"Approval rejected: actor {actor_user_id!r} is not authorized founder {founder_user_id!r}"
-            )
-        req_cost = float(requested_cost_usd)
-        if req_cost < 0:
-            raise ApprovalError(f"Negative requested_cost_usd: {req_cost}")
         cur = now or _utc_now()
         now_s = _utc_iso(cur)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 self._check_fence_conn(conn, expected_fence_epoch)
-            except FenceError:
-                conn.execute("ROLLBACK")
-                raise
-            row = conn.execute(
-                "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
-            ).fetchone()
-            if row is None:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(f"Unknown approval_id: {approval_id!r}")
-            if str(row["mint_source"] or "") not in VALID_APPROVAL_MINT_SOURCES:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(f"Approval {approval_id!r} minted from disallowed source {row['mint_source']!r}")
-            if int(row["used"]) != 0:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(f"Approval {approval_id!r} already consumed (single-use)")
-            if _parse_iso(row["expires_at"]) <= cur:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(f"Approval {approval_id!r} expired at {row['expires_at']}")
-            if row["issue_id"] != issue_id:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(
-                    f"Approval scope mismatch: bound to issue {row['issue_id']!r}, got {issue_id!r}"
-                )
-            if row["action_type"] != action_type:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(
-                    f"Approval action mismatch: bound to {row['action_type']!r}, got {action_type!r}"
-                )
-            if row["target_scope"] != target_scope:
-                conn.execute("ROLLBACK")
-                raise ApprovalError(
-                    f"Approval target mismatch: bound to {row['target_scope']!r}, got {target_scope!r}"
-                )
-            if req_cost > float(row["max_budget_usd"]):
-                conn.execute("ROLLBACK")
-                raise ApprovalError(
-                    f"Requested spend ${req_cost:.2f} exceeds approved cap ${float(row['max_budget_usd']):.2f}"
-                )
-
-            sig_to_check = approval_sig or row["mint_sig"]
-            if signing_secret or row["mint_sig"] is not None or approval_sig is not None:
-                if not signing_secret or not sig_to_check or not row["nonce"]:
-                    conn.execute("ROLLBACK")
-                    raise ApprovalError(f"Approval {approval_id!r} missing valid founder HMAC signature")
-                if not verify_approval_token(
-                    signing_secret,
-                    str(sig_to_check),
+                row = conn.execute(
+                    "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+                req_cost = self._validate_approval_row(
+                    row,
                     approval_id=approval_id,
+                    actor_user_id=actor_user_id,
                     issue_id=issue_id,
                     action_type=action_type,
-                    max_budget_usd=float(row["max_budget_usd"]),
+                    requested_cost_usd=requested_cost_usd,
                     target_scope=target_scope,
-                    nonce=str(row["nonce"]),
-                ):
-                    conn.execute("ROLLBACK")
-                    raise ApprovalError(f"Approval {approval_id!r} failed founder HMAC signature verification")
+                    founder_user_id=founder_user_id,
+                    signing_secret=signing_secret,
+                    approval_sig=approval_sig,
+                    allow_consumed=False,
+                    cur_time=cur,
+                )
+            except (ApprovalError, FenceError):
+                conn.execute("ROLLBACK")
+                raise
 
             cap_row = conn.execute(
                 "SELECT max_cumulative_usd FROM issue_budget_caps WHERE issue_id = ?",
@@ -606,6 +676,23 @@ class LinearSessionStore:
     def hash_target(target_payload: Any) -> str:
         raw = json.dumps(target_payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def lookup_external_action(
+        self,
+        *,
+        operation_id: str,
+        session_id: str,
+        action_type: str,
+        target_payload: Any,
+    ) -> dict[str, Any] | None:
+        """Return matching recorded external_action row if operation_id or (action_type, target_hash, session_id) exists."""
+        target_hash = self.hash_target(target_payload)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM external_actions WHERE operation_id = ? OR (action_type = ? AND target_hash = ? AND session_id = ?)",
+                (operation_id, action_type, target_hash, session_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
 
     def begin_external_action(
         self,

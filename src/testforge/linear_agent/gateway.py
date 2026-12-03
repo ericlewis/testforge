@@ -116,14 +116,45 @@ class ActionGatewayServer:
         except FenceError as exc:
             return 403, {"ok": False, "denied": True, "reason": scrub_secrets(str(exc))}
 
-        if action_type in self.require_approval_for or payload.get("approval_id"):
-            approval_id = str(payload.get("approval_id") or "").strip()
-            if not approval_id:
-                return 403, {
-                    "ok": False,
-                    "denied": True,
-                    "reason": f"founder_cli approval_id required for {action_type}",
-                }
+        needs_approval = bool(action_type in self.require_approval_for or payload.get("approval_id"))
+        approval_id = str(payload.get("approval_id") or "").strip()
+        if needs_approval and not approval_id:
+            return 403, {
+                "ok": False,
+                "denied": True,
+                "reason": f"founder_cli approval_id required for {action_type}",
+            }
+
+        existing_prior = self.store.lookup_external_action(
+            operation_id=operation_id,
+            session_id=session_id,
+            action_type=action_type,
+            target_payload=target_payload,
+        )
+        if (
+            existing_prior is not None
+            and existing_prior.get("status") in ("started", "completed", "dry_run")
+            and (existing_prior.get("issue_id") or "") == issue_id
+            and str(existing_prior.get("session_id") or "") == session_id
+            and str(existing_prior.get("action_type") or "") == action_type
+        ):
+            if needs_approval:
+                try:
+                    self.store.verify_consumed_replay_approval(
+                        approval_id,
+                        actor_user_id=str(payload.get("actor_user_id") or ERIC_LINEAR_USER_ID),
+                        issue_id=issue_id,
+                        action_type=action_type,
+                        requested_cost_usd=float(payload.get("requested_cost_usd") or 0.0),
+                        target_scope=str(payload.get("target_scope") or ""),
+                        signing_secret=self.approval_signing_secret,
+                        approval_sig=payload.get("approval_sig"),
+                    )
+                except ApprovalError as exc:
+                    return 403, {"ok": False, "denied": True, "reason": scrub_secrets(str(exc))}
+            return 200, {"ok": True, "deduplicated": True, "existing": existing_prior}
+
+        if needs_approval:
             try:
                 self.store.consume_approval(
                     approval_id,
