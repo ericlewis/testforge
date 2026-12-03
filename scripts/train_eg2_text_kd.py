@@ -465,19 +465,32 @@ def build_length_bucketed_batches(
     short_bs: int = 16,
     med_bs: int = 8,
     long_bs: int = 4,
+    max_batch_tokens: int = 9600,
+    max_seq_len: int = 2048,
 ) -> list[list[dict[str, Any]]]:
-    """Group items into length-matched microbatches to minimize padding waste."""
-    short = [it for it in items if it["approx_chars"] <= 1400]
-    med = [it for it in items if 1400 < it["approx_chars"] <= 3600]
-    lng = [it for it in items if it["approx_chars"] > 3600]
-    for grp in (short, med, lng):
-        rng.shuffle(grp)
+    """Length-sort with jitter and greedily pack batches under a strict token budget."""
+    cap_bs = max(1, int(short_bs))
+    tok_budget = max(512, int(max_batch_tokens))
+    jittered = sorted(items, key=lambda it: int(it["approx_chars"]) + rng.randint(0, 160))
 
     batches: list[list[dict[str, Any]]] = []
-    for grp, bs in ((short, short_bs), (med, med_bs), (lng, long_bs)):
-        b = max(1, int(bs))
-        for i in range(0, len(grp), b):
-            batches.append(grp[i : i + b])
+    cur: list[dict[str, Any]] = []
+    cur_max_tok = 0
+    for it in jittered:
+        # Conservative ~2.2 chars/token + 96 prompt/option tokens so code/JSON never bursts VRAM
+        est_tok = min(int(max_seq_len), max(64, int(it["approx_chars"] // 2 + 96)))
+        row_cap = cap_bs if est_tok <= 640 else (max(1, int(med_bs)) if est_tok <= 1280 else max(1, int(long_bs)))
+        new_max = max(cur_max_tok, est_tok)
+        new_len = len(cur) + 1
+        if cur and (new_len > row_cap or (new_len * new_max) > tok_budget):
+            batches.append(cur)
+            cur = [it]
+            cur_max_tok = est_tok
+        else:
+            cur.append(it)
+            cur_max_tok = new_max
+    if cur:
+        batches.append(cur)
     rng.shuffle(batches)
     return batches
 
@@ -497,10 +510,57 @@ def compute_text_kd_step_loss(
     js_weight: float = 0.35,
     js_pairs: int = 4,
     backward_scale: float | None = None,
+    max_fwd_tokens: int = 12000,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute Track 1A proper scoring + Born-Again KL + optional permutation JS consistency."""
     prepped_items = [_maybe_permute_choice_item(it, rng) for it in chunk]
     batch = prepare_eg2_decision_batch(processor, prepped_items, max_seq_len=max_seq_len)
+    cur_bs, cur_seq = batch["model_inputs"]["input_ids"].shape
+    if (
+        backward_scale is not None
+        and cur_bs > 1
+        and (int(cur_bs) * int(cur_seq)) > int(max_fwd_tokens)
+    ):
+        mid = len(chunk) // 2
+        left_chunk = chunk[:mid]
+        right_chunk = chunk[mid:]
+        w_l = float(len(left_chunk)) / float(len(chunk))
+        w_r = float(len(right_chunk)) / float(len(chunk))
+        loss_l, st_l = compute_text_kd_step_loss(
+            model,
+            processor,
+            left_chunk,
+            device=device,
+            rng=rng,
+            max_seq_len=max_seq_len,
+            beta_kd=beta_kd,
+            tau_kd=tau_kd,
+            brier_weight=brier_weight,
+            rps_weight=rps_weight,
+            js_weight=js_weight,
+            js_pairs=js_pairs,
+            backward_scale=float(backward_scale) * w_l,
+            max_fwd_tokens=max_fwd_tokens,
+        )
+        loss_r, st_r = compute_text_kd_step_loss(
+            model,
+            processor,
+            right_chunk,
+            device=device,
+            rng=rng,
+            max_seq_len=max_seq_len,
+            beta_kd=beta_kd,
+            tau_kd=tau_kd,
+            brier_weight=brier_weight,
+            rps_weight=rps_weight,
+            js_weight=js_weight,
+            js_pairs=js_pairs,
+            backward_scale=float(backward_scale) * w_r,
+            max_fwd_tokens=max_fwd_tokens,
+        )
+        merged_stats = {k: (w_l * st_l[k] + w_r * st_r[k]) for k in st_l}
+        return (w_l * loss_l + w_r * loss_r), merged_stats
+
     dev_in = move_model_inputs(batch["model_inputs"], device)
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
         out = model(
@@ -553,29 +613,32 @@ def compute_text_kd_step_loss(
         total = main_loss
 
     if float(js_weight) > 0.0 and int(js_pairs) > 0:
-        cands_choice = [it for it in chunk if it["kind"] == "choice" and len(it["options"]) >= 2][: int(js_pairs)]
+        cands_choice = [it for it in chunk if it["kind"] == "choice" and len(it["options"]) >= 2 and int(it.get("approx_chars", 0)) <= 4000][: int(js_pairs)]
         cands_state = [
             it
             for it in chunk
-            if it["kind"] in ("score", "noul") and isinstance(it.get("state"), Mapping) and len(it["state"]) >= 2
+            if it["kind"] in ("score", "noul") and isinstance(it.get("state"), Mapping) and len(it["state"]) >= 2 and int(it.get("approx_chars", 0)) <= 4000
         ][: max(1, int(js_pairs) // 2)]
         cands = cands_choice + cands_state
         if cands:
-            l_js = compute_permutation_js_loss(
-                model,
-                processor,
-                cands,
-                device=device,
-                rng=rng,
-                max_seq_len=max_seq_len,
-            )
-            stats["js"] = float(l_js.item())
-            scaled_js = float(js_weight) * l_js
-            if backward_scale is not None:
-                (scaled_js * float(backward_scale)).backward()
-                total = total + scaled_js.detach()
-            else:
-                total = total + scaled_js
+            for j_start in range(0, len(cands), 2):
+                sub_cands = cands[j_start : j_start + 2]
+                l_js = compute_permutation_js_loss(
+                    model,
+                    processor,
+                    sub_cands,
+                    device=device,
+                    rng=rng,
+                    max_seq_len=max_seq_len,
+                )
+                sub_w = float(len(sub_cands)) / float(len(cands))
+                stats["js"] += float(l_js.item()) * sub_w
+                scaled_js = float(js_weight) * sub_w * l_js
+                if backward_scale is not None:
+                    (scaled_js * float(backward_scale)).backward()
+                    total = total + scaled_js.detach()
+                else:
+                    total = total + scaled_js
 
     return total, stats
 
@@ -689,7 +752,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     batches = build_length_bucketed_batches(
-        items, rng=rng, short_bs=int(args.short_bs), med_bs=int(args.med_bs), long_bs=int(args.long_bs)
+        items,
+        rng=rng,
+        short_bs=int(args.short_bs),
+        med_bs=int(args.med_bs),
+        long_bs=int(args.long_bs),
+        max_seq_len=int(args.max_seq_len),
     )
     b_idx = 0
     t0 = time.perf_counter()
@@ -714,7 +782,12 @@ def main(argv: list[str] | None = None) -> int:
         for _ in range(accum):
             if b_idx >= len(batches):
                 batches = build_length_bucketed_batches(
-                    items, rng=rng, short_bs=int(args.short_bs), med_bs=int(args.med_bs), long_bs=int(args.long_bs)
+                    items,
+                    rng=rng,
+                    short_bs=int(args.short_bs),
+                    med_bs=int(args.med_bs),
+                    long_bs=int(args.long_bs),
+                    max_seq_len=int(args.max_seq_len),
                 )
                 b_idx = 0
             chunk = batches[b_idx]
