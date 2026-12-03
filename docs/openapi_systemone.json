@@ -125,6 +125,8 @@
                       "device": "cuda:0",
                       "backend": "rust-candle",
                       "model": "herb-omni",
+                      "cuda_graph": false,
+                      "native_fp8": false,
                       "prefix_kv": false,
                       "prefix_kv_supported": false,
                       "capabilities": {
@@ -132,7 +134,8 @@
                         "audio": true,
                         "box": true,
                         "span": false,
-                        "router": false
+                        "router": false,
+                        "guardrail_tool": false
                       }
                     }
                   },
@@ -143,6 +146,8 @@
                       "device": "cuda:0",
                       "backend": "rust-candle",
                       "model": "herb-omni-v3",
+                      "cuda_graph": false,
+                      "native_fp8": false,
                       "prefix_kv": false,
                       "prefix_kv_supported": false,
                       "capabilities": {
@@ -150,7 +155,8 @@
                         "audio": true,
                         "box": true,
                         "span": false,
-                        "router": false
+                        "router": false,
+                        "guardrail_tool": false
                       }
                     }
                   }
@@ -451,6 +457,9 @@
               },
               "X-Herb-Cache": {
                 "$ref": "#/components/headers/XHerbCache"
+              },
+              "X-Herb-Cache-Key": {
+                "$ref": "#/components/headers/XHerbCacheKey"
               }
             },
             "content": {
@@ -833,14 +842,22 @@
         }
       },
       "XHerbCache": {
-        "description": "Cloudflare edge cache status (`HIT`, `MISS`, or `BYPASS`).",
+        "description": "Cloudflare edge cache status (`HIT`, `MISS`, `BYPASS`, `PASS`, or `SKIP`).",
         "schema": {
           "type": "string",
           "enum": [
             "HIT",
             "MISS",
-            "BYPASS"
+            "BYPASS",
+            "PASS",
+            "SKIP"
           ]
+        }
+      },
+      "XHerbCacheKey": {
+        "description": "Short SHA-256 prefix of the normalized Cloudflare edge cache key when caching is eligible.",
+        "schema": {
+          "type": "string"
         }
       }
     },
@@ -975,7 +992,8 @@
           "audio",
           "box",
           "span",
-          "router"
+          "router",
+          "guardrail_tool"
         ],
         "properties": {
           "vision": {
@@ -1624,6 +1642,15 @@
             ],
             "minimum": 1,
             "description": "Explicit override for SigLIP2-NaFlex patch budget."
+          },
+          "sampling_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "default": 16000,
+            "description": "Optional fallback audio sample rate in Hz when omitted on raw PCM `AudioAsset` items (`assets.rs`)."
           }
         }
       },
@@ -1697,6 +1724,14 @@
               "null"
             ],
             "minimum": 1
+          },
+          "sampling_rate": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "default": 16000
           }
         }
       },
@@ -2061,6 +2096,23 @@
                     "box",
                     "span"
                   ]
+                },
+                "input_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "dropped_state_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "expected": {
+                  "type": "number"
+                },
+                "value": {
+                  "type": "boolean"
                 }
               }
             }
