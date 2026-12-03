@@ -30,7 +30,7 @@ Decision & Item \& Empirical Rationale \\
 \end{table}
 
 \subsection{Universal Lazy \texttt{SimpleBackend} FP8/INT8 (\texttt{model/quant.rs})}
-\texttt{model/quant.rs} scans safetensors headers in $<0.2\text{ms}$ (\texttt{has\_quantized\_tensors}). Unquantized checkpoints use zero-copy \texttt{mmap}; quantized checkpoints (\texttt{F8\_E4M3} or \texttt{I8} weights with per-channel FP32 \texttt{*\_scale} vectors) use \texttt{SharedQuantBackend} implementing Candle's \texttt{SimpleBackend}. An OCP E4M3FN $256$-entry LUT (\texttt{fp8\_e4m3fn\_lut}) dequantizes each tensor lazily once into the target compute dtype/device, shared across both \texttt{vb} (backbone) and \texttt{vb\_f32} (heads/bridges).
+\texttt{model/quant.rs} scans safetensors headers in $<0.2\text{ms}$ (\texttt{has\_quantized\_tensors}). Unquantized checkpoints use zero-copy \texttt{mmap}; quantized checkpoints (\texttt{F8\_E4M3} or \texttt{I8} weights with per-channel FP32 \texttt{*\_scale} vectors) use \texttt{SharedQuantBackend} implementing Candle's \texttt{SimpleBackend}. An OCP E4M3FN~\cite{micikevicius2022fp8} $256$-entry LUT (\texttt{fp8\_e4m3fn\_lut}) dequantizes each tensor lazily once into the target compute dtype/device, shared across both \texttt{vb} (backbone) and \texttt{vb\_f32} (heads/bridges).
 
 \begin{table}[t]
 \centering
