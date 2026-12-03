@@ -8,9 +8,15 @@ and enforces:
    options (e.g. ``natbib`` ``sort&compress``), URLs, or verbatim blocks.
 3. Every ``\\cite{...}`` (and natbib/biblatex cite variants) resolves to a
    defined BibTeX entry in ``refs.bib`` / ``*.bib`` within that paper.
-4. Every ``\\ref{...}`` (and ``\\eqref``/``\\autoref``/``\\cref`` variants)
-   resolves to a ``\\label{...}`` within that paper.
+4. No duplicate or empty ``\\label{...}`` definitions, and every ``\\ref`` /
+   ``\\eqref`` / ``\\autoref`` / ``\\cref`` / ``\\crefrange`` variant resolves to
+   a defined ``\\label{...}`` within that paper.
 5. Every ``papers/<dir>/`` directory is indexed in ``papers/INDEX.md``.
+6. External-paper stealth hygiene: external papers (outside
+   ``INTERNAL_ONLY_PAPERS``) contain zero stealth ``eg2`` / ``embeddinggemma`` /
+   ``gemma4`` / ``744M`` / ``hermes`` leaks, while internal-only Paper #5
+   (``herb_embeddinggemma2_omni``) remains explicitly marked ``Dev-Only`` /
+   ``internal-only``.
 """
 
 from __future__ import annotations
@@ -69,7 +75,12 @@ VERBATIM_ENVS = frozenset(
 
 ENV_TAG_RE = re.compile(r"\\(begin|end)\{([^}]+)\}")
 LABEL_RE = re.compile(r"\\label\s*\{([^}]*)\}")
-REF_RE = re.compile(r"\\(?:eq|page|auto|name|v|V|c|C|f|F|sub)?ref\*?\s*\{([^}]*)\}")
+REF_RE = re.compile(
+    r"\\(?:eq|page|auto|name|labelc|cpage|Cpage|v|V|c|C|f|F|sub)?ref\*?\s*\{([^}]*)\}"
+)
+REFRANGE_RE = re.compile(
+    r"\\(?:[cC](?:page)?|[vV](?:page)?)?refrange\*?\s*\{([^}]*)\}\s*\{([^}]*)\}"
+)
 CITE_RE = re.compile(
     r"\\(?:no|auto|paren|text|foot|full)?[cC]ite"
     r"(?:p|t|alp|alt|author|authorfull|year|yearpar|num|s|S)?\*?"
@@ -84,6 +95,45 @@ OPTION_CMD_RE = re.compile(
 )
 URL_CMD_RE = re.compile(r"\\(url|href)\s*\{")
 PAPER_INDEX_REF_RE = re.compile(r"\b(papers/[a-zA-Z0-9_.-]+/)")
+
+# Internal-only research papers exempt from external stealth redaction, which must
+# instead carry explicit Dev-Only / internal-only frontmatter & index markings.
+INTERNAL_ONLY_PAPERS = frozenset({"herb_embeddinggemma2_omni"})
+
+EXTERNAL_STEALTH_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "stealth_embeddinggemma",
+        "EmbeddingGemma identifier",
+        re.compile(r"embedding[-_]?gemma", re.IGNORECASE),
+    ),
+    (
+        "stealth_gemma4",
+        "Gemma-4 tower identifier",
+        re.compile(r"(?<![a-zA-Z0-9])gemma[-_]?4(?![a-zA-Z0-9])", re.IGNORECASE),
+    ),
+    (
+        "stealth_eg2",
+        "EG2 stealth codename",
+        re.compile(r"(?<![a-zA-Z0-9])eg[-_]?2(?![a-zA-Z0-9])", re.IGNORECASE),
+    ),
+    (
+        "stealth_744m_backbone",
+        "744M/748M internal parameter count",
+        re.compile(
+            r"(?<![0-9.])(?:744|748(?:\.58)?)(?:\$)?\s*(?:\\,|~|\\text\{)?[Mm](?![a-zA-Z0-9])"
+        ),
+    ),
+    (
+        "stealth_hermes",
+        "Hermes codename",
+        re.compile(r"(?<![a-zA-Z0-9])hermes(?![a-zA-Z0-9])", re.IGNORECASE),
+    ),
+)
+
+DEV_ONLY_MARKER_RE = re.compile(
+    r"\b(?:dev[- ]?only|internal[- ]only)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -311,18 +361,48 @@ def discover_paper_dirs(repo_root: Path) -> list[Path]:
     )
 
 
-def _is_paper_indexed(index_text: str, paper_name: str) -> bool:
-    """Return True if papers/<paper_name>/ is explicitly referenced in papers/INDEX.md."""
+def _matching_index_lines(index_text: str, paper_name: str) -> list[str]:
+    """Return papers/INDEX.md lines referencing papers/<paper_name>/."""
     pattern = re.compile(
         rf"(?<![a-zA-Z0-9_.-])papers/{re.escape(paper_name)}/?(?![a-zA-Z0-9_.-])"
     )
-    return bool(pattern.search(index_text))
+    return [line for line in index_text.splitlines() if pattern.search(line)]
+
+
+def _is_paper_indexed(index_text: str, paper_name: str) -> bool:
+    """Return True if papers/<paper_name>/ is explicitly referenced in papers/INDEX.md."""
+    return bool(_matching_index_lines(index_text, paper_name))
+
+
+def _scan_external_stealth_leaks(
+    rel_path: str,
+    raw_text: str,
+    findings: list[LintFinding],
+) -> None:
+    """Flag stealth EG2 / embeddinggemma / gemma4 / 744M / hermes terms in raw paper source."""
+    for line_no, line in enumerate(raw_text.splitlines(), start=1):
+        for rule_id, label, pattern in EXTERNAL_STEALTH_RULES:
+            match = pattern.search(line)
+            if match is not None:
+                findings.append(
+                    LintFinding(
+                        rule="external_paper_stealth_leak",
+                        severity="error",
+                        file=rel_path,
+                        line=line_no,
+                        message=(
+                            f"External paper contains disallowed {label} "
+                            f"'{match.group(0)}' ({rule_id})."
+                        ),
+                    )
+                )
 
 
 def _lint_single_paper(
     paper_dir: Path,
     repo_root: Path,
     indexed: bool,
+    index_lines: Iterable[str] = (),
 ) -> tuple[PaperLintSummary, list[LintFinding], int]:
     """Run LaTeX structural, cite, and ref/label checks across one paper directory."""
     findings: list[LintFinding] = []
@@ -370,11 +450,25 @@ def _lint_single_paper(
     label_locations: dict[str, tuple[str, int]] = {}
     ref_uses: list[tuple[str, int, str]] = []
     cite_uses: list[tuple[str, int, str]] = []
+    is_internal = paper_dir.name in INTERNAL_ONLY_PAPERS
+    main_clean_text: str | None = None
+    all_clean_tex: list[str] = []
+
+    if not is_internal:
+        for bib_path in bib_files:
+            rel_bib = bib_path.relative_to(repo_root).as_posix()
+            raw_bib = bib_path.read_text(encoding="utf-8", errors="replace")
+            _scan_external_stealth_leaks(rel_bib, raw_bib, findings)
 
     for tex_path in tex_files:
         rel_path = tex_path.relative_to(repo_root).as_posix()
         raw = tex_path.read_text(encoding="utf-8", errors="replace")
+        if not is_internal:
+            _scan_external_stealth_leaks(rel_path, raw, findings)
         clean = _preprocess_tex(raw)
+        all_clean_tex.append(clean)
+        if tex_path.name == "main.tex" and tex_path.parent == paper_dir:
+            main_clean_text = clean
 
         # 1. Collect labels, refs, and cites across the cleaned file.
         for match in LABEL_RE.finditer(clean):
@@ -397,7 +491,7 @@ def _lint_single_paper(
                 findings.append(
                     LintFinding(
                         rule="duplicate_label",
-                        severity="warning",
+                        severity="error",
                         file=rel_path,
                         line=line_no,
                         message=(
@@ -427,6 +521,25 @@ def _lint_single_paper(
                 continue
             for key in keys:
                 if key:
+                    ref_uses.append((rel_path, line_no, key))
+
+        for match in REFRANGE_RE.finditer(clean):
+            if _is_escaped(clean, match.start()):
+                continue
+            line_no = _line_number_at(clean, match.start())
+            for group_idx in (1, 2):
+                key = match.group(group_idx).strip()
+                if not key:
+                    findings.append(
+                        LintFinding(
+                            rule="broken_ref",
+                            severity="error",
+                            file=rel_path,
+                            line=line_no,
+                            message="Empty reference target in \\refrange{}{}.",
+                        )
+                    )
+                else:
                     ref_uses.append((rel_path, line_no, key))
 
         for match in CITE_RE.finditer(clean):
@@ -586,6 +699,44 @@ def _lint_single_paper(
                 )
             )
 
+    # 5. Internal-only papers (e.g. Paper #5) must retain explicit Dev-Only / internal markings.
+    if is_internal:
+        frontmatter_text = (
+            main_clean_text if main_clean_text is not None else "\n".join(all_clean_tex)
+        )
+        frontmatter_file = (
+            f"papers/{paper_dir.name}/main.tex"
+            if main_clean_text is not None
+            else tex_files[0].relative_to(repo_root).as_posix()
+        )
+        if not DEV_ONLY_MARKER_RE.search(frontmatter_text):
+            findings.append(
+                LintFinding(
+                    rule="missing_internal_dev_only_marker",
+                    severity="error",
+                    file=frontmatter_file,
+                    line=1,
+                    message=(
+                        f"Internal paper 'papers/{paper_dir.name}/' must carry an explicit "
+                        "'Dev-Only' or 'internal-only' marker in its visible frontmatter."
+                    ),
+                )
+            )
+        idx_line_list = list(index_lines)
+        if indexed and not any(DEV_ONLY_MARKER_RE.search(ln) for ln in idx_line_list):
+            findings.append(
+                LintFinding(
+                    rule="missing_internal_dev_only_marker",
+                    severity="error",
+                    file="papers/INDEX.md",
+                    line=1,
+                    message=(
+                        f"papers/INDEX.md row for internal 'papers/{paper_dir.name}/' must "
+                        "retain an explicit 'Dev-Only' or 'internal-only' status marking."
+                    ),
+                )
+            )
+
     paper_errors = [f for f in findings if f.severity == "error"]
     summary = PaperLintSummary(
         name=paper_dir.name,
@@ -687,9 +838,14 @@ def verify_papers_lint(
                 )
 
     for paper_dir in target_dirs:
-        indexed = _is_paper_indexed(index_text, paper_dir.name) if index_exists else False
+        index_lines = (
+            _matching_index_lines(index_text, paper_dir.name) if index_exists else []
+        )
         summary, paper_findings, n_files = _lint_single_paper(
-            paper_dir, repo_root, indexed=indexed
+            paper_dir,
+            repo_root,
+            indexed=bool(index_lines),
+            index_lines=index_lines,
         )
         summaries.append(summary)
         all_findings.extend(paper_findings)

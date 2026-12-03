@@ -297,6 +297,170 @@ class TestVerifyPapersLint(unittest.TestCase):
             self.assertIn("tab:does_not_exist", messages)
             self.assertIn("eq:missing", messages)
 
+    def test_catches_duplicate_label_as_error_same_and_cross_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_clean_papers_repo(root)
+            main_tex = root / "papers" / "alpha_paper" / "main.tex"
+            main_tex.write_text(
+                main_tex.read_text(encoding="utf-8").replace(
+                    r"\label{sec:overview}",
+                    r"\label{sec:overview}"
+                    + "\n"
+                    + r"\label{sec:overview}"
+                    + "\n"
+                    + r"\label{sec:results}",
+                ),
+                encoding="utf-8",
+            )
+
+            report = vpl.verify_papers_lint(root)
+            dup_errors = [e for e in report.errors if e.rule == "duplicate_label"]
+            self.assertEqual(len(dup_errors), 2)
+            self.assertFalse(report.ok)
+            self.assertEqual(vpl.main(["--repo-root", str(root)]), 1)
+
+    def test_catches_broken_extended_refs_autoref_cref_and_crefrange(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_clean_papers_repo(root)
+            sec = root / "papers" / "alpha_paper" / "sections" / "01_results.tex"
+            sec.write_text(
+                sec.read_text(encoding="utf-8")
+                + "\n"
+                + r"Valid~\autoref{sec:overview}, \cref{sec:results,tab:scores}, \crefrange{sec:overview}{sec:results}."
+                + "\n"
+                + r"Broken~\autoref{fig:missing}, \cref{sec:results,tab:missing_cref}, \Cref{sec:missing_cap}, \labelcref{eq:missing_lbl}, \crefrange{sec:results}{sec:missing_end}."
+                + "\n",
+                encoding="utf-8",
+            )
+
+            report = vpl.verify_papers_lint(root)
+            ref_errors = [e for e in report.errors if e.rule == "broken_ref"]
+            self.assertEqual(len(ref_errors), 5)
+            messages = " | ".join(e.message for e in ref_errors)
+            for target in (
+                "fig:missing",
+                "tab:missing_cref",
+                "sec:missing_cap",
+                "eq:missing_lbl",
+                "sec:missing_end",
+            ):
+                self.assertIn(target, messages)
+            self.assertNotIn("fig:missing_unrelated", messages)
+            self.assertEqual(vpl.main(["--repo-root", str(root)]), 1)
+
+    def test_catches_external_paper_stealth_leaks_and_allows_benign_ms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_clean_papers_repo(root)
+
+            # Benign timing numbers like 0.744ms must not false-positive on 744M.
+            beta_tex = root / "papers" / "beta_paper" / "main.tex"
+            beta_tex.write_text(
+                beta_tex.read_text(encoding="utf-8").replace(
+                    r"\end{document}",
+                    r"Kernel overhead is $0.744\text{ms}$ on edge inference." + "\n" + r"\end{document}",
+                ),
+                encoding="utf-8",
+            )
+            clean_rep = vpl.verify_papers_lint(root, paper_names=["beta_paper"])
+            self.assertEqual(clean_rep.errors, [])
+
+            # Inject disallowed stealth EG2 / embeddinggemma / gemma4 / 744M / hermes terms.
+            beta_tex.write_text(
+                beta_tex.read_text(encoding="utf-8").replace(
+                    r"\end{document}",
+                    "\n".join(
+                        [
+                            r"We compare against EG2 ($744\,M$ params) using gemma4_vision and Hermes.",
+                            r"% comment leak: google/embeddinggemma-2",
+                            r"\end{document}",
+                        ]
+                    ),
+                ),
+                encoding="utf-8",
+            )
+            (root / "papers" / "beta_paper" / "refs.bib").write_text(
+                "@misc{leak2026,\n  title={google/embeddinggemma-2 Note}\n}\n",
+                encoding="utf-8",
+            )
+
+            leak_rep = vpl.verify_papers_lint(root, paper_names=["beta_paper"])
+            stealth_errors = [
+                e for e in leak_rep.errors if e.rule == "external_paper_stealth_leak"
+            ]
+            self.assertGreaterEqual(len(stealth_errors), 6)
+            joined = " | ".join(e.message for e in stealth_errors)
+            self.assertIn("stealth_eg2", joined)
+            self.assertIn("stealth_744m_backbone", joined)
+            self.assertIn("stealth_gemma4", joined)
+            self.assertIn("stealth_hermes", joined)
+            self.assertIn("stealth_embeddinggemma", joined)
+            self.assertEqual(vpl.main(["--repo-root", str(root)]), 1)
+
+    def test_internal_paper5_exempt_from_stealth_ban_but_requires_dev_only_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _create_clean_papers_repo(root)
+            p5_dir = root / "papers" / "herb_embeddinggemma2_omni"
+            p5_dir.mkdir(parents=True, exist_ok=True)
+            p5_main = p5_dir / "main.tex"
+            p5_main.write_text(
+                "\n".join(
+                    [
+                        r"\begin{document}",
+                        r"\author{Dev-Only Research Draft}",
+                        r"Herb-EmbeddingGemma2 (EG2, 744M) experiments remain Dev-Only.",
+                        r"\end{document}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            index_path = root / "papers" / "INDEX.md"
+            base_index = index_path.read_text(encoding="utf-8")
+            index_path.write_text(
+                base_index
+                + "| 5 | `papers/herb_embeddinggemma2_omni/` | EG2 | Dev-Only |\n",
+                encoding="utf-8",
+            )
+
+            pass_rep = vpl.verify_papers_lint(
+                root, paper_names=["herb_embeddinggemma2_omni"]
+            )
+            self.assertEqual(pass_rep.errors, [], f"Unexpected errors: {pass_rep.errors}")
+
+            # Removing Dev-Only / internal-only from main.tex and INDEX.md must fail.
+            p5_main.write_text(
+                "\n".join(
+                    [
+                        r"\begin{document}",
+                        r"% Dev-Only comment should NOT satisfy visible frontmatter rule",
+                        r"Herb-EmbeddingGemma2 (EG2, 744M) release candidate.",
+                        r"\end{document}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            index_path.write_text(
+                base_index + "| 5 | `papers/herb_embeddinggemma2_omni/` | EG2 | Live |\n",
+                encoding="utf-8",
+            )
+            fail_rep = vpl.verify_papers_lint(
+                root, paper_names=["herb_embeddinggemma2_omni"]
+            )
+            marker_errors = [
+                e
+                for e in fail_rep.errors
+                if e.rule == "missing_internal_dev_only_marker"
+            ]
+            self.assertEqual(len(marker_errors), 2)
+            files = {e.file for e in marker_errors}
+            self.assertIn("papers/herb_embeddinggemma2_omni/main.tex", files)
+            self.assertIn("papers/INDEX.md", files)
+
     def test_catches_unindexed_paper_in_papers_index_and_boundary_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
