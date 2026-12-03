@@ -341,16 +341,14 @@ impl Eg2VisionAttention {
             .k_proj
             .forward(hidden_states)?
             .reshape((b, p, self.num_kv_heads, self.head_dim))?;
-        let v = self
+        let v_raw = self
             .v_proj
             .forward(hidden_states)?
             .reshape((b, p, self.num_kv_heads, self.head_dim))?;
 
         let q = self.qk_norm.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
         let k = self.qk_norm.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
-        let v = rms_norm_unscaled(&v, self.rms_norm_eps)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        let v_normed = rms_norm_unscaled(&v_raw, self.rms_norm_eps)?;
 
         let qx = rotary_emb::rope(&q.narrow(3, 0, spatial_dim)?.contiguous()?, cos_x, sin_x)?;
         let qy = rotary_emb::rope(&q.narrow(3, spatial_dim, spatial_dim)?.contiguous()?, cos_y, sin_y)?;
@@ -360,6 +358,23 @@ impl Eg2VisionAttention {
         let ky = rotary_emb::rope(&k.narrow(3, spatial_dim, spatial_dim)?.contiguous()?, cos_y, sin_y)?;
         let k = Tensor::cat(&[&kx, &ky], 3)?.contiguous()?;
 
+        #[cfg(feature = "flash-attn")]
+        if pad_mask.is_none()
+            && hidden_states.device().is_cuda()
+            && self.num_heads == self.num_kv_heads
+            && ((self.head_dim == 64 && hidden_states.dtype() == DType::BF16)
+                || (self.head_dim == 128 && matches!(hidden_states.dtype(), DType::BF16 | DType::F16)))
+        {
+            let q_fa = q.transpose(1, 2)?.contiguous()?;
+            let k_fa = k.transpose(1, 2)?.contiguous()?;
+            let v_fa = v_normed.contiguous()?;
+            // Gemma4VisionAttention explicitly uses scaling=1.0 (not 1/sqrt(head_dim)).
+            let out_fa = candle_flash_attn::flash_attn(&q_fa, &k_fa, &v_fa, 1.0_f32, false)?
+                .reshape((b, p, self.num_heads * self.head_dim))?;
+            return Ok(self.o_proj.forward(&out_fa)?);
+        }
+
+        let v = v_normed.transpose(1, 2)?.contiguous()?;
         let attn = tiled_sdpa_bidirectional(
             &q,
             &k,
@@ -1153,6 +1168,128 @@ mod tests {
         assert!(pred.left >= 0.0 && pred.right <= 1.0 && pred.top >= 0.0 && pred.bottom <= 1.0);
         assert!(pred.left <= pred.right && pred.top <= pred.bottom);
         assert_eq!(pred.mask_prob.dims2()?, (hp, wp));
+        Ok(())
+    }
+
+    #[test]
+    fn eg2_vision_attention_bf16_flash_attn_matches_dense_sdpa_scale1() -> Result<()> {
+        let dev = Device::cuda_if_available(0).unwrap_or(Device::Cpu);
+        let cfg = Eg2VisionConfig {
+            hidden_size: 768,
+            intermediate_size: 1536,
+            num_hidden_layers: 1,
+            num_attention_heads: 12,
+            num_key_value_heads: 12,
+            head_dim: 64,
+            pooling_kernel_size: 3,
+            default_output_length: 280,
+            patch_size: 16,
+            position_embedding_size: 1024,
+            rms_norm_eps: 1e-6,
+            standardize: false,
+            rope_parameters: None,
+        };
+        let h = cfg.hidden_size;
+        let hd = cfg.head_dim;
+        let det = |shape: Vec<usize>, seed: f32| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|i| (((i as f32 + 1.0) * 0.037 + seed).sin()) * 0.05)
+                .collect();
+            Ok(Tensor::from_vec(v, shape, &dev)?.to_dtype(DType::BF16)?)
+        };
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            tensors.insert(format!("{proj}.linear.weight"), det(vec![h, h], 1.1)?);
+        }
+        tensors.insert("q_norm.weight".into(), Tensor::ones(hd, DType::BF16, &dev)?);
+        tensors.insert("k_norm.weight".into(), Tensor::ones(hd, DType::BF16, &dev)?);
+
+        let vb = VarBuilder::from_tensors(tensors, DType::BF16, &dev);
+        let attn = Eg2VisionAttention::load(&cfg, 0, vb)?;
+
+        let p = 144usize;
+        let coords_row: Vec<(i64, i64)> = (0..p).map(|idx| ((idx % 12) as i64, (idx / 12) as i64)).collect();
+        let coords = vec![coords_row];
+        let (cos_x, sin_x, cos_y, sin_y) = build_axial_2d_rope(&coords, hd, 100.0, DType::BF16, &dev)?;
+        let x = det(vec![1, p, h], 3.7)?;
+
+        // Calls flash_attn(..., 1.0, false) on CUDA+flash-attn builds; tiled_sdpa_bidirectional otherwise.
+        let out_fast = attn.forward(&x, &cos_x, &sin_x, &cos_y, &sin_y, None)?;
+        assert_eq!(out_fast.dtype(), DType::BF16);
+        assert_eq!(out_fast.dims3()?, (1, p, h));
+
+        // Explicit F32 dense SDPA reference at scaling=1.0 (catching any accidental 1/sqrt(64) mismatch).
+        let spatial_dim = hd / 2;
+        let q = attn.qk_norm.q_norm.forward(&attn.q_proj.forward(&x)?.reshape((1, p, 12, hd))?)?.transpose(1, 2)?.contiguous()?;
+        let k = attn.qk_norm.k_norm.forward(&attn.k_proj.forward(&x)?.reshape((1, p, 12, hd))?)?.transpose(1, 2)?.contiguous()?;
+        let v = rms_norm_unscaled(&attn.v_proj.forward(&x)?.reshape((1, p, 12, hd))?, cfg.rms_norm_eps)?.transpose(1, 2)?.contiguous()?;
+        let q = Tensor::cat(
+            &[
+                &rotary_emb::rope(&q.narrow(3, 0, spatial_dim)?.contiguous()?, &cos_x, &sin_x)?,
+                &rotary_emb::rope(&q.narrow(3, spatial_dim, spatial_dim)?.contiguous()?, &cos_y, &sin_y)?,
+            ],
+            3,
+        )?
+        .to_dtype(DType::F32)?;
+        let k = Tensor::cat(
+            &[
+                &rotary_emb::rope(&k.narrow(3, 0, spatial_dim)?.contiguous()?, &cos_x, &sin_x)?,
+                &rotary_emb::rope(&k.narrow(3, spatial_dim, spatial_dim)?.contiguous()?, &cos_y, &sin_y)?,
+            ],
+            3,
+        )?
+        .to_dtype(DType::F32)?;
+        let v32 = v.to_dtype(DType::F32)?;
+        let attn_ref = crate::model::nn_ops::sdpa_dense(&q, &k, &v32, None, 1.0)?
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((1, p, h))?
+            .to_dtype(DType::BF16)?;
+        let out_ref = attn.o_proj.forward(&attn_ref)?;
+
+        let fast_f32 = out_fast.to_dtype(DType::F32)?;
+        let ref_f32 = out_ref.to_dtype(DType::F32)?;
+        let fast_max = fast_f32.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(fast_max > 1e-3, "expected non-zero Eg2VisionAttention output, got {fast_max}");
+
+        let fast_flat = fast_f32.flatten_all()?;
+        let ref_flat = ref_f32.flatten_all()?;
+        let cos_sim = (&fast_flat * &ref_flat)?.sum_all()?.to_scalar::<f32>()?
+            / (fast_flat.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt()
+                * ref_flat.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt());
+        assert!(cos_sim > 0.9999, "FA2 vs dense SDPA (scale=1.0) cos_sim={cos_sim}");
+
+        let max_diff = (&fast_f32 - &ref_f32)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            max_diff < 2e-3,
+            "Eg2VisionAttention FA2 vs dense SDPA (scale=1.0) max_diff={max_diff}"
+        );
+
+        // Guard against accidental default 1/sqrt(64) scaling instead of EG2 scaling=1.0.
+        let wrong_scale_attn = crate::model::nn_ops::sdpa_dense(
+            &q,
+            &k,
+            &v32,
+            None,
+            1.0 / (hd as f64).sqrt(),
+        )?
+        .transpose(1, 2)?
+        .contiguous()?
+        .reshape((1, p, h))?
+        .to_dtype(DType::BF16)?;
+        let wrong_scale_out = attn.o_proj.forward(&wrong_scale_attn)?.to_dtype(DType::F32)?;
+        let wrong_diff = (&fast_f32 - &wrong_scale_out)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            wrong_diff > max_diff * 5.0,
+            "scaling=1.0 should diverge from 1/sqrt(64): wrong_diff={wrong_diff}, max_diff={max_diff}"
+        );
         Ok(())
     }
 }
