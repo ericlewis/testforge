@@ -50,7 +50,9 @@ def apply_spark_triton_guard() -> bool:
     """
     machine = platform.machine().lower()
     if machine in ("aarch64", "arm64") and os.environ.get("HERB_ALLOW_SPARK_TRITON") != "1":
+        os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
         os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
+        os.environ.setdefault("TORCH_COMPILE_DISABLE", "1")
         os.environ.setdefault("HERB_COMPILE", "0")
         os.environ.setdefault("TRITON_CACHE_DIR", f"/tmp/triton_cache_{os.getuid()}")
         return True

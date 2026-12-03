@@ -113,12 +113,14 @@ def load_live_prod_baselines(eval_root: Path) -> dict[str, Any]:
     h380_inv_p = eval_root / "eval_invariance_gate_v1" / "summary.json"
     h380_lat_p = eval_root / "diagnostic2_live_l4_herb380m_20261202.json"
     rbox_200_p = eval_root / "box_adaptive_51c1318_qa_cert_20261202.json"
+    cert_v2_prod_p = eval_root / "cert_suite_v2" / "cert_v2_prod_baseline_herb_omni_v3.json"
 
     omni = json.loads(omni_p.read_text(encoding="utf-8")) if omni_p.is_file() else {}
     w35 = json.loads(w35_p.read_text(encoding="utf-8")) if w35_p.is_file() else {}
     h380_inv = json.loads(h380_inv_p.read_text(encoding="utf-8")) if h380_inv_p.is_file() else {}
     h380_lat = json.loads(h380_lat_p.read_text(encoding="utf-8")) if h380_lat_p.is_file() else {}
     rbox = json.loads(rbox_200_p.read_text(encoding="utf-8")) if rbox_200_p.is_file() else {}
+    cert_v2_prod = json.loads(cert_v2_prod_p.read_text(encoding="utf-8")) if cert_v2_prod_p.is_file() else None
 
     wf_md = (eval_root / "workflow_replay_v1" / "herb380m_v3_o1.md")
     return {
@@ -129,6 +131,32 @@ def load_live_prod_baselines(eval_root: Path) -> dict[str, Any]:
             "sealed_box_150_l4": omni.get("sealed_box_150_l4"),
             "real_box_60_l4": omni.get("real_box_60_l4"),
         },
+        "herb_omni_v3_cert_suite_v2": (
+            {
+                "source": str(cert_v2_prod_p),
+                "real_box_cert_v2_raw": cert_v2_prod["real_box_cert_v2"]["raw_metrics"],
+                "real_box_cert_v2_auroc": cert_v2_prod["real_box_cert_v2"]["auroc"],
+                "real_box_cert_v2_fp_050": {
+                    "k": cert_v2_prod["real_box_cert_v2"]["absent_fp_050_k"],
+                    "n": cert_v2_prod["real_box_cert_v2"]["absent_fp_050_n"],
+                    "cp95_upper": cert_v2_prod["real_box_cert_v2"]["absent_fp_050_cp95_upper"],
+                },
+                "real_box_cert_v2_dev_0fp_transfer": cert_v2_prod["real_box_cert_v2"]["disjoint_dev_transfer"]["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"],
+                "multi_image_box_cert_v2_raw": cert_v2_prod["multi_image_box_cert_v2"]["raw_metrics"],
+                "combined_box_fp_050": cert_v2_prod["combined_box_cert_v2"],
+                "realworld_multimodal_v2": {
+                    "n": cert_v2_prod["realworld_multimodal_v2"]["n"],
+                    "real_acc": cert_v2_prod["realworld_multimodal_v2"]["real_acc"],
+                    "real_acc_ci95": cert_v2_prod["realworld_multimodal_v2"]["real_acc_ci95"],
+                    "blank_acc": cert_v2_prod["realworld_multimodal_v2"]["blank_acc"],
+                    "lift_pp": cert_v2_prod["realworld_multimodal_v2"]["real_minus_blank_lift_pp"],
+                    "flip_rate": cert_v2_prod["realworld_multimodal_v2"]["flip_rate"],
+                    "by_benchmark": cert_v2_prod["realworld_multimodal_v2"]["by_benchmark"],
+                },
+            }
+            if cert_v2_prod
+            else {"status": "pending"}
+        ),
         "herb_omni_v3_vision_w35": {
             "source": str(w35_p),
             "after_realworld_demo_11": w35.get("after"),
@@ -309,10 +337,74 @@ def materialize_and_audit_cert_v2_panels(
         if (col_s_id == 0 and col_d_id == 0 and col_s_scene == 0 and col_d_scene == 0)
         else "COLLISION_DETECTED"
     )
+
+    # Audit harvested real panels when present under cert_dir
+    rb_dir = cert_dir / "real_box_cert_v2"
+    rb_man = rb_dir / "manifest_cert_v2.jsonl"
+    rb_rec_p = rb_dir / "eval_firewall_receipt.json"
+    pending_harvest: list[str] = []
+    if rb_man.is_file() and rb_rec_p.is_file():
+        rb_rec = json.loads(rb_rec_p.read_text(encoding="utf-8"))
+        rb_rows = [json.loads(ln) for ln in rb_man.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        rb_ids = {str(r["case_id"]) for r in rb_rows}
+        rb_shas = {str(r.get("scene_raw_sha256") or "") for r in rb_rows if r.get("scene_raw_sha256")}
+        rb_col_sealed = len(rb_shas & sealed_scene_hashes) + len(rb_ids & sealed_ids)
+        rb_col_proc = len(rb_shas & cert_scene_hashes) + len(rb_ids & cert_ids)
+        rb_col_dev = len(rb_shas & dev_scene_hashes) + len(rb_ids & dev_ids)
+        rb_ok = (
+            rb_rec.get("verdict") == "GO"
+            and rb_col_sealed == 0
+            and rb_col_proc == 0
+            and rb_col_dev == 0
+            and int(rb_rec.get("n_present", 0)) >= 120
+            and int(rb_rec.get("n_absent", 0)) >= 120
+        )
+        rb_block: dict[str, Any] = {
+            "status": "READY_VERIFIED_ZERO_OVERLAP" if rb_ok else "NEEDS_REVIEW",
+            "manifest_path": str(rb_man),
+            "manifest_sha256": rb_rec.get("manifest_sha256") or _sha256_file(rb_man),
+            "total_cases": rb_rec.get("total_cases"),
+            "n_present": rb_rec.get("n_present"),
+            "n_absent_unique_scenes": rb_rec.get("n_absent"),
+            "unique_coco_scene_ids": rb_rec.get("unique_coco_scene_ids"),
+            "source_split_counts": rb_rec.get("source_split_counts"),
+            "collisions_vs_sealed150_dev_proc": rb_col_sealed + rb_col_proc + rb_col_dev,
+            "collisions_vs_rbg_train_descs_and_sealed_images": rb_rec.get("collisions_vs_rbg_train_descs_and_sealed_images", 0),
+        }
+    else:
+        rb_ok = False
+        rb_block = {"status": "PENDING_HARVEST"}
+        pending_harvest.append("real_box_cert_v2 (>=120+120 deduplicated non-train COCO/RefCOCO+ scenes)")
+
+    rw_dir = cert_dir / "realworld_multimodal_v2"
+    rw_man = rw_dir / "manifest.jsonl"
+    rw_rec_p = rw_dir / "eval_firewall_receipt.json"
+    if rw_man.is_file() and rw_rec_p.is_file():
+        rw_rec = json.loads(rw_rec_p.read_text(encoding="utf-8"))
+        rw_rows = [json.loads(ln) for ln in rw_man.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        rw_shas = {str(r.get("image_raw_sha256") or "") for r in rw_rows if r.get("image_raw_sha256")}
+        rw_col_box = len(rw_shas & sealed_scene_hashes) + len(rw_shas & cert_scene_hashes)
+        rw_ok = rw_rec.get("verdict") == "GO" and rw_col_box == 0 and int(rw_rec.get("total_items", 0)) >= 120
+        rw_block: dict[str, Any] = {
+            "status": "READY_VERIFIED_ZERO_OVERLAP" if rw_ok else "NEEDS_REVIEW",
+            "manifest_path": str(rw_man),
+            "manifest_sha256": rw_rec.get("manifest_sha256") or _sha256_file(rw_man),
+            "total_items": rw_rec.get("total_items"),
+            "unique_image_raw_sha256": rw_rec.get("unique_image_raw_sha256"),
+            "source_counts": rw_rec.get("source_counts"),
+            "collisions_vs_ood_gate_and_firewall": rw_rec.get("collisions_vs_ood_gate_and_firewall", 0),
+            "collisions_vs_box_panels": rw_col_box,
+        }
+    else:
+        rw_ok = False
+        rw_block = {"status": "PENDING_HARVEST"}
+        pending_harvest.append("realworld_multimodal_v2 (>=120 fresh real-world scenes for <=+-9pp 95% CI width)")
+
+    full_go = (box_status == "READY_UNIQUE_SCENES_ZERO_SCENE_OVERLAP") and rb_ok and rw_ok
     receipt = {
         "schema_version": "cert_suite_v2_manifest_receipt_v1",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "receipt_status": "PARTIAL_RECEIPTS_READY",
+        "receipt_status": "FULL_GO_ZERO_OVERLAP" if full_go else "PARTIAL_RECEIPTS_READY",
         "multi_image_box_cert_v2": {
             "status": box_status,
             "manifest_path": str(box_manifest),
@@ -330,6 +422,8 @@ def materialize_and_audit_cert_v2_panels(
             "collisions_vs_dev_cal_v2_exemplar_sha256": col_d_ex,
             "exemplar_overlap_note": "Exemplar query sprites are drawn from a finite 7-shape x 8-fg x 7-acc x 3-size procedural icon vocabulary; all 400 target scenes are unique with 0 scene-image collisions.",
         },
+        "real_box_cert_v2": rb_block,
+        "realworld_multimodal_v2": rw_block,
         "needle_32k_cert_v2_manifest": {
             "status": "READY_VERIFIED_ZERO_OVERLAP",
             "manifest_path": str(needle_path),
@@ -340,10 +434,7 @@ def materialize_and_audit_cert_v2_panels(
             "disjoint_seed": needle_seed,
         },
         "existing_sealed_components": existing_digests,
-        "pending_source_harvest": [
-            "real_box_cert_v2 (120+120 deduplicated non-train COCO/RefCOCO+ scenes + overlap audit vs real_box_grounding_v1 train.jsonl)",
-            "realworld_multimodal_v2 (>=120 fresh real-world scenes for <=+-9pp 95% CI width)",
-        ],
+        "pending_source_harvest": pending_harvest,
     }
     (cert_dir / "cert_v2_manifest_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
@@ -355,6 +446,7 @@ def build_stage2_d_spec(
     eval_root: Path,
     diag_dir: Path,
     phase1_root: Path,
+    her20_stepb_path: Path | None = None,
 ) -> dict[str, Any]:
     """Assemble complete Stage 2.0d Certification Suite v2 & Stage 2.1 RFC artifact."""
     firewall = collect_firewall_status(data_root, eval_root)
@@ -364,6 +456,17 @@ def build_stage2_d_spec(
     c_path = diag_dir / "stage2_c_results.json"
     ab_res = json.loads(ab_path.read_text(encoding="utf-8")) if ab_path.is_file() else None
     c_res = json.loads(c_path.read_text(encoding="utf-8")) if c_path.is_file() else None
+    stepb_candidates = (
+        [her20_stepb_path]
+        if her20_stepb_path is not None
+        else [
+            diag_dir / "her20_step_b" / "step_b_results.json",
+            diag_dir / "step_b_results.json",
+            eval_root.parent / "research" / "invariance_brier_v1" / "her20_step_b" / "step_b_results.json",
+        ]
+    )
+    stepb_p = next((p for p in stepb_candidates if p is not None and p.is_file()), None)
+    stepb_res = json.loads(stepb_p.read_text(encoding="utf-8")) if stepb_p is not None else None
     cert_receipt_p = eval_root / "cert_suite_v2" / "cert_v2_manifest_receipt.json"
     cert_receipt = json.loads(cert_receipt_p.read_text(encoding="utf-8")) if cert_receipt_p.is_file() else None
 
@@ -381,10 +484,10 @@ def build_stage2_d_spec(
 
     neg_cp_bounds = {
         "n30_k0_phase1_sealed150": clopper_pearson_one_sided_upper(0, 30, 0.05),
-        "n120_k0_real_box_subpanel": clopper_pearson_one_sided_upper(0, 120, 0.05),
         "n200_k0_proc_box_subpanel": clopper_pearson_one_sided_upper(0, 200, 0.05),
-        "n320_k0_combined_cert_v2": clopper_pearson_one_sided_upper(0, 320, 0.05),
-        "n320_k1_combined_cert_v2": clopper_pearson_one_sided_upper(1, 320, 0.05),
+        "n320_k0_real_box_subpanel": clopper_pearson_one_sided_upper(0, 320, 0.05),
+        "n520_k0_combined_cert_v2": clopper_pearson_one_sided_upper(0, 520, 0.05),
+        "n520_k1_combined_cert_v2": clopper_pearson_one_sided_upper(1, 520, 0.05),
         "n473_k1_min_for_1pct": clopper_pearson_one_sided_upper(1, 473, 0.05),
     }
 
@@ -411,6 +514,18 @@ def build_stage2_d_spec(
             else {"status": "pending"}
         ),
         "stage2_c_arm2e_digest": _best_2c_readout(c_res),
+        "her20_step_b_digest": (
+            {
+                "source": str(stepb_p),
+                "verdict": stepb_res.get("verdict"),
+                "disjoint_eval_sha256": stepb_res.get("protocol", {}).get("disjoint_eval_sha256"),
+                "token_parity": stepb_res.get("token_parity"),
+                "hf_export_check": stepb_res.get("gate_evaluation", {}).get("hf_export_check"),
+                "wise_a70_check": stepb_res.get("gate_evaluation", {}).get("wise_a70_check"),
+            }
+            if stepb_res is not None
+            else {"status": "pending"}
+        ),
         "certification_suite_v2_spec": {
             "issue": "HER-26",
             "receipt_status": (
@@ -437,17 +552,16 @@ def build_stage2_d_spec(
             "clopper_pearson_95_upper_bounds": neg_cp_bounds,
             "suites": {
                 "1_spatial_box_and_abstention": {
-                    "n_present": 320,
-                    "n_absent_independent_scene_families": 320,
+                    "n_present": 360,
+                    "n_absent_independent_scene_families": 520,
                     "one_absent_prompt_per_unique_scene": True,
                     "composition": {
                         "multi_image_box_cert_v2": {"present": 200, "absent": 200, "disjoint_seed": 20261215},
-                        "real_box_cert_v2": {"present": 120, "absent": 120, "dedup_key": "source_image_id", "source": "heldout non-train coco/refcoco+"},
+                        "real_box_cert_v2": {"present": 160, "absent": 320, "dedup_key": "coco_image_id", "source": "lmms-lab/RefCOCOplus val/testA/testB (0 overlap vs train)"},
                     },
                     "reporting_contract": [
                         "Report geometry-only raw_acc50 / point_acc / miou separately from frozen-dev-thresholded gated_acc50 and absent_fp k/N.",
-                        "Sub-panels (n=200 proc, n=120 real) reported strictly as fixed-panel counts with exact 95% Clopper-Pearson upper bounds.",
-                        "Combined 0/320 yields exact one-sided 95% upper bound = 0.93% (<=1.0% population claim supported).",
+                        "Real sub-panel alone has 320 independent negatives (0/320 -> 0.93% 95% UB); combined 520 negatives yields 0/520 -> 0.57% UB (1/520 -> 0.91% UB).",
                         "Matched evaluation against live herb-omni-v3 on identical Cert v2 cases.",
                     ],
                 },
@@ -463,7 +577,7 @@ def build_stage2_d_spec(
                     "chartqa_hard": {"n": 400, "pairs": ["real", "blank", "swap"]},
                     "gqa_verify": {"n": 500, "pairs": ["real", "blank", "swap"]},
                     "mmstar": {"n": 500, "pairs": ["real", "blank", "swap"]},
-                    "realworld_multimodal_v2": {"n_min": 120, "ci95_halfwidth_target_pp": "<=9.0pp", "note": "Replaces noisy n=11 demo"},
+                    "realworld_multimodal_v2": {"n": 160, "sources": ["chartqa_val (40)", "textvqa_val (40)", "mme_tail (40)", "mmstar_tail (40)"], "ci95_halfwidth_target_pp": "<=8.0pp"},
                 },
                 "4_typed_decisions_invariance_and_calibration": {
                     "sealed_gate": {
@@ -518,7 +632,15 @@ def build_stage2_d_spec(
         },
         "stage2_1_vast_budget_rfc": {
             "issue": "HER-27",
-            "status": "PROPOSED — Awaiting Founder Budget Sign-off + Stage 2.0c Completion",
+            "status": (
+                "PROPOSED — Stage 2.0c COMPLETE; HER-20 Step B STOP_NO_GO (Arm 2B HELD; recommend 3-arm lean [2A, 2C, 2D] or using 4th slot for 2C_contrastive_only)"
+                if (stepb_res and stepb_res.get("verdict") == "STOP_NO_GO" and c_res and "arms" in c_res)
+                else (
+                    "PROPOSED — Stage 2.0c COMPLETE & HER-20 Step B PASS (All 4 arms [2A-2D] ready for Founder sign-off)"
+                    if (stepb_res and stepb_res.get("verdict") != "STOP_NO_GO" and c_res and "arms" in c_res)
+                    else "PROPOSED — Awaiting Founder Budget Sign-off + Stage 2.0c / HER-20 Step B Completion"
+                )
+            ),
             "container_and_cache": {
                 "docker_image": "ghcr.io/ericlewis/herb-train:latest",
                 "fast_cache_dir": "~/bucket/fast_cache/*.tar.zst (4.6 GB -> ~9.75s hydrate)",
@@ -527,6 +649,7 @@ def build_stage2_d_spec(
             "controlled_arms_2a_to_2d": [
                 {
                     "arm": "2A_matched_control",
+                    "gate_status": "READY",
                     "prerequisites": ["None (independent baseline control)"],
                     "factor_attribution": "single_control",
                     "init": "Arm 2 (full_unified) or fresh matched EG2 baseline",
@@ -535,22 +658,36 @@ def build_stage2_d_spec(
                 },
                 {
                     "arm": "2B_balanced_failure_supervision",
-                    "prerequisites": ["HER-20 wire-trace & matched data-replacement check PASS (hard gate on 2B only; does not block 2A/2C/2D)"],
+                    "gate_status": (
+                        "HELD_STOP_NO_GO — Triggered by HER-20 Step B"
+                        if (stepb_res and stepb_res.get("verdict") == "STOP_NO_GO")
+                        else ("READY_VERIFIED" if stepb_res else "GATED_ON_HER20_STEP_B")
+                    ),
+                    "prerequisites": [
+                        (
+                            "FAILED pre-registered HER-20 Step B matched $0 Spark control (STOP_NO_GO): "
+                            "replacement regressed disjoint evidence_grounding & sealed ordinal_scoring — HELD pending representation/objective isolation"
+                            if (stepb_res and stepb_res.get("verdict") == "STOP_NO_GO")
+                            else "HER-20 wire-trace & matched data-replacement check PASS (hard gate on 2B only; does not block 2A/2C/2D)"
+                        )
+                    ],
                     "factor_attribution": "isolated_data_mix_delta (identical objective/weights/steps to 2A)",
                     "init": "Matched to 2A",
                     "hypothesis": "Replacing missing/sparse evidence_grounding & score rows (HER-20) recovers sealed_gate score & evidence_grounding slices without box/vision regression.",
-                    "matched_controls": "Same step/token budget & weights as 2A; swap failure_family mix only after HER-20 pipeline trace confirms no label/render bug.",
+                    "matched_controls": "Same step/token budget & weights as 2A; held on Vast until $0 Spark HER-20 Step B passes.",
                 },
                 {
                     "arm": "2C_task_conditioned_contrastive_plus_pcgrad_bundled",
+                    "gate_status": "READY",
                     "prerequisites": ["Stage 2.0b conflict receipt (satisfied: -0.1728 vis_qa vs global_infonce, -0.0534 box vs global_infonce)"],
-                    "factor_attribution": "bundled_treatment (task-conditioned contrastive + PCGrad combined vs 2A; cannot attribute contrastive vs PCGrad separately without an optional 2C_no_pcgrad ablation)",
+                    "factor_attribution": "bundled_treatment (task-conditioned contrastive + PCGrad combined vs 2A; optionally run 2C_contrastive_only in freed 4th slot while 2B is held)",
                     "init": "Matched to 2A",
                     "hypothesis": "Triggered by Stage 2.0b: bundling task-conditioned contrastive isolation + vision/trunk PCGrad preserves Box AUROC (>=0.926) & MME (>=74%) while gaining blank/swap invariance.",
                     "matched_controls": "Same 600 steps & seed as 2A; restores Arm 2 box share + PCGrad on shared trunk/vision params (explicitly marked bundled vs 2A).",
                 },
                 {
                     "arm": "2D_grounding_distill_after_2a_cal_negative_result",
+                    "gate_status": "READY",
                     "prerequisites": ["Stage 2.0a disjoint-dev negative result (already observed: frozen Platt/tau alone collapses Arm 3 SEALED150 gated_acc50 to 0.1917 at 1/30 FP due to 0.80278 AUROC drift)"],
                     "factor_attribution": "isolated_distillation_plus_margin_treatment (post-hoc calibration alone already tested and falsified at $0 in Stage 2.0a)",
                     "init": "Arm 3 (full_unified_contrastive) + Arm 2 spatial teacher",
@@ -594,21 +731,45 @@ def format_stage2_d_markdown(doc: Mapping[str, Any]) -> str:
         "# Stage 2.0d Report: Certification Suite v2 (`HER-26`) & Stage 2.1 Vast Budget RFC (`HER-27`)\n",
         f"- **Generated:** `{doc['timestamp_utc']}` | **Phase 1 Train Packs GO (`0` viols):** `{fw['all_train_packs_go']}` | **Cert v2 Overlap Receipt:** `{cert['receipt_status']}` | **Stage 2.0 Vast Spend:** `$0.00/hr`",
         "\n## 1. Certification Suite v2 (`HER-26`) Firewall & Denominator Spec\n",
-        f"- **Pinned Box Denominator:** `N_pos = 320`, `N_neg = 320` independent scene families (`200` procedural `multi_image_box_cert_v2` + `120` deduplicated `real_box_cert_v2`, `1` prompt per unique `scene_id`).",
-        f"- **Exact 95% One-Sided Clopper-Pearson Upper Bounds:** Phase 1 `0/30`=`{cp['n30_k0_phase1_sealed150']*100:.2f}%`, `real` `0/120`=`{cp['n120_k0_real_box_subpanel']*100:.2f}%`, `proc` `0/200`=`{cp['n200_k0_proc_box_subpanel']*100:.2f}%`, **Combined `0/320`=`{cp['n320_k0_combined_cert_v2']*100:.2f}%` (`<=1.0%` population claim supported)** vs `1/320`=`{cp['n320_k1_combined_cert_v2']*100:.2f}%`.",
+        f"- **Pinned Box Denominator:** `N_pos = 360`, `N_neg = 520` independent scene families (`200+200` procedural `multi_image_box_cert_v2` + `160+320` deduplicated `real_box_cert_v2`, `1` prompt per unique `coco_image_id`).",
+        f"- **Exact 95% One-Sided Clopper-Pearson Upper Bounds:** Phase 1 `0/30`=`{cp['n30_k0_phase1_sealed150']*100:.2f}%`, `proc` `0/200`=`{cp['n200_k0_proc_box_subpanel']*100:.2f}%`, **`real` `0/320`=`{cp['n320_k0_real_box_subpanel']*100:.2f}%` (`<=1.0%`)**, **Combined `0/520`=`{cp['n520_k0_combined_cert_v2']*100:.2f}%`** (`1/520`=`{cp['n520_k1_combined_cert_v2']*100:.2f}%` `<=1.0%`).",
         "- **Evaluated at Frozen Disjoint-Dev Threshold & Paired Audit Contract:** Platt `(a, b)` & `tau` fit ONLY on `dev_cal_v2`; Cert v2 reports geometry-only `raw_acc50`, threshold-gated present recall (`IoU>=0.5`), and absent FP (`k/N` + exact 95% CI) together, alongside matched `herb-omni-v3` L4 prod. Every Cert v2 evaluation preserves per-item `family_id`, exact post-processor `input_ids.shape[1]`, and paired candidate-vs-control outcomes so uncertainty is reported by independent family.\n",
         "### Suite Composition (`0` Overlap Verified)",
         "| Component | N / Rows | Non-Regression Prod Floor | Provisional Cert v2 Promotion Target |",
         "| :--- | :---: | :--- | :--- |",
-        "| Spatial Box + Abstention | `320+320` unique scenes | `>=70.0%` (`SEALED150`), `>=64.44%` (`real60` @ `13.3%` FP) | Box `>=85%`, Absent FP `<=1%` (`0/320` -> `<=0.93%` UB), Hard dist `>=85%` |",
+        "| Spatial Box + Abstention | `360+520` unique scenes | `>=70.0%` (`SEALED150`), `>=64.44%` (`real60` @ `13.3%` FP) | Box `>=85%`, Absent FP `<=1%` (`0/520` -> `<=0.57%` UB, `real` `0/320` -> `<=0.93%`), Hard dist `>=85%` |",
         "| Audio Decision Sealed | `240` (`eval_firewall` GO `0` viols) | Non-regressing real-silence delta vs `herb-omni-v3` (`+33.33pp`) | Audio sealed `>=85%` |",
-        "| Vision OOD + RealWorld v2 | `2000` (`600/400/500/500`) + `>=120` RW | ChartQA `>=54%`, GQA `>=54.2%`, MME `>=53.5%`, MMStar `>=32.2%` | MME `>=75%`, ChartQA `>=70%`, Vision OOD `>=7/8` |",
+        "| Vision OOD + RealWorld v2 | `2000` (`600/400/500/500`) + `160` RW | ChartQA `>=54%`, GQA `>=54.2%`, MME `>=53.5%`, MMStar `>=32.2%` | MME `>=75%`, ChartQA `>=70%`, Vision OOD `>=7/8` |",
         "| Decisions, Invariance & WF | `250 fams (2250)` + `128 WF (384)` | Non-regressing vs `herb-380m` (`84.13%`, `ECE<=0.0816`, `order<=2.4%`) | Sealed decision `>=65%` (match/beat `380m`), Decision gates `>=8/10` |",
         "| Dense Needle Grid (`Cert v2`) | `20` pos × `3` ex × `4` len (`240`) | Zero truncation drift | `32K` (`>=20` pos, 95% CI) `>=95%` |",
         "| Serving Latency SLA | L4 `256/2K/8K` + modal | Within `herb-380m` / `omni-v3` SLA | Text `2K` `<= 40.0 ms` |\n",
-        "## 2. Stage 2.1 (`HER-27` Arms `2A–2D`) Diagnostics Gate & Vast Budget RFC\n",
-        f"- **Stage 2.0b PCGrad Verdict:** `pcgrad_gate_activated = {doc['stage2_ab_digest'].get('pcgrad_gate_activated')}`",
     ]
+    prod_c2 = doc["live_prod_non_regression_baselines"].get("herb_omni_v3_cert_suite_v2") or {}
+    if "real_box_cert_v2_raw" in prod_c2:
+        rbc = prod_c2["real_box_cert_v2_raw"]
+        fp05 = prod_c2["real_box_cert_v2_fp_050"]
+        devx = prod_c2["real_box_cert_v2_dev_0fp_transfer"]
+        rw2 = prod_c2["realworld_multimodal_v2"]
+        lines.extend([
+            "### Live Prod `herb-omni-v3` Baseline on Harvested Cert Suite v2 Real Panels",
+            f"- **`real_box_cert_v2` (`{rbc['n_present']}+{rbc['n_absent']}`):** Raw Acc@50 `{rbc['acc50']*100:.2f}%`, PointAcc `{rbc['point_acc']*100:.2f}%`, AUROC `{prod_c2['real_box_cert_v2_auroc']:.4f}`, Absent FP@0.50 `{fp05['k']}/{fp05['n']}` (`CP95 UB={fp05['cp95_upper']*100:.2f}%`); frozen `dev_cal_v2` 0-FP threshold transfer -> `gated_acc50={devx['gated_acc50']*100:.2f}%`, `absent_fp={devx['absent_fp_rate']*100:.2f}%`.",
+            f"- **`realworld_multimodal_v2` (`{rw2['n']}` paired):** Real `{rw2['real_acc']*100:.2f}%` (`95% CI [{rw2['real_acc_ci95'][0]*100:.1f}%, {rw2['real_acc_ci95'][1]*100:.1f}%]`) vs Blank `{rw2['blank_acc']*100:.2f}%` (`lift={rw2['lift_pp']:+.2f}pp`, `flip={rw2['flip_rate']*100:.1f}%`).\n",
+        ])
+    lines.extend([
+        "## 2. Stage 2.1 (`HER-27` Arms `2A–2D`) Diagnostics Gate & Vast Budget RFC\n",
+        f"- **RFC Status:** `{rfc['status']}`",
+        f"- **Stage 2.0b PCGrad Verdict:** `pcgrad_gate_activated = {doc['stage2_ab_digest'].get('pcgrad_gate_activated')}`",
+    ])
+    hb = doc.get("her20_step_b_digest") or {}
+    if hb.get("verdict"):
+        hfc = (hb.get("hf_export_check") or {}).get("deltas_vs_control") or {}
+        wc = (hb.get("wise_a70_check") or {}).get("deltas_vs_control") or {}
+        lines.append(
+            f"- **HER-20 Step B (`$0` Spark Matched Data-Replacement Gate):** **`{hb['verdict']}`** "
+            f"(HF disjoint EvG delta `{hfc.get('disjoint_evidence_cf_both_delta', 0)*100:+.1f}pp` CF_both, "
+            f"WiSE-0.70 `{wc.get('disjoint_evidence_cf_both_delta', 0)*100:+.1f}pp`; "
+            f"sealed score CF_both delta `{hfc.get('sealed_score_cf_both_delta', 0)*100:+.1f}pp` HF / `{wc.get('sealed_score_cf_both_delta', 0)*100:+.1f}pp` WiSE -> **Arm `2B` HELD**)"
+        )
     if "vision_tower_neg_pairs" in doc["stage2_ab_digest"]:
         lines.append(f"  - `vision_tower_167m` negative pairs: `{doc['stage2_ab_digest']['vision_tower_neg_pairs']}`")
         lines.append(f"  - `full_backbone_744m` negative pairs: `{doc['stage2_ab_digest']['full_backbone_neg_pairs']}`")
@@ -641,6 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--eval-root", type=Path, default=Path("~/bucket/eval_harness").expanduser())
     p.add_argument("--diag-dir", type=Path, default=Path("~/bucket/research/embeddinggemma2_omni_v2_diag").expanduser())
     p.add_argument("--phase1-root", type=Path, default=Path("~/bucket/research/embeddinggemma2_omni_v1").expanduser())
+    p.add_argument("--her20-stepb-results", type=Path, default=None, help="Optional path to HER-20 Step B step_b_results.json to update Arm 2B gate status in Stage 2.1 RFC.")
     p.add_argument("--materialize-cert-dir", type=Path, default=None, help="Optionally materialize & SHA256/0-overlap audit synthetic Cert v2 panels under this dir (e.g. ~/bucket/eval_harness/cert_suite_v2)")
     p.add_argument("--smoke-synthetic", action="store_true")
     args = p.parse_args(argv)
@@ -656,7 +818,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             with tempfile.TemporaryDirectory() as tmpd:
                 rec = materialize_and_audit_cert_v2_panels(cert_dir=Path(tmpd) / "cert_v2", eval_root=Path(tmpd))
                 out["smoke_cert_v2_box_n_absent"] = rec["multi_image_box_cert_v2"]["n_absent_unique_scenes"]
-                out["smoke_cert_v2_dev_collisions"] = rec["multi_image_box_cert_v2"]["collisions_vs_dev_cal_v2_image_sha256"]
+                out["smoke_cert_v2_dev_collisions"] = rec["multi_image_box_cert_v2"]["collisions_vs_dev_cal_v2_scene_sha256"]
         except ImportError:
             out["smoke_cert_v2_materialize"] = "skipped_no_pillow_in_cpu_venv"
         print(json.dumps(out, indent=2))
@@ -675,6 +837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eval_root=Path(args.eval_root).expanduser(),
         diag_dir=diag_dir,
         phase1_root=Path(args.phase1_root).expanduser(),
+        her20_stepb_path=Path(args.her20_stepb_results).expanduser() if args.her20_stepb_results else None,
     )
     (diag_dir / "cert_suite_v2_and_rfc.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     (diag_dir / "cert_suite_v2_and_rfc.md").write_text(format_stage2_d_markdown(doc), encoding="utf-8")
