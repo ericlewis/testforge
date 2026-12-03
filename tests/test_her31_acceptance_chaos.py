@@ -53,6 +53,35 @@ _APP_USER_IDS = {
 }
 _USER_ID_TO_APP = {v: k for k, v in _APP_USER_IDS.items()}
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_UNSHARE_USERNS_SUPPORTED: bool | None = None
+
+
+def _unshare_userns_supported() -> bool:
+    """Return True if unprivileged user+mount+pid unshare works under this host kernel/AppArmor policy."""
+    global _UNSHARE_USERNS_SUPPORTED
+    if _UNSHARE_USERNS_SUPPORTED is None:
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                [
+                    "unshare",
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                    "true",
+                ],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            _UNSHARE_USERNS_SUPPORTED = proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _UNSHARE_USERNS_SUPPORTED = False
+    return _UNSHARE_USERNS_SUPPORTED
 
 
 def _ws_encode_text(text: str) -> bytes:
@@ -1139,7 +1168,7 @@ async def _amain(cfg_path: Path) -> int:
             approval_signing_secret=cfg["approval_signing_secret"],
             gateway_secret=cfg["gateway_secret"],
             runner_root=Path(cfg["runner_root"]),
-            enforce_os_sandbox=True,
+            enforce_os_sandbox=bool(cfg.get("enforce_os_sandbox", True)),
             m1_disable_side_effects=False,
         ),
         store=store,
@@ -1271,7 +1300,7 @@ def test_her31_eight_step_chaos_sigkill_recovery_and_delegation_lifecycle(tmp_pa
                         "approval_id": "apr-cf-gtm-1",
                         "mint_sig": apr_rows["apr-cf-gtm-1"]["mint_sig"],
                     },
-                    "checkout_secret_probe": str(checkout_probe),
+                    "checkout_secret_probe": str(checkout_probe) if (sandbox_ok := _unshare_userns_supported()) else None,
                 }
             ),
             encoding="utf-8",
@@ -1296,6 +1325,7 @@ def test_her31_eight_step_chaos_sigkill_recovery_and_delegation_lifecycle(tmp_pa
                     "approval_signing_secret": approval_secret,
                     "runner_root": str(runner_bin_dir),
                     "app_user_ids": _APP_USER_IDS,
+                    "enforce_os_sandbox": sandbox_ok,
                 }
             ),
             encoding="utf-8",

@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -137,6 +138,35 @@ def _make_fake_agy_script(tmp_path: Path, body: str) -> str:
     )
     os.chmod(script, 0o755)
     return str(script)
+
+
+_UNSHARE_USERNS_SUPPORTED: bool | None = None
+
+
+def _unshare_userns_supported() -> bool:
+    """Return True if unprivileged user+mount+pid unshare works under this host kernel/AppArmor policy."""
+    global _UNSHARE_USERNS_SUPPORTED
+    if _UNSHARE_USERNS_SUPPORTED is None:
+        try:
+            proc = subprocess.run(
+                [
+                    "unshare",
+                    "--user",
+                    "--map-root-user",
+                    "--mount",
+                    "--pid",
+                    "--fork",
+                    "--mount-proc",
+                    "true",
+                ],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            _UNSHARE_USERNS_SUPPORTED = proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _UNSHARE_USERNS_SUPPORTED = False
+    return _UNSHARE_USERNS_SUPPORTED
 
 
 def test_store_rejects_bucket_paths_and_dedups(tmp_path: Path) -> None:
@@ -503,6 +533,7 @@ with open(log_path, "a", encoding="utf-8") as f:
     )
 
     async def _run() -> None:
+        sandbox_ok = _unshare_userns_supported()
         store = LinearSessionStore(tmp_path / "runner.sqlite")
         store.update_fence_state(execution_mode="native_full", fence_epoch=1)
         bridge = FakeBridge()
@@ -524,6 +555,7 @@ with open(log_path, "a", encoding="utf-8") as f:
                 inactivity_timeout_s=0.45,
                 action_throttle_s=0.0,
                 stop_grace_s=0.2,
+                enforce_os_sandbox=sandbox_ok,
             ),
             store=store,
             bridge=bridge,
@@ -576,6 +608,7 @@ with open(log_path, "a", encoding="utf-8") as f:
                 agy_bin=fake_agy,
                 keepalive_interval_s=0.04,
                 inactivity_timeout_s=2.0,
+                enforce_os_sandbox=sandbox_ok,
             ),
             bridge=FakeBridge(),
             linear=linear,
@@ -620,6 +653,7 @@ with open(log_path, "a", encoding="utf-8") as f:
                 agy_bin=fake_agy,
                 inactivity_timeout_s=5.0,
                 stop_grace_s=0.2,
+                enforce_os_sandbox=sandbox_ok,
             ),
             bridge=bridge,
             linear=linear,
@@ -1146,6 +1180,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
 """,
         )
 
+        sandbox_ok = _unshare_userns_supported()
         runner = LinearAgentRunner(
             RunnerConfig(
                 bridge_url="https://example.invalid",
@@ -1155,6 +1190,7 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
                 agy_bin=fake_agy,
                 approval_signing_secret=approval_secret,
                 gateway_secret=gw_secret,
+                enforce_os_sandbox=sandbox_ok,
             ),
             store=store,
             bridge=FakeBridge(mode="native_full", fence_epoch=1),
@@ -1182,11 +1218,12 @@ print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", 
         assert snap["SSH_AUTH_SOCK"] == ""
         assert snap["GIT_SSH_COMMAND"] == "/bin/false"
         assert snap["HAS_FENCE_TOKEN"] is True
-        assert snap["dummy_secret_read"] == {"allowed": False, "errno": 13, "err_name": "EACCES"}
-        assert snap["dummy_secret_write"] == {"allowed": False, "errno": 13, "err_name": "EACCES"}
-        assert snap["parent_db_read"]["allowed"] is False and snap["parent_db_read"]["err_name"] in ("ENOENT", "EACCES")
-        assert snap["parent_proc_env_read"] == {"allowed": False, "errno": 2, "err_name": "ENOENT"}
-        assert snap["host_secrets_read"]["allowed"] is False and snap["host_secrets_read"]["err_name"] in ("ENOENT", "EACCES")
+        if sandbox_ok:
+            assert snap["dummy_secret_read"] == {"allowed": False, "errno": 13, "err_name": "EACCES"}
+            assert snap["dummy_secret_write"] == {"allowed": False, "errno": 13, "err_name": "EACCES"}
+            assert snap["parent_db_read"]["allowed"] is False and snap["parent_db_read"]["err_name"] in ("ENOENT", "EACCES")
+            assert snap["parent_proc_env_read"] == {"allowed": False, "errno": 2, "err_name": "ENOENT"}
+            assert snap["host_secrets_read"]["allowed"] is False and snap["host_secrets_read"]["err_name"] in ("ENOENT", "EACCES")
         assert snap["gw_resp"]["result"]["instance"] == "i-42"
         assert len(dispatched) == 1
 
@@ -1325,6 +1362,9 @@ def test_sandboxed_child_cannot_tamper_with_runner_gateway_or_systemd_units_acro
         async def fail_event(self, event_id: str, error: str) -> dict[str, Any]:
             return {"ok": True}
 
+        async def nack_event(self, event_id: str, error: str) -> dict[str, Any]:
+            return {"ok": True}
+
     class FakeLinear:
         def __init__(self) -> None:
             self.responses: list[dict[str, Any]] = []
@@ -1343,8 +1383,8 @@ def test_sandboxed_child_cannot_tamper_with_runner_gateway_or_systemd_units_acro
             return {"id": "act-4"}
 
     caps = detect_os_sandbox_capabilities()
-    if not caps["supported"]:
-        pytest.skip(f"OS sandbox not supported on this host: {caps}")
+    if not caps["supported"] or not _unshare_userns_supported():
+        pytest.skip(f"OS unprivileged unshare sandbox unavailable on this host: {caps}")
 
     xdg = tmp_path / "xdg"
     unit_dir = xdg / "systemd" / "user"
