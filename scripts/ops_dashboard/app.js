@@ -36,6 +36,7 @@
 
   let streamAbort = null;
   let reconnectTimer = null;
+  let finopsPollTimer = null;
   let reconnectAttempts = 0;
   let lastHeartbeatAt = null;
   let insecureDevMode = false;
@@ -108,6 +109,14 @@
 
   function fmtUsd(val, digits = 2) {
     const n = Number(val || 0);
+    return "$" + n.toFixed(digits);
+  }
+
+  function fmtUsdNullable(val, digits = 2) {
+    if (val === null || val === undefined || val === "") return "—";
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "—";
+    if (n < 0) return "-$" + Math.abs(n).toFixed(digits);
     return "$" + n.toFixed(digits);
   }
 
@@ -596,6 +605,169 @@
     renderOpsFeed(snap);
   }
 
+  function finopsBasisBadge(basis) {
+    const map = {
+      settled_invoice: ["SETTLED", "badge-ok"],
+      zero_marginal_spark: ["$0 SPARK", "badge-sky"],
+      estimated_only: ["ESTIMATED", "badge-warn"],
+      estimated_rate_x_duration: ["ESTIMATED", "badge-warn"],
+      estimated_declared: ["ESTIMATED", "badge-warn"],
+      mixed_settled_and_estimated: ["MIXED", "badge-warn"],
+      partially_unattributed: ["PARTIAL", "badge-coral"],
+      unattributed: ["UNATTRIBUTED", "badge-neutral"],
+    };
+    return map[basis] || [String(basis || "unknown").toUpperCase(), "badge-neutral"];
+  }
+
+  function renderFinOpsLedger(data) {
+    if (!data || typeof data !== "object") return;
+    const pr = data.provider_rates || {};
+    const obs = pr.observed || {};
+    const quoted = pr.quoted_steady_state || {};
+    const eff = data.campaign_efficiency || {};
+    const effSum = eff.summary || {};
+    const stor = data.bucket_storage || {};
+    const cache = data.cache || {};
+
+    const obsStatus = String(obs.status || "unknown").toLowerCase();
+    const badge = $("finops-api-badge");
+    if (badge) {
+      let badgeCls = "badge-ok";
+      let badgeText = "OBSERVED";
+      if (obsStatus === "rate_limited") {
+        badgeCls = "badge-coral";
+        badgeText = "RATE LIMITED";
+      } else if (obsStatus === "partial" || obsStatus === "unavailable" || obsStatus === "warming") {
+        badgeCls = "badge-warn";
+        badgeText = obsStatus.toUpperCase();
+      }
+      const agePart = cache.age_s !== undefined ? " · " + Math.round(Number(cache.age_s)) + "s/" + Math.round(Number(cache.ttl_s || 60)) + "s" : "";
+      badge.className = "badge " + badgeCls + " mono";
+      badge.textContent = badgeText + agePart;
+    }
+
+    const directDph = (obs.direct_observed_compute || {}).dph_usd;
+    const quotedDph = quoted.dph_usd;
+    const quotedDaily = quoted.daily_usd;
+    const quotedMo = quoted.monthly_30d_usd;
+    const prov = obs.providers || {};
+    const vastObj = prov.vast || {};
+    const hfObj = prov.hf_endpoints || {};
+
+    if ($("finops-obs-dph")) {
+      $("finops-obs-dph").textContent = (directDph !== null && directDph !== undefined ? fmtUsdNullable(directDph) + "/hr" : "—") + " vs " + fmtUsdNullable(quotedDph) + "/hr";
+    }
+    if ($("finops-obs-sub")) {
+      const vastStr = vastObj.observed_dph !== null && vastObj.observed_dph !== undefined
+        ? fmtUsdNullable(vastObj.observed_dph) + " (" + (vastObj.active_instances ?? 0) + ")"
+        : String(vastObj.status || "unavailable");
+      const hfStr = hfObj.observed_dph !== null && hfObj.observed_dph !== undefined
+        ? fmtUsdNullable(hfObj.observed_dph)
+        : String(hfObj.status || "unavailable");
+      $("finops-obs-sub").textContent = "Vast " + vastStr + " · HF " + hfStr + " · Quoted " + fmtUsdNullable(quotedDaily) + "/d · " + fmtUsdNullable(quotedMo) + "/30d";
+    }
+
+    if ($("finops-cpg")) {
+      $("finops-cpg").textContent = fmtUsdNullable(effSum.blended_cost_per_cert_gate_usd);
+    }
+    if ($("finops-cpg-sub")) {
+      $("finops-cpg-sub").textContent = "Settled-only " + fmtUsdNullable(effSum.settled_only_cost_per_cert_gate_usd) + " · " + (effSum.total_cert_gates_passed ?? 0) + "/" + (effSum.total_cert_gates_total ?? 0) + " gates";
+    }
+
+    if ($("finops-cpp")) {
+      $("finops-cpp").textContent = fmtUsdNullable(effSum.blended_cost_per_pp_usd);
+    }
+    if ($("finops-cpp-sub")) {
+      const dpp = Number(effSum.total_positive_delta_pp || 0);
+      $("finops-cpp-sub").textContent = "Settled " + fmtUsdNullable(effSum.settled_cost_usd) + " · Est " + fmtUsdNullable(effSum.estimated_cost_usd) + " (+" + dpp.toFixed(2) + "pp)";
+    }
+
+    if ($("finops-bucket-gib")) {
+      const gib = stor.total_gib;
+      $("finops-bucket-gib").textContent = gib !== null && gib !== undefined ? Number(gib).toFixed(3) + " GiB" : "—";
+    }
+    if ($("finops-bucket-sub")) {
+      $("finops-bucket-sub").textContent = String(stor.status || "unknown") + " (" + String(stor.source || "none") + ") · " + (stor.total_objects ?? 0) + " objs";
+    }
+
+    const tbody = $("finops-campaigns-body");
+    if (tbody) {
+      clearNode(tbody);
+      const campaigns = Array.isArray(eff.campaigns) ? eff.campaigns : [];
+      if (!campaigns.length) {
+        const tr = document.createElement("tr");
+        const td = el("td", "muted", "No campaigns attached to ledger.");
+        td.colSpan = 9;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      } else {
+        campaigns.forEach((c) => {
+          const tr = document.createElement("tr");
+          const [bText, bCls] = finopsBasisBadge(c.cost_basis);
+          tr.appendChild(el("td", "", c.label || c.campaign_id));
+          const basisTd = document.createElement("td");
+          basisTd.appendChild(el("span", "badge " + bCls, bText));
+          tr.appendChild(basisTd);
+          tr.appendChild(el("td", "num mono", fmtUsdNullable(c.settled_cost_usd)));
+          tr.appendChild(el("td", "num mono", fmtUsdNullable(c.estimated_cost_usd)));
+          tr.appendChild(el("td", "num mono", (c.cert_gates_passed ?? 0) + "/" + (c.cert_gates_total ?? 0)));
+          const gainStr = c.capability_delta_pp !== null && c.capability_delta_pp !== undefined
+            ? (Number(c.capability_delta_pp) >= 0 ? "+" : "") + Number(c.capability_delta_pp).toFixed(2) + "pp"
+            : "—";
+          tr.appendChild(el("td", "num mono", gainStr));
+          tr.appendChild(el("td", "num mono", fmtUsdNullable(c.cost_per_cert_gate_usd)));
+          tr.appendChild(el("td", "num mono", fmtUsdNullable(c.cost_per_pp_usd)));
+          const gibStr = c.retained_gib !== null && c.retained_gib !== undefined ? Number(c.retained_gib).toFixed(3) : "—";
+          tr.appendChild(el("td", "num mono", gibStr));
+          tbody.appendChild(tr);
+        });
+      }
+    }
+
+    const chips = $("finops-storage-chips");
+    if (chips) {
+      clearNode(chips);
+      const groups = Array.isArray(stor.by_campaign) && stor.by_campaign.length
+        ? stor.by_campaign
+        : (Array.isArray(stor.by_top_prefix) ? stor.by_top_prefix : []);
+      groups.slice(0, 8).forEach((g) => {
+        const chip = el("span", "diag-chip mono", "");
+        const strong = document.createElement("strong");
+        strong.textContent = g.campaign_id || g.group || "group";
+        chip.appendChild(strong);
+        chip.appendChild(document.createTextNode(" " + Number(g.retained_gib || 0).toFixed(3) + " GiB"));
+        chips.appendChild(chip);
+      });
+    }
+  }
+
+  async function fetchFinOpsOnce() {
+    if (!getToken() && !insecureDevMode) return false;
+    try {
+      const resp = await fetch("/api/finops", {
+        method: "GET",
+        headers: authHeaders(),
+        cache: "no-store",
+      });
+      if (resp.status === 401) {
+        return false;
+      }
+      if (!resp.ok) {
+        throw new Error("HTTP " + resp.status);
+      }
+      const data = await resp.json();
+      renderFinOpsLedger(data);
+      return true;
+    } catch (_) {
+      const badge = $("finops-api-badge");
+      if (badge) {
+        badge.className = "badge badge-warn mono";
+        badge.textContent = "UNAVAILABLE";
+      }
+      return false;
+    }
+  }
+
   async function fetchSnapshotOnce() {
     const resp = await fetch("/v1/hive/status", {
       method: "GET",
@@ -712,10 +884,15 @@
   async function bootstrap() {
     $("btn-refresh")?.addEventListener("click", () => {
       void fetchSnapshotOnce().catch(() => {});
+      void fetchFinOpsOnce().catch(() => {});
     });
 
     $("btn-lock")?.addEventListener("click", () => {
       stopStream();
+      if (finopsPollTimer) {
+        clearInterval(finopsPollTimer);
+        finopsPollTimer = null;
+      }
       setToken("");
       insecureDevMode = false;
       lastHeartbeatAt = null;
@@ -733,7 +910,11 @@
       if (input) input.value = "";
       try {
         const ok = await fetchSnapshotOnce();
-        if (ok) void startStream();
+        if (ok) {
+          void fetchFinOpsOnce();
+          if (!finopsPollTimer) finopsPollTimer = setInterval(() => void fetchFinOpsOnce(), 60000);
+          void startStream();
+        }
       } catch (err) {
         showAuthModal("Connection failed: " + (err instanceof Error ? err.message : String(err)));
       }
@@ -745,6 +926,8 @@
       const ok = await fetchSnapshotOnce();
       if (ok) {
         if (!getToken()) insecureDevMode = true;
+        void fetchFinOpsOnce();
+        if (!finopsPollTimer) finopsPollTimer = setInterval(() => void fetchFinOpsOnce(), 60000);
         void startStream();
       }
     } catch (_) {

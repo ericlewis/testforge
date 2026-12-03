@@ -15,8 +15,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import scripts.finops_cost_tracker as finops
 import scripts.hive_status_server as hs
 from scripts.hive_status_server import (
+    FinOpsCache,
     HiveStatusCollector,
     HiveStatusServer,
     SparkGpuCache,
@@ -34,6 +36,7 @@ def _start_test_server(
     heartbeat_interval_s: float = 0.1,
     max_stream_events: int | None = 3,
     dashboard_dir: Path | None = None,
+    finops_cache: FinOpsCache | None = None,
 ) -> tuple[HiveStatusServer, threading.Thread, str]:
     server = HiveStatusServer(
         ("127.0.0.1", 0),
@@ -43,6 +46,7 @@ def _start_test_server(
         heartbeat_interval_s=heartbeat_interval_s,
         max_stream_events=max_stream_events,
         dashboard_dir=dashboard_dir,
+        finops_cache=finops_cache,
     )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -395,6 +399,211 @@ class HiveStatusServerTests(unittest.TestCase):
         self.assertTrue(claims[0]["claimed_at"])
         self.assertEqual(len(headlines), 1)
         self.assertEqual(headlines[0]["headline"], "hello hive")
+
+    def test_api_finops_auth_60s_nonblocking_cache_and_schema(self) -> None:
+        import time
+
+        calls = {"n": 0}
+        gate_release = threading.Event()
+
+        def finops_fn() -> dict[str, object]:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                # Simulate slow refresh that must not block stale callers.
+                gate_release.wait(timeout=2.0)
+            return finops.build_finops_report(
+                ledger_spec=[
+                    {
+                        "campaign_id": "span_v5",
+                        "label": "Span Evidence v5",
+                        "cert_gates_passed": 6,
+                        "cert_gates_total": 6,
+                        "capability_delta_pp": 21.23,
+                        "bucket_prefixes": ["research/span_lora_v1/"],
+                        "runs": [
+                            {"run_id": "vast_1", "provider": "vast", "settled_cost_usd": 60.0}
+                        ],
+                    }
+                ],
+                storage_source="none",
+                vast_fn=lambda: [],
+                hf_endpoints_fn=lambda: [
+                    {"name": "herb-150m-rs", "status": "running", "instance_type": "nvidia-l4", "min_replica": 1, "ready_replica": 1}
+                ],
+                ops_claims_fn=lambda: [],
+                bucket_objects_fn=lambda: [finops.StorageObject("research/span_lora_v1/adapter.safetensors", finops.GIB_BYTES)],
+            )
+
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc1234", "short_head": "abc1234", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        cache = FinOpsCache(finops_fn=finops_fn, ttl_s=0.08, initial_wait_s=2.0)
+        server, thread, base = _start_test_server(collector, finops_cache=cache)
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"{base}/api/finops", timeout=3.0)
+            self.assertEqual(ctx.exception.code, 401)
+
+            req = urllib.request.Request(
+                f"{base}/api/finops",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as r1:
+                self.assertEqual(r1.status, 200)
+                d1 = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual(d1["schema_version"], "finops_ledger_v1")
+            self.assertEqual(d1["cache"]["status"], "miss")
+            self.assertFalse(d1["cache"]["cached"])
+            self.assertEqual(d1["cache"]["ttl_s"], 0.08)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(d1["provider_rates"]["quoted_steady_state"]["dph_usd"], 2.47)
+            self.assertEqual(d1["campaign_efficiency"]["summary"]["blended_cost_per_cert_gate_usd"], 10.0)
+            self.assertEqual(d1["bucket_storage"]["total_gib"], 1.0)
+
+            with urllib.request.urlopen(req, timeout=3.0) as r2:
+                d2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(d2["cache"]["status"], "hit")
+            self.assertTrue(d2["cache"]["cached"])
+            self.assertEqual(calls["n"], 1)
+
+            time.sleep(0.10)
+            t0 = time.monotonic()
+            with urllib.request.urlopen(req, timeout=3.0) as r3:
+                d3 = json.loads(r3.read().decode("utf-8"))
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 200.0)
+            self.assertEqual(d3["cache"]["status"], "stale_refreshing")
+            self.assertTrue(d3["cache"]["refreshing"])
+            gate_release.set()
+        finally:
+            gate_release.set()
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_api_finops_rate_limited_never_fabricates_zero_and_scrubs_secrets(self) -> None:
+        fake_lin = "lin_" + "api_" + "FinOpsDummyToken1234567890"
+        fake_hf = "hf_" + "FinOpsDummyTokenSecret987654"
+        fake_vast_kv = "VAST_API_KEY=" + "dummy_vast_secret_xyz"
+
+        def _rate_limited_report() -> dict[str, object]:
+            return finops.build_finops_report(
+                ledger_spec=[],
+                storage_source="none",
+                vast_fn=lambda: [],
+                hf_endpoints_fn=lambda: (_ for _ in ()).throw(
+                    RuntimeError(f"429 Too Many Requests {fake_hf}")
+                ),
+                ops_claims_fn=lambda: [
+                    {"node": "bunny", "owner": "ops", "note": f"{fake_lin} {fake_vast_kv}"}
+                ],
+            )
+
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        cache_partial = FinOpsCache(finops_fn=_rate_limited_report, ttl_s=60.0)
+        server, thread, base = _start_test_server(collector, finops_cache=cache_partial)
+        try:
+            req = urllib.request.Request(
+                f"{base}/api/finops",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+
+            obs = data["provider_rates"]["observed"]
+            self.assertEqual(obs["status"], "partial")
+            self.assertEqual(obs["providers"]["hf_endpoints"]["status"], "rate_limited")
+            self.assertIsNone(obs["providers"]["hf_endpoints"]["observed_dph"])
+            self.assertIsNone(obs["direct_observed_compute"]["dph_usd"])
+            self.assertEqual(data["provider_rates"]["quoted_steady_state"]["dph_usd"], 2.47)
+
+            raw_text = json.dumps(data)
+            self.assertNotIn("FinOpsDummyToken1234567890", raw_text)
+            self.assertNotIn("FinOpsDummyTokenSecret987654", raw_text)
+            self.assertNotIn("dummy_vast_secret_xyz", raw_text)
+            self.assertIn("[REDACTED]", raw_text)
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        def _hard_exception_fn() -> dict[str, object]:
+            raise RuntimeError(f"429 Too Many Requests with {fake_hf}")
+
+        collector2 = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        cache_err = FinOpsCache(finops_fn=_hard_exception_fn, ttl_s=60.0)
+        server2, thread2, base2 = _start_test_server(collector2, finops_cache=cache_err)
+        try:
+            req2 = urllib.request.Request(
+                f"{base2}/api/finops",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            with urllib.request.urlopen(req2, timeout=3.0) as resp2:
+                d_err = json.loads(resp2.read().decode("utf-8"))
+            self.assertEqual(d_err["provider_rates"]["observed"]["status"], "rate_limited")
+            self.assertIsNone(d_err["provider_rates"]["observed"]["providers"]["vast"]["observed_dph"])
+            self.assertIsNone(d_err["provider_rates"]["observed"]["providers"]["hf_endpoints"]["observed_dph"])
+            self.assertIsNone(d_err["provider_rates"]["observed"]["direct_observed_compute"]["dph_usd"])
+            self.assertNotIn("FinOpsDummyTokenSecret987654", json.dumps(d_err))
+        finally:
+            server2.shutdown_event.set()
+            server2.shutdown()
+            server2.server_close()
+            thread2.join(timeout=2.0)
+
+    def test_real_ops_dashboard_static_shell_exposes_finops_panel_with_zero_leaks(self) -> None:
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=lambda: {},
+        )
+        server, thread, base = _start_test_server(
+            collector,
+            finops_cache=FinOpsCache(finops_fn=lambda: finops.build_finops_report(ledger_spec=[], storage_source="none", allow_live=False)),
+        )
+        try:
+            with urllib.request.urlopen(f"{base}/ops", timeout=3.0) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertIn("finops-efficiency-panel", html)
+            self.assertIn("finops-campaigns-body", html)
+            self.assertNotIn("test-hive-bearer-secret", html)
+
+            with urllib.request.urlopen(f"{base}/ops/assets/app.js", timeout=3.0) as resp_js:
+                js_text = resp_js.read().decode("utf-8")
+            self.assertIn("/api/finops", js_text)
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":

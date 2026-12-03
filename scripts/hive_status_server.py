@@ -37,11 +37,15 @@ _SECRET_KEY_RE = re.compile(
 )
 _INLINE_SECRET_PATTERNS = (
     re.compile(r"\bhf_[A-Za-z0-9]{10,}\b"),
+    re.compile(r"\blin_api_[A-Za-z0-9]{10,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b", re.IGNORECASE),
-    re.compile(r"(?:VAST_API_KEY|HF_TOKEN|HIVE_STATUS_TOKEN)\s*=\s*\S+", re.IGNORECASE),
+    re.compile(
+        r"(?:VAST_API_KEY|HF_TOKEN|HIVE_STATUS_TOKEN|HUB_BRIDGE_TOKEN|APPROVAL_SIGNING_SECRET|LINEAR_WEBHOOK_SECRET_[A-Z0-9_]+|LINEAR_CLIENT_SECRET_[A-Z0-9_]+)\s*=\s*\S+",
+        re.IGNORECASE,
+    ),
 )
 
 _HF_INSTANCE_DPH: dict[str, float] = {
@@ -59,6 +63,7 @@ EDGE_HEALTH_TTL_S = 30.0
 EDGE_HEALTH_TIMEOUT_S = 2.0
 SPARK_GPU_TTL_S = 15.0
 SPARK_SSH_TIMEOUT_S = 2.0
+FINOPS_CACHE_TTL_S = 60.0
 
 SPARK_ROSTER: tuple[dict[str, str], ...] = (
     {"node": "banana", "hardware": "DGX Spark GB10", "default_status": "idle"},
@@ -844,8 +849,232 @@ def format_sse_event(event: str, data: dict[str, Any], event_id: int | None = No
     return ("\n".join(lines) + "\n\n").encode("utf-8")
 
 
+def _default_build_finops_report() -> dict[str, Any]:
+    """Build a bounded, read-only FinOps & cost-per-cert report for `/api/finops`."""
+    import scripts.finops_cost_tracker as finops
+
+    bucket_dir = Path.home() / "bucket"
+    manifest = bucket_dir / "MANIFEST.json"
+    if manifest.is_file():
+        storage_source = "list-file"
+        bucket_list_file: Path | None = manifest
+    elif bucket_dir.is_dir():
+        storage_source = "fuse"
+        bucket_list_file = None
+    else:
+        storage_source = "none"
+        bucket_list_file = None
+
+    return finops.build_finops_report(
+        bucket_dir=bucket_dir if bucket_dir.is_dir() else None,
+        bucket_list_file=bucket_list_file,
+        storage_source=storage_source,
+        allow_live=True,
+        fuse_timeout_s=2.0,
+        bucket_timeout_s=3.0,
+        ops_timeout_s=2.0,
+    )
+
+
+def _degraded_finops_payload(status: str, *, error: str | None = None) -> dict[str, Any]:
+    """Return a valid `finops_ledger_v1` fallback without ever fabricating `$0.00` live spend."""
+    import scripts.finops_cost_tracker as finops
+
+    quoted = finops.build_quoted_steady_state()
+    safe_err = scrub_text(error or status, max_len=240)
+    return {
+        "schema_version": "finops_ledger_v1",
+        "generated_at_utc": utc_now_iso(),
+        "provider_rates": {
+            "observed": {
+                "status": status,
+                "direct_observed_compute": finops.annualize_dph(None),
+                "effective_run_rate": {
+                    **finops.annualize_dph(None),
+                    "includes_quoted_gcp_hub": False,
+                    "rate_kind": status,
+                },
+                "providers": {
+                    "vast": {
+                        "provider": "vast",
+                        "status": status,
+                        "rate_kind": "observed_provider_api",
+                        "observed_dph": None,
+                        "active_instances": 0,
+                        "total_instances": 0,
+                        "instances": [],
+                        "guardrails": dict(finops.DEFAULT_VAST_GUARDRAILS),
+                        "error": safe_err,
+                    },
+                    "hf_endpoints": {
+                        "provider": "hf_endpoints",
+                        "status": status,
+                        "rate_kind": "observed_replicas_catalog_dph",
+                        "observed_dph": None,
+                        "running_count": 0,
+                        "paused_count": 0,
+                        "endpoints": [],
+                        "error": safe_err,
+                    },
+                    "dgx_sparks": {
+                        "provider": "dgx_sparks",
+                        "status": "observed_rate_only",
+                        "rate_kind": "owned_zero_marginal",
+                        **finops.annualize_dph(0.0),
+                        "observed_dph": 0.0,
+                        "active_claims": 0,
+                        "claims": [],
+                    },
+                    "gcp_hub": {
+                        "provider": "gcp_hub",
+                        "status": "not_directly_polled",
+                        "rate_kind": "unpolled_quoted_reference",
+                        "observed_dph": None,
+                        "quoted_reference_dph": 0.07,
+                    },
+                },
+                "optimization_hints": [],
+                "error": safe_err,
+            },
+            "quoted_steady_state": quoted,
+            "comparison": {
+                "delta_effective_minus_quoted_dph": None,
+                "vast_guardrails": dict(finops.DEFAULT_VAST_GUARDRAILS),
+            },
+        },
+        "campaign_efficiency": {
+            "summary": {
+                "campaigns_count": 0,
+                "settled_cost_usd": 0.0,
+                "settled_only_complete_cost_usd": 0.0,
+                "estimated_cost_usd": 0.0,
+                "total_accounted_cost_usd": 0.0,
+                "spark_zero_marginal_campaigns": 0,
+                "unattributed_campaigns": 0,
+                "total_cert_gates_passed": 0,
+                "total_cert_gates_total": 0,
+                "total_positive_delta_pp": 0.0,
+                "blended_cost_per_cert_gate_usd": None,
+                "blended_cost_per_pp_usd": None,
+                "settled_only_cost_per_cert_gate_usd": None,
+                "settled_only_cost_per_pp_usd": None,
+            },
+            "campaigns": [],
+        },
+        "bucket_storage": {
+            "bucket_name": finops.DEFAULT_HF_BUCKET,
+            "source": "none",
+            "status": status,
+            "total_objects": 0,
+            "total_bytes": 0,
+            "total_gib": 0.0,
+            "storage_rate_per_gib_month_usd": 0.0,
+            "estimated_monthly_storage_usd": 0.0,
+            "unattributed_objects": 0,
+            "unattributed_bytes": 0,
+            "unattributed_gib": 0.0,
+            "by_campaign": [],
+            "by_top_prefix": [],
+            "error": safe_err,
+        },
+    }
+
+
+class FinOpsCache:
+    """Thread-safe 60s TTL non-blocking cache for `GET /api/finops` (`finops_ledger_v1`)."""
+
+    def __init__(
+        self,
+        *,
+        finops_fn: Callable[[], dict[str, Any]] | None = None,
+        ttl_s: float = FINOPS_CACHE_TTL_S,
+        initial_wait_s: float = 4.0,
+    ) -> None:
+        self._finops_fn = finops_fn or _default_build_finops_report
+        self._ttl_s = max(0.05, float(ttl_s))
+        self._initial_wait_s = max(0.05, float(initial_wait_s))
+        self._lock = threading.Lock()
+        self._first_ready = threading.Event()
+        self._cached_at = 0.0
+        self._refreshing = False
+        self._snapshot: dict[str, Any] | None = None
+
+    def _refresh_sync(self) -> None:
+        try:
+            raw = self._finops_fn()
+            cleaned = sanitize_payload(raw)
+        except Exception as exc:
+            err_msg = str(exc)
+            st = "rate_limited" if ("429" in err_msg or "rate limit" in err_msg.lower()) else "unavailable"
+            cleaned = sanitize_payload(_degraded_finops_payload(st, error=err_msg))
+        with self._lock:
+            self._snapshot = cleaned
+            self._cached_at = time.monotonic()
+            self._refreshing = False
+            self._first_ready.set()
+
+    def _spawn_refresh(self) -> None:
+        with self._lock:
+            if self._refreshing:
+                return
+            self._refreshing = True
+        threading.Thread(target=self._refresh_sync, name="hive-finops-refresh", daemon=True).start()
+
+    def get(self) -> dict[str, Any]:
+        """Return cached sanitized `finops_ledger_v1` non-blockingly; refresh stale snapshots in background."""
+        now = time.monotonic()
+        with self._lock:
+            has_snap = self._snapshot is not None
+            age_s = (now - self._cached_at) if has_snap else 0.0
+            stale = has_snap and age_s >= self._ttl_s
+            snap_copy = dict(self._snapshot) if has_snap and self._snapshot is not None else None
+            already_refreshing = self._refreshing
+
+        if snap_copy is not None:
+            if stale and not already_refreshing:
+                self._spawn_refresh()
+                refreshing_flag = True
+                cache_status = "stale_refreshing"
+            else:
+                refreshing_flag = already_refreshing
+                cache_status = "hit"
+            snap_copy["cache"] = {
+                "cached": True,
+                "ttl_s": self._ttl_s,
+                "age_s": round(age_s, 2),
+                "refreshing": refreshing_flag,
+                "status": cache_status,
+            }
+            return sanitize_payload(snap_copy)
+
+        self._spawn_refresh()
+        self._first_ready.wait(timeout=self._initial_wait_s)
+        with self._lock:
+            if self._snapshot is not None:
+                fresh = dict(self._snapshot)
+                age_now = max(0.0, time.monotonic() - self._cached_at)
+                fresh["cache"] = {
+                    "cached": False,
+                    "ttl_s": self._ttl_s,
+                    "age_s": round(age_now, 2),
+                    "refreshing": self._refreshing,
+                    "status": "miss",
+                }
+                return sanitize_payload(fresh)
+
+        warming = _degraded_finops_payload("warming", error="Initial FinOps snapshot warming in background.")
+        warming["cache"] = {
+            "cached": False,
+            "ttl_s": self._ttl_s,
+            "age_s": 0.0,
+            "refreshing": True,
+            "status": "warming",
+        }
+        return sanitize_payload(warming)
+
+
 class HiveStatusServer(ThreadingHTTPServer):
-    """Threaded HTTP server carrying collector, bearer token, dashboard dir, and SSE settings."""
+    """Threaded HTTP server carrying collector, FinOps cache, bearer token, dashboard dir, and SSE settings."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -861,12 +1090,14 @@ class HiveStatusServer(ThreadingHTTPServer):
         heartbeat_interval_s: float = 15.0,
         max_stream_events: int | None = None,
         dashboard_dir: Path | None = None,
+        finops_cache: FinOpsCache | None = None,
     ) -> None:
         if not bearer_token and not allow_insecure_no_auth:
             raise ValueError(
                 "HIVE_STATUS_TOKEN (or --token) is required unless --allow-insecure-local-dev is set."
             )
         self.collector = collector
+        self.finops_cache = finops_cache or FinOpsCache()
         self.bearer_token = bearer_token
         self.allow_insecure_no_auth = allow_insecure_no_auth
         self.poll_interval_s = max(0.05, float(poll_interval_s))
@@ -878,7 +1109,7 @@ class HiveStatusServer(ThreadingHTTPServer):
 
 
 class HiveStatusHandler(BaseHTTPRequestHandler):
-    """HTTP handler for `/`, `/ops`, `/health`, `/v1/hive/status`, and `/v1/hive/stream`."""
+    """HTTP handler for `/`, `/ops`, `/health`, `/api/finops`, `/v1/hive/status`, and `/v1/hive/stream`."""
 
     protocol_version = "HTTP/1.1"
     server: HiveStatusServer
@@ -979,6 +1210,11 @@ class HiveStatusHandler(BaseHTTPRequestHandler):
         if path == "/v1/hive/status":
             snapshot = self.server.collector.collect()
             self._send_json(HTTPStatus.OK, snapshot)
+            return
+
+        if path == "/api/finops":
+            finops_snapshot = self.server.finops_cache.get()
+            self._send_json(HTTPStatus.OK, finops_snapshot)
             return
 
         if path == "/v1/hive/stream":
