@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -1123,8 +1124,236 @@ def test_her28_span_head_pre_projection_r6_ckpt_compat_and_utf16(tmp_path: Path,
     ]
 
 
+def test_her28_eg2_task_lora_presets_footprint_and_premerge(tmp_path: Path) -> None:
+    """Verify HER-28 EG2 TaskLoRA presets (80/224 MiB, r=16/32), pre-merge parity & 0.0 off-adapter drift."""
+    if not _has_eg2_transformers():
+        pytest.skip("transformers without embedding_gemma2 module in this venv")
+    from transformers.models.embedding_gemma2.configuration_embedding_gemma2 import EmbeddingGemma2Config
+    from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import EmbeddingGemma2Model
+    from testforge.modeling.herb_embeddinggemma2 import (
+        EG2_LORA_ALL7_TARGETS,
+        EG2_LORA_ATTN_TARGETS,
+        attach_eg2_task_lora,
+        compute_eg2_lora_footprint,
+        export_eg2_task_lora_adapter,
+        load_eg2_task_lora_adapter,
+        merge_eg2_task_lora,
+        resolve_eg2_lora_targets,
+    )
+    from testforge.modeling.span_head import TaskLoRALinear, load_flat_safetensors, task_lora_context
 
+    assert resolve_eg2_lora_targets("attn-only") == EG2_LORA_ATTN_TARGETS
+    assert resolve_eg2_lora_targets("all-7") == EG2_LORA_ALL7_TARGETS
 
+    # 1. Exact H=512 24L EG2 parameter counts & MiB budgets (attn-only 80 MiB vs all-7 224 MiB)
+    layer_types_24 = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(24)]
+    per_layer_24 = {f"{i:02d}": {"head_dim": 512, "num_key_value_heads": 1} for i in (5, 11, 17, 23)}
+    cfg_24 = EmbeddingGemma2Config(
+        vocab_size=32,
+        text_config={
+            "vocab_size": 32,
+            "hidden_size": 512,
+            "embedding_dim": 768,
+            "hidden_size_per_layer_input": 8,
+            "intermediate_size": 2048,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "sliding_window": 32,
+            "max_position_embeddings": 128,
+            "layer_types": layer_types_24,
+            "per_layer_config": per_layer_24,
+            "pad_token_id": 0,
+            "bos_token_id": 2,
+            "eos_token_id": 1,
+        },
+        vision_config=None,
+        audio_config=None,
+    )
+    eg2_24 = HerbEmbeddingGemma2(
+        EmbeddingGemma2Model(cfg_24),
+        HerbEmbeddingGemma2Config.from_backbone_config(cfg_24, has_box_head=False),
+    )
 
+    fp_attn_r16 = compute_eg2_lora_footprint(eg2_24, targets="attn-only", rank=16)
+    fp_attn_r32 = compute_eg2_lora_footprint(eg2_24, targets="attn-only", rank=32)
+    fp_all7_r16 = compute_eg2_lora_footprint(eg2_24, targets="all-7", rank=16)
+    fp_all7_r32 = compute_eg2_lora_footprint(eg2_24, targets="all-7", rank=32)
 
+    assert fp_attn_r32["num_target_modules"] == 96
+    assert fp_attn_r32["base_weight_params"] == 41_943_040 and fp_attn_r32["premerged_copy_mib_bf16"] == 80.0
+    assert fp_attn_r16["lora_params_per_adapter"] == 2_097_152 and fp_attn_r16["lora_mib_bf16"] == 4.0
+    assert fp_attn_r32["lora_params_per_adapter"] == 4_194_304 and fp_attn_r32["lora_mib_bf16"] == 8.0
+
+    assert fp_all7_r32["num_target_modules"] == 168
+    assert fp_all7_r32["base_weight_params"] == 117_440_512 and fp_all7_r32["premerged_copy_mib_bf16"] == 224.0
+    assert fp_all7_r16["lora_params_per_adapter"] == 5_046_272 and fp_all7_r16["lora_mib_bf16"] == 9.625
+    assert fp_all7_r32["lora_params_per_adapter"] == 10_092_544 and fp_all7_r32["lora_mib_bf16"] == 19.25
+
+    del eg2_24
+
+    # 2. Functional parity, export/reload & pre-merge across router / guardrail_tool / span_unified
+    hf_cfg = _build_tiny_eg2_config()
+    proc = _SyntheticMultimodalProcessor(hf_cfg)
+    cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+        hf_cfg,
+        head_width=32,
+        sab_heads=2,
+        sab_ffn=64,
+        box_head_dim=32,
+        scalar_mix_stride=2,
+        has_span_head=True,
+        span_proj_dim=16,
+        span_max_tokens=16,
+    )
+    model = HerbEmbeddingGemma2(EmbeddingGemma2Model(hf_cfg), cfg).eval()
+    base_weight_snap = {k: v.detach().clone() for k, v in model.backbone.language_model.state_dict().items()}
+
+    input_ids = torch.tensor([[2, 10, 11, 12, 13, 14, 15, 1]], dtype=torch.long)
+    attn_mask = torch.ones_like(input_ids)
+    tgt_mask = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 0]], dtype=torch.bool)
+    e_labels = torch.randn(1, 2, cfg.text_hidden_size)
+    dec_batch = prepare_eg2_decision_batch(
+        proc,
+        [{"state": "Refunds arrive in 14 days", "question": "Permit action?", "options": {"a": "Deny", "b": "Allow"}, "kind": "choice"}],
+    )
+
+    with torch.no_grad():
+        base_dec_ref = model(
+            mode="decisions",
+            model_inputs=dec_batch["model_inputs"],
+            question_spans=dec_batch["question_spans"],
+            option_spans=dec_batch["option_spans"],
+            q_types=dec_batch["q_types"],
+        )["logits"].clone()
+        base_emb_ref = model(mode="embed", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask})["pooled_emb"].clone()
+        base_span_ref = model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)["pair_logits"].clone()
+
+    roles = ("router", "guardrail_tool", "span_unified")
+    wrapped = attach_eg2_task_lora(model, adapter_names=roles, targets="all7", rank=8, alpha=8.0)
+    assert len(wrapped) == 6 * 7  # 6 tiny layers * all-7; vision/audio towers untouched!
+    assert not any(isinstance(m, TaskLoRALinear) for m in model.backbone.vision_tower.modules())
+    assert not any(isinstance(m, TaskLoRALinear) for m in model.backbone.audio_tower.modules())
+
+    torch.manual_seed(20261203)
+    with torch.no_grad():
+        for role_idx, role in enumerate(roles, 1):
+            for mod in model.backbone.language_model.modules():
+                if isinstance(mod, TaskLoRALinear):
+                    mod.lora_A[role].normal_(mean=0.0, std=0.01 * role_idx)
+                    mod.lora_B[role].normal_(mean=0.0, std=0.01 * role_idx)
+
+    # Off-adapter (context None) MUST retain exact 0.0 drift
+    with torch.no_grad(), task_lora_context(None):
+        off_dec = model(
+            mode="decisions",
+            model_inputs=dec_batch["model_inputs"],
+            question_spans=dec_batch["question_spans"],
+            option_spans=dec_batch["option_spans"],
+            q_types=dec_batch["q_types"],
+        )["logits"]
+        off_emb = model(mode="embed", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask})["pooled_emb"]
+        off_span = model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)["pair_logits"]
+        assert float((off_dec - base_dec_ref).abs().max().item()) == 0.0
+        assert float((off_emb - base_emb_ref).abs().max().item()) == 0.0
+        assert float((off_span - base_span_ref).abs().max().item()) == 0.0
+
+    # Export/reload adapter + pre-merge parity (<1e-5) for every role + 0.0 base drift
+    tiny_fp = compute_eg2_lora_footprint(model, targets="all7", rank=8)
+    for role in roles:
+        is_span = role == "span_unified"
+        adapter_path = tmp_path / "adapters" / f"{role}_lora.safetensors"
+        sd_exp = export_eg2_task_lora_adapter(
+            model,
+            role,
+            include_span_head=is_span,
+            dtype=torch.float32,
+            path=adapter_path,
+        )
+        assert any(k.startswith("backbone.layers.0.") for k in sd_exp)
+        assert any(k.startswith("span_head.") for k in sd_exp) is is_span
+
+        fresh_model = HerbEmbeddingGemma2(EmbeddingGemma2Model(hf_cfg), cfg).eval()
+        with torch.no_grad():
+            fresh_model.backbone.language_model.load_state_dict(base_weight_snap, strict=True)
+            fresh_model.head.load_state_dict(model.head.state_dict(), strict=True)
+            if fresh_model.span_head is not None and model.span_head is not None:
+                fresh_model.span_head.load_state_dict(model.span_head.state_dict(), strict=True)
+        attach_eg2_task_lora(fresh_model, adapter_names=roles, targets="all7", rank=8, alpha=8.0)
+        loaded_keys = load_eg2_task_lora_adapter(fresh_model, role, adapter_path, load_span_head=is_span)
+        assert len(loaded_keys) == len(wrapped) * 2
+
+        premerged_path = tmp_path / "premerged" / f"{role}_premerged.safetensors"
+        merged_model = merge_eg2_task_lora(
+            model,
+            role,
+            clone=True,
+            export_premerged_path=premerged_path,
+            export_dtype=torch.bfloat16,
+        )
+        assert not any(isinstance(m, TaskLoRALinear) for m in merged_model.modules())
+        pre_tensors = load_flat_safetensors(premerged_path)
+        assert sum(t.numel() for t in pre_tensors.values()) == tiny_fp["base_weight_params"]
+
+        with torch.no_grad():
+            with task_lora_context(role):
+                unm_dec = model(
+                    mode="decisions",
+                    model_inputs=dec_batch["model_inputs"],
+                    question_spans=dec_batch["question_spans"],
+                    option_spans=dec_batch["option_spans"],
+                    q_types=dec_batch["q_types"],
+                )["logits"]
+                rld_dec = fresh_model(
+                    mode="decisions",
+                    model_inputs=dec_batch["model_inputs"],
+                    question_spans=dec_batch["question_spans"],
+                    option_spans=dec_batch["option_spans"],
+                    q_types=dec_batch["q_types"],
+                )["logits"]
+                unm_emb = model(mode="embed", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask})["pooled_emb"]
+                unm_span_out = model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+            mrg_dec = merged_model(
+                mode="decisions",
+                model_inputs=dec_batch["model_inputs"],
+                question_spans=dec_batch["question_spans"],
+                option_spans=dec_batch["option_spans"],
+                q_types=dec_batch["q_types"],
+            )["logits"]
+            mrg_emb = merged_model(mode="embed", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask})["pooled_emb"]
+            mrg_span_out = merged_model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+
+            assert float((unm_dec - base_dec_ref).abs().max().item()) > 1e-3
+            assert float((rld_dec - unm_dec).abs().max().item()) == 0.0
+            assert float((mrg_emb - unm_emb).abs().max().item()) < 1e-5
+            assert torch.allclose(mrg_span_out["last_layer_hs"], unm_span_out["last_layer_hs"], atol=1e-4, rtol=1e-4)
+            assert torch.allclose(mrg_span_out["pair_logits"], unm_span_out["pair_logits"], atol=1e-4, rtol=1e-4)
+            assert torch.allclose(mrg_dec, unm_dec, atol=1e-4, rtol=1e-4)
+
+    # Exact algebraic parity check in FP64 (`max_abs_diff < 1e-12`)
+    model64 = copy.deepcopy(model).double().eval()
+    merged64 = merge_eg2_task_lora(model64, "router", clone=True).double().eval()
+    with torch.no_grad():
+        with task_lora_context("router"):
+            unm64 = model64(
+                mode="decisions",
+                model_inputs=dec_batch["model_inputs"],
+                question_spans=dec_batch["question_spans"],
+                option_spans=dec_batch["option_spans"],
+                q_types=dec_batch["q_types"],
+            )["logits"]
+        mrg64 = merged64(
+            mode="decisions",
+            model_inputs=dec_batch["model_inputs"],
+            question_spans=dec_batch["question_spans"],
+            option_spans=dec_batch["option_spans"],
+            q_types=dec_batch["q_types"],
+        )["logits"]
+        assert float((mrg64 - unm64).abs().max().item()) < 1e-12
+
+    # Verify original source base weights & TaskLoRA context(None) remained completely untouched
+    for k, w0 in base_weight_snap.items():
+        w_cur = model.backbone.language_model.state_dict()[k]
+        assert float((w_cur - w0).abs().max().item()) == 0.0
 

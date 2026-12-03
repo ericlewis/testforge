@@ -15,6 +15,7 @@ Wraps HuggingFace ``EmbeddingGemma2Model`` (``google/embeddinggemma-2``, 744M to
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -32,10 +33,31 @@ from testforge.core.types import KIND_TO_TYPE_ID
 from testforge.modeling.heads import HybridSetAttentionHead
 from testforge.modeling.cross_image_box import clamp_valid_box
 from testforge.modeling.herb_omni_v3 import SpatialBoxHeadV3, box_iou_and_giou
-from testforge.modeling.span_head import SpanBilinearHead
+from testforge.modeling.span_head import (
+    SpanBilinearHead,
+    TaskLoRALinear,
+    export_span_adapter_state_dict,
+    load_flat_safetensors,
+    load_span_adapter_state_dict,
+    save_flat_safetensors,
+    wrap_linears_with_task_lora,
+)
 from testforge.training.losses import audit_zero_wd_names, is_zero_wd_param
 
 DEFAULT_EG2_MODEL_ID = "google/embeddinggemma-2"
+
+EG2_LORA_ATTN_TARGETS: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
+EG2_LORA_MLP_TARGETS: tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
+EG2_LORA_ALL7_TARGETS: tuple[str, ...] = EG2_LORA_ATTN_TARGETS + EG2_LORA_MLP_TARGETS
+EG2_LORA_TARGET_PRESETS: dict[str, tuple[str, ...]] = {
+    "attn": EG2_LORA_ATTN_TARGETS,
+    "attn-only": EG2_LORA_ATTN_TARGETS,
+    "attn_only": EG2_LORA_ATTN_TARGETS,
+    "all7": EG2_LORA_ALL7_TARGETS,
+    "all-7": EG2_LORA_ALL7_TARGETS,
+    "all_7": EG2_LORA_ALL7_TARGETS,
+}
+EG2_DEFAULT_ADAPTER_ROLES: tuple[str, ...] = ("router", "guardrail_tool", "span_unified")
 
 _MEDIA_IMAGE_PLACEHOLDER_RE = re.compile(
     r"<(?:image|photo|img|img_\d+|scene|target|exemplar|ref|asset_key|visual|picture)>|\[image\]",
@@ -1000,16 +1022,195 @@ def load_eg2_checkpoint(
     return model, proc
 
 
+def resolve_eg2_lora_targets(targets: str | Sequence[str] = "all7") -> tuple[str, ...]:
+    """Resolve an EG2 LoRA target preset (``attn-only`` / ``all-7``) or explicit suffix list."""
+    if isinstance(targets, str):
+        key = targets.strip().lower()
+        if key not in EG2_LORA_TARGET_PRESETS:
+            raise ValueError(f"Unknown EG2 LoRA target preset {targets!r}; expected one of {sorted(EG2_LORA_TARGET_PRESETS)}")
+        return EG2_LORA_TARGET_PRESETS[key]
+    resolved = tuple(str(x).strip() for x in targets if str(x).strip())
+    if not resolved:
+        raise ValueError("EG2 LoRA target suffix list must be non-empty.")
+    return resolved
+
+
+def attach_eg2_task_lora(
+    model: HerbEmbeddingGemma2,
+    *,
+    adapter_names: Sequence[str] = EG2_DEFAULT_ADAPTER_ROLES,
+    targets: str | Sequence[str] = "all7",
+    rank: int = 32,
+    alpha: float = 32.0,
+) -> list[str]:
+    """Attach gated ``TaskLoRALinear`` adapters strictly to EG2's 24L text trunk (`language_model`)."""
+    target_suffixes = resolve_eg2_lora_targets(targets)
+    return wrap_linears_with_task_lora(
+        model.backbone.language_model,
+        target_suffixes=target_suffixes,
+        adapter_names=tuple(adapter_names),
+        rank=int(rank),
+        alpha=float(alpha),
+    )
+
+
+def compute_eg2_lora_footprint(
+    model: HerbEmbeddingGemma2,
+    *,
+    targets: str | Sequence[str] = "all7",
+    rank: int = 32,
+) -> dict[str, Any]:
+    """Compute exact parameter counts & BF16 MiB budget for EG2 TaskLoRA + pre-merged copies."""
+    target_suffixes = set(resolve_eg2_lora_targets(targets))
+    num_modules = 0
+    base_weight_params = 0
+    lora_params_per_adapter = 0
+    for name, mod in model.backbone.language_model.named_modules():
+        leaf = name.rpartition(".")[-1]
+        if leaf in target_suffixes and isinstance(mod, (nn.Linear, TaskLoRALinear)):
+            num_modules += 1
+            base_weight_params += int(mod.weight.numel())
+            lora_params_per_adapter += int(rank) * (int(mod.in_features) + int(mod.out_features))
+    return {
+        "targets": tuple(sorted(target_suffixes)),
+        "rank": int(rank),
+        "num_target_modules": int(num_modules),
+        "base_weight_params": int(base_weight_params),
+        "premerged_copy_mib_bf16": round(base_weight_params * 2 / (1024 * 1024), 4),
+        "lora_params_per_adapter": int(lora_params_per_adapter),
+        "lora_mib_bf16": round(lora_params_per_adapter * 2 / (1024 * 1024), 4),
+    }
+
+
+def export_eg2_task_lora_adapter(
+    model: HerbEmbeddingGemma2,
+    adapter_name: str,
+    *,
+    include_span_head: bool = False,
+    dtype: torch.dtype = torch.bfloat16,
+    key_prefix: str = "backbone.",
+    path: str | Path | None = None,
+) -> dict[str, torch.Tensor]:
+    """Export one flat EG2 TaskLoRA adapter (``backbone.layers.*`` + optional ``span_head.*``)."""
+    head = model.span_head if (include_span_head and model.span_head is not None) else None
+    raw_sd = export_span_adapter_state_dict(
+        model.backbone.language_model,
+        adapter_name,
+        head=head,
+        dtype=dtype,
+        path=None,
+    )
+    out_sd: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if k.startswith("span_head."):
+            out_sd[k] = v
+        else:
+            out_sd[f"{key_prefix}{k}"] = v
+    if path is not None:
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        save_flat_safetensors(out_sd, out_path)
+    return out_sd
+
+
+def load_eg2_task_lora_adapter(
+    model: HerbEmbeddingGemma2,
+    adapter_name: str,
+    state: Mapping[str, torch.Tensor] | str | Path,
+    *,
+    load_span_head: bool = False,
+) -> list[str]:
+    """Load an exported flat EG2 TaskLoRA safetensors bundle into ``model.backbone.language_model``."""
+    raw = load_flat_safetensors(state) if isinstance(state, (str, Path)) else state
+    norm: dict[str, torch.Tensor] = {}
+    for k, v in raw.items():
+        if k.startswith("backbone.language_model."):
+            norm[k[len("backbone.language_model.") :]] = v
+        elif k.startswith("backbone."):
+            norm[k[len("backbone.") :]] = v
+        else:
+            norm[k] = v
+    head = model.span_head if (load_span_head and model.span_head is not None) else None
+    return load_span_adapter_state_dict(model.backbone.language_model, adapter_name, norm, head=head)
+
+
+def merge_eg2_task_lora(
+    model: HerbEmbeddingGemma2,
+    adapter_name: str,
+    *,
+    clone: bool = True,
+    key_prefix: str = "backbone.",
+    export_premerged_path: str | Path | None = None,
+    export_dtype: torch.dtype = torch.bfloat16,
+) -> HerbEmbeddingGemma2:
+    """Pre-merge one EG2 ``TaskLoRALinear`` adapter into plain ``nn.Linear`` layers.
+
+    Uses F32 accumulation matching ``herb_serve_rs/src/model/span_head.rs`` while leaving the
+    source ``model`` untouched when ``clone=True`` (``0.0`` drift on base weights).
+    """
+    target_model = copy.deepcopy(model) if clone else model
+    premerged_tensors: dict[str, torch.Tensor] = {}
+
+    for parent_path, parent in list(target_model.backbone.language_model.named_modules()):
+        for cname, child in list(parent.named_children()):
+            if not isinstance(child, TaskLoRALinear):
+                continue
+            if adapter_name not in child.lora_A:
+                raise KeyError(f"Adapter {adapter_name!r} missing on {parent_path}.{cname}; have {child.adapter_names}")
+            acc_dtype = torch.float64 if child.weight.dtype == torch.float64 else torch.float32
+            w_acc = child.weight.detach().to(dtype=acc_dtype)
+            a_acc = child.lora_A[adapter_name].detach().to(device=w_acc.device, dtype=acc_dtype)
+            b_acc = child.lora_B[adapter_name].detach().to(device=w_acc.device, dtype=acc_dtype)
+            w_merged = (w_acc + child.scaling * (b_acc @ a_acc)).to(dtype=child.weight.dtype).contiguous()
+
+            plain = nn.Linear(
+                child.in_features,
+                child.out_features,
+                bias=(child.bias is not None),
+                device=child.weight.device,
+                dtype=child.weight.dtype,
+            )
+            with torch.no_grad():
+                plain.weight.copy_(w_merged)
+                if plain.bias is not None and child.bias is not None:
+                    plain.bias.copy_(child.bias.detach())
+            setattr(parent, cname, plain)
+
+            full_name = f"{parent_path}.{cname}" if parent_path else cname
+            premerged_tensors[f"{key_prefix}{full_name}.weight"] = w_merged.detach().to(dtype=export_dtype).cpu().contiguous()
+            if plain.bias is not None:
+                premerged_tensors[f"{key_prefix}{full_name}.bias"] = plain.bias.detach().to(dtype=export_dtype).cpu().contiguous()
+
+    if not premerged_tensors:
+        raise ValueError("No TaskLoRALinear layers found under model.backbone.language_model to merge.")
+    if export_premerged_path is not None:
+        out_p = Path(export_premerged_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        save_flat_safetensors(premerged_tensors, out_p)
+    return target_model
+
+
 __all__ = [
     "DEFAULT_EG2_MODEL_ID",
+    "EG2_DEFAULT_ADAPTER_ROLES",
+    "EG2_LORA_ALL7_TARGETS",
+    "EG2_LORA_ATTN_TARGETS",
+    "EG2_LORA_MLP_TARGETS",
+    "EG2_LORA_TARGET_PRESETS",
     "HerbEmbeddingGemma2",
     "HerbEmbeddingGemma2Config",
+    "attach_eg2_task_lora",
     "box_iou_and_giou",
     "build_eg2_param_groups",
     "clamp_valid_box",
+    "compute_eg2_lora_footprint",
     "configure_trainable_arm",
+    "export_eg2_task_lora_adapter",
     "extract_image_grid_shapes",
     "extract_spans_from_offsets",
+    "load_eg2_task_lora_adapter",
+    "merge_eg2_task_lora",
+    "resolve_eg2_lora_targets",
     "find_image_content_spans",
     "format_eg2_prompt",
     "load_eg2_checkpoint",
