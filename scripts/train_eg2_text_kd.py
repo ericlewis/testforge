@@ -73,6 +73,11 @@ EXTRA_KD_FILES: tuple[tuple[str, str], ...] = (
     ("v21_longctx", "v21_longctx_16k_32k_karpo_kd.parquet"),
 )
 
+HERB380_V2_FILES: tuple[tuple[str, str], ...] = (
+    ("h380v2_comm", "herb_380m_v2_pack/herb_380m_v2_commercial_clean.parquet"),
+    ("h380v2_kd", "herb_380m_v2_pack/herb_380m_v2_research_kd.parquet"),
+)
+
 
 def is_english_text_row(raw_row: Mapping[str, Any], prompt: str, state_text: str) -> bool:
     """Filter out explicit non-English rows so gradient capacity stays English-primary."""
@@ -126,7 +131,7 @@ def parsed_example_to_eg2_item(
     """Convert a `parse_tern_parquet_row` output dict into an EG2 training item with keyed maps."""
     dq = ex["question"]
     options = {str(opt.id): str(opt.description or opt.id) for opt in dq.options}
-    if len(options) < 2 or len(options) > 64:
+    if len(options) < 2 or len(options) > 135:
         return None
     gold_map = {str(opt.id): float(p) for opt, p in zip(dq.options, dq.target_probs)}
 
@@ -150,7 +155,8 @@ def parsed_example_to_eg2_item(
     raw_state = ex.get("raw_state")
     state = raw_state if raw_state is not None else ex.get("state_text", "")
     st_len = len(state) if isinstance(state, str) else len(json.dumps(state, ensure_ascii=False))
-    if max_state_chars > 0 and st_len > max_state_chars:
+    hard_cap = max(24000, int(max_state_chars) * 2) if max_state_chars > 0 else 0
+    if hard_cap > 0 and st_len > hard_cap:
         return None
 
     return {
@@ -182,8 +188,26 @@ def _align_map_to_opt_keys(m: Mapping[str, float], kind: str, opt_keys: Sequence
     return [1.0 / max(1, len(opt_keys)) for _ in opt_keys]
 
 
+def _maybe_shuffle_state_dict(state: Any, rng: random.Random, *, force: bool = False) -> Any:
+    """Permute top-level dict keys so EG2 learns state-key-order invariance across all kinds."""
+    if not isinstance(state, Mapping) or len(state) < 2:
+        return state
+    if not force and rng.random() >= 0.50:
+        return state
+    keys = list(state.keys())
+    if force and len(keys) >= 2:
+        first = keys[0]
+        rng.shuffle(keys)
+        if keys[0] == first:
+            keys.append(keys.pop(0))
+    else:
+        rng.shuffle(keys)
+    return {k: state[k] for k in keys}
+
+
 def _maybe_permute_choice_item(item: Mapping[str, Any], rng: random.Random, *, force: bool = False) -> dict[str, Any]:
     out = dict(item)
+    out["state"] = _maybe_shuffle_state_dict(out.get("state"), rng, force=force)
     if out["kind"] != "choice" or len(out["options"]) < 2:
         out["preserve_option_order"] = False
         return out
@@ -292,52 +316,144 @@ def load_english_text_kd_corpus(
     max_state_chars: int = 8000,
     filter_english: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Load English-primary Stage 1/2/3/allow380 + Entity + Replay items cleanly sharded by DDP rank."""
-    raw_rows_with_tags: list[tuple[str, dict[str, Any]]] = []
-
-    def _add_pq(tag: str, p: Path, limit: int, *, exclude_seed9115: bool = False) -> None:
-        if not p.is_file() or limit <= 0:
-            return
-        if exclude_seed9115:
-            all_rows = pq.read_table(p).to_pylist()
-            _hold, tr = _split_disjoint(all_rows, holdout_n=300, seed=9115)
-            rng.shuffle(tr)
-            picked = tr[:limit]
-        else:
-            picked = _sample_parquet_rows(p, limit, rng)
-        for r in picked:
-            raw_rows_with_tags.append((tag, r))
-
-    _add_pq("stage1_v19", data_root / "stage1/v19_stage1_820k_karpo_kd.parquet", max_per_source)
-    _add_pq("stage2_v20", data_root / "stage2_ready/v20_stage2_260k_karpo_kd.parquet", max_per_source)
-    for tag, fn in STAGE3_FILES:
-        _add_pq(f"stage3_{tag}", data_root / "stage3_ready" / fn, max(4000, max_per_source // 3), exclude_seed9115=True)
-    for tag, fn in EXTRA_KD_FILES:
-        _add_pq(tag, data_root / "stage3_ready" / fn, max_per_source, exclude_seed9115=True)
-    _add_pq("replay_longctx", data_root / "replay/replay_longctx_48000.parquet", max_per_source // 2)
-
-    ent_p = data_root / "data_packs/entity_other_v1/train.jsonl"
-    if ent_p.is_file():
-        ent_rows = _load_entity_other_jsonl(ent_p)
-        for _ in range(2):
-            for r in ent_rows:
-                raw_rows_with_tags.append(("entity_other", r))
-
-    # Deterministic shard across DDP ranks BEFORE tokenization to keep RAM & startup minimal
+    """Load English-primary Stage 1/2/3/allow380/h380v2 + Entity + FailureFamily sharded per rank."""
     items: list[dict[str, Any]] = []
     source_counts: dict[str, int] = {}
-    for row_idx, (tag, row) in enumerate(raw_rows_with_tags):
-        if (row_idx % world_size) != rank:
-            continue
-        parsed, _ = parse_tern_parquet_row(row, render_format="compact")
-        for ex in parsed:
-            if filter_english and not is_english_text_row(row, ex["question"].prompt, ex["state_text"]):
+    # Use identical shard-order RNG across DDP ranks so `(seen_valid % world_size) == rank` stays disjoint
+    shared_rng = random.Random(20261203)
+    w_size = max(1, int(world_size))
+
+    def _stream_pq(tag: str, p: Path, limit: int, *, exclude_seed9115: bool = False) -> None:
+        if not p.is_file() or limit <= 0:
+            return
+        pf = pq.ParquetFile(p)
+        total = int(pf.metadata.num_rows)
+        if total <= 0:
+            return
+        holdout_idx: set[int] = set()
+        if exclude_seed9115:
+            idx = list(range(total))
+            random.Random(9115).shuffle(idx)
+            holdout_idx = set(idx[: min(300, total)])
+        rg_counts = [int(pf.metadata.row_group(i).num_rows) for i in range(pf.num_row_groups)]
+        rg_starts: list[int] = []
+        cur = 0
+        for c in rg_counts:
+            rg_starts.append(cur)
+            cur += c
+        rg_order = list(range(pf.num_row_groups))
+        if limit < total:
+            shared_rng.shuffle(rg_order)
+        rank_cap = math.ceil(float(limit) / float(w_size))
+        rank_kept = 0
+        seen_valid = 0
+        for rg_idx in rg_order:
+            base_row = rg_starts[rg_idx]
+            n_rg = rg_counts[rg_idx]
+            row_indices = list(range(n_rg))
+            if limit < total:
+                shared_rng.shuffle(row_indices)
+            keep_local: list[int] = []
+            for local_i in row_indices:
+                global_i = base_row + local_i
+                if global_i in holdout_idx:
+                    continue
+                if (seen_valid % w_size) == rank:
+                    keep_local.append(local_i)
+                    rank_kept += 1
+                seen_valid += 1
+                if rank_kept >= rank_cap:
+                    break
+            if keep_local:
+                rg_tbl = pf.read_row_group(rg_idx)
+                rg_rows = rg_tbl.take(keep_local).to_pylist()
+                for raw in rg_rows:
+                    parsed, _ = parse_tern_parquet_row(raw, render_format="compact")
+                    for ex in parsed:
+                        if filter_english and not is_english_text_row(raw, ex["question"].prompt, ex["state_text"]):
+                            continue
+                        item = parsed_example_to_eg2_item(ex, max_state_chars=max_state_chars)
+                        if item is None:
+                            continue
+                        items.append(item)
+                        source_counts[tag] = source_counts.get(tag, 0) + 1
+            if rank_kept >= rank_cap:
+                return
+
+    def _load_ff_jsonl(p: Path) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for raw_ln in p.read_text(encoding="utf-8").splitlines():
+            if not raw_ln.strip():
                 continue
-            item = parsed_example_to_eg2_item(ex, max_state_chars=max_state_chars)
-            if item is None:
+            r = json.loads(raw_ln)
+            opts = r.get("options")
+            if not isinstance(opts, Mapping) or len(opts) < 2:
                 continue
-            items.append(item)
-            source_counts[tag] = source_counts.get(tag, 0) + 1
+            kind = str(r.get("kind") or "choice").strip().lower()
+            gold_slot = r.get("gold_slot")
+            if gold_slot is None:
+                continue
+            gold_probs = {str(k): (1.0 if str(k) == str(gold_slot) else 0.0) for k in opts.keys()}
+            t_map: dict[str, float] | None = None
+            p_o4 = r.get("p_o4") or r.get("p_o4_base")
+            s2c = r.get("slot_to_choice_id")
+            if isinstance(p_o4, Mapping) and isinstance(s2c, Mapping):
+                t_vec = {str(k): max(0.0, float(p_o4.get(str(s2c.get(str(k), k)), 0.0))) for k in opts.keys()}
+                if sum(t_vec.values()) > 1e-8:
+                    t_map = t_vec
+            row_dict: dict[str, Any] = {
+                "id": str(r.get("id") or f"ff_{len(rows)}"),
+                "source_family": str(r.get("slice") or r.get("source") or "failure_family_step_b"),
+                "state": r.get("state"),
+                "questions": json.dumps(
+                    {
+                        "q0": {
+                            "type": kind,
+                            "instructions": str(r.get("question") or ""),
+                            "criteria": {str(k): v for k, v in opts.items()},
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                "gold": json.dumps({"q0": {"type": kind, "probabilities": gold_probs}}, ensure_ascii=False),
+            }
+            if t_map is not None:
+                row_dict["teacher_probs"] = json.dumps({"q0": t_map}, ensure_ascii=False)
+            rows.append(row_dict)
+        return rows
+
+    def _stream_jsonl(tag: str, p: Path, repeat: int = 1, *, use_ff: bool = False) -> None:
+        if not p.is_file():
+            return
+        rows = _load_ff_jsonl(p) if use_ff else _load_entity_other_jsonl(p)
+        seen = 0
+        for _ in range(max(1, repeat)):
+            for raw in rows:
+                if (seen % w_size) == rank:
+                    parsed, _ = parse_tern_parquet_row(raw, render_format="compact")
+                    for ex in parsed:
+                        if filter_english and not is_english_text_row(raw, ex["question"].prompt, ex["state_text"]):
+                            continue
+                        item = parsed_example_to_eg2_item(ex, max_state_chars=max_state_chars)
+                        if item is None:
+                            continue
+                        items.append(item)
+                        source_counts[tag] = source_counts.get(tag, 0) + 1
+                seen += 1
+
+    _stream_pq("stage1_v19", data_root / "stage1/v19_stage1_820k_karpo_kd.parquet", max_per_source)
+    _stream_pq("stage2_v20", data_root / "stage2_ready/v20_stage2_260k_karpo_kd.parquet", max_per_source)
+    for tag, fn in STAGE3_FILES:
+        _stream_pq(f"stage3_{tag}", data_root / "stage3_ready" / fn, max(4000, max_per_source // 3), exclude_seed9115=True)
+    for tag, fn in EXTRA_KD_FILES:
+        _stream_pq(tag, data_root / "stage3_ready" / fn, max_per_source, exclude_seed9115=True)
+    for tag, fn in HERB380_V2_FILES:
+        _stream_pq(tag, data_root / fn, max_per_source, exclude_seed9115=True)
+    _stream_pq("replay_longctx", data_root / "replay/replay_longctx_48000.parquet", max_per_source // 2)
+
+    _stream_jsonl("entity_other", data_root / "data_packs/entity_other_v1/train.jsonl", repeat=2)
+    _stream_jsonl("failure_family_step_b", data_root / "failure_family_her20_step_b_v1/train.jsonl", repeat=2, use_ff=True)
+
     rng.shuffle(items)
     return items, source_counts
 
@@ -430,7 +546,13 @@ def compute_text_kd_step_loss(
 
     js_val = 0.0
     if float(js_weight) > 0.0 and int(js_pairs) > 0:
-        cands = [it for it in chunk if it["kind"] == "choice" and len(it["options"]) >= 2][: int(js_pairs)]
+        cands_choice = [it for it in chunk if it["kind"] == "choice" and len(it["options"]) >= 2][: int(js_pairs)]
+        cands_state = [
+            it
+            for it in chunk
+            if it["kind"] in ("score", "noul") and isinstance(it.get("state"), Mapping) and len(it["state"]) >= 2
+        ][: max(1, int(js_pairs) // 2)]
+        cands = cands_choice + cands_state
         if cands:
             l_js = compute_permutation_js_loss(
                 model,
@@ -617,8 +739,11 @@ def main(argv: list[str] | None = None) -> int:
             elapsed = time.perf_counter() - t0
             rate = step / max(elapsed, 1e-3)
             eta = (int(args.steps) - step) / max(rate, 1e-6)
+            lr_by_name = {str(pg.get("name", "")): float(pg["lr"]) for pg in optimizer.param_groups}
+            t_lr = lr_by_name.get("trunk_decay", float(optimizer.param_groups[0]["lr"]))
+            h_lr = lr_by_name.get("head_decay", float(optimizer.param_groups[0]["lr"]))
             print(
-                f"[eg2_text_kd] step {step}/{args.steps} lr={optimizer.param_groups[0]['lr']:.2e} "
+                f"[eg2_text_kd] step {step}/{args.steps} lr_trunk={t_lr:.2e} lr_head={h_lr:.2e} "
                 f"psr={agg_stats['psr']:.4f} kd={agg_stats['kd']:.4f} js={agg_stats['js']:.4f} "
                 f"kd_frac={agg_stats['kd_frac']:.2f} ({rate:.2f} step/s, eta={eta:.0f}s)",
                 flush=True,
