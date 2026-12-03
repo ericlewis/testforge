@@ -1,28 +1,40 @@
-\section{Conclusion, Open Receipts \& Stage 2.1/2.2 Roadmap}
+\section{HER-20 Step A Audit, Conclusion \& Open Stage 2.1/2.2 Receipts}
 \label{sec:conclusion}
 
-Herb-EmbeddingGemma2 (\texttt{0634155}) establishes both the promise and the exact multi-task failure boundaries of adapting an open-weights, bridge-free \texttt{744M} multimodal bidirectional encoder into a typed decision engine:
+Herb-EmbeddingGemma2 (\texttt{0634155}, \texttt{abcad68}) establishes both the promise and the exact multi-task, calibration, readout, and data-pipeline boundaries of adapting an open-weights, bridge-free \texttt{744M} multimodal bidirectional encoder into a typed decision engine:
 \begin{itemize}[leftmargin=*,nosep]
   \item \textbf{Bridge-Free Unfreezing Unlocks Capacity, Not Immediate Calibration:} Full-backbone training lifts audio $+39.17$\,pp to $+43.75$\,pp over frozen heads and turns blank-blind vision OOD lifts positive on \texttt{MME} ($+31.0$\,pp) and \texttt{ChartQA-Hard} ($+29.0$\,pp), yet raw \texttt{SEALED150} box geometry ($83.33\%/84.17\%$) hides negative logit bias ($\mu=-0.3485$), capping zero-leak dev-frozen gated \texttt{Acc@50} at \textbf{$68/120 = 56.67\%$ at $1/30 = 3.33\%$ absent FP} (dev-only, no promotion over live \texttt{herb-omni-v3}). Disjoint-dev Platt scaling cuts sealed confidence \texttt{ECE} $0.46166 \rightarrow 0.03901$.
   \item \textbf{Why Joint Contrastive Mixing Broke Grounding:} Stage~\texttt{2.0a} and Stage~\texttt{2.0b} establish that Arm~3's box regression reflects \emph{both} sampling dilution ($16.67\% \rightarrow 12.99\%$ loss weight) and genuine negative gradient interference inside \texttt{vision\_tower\_167m} between \texttt{global\_infonce} and visual tasks (\texttt{vision\_qa} $-0.1728$, \texttt{box} $-0.0534$, negative on $8/8$ batches across the full backbone at $-0.0423$), whereas \texttt{box} and \texttt{vision\_qa} are conflict-free ($+0.0026$).
-  \item \textbf{Long-Context Readout Selection:} On frozen \texttt{full\_unified\_32k} ($N=240$, $2\text{K}\text{--}32\text{K}$), \texttt{all\_layer\_scalar\_mix} led on this frozen diagnostic ($79.17\%$ vs.\ $68.33\%$ \texttt{global\_layers\_only}, $0.30$\,pp CI overlap, $36/60$ vs.\ $34/60$ at $30.7\text{K}$), while unconditioned \texttt{[Q]+[state]+[Q]} prompt sandwiches suffer $-28.33$ to $-40.42$\,pp degradation.
+  \item \textbf{Two-Trunk Long-Context Readout Law:} Across $N=240$ frozen probes ($2\text{K}\text{--}32\text{K}$), \texttt{all\_layer\_scalar\_mix} led on $32\text{K}$-adapted \texttt{full\_unified\_32k} ($79.17\%$ vs.\ $68.33\%$ \texttt{global\_layers\_only}, $0.30$\,pp CI overlap, $36/60$ vs.\ $34/60$ at $30.7\text{K}$), whereas \texttt{5\_query\_conditioned\_layer\_selection} led on non-$32\text{K}$ \texttt{full\_unified} ($65.83\%$, holding $60.0\%$ at $32\text{K}$ and $95.0\%$ on $32\text{K}$ \texttt{choice} vs.\ \texttt{scalar\_mix} $45.0\%$, $5.56$\,pp CI overlap overall). Meanwhile, unconditioned \texttt{[Q]+[state]+[Q]} prompt sandwiches degrade all three tested base readouts on both trunks ($-7.09$ to $-21.67$\,pp on \texttt{full\_unified}; $-28.33$ to $-40.42$\,pp on \texttt{full\_unified\_32k}).
 \end{itemize}
 
-\subsection{Tracked \texttt{[PENDING RECEIPT]} Experiments (No Extrapolation)}
-Per strict living-paper provenance rules, Table~\ref{tab:eg2_pending} records pending Stage~2 receipts that remain explicitly unpopulated until corresponding cluster runs write verified JSON summaries to \texttt{\textasciitilde/bucket/research/}:
+\subsection{HER-20 Step A: Wire-Trace Fix \& Post-Filter Corpus Audit (\texttt{abcad68})}
+Before expanding supervision in Stage~\texttt{2.1} Arm~\texttt{2B}, \texttt{HER-20 Step A} audited end-to-end training-pack ingestion, slot ordering, and loss wiring (\texttt{abcad68}; receipts: \texttt{\textasciitilde/bucket/research/embeddinggemma2\_omni\_v2/stage\_2\_0/her20\_wire\_trace.json}, \texttt{17.01\,s} \texttt{real\_checkpoint\_cuda}, and \texttt{cert\_suite\_v2\_and\_rfc.json}):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Alphabetical \texttt{FamilyView.ordered\_slot\_keys} Score Inversion Bug:} In \texttt{src/testforge/training/invariance\_losses.py}, \texttt{FamilyView.ordered\_slot\_keys} sorted non-\texttt{noul} keys alphabetically, silently inverting ordinal rubrics such as \texttt{["low", "moderate", "high", "critical"]} into \texttt{["critical", "high", "low", "moderate"]} and corrupting ordinal \texttt{gold\_idx} and ranked probability score (\texttt{RPS}) targets. Commit \texttt{abcad68} preserves insertion order for \texttt{score} (paired with \texttt{\_extract\_gold\_id}, \texttt{\_extract\_gold\_target\_vector}, and \texttt{\_adapt\_stage\_questions} fixes across \texttt{scripts/train\_embeddinggemma2\_omni.py}, \texttt{src/testforge/data/master\_pack.py}, and \texttt{scripts/build\_failure\_family\_pack\_v1.py}). On the live wire-trace (\texttt{her20\_wire\_trace.json}, \texttt{status: PASS}), $3/3$ \texttt{stage\_edge\_traces} flipped \texttt{old\_target\_kept=false} $\rightarrow$ \texttt{new\_target\_kept=true}, $4/4$ \texttt{score\_order\_checks} passed \texttt{ordinal\_rank\_aligned=true} with \texttt{track1a\_clef\_score\_preserved\_order} = \texttt{["low", "moderate", "high", "critical"]} and \texttt{rps\_ordinal\_distance\_delta} $= 0.45868$, and probe evaluation lifted \texttt{evidence\_grounding} (\texttt{acc\_all} $0.25 \rightarrow 0.3333$, \texttt{cf\_target\_acc} $0.25 \rightarrow 0.50$) and \texttt{ordinal\_scoring} (\texttt{acc\_all} $0.25 \rightarrow 0.4167$).
+  \item \textbf{Commercial-Clean \& Failure-Family Corpus Audit:} Auditing the Phase~1 data pools confirms zero silent parser row drops alongside two structural coverage gaps:
+  \begin{itemize}[leftmargin=*,nosep]
+    \item \texttt{herb\_380m\_v3\_commercial\_clean.parquet}: \textbf{$176{,}791$ total rows} ($128{,}437$ \texttt{choice}, $43{,}494$ \texttt{noul}, $4{,}860$ \texttt{score} all from \texttt{nvidia\_helpsteer2}), \textbf{$0$ silent drops} (\texttt{pre\_fix\_drops = \{\}}, \texttt{post\_fix\_drops = \{\}}, $176{,}791$ kept), and \textbf{\texttt{explicit\_evidence\_source\_rows = 0}}.
+    \item \texttt{failure\_family\_no\_teacher\_v1}: \textbf{$8{,}746$ total rows} (\texttt{train}: $7{,}882$ rows / $1{,}482$ families across $822$ \texttt{choice}, $625$ \texttt{noul}, $35$ \texttt{score}; \texttt{val}: $864$ rows / $164$ families across $91$ \texttt{choice}, $68$ \texttt{noul}, $5$ \texttt{score}), \textbf{$0$ \texttt{explicit\_evidence\_grounding\_families}} in both splits, and \textbf{$40$ total \texttt{score} families ($35$ train + $5$ val) populated exclusively with extreme \texttt{'0'/'4'} values} (\texttt{train}: \texttt{'0'}=$19$, \texttt{'4'}=$16$; \texttt{val}: \texttt{'0'}=$1$, \texttt{'4'}=$4$). Meanwhile, \texttt{failure\_family\_pack\_v1} and \texttt{herb\_invariance\_v1} are \texttt{NOT\_PRESENT} under \texttt{\textasciitilde/bucket/data\_packs/}.
+  \end{itemize}
+\end{enumerate}
+
+\subsection{Tracked \texttt{[PENDING RECEIPT]} Experiments \& Cert Suite v2 (No Extrapolation)}
+Zero-spend Cert Suite v2 preparation (\texttt{cert\_suite\_v2\_and\_rfc.json}) has verified \texttt{GO} ($0$ firewall violations) across all $7$ Phase~1 train packs plus \texttt{audio\_decision\_sealed\_v1} ($240$ rows, $37{,}651$ firewall hashes) and materialized zero-collision manifests for \texttt{multi\_image\_box\_cert\_v2} ($400$ unique scenes: $200$ present, $200$ absent, $0$ scene collisions vs.\ \texttt{SEALED150} and \texttt{dev\_cal\_v2}) and \texttt{needle\_32k\_cert\_v2\_manifest} ($240$ items, \texttt{seed=20261299}). Per strict provenance rules, Table~\ref{tab:eg2_pending} tracks remaining pending receipts that stay unpopulated until cluster runs archive verified JSON summaries:
 
 \begin{table}[h]
 \centering
-\caption{Pending Stage~2 diagnostics and remediation runs tracked for future revisions.}
+\caption{Pending Cert Suite v2 harvests and Stage~\texttt{2.1/2.2} remediation runs tracked for future revisions.}
 \label{tab:eg2_pending}
 \small
 \begin{tabular}{@{}lll@{}}
 \toprule
-\textbf{Stage / Arm} & \textbf{Targeted Hypothesis / Mechanism} & \textbf{Receipt Status} \\
+\textbf{Stage / Deliverable} & \textbf{Targeted Hypothesis / Specification} & \textbf{Receipt Status} \\
 \midrule
-Stage~\texttt{2.0c} (\texttt{full\_unified}) & Baseline non-32K trunk comparison on $20$-pos $\times$ $\{2\text{K}\text{--}32\text{K}\}$ grid & \texttt{[PENDING RECEIPT]} \\
-Stage~\texttt{2.1/2.2} (\textbf{Arms 2A--2G}) & Decoupled \texttt{global\_infonce} vision-tower stop-grad, parity box weight, & \texttt{[PENDING RECEIPT]} \\
- & joint Platt/calibration head training, and sandwich prompt pre-training & \\
+\texttt{real\_box\_cert\_v2} & $120{+}120$ held-out non-train COCO/RefCOCO+ scenes + overlap audit & \texttt{[PENDING RECEIPT]} \\
+\texttt{realworld\_multimodal\_v2} & $\ge 120$ fresh real-world multimodal scenes ($\le \pm 9.0$\,pp $95\%$ CI) & \texttt{[PENDING RECEIPT]} \\
+Stage~\texttt{2.1/2.2} (\textbf{Arms 2A--2G}) & Matched control (\texttt{2A}), \texttt{HER-20} failure fix (\texttt{2B}), decoupled InfoNCE & \texttt{[PENDING RECEIPT]} \\
+ & + \texttt{PCGrad} (\texttt{2C}), spatial distill (\texttt{2D}), calibration/sandwich (\texttt{2E--2G}) & \\
 \bottomrule
 \end{tabular}
 \end{table}

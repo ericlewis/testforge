@@ -1,50 +1,68 @@
-\section{Stage 2.0c Halftime: Long-Context Layer Readout \& Prompt Sensitivity}
+\section{Stage 2.0c Complete: Two-Trunk Long-Context Layer Readouts \& Prompt Sensitivity}
 \label{sec:stage2c}
 
-Recall that Arm~4 (\texttt{full\_unified\_32k}) passed $100\%$ of short, start, and end \texttt{needle\_32k} checks yet scored $0\%$ on the $27.9\text{K}$ middle probe (\S\ref{sec:phase1}). Stage~\texttt{2.0c} systematically evaluates five frozen-trunk readout architectures and an orthogonal prompt-formatting factor across a dense $20$-position $\times$ $\{2\text{K}, 8\text{K}, 16\text{K}, 32\text{K}\}$ evaluation grid ($60$ items/length, $3$/position, $N=240$ total, $8$ training positions, $160$ probe steps; \texttt{stage2\_c\_results.json}). Currently verified receipts cover the frozen \texttt{full\_unified\_32k} trunk (\texttt{2006.36\,s}); the paired \texttt{full\_unified} trunk run remains \texttt{[PENDING RECEIPT]}.
+Recall that Arm~4 (\texttt{full\_unified\_32k}) passed $100\%$ of short, start, and end \texttt{needle\_32k} checks yet scored $0\%$ on the $27.9\text{K}$ middle probe (\S\ref{sec:phase1}). Stage~\texttt{2.0c} evaluates five frozen-trunk readout architectures and an orthogonal prompt-formatting factor across \emph{both} Phase~1 full-backbone trunks---\texttt{full\_unified\_32k} (\texttt{2006.36\,s}) and baseline non-$32\text{K}$ \texttt{full\_unified} (\texttt{2016.53\,s})---on a dense $20$-position $\times$ $\{2\text{K}, 8\text{K}, 16\text{K}, 32\text{K}\}$ grid ($60$ items/length, $3$/position, $N=240$ total, $8$ training positions, $160$ probe steps; receipt: \texttt{\textasciitilde/bucket/research/embeddinggemma2\_omni\_v2/stage\_2\_0/stage2\_c\_results.json}).
 
-\subsection{Checkpoint Scalar Mix \& Factor A: Layer Selection}
-In the Phase~1 \texttt{full\_unified\_32k} checkpoint, learned \texttt{LayerScalarMix} weights over odd layers $\{1,3,\dots,23\}$ are strongly monotone-late: $\{1:0.0024,\; 3:0.0039,\; 5:0.0061,\; 7:0.0097,\; 9:0.0153,\; 11:0.0241,\; 13:0.0384,\; 15:0.0604,\; 17:0.0943,\; 19:0.1480,\; 21:0.2320,\; 23:0.3654\}$ ($84.0\%$ mass on layers $17\text{--}23$).
+\subsection{Checkpoint Scalar Mix \& Factor A: Trunk-Dependent Layer Selection}
+In \emph{both} Phase~1 trunks, learned \texttt{LayerScalarMix} weights over odd layers $\{1,3,\dots,23\}$ are strongly monotone-late: \texttt{full\_unified\_32k} places $84.0\%$ mass on layers $17\text{--}23$ ($\{17:0.0943,\; 19:0.1480,\; 21:0.2320,\; 23:0.3654\}$), and baseline \texttt{full\_unified} places $83.92\%$ mass on layers $17\text{--}23$ ($\{1:0.0024,\; 3:0.0038,\; 5:0.0060,\; 7:0.0096,\; 9:0.0152,\; 11:0.0242,\; 13:0.0391,\; 15:0.0605,\; 17:0.0936,\; 19:0.1458,\; 21:0.2284,\; 23:0.3714\}$).
 
-Evaluating frozen-trunk probes on normal prompt formatting (Table~\ref{tab:stage2c_readouts}), \textbf{\texttt{all\_layer\_scalar\_mix} led on this frozen diagnostic} at $\mathbf{79.17\%}$ ($190/240$, $95\%$ Wilson CI $[73.59\%, 83.83\%]$; zero-shot $74.58\%$), ahead of \texttt{learned\_global\_local\_gating} ($74.17\%$ [$68.28\%, 79.29\%$]), \texttt{final\_layer\_only} ($71.67\%$ [$65.66\%, 76.99\%$]), \texttt{global\_layers\_only} ($68.33\%$ [$62.20\%, 73.89\%$]), and \texttt{query\_conditioned\_layer\_selection} ($67.08\%$ [$60.91\%, 72.72\%$]). We emphasize two statistical cautions:
+Comparing Factor~A across both frozen trunks (Table~\ref{tab:stage2c_readouts}) yields a critical regime interaction:
 \begin{itemize}[leftmargin=*,nosep]
-  \item \textbf{Tight CI Boundary at $240$ Items:} Between \texttt{1\_all\_layer\_scalar\_mix} ($[73.59\%, 83.83\%]$) and \texttt{2\_global\_layers\_only} ($[62.20\%, 73.89\%]$), overall Wilson CIs retain a \textbf{$0.30$\,pp overlap}; at the longest $32{,}768$ nominal bin (actual mean \textbf{$30.7\text{K}$} [$30{,}696.7$] tokens), the difference narrows to \textbf{$36/60$ ($60.00\%$) vs.\ $34/60$ ($56.67\%$)}, while middle-bucket accuracy at $30.7\text{K}$ stays $\le 50\%$ across every readout.
-  \item \textbf{Length-Adaptive Global Gate Shift:} Notably, \texttt{4\_learned\_global\_local\_gating} spontaneously shifts mean global gate weight monotonically upward with context length (\texttt{gate\_global\_mean} $= 0.4825$ @ $1.87\text{K} \rightarrow 0.5774$ @ $7.65\text{K} \rightarrow 0.6307$ @ $15.32\text{K} \rightarrow 0.6767$ @ $30.70\text{K}$), even though fixed scalar mix still retains the edge under frozen-$160$-step probing.
+  \item \textbf{\texttt{full\_unified\_32k} (32K-Adapted Trunk): \texttt{all\_layer\_scalar\_mix} Led on This Frozen Diagnostic.} \texttt{1\_all\_layer\_scalar\_mix} reached $\mathbf{79.17\%}$ ($190/240$, $95\%$ Wilson CI $[73.59\%, 83.83\%]$; zero-shot $74.58\%$), ahead of \texttt{learned\_global\_local\_gating} ($74.17\%$ [$68.28\%, 79.29\%$]), \texttt{final\_layer\_only} ($71.67\%$ [$65.66\%, 76.99\%$]), \texttt{global\_layers\_only} ($68.33\%$ [$62.20\%, 73.89\%$]), and \texttt{query\_conditioned\_layer\_selection} ($67.08\%$ [$60.91\%, 72.72\%$]). Between \texttt{1\_all\_layer\_scalar\_mix} ($[73.59\%, 83.83\%]$) and \texttt{2\_global\_layers\_only} ($[62.20\%, 73.89\%]$), Wilson CIs retain a \textbf{$0.30$\,pp overlap}; at the $32{,}768$ nominal bin (actual mean \textbf{$30.7\text{K}$} [$30{,}696.7$] tokens), the difference narrows to \textbf{$36/60$ ($60.00\%$) vs.\ $34/60$ ($56.67\%$)}, while middle-bucket accuracy at $30.7\text{K}$ stays $\le 50\%$ across every readout. Notably, \texttt{4\_learned\_global\_local\_gating} shifts \texttt{gate\_global\_mean} upward with length ($0.4825 \rightarrow 0.5774 \rightarrow 0.6307 \rightarrow 0.6767$).
+  \item \textbf{\texttt{full\_unified} (Non-32K Trunk): \texttt{query\_conditioned\_layer\_selection} Leads Cleanly at $32\text{K}$.} Without Phase~1 $32\text{K}$ adaptation, \textbf{\texttt{5\_query\_conditioned\_layer\_selection} leads this frozen diagnostic at $\mathbf{65.83\%}$ ($158/240$, $[59.63\%, 71.54\%]$)}, holding \textbf{$60.00\%$ ($36/60$, $[47.37\%, 71.43\%]$) at $32\text{K}$} and \textbf{$95.0\%$ on $32\text{K}$ \texttt{choice}} ($50.0\%$ \texttt{noul}, $35.0\%$ \texttt{score}). By contrast, \texttt{1\_all\_layer\_scalar\_mix} drops to $59.17\%$ ($142/240$, $[52.85\%, 65.19\%]$; zero-shot $48.75\%$) and collapses to \textbf{$45.00\%$ ($27/60$)} at $32\text{K}$ ($45.0\%$ on $32\text{K}$ \texttt{choice}), followed by \texttt{2\_global\_layers\_only} ($57.50\%$ [$51.18\%, 63.59\%$], $43.33\%$ at $32\text{K}$), \texttt{4\_learned\_global\_local\_gating} ($55.83\%$, $36.67\%$ at $32\text{K}$), and \texttt{3\_final\_layer\_only} ($54.17\%$, $35.00\%$ at $32\text{K}$). Consistent with our tight-sample guardrail, overall Wilson CIs between \texttt{5\_query\_conditioned} and \texttt{1\_all\_layer\_scalar\_mix} overlap by \textbf{$5.56$\,pp} ($[59.63\%, 71.54\%]$ vs.\ $[52.85\%, 65.19\%]$) under $160$-step frozen probing, though $32\text{K}$ \texttt{choice} opens a $+50.0$\,pp margin ($95.0\%$ vs.\ $45.0\%$).
 \end{itemize}
 
 \begin{table}[t]
 \centering
-\caption{Stage~\texttt{2.0c} Factor~A (frozen \texttt{full\_unified\_32k} trunk, normal prompt format, $N=240$, \texttt{stage2\_c\_summary.md} / \texttt{stage2\_c\_results.json}). Note $0.30$\,pp CI overlap between scalar mix and global-only and $36/60$ vs.\ $34/60$ at $30.7\text{K}$ actual tokens.}
+\caption{Stage~\texttt{2.0c} Factor~A across \emph{both} frozen trunks (normal prompt format, $N=240$, \texttt{stage2\_c\_results.json}). CIs retain $0.30$\,pp overlap on \texttt{full\_unified\_32k} (scalar mix vs.\ global-only) and $5.56$\,pp overlap overall on \texttt{full\_unified} (query-conditioned vs.\ scalar mix).}
 \label{tab:stage2c_readouts}
 \small
 \begin{tabular}{@{}lcccccc@{}}
 \toprule
 \textbf{Frozen-Trunk Readout} & \textbf{Zero-Shot} & \textbf{Probe All [$95\%$ CI]} & \textbf{$2\text{K}$ ($1.87\text{K}$)} & \textbf{$8\text{K}$ ($7.65\text{K}$)} & \textbf{$16\text{K}$ ($15.32\text{K}$)} & \textbf{$32\text{K}$ ($30.70\text{K}$)} \\
 \midrule
+\multicolumn{7}{l}{\textit{Trunk~A: \texttt{full\_unified\_32k} (Phase~1 $32\text{K}$-adapted; \texttt{2006.36\,s})}} \\
 \texttt{1\_all\_layer\_scalar\_mix} & $74.58\%$ & \textbf{79.17\%} [$73.6, 83.8$] & \textbf{88.33\%} ($53/60$) & \textbf{90.00\%} ($54/60$) & \textbf{78.33\%} ($47/60$) & \textbf{60.00\%} ($36/60$) \\
 \texttt{4\_learned\_global\_local\_gating} & --- & $74.17\%$ [$68.3, 79.3$] & $78.33\%$ ($47/60$) & $85.00\%$ ($51/60$) & $75.00\%$ ($45/60$) & $58.33\%$ ($35/60$) \\
 \texttt{3\_final\_layer\_only} & $61.25\%$ & $71.67\%$ [$65.7, 77.0$] & $70.00\%$ ($42/60$) & $88.33\%$ ($53/60$) & $71.67\%$ ($43/60$) & $56.67\%$ ($34/60$) \\
 \texttt{2\_global\_layers\_only} & $72.08\%$ & $68.33\%$ [$62.2, 73.9$] & $61.67\%$ ($37/60$) & $81.67\%$ ($49/60$) & $73.33\%$ ($44/60$) & $56.67\%$ ($34/60$) \\
 \texttt{5\_query\_conditioned\_selection} & --- & $67.08\%$ [$60.9, 72.7$] & $56.67\%$ ($34/60$) & $80.00\%$ ($48/60$) & $71.67\%$ ($43/60$) & \textbf{60.00\%} ($36/60$) \\
+\midrule
+\multicolumn{7}{l}{\textit{Trunk~B: \texttt{full\_unified} (Baseline non-$32\text{K}$ trunk; \texttt{2016.53\,s})}} \\
+\texttt{5\_query\_conditioned\_selection} & --- & \textbf{65.83\%} [$59.6, 71.5$] & \textbf{78.33\%} ($47/60$) & \textbf{65.00\%} ($39/60$) & \textbf{60.00\%} ($36/60$) & \textbf{60.00\%} ($36/60$)$^\dagger$ \\
+\texttt{1\_all\_layer\_scalar\_mix} & $48.75\%$ & $59.17\%$ [$52.9, 65.2$] & \textbf{78.33\%} ($47/60$) & $58.33\%$ ($35/60$) & $55.00\%$ ($33/60$) & $45.00\%$ ($27/60$)$^\dagger$ \\
+\texttt{2\_global\_layers\_only} & $27.08\%$ & $57.50\%$ [$51.2, 63.6$] & $76.67\%$ ($46/60$) & $55.00\%$ ($33/60$) & $55.00\%$ ($33/60$) & $43.33\%$ ($26/60$) \\
+\texttt{4\_learned\_global\_local\_gating} & --- & $55.83\%$ [$49.5, 62.0$] & \textbf{78.33\%} ($47/60$) & $58.33\%$ ($35/60$) & $50.00\%$ ($30/60$) & $36.67\%$ ($22/60$) \\
+\texttt{3\_final\_layer\_only} & $21.67\%$ & $54.17\%$ [$47.9, 60.4$] & $75.00\%$ ($45/60$) & $55.00\%$ ($33/60$) & $51.67\%$ ($31/60$) & $35.00\%$ ($21/60$) \\
 \bottomrule
+\multicolumn{7}{l}{\footnotesize $^\dagger$At $32\text{K}$ on \texttt{full\_unified}, \texttt{choice} reaches $95.0\%$ under \texttt{5\_query\_conditioned\_selection} vs.\ $45.0\%$ under \texttt{1\_all\_layer\_scalar\_mix}.}
 \end{tabular}
 \end{table}
 
-\subsection{Factor B: Orthogonal Query-Sandwich Failure \& Runtime Decomposition}
-Appending a prefix question copy (\texttt{[Q]+[state]+[Q]}, \texttt{sandwich} format, adding only $+52$ tokens and $+3.77$\,ms at $2\text{K}$ / $+123.57$\,ms at $32\text{K}$) severely degrades \emph{every} frozen readout across all four context lengths (Table~\ref{tab:stage2c_sandwich}): \texttt{all\_layer\_scalar\_mix} drops \textbf{$-40.42$\,pp} ($79.17\% \rightarrow 38.75\%$, $93/240$), \texttt{final\_layer\_only} drops \textbf{$-32.50$\,pp} ($71.67\% \rightarrow 39.17\%$, $94/240$), and \texttt{global\_layers\_only} drops \textbf{$-28.33$\,pp} ($68.33\% \rightarrow 40.00\%$, $96/240$). Because Phase~1 trained exclusively on trailing-query formatting without query-sandwich data, frozen $5:1$ local/global representations suffer position/prompt distribution mismatch when exposed to prepended query spans ($-23.3$ to $-63.3$\,pp at $2\text{K}\text{--}8\text{K}$). Meanwhile, latency profiling confirms the backbone dominates compute ($81.30 \rightarrow 621.68 \rightarrow 2{,}130.93 \rightarrow 7{,}271.73$\,ms from $1.87\text{K}$ to $30.70\text{K}$ tokens), while all five head readouts remain $O(1)$ at $4.11\text{--}7.00$\,ms.
+\subsection{Factor B: Orthogonal Query-Sandwich Failure Across Both Trunks \& Runtime}
+Appending a prefix question copy (\texttt{[Q]+[state]+[Q]}, \texttt{sandwich} format, adding only $+52$ tokens and $+1.13\text{--}3.77$\,ms at $2\text{K}$ / $+123.57$\,ms at $32\text{K}$) degrades \emph{every} tested base readout on \emph{both} frozen trunks (Table~\ref{tab:stage2c_sandwich}):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{On \texttt{full\_unified\_32k}:} \texttt{all\_layer\_scalar\_mix} drops \textbf{$-40.42$\,pp} ($79.17\% \rightarrow 38.75\%$, $93/240$), \texttt{final\_layer\_only} drops \textbf{$-32.50$\,pp} ($71.67\% \rightarrow 39.17\%$, $94/240$), and \texttt{global\_layers\_only} drops \textbf{$-28.33$\,pp} ($68.33\% \rightarrow 40.00\%$, $96/240$).
+  \item \textbf{On \texttt{full\_unified}:} \texttt{all\_layer\_scalar\_mix} drops \textbf{$-21.67$\,pp} ($59.17\% \rightarrow 37.50\%$, $90/240$), \texttt{global\_layers\_only} drops \textbf{$-13.75$\,pp} ($57.50\% \rightarrow 43.75\%$, $105/240$), and \texttt{final\_layer\_only} drops \textbf{$-7.09$\,pp} ($54.17\% \rightarrow 47.08\%$, $113/240$).
+\end{itemize}
+Because neither Phase~1 trunk saw query-sandwich training examples, frozen $5:1$ local/global representations suffer prompt-position mismatch whenever prepended query spans are injected at inference time ($-23.3$ to $-63.3$\,pp across $2\text{K}\text{--}8\text{K}$). Meanwhile, latency profiling confirms the backbone dominates compute ($81.30 \rightarrow 621.68 \rightarrow 2{,}130.93 \rightarrow 7{,}271.73$\,ms on \texttt{full\_unified\_32k} from $1.87\text{K}$ to $30.70\text{K}$ tokens), while all five head readouts remain $O(1)$ at $4.11\text{--}7.03$\,ms.
 
 \begin{table}[t]
 \centering
-\caption{Stage~\texttt{2.0c} Factor~B: paired normal vs.\ \texttt{[Q]+[state]+[Q]} sandwich probes on frozen \texttt{full\_unified\_32k} ($N=240$).}
+\caption{Stage~\texttt{2.0c} Factor~B: paired normal vs.\ \texttt{[Q]+[state]+[Q]} sandwich probes across both frozen trunks ($N=240$, \texttt{stage2\_c\_results.json}).}
 \label{tab:stage2c_sandwich}
 \small
-\begin{tabular}{@{}lcccc@{}}
+\begin{tabular}{@{}llcccc@{}}
 \toprule
-\textbf{Base Layer Readout} & \textbf{Normal [$95\%$ CI]} & \textbf{Sandwich [$95\%$ CI]} & \textbf{Overall $\Delta$} & \textbf{Per-Length $\Delta$ ($2\text{K} / 8\text{K} / 16\text{K} / 32\text{K}$)} \\
+\textbf{Trunk} & \textbf{Base Layer Readout} & \textbf{Normal [$95\%$ CI]} & \textbf{Sandwich [$95\%$ CI]} & \textbf{Overall $\Delta$} & \textbf{Per-Length $\Delta$ ($2\text{K} / 8\text{K} / 16\text{K} / 32\text{K}$)} \\
 \midrule
-\texttt{all\_layer\_scalar\_mix} & $79.17\%$ [$73.6, 83.8$] & $38.75\%$ [$32.8, 45.0$] & \textbf{$-40.42$\,pp} & $-48.3 / -63.3 / -30.0 / -20.0$\,pp \\
-\texttt{global\_layers\_only} & $68.33\%$ [$62.2, 73.9$] & $40.00\%$ [$34.0, 46.3$] & \textbf{$-28.33$\,pp} & $-23.3 / -43.3 / -33.3 / -13.3$\,pp \\
-\texttt{final\_layer\_only} & $71.67\%$ [$65.7, 77.0$] & $39.17\%$ [$33.2, 45.5$] & \textbf{$-32.50$\,pp} & $-26.7 / -60.0 / -33.3 / -10.0$\,pp \\
+\texttt{full\_unified\_32k} & \texttt{all\_layer\_scalar\_mix} & $79.17\%$ [$73.6, 83.8$] & $38.75\%$ [$32.8, 45.0$] & \textbf{$-40.42$\,pp} & $-48.3 / -63.3 / -30.0 / -20.0$\,pp \\
+\texttt{full\_unified\_32k} & \texttt{global\_layers\_only} & $68.33\%$ [$62.2, 73.9$] & $40.00\%$ [$34.0, 46.3$] & \textbf{$-28.33$\,pp} & $-23.3 / -43.3 / -33.3 / -13.3$\,pp \\
+\texttt{full\_unified\_32k} & \texttt{final\_layer\_only} & $71.67\%$ [$65.7, 77.0$] & $39.17\%$ [$33.2, 45.5$] & \textbf{$-32.50$\,pp} & $-26.7 / -60.0 / -33.3 / -10.0$\,pp \\
+\midrule
+\texttt{full\_unified} & \texttt{all\_layer\_scalar\_mix} & $59.17\%$ [$52.9, 65.2$] & $37.50\%$ [$31.6, 43.8$] & \textbf{$-21.67$\,pp} & $-31.66 / -23.33 / -18.33 / -13.33$\,pp \\
+\texttt{full\_unified} & \texttt{global\_layers\_only} & $57.50\%$ [$51.2, 63.6$] & $43.75\%$ [$37.6, 50.1$] & \textbf{$-13.75$\,pp} & $-26.67 / -10.00 / -11.67 / -6.66$\,pp \\
+\texttt{full\_unified} & \texttt{final\_layer\_only} & $54.17\%$ [$47.9, 60.4$] & $47.08\%$ [$40.9, 53.4$] & \textbf{$-7.09$\,pp} & $-23.33 / +6.67 / -13.34 / +1.67$\,pp \\
 \bottomrule
 \end{tabular}
 \end{table}
