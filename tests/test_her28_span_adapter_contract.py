@@ -365,6 +365,19 @@ class Her28SpanAdapterContractTests(unittest.TestCase):
         ):
             self.assertIn(expected_span_rs, span_head_rs)
 
+    def test_empirical_router_lora_retirement_justification(self) -> None:
+        for snippet in (
+            "4336a3e",
+            "20.8%",
+            "8.3%",
+            "87.5%",
+            "$1.601",
+            "25.0%",
+            "false-local-resolve",
+            "router` LoRA",
+        ):
+            self.assertIn(snippet, self.spec_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,11 @@ While `HER-16` + `HER-23` cover `noul`, `choice`, `score`, multimodal `vision`/`
 1. **Token-level extraction (`"type": "span"` across `pii`, `ner`, `evidence`, `hallucination`, `custom`):** served live on `herb-150m-rs` via `TaskLoRALinear` + `SpanBilinearHead`.
 2. **Domain-specialized gated `TaskLoRA` adapters (`adapter: "router"` and `adapter: "guardrail_tool"`):** served live on `herb-150m-rs` with `0.000000` off-adapter diff.
 
-Until `HER-28` lands parity and passes the `eval_eg2_api_parity.py` **`FULL_3_TO_1_READY`** gate, Stage 1 consolidation keeps `herb-150m-rs` alongside EG2 (`-33%` COGS, `$1.60/hr`); passing `HER-28` unlocks Stage 2 full retirement (`$0.80/hr`, **`-67%` COGS**).
+Until `HER-28` lands parity and passes the `eval_eg2_api_parity.py` **`FULL_3_TO_1_READY`** gate, Stage 1 consolidation keeps `herb-150m-rs` alongside EG2 (`-33%` COGS, `$1.60/hr`); passing `HER-28` unlocks Stage 2 full retirement (`$0.80/hr`, **`-67%` COGS** — a hypothetical single-replica compute upper bound pending mixed concurrency/HA `min_replica=2` policy).
+
+### 1.1 Empirical Motivation: Live Shadow Replay (`4336a3e`, `no-store`)
+
+Live read-only shadow replay across `n=24` paired `core` routing/guardrail workflows (`examples/agent_call_reduction_eval.py`, commit `4336a3e`, `Cache-Control: no-store`, simulated `$0.00373 / 1,200 ms` frontier fallback) provides direct empirical justification for keeping `router` LoRA parity as a mandatory retirement gate for `herb-150m-rs`: incumbent `deterministic_router` incurs **`20.8%`** wrong actions (`5/24`: `2` false-local-resolve + `3` missed jailbreaks, `79.2%` correct completion, `$2.159` per `1,000` correct workflows), whereas live **`herb-150m`** (`router` + `span` LoRA) eliminates all missed jailbreaks (`0` missed-JB), cuts wrong actions to **`8.3%`** (`2` false-local-resolve), lifts correct completion to **`87.5%`**, and lowers cost per `1,000` correct workflows to **`$1.601`** (vs. `$3.730` Frontier-Only). By contrast, unadapted zero-shot **`herb-380m`** (without a `router` LoRA) blocks all `8/8` jailbreaks (`0` missed-JB) yet over-blocks `5/8` safe `core` `grounded_synthesis` queries—suffering **`25.0%`** false-local-resolve wrong actions (`6/24`, `75.0%` correct completion)—demonstrating that general zero-shot prompting alone cannot safely replace `router` LoRA specialization.
 
 ---
 
