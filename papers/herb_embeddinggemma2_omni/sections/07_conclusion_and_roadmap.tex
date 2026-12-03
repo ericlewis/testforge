@@ -1,7 +1,7 @@
 \section{HER-20 Diagnostics, Full Candle Parity \& Open Stage 2.1/2.2 Receipts}
 \label{sec:conclusion}
 
-Herb-EmbeddingGemma2 (\texttt{0634155}, \texttt{abcad68}, \texttt{e7f3f8b}, \texttt{0546590}, \texttt{128f23d}) establishes both the promise and the exact multi-task, calibration, readout, and data-pipeline boundaries of adapting an open-weights, bridge-free \texttt{744M} multimodal bidirectional encoder into a typed decision engine:
+Herb-EmbeddingGemma2 (\texttt{0634155}, \texttt{abcad68}, \texttt{e7f3f8b}, \texttt{e73d7c2}, \texttt{0546590}, \texttt{128f23d}) establishes both the promise and the exact multi-task, calibration, readout, and data-pipeline boundaries of adapting an open-weights, bridge-free \texttt{744M} multimodal bidirectional encoder into a typed decision engine:
 \begin{itemize}[leftmargin=*,nosep]
   \item \textbf{Bridge-Free Unfreezing Unlocks Capacity, Not Immediate Calibration:} Full-backbone training lifts audio $+39.17$\,pp to $+43.75$\,pp over frozen heads and turns blank-blind vision OOD lifts positive on \texttt{MME} ($+31.0$\,pp) and \texttt{ChartQA-Hard} ($+29.0$\,pp), yet raw \texttt{SEALED150} box geometry ($83.33\%/84.17\%$) hides negative logit bias ($\mu=-0.3485$), capping zero-leak dev-frozen gated \texttt{Acc@50} at \textbf{$68/120 = 56.67\%$ at $1/30 = 3.33\%$ absent FP} (dev-only, no promotion over live \texttt{herb-omni-v3}). Disjoint-dev Platt scaling cuts sealed confidence \texttt{ECE} $0.46166 \rightarrow 0.03901$.
   \item \textbf{Why Joint Contrastive Mixing Broke Grounding:} Stage~\texttt{2.0a} and Stage~\texttt{2.0b} establish that Arm~3's box regression reflects \emph{both} sampling dilution ($16.67\% \rightarrow 12.99\%$ loss weight) and genuine negative gradient interference inside \texttt{vision\_tower\_167m} between \texttt{global\_infonce} and visual tasks (\texttt{vision\_qa} $-0.1728$, \texttt{box} $-0.0534$, negative on $8/8$ batches across the full backbone at $-0.0423$), whereas \texttt{box} and \texttt{vision\_qa} are conflict-free ($+0.0026$).
@@ -38,25 +38,66 @@ Under \texttt{HER-26} (\texttt{e7f3f8b}; \texttt{scripts/diag\_eg2\_stage2\_d.py
 \begin{itemize}[leftmargin=*,nosep]
   \item \textbf{Zero-Overlap Box \& Multimodal Panels ($N_{\text{pos}}=360, N_{\text{neg}}=520$ box scenes):} \texttt{real\_box\_cert\_v2} harvests $160$ present + $320$ absent scenes ($160$ hard + $160$ cross-scene, deduplicated by \texttt{coco\_image\_id} from \texttt{lmms-lab/RefCOCOplus} \texttt{val/testA/testB}); \texttt{multi\_image\_box\_cert\_v2} fixes $200$ present + $200$ absent unique scenes (\texttt{seed=20261215}), yielding exact one-sided $95\%$ Clopper-Pearson upper bounds of $0/320 \le 0.93\%$ (real) and $0/520 \le 0.57\%$ (combined). \texttt{realworld\_multimodal\_v2} harvests $160$ real-world paired scenes ($40$ each from \texttt{ChartQA val}, \texttt{TextVQA val}, \texttt{MME tail}, and \texttt{MMStar tail}), and \texttt{needle\_32k\_cert\_v2\_manifest} spans $240$ items (\texttt{seed=20261299}).
   \item \textbf{Live Prod \texttt{herb-omni-v3} Baseline on Cert Suite v2:} Evaluating live deployed \texttt{herb-omni-v3} across the harvested panels establishes concrete non-regression floors and motivates why real-scene abstention and visual grounding remain critical gates: \texttt{real\_box\_cert\_v2} ($160{+}320$) records \textbf{$73.12\%$ raw \texttt{Acc@50}}, \textbf{$0.9762$ \texttt{AUROC}}, and \textbf{$54/320 = 16.88\%$ absent FP@0.50}; \texttt{multi\_image\_box\_cert\_v2} ($200{+}200$) records \textbf{$72.50\%$ raw \texttt{Acc@50}} and \textbf{$9/200 = 4.50\%$ absent FP}; and \texttt{realworld\_multimodal\_v2} ($160$ paired) scores \textbf{$45.62\%$ real vs.\ $46.25\%$ blank ($-0.63$\,pp)}.
+  \item \textbf{Apples-to-Apples EG2 Phase~1 Arm~2 (\texttt{full\_unified}) Cert Suite v2 Baseline (\texttt{e73d7c2}, $\$0.00/\text{hr}$, Dev-Only / No Promotion):} Using \texttt{scripts/eval\_cert\_v2\_eg2.py} with frozen disjoint-\texttt{dev\_cal\_v2} operating thresholds ($\tau_{\text{dev\_0fp}} = -0.34365$), Phase~1 Arm~2 (\texttt{full\_unified}) is evaluated side-by-side against live \texttt{herb-omni-v3} in Table~\ref{tab:cert_v2_baseline}:
+  \begin{itemize}[leftmargin=*,nosep]
+    \item \emph{\texttt{realworld\_multimodal\_v2} ($160$ paired):} EG2 Phase~1 attains \textbf{$55.00\%$} [$47.3, 62.5$] Real / $33.12\%$ Blank (\textbf{$+21.88$\,pp} lift) vs.\ Prod \texttt{herb-omni-v3} $45.62\%$ / $46.25\%$ ($-0.63$\,pp lift)---a \textbf{$+9.38$\,pp Real / $+22.51$\,pp lift} advantage across every constituent benchmark (\texttt{mme\_tail} $72.5\%$ vs.\ $55.0\%$, \texttt{chartqa\_val} $57.5\%$ vs.\ $50.0\%$, \texttt{textvqa\_val} $52.5\%$ vs.\ $42.5\%$, \texttt{mmstar\_tail} $37.5\%$ vs.\ $35.0\%$; swapped-image control $30.63\%$, $+24.38$\,pp swap lift).
+    \item \emph{\texttt{multi\_image\_box\_cert\_v2} ($200{+}200$):} EG2 Phase~1 raises raw \texttt{Acc@50} to \textbf{$78.50\%$} ($+6.00$\,pp vs.\ Prod $72.50\%$), reaches \textbf{$0.9413$ \texttt{AUROC}} ($+0.0094$ vs.\ Prod), and eliminates raw absent FP@0.50 (\textbf{$0/200 = 0.00\%$ vs.\ Prod $9/200 = 4.50\%$}). At frozen $\tau_{\text{dev\_0fp}}$, EG2 records $53.50\%$ @ $7/200$ ($3.50\%$, $95\%$ UB $6.47\%$) vs.\ Prod $59.50\%$ @ $16/200$ ($8.00\%$).
+    \item \emph{\texttt{real\_box\_cert\_v2} ($160{+}320$):} EG2 Phase~1 trails Prod on raw \texttt{Acc@50} at $68.75\%$ [$61.2, 75.4$] ($-4.37$\,pp vs.\ Prod $73.12\%$; \texttt{PointAcc} $88.75\%$, \texttt{mIoU} $0.5968$, \texttt{AUROC} $0.9738$ vs.\ Prod $0.9762$), while cutting raw absent FP@0.50 by $-12.50$\,pp (\textbf{$14/320 = 4.38\%$}, $95\%$ UB $6.75\%$, vs.\ Prod $54/320 = 16.88\%$). Under frozen \texttt{dev\_cal\_v2} $\tau_{\text{dev\_0fp}} = -0.34365$, EG2 delivers $62.50\%$ @ \textbf{$17/320$ ($5.31\%$, UB $7.86\%$)} vs.\ Prod $71.88\%$ @ $55/320$ ($17.19\%$; $-9.38$\,pp Acc / \textbf{$-11.88$\,pp FP}).
+    \item \emph{Combined Box ($360{+}520$) \& Promotion Gate:} Across all $520$ absent box scenes, EG2 cuts raw FP@0.50 to \textbf{$14/520$ ($2.69\%$, UB $4.18\%$)} vs.\ Prod $63/520$ ($12.12\%$) and $\tau_{\text{dev\_0fp}}$ gated FP to \textbf{$24/520$ ($4.62\%$, UB $6.43\%$)} @ $57.50\%$ vs.\ Prod $65.00\%$ @ $71/520$ ($13.65\%$). Because Phase~1 Arm~2 trails Prod on \texttt{real\_box\_cert\_v2} \texttt{Acc@50} and remains above the $\le 1\%$ absent-FP deployment target, it remains strictly \textbf{Dev-Only / No Promotion}, directly motivating Stage~\texttt{2.1} (\texttt{HER-27}) to close the \texttt{real\_box} \texttt{Acc@50} gap and drive absent FP $\le 1\%$.
+  \end{itemize}
 \end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Apples-to-apples Cert Suite v2 comparison (\texttt{e73d7c2}, $\$0.00/\text{hr}$): live Prod \texttt{herb-omni-v3} vs.\ EG2 Phase~1 Arm~2 (\texttt{full\_unified}, strictly \textbf{Dev-Only / No Promotion}). Frozen \texttt{dev\_cal\_v2} operating threshold for EG2: $\tau_{\text{dev\_0fp}} = -0.34365$.}
+\label{tab:cert_v2_baseline}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Panel \& Metric} & \textbf{Live \texttt{herb-omni-v3}} & \textbf{EG2 Phase~1 Arm~2} & \textbf{Delta (EG2 $-$ Prod)} \\
+\midrule
+\multicolumn{4}{l}{\textit{\texttt{realworld\_multimodal\_v2} ($160$ paired real vs.\ blank/swap scenes)}} \\
+\quad Real / Blank Acc (Blank Lift) & $45.62\%$ / $46.25\%$ ($-0.63$\,pp) & \textbf{$55.00\%$} [$47.3, 62.5$] / $33.12\%$ (\textbf{$+21.88$\,pp}) & \textbf{$+9.38$\,pp Real / $+22.51$\,pp lift} \\
+\quad \texttt{mme\_tail} / \texttt{chartqa\_val} ($40$ each) & $55.0\%$ / $50.0\%$ & \textbf{$72.5\%$} / \textbf{$57.5\%$} & $+17.5$\,pp / $+7.5$\,pp \\
+\quad \texttt{textvqa\_val} / \texttt{mmstar\_tail} ($40$ each) & $42.5\%$ / $35.0\%$ & \textbf{$52.5\%$} / \textbf{$37.5\%$} & $+10.0$\,pp / $+2.5$\,pp \\
+\quad Swap Control Acc (Swap Lift) & --- & $30.63\%$ ($+24.38$\,pp) & --- \\
+\midrule
+\multicolumn{4}{l}{\textit{\texttt{multi\_image\_box\_cert\_v2} ($200$ present $+ 200$ absent scenes)}} \\
+\quad Raw \texttt{Acc@50} / \texttt{AUROC} & $72.50\%$ / ($-0.0094$ vs.\ EG2) & \textbf{$78.50\%$} / \textbf{$0.9413$} & \textbf{$+6.00$\,pp} / $+0.0094$ \\
+\quad Raw Absent FP@0.50 & $9/200$ ($4.50\%$) & \textbf{$0/200$ ($0.00\%$)} & \textbf{$-4.50$\,pp FP} \\
+\quad $\tau_{\text{dev\_0fp}}$ Gated \texttt{Acc@50} @ FP (UB) & \textbf{$59.50\%$} @ $16/200$ ($8.00\%$) & $53.50\%$ @ \textbf{$7/200$ ($3.50\%$, UB $6.47\%$)} & $-6.00$\,pp Acc / \textbf{$-4.50$\,pp FP} \\
+\midrule
+\multicolumn{4}{l}{\textit{\texttt{real\_box\_cert\_v2} ($160$ present $+ 320$ absent scenes; \texttt{coco\_image\_id} zero-overlap)}} \\
+\quad Raw \texttt{Acc@50} / \texttt{AUROC} & \textbf{$73.12\%$} / \textbf{$0.9762$} & $68.75\%$ [$61.2, 75.4$] / $0.9738$ & $-4.37$\,pp / $-0.0024$ \\
+\quad Raw \texttt{PointAcc} / \texttt{mIoU} & --- & $88.75\%$ / $0.5968$ & --- \\
+\quad Raw Absent FP@0.50 (UB) & $54/320$ ($16.88\%$) & \textbf{$14/320$ ($4.38\%$, UB $6.75\%$)} & \textbf{$-12.50$\,pp FP} \\
+\quad $\tau_{\text{dev\_0fp}}$ Gated \texttt{Acc@50} @ FP (UB) & \textbf{$71.88\%$} @ $55/320$ ($17.19\%$) & $62.50\%$ @ \textbf{$17/320$ ($5.31\%$, UB $7.86\%$)} & $-9.38$\,pp Acc / \textbf{$-11.88$\,pp FP} \\
+\midrule
+\multicolumn{4}{l}{\textit{Combined Box ($360$ present $+ 520$ absent scenes)}} \\
+\quad Raw Absent FP@0.50 (UB) & $63/520$ ($12.12\%$) & \textbf{$14/520$ ($2.69\%$, UB $4.18\%$)} & \textbf{$-9.43$\,pp FP} \\
+\quad $\tau_{\text{dev\_0fp}}$ Gated \texttt{Acc@50} @ FP (UB) & \textbf{$65.00\%$} @ $71/520$ ($13.65\%$) & $57.50\%$ @ \textbf{$24/520$ ($4.62\%$, UB $6.43\%$)} & $-7.50$\,pp Acc / \textbf{$-9.03$\,pp FP} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 Per strict provenance rules, Table~\ref{tab:eg2_pending} separates completed baseline/parity gates from remaining Stage~\texttt{2.1/2.2} trained runs and serving benchmarks still awaiting verified cluster JSONs:
 
 \begin{table}[h]
 \centering
-\caption{Status of \texttt{HER-26} Cert Suite v2 harvests, \texttt{HER-20 Step B}, \texttt{HER-16 M4b}, lean Stage~\texttt{2.1} (\texttt{HER-27}), and remaining \texttt{HER-16}/\texttt{HER-28} serving gates.}
+\caption{Status of \texttt{HER-26} Cert Suite v2 harvests \& baselines, \texttt{HER-20 Step B}, \texttt{HER-16 M4b/M5}, lean Stage~\texttt{2.1} (\texttt{HER-27}), and remaining \texttt{HER-16}/\texttt{HER-28} serving gates.}
 \label{tab:eg2_pending}
 \small
 \begin{tabular}{@{}lll@{}}
 \toprule
 \textbf{Stage / Deliverable} & \textbf{Receipt Scope / Specification} & \textbf{Receipt Status} \\
 \midrule
-\texttt{real\_box\_cert\_v2} ($160{+}320$) & \texttt{0}-collision RefCOCO+ scenes + prod \texttt{omni-v3}: $73.12\%$ raw / $0.9762$ / $16.88\%$ FP & \textbf{\texttt{COMPLETE}} (\texttt{e7f3f8b}) \\
-\texttt{multi\_image\_box\_cert\_v2} ($200{+}200$) & Unique scenes (\texttt{seed=20261215}) + prod \texttt{omni-v3}: $72.50\%$ raw / $4.50\%$ FP & \textbf{\texttt{COMPLETE}} (\texttt{e7f3f8b}) \\
-\texttt{realworld\_multimodal\_v2} ($160$) & $4\times 40$ paired real scenes + prod \texttt{omni-v3}: $45.62\%$ vs.\ $46.25\%$ ($-0.63$\,pp) & \textbf{\texttt{COMPLETE}} (\texttt{e7f3f8b}) \\
+\texttt{real\_box\_cert\_v2} ($160{+}320$) & Prod \texttt{omni-v3} ($73.12\%$/$16.88\%$ FP) vs.\ EG2 Ph1 Arm~2 ($68.75\%$ raw, $62.50\%$ @ $5.31\%$ FP) & \textbf{\texttt{COMPLETE}} (\texttt{e7f3f8b}, \texttt{e73d7c2}) \\
+\texttt{multi\_image\_box\_cert\_v2} ($200{+}200$) & Prod \texttt{omni-v3} ($72.50\%$/$4.50\%$ FP) vs.\ EG2 Ph1 Arm~2 ($78.50\%$ raw, $0\%$ raw / $3.50\%$ gated FP) & \textbf{\texttt{COMPLETE}} (\texttt{e7f3f8b}, \texttt{e73d7c2}) \\
+\texttt{realworld\_multimodal\_v2} ($160$) & Prod \texttt{omni-v3} ($45.62\%$ vs.\ $46.25\%$) vs.\ EG2 Ph1 Arm~2 (\textbf{$55.00\%$ vs.\ $33.12\%$}, $+21.88$\,pp) & \textbf{\texttt{COMPLETE}} (\texttt{e7f3f8b}, \texttt{e73d7c2}) \\
 \texttt{HER-20 Step B} Spark Control & Equal-row mix (\texttt{arm1} $r=16$): $-27.5$\,pp evg / $-42.5$\,pp CF / $-24.0$\,pp score CF & \textbf{\texttt{STOP\_NO\_GO}} (Arm~\texttt{2B} HELD) \\
 \texttt{HER-16 M4b} Audio Parity & \texttt{gemma4\_audio} ($305.61$\,M): \texttt{F32} $\cos=1.00000048$, \texttt{BF16} $\cos=0.99985$ ($85/85$ lib) & \textbf{\texttt{COMPLETE}} (\texttt{0546590}) \\
 \texttt{HER-16 M5} HTTP Serving & \texttt{Eg2OmniRuntime} + \texttt{eg2\_log\_mel\_single}: $2.02$\,s CPU boot, R1/R4 ($87/87$ lib) & \textbf{\texttt{COMPLETE}} (\texttt{128f23d}) \\
-Stage~\texttt{2.1/2.2} (Lean \textbf{\texttt{2A/2C/2D}}, \texttt{2E--2G}) & Matched control (\texttt{2A}), \texttt{InfoNCE+PCGrad} (\texttt{2C}), distill (\texttt{2D}), cal (\texttt{2E--2G}) & \texttt{[PENDING RECEIPT]} \\
+Stage~\texttt{2.1/2.2} (Lean \textbf{\texttt{2A/2C/2D}}, \texttt{2E--2G}) & \texttt{HER-27} control (\texttt{2A}), \texttt{InfoNCE+PCGrad} (\texttt{2C}), distill (\texttt{2D}), cal (\texttt{2E--2G}) to close \texttt{real\_box} & \texttt{[PENDING RECEIPT]} \\
 \texttt{HER-28} \& L4 Burst/HA Bench & \texttt{TaskLoRA}/\texttt{Span} F1, mixed CUDA/L4 burst \texttt{p95} queue/recovery + HA (\texttt{2x L4}) & \texttt{[PENDING RECEIPT]} \\
 \bottomrule
 \end{tabular}
