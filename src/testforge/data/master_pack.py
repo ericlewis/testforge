@@ -222,7 +222,19 @@ def _adapt_stage_questions(row: Mapping[str, Any]) -> tuple[str, str, Any, Any]:
         if isinstance(q_obj, Mapping):
             task_type = str(q_obj.get("type") or "choice").lower()
             question_text = str(q_obj.get("instructions") or q_obj.get("question") or "")
-            options = q_obj.get("criteria") if q_obj.get("criteria") is not None else q_obj.get("options", {})
+            if q_obj.get("criteria") is not None:
+                options = q_obj.get("criteria")
+            elif q_obj.get("options") is not None:
+                options = q_obj.get("options")
+            elif q_obj.get("levels") is not None:
+                raw_levels = _maybe_json(q_obj.get("levels"))
+                options = (
+                    {str(lvl): str(lvl) for lvl in raw_levels}
+                    if isinstance(raw_levels, (list, tuple))
+                    else raw_levels
+                )
+            else:
+                options = {}
         if isinstance(gold, Mapping) and first_key in gold:
             norm_gold = gold[first_key]
     return task_type, question_text, options, norm_gold
