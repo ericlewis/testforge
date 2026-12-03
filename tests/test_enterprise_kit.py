@@ -6,6 +6,7 @@ import http.server
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -203,6 +204,8 @@ def test_enterprise_kit_files_exist_and_have_zero_secrets_or_output_tokens() -> 
     ]
     stealth_patterns = [
         re.compile(r"embeddinggemma", re.I),
+        re.compile(r"(?<![a-z0-9_])eg[-_]?2(?![a-z0-9_])", re.I),
+        re.compile(r"(?<![a-z0-9_])hermes(?![a-z0-9_])", re.I),
         re.compile(r"\beg2_omni\b", re.I),
         re.compile(r"\bfull_unified", re.I),
         re.compile(r"\bstage2_", re.I),
@@ -478,3 +481,68 @@ def test_merge_task_lora_bf16_and_f32_equivalence(tmp_path: Path) -> None:
             out_tensors["backbone.layers.0.self_attn.k_proj.weight"]["raw"]
             == base_tensors["backbone.layers.0.self_attn.k_proj.weight"]["raw"]
         )
+
+
+def test_openai_guardrail_quickstart_mock_cli_e2e_and_image_pin_parity() -> None:
+    """Verify zero-network --mock o1 shape, X-Herb-* truncation handling, secret hygiene, and image pin parity."""
+    sentinel_secret = "vpc_test_bearer_do_not_log_987654321"
+    script_path = KIT_DIR / "examples" / "openai_guardrail_quickstart.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--mock",
+            "--model",
+            "herb-380m",
+            "--api-key",
+            sentinel_secret,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    assert sentinel_secret not in proc.stdout
+    assert sentinel_secret not in proc.stderr
+
+    payload = json.loads(proc.stdout)
+    assert payload["mode"] == "mock"
+    assert payload["model"] == "herb-380m"
+    assert payload["canonical_o1_requests_verified"] is True
+    assert payload["request_count"] == 4
+    assert payload["secret_redacted"] is True
+
+    allowed = payload["cases"]["allowed_complete"]
+    assert allowed["blocked"] is False
+    assert allowed["stage"] == "complete"
+    assert allowed["truncated"] is False
+    assert allowed["max_seq_len"] == 32768
+    assert allowed["dropped_state_tokens"] == 0
+    assert allowed["llm_called"] is True
+    assert set(allowed["usage"].keys()) == {"input_tokens"}
+
+    inj = payload["cases"]["blocked_injection_preflight"]
+    assert inj["blocked"] is True
+    assert inj["stage"] == "preflight"
+    assert inj["action"] == "block"
+    assert inj["llm_called"] is False
+
+    trunc = payload["cases"]["blocked_truncation_preflight"]
+    assert trunc["blocked"] is True
+    assert trunc["stage"] == "preflight"
+    assert trunc["action"] == "block"
+    assert "context_truncated(dropped=256)" in trunc["reasons"]
+    assert trunc["truncated"] is True
+    assert trunc["max_seq_len"] == 14336
+    assert trunc["dropped_state_tokens"] == 256
+    assert trunc["llm_called"] is False
+
+    # Verify docker-compose.yml and .env.example GPU image pin matches deploy/hf_endpoint/deploy.py
+    env_example = _parse_env_example(KIT_DIR / ".env.example")
+    pinned_image = env_example["HERB_SERVE_IMAGE"]
+    compose_raw = (KIT_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+    deploy_py_raw = (REPO_ROOT / "deploy" / "hf_endpoint" / "deploy.py").read_text(encoding="utf-8")
+    assert f"HERB_SERVE_IMAGE:-{pinned_image}" in compose_raw
+    assert pinned_image in deploy_py_raw
+
