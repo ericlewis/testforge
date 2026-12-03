@@ -18,6 +18,18 @@ from testforge.training.losses import (
     wsd_lr_multiplier,
 )
 from testforge.training.packing import LPTTokenBalancedStepBatches
+from testforge.training.fast_prefetch import (
+    BoundedPrefetchQueue,
+    CacheChecksumError,
+    CacheExtractionError,
+    FastCacheEntry,
+    FastCacheError,
+    InsufficientCacheSpaceError,
+    hydrate_fast_cache,
+    load_fast_cache_manifest,
+    resolve_fast_cache_root,
+    sha256_file,
+)
 from testforge.training.train_from_scratch import iter_triplet_collocated_batches
 from testforge.training.rlcd_flywheel import (
     FlywheelGuardrails,
@@ -42,6 +54,16 @@ __all__ = [
     "soup_state_dicts",
     "soup_encoder_only_on_disk",
     "LPTTokenBalancedStepBatches",
+    "BoundedPrefetchQueue",
+    "CacheChecksumError",
+    "CacheExtractionError",
+    "FastCacheEntry",
+    "FastCacheError",
+    "InsufficientCacheSpaceError",
+    "hydrate_fast_cache",
+    "load_fast_cache_manifest",
+    "resolve_fast_cache_root",
+    "sha256_file",
     "iter_triplet_collocated_batches",
     "FlywheelGuardrails",
     "coupled_bandit_brier_np",
