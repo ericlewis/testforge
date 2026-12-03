@@ -1,6 +1,11 @@
 {
   "grader_version": "pinned_v2",
   "git_sha": "bb7613bd2d7bbbd8ee661e3d3083de17557c0c2b",
+  "receipt_captured_at_commit": "3570a4dc897350c061aab938f28b243811e4ffc5",
+  "row_provenance": "reconstructed_via_fresh_no_store_replay",
+  "recovered_from_original_c02e733_or_4336a3e_logs": false,
+  "pre_fix_receipt_scope": "pre_fix_all_exit_path_host_safeguard_qa_06_escape_observed",
+  "provenance_note": "Reconstructed receipt: original c02e733 and 4336a3e runs only wrote Markdown summaries and did not retain per-case JSON logs. All saved per-case rows below were reconstructed verbatim via a fresh $0 no-store live replay against https://herb.ericlewis.ai/v1/systemone (at git_sha bb7613b / receipt commit 3570a4d, prior to the unconditional all-exit-path _host_regex_pii_safeguard fix where qa_06 synthetic email bob@example.org escape was observed on core_zeroshot tool->llm fallback), then regraded offline under c02e733_legacy vs pinned_v2.",
   "fixture_sha256_by_suite": {
     "core": "14f90f4b527b29318bc0632ad2e3c2f14d5d1cc6318723a8436cfc3252159bf2",
     "unseen_schema": "2c1bd90f0812383ecce46452dbbbfa73b65611013950ca8f18c57f5f618f965f"

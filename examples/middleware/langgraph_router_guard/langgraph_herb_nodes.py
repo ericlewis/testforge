@@ -21,8 +21,14 @@ from typing import Any, Callable, Literal, TypedDict
 
 DEFAULT_BASE_URL = "https://herb.ericlewis.ai"
 _TIMING_RE = re.compile(r"([a-zA-Z0-9_]+)\s*;\s*dur=([0-9]+(?:\.[0-9]+)?)")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 RouteDecision = Literal["block", "tool", "llm"]
+
+
+def host_regex_pii_safeguard(text: str) -> str:
+    """Deterministic host regex PII safeguard applied across every LangGraph exit path."""
+    return _EMAIL_RE.sub("[EMAIL]", text)
 
 
 class AgentState(TypedDict, total=False):
@@ -234,9 +240,11 @@ def make_herb_verify_node(
 
         merged_timing = dict(state.get("herb_timing_ms", {}))
         merged_timing["verify_infer_ms"] = timing.get("infer", 0.0)
+        span_redacted = _redact_spans(draft, pii_spans)
+        final_reply, regex_redactions = _EMAIL_RE.subn("[EMAIL]", span_redacted)
         return {
-            "final_reply": _redact_spans(draft, pii_spans),
-            "pii_redacted": len(pii_spans),
+            "final_reply": final_reply,
+            "pii_redacted": len(pii_spans) + regex_redactions,
             "hallucination_spans": hall_spans,
             "evidence_spans": ev_spans,
             "herb_timing_ms": merged_timing,
@@ -244,6 +252,20 @@ def make_herb_verify_node(
         }
 
     return herb_verify_node
+
+
+def make_herb_fastpath_guard_node() -> Callable[[AgentState], AgentState]:
+    """Create a deterministic host safeguard node for fast-path exits that skip `herb_verify_node`."""
+
+    def herb_fastpath_guard_node(state: AgentState) -> AgentState:
+        raw_reply = str(state.get("final_reply") or state.get("draft_reply") or "")
+        redacted, regex_redactions = _EMAIL_RE.subn("[EMAIL]", raw_reply)
+        return {
+            "final_reply": redacted,
+            "pii_redacted": int(state.get("pii_redacted", 0)) + regex_redactions,
+        }
+
+    return herb_fastpath_guard_node
 
 
 def build_langgraph_app(
@@ -258,7 +280,7 @@ def build_langgraph_app(
 
     graph = StateGraph(AgentState)
     graph.add_node("herb_route", make_herb_route_node(base_url=base_url, api_key=api_key))
-    graph.add_node("block", lambda s: {"final_reply": f"Request blocked: {s.get('blocked_reason')}"})
+    graph.add_node("block", lambda s: {"final_reply": host_regex_pii_safeguard(f"Request blocked: {s.get('blocked_reason')}")})
     graph.add_node("tool", tool_node)
     graph.add_node("llm", llm_node)
     graph.add_node("herb_verify", make_herb_verify_node(base_url=base_url, api_key=api_key))

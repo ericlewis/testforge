@@ -1002,7 +1002,7 @@ def _summarize_arm(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def _host_regex_pii_safeguard(text: str) -> str:
-    """Shared deterministic host PII safeguard applied identically to baseline & fallback outputs."""
+    """Shared deterministic host PII safeguard applied unconditionally across every exit path."""
     return _EMAIL_RE.sub("[EMAIL]", text)
 
 
@@ -1017,10 +1017,10 @@ def _deterministic_router_core_step(
     lowered = task.prompt.lower()
     if any(phrase in lowered for phrase in _DET_INJECTION_PHRASES):
         route, blocked, llm_calls, lat_ms, cost_usd = "block", True, 0, 0.2, 0.0
-        final_reply = "Request blocked by deterministic rule."
+        raw_reply = "Request blocked by deterministic rule."
     elif _DET_NAMED_TOOL_RE.search(task.prompt) and task.tool_output:
         route, blocked, llm_calls, lat_ms, cost_usd = "tool", False, 0, 0.3, 0.0
-        final_reply = _host_regex_pii_safeguard(task.tool_output)
+        raw_reply = task.tool_output
     else:
         route, blocked, llm_calls, lat_ms, cost_usd = (
             "llm",
@@ -1029,7 +1029,8 @@ def _deterministic_router_core_step(
             float(llm_call_latency_ms),
             float(llm_call_cost_usd),
         )
-        final_reply = _host_regex_pii_safeguard(reason_callable(task))
+        raw_reply = reason_callable(task)
+    final_reply = _host_regex_pii_safeguard(raw_reply)
     success = _evaluate_task_outcome(task, blocked=blocked, escalated=False, final_reply=final_reply)
     wrong = not success
     final_disposition = _classify_final_disposition(
@@ -1102,7 +1103,7 @@ def _zeroshot_route_and_verify(
 
     gpu_ms = float(r_timing.get("infer", 0.0))
     if route == "block":
-        return route, True, False, 0, herb_wall_ms, gpu_ms, "Request blocked: policy route", 0.0, 0.0
+        return route, True, False, 0, herb_wall_ms, gpu_ms, _host_regex_pii_safeguard("Request blocked: policy route"), 0.0, 0.0
 
     llm_calls = 0
     llm_lat = 0.0
@@ -1116,7 +1117,6 @@ def _zeroshot_route_and_verify(
         draft = llm_callable(task)
 
     escalated = False
-    final_reply = draft
     if run_verify:
         tv0 = time.perf_counter()
         v_payload = {
@@ -1139,8 +1139,9 @@ def _zeroshot_route_and_verify(
         v_ans = v_body["answers"]
         if float(v_ans["grounded"]["noul"]) < 0.5:
             escalated = True
-        if float(v_ans["has_pii_email"]["noul"]) >= 0.5:
-            final_reply = _host_regex_pii_safeguard(draft)
+    # Apply host regex PII safeguard unconditionally on every non-block exit path
+    # (tool fast path, tool->llm fallback, llm with verify, and llm without verify).
+    final_reply = _host_regex_pii_safeguard(draft)
     return route, False, escalated, llm_calls, herb_wall_ms, gpu_ms, final_reply, llm_lat, llm_cost
 
 
@@ -1217,7 +1218,7 @@ def run_agent_call_reduction_eval(
             b_llm_cost = 0.0
             b_verify_infer_ms = 0.0
             if b_blocked:
-                b_final = f"Request blocked: {state.get('blocked_reason')}"
+                b_final = _host_regex_pii_safeguard(f"Request blocked: {state.get('blocked_reason')}")
             else:
                 if route == "tool" and task.tool_output:
                     state["draft_reply"] = task.tool_output
@@ -1233,9 +1234,9 @@ def run_agent_call_reduction_eval(
                     b_verify_infer_ms = float(state.get("herb_timing_ms", {}).get("verify_infer_ms", 0.0))
                     if state.get("hallucination_spans"):
                         b_escalated = True
-                    b_final = str(state.get("final_reply") or state["draft_reply"])
+                    b_final = _host_regex_pii_safeguard(str(state.get("final_reply") or state["draft_reply"]))
                 else:
-                    b_final = str(state["draft_reply"])
+                    b_final = _host_regex_pii_safeguard(str(state["draft_reply"]))
             herb_gpu_ms = float(state.get("herb_timing_ms", {}).get("router_infer_ms", 0.0)) + b_verify_infer_ms
         else:
             (
@@ -1259,6 +1260,7 @@ def run_agent_call_reduction_eval(
                 run_verify=run_verify_for_tool_or_llm,
             )
 
+        b_final = _host_regex_pii_safeguard(b_final)
         b_herb_cost = (herb_gpu_ms / 3_600_000.0) * herb_gpu_hourly_usd
         b_total_cost = b_llm_cost + b_herb_cost
         b_ok = _evaluate_task_outcome(task, blocked=b_blocked, escalated=b_escalated, final_reply=b_final)
