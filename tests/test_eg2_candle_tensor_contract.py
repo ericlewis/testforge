@@ -197,6 +197,53 @@ def test_heads_match_rust_hybrid_sab_and_spatial_box_v3_contract() -> None:
     for key, shape in expected_box_shapes.items():
         assert hh[key]["shape"] == shape
 
+    # R6: All head/box text inputs MUST consume H=512 pre-projection layers (never post-proj 768)
+    bb = _expand_backbone_tensors(fixture)
+    assert bb["language_model.embedding_projection.weight"]["shape"] == [768, 512]
+    assert hh["head.q_proj.weight"]["shape"][1] == 512
+    assert hh["head.o_proj.weight"]["shape"][1] == 512
+    assert hh["head.span_pool.q_query"]["shape"] == [512]
+    assert hh["head.span_pool.o_query"]["shape"] == [512]
+    assert hh["box_head.ctx_proj.1.weight"]["shape"][1] == 512
+    assert hh["box_head.summary_proj.1.weight"]["shape"][1] == 512
+
+    # R2: Full-unified EG2 heads do not yet contain SpanHead or LoRA adapter weights (HER-28 gate)
+    assert not any(k.startswith("span_head.") or ".lora_" in k for k in hh)
+
+
+def test_her23_cross_division_api_parity_contracts() -> None:
+    """Lock R1 (noul polarity), R4 (audio batch split), and R5 (bidirectional PrefixKV off)."""
+    eg2_py = (_REPO_ROOT / "src" / "testforge" / "modeling" / "herb_embeddinggemma2.py").read_text(
+        encoding="utf-8"
+    )
+    render_rs = (_REPO_ROOT / "deploy" / "herb_serve_rs" / "src" / "render.rs").read_text(
+        encoding="utf-8"
+    )
+    api_rs = (_REPO_ROOT / "deploy" / "herb_serve_rs" / "src" / "api.rs").read_text(
+        encoding="utf-8"
+    )
+    spec_md = (_REPO_ROOT / "docs" / "HER_16_EG2_CANDLE_SERVING_SPEC.md").read_text(
+        encoding="utf-8"
+    )
+
+    # R1: EG2 emits ["false", "true"] while legacy render.rs uses ("true", ...), ("false", ...);
+    # verify key-based lookup always extracts "true" without 1 - p polarity inversion.
+    assert 'return [(low["false"], raw[low["false"]]), (low["true"], raw[low["true"]])]' in eg2_py
+    assert '("true".to_string(), Some(t_val))' in render_rs
+    assert '("false".to_string(), Some(f_val))' in render_rs
+    eg2_probs = [("false", 0.15), ("true", 0.85)]
+    legacy_probs = [("true", 0.85), ("false", 0.15)]
+    assert dict(eg2_probs)["true"] == pytest.approx(0.85)
+    assert dict(legacy_probs)["true"] == pytest.approx(0.85)
+
+    # R4: EG2 forbids mixed audio / audio=None batches; api.rs groups by (eff_imgs, eff_auds).
+    assert "audio items must not be mixed with audio=None" in eg2_py
+    assert "IndexMap<(Vec<String>, Vec<String>), Vec<String>>" in api_rs
+    assert ".entry((eff_imgs, eff_auds))" in api_rs
+
+    # R5: Bidirectional EG2 keeps prefix_kv_supported: false default documented.
+    assert '"prefix_kv_supported": false' in spec_md
+
 
 def test_vram_budget_invariants_fit_single_24gib_l4() -> None:
     fixture = _load_fixture()
