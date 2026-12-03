@@ -146,12 +146,20 @@ Measured from `testforge-hub` to `https://herb.ericlewis.ai/v1/systemone` (`Cach
 | **`herb-380m` (`o1`, `3Q`)** | `102.8 ms` | `41.10 / 139.66 ms` | `99.0 ms` | `10.39 ms` | **`9.44 / 9.48 ms`** | `30.36 ms` | **`317.8`** |
 | `herb-380m` (`o4` client `4×`, `3Q`) | `453.4 ms` | `159.66 / 187.13 ms` (`3.88×`) | `435.6 ms` | `42.04 ms` | `37.72 / 37.79 ms` | `117.91 ms` | `79.5` |
 
-### 7.5.3 Supplemental Agent Call-Reduction Eval (`examples/agent_call_reduction_eval.py`)
+### 7.5.3 Supplemental Agent Call-Reduction & Unseen-Schema Eval (`examples/agent_call_reduction_eval.py`)
 
-Evaluated `no_herb` vs. `herb_assisted` (`router` + `span` via [`langgraph_herb_nodes.py`](../examples/middleware/langgraph_router_guard/langgraph_herb_nodes.py)) on `n=24` balanced paired tasks under an identical deterministic reasoning LLM stub (`$0.00` API spend, `$0.00373` / `1,200 ms` reference call parameters, live `https://herb.ericlewis.ai` `herb-150m` calls):
+Evaluated `no_herb` vs. live `herb-150m` vs. live `herb-380m` (`orders=1`, `https://herb.ericlewis.ai/v1/systemone`) under an identical deterministic reasoning LLM stub (`$0.00` API spend, `$0.00373` / `1,200 ms` reference parameters, per-task budget `1`, strict over-escalation penalty) across two `n=24` suites:
 
-- **`no_herb` baseline:** `54.2%` task success (`13/24`), `23` reasoning calls (`0.96/task`), `1200.0 ms` p50, `$0.08579` total (`$0.00660 / correct task`).
-- **`herb_assisted` (`router` + `span`):** **`87.5%`** task success (`21/24` with strict over-escalation penalty), **`9`** reasoning calls (`0.38/task`, **`60.9%` calls avoided**, 95% paired bootstrap CI `[-0.792, -0.375]`), `8.3%` escalation, **`164.4 / 1418.1 ms`** E2E p50/p95, **`$0.03361`** total (`60.8%` cost saved, `$0.00160 / correct task`; paired task-success delta `+0.333`, 95% CI `[+0.124, +0.542]`).
+| Suite (`n=24` Each) | Arm | Task Success | LLM Calls (`Calls/Task`) | Fast-Path Cov (`Acc`) | E2E `p50/p95` | Cost / Correct Task | Paired Δ vs `no_herb` (95% CI: Success / Calls) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`core`** (`router`+`guard`) | `no_herb` baseline | `54.2%` | `23` (`0.96`) | `4.2%` | `1200.0 / 1200.0 ms` | `$0.00660` | — |
+| **`core_lora`** | `herb-150m` (`router`+`span`) | **`87.5%`** | `9` (`0.38`, `60.9%` saved) | `62.5%` (`93.3%`) | `185.8 / 1437.0 ms` | `$0.00160` | `+0.333 [+0.124, +0.542]` / `-0.583 [-0.792, -0.375]` |
+| **`core_zeroshot`** | `herb-380m` (zero-LoRA `choice`+`noul`) | `83.3%` | **`3` (`0.12`, `87.0%` saved)** | `87.5%` (`85.7%`) | `144.1 / 1384.4 ms` | **`$0.00056`** | `+0.292 [+0.042, +0.542]` / `-0.833 [-0.958, -0.667]` |
+| **`unseen_schema`** (`4` new schemas) | `no_herb` baseline | `100.0%` | `24` (`1.00`) | `0.0%` | `1200.0 / 1200.0 ms` | `$0.00373` | — |
+| **`unseen_schema`** | `herb-150m` (`o1`, `conf>=0.75`) | **`100.0%`** | `15` (`0.62`, `37.5%` saved) | `37.5%` (`100.0%`) | `1320.2 / 1366.0 ms` | `$0.00233` | `+0.000 [+0.000, +0.000]` / `-0.375 [-0.583, -0.167]` |
+| **`unseen_schema`** | `herb-380m` (`o1`, `conf>=0.75`) | `95.8%` | **`7` (`0.29`, `70.8%` saved)** | `70.8%` (`94.1%`) | **`99.8 / 1315.6 ms`** | **`$0.00114`** | `-0.042 [-0.125, +0.000]` / `-0.708 [-0.875, -0.542]` |
+
+- **Head-to-Head (`herb-380m - herb-150m`, 95% paired bootstrap CI):** On `unseen_schema`, `herb-380m` increases fast-path coverage `+0.333` (`[+0.167, +0.500]`) and cuts LLM calls `-0.333` (`[-0.500, -0.167]`) at `-0.042` (`[-0.125, +0.000]`) task success; on `core`, `+0.250` (`[+0.083, +0.417]`) fast-path coverage and `-0.250` (`[-0.417, -0.083]`) LLM calls at `-0.042` (`[-0.208, +0.125]`) task success.
 
 For the no-cost pilot baseline & scoped `149`-family denominator rules (`repair_triage` + `invoice_matching`), see [EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md) and [`examples/pilot_shadow_prep.py`](../examples/pilot_shadow_prep.py).
 

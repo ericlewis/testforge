@@ -192,3 +192,16 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
         md = mod.format_agent_markdown(report)
         assert "Paired Deltas" in md
         assert "Cost / Correct Task" in md
+
+        rep_zs = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-380m", routing_mode="zeroshot")
+        assert rep_zs["routing_mode"] == "zeroshot"
+        assert rep_zs["arms"]["herb_assisted"]["llm_calls_total"] < rep_zs["arms"]["no_herb"]["llm_calls_total"]
+
+        unseen_150 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-150m")
+        unseen_380 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-380m")
+        assert unseen_150["arms"]["no_herb"]["llm_calls_total"] == 24
+        assert unseen_380["arms"]["herb_assisted"]["llm_calls_total"] < unseen_380["arms"]["no_herb"]["llm_calls_total"]
+        pair_cmp = mod.compare_model_reports(unseen_150, unseen_380)
+        for metric_ci in pair_cmp["paired_bootstrap_95ci_cand_minus_base"].values():
+            assert metric_ci["ci_95_lo"] <= metric_ci["mean_delta"] <= metric_ci["ci_95_hi"]
+        assert "Head-to-Head" in mod._format_model_pair_markdown(pair_cmp)
