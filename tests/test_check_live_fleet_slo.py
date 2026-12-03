@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import configparser
 import json
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -250,6 +254,67 @@ class FleetSloMonitorTests(unittest.TestCase):
         self.assertTrue(checks[1].passed)
         req_hdrs = [h for m, u, h in mock_http.recorded_requests if m == "POST" and u.endswith("/v1/systemone")][0]
         self.assertNotIn("cache-control", req_hdrs)
+
+    def test_systemd_slo_watch_units_syntax_paths_and_zero_secrets(self) -> None:
+        systemd_dir = _REPO_ROOT / "deploy" / "systemd"
+        svc_path = systemd_dir / "testforge-slo-watch.service"
+        tmr_path = systemd_dir / "testforge-slo-watch.timer"
+        self.assertTrue(svc_path.is_file(), f"Missing {svc_path}")
+        self.assertTrue(tmr_path.is_file(), f"Missing {tmr_path}")
+
+        svc_raw = svc_path.read_text(encoding="utf-8")
+        tmr_raw = tmr_path.read_text(encoding="utf-8")
+        combined = svc_raw + "\n" + tmr_raw
+
+        for forbidden in ("--token", "EnvironmentFile", "VAST_API_KEY", "HF_TOKEN", "HIVE_STATUS_TOKEN", "HUB_BRIDGE_TOKEN"):
+            self.assertNotIn(forbidden, combined)
+        for pat in (r"\bhf_[A-Za-z0-9]{10,}\b", r"\blin_api_[A-Za-z0-9]{10,}\b", r"\bsk-[A-Za-z0-9_-]{16,}\b"):
+            self.assertIsNone(re.search(pat, combined))
+
+        svc_cfg = configparser.ConfigParser(interpolation=None, strict=True)
+        svc_cfg.optionxform = str  # preserve case
+        svc_cfg.read_string(svc_raw)
+        self.assertEqual(set(svc_cfg.sections()), {"Unit", "Service", "Install"})
+        self.assertEqual(svc_cfg["Service"]["Type"], "oneshot")
+        self.assertEqual(svc_cfg["Service"]["WorkingDirectory"], "__REPO_DIR__")
+        exec_start = svc_cfg["Service"]["ExecStart"]
+        self.assertIn("__REPO_DIR__/scripts/check_live_fleet_slo.py", exec_start)
+        self.assertIn("--no-store", exec_start)
+        self.assertIn("--format json", exec_start)
+        self.assertIn("--json-out %h/.local/share/testforge/fleet_slo_latest.json", exec_start)
+        self.assertEqual(svc_cfg["Service"]["NoNewPrivileges"], "true")
+        self.assertEqual(svc_cfg["Service"]["PrivateTmp"], "true")
+        self.assertEqual(svc_cfg["Service"]["UMask"], "0077")
+        self.assertTrue((_REPO_ROOT / "scripts" / "check_live_fleet_slo.py").is_file())
+
+        tmr_cfg = configparser.ConfigParser(interpolation=None, strict=True)
+        tmr_cfg.optionxform = str
+        tmr_cfg.read_string(tmr_raw)
+        self.assertEqual(set(tmr_cfg.sections()), {"Unit", "Timer", "Install"})
+        self.assertEqual(tmr_cfg["Timer"]["Unit"], "testforge-slo-watch.service")
+        self.assertEqual(tmr_cfg["Timer"]["OnUnitActiveSec"], "15m")
+        self.assertEqual(tmr_cfg["Install"]["WantedBy"], "timers.target")
+
+        sa_bin = shutil.which("systemd-analyze")
+        if sa_bin:
+            with tempfile.TemporaryDirectory() as td:
+                rendered_svc = Path(td) / "testforge-slo-watch.service"
+                rendered_tmr = Path(td) / "testforge-slo-watch.timer"
+                rendered_svc.write_text(
+                    svc_raw.replace("__REPO_DIR__", str(_REPO_ROOT)).replace("__PYTHON_BIN__", sys.executable),
+                    encoding="utf-8",
+                )
+                rendered_tmr.write_text(tmr_raw, encoding="utf-8")
+                res = subprocess.run(
+                    [sa_bin, "--man=false", "verify", str(rendered_svc), str(rendered_tmr)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                # Minimal CI containers without booted systemd/dbus cannot run systemd-analyze verify cleanly.
+                combined_err = (res.stdout + "\n" + res.stderr).lower()
+                if "not been booted with systemd" not in combined_err and "dbus" not in combined_err:
+                    self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
 
 
 if __name__ == "__main__":
