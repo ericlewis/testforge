@@ -566,8 +566,17 @@ pub fn replace_asset_placeholders(val: &Value, replacements: &HashMap<String, St
                 if let Some(exact) = replacements.get(s) {
                     return Value::String(exact.clone());
                 }
+                if s.starts_with('<') && s.ends_with('>') && s.len() >= 3 {
+                    if let Some(exact) = replacements.get(&s[1..s.len() - 1]) {
+                        return Value::String(exact.clone());
+                    }
+                }
                 let mut cur = s.clone();
                 for &k in ordered_keys {
+                    let angled = format!("<{k}>");
+                    if cur.contains(&angled) {
+                        cur = cur.replace(&angled, &replacements[k]);
+                    }
                     if cur.contains(k.as_str()) {
                         cur = replace_word_bounded(&cur, k, &replacements[k]);
                     }
@@ -972,6 +981,11 @@ mod tests {
         assert_eq!(cleaned["after"], "[image 2]");
         // Word-boundary check: asset_10 must NOT be rewritten!
         assert_eq!(cleaned["note"], "Compare [image 1] with asset_10");
+
+        let angled = serde_json::json!({"frame": "<asset_1>", "desc": "See <asset_2> now"});
+        let cleaned_angled = replace_asset_placeholders(&angled, &reps);
+        assert_eq!(cleaned_angled["frame"], "[image 1]");
+        assert_eq!(cleaned_angled["desc"], "See [image 2] now");
     }
 
     #[test]

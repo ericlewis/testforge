@@ -20,7 +20,7 @@ use crate::assets::{
     replace_asset_placeholders, ExtractedAssets, ZstdError, MAX_BODY_BYTES,
 };
 use crate::batcher::DynamicBatcher;
-use crate::media::{dasheng_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio};
+use crate::media::DecodedAudio;
 use crate::model::box_head::BoxPrediction;
 use crate::model::media_cache::raw_media_job_key;
 use crate::model::{HerbEngine, SpanRequest};
@@ -1222,6 +1222,8 @@ fn attach_server_timing(mut resp: Response, req_start: Instant, t: &RequestTimin
         resp.headers_mut()
             .insert(header::HeaderName::from_static("server-timing"), hv);
     }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
 }
 
@@ -1279,6 +1281,7 @@ async fn preprocess_and_encode_media_with_exemplars(
     };
 
     let t_pre = Instant::now();
+    let engine_pre = state.engine.clone();
     let pre_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut pre_imgs = Vec::with_capacity(images.len());
         for (idx, bytes) in images.iter().enumerate() {
@@ -1287,11 +1290,11 @@ async fn preprocess_and_encode_media_with_exemplars(
             } else {
                 patch_cap
             };
-            pre_imgs.push(preprocess_siglip2_naflex_image(bytes, patch_size, cap)?);
+            pre_imgs.push(engine_pre.preprocess_raw_image(bytes, cap)?);
         }
         let mut pre_auds = Vec::with_capacity(audios.len());
         for clip in &audios {
-            pre_auds.push(dasheng_log_mel_single(&clip.samples_16k)?);
+            pre_auds.push(engine_pre.preprocess_raw_audio(&clip.samples_16k)?);
         }
         Ok((pre_imgs, pre_auds))
     })
@@ -1452,16 +1455,76 @@ struct PrefixKvBatchPlan {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn prepare_parsed_question_passes(
     engine: &HerbEngine,
     q: &ParsedQuestion,
     raw_state_ids: &[u32],
+    cleaned_state: &Value,
     orders: usize,
     seq_limit: usize,
     on_overflow: OverflowPolicy,
     media_ctx: Option<Arc<MediaContext>>,
     norm_q: &dyn Fn(&Value) -> Value,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>), String> {
+    if let Some(ref eg2) = engine.eg2 {
+        let res = match q {
+            ParsedQuestion::Noul {
+                instructions,
+                criteria_true,
+                criteria_false,
+            } => {
+                let ci = instructions.as_ref().map(norm_q);
+                let ct = criteria_true.as_ref().map(norm_q);
+                let cf = criteria_false.as_ref().map(norm_q);
+                eg2.prepare_noul_passes(
+                    cleaned_state,
+                    ci.as_ref(),
+                    ct.as_ref(),
+                    cf.as_ref(),
+                    seq_limit,
+                    on_overflow,
+                    media_ctx,
+                )
+            }
+            ParsedQuestion::Choice {
+                instructions,
+                criteria,
+            } => {
+                let ci = instructions.as_ref().map(norm_q);
+                let cleaned_crit: IndexMap<String, Option<Value>> = criteria
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.as_ref().map(norm_q)))
+                    .collect();
+                eg2.prepare_choice_passes(
+                    cleaned_state,
+                    ci.as_ref(),
+                    &cleaned_crit,
+                    orders,
+                    seq_limit,
+                    on_overflow,
+                    media_ctx,
+                )
+            }
+            ParsedQuestion::Score {
+                instructions,
+                criteria,
+            } => {
+                let ci = instructions.as_ref().map(norm_q);
+                let cleaned_crit: Vec<Value> = criteria.iter().map(norm_q).collect();
+                eg2.prepare_score_passes(
+                    cleaned_state,
+                    ci.as_ref(),
+                    &cleaned_crit,
+                    seq_limit,
+                    on_overflow,
+                    media_ctx,
+                )
+            }
+            ParsedQuestion::Box { .. } | ParsedQuestion::Span { .. } => unreachable!(),
+        };
+        return res.map_err(|e| e.to_string());
+    }
     let tok_attn = engine.vision_fusion_tok_attn;
     let prep = match q {
         ParsedQuestion::Noul {
@@ -1547,7 +1610,7 @@ fn try_prepare_prefix_kv_batch(
         || other_qids.is_empty()
         || raw_state_ids.is_empty()
         || has_extra_media
-        || seq_limit > engine.backbone.max_pos
+        || seq_limit > engine.max_pos()
         || grouped.len() != 1
     {
         return Ok(None);
@@ -1589,6 +1652,7 @@ fn try_prepare_prefix_kv_batch(
             engine,
             q,
             &[],
+            &Value::Null,
             orders,
             seq_limit,
             on_overflow,
@@ -1907,9 +1971,13 @@ async fn handle_keyed_eval_parsed(
     }
 
     let cleaned_state = replace_asset_placeholders(&validated.state, &replacements);
-    let raw_state_ids = match encode_state_async(&state.engine, &cleaned_state, true).await {
-        Ok(ids) => ids,
-        Err(e) => return bad_request(e.to_string()),
+    let raw_state_ids = if state.engine.is_eg2() {
+        Vec::new()
+    } else {
+        match encode_state_async(&state.engine, &cleaned_state, true).await {
+            Ok(ids) => ids,
+            Err(e) => return bad_request(e.to_string()),
+        }
     };
 
     let mut answers_by_qid: HashMap<String, Value> = HashMap::new();
@@ -2022,6 +2090,7 @@ async fn handle_keyed_eval_parsed(
                         &state.engine,
                         q,
                         &raw_state_ids,
+                        &cleaned_state,
                         orders,
                         seq_limit,
                         state.on_overflow,
@@ -2443,9 +2512,11 @@ fn options_value_to_map(val: &Value) -> Result<IndexMap<String, Option<Value>>, 
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn prepare_legacy_item(
     state: &AppState,
     raw_state_ids: &[u32],
+    state_val: &Value,
     spec: &Value,
     default_kind: Option<&str>,
     default_orders: usize,
@@ -2453,6 +2524,122 @@ fn prepare_legacy_item(
     default_overflow: OverflowPolicy,
     media: Option<Arc<MediaContext>>,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>), String> {
+    if let Some(ref eg2) = state.engine.eg2 {
+        if let Value::String(s) = spec {
+            return eg2
+                .prepare_noul_passes(
+                    state_val,
+                    Some(&Value::String(s.clone())),
+                    None,
+                    None,
+                    default_max_seq_len,
+                    default_overflow,
+                    media,
+                )
+                .map_err(|e| e.to_string());
+        }
+        let Some(obj) = spec.as_object() else {
+            return Err("Question specification must be a string or object.".to_string());
+        };
+        let q_val = obj.get("question").or_else(|| obj.get("instructions"));
+        let options = obj.get("options").or_else(|| obj.get("criteria"));
+        let levels = obj.get("levels");
+        let raw_kind = obj
+            .get("kind")
+            .or_else(|| obj.get("type"))
+            .and_then(|v| v.as_str())
+            .or(default_kind);
+        let kind = normalize_legacy_kind(raw_kind).unwrap_or_else(|| {
+            if levels.is_some() {
+                "score".to_string()
+            } else if options.is_some() {
+                "choice".to_string()
+            } else {
+                "noul".to_string()
+            }
+        });
+        let orders = obj
+            .get("orders")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(default_orders)
+            .clamp(1, 4);
+        let max_seq_len = obj
+            .get("max_seq_len")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(default_max_seq_len);
+        let overflow = match obj.get("on_overflow").and_then(|v| v.as_str()) {
+            Some(s) => OverflowPolicy::parse(s).map_err(|e| e.to_string())?,
+            None => default_overflow,
+        };
+        return match kind.as_str() {
+            "noul" => {
+                let (c_true, c_false) = match options.and_then(|v| v.as_object()) {
+                    Some(m) => (
+                        m.get("true").filter(|v| !v.is_null()),
+                        m.get("false").filter(|v| !v.is_null()),
+                    ),
+                    None => (None, None),
+                };
+                eg2.prepare_noul_passes(
+                    state_val,
+                    q_val,
+                    c_true,
+                    c_false,
+                    max_seq_len,
+                    overflow,
+                    media,
+                )
+                .map_err(|e| e.to_string())
+            }
+            "choice" => {
+                let Some(opts) = options else {
+                    return Err("`options` (or `criteria`) is required when kind='choice'.".to_string());
+                };
+                let opt_map = options_value_to_map(opts)?;
+                eg2.prepare_choice_passes(
+                    state_val,
+                    q_val,
+                    &opt_map,
+                    orders,
+                    max_seq_len,
+                    overflow,
+                    media,
+                )
+                .map_err(|e| e.to_string())
+            }
+            "score" => {
+                let Some(src) = levels.or(options) else {
+                    return Err("`levels` (or `criteria`) is required when kind='score'.".to_string());
+                };
+                match src {
+                    Value::Array(arr) => eg2
+                        .prepare_score_passes(state_val, q_val, arr, max_seq_len, overflow, media)
+                        .map_err(|e| e.to_string()),
+                    Value::Object(map) => {
+                        let mut imap = IndexMap::with_capacity(map.len());
+                        for (k, v) in map {
+                            imap.insert(k.clone(), if v.is_null() { None } else { Some(v.clone()) });
+                        }
+                        eg2.prepare_score_passes_from_map(
+                            state_val,
+                            q_val,
+                            &imap,
+                            max_seq_len,
+                            overflow,
+                            media,
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                    _ => Err("`levels` must be an array or object.".to_string()),
+                }
+            }
+            other => Err(format!(
+                "Unknown decision kind {other:?}; expected 'choice', 'score', or 'noul'."
+            )),
+        };
+    }
     let tok_attn = state.engine.vision_fusion_tok_attn;
     if let Value::String(s) = spec {
         return prepare_noul_passes_with_media(
@@ -2713,6 +2900,7 @@ async fn handle_legacy_eval(
             let (meta, passes) = match prepare_legacy_item(
                 &state,
                 &state_ids,
+                &req_state,
                 item,
                 default_kind,
                 orders,
@@ -2800,6 +2988,7 @@ async fn handle_legacy_eval(
                 let (meta, passes) = match prepare_legacy_item(
                     &state,
                     &state_ids,
+                    &req_state,
                     item,
                     default_kind,
                     orders,
@@ -2870,11 +3059,11 @@ async fn handle_legacy_eval(
             .get("high_res")
             .and_then(|v| v.as_bool())
             .unwrap_or(max_patches.is_none());
-        let p_sz = state.engine.vision_patch_size();
         let p_cap = state.engine.resolve_max_patches(box_hr, max_patches);
+        let engine_bpre = state.engine.clone();
         let t_bpre = Instant::now();
         let pre_img = match tokio::task::spawn_blocking(move || {
-            preprocess_siglip2_naflex_image(&first_img, p_sz, p_cap)
+            engine_bpre.preprocess_raw_image(&first_img, p_cap)
         })
         .await
         {
@@ -2934,6 +3123,7 @@ async fn handle_legacy_eval(
     let (meta, passes) = match prepare_legacy_item(
         &state,
         &state_ids,
+        &req_state,
         &spec_val,
         default_kind,
         orders,
@@ -5314,10 +5504,11 @@ mod tests {
 
         // Text-only pass with vision_lora + box_lora loaded must have exact 0.0 drift vs base
         let txt_ids = vec![1u32, 2, 3, 4];
-        let h_none = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, None).unwrap();
-        let h_vis = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision")).unwrap();
-        let h_box = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("box")).unwrap();
-        let h_vbox = engine.backbone.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision_box")).unwrap();
+        let bb = engine.ultrabert().unwrap();
+        let h_none = bb.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, None).unwrap();
+        let h_vis = bb.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision")).unwrap();
+        let h_box = bb.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("box")).unwrap();
+        let h_vbox = bb.forward_last_hidden_with_adapter(&[txt_ids.as_slice()], None, 0, Some("vision_box")).unwrap();
         let diff_vis = (&h_vis[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
         let diff_box = (&h_box[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
         let diff_vbox = (&h_vbox[0] - &h_none[0]).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
@@ -5585,6 +5776,292 @@ mod tests {
         assert_eq!(health_on["prefix_kv_supported"], false);
     }
 
+    #[tokio::test]
+    async fn test_eg2_omni_health_r5_span_adapter_400_r4_grouping_noul_r1_and_box() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::eg2_omni::write_synthetic_eg2_full_bundle(dir.path()).unwrap();
+
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(engine.is_eg2());
+        assert!(!engine.supports_prefix_kv());
+
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.0,
+            orders_inline_max_tokens: 512,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        // 1. /health enforces R5 & HER-28 feature flags and full AV+Box capabilities
+        let (st, health) = call_json(
+            &app,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["backend"], "rust-candle");
+        assert_eq!(health["prefix_kv"], false);
+        assert_eq!(health["prefix_kv_supported"], false);
+        assert_eq!(health["capabilities"]["vision"], true);
+        assert_eq!(health["capabilities"]["audio"], true);
+        assert_eq!(health["capabilities"]["box"], true);
+        assert_eq!(health["capabilities"]["span"], false);
+        assert_eq!(health["capabilities"]["router"], false);
+        assert_eq!(health["capabilities"]["guardrail_tool"], false);
+
+        // 2. /v1/models advertises the loaded omni catalog
+        let (st, models_resp) = call_json(
+            &app,
+            Request::builder().uri("/v1/models").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let models = models_resp["models"].as_array().unwrap();
+        assert!(!models.is_empty());
+
+        // 3. Clean HTTP 400 rejections for unimplemented span + router/guardrail_tool adapters
+        for (label, bad_req) in [
+            (
+                "span",
+                serde_json::json!({
+                    "model": "herb-omni",
+                    "state": "State tok0 tok1",
+                    "questions": {
+                        "q_span": { "type": "span", "mode": "ner", "instructions": "Extract entities" }
+                    }
+                }),
+            ),
+            (
+                "router",
+                serde_json::json!({
+                    "model": "herb-omni",
+                    "adapter": "router",
+                    "state": "State tok0 tok1",
+                    "questions": {
+                        "q_noul": { "type": "noul", "instructions": "Healthy?" }
+                    }
+                }),
+            ),
+            (
+                "guardrail_tool",
+                serde_json::json!({
+                    "model": "herb-omni",
+                    "adapter": "guardrail_tool",
+                    "state": "State tok0 tok1",
+                    "questions": {
+                        "q_noul": { "type": "noul", "instructions": "Healthy?" }
+                    }
+                }),
+            ),
+        ] {
+            let (err_st, err_body) = call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_req.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                err_st, StatusCode::BAD_REQUEST,
+                "expected 400 for unsupported feature {label}, got {err_body}"
+            );
+        }
+
+        // 4. Text E2E: R1 noul polarity invariance, choice, score, usage (no output_tokens), Cache-Control & Server-Timing
+        let text_req = serde_json::json!({
+            "model": "herb-omni",
+            "state": "State tok0 tok1 tok2",
+            "questions": {
+                "noul_tf": {
+                    "type": "noul",
+                    "instructions": "Healthy?",
+                    "criteria": { "true": "Passed", "false": "Failed" }
+                },
+                "noul_ft": {
+                    "type": "noul",
+                    "instructions": "Healthy?",
+                    "criteria": { "false": "Failed", "true": "Passed" }
+                },
+                "mood": {
+                    "type": "choice",
+                    "instructions": "Check",
+                    "criteria": { "angry": "no", "calm": "yes" }
+                },
+                "lvl": {
+                    "type": "score",
+                    "criteria": ["low", "high"]
+                }
+            }
+        });
+        let text_http = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(text_req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if text_http.status() != StatusCode::OK {
+            let err_status = text_http.status();
+            let err_b = text_http.into_body().collect().await.unwrap().to_bytes();
+            panic!(
+                "text_req failed status={err_status}: {}",
+                String::from_utf8_lossy(&err_b)
+            );
+        }
+        let cache_ctl = text_http
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .expect("missing Cache-Control");
+        assert!(cache_ctl.contains("no-store"), "Cache-Control={cache_ctl}");
+        let srv_timing = text_http
+            .headers()
+            .get("server-timing")
+            .and_then(|v| v.to_str().ok())
+            .expect("missing Server-Timing");
+        assert!(srv_timing.contains("infer;dur="), "Server-Timing={srv_timing}");
+        assert!(srv_timing.contains("total;dur="), "Server-Timing={srv_timing}");
+        let text_bytes = text_http.into_body().collect().await.unwrap().to_bytes();
+        let text_body: Value = serde_json::from_slice(&text_bytes).unwrap();
+        assert!(
+            text_body["usage"]["input_tokens"].as_u64().unwrap_or(0) > 0,
+            "missing usage.input_tokens in {text_body}"
+        );
+        assert!(
+            text_body["usage"].get("output_tokens").is_none(),
+            "unexpected output_tokens in {text_body}"
+        );
+        let p_tf = text_body["answers"]["noul_tf"]["noul"].as_f64().unwrap();
+        let p_ft = text_body["answers"]["noul_ft"]["noul"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&p_tf));
+        assert!(
+            (p_tf - p_ft).abs() < 1e-6,
+            "R1 noul criteria order broke invariance: p_tf={p_tf} vs p_ft={p_ft}"
+        );
+        assert_eq!(text_body["answers"]["noul_tf"]["type"], "noul");
+        assert_eq!(text_body["answers"]["noul_tf"].as_object().unwrap().len(), 2);
+        let mood_probs = text_body["answers"]["mood"]["probabilities"].as_object().unwrap();
+        let mood_sum = mood_probs["angry"].as_f64().unwrap() + mood_probs["calm"].as_f64().unwrap();
+        assert!((mood_sum - 1.0).abs() < 1e-5);
+        let lvl_probs = text_body["answers"]["lvl"]["probabilities"].as_object().unwrap();
+        assert_eq!(lvl_probs.len(), 2);
+        let lvl_sum: f64 = lvl_probs.values().map(|v| v.as_f64().unwrap()).sum();
+        assert!((lvl_sum - 1.0).abs() < 1e-5);
+
+        // 5. Multimodal E2E: R4 heterogeneous grouping (AV + image-only + audio-only + box) + concurrent text vs AV
+        let mut img24 = image::RgbImage::new(24, 24);
+        for (x, y, px) in img24.enumerate_pixels_mut() {
+            *px = image::Rgb([((x * 9) % 255) as u8, ((y * 9) % 255) as u8, 80]);
+        }
+        let mut png24 = Vec::new();
+        image::DynamicImage::ImageRgb8(img24)
+            .write_to(&mut std::io::Cursor::new(&mut png24), image::ImageFormat::Png)
+            .unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png24);
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(make_tiny_wav());
+
+        let mm_req = serde_json::json!({
+            "model": "herb-omni",
+            "state": { "scene": "img0", "clip": "aud0", "note": "Check" },
+            "assets": {
+                "img0": { "type": "image", "format": "png", "data_base64": png_b64 },
+                "aud0": { "type": "audio", "format": "wav", "data_base64": wav_b64 }
+            },
+            "questions": {
+                "q_av": { "type": "noul", "instructions": "Healthy?" },
+                "q_vis": { "type": "noul", "instructions": "Healthy `scene`?" },
+                "q_aud": { "type": "noul", "instructions": "Audio `clip`?" },
+                "q_box": { "type": "box", "instructions": "Locate `scene`" }
+            }
+        });
+        let pure_text_req = serde_json::json!({
+            "model": "herb-omni",
+            "state": "State tok3 tok4 tok5",
+            "questions": {
+                "q_txt": { "type": "noul", "instructions": "Healthy?" }
+            }
+        });
+
+        let ((st_mm, mm_body), (st_txt, txt_body)) = tokio::join!(
+            call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(mm_req.to_string()))
+                    .unwrap(),
+            ),
+            call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(pure_text_req.to_string()))
+                    .unwrap(),
+            )
+        );
+        assert_eq!(st_mm, StatusCode::OK, "EG2 multimodal R4 request failed: {mm_body}");
+        assert_eq!(st_txt, StatusCode::OK, "EG2 concurrent text request failed: {txt_body}");
+        for qk in ["q_av", "q_vis", "q_aud"] {
+            assert_eq!(mm_body["answers"][qk]["type"], "noul");
+            let p = mm_body["answers"][qk]["noul"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&p));
+        }
+        let box_ans = &mm_body["answers"]["q_box"];
+        assert_eq!(box_ans["type"], "box");
+        assert_eq!(box_ans.as_object().unwrap().len(), 3);
+        let b = &box_ans["box"];
+        assert!(b["top"].as_f64().unwrap().is_finite());
+        assert!(b["left"].as_f64().unwrap().is_finite());
+        assert!(b["bottom"].as_f64().unwrap().is_finite());
+        assert!(b["right"].as_f64().unwrap().is_finite());
+        assert!(box_ans["confidence"].as_f64().unwrap().is_finite());
+    }
+
     #[test]
     fn test_try_prepare_prefix_kv_batch_planning_and_guards() {
         let (_dir, state) = make_test_state(vec![]);
@@ -5752,6 +6229,7 @@ mod tests {
             &state.engine,
             &validated.questions["q2"],
             &raw_state_ids,
+            &validated.state,
             2,
             128,
             OverflowPolicy::Truncate,

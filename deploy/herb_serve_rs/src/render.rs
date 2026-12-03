@@ -139,6 +139,25 @@ fn replace_media_placeholders_limited(
             used += 1;
             i += bracket_pat.len();
             continue;
+        } else if used < max_count && bytes[i] == b'[' {
+            let prefix = if is_audio { "[audio " } else { "[image " };
+            if i + prefix.len() < bytes.len()
+                && text.is_char_boundary(i + prefix.len())
+                && text[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+            {
+                let mut k = i + prefix.len();
+                let mut has_digit = false;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    has_digit = true;
+                    k += 1;
+                }
+                if has_digit && k < bytes.len() && bytes[k] == b']' {
+                    out.push_str(token);
+                    used += 1;
+                    i = k + 1;
+                    continue;
+                }
+            }
         }
 
         let ch = text[i..].chars().next().unwrap();
@@ -222,6 +241,18 @@ impl Eg2PromptRenderer {
         num_images: usize,
         num_audios: usize,
     ) -> Eg2RenderedPrompt {
+        let opt_pairs = eg2_ordered_option_pairs(options, kind);
+        self.render_prompt_with_pairs(state, question, &opt_pairs, num_images, num_audios)
+    }
+
+    pub fn render_prompt_with_pairs(
+        &self,
+        state: Option<&Value>,
+        question: &str,
+        opt_pairs: &[(String, String)],
+        num_images: usize,
+        num_audios: usize,
+    ) -> Eg2RenderedPrompt {
         let state_raw = state
             .filter(|v| !v.is_null())
             .map(render_value)
@@ -266,7 +297,6 @@ impl Eg2PromptRenderer {
         }
         let prefix = prefix_parts.join("\n");
 
-        let opt_pairs = eg2_ordered_option_pairs(options, kind);
         let opt_keys: Vec<String> = opt_pairs.iter().map(|(k, _)| k.clone()).collect();
 
         let mut suffix = String::from("\nQuestion: ");
@@ -276,7 +306,7 @@ impl Eg2PromptRenderer {
         suffix.push_str("\nOptions:");
 
         let mut opt_c_spans: Vec<(usize, usize)> = Vec::with_capacity(opt_pairs.len());
-        for (k, v) in &opt_pairs {
+        for (k, v) in opt_pairs {
             suffix.push_str("\n- ");
             suffix.push_str(k);
             suffix.push_str(": ");
@@ -340,6 +370,94 @@ impl Eg2PromptRenderer {
         options.insert("false".to_string(), f_val);
         options.insert("true".to_string(), t_val);
         self.render_prompt(state, &q_text, &options, "noul", num_images, num_audios)
+    }
+
+    /// Expand `<|image|>` and `<|audio|>` placeholders into `<|image><|image|>...<image|>` / `<|audio><|audio|>...<audio|>`
+    /// across both prefix and suffix while preserving exact `q_char_span` and `opt_char_spans` byte offsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn expand_with_media(
+        &self,
+        rendered: &Eg2RenderedPrompt,
+        img_token_counts: &[usize],
+        aud_token_counts: &[usize],
+        boi_token: &str,
+        eoi_token: &str,
+        boa_token: &str,
+        eoa_token: &str,
+    ) -> Eg2RenderedPrompt {
+        let img_tok = self.image_token.as_str();
+        let aud_tok = self.audio_token.as_str();
+        let prefix_len = rendered.full_prompt.len().saturating_sub(rendered.suffix.len());
+        let prefix_src = &rendered.full_prompt[..prefix_len];
+        let suffix_src = rendered.suffix.as_str();
+
+        let mut img_cursor = 0usize;
+        let mut aud_cursor = 0usize;
+
+        let mut expand_seg = |seg: &str| -> (String, Vec<usize>) {
+            let mut out = String::with_capacity(seg.len() + 64);
+            let mut offset_map = vec![0usize; seg.len() + 1];
+            let mut i = 0usize;
+            while i < seg.len() {
+                offset_map[i] = out.len();
+                if !img_tok.is_empty() && seg[i..].starts_with(img_tok) && img_cursor < img_token_counts.len() {
+                    let n = img_token_counts[img_cursor];
+                    img_cursor += 1;
+                    out.push_str(boi_token);
+                    for _ in 0..n {
+                        out.push_str(img_tok);
+                    }
+                    out.push_str(eoi_token);
+                    let end = i + img_tok.len();
+                    for slot in &mut offset_map[i + 1..end] {
+                        *slot = out.len();
+                    }
+                    i = end;
+                    continue;
+                }
+                if !aud_tok.is_empty() && seg[i..].starts_with(aud_tok) && aud_cursor < aud_token_counts.len() {
+                    let n = aud_token_counts[aud_cursor];
+                    aud_cursor += 1;
+                    out.push_str(boa_token);
+                    for _ in 0..n {
+                        out.push_str(aud_tok);
+                    }
+                    out.push_str(eoa_token);
+                    let end = i + aud_tok.len();
+                    for slot in &mut offset_map[i + 1..end] {
+                        *slot = out.len();
+                    }
+                    i = end;
+                    continue;
+                }
+                let ch = seg[i..].chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                out.push(ch);
+                for slot in &mut offset_map[i + 1..i + ch_len] {
+                    *slot = out.len();
+                }
+                i += ch_len;
+            }
+            offset_map[seg.len()] = out.len();
+            (out, offset_map)
+        };
+
+        let (prefix_exp, _) = expand_seg(prefix_src);
+        let (suffix_exp, suf_map) = expand_seg(suffix_src);
+        let suf_exp_len = suffix_exp.len();
+        let map_span = |(s, e): (usize, usize)| -> (usize, usize) {
+            let ms = suf_map.get(s.min(suffix_src.len())).copied().unwrap_or(suf_exp_len);
+            let me = suf_map.get(e.min(suffix_src.len())).copied().unwrap_or(suf_exp_len);
+            (ms, me)
+        };
+        let full_prompt = format!("{prefix_exp}{suffix_exp}");
+        Eg2RenderedPrompt {
+            full_prompt,
+            suffix: suffix_exp,
+            q_char_span: map_span(rendered.q_char_span),
+            opt_char_spans: rendered.opt_char_spans.iter().copied().map(map_span).collect(),
+            opt_keys: rendered.opt_keys.clone(),
+        }
     }
 
     /// Map suffix byte offsets onto post-media-expansion token indices (`extract_spans_from_offsets`).
@@ -419,6 +537,20 @@ pub struct TokenizerAdapter {
 }
 
 impl TokenizerAdapter {
+    pub fn from_raw(
+        tokenizer: Tokenizer,
+        bos_id: Option<u32>,
+        sep_id: Option<u32>,
+        pad_id: u32,
+    ) -> Self {
+        Self {
+            tokenizer,
+            bos_id,
+            sep_id,
+            pad_id,
+        }
+    }
+
     pub fn from_file(
         tokenizer_path: &Path,
         cfg: &UltrabertConfig,
@@ -565,6 +697,8 @@ pub struct MediaContext {
     /// so repeat `box` requests on the same `MediaContext` skip `prepare_image_static_feats`.
     pub box_static_feats: std::sync::Arc<std::sync::OnceLock<crate::model::box_head::BoxImageStaticFeats>>,
     pub aud_seq: Option<Tensor>,
+    pub eg2_image_embeds: Vec<Tensor>,
+    pub eg2_audio_embeds: Vec<Tensor>,
     pub use_vision: bool,
     pub use_audio: bool,
 }
@@ -775,6 +909,12 @@ pub enum PreparedQuestionMeta {
         truncated: bool,
         dropped_state_tokens: usize,
     },
+    Eg2Noul {
+        option_keys: Vec<String>,
+        input_tokens: usize,
+        truncated: bool,
+        dropped_state_tokens: usize,
+    },
     Choice {
         orig_keys: Vec<String>,
         perm_key_lists: Vec<Vec<String>>,
@@ -795,6 +935,7 @@ impl PreparedQuestionMeta {
     pub fn input_tokens(&self) -> usize {
         match self {
             Self::Noul { input_tokens, .. }
+            | Self::Eg2Noul { input_tokens, .. }
             | Self::Choice { input_tokens, .. }
             | Self::Score { input_tokens, .. } => *input_tokens,
         }
@@ -803,6 +944,7 @@ impl PreparedQuestionMeta {
     pub fn is_truncated(&self) -> bool {
         match self {
             Self::Noul { truncated, .. }
+            | Self::Eg2Noul { truncated, .. }
             | Self::Choice { truncated, .. }
             | Self::Score { truncated, .. } => *truncated,
         }
@@ -811,6 +953,10 @@ impl PreparedQuestionMeta {
     pub fn dropped_state_tokens(&self) -> usize {
         match self {
             Self::Noul {
+                dropped_state_tokens,
+                ..
+            }
+            | Self::Eg2Noul {
                 dropped_state_tokens,
                 ..
             }
@@ -839,6 +985,12 @@ impl PreparedQuestionMeta {
                 input_tokens,
                 truncated,
                 dropped_state_tokens,
+            }
+            | Self::Eg2Noul {
+                input_tokens,
+                truncated,
+                dropped_state_tokens,
+                ..
             }
             | Self::Choice {
                 input_tokens,
@@ -1288,6 +1440,24 @@ pub fn format_legacy_answer(
                 "input_tokens": input_tokens,
             }))
         }
+        PreparedQuestionMeta::Eg2Noul {
+            option_keys,
+            input_tokens,
+            truncated,
+            dropped_state_tokens,
+        } => {
+            let logits = logits_slice.first().context("missing noul logits")?;
+            let probs = softmax_f32(logits);
+            let (p_true, p_false) = resolve_noul_p_true(option_keys, &probs);
+            Ok(serde_json::json!({
+                "type": "noul",
+                "value": p_true >= p_false,
+                "probabilities": { "true": p_true, "false": p_false },
+                "truncated": truncated,
+                "dropped_state_tokens": dropped_state_tokens,
+                "input_tokens": input_tokens,
+            }))
+        }
         PreparedQuestionMeta::Choice {
             orig_keys,
             perm_key_lists,
@@ -1470,6 +1640,19 @@ pub fn format_systemone_answer(
                 }))
             }
         }
+        PreparedQuestionMeta::Eg2Noul {
+            option_keys,
+            input_tokens,
+            truncated,
+            dropped_state_tokens,
+        } => format_eg2_noul_answer(
+            option_keys,
+            logits_slice.first().context("missing noul logits")?,
+            *input_tokens,
+            *truncated,
+            *dropped_state_tokens,
+            strict,
+        ),
         PreparedQuestionMeta::Choice {
             orig_keys,
             perm_key_lists,

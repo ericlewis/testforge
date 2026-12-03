@@ -548,6 +548,144 @@ pub fn dasheng_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize
     Ok((mel_db, t_mel, actual_mel_frames))
 }
 
+struct Eg2MelConstants {
+    hann_320: [f32; 320],
+    mel_sparse: Vec<Vec<(usize, f32)>>,
+    fft_512: Arc<dyn Fft<f32>>,
+    fft_scratch_len: usize,
+}
+
+fn build_htk_mel_sparse(n_freqs: usize, n_mels: usize, sr: f64, f_min: f64, f_max: f64) -> Vec<Vec<(usize, f32)>> {
+    let hz_to_mel = |hz: f64| 2595.0 * (1.0 + hz / 700.0).log10();
+    let mel_to_hz = |mel: f64| 700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0);
+    let all_freqs: Vec<f64> = (0..n_freqs)
+        .map(|i| (sr / 2.0) * (i as f64) / ((n_freqs - 1) as f64))
+        .collect();
+    let m_min = hz_to_mel(f_min);
+    let m_max = hz_to_mel(f_max);
+    let f_pts: Vec<f64> = (0..(n_mels + 2))
+        .map(|i| mel_to_hz(m_min + (m_max - m_min) * (i as f64) / ((n_mels + 1) as f64)))
+        .collect();
+    let f_diff: Vec<f64> = (0..(n_mels + 1)).map(|i| f_pts[i + 1] - f_pts[i]).collect();
+
+    let mut mel_sparse = vec![Vec::with_capacity(2); n_freqs];
+    for (fi, &freq) in all_freqs.iter().enumerate() {
+        for m in 0..n_mels {
+            let down = -(f_pts[m] - freq) / f_diff[m];
+            let up = (f_pts[m + 2] - freq) / f_diff[m + 1];
+            let w = down.min(up).max(0.0) as f32;
+            if w > 0.0 {
+                mel_sparse[fi].push((m, w));
+            }
+        }
+    }
+    mel_sparse
+}
+
+fn eg2_mel_constants() -> &'static Eg2MelConstants {
+    static CACHE: OnceLock<Eg2MelConstants> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut hann_320 = [0.0_f32; 320];
+        for (n, slot) in hann_320.iter_mut().enumerate() {
+            *slot = (0.5 - 0.5 * (2.0 * PI * (n as f64) / 320.0).cos()) as f32;
+        }
+        let mel_sparse = build_htk_mel_sparse(257, 128, 16000.0, 0.0, 8000.0);
+        let mut planner = FftPlanner::<f32>::new();
+        let fft_512 = planner.plan_fft_forward(512);
+        let fft_scratch_len = fft_512.get_inplace_scratch_len();
+        Eg2MelConstants {
+            hann_320,
+            mel_sparse,
+            fft_512,
+            fft_scratch_len,
+        }
+    })
+}
+
+/// Exact port of `transformers.models.gemma4.feature_extraction_gemma4.Gemma4AudioFeatureExtractor`.
+/// Returns `(mel_t_x_128_row_major, t_mel, valid_mel_frames)`.
+pub fn eg2_log_mel_single(wav_16k: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
+    const FRAME_LEN: usize = 320;
+    const HOP_LEN: usize = 160;
+    const N_FFT: usize = 512;
+    const PAD_LEFT: usize = FRAME_LEN / 2; // 160 semicausal padding
+    const PAD_MULT: usize = 128;
+    const MAX_SAMPLES: usize = 480_000;
+    const MEL_FLOOR: f32 = 1e-3;
+    const N_MELS: usize = 128;
+
+    let consts = eg2_mel_constants();
+    let orig_len = wav_16k.len().min(MAX_SAMPLES);
+    // HF Gemma4AudioFeatureExtractor needs >= PAD_LEFT + 1 samples (161 @ 16kHz = ~10ms)
+    // for frame 0's mask end_idx (320) to fall inside valid samples. Right-pad ultra-short
+    // non-empty clips cleanly to 161 valid mask samples while leaving >=161 bit-identical.
+    let mask_valid_len = if orig_len == 0 {
+        0
+    } else {
+        orig_len.max(PAD_LEFT + 1)
+    };
+    let eff_len = mask_valid_len.max(1);
+    let padded_speech_len = eff_len.div_ceil(PAD_MULT) * PAD_MULT;
+    let total_len = PAD_LEFT + padded_speech_len;
+
+    let mut padded_wav = vec![0.0_f32; total_len];
+    if orig_len > 0 {
+        padded_wav[PAD_LEFT..PAD_LEFT + orig_len].copy_from_slice(&wav_16k[..orig_len]);
+    }
+    let mut mask = vec![false; total_len];
+    for m in &mut mask[PAD_LEFT..PAD_LEFT + mask_valid_len] {
+        *m = true;
+    }
+
+    let unfold_win = FRAME_LEN + 1;
+    let t_mel = if total_len >= unfold_win {
+        (total_len - unfold_win) / HOP_LEN + 1
+    } else {
+        0
+    };
+    if t_mel == 0 {
+        return Ok((vec![0.0_f32; N_MELS], 1, 0));
+    }
+
+    let mut mel_out = vec![0.0_f32; t_mel * N_MELS];
+    let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); N_FFT];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); consts.fft_scratch_len];
+    let mut valid_frames = 0usize;
+
+    for t in 0..t_mel {
+        let end_idx = t * HOP_LEN + unfold_win - 1;
+        if !mask[end_idx] {
+            continue;
+        }
+        valid_frames = t + 1;
+        let start = t * HOP_LEN;
+        for n in 0..FRAME_LEN {
+            buf[n] = Complex::new(padded_wav[start + n] * consts.hann_320[n], 0.0);
+        }
+        for slot in &mut buf[FRAME_LEN..N_FFT] {
+            *slot = Complex::new(0.0, 0.0);
+        }
+        consts.fft_512.process_with_scratch(&mut buf, &mut scratch);
+
+        let mut mel_bins = [0.0_f32; N_MELS];
+        for (fi, cpx) in buf[..257].iter().enumerate() {
+            let mag = cpx.re.hypot(cpx.im);
+            if mag == 0.0 {
+                continue;
+            }
+            for &(m, w) in &consts.mel_sparse[fi] {
+                mel_bins[m] += mag * w;
+            }
+        }
+        let row = &mut mel_out[t * N_MELS..(t + 1) * N_MELS];
+        for m in 0..N_MELS {
+            row[m] = (mel_bins[m] + MEL_FLOOR).ln();
+        }
+    }
+
+    Ok((mel_out, t_mel, valid_frames))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +768,37 @@ mod tests {
 
         assert_eq!(par_out.len(), dst_w * dst_h * 3);
         assert_eq!(par_out, seq_out, "parallel resize must match sequential bit-for-bit");
+    }
+
+    #[test]
+    fn test_eg2_mel_sine_wave_shape_and_peak() {
+        let sr = 16000usize;
+        let wav: Vec<f32> = (0..sr)
+            .map(|i| (2.0 * PI * 440.0 * (i as f64) / (sr as f64)).sin() as f32)
+            .collect();
+        let (mel, t_mel, valid) = eg2_log_mel_single(&wav).unwrap();
+        assert_eq!(t_mel, 99);
+        assert_eq!(valid, 99);
+        assert_eq!(mel.len(), 99 * 128);
+        let mut best_m = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for m in 0..128 {
+            let v = mel[50 * 128 + m];
+            if v > best_v {
+                best_v = v;
+                best_m = m;
+            }
+        }
+        assert!((12..=24).contains(&best_m), "unexpected 440Hz peak mel bin: {best_m}");
+    }
+
+    #[test]
+    fn test_eg2_mel_ultra_short_4_sample_clip_yields_one_valid_frame() {
+        let short = [0.0_f32, 0.05, -0.05, 0.02];
+        let (mel, t_mel, valid) = eg2_log_mel_single(&short).unwrap();
+        assert_eq!(t_mel, 1);
+        assert_eq!(valid, 1);
+        assert_eq!(mel.len(), 128);
+        assert!(mel.iter().all(|v| v.is_finite()));
     }
 }

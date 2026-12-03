@@ -364,6 +364,8 @@ mod tests {
                 vis_pooled: None,
                 box_static_feats: Arc::new(std::sync::OnceLock::new()),
                 aud_seq: None,
+                eg2_image_embeds: Vec::new(),
+                eg2_audio_embeds: Vec::new(),
                 use_vision: true,
                 use_audio: false,
             })
