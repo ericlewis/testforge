@@ -6,7 +6,7 @@ Unlike bridge-based models or external late-splicing wrappers, \textbf{HerbEmbed
 \begin{itemize}[leftmargin=*,nosep]
   \item \textbf{Text Bidirectional Trunk (\texttt{130,099,200} non-embedding params):} $24$ transformer layers at hidden width $H_{\text{text}}=512$ using an alternating $5:1$ local sliding window ($512$ tokens) and global full-attention RoPE layer pattern supporting up to $262\text{K}$ sequence context.
   \item \textbf{Vision Tower (\texttt{167,757,824} params):} $16$-layer \texttt{gemma4\_vision} encoder ($H_{\text{vis}}=768$) producing high-resolution patch maps pooled with \texttt{pooling\_kernel\_size}=3 into inline visual tokens wrapped natively inside \texttt{<boi>} (\texttt{255999}) and \texttt{<eoi>} (\texttt{258882}) tokens.
-  \item \textbf{Audio Tower, Embeddings \& Projection (\texttt{446,514,464} params):} $12$-layer \texttt{gemma4\_audio} encoder ($305$\,M), shared vocabulary embeddings, multimodal connectors, and the final $512 \rightarrow 768$ \texttt{embedding\_projection}.
+  \item \textbf{Audio Tower, Embeddings \& Projection (\texttt{446,514,464} params):} $12$-layer \texttt{gemma4\_audio} Conformer encoder ($305.61$\,M), shared vocabulary embeddings, multimodal connectors, and the final $512 \rightarrow 768$ \texttt{embedding\_projection}.
 \end{itemize}
 
 Crucially, native \texttt{EmbeddingGemma2Model} terminates in an asymmetric $512 \rightarrow 768$ \texttt{embedding\_projection} trained for dense retrieval. Rather than pooling that distorted $768$-d output space for span-level typed reasoning, \texttt{forward\_backbone} installs forward hooks on \texttt{language\_model.layers[*]} to extract uniform $512$-d pre-projection representations with \texttt{output\_hidden\_states=False}. Adding \texttt{HybridSetAttentionHead} and \texttt{SpatialBoxHeadV3} ($4{,}212{,}275$ head parameters plus $1$ learnable \texttt{logit\_scale} scalar) yields exactly \texttt{748,583,764} total parameters (\texttt{eval\_summary.json}).
@@ -24,7 +24,7 @@ Crucially, native \texttt{EmbeddingGemma2Model} terminates in an asymmetric $512
 ]
   \node[enc] (vis) {\texttt{gemma4\_vision} ($167.8$\,M)\\16L Pre-Pool Patches $[h_p w_p, 768]$\\$+3\times 3$ Native Pooling};
   \node[enc, right=of vis] (txt) {Text / JSON State + Q / Options\\Native Prompt Format};
-  \node[enc, right=of txt] (aud) {\texttt{gemma4\_audio} ($305$\,M)\\12L Native Audio Spans};
+  \node[enc, right=of txt] (aud) {\texttt{gemma4\_audio} ($305.61$\,M)\\12L Conformer Audio Spans};
 
   \node[core, below=0.55cm of txt] (trunk) {Native 24L Bidirectional \texttt{EmbeddingGemma-2} Trunk ($130.1$\,M non-embed, $H=512$)\\$5:1$ Local Sliding ($512$) / Global ($262\text{K}$ RoPE) $\cdot$ \textbf{Zero Bridges, Zero Modality LoRA}};
 
