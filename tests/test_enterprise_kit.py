@@ -296,6 +296,25 @@ def test_quickstart_systemone_runs_against_mock_vpc_and_matches_openapi(mock_vpc
         model="herb-150m",
     )
     health_val.validate(summary["health"])
+    assert set(summary["health"].keys()) == {
+        "status",
+        "device",
+        "backend",
+        "model",
+        "capabilities",
+        "cuda_graph",
+        "native_fp8",
+        "prefix_kv",
+        "prefix_kv_supported",
+    }
+    assert set(summary["health"]["capabilities"].keys()) == {
+        "vision",
+        "audio",
+        "box",
+        "span",
+        "router",
+        "guardrail_tool",
+    }
     assert summary["health"]["status"] == "ok"
     assert summary["health"]["cuda_graph"] is True
     assert summary["health"]["prefix_kv"] is False
@@ -545,4 +564,158 @@ def test_openai_guardrail_quickstart_mock_cli_e2e_and_image_pin_parity() -> None
     deploy_py_raw = (REPO_ROOT / "deploy" / "hf_endpoint" / "deploy.py").read_text(encoding="utf-8")
     assert f"HERB_SERVE_IMAGE:-{pinned_image}" in compose_raw
     assert pinned_image in deploy_py_raw
+
+
+def test_python_sdk_cache_headers_and_multimodal_option_forwarding() -> None:
+    """Verify X-Herb-Cache*, sampling_rate/high_res/max_patches forwarding, and 9-field HealthResponse parity."""
+    jsonschema = pytest.importorskip("jsonschema")
+    from referencing import Registry, Resource
+    from referencing.jsonschema import DRAFT202012
+
+    spec = json.loads(OPENAPI_JSON.read_text(encoding="utf-8"))
+    root_uri = "https://herb.ericlewis.ai/docs/openapi.json"
+    registry = Registry().with_resource(
+        root_uri, Resource.from_contents(spec, default_specification=DRAFT202012)
+    )
+    req_val = jsonschema.Draft202012Validator(
+        {"$ref": f"{root_uri}#/components/schemas/SystemOneRequest"}, registry=registry
+    )
+    health_val = jsonschema.Draft202012Validator(
+        {"$ref": f"{root_uri}#/components/schemas/HealthResponse"}, registry=registry
+    )
+
+    recorded: list[dict[str, Any]] = []
+    cache_modes = ["HIT", "MISS", "BYPASS", "PASS", "SKIP"]
+
+    class ParityMockHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "device": "cuda:0",
+                    "backend": "rust-candle",
+                    "model": "herb-omni-v3",
+                    "cuda_graph": False,
+                    "native_fp8": False,
+                    "prefix_kv": False,
+                    "prefix_kv_supported": False,
+                    "capabilities": {
+                        "vision": True,
+                        "audio": True,
+                        "box": True,
+                        "span": False,
+                        "router": False,
+                        "guardrail_tool": False,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            idx = len(recorded)
+            mode = cache_modes[idx % len(cache_modes)]
+            recorded.append(
+                {
+                    "payload": payload,
+                    "cache_control": self.headers.get("Cache-Control"),
+                    "dz_images": self.headers.get("TypeSafe-Danger-Zone-Images"),
+                    "dz_audio": self.headers.get("TypeSafe-Danger-Zone-Audio"),
+                    "dz_long": self.headers.get("TypeSafe-Danger-Zone-Long-Context"),
+                }
+            )
+            body = json.dumps(
+                {
+                    "model": "herb-omni-v3",
+                    "answers": {
+                        "item_box": {
+                            "type": "box",
+                            "box": {"top": 0.1, "bottom": 0.6, "left": 0.2, "right": 0.7},
+                            "confidence": 0.91,
+                        },
+                        "audio_ok": {"type": "noul", "noul": 0.93},
+                    },
+                    "usage": {"input_tokens": 112},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Server-Timing", "parse;dur=0.02, infer;dur=4.30, total;dur=4.55")
+            self.send_header("X-Herb-Cache", mode)
+            self.send_header("X-Herb-Cache-Key", f"ck_{mode.lower()}")
+            self.send_header("X-Herb-Model", "herb-omni-v3")
+            self.send_header("X-Herb-Upstream", "herb-omni-v3-rs")
+            self.send_header("X-Herb-Upstream-Ms", "4.41")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ParityMockHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sdk = _load_module("enterprise_sdk_systemone_parity", KIT_DIR / "sdk" / "herb_systemone.py")
+        client = sdk.SystemOneClient(base_url=f"http://127.0.0.1:{server.server_port}", default_model="herb-omni-v3")
+
+        health = client.health()
+        health_val.validate(health)
+        assert set(health.keys()) == {
+            "status",
+            "device",
+            "backend",
+            "model",
+            "capabilities",
+            "cuda_graph",
+            "native_fp8",
+            "prefix_kv",
+            "prefix_kv_supported",
+        }
+        assert set(health["capabilities"].keys()) == {"vision", "audio", "box", "span", "router", "guardrail_tool"}
+
+        for i, mode in enumerate(cache_modes):
+            call_fn = client.decide if i % 2 == 1 else client.evaluate
+            res = call_fn(
+                state={"photo": "<photo>", "clip": "<clip>"},
+                assets={
+                    "photo": {"type": "image", "format": "png", "data_base64": "AQID"},
+                    "clip": {"type": "audio", "array": [0.0, 0.1, -0.1], "sampling_rate": 16000},
+                },
+                questions={
+                    "item_box": {"type": "box", "instructions": "Locate target in `photo`."},
+                    "audio_ok": {"type": "noul", "instructions": "Clear speech in `clip`?"},
+                },
+                high_res=True,
+                max_patches=512,
+                sampling_rate=16000,
+                long_context=True,
+                no_store=True,
+            )
+            req_val.validate(recorded[i]["payload"])
+            assert recorded[i]["payload"]["high_res"] is True
+            assert recorded[i]["payload"]["max_patches"] == 512
+            assert recorded[i]["payload"]["sampling_rate"] == 16000
+            assert recorded[i]["cache_control"] == "no-store"
+            assert recorded[i]["dz_images"] == "true"
+            assert recorded[i]["dz_audio"] == "true"
+            assert recorded[i]["dz_long"] == "true"
+
+            assert res.cache == mode
+            assert res.cache_status == mode
+            assert res.cache_key == f"ck_{mode.lower()}"
+            assert res.header_model == "herb-omni-v3"
+            assert res.upstream == "herb-omni-v3-rs"
+            assert res.upstream_ms == pytest.approx(4.41)
+            assert res.box("item_box")["box"]["right"] == pytest.approx(0.7)
+            assert res.noul("audio_ok") == pytest.approx(0.93)
+    finally:
+        server.shutdown()
+        server.server_close()
 
