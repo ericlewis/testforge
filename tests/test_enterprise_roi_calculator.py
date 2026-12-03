@@ -150,11 +150,52 @@ class EnterpriseRoiCalculatorTests(unittest.TestCase):
         report = rc.calculate_roi(frontier_model="gpt-4o", avoidance_rate=0.708)
         band = report["sensitivity_band"]
         rates = [row["avoidance_rate"] for row in band]
-        self.assertEqual(rates, [0.60, 0.708, 0.73])
+        self.assertEqual(rates, [0.0, 0.60, 0.708, 0.73])
+        self.assertEqual(band[0]["net_monthly_savings_usd"], -1_728.0)
+        self.assertIsNone(band[0]["break_even_daily_requests"])
         savings = [row["net_monthly_savings_usd"] for row in band]
         self.assertEqual(savings, sorted(savings))
         latencies = [row["blended_latency_ms"] for row in band]
         self.assertEqual(latencies, sorted(latencies, reverse=True))
+
+        downside = report["zero_avoidance_downside_case"]
+        self.assertEqual(downside["avoidance_rate"], 0.0)
+        self.assertEqual(downside["single_endpoint"]["net_monthly_savings_usd"], -576.0)
+        self.assertEqual(downside["full_3_endpoint"]["net_monthly_savings_usd"], -1_728.0)
+
+    def test_illustrative_framing_zero_savings_downside_and_pilot_caveat(self) -> None:
+        report = rc.calculate_roi(
+            requests_per_day=1_000_000,
+            avg_input_tokens=512,
+            avg_output_tokens=150,
+            frontier_model="claude-sonnet-4",
+            avoidance_rate=0.708,
+            fleet_profile="full-3-endpoint",
+        )
+        self.assertEqual(report["scenario_status"], "Illustrative Scenario (not measured savings)")
+        caveats = report["methodology_caveats"]
+        self.assertEqual(caveats["framing"], "Illustrative Scenario (not measured savings)")
+        self.assertEqual(caveats["zero_savings_downside_range_monthly_usd"], [-1728.0, -576.0])
+        self.assertIn(
+            "only once wrong actions and cost per correctly completed workflow are measured at comparable error/coverage",
+            caveats["pilot_linking_gate"].lower(),
+        )
+        self.assertIn("wrong-action cost", caveats["cost_scope"])
+        self.assertIn("non-GPU ops overhead", caveats["cost_scope"])
+
+        md = rc.render_markdown(report)
+        for required_snippet in (
+            "Illustrative Scenario (not measured savings)",
+            "1,000,000 req/day, 512 in / 150 out, 70.8% assumed avoidance",
+            "GPU compute only",
+            "wrong-action cost",
+            "non-GPU ops overhead",
+            "Zero-Savings / Negative-Savings Case",
+            "-$576.00/mo",
+            "-$1,728.00/mo",
+            "only once wrong actions and cost per correctly completed workflow are measured at comparable error/coverage",
+        ):
+            self.assertIn(required_snippet, md)
 
     def test_strict_stealth_hygiene_default_external_vs_internal_watermark(self) -> None:
         # 1. Source script itself must not contain leaked stealth codenames or ticket strings.

@@ -34,7 +34,16 @@ FULL_FLEET_ENDPOINTS = 3
 FULL_FLEET_BASE_MONTHLY_USD = L4_MONTHLY_USD * FULL_FLEET_ENDPOINTS  # $1,728.00 / mo
 
 DEFAULT_AVOIDANCE_RATE = 0.708
-AVOIDANCE_SENSITIVITY_BAND: tuple[float, ...] = (0.60, 0.708, 0.73)
+AVOIDANCE_SENSITIVITY_BAND: tuple[float, ...] = (0.0, 0.60, 0.708, 0.73)
+PILOT_LINKING_CAVEAT = (
+    "An illustrative TCO scenario links to a pilot receipt only once wrong actions "
+    "and cost per correctly completed workflow are measured at comparable error/coverage."
+)
+MODEL_SCOPE_CAVEAT = (
+    "GPU compute rent ($0.80/hr L4 = $576/mo single endpoint, $1,728/mo 3-endpoint fleet) "
+    "+ residual frontier API tokens only; excludes matched correctness / wrong-action cost "
+    "and non-GPU ops overhead."
+)
 
 HERB_NOMINAL_P50_MS = 3.75
 HERB_SLO_CEILING_MS = 5.54
@@ -376,9 +385,50 @@ def calculate_roi(
             }
         )
 
+    zero_avoid_single_ref = _evaluate_deployment_scenario(
+        requests_per_day=req_day,
+        frontier_only_monthly_usd=frontier_monthly_usd,
+        frontier_cost_per_req_usd=frontier_cost_per_req,
+        avoidance_rate=0.0,
+        endpoints=1,
+        replicas_per_endpoint=chosen_replicas,
+        herb_slo_ms=slo_ms,
+        frontier_p95_ms=f_p95_ms,
+    )
+    zero_avoid_selected_ref = _evaluate_deployment_scenario(
+        requests_per_day=req_day,
+        frontier_only_monthly_usd=frontier_monthly_usd,
+        frontier_cost_per_req_usd=frontier_cost_per_req,
+        avoidance_rate=0.0,
+        endpoints=int(profile_spec["endpoints"]),
+        replicas_per_endpoint=chosen_replicas,
+        herb_slo_ms=slo_ms,
+        frontier_p95_ms=f_p95_ms,
+    )
+    zero_avoid_full_ref = _evaluate_deployment_scenario(
+        requests_per_day=req_day,
+        frontier_only_monthly_usd=frontier_monthly_usd,
+        frontier_cost_per_req_usd=frontier_cost_per_req,
+        avoidance_rate=0.0,
+        endpoints=FULL_FLEET_ENDPOINTS,
+        replicas_per_endpoint=chosen_replicas,
+        herb_slo_ms=slo_ms,
+        frontier_p95_ms=f_p95_ms,
+    )
+
     report: dict[str, Any] = {
         "schema_version": "herb-enterprise-roi-v1",
         "audience": "internal_dev_only" if include_internal_roadmap else "external_customer_safe",
+        "scenario_status": "Illustrative Scenario (not measured savings)",
+        "methodology_caveats": {
+            "framing": "Illustrative Scenario (not measured savings)",
+            "cost_scope": MODEL_SCOPE_CAVEAT,
+            "pilot_linking_gate": PILOT_LINKING_CAVEAT,
+            "zero_savings_downside_range_monthly_usd": [
+                zero_avoid_full_ref["net_monthly_savings_usd"],
+                zero_avoid_single_ref["net_monthly_savings_usd"],
+            ],
+        },
         "assumptions": {
             "requests_per_day": req_day,
             "monthly_requests": round(req_day * DAYS_PER_MONTH, 2),
@@ -421,6 +471,12 @@ def calculate_roi(
                 "full_3_endpoint_baseline": full_fleet_ref,
             },
         },
+        "zero_avoidance_downside_case": {
+            "avoidance_rate": 0.0,
+            "selected_profile": zero_avoid_selected_ref,
+            "single_endpoint": zero_avoid_single_ref,
+            "full_3_endpoint": zero_avoid_full_ref,
+        },
         "sensitivity_band": sensitivity_band,
     }
 
@@ -443,7 +499,10 @@ def calculate_roi(
         )
         report["internal_roadmap"] = {
             "watermark": "INTERNAL / DEV-ONLY — DO NOT SHARE EXTERNALLY",
-            "target_topology": "Consolidated Single-L4 Unification ($0.80/hr per replica, -67% GPU COGS vs 3-L4 fleet)",
+            "target_topology": (
+                "Hypothetical single-replica compute upper bound: Single-L4 Unification "
+                "($0.80/hr per replica, -67% GPU COGS vs 3-L4 fleet; pending HA min_replica & concurrency gates)"
+            ),
             "gpu_cogs_reduction_vs_full_fleet_pct": round(gpu_cogs_reduction_pct, 1),
             "gpu_savings_vs_full_fleet_monthly_usd": round(
                 full_fleet_ref["gpu_monthly_usd"] - unified["gpu_monthly_usd"], 2
@@ -455,7 +514,7 @@ def calculate_roi(
 
 
 def _fmt_usd(val: float) -> str:
-    return f"${val:,.2f}"
+    return f"-${abs(val):,.2f}" if val < 0.0 else f"${val:,.2f}"
 
 
 def _fmt_int_or_na(val: int | None) -> str:
@@ -470,11 +529,30 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     refs = h["reference_tiers"]
     single_ref = refs["single_endpoint_baseline"]
     full_ref = refs["full_3_endpoint_baseline"]
+    downside = report["zero_avoidance_downside_case"]
+    zero_single = downside["single_endpoint"]
+    zero_full = downside["full_3_endpoint"]
     internal = report.get("internal_roadmap")
 
-    lines: list[str] = ["# Herb System One Enterprise ROI & TCO Analysis", ""]
+    assumption_tag = (
+        f"{int(a['requests_per_day']):,} req/day, {int(a['avg_input_tokens']):,} in / "
+        f"{int(a['avg_output_tokens']):,} out, {a['avoidance_rate'] * 100:.1f}% assumed avoidance, "
+        "GPU compute only — excludes matched correctness / wrong-action cost / non-GPU ops overhead"
+    )
+
+    lines: list[str] = [
+        "# Herb System One Enterprise ROI & TCO Analysis — Illustrative Scenario (not measured savings)",
+        "",
+    ]
     if internal is not None:
         lines.extend([f"> **Watermark:** **{internal['watermark']}**", ""])
+    lines.extend(
+        [
+            f"> **Illustrative Scenario (not measured savings):** Assumes {assumption_tag}.",
+            f"> **Pilot Receipt Gate:** {PILOT_LINKING_CAVEAT}",
+            "",
+        ]
+    )
 
     lines.extend(
         [
@@ -494,8 +572,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"`{f['p95_latency_ms']:.0f} ms` p95)"
             ),
             (
-                f"- **Escalation Avoidance Rate:** `{a['avoidance_rate'] * 100:.1f}%` "
-                f"(sensitivity band `{a['avoidance_benchmark_band'][0] * 100:.0f}%–{a['avoidance_benchmark_band'][1] * 100:.0f}%`)"
+                f"- **Assumed Escalation Avoidance Rate:** `{a['avoidance_rate'] * 100:.1f}%` "
+                f"(sensitivity band `{a['avoidance_benchmark_band'][0] * 100:.0f}%–{a['avoidance_benchmark_band'][1] * 100:.0f}%`; "
+                f"zero-savings downside `{_fmt_usd(zero_single['net_monthly_savings_usd'])}/mo` to `{_fmt_usd(zero_full['net_monthly_savings_usd'])}/mo`)"
             ),
             (
                 f"- **Herb Fleet Sizing ({a['replica_sizing_mode']}):** `{h['replicas_per_endpoint']}` L4 replica(s) / active endpoint "
@@ -503,7 +582,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"`{HERB_NOMINAL_P50_MS:.2f}–{HERB_SLO_CEILING_MS:.2f} ms` envelope)"
             ),
             "",
-            "## TCO & Latency Comparison",
+            f"## Illustrative Scenario (not measured savings): TCO & Latency Comparison (`{assumption_tag}`)",
             "",
         ]
     )
@@ -512,7 +591,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         lines.extend(
             [
                 (
-                    f"| Metric | Frontier LLM-Only (`{f['model']}`) | Prod Herb Hybrid (`{h['active_endpoints']}×` L4 Profile) | "
+                    f"| Metric (Illustrative GPU Compute Only) | Frontier LLM-Only (`{f['model']}`) | Prod Herb Hybrid (`{h['active_endpoints']}×` L4 Profile) | "
                     f"Single-L4 Unification ({internal['watermark']}) |"
                 ),
                 "| :--- | ---: | ---: | ---: |",
@@ -520,27 +599,27 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                     f"| **L4 GPU Footprint** | `0` GPUs (API only) | "
                     f"`{h['total_l4_gpus']}` GPUs (`{_fmt_usd(h['gpu_monthly_usd'])}/mo`) | "
                     f"`{internal['total_l4_gpus']}` GPU(s) (`{_fmt_usd(internal['gpu_monthly_usd'])}/mo`, "
-                    f"`-{internal['gpu_cogs_reduction_vs_full_fleet_pct']:.0f}%` GPU COGS vs 3-L4) |"
+                    f"`-{internal['gpu_cogs_reduction_vs_full_fleet_pct']:.0f}%` hypothetical single-replica compute upper bound vs 3-L4) |"
                 ),
                 (
-                    f"| **Monthly TCO** | `{_fmt_usd(f['monthly_usd'])}` | "
+                    f"| **Illustrative Monthly TCO** | `{_fmt_usd(f['monthly_usd'])}` | "
                     f"`{_fmt_usd(h['hybrid_monthly_usd'])}` | `{_fmt_usd(internal['hybrid_monthly_usd'])}` |"
                 ),
                 (
-                    f"| **Annual TCO (`12 × 30d`)** | `{_fmt_usd(f['annual_usd'])}` | "
+                    f"| **Illustrative Annual TCO (`12 × 30d`)** | `{_fmt_usd(f['annual_usd'])}` | "
                     f"`{_fmt_usd(h['hybrid_annual_usd'])}` | `{_fmt_usd(internal['hybrid_annual_usd'])}` |"
                 ),
                 (
-                    f"| **Net Monthly Savings** | `—` | "
+                    f"| **Illustrative Net Monthly Savings (not measured)** | `—` | "
                     f"`{_fmt_usd(h['net_monthly_savings_usd'])}` (`{h['net_savings_pct']:.1f}%`) | "
                     f"`{_fmt_usd(internal['net_monthly_savings_usd'])}` (`{internal['net_savings_pct']:.1f}%`) |"
                 ),
                 (
-                    f"| **Net Annual Savings** | `—` | "
+                    f"| **Illustrative Net Annual Savings (not measured)** | `—` | "
                     f"`{_fmt_usd(h['net_annual_savings_usd'])}` | `{_fmt_usd(internal['net_annual_savings_usd'])}` |"
                 ),
                 (
-                    f"| **Break-Even Daily Volume** | `—` | "
+                    f"| **Illustrative Break-Even Volume** | `—` | "
                     f"`{_fmt_int_or_na(h['break_even_daily_requests'])}` | "
                     f"`{_fmt_int_or_na(internal['break_even_daily_requests'])}` |"
                 ),
@@ -554,23 +633,27 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     else:
         lines.extend(
             [
-                f"| Metric | Frontier LLM-Only (`{f['model']}`) | Production Herb System-1 + Frontier Hybrid |",
+                f"| Metric (Illustrative GPU Compute Only) | Frontier LLM-Only (`{f['model']}`) | Production Herb System-1 + Frontier Hybrid |",
                 "| :--- | ---: | ---: |",
                 (
                     f"| **Active L4 Endpoints** | `0` (`API-only`) | "
                     f"`{h['total_l4_gpus']}` L4 GPU(s) (`{_fmt_usd(h['gpu_monthly_usd'])}/mo` GPU; "
-                    f"`$576/mo` per endpoint, `$1,728/mo` 3-endpoint fleet) |"
+                    f"`$576/mo` per 1-replica endpoint, `$1,728/mo` 3-endpoint fleet) |"
                 ),
-                f"| **Monthly TCO** | `{_fmt_usd(f['monthly_usd'])}` | `{_fmt_usd(h['hybrid_monthly_usd'])}` |",
-                f"| **Annual TCO (`12 × 30d`)** | `{_fmt_usd(f['annual_usd'])}` | `{_fmt_usd(h['hybrid_annual_usd'])}` |",
+                f"| **Illustrative Monthly TCO** | `{_fmt_usd(f['monthly_usd'])}` | `{_fmt_usd(h['hybrid_monthly_usd'])}` |",
+                f"| **Illustrative Annual TCO (`12 × 30d`)** | `{_fmt_usd(f['annual_usd'])}` | `{_fmt_usd(h['hybrid_annual_usd'])}` |",
                 (
-                    f"| **Net Monthly Savings** | `—` | "
+                    f"| **Illustrative Net Monthly Savings (not measured)** | `—` | "
                     f"`{_fmt_usd(h['net_monthly_savings_usd'])}` (`{h['net_savings_pct']:.1f}%`) |"
                 ),
-                f"| **Net Annual Savings** | `—` | `{_fmt_usd(h['net_annual_savings_usd'])}` |",
+                f"| **Illustrative Net Annual Savings (not measured)** | `—` | `{_fmt_usd(h['net_annual_savings_usd'])}` |",
                 (
-                    f"| **Break-Even Volume (`1` / `3` Endpoints)** | `—` | "
+                    f"| **Illustrative Break-Even Volume (`1` / `3` Endpoints)** | `—` | "
                     f"`{_fmt_int_or_na(single_ref['break_even_daily_requests'])}` / `{_fmt_int_or_na(full_ref['break_even_daily_requests'])}` |"
+                ),
+                (
+                    f"| **Zero-Savings / Negative-Savings Case (`0%` avoidance)** | `{_fmt_usd(f['monthly_usd'])}` (`0` savings) | "
+                    f"`{_fmt_usd(zero_single['net_monthly_savings_usd'])}/mo` (`1`-endpoint) to `{_fmt_usd(zero_full['net_monthly_savings_usd'])}/mo` (`3`-endpoint net GPU spend) |"
                 ),
                 (
                     f"| **Resolved Hot-Path p95 (`{h['resolved_hot_path_share_pct']:.1f}%` traffic)** | "
@@ -587,9 +670,16 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Avoidance-Rate Sensitivity Band (`60%–73%`)",
+            "## Zero-Savings Case & Avoidance-Rate Sensitivity Band (`0%`, `60%–73%` — Illustrative Scenario)",
             "",
-            "| Avoidance Rate | Hybrid Monthly TCO | Net Monthly Savings | Net Savings % | Break-Even Volume | Blended Latency |",
+            (
+                f"- **Zero-Savings / Negative-Savings Case (`0%` avoidance):** "
+                f"`{_fmt_usd(zero_single['net_monthly_savings_usd'])}/mo` (`1`-endpoint) to "
+                f"`{_fmt_usd(zero_full['net_monthly_savings_usd'])}/mo` (`3`-endpoint) net GPU spend with `N/A` break-even."
+            ),
+            f"- **Scope & Pilot Caveat:** GPU compute only (`{MODEL_SCOPE_CAVEAT}`) {PILOT_LINKING_CAVEAT}",
+            "",
+            "| Avoidance Rate | Hybrid Monthly TCO | Illustrative Net Monthly Savings | Net Savings % | Break-Even Volume | Blended Latency |",
             "| ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
