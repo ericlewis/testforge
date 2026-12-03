@@ -977,6 +977,26 @@ impl Eg2VisionConfig {
     }
 }
 
+fn default_audio_subsampling_channels() -> Vec<usize> {
+    vec![128, 32]
+}
+
+fn default_audio_residual_weight() -> f64 {
+    0.5
+}
+
+fn default_audio_invalid_logits_value() -> f64 {
+    -1.0e9
+}
+
+fn default_audio_gradient_clipping() -> f64 {
+    1.0e10
+}
+
+fn default_audio_hidden_act() -> String {
+    "silu".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Eg2AudioConfig {
     pub hidden_size: usize,
@@ -990,10 +1010,20 @@ pub struct Eg2AudioConfig {
     pub attention_context_right: usize,
     #[serde(default)]
     pub attention_logit_cap: f64,
+    #[serde(default = "default_audio_invalid_logits_value")]
+    pub attention_invalid_logits_value: f64,
     #[serde(default)]
     pub use_clipped_linears: bool,
     #[serde(default = "default_rms_norm_eps")]
     pub rms_norm_eps: f64,
+    #[serde(default = "default_audio_residual_weight")]
+    pub residual_weight: f64,
+    #[serde(default = "default_audio_gradient_clipping")]
+    pub gradient_clipping: f64,
+    #[serde(default = "default_audio_subsampling_channels")]
+    pub subsampling_conv_channels: Vec<usize>,
+    #[serde(default = "default_audio_hidden_act")]
+    pub hidden_act: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
