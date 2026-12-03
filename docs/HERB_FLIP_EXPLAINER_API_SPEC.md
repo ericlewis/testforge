@@ -27,7 +27,7 @@ This specification locks the **3-Level Faithful Flip Explainer** interface acros
 
 | Level | Owner | Delivery Surface | Forward-Pass Budget | Output Artifact |
 | :--- | :--- | :--- | :--- | :--- |
-| **Level 1** | Model Science (`HER-57`) | `src/testforge/diagnostics/flip_explainer.py` & CLI `scripts/explain_flip_diff.py` | White-box Python diagnostic (24-layer probe + ablation + mask diff) | `FlipMechanisticReceipt` JSON (`layer_logit_trace`, `token_deltas`, `spatial_delta_box`, `delta_mask_stats`) |
+| **Level 1** | Model Science (`HER-57`) | `src/testforge/diagnostics/flip_explainer.py` & CLI `scripts/explain_flip_diff.py` | White-box Python diagnostic (site nomination + causal replay) | `FlipMechanisticReceipt` JSON (`diagnostic` `layer_logit_trace`/`token_deltas`/`Δmask_logits` + `causal_verification` + `verification_status`) |
 | **Level 2** | Ops (`HER-58`) + Science (`HER-28`) | `POST /v1/systemone` (`include_evidence_span`, `invariance_guard`) + `POST /v1/systemone/explain_flip` | **Single pass** (`include_evidence_span`) or **paired** (`/explain_flip`) | Calibrated decision + verbatim `evidence_span` + typed `FlipCause` + `invariance_guard` |
 | **Level 3** | Enterprise Kit (`HER-59`) | `deploy/enterprise_kit/sdk/herb_systemone.{py,ts,mjs}` + `frontier_router_middleware.{py,mjs}` | **0 LLM tokens** normally; opt-in on-demand `narrate_flip(receipt, llm_fn)` | Grounded human summary (`FlipNarration`) + receipt citations |
 
@@ -64,10 +64,12 @@ python3 scripts/explain_flip_diff.py \
 | `divergence_layer` | `integer \| null` | Earliest transformer layer `l*` (`0..23` for 24L EG2/Herb-380M) where mechanistic divergence crosses `>= 50%` of final `abs(delta_margin)` or stabilizes decision sign flip; `null` if input embedding/media mismatch precedes layer `0` or no flip occurred. |
 | `sign_flip_layer` | `integer \| null` | Earliest layer index where `sign(margin_B[l]) != sign(margin_A[l])` and holds through final layer `L-1`. |
 | `max_delta_layer` | `integer` | Layer index `0..L-1` exhibiting largest single-step `abs(delta_margin[l] - delta_margin[l-1])`. |
-| `layer_logit_trace` | `array<LayerTracePoint>` | Per-layer trace across layers `0..L-1` (e.g., `0..23`): `layer`, `p_baseline`, `p_perturbed`, `margin_baseline`, `margin_perturbed`, `delta_margin`, `hidden_cosine`, `l2_shift`. |
-| `token_deltas` | `array<TokenDelta>` | Causal token/clause ablation or gradient-attribution spans aligned to raw unescaped `target_text`, sorted descending by `abs(delta_logit)`. |
+| `layer_logit_trace` | `array<LayerTracePoint>` | **Diagnostic site nomination only** across layers `0..L-1` (e.g., `0..23`): `layer`, `p_baseline`, `p_perturbed`, `margin_baseline`, `margin_perturbed`, `delta_margin`, `hidden_cosine`, `l2_shift`. |
+| `token_deltas` | `array<TokenDelta>` | **Diagnostic site nomination** (token/clause occlusion or gradient attribution) aligned to raw unescaped `target_text`, sorted descending by `abs(delta_logit)`. |
 | `spatial_delta_box` | `SpatialDeltaBox \| null` | Required when `primitive == "box"` (or image assets differ); compares `SpatialBoxHeadV3` boxes (`delta_coords`, `iou`, `giou`, `center_shift`, `delta_confidence`). |
-| `delta_mask_stats` | `DeltaMaskStats \| null` | Required when `primitive == "box"`; summarizes `SpatialBoxHeadV3` `[hp, wp]` spatial `mask_logits_B - mask_logits_A` shifts. |
+| `delta_mask_stats` | `DeltaMaskStats \| null` | Required when `primitive == "box"`; **diagnostic site nomination only** over `SpatialBoxHeadV3` `[hp, wp]` `mask_logits_B - mask_logits_A` shifts (never causal proof on a `choice`/`noul`/`score` flip without head replay). |
+| `verification_status` | `"observed_input_edit" \| "model_sensitivity_verified" \| "cause_unverified"` | Explicit causal verification state (§2.3): strictly splits raw observed edits/nominations from replay-verified causal claims. |
+| `causal_verification` | `CausalVerificationReplay \| null` | Counterfactual edit/restore/matched-control replay receipt aligned to stable `semantic_id`s (§2.3); `null` when `verification_status == "observed_input_edit"`. |
 | `cause` | `FlipCause \| null` | Same 5-value enum as Level 2 (§3.2.2); `null` when `flipped == false`. |
 
 #### `TokenDelta` Item Contract
@@ -159,9 +161,65 @@ python3 scripts/explain_flip_diff.py \
   ],
   "spatial_delta_box": null,
   "delta_mask_stats": null,
+  "verification_status": "model_sensitivity_verified",
+  "causal_verification": {
+    "nominated_site": {
+      "kind": "text_span",
+      "target": "claim",
+      "site_id": "claim:41..66",
+      "diagnostic_source": "token_deltas"
+    },
+    "decision_head_id": "route_decision:choice",
+    "verified_head_transfer": true,
+    "specificity_margin": 0.875,
+    "semantic_prob_deltas": {
+      "approve": {
+        "semantic_id": "approve",
+        "p_baseline": 0.9413,
+        "p_edit_replay": 0.052,
+        "delta_p_edit": -0.8893,
+        "p_perturbed": 0.042,
+        "p_restore_replay": 0.9315,
+        "delta_p_restore": 0.8895,
+        "reverses_flip": true,
+        "p_matched_control": 0.927,
+        "delta_p_matched_control": -0.0143
+      },
+      "deny": {
+        "semantic_id": "deny",
+        "p_baseline": 0.0311,
+        "p_edit_replay": 0.919,
+        "delta_p_edit": 0.8879,
+        "p_perturbed": 0.931,
+        "p_restore_replay": 0.0385,
+        "delta_p_restore": -0.8925,
+        "reverses_flip": true,
+        "p_matched_control": 0.043,
+        "delta_p_matched_control": 0.0119
+      }
+    }
+  },
   "cause": "decisive_evidence"
 }
 ```
+
+### 2.3 Causal Verification Contract & Replay Schema (Evangeline `HER-57` Gate)
+
+Level 1 enforces a strict epistemological boundary between **diagnostic site nomination** and **causal verification**:
+
+1. **Diagnostic Site Nomination (Never Causal by Construction):**
+   - Gradient attributions, hidden-state norms/cosines, `layer_logit_trace` curves, `token_deltas` saliency scores, and `SpatialBoxHeadV3` `Δmask_logits` (`delta_mask_stats`) are strictly **`diagnostic` site nominations**.
+   - They identify candidate locations (`site_id`) worth testing; **they are NEVER causal proof by construction**. In particular, an image-mask shift (`Δmask_logits`) alone does NOT causally verify a `choice`, `noul`, or `score` decision flip unless replaying that exact masked region drives the target decision head itself.
+2. **Three-State `verification_status` Enum:**
+   - `"observed_input_edit"` — Input diff or `diagnostic` nomination recorded without completed head-level counterfactual replay (`causal_verification: null`).
+   - `"model_sensitivity_verified"` — Nominated edit replay reproduces the decision shift on the **exact same decision head** (`decision_head_id`), restoring that edit reverses it (`reverses_flip == true`), and a matched irrelevant edit control fails to induce comparable shift (`specificity_margin` passes).
+   - `"cause_unverified"` — Replay failed to reproduce or reverse the target head's shift, the matched irrelevant edit control produced comparable probability drift, or a visual `Δmask_logits` change did not transfer to the target decision head.
+3. **Mandatory Counterfactual Replay Protocol (`causal_verification`):**
+   Before setting `verification_status = "model_sensitivity_verified"`, `explain_flip_diff.py` MUST execute three replay passes against the **exact same decision head** (`<qid>:<primitive>`) and record every probability delta keyed strictly by **stable `semantic_id`** (canonical `criteria` key, `"true"`/`"false"`, ordinal rubric key `"0"`, or box target ID — NEVER positional slot index!):
+   - **`edit_replay`:** Apply **only** the nominated span/region edit onto baseline `A` -> record `p_edit_replay` and `delta_p_edit = p_edit_replay - p_baseline` per `semantic_id`.
+   - **`restore_replay`:** Revert **only** the nominated span/region on perturbed `B` back to baseline `A` -> record `p_restore_replay`, `delta_p_restore = p_restore_replay - p_perturbed`, and `reverses_flip`.
+   - **`matched_control`:** Apply a surface/length/area-matched **irrelevant** edit onto baseline `A` -> record `p_matched_control` and `delta_p_matched_control = p_matched_control - p_baseline` per `semantic_id`.
+   - **`verified_head_transfer`:** `true` ONLY when `edit_replay` reproduces the predicted flip (or target probability shift), `restore_replay` reverses it (`reverses_flip == true`), and `abs(delta_p_edit) - abs(delta_p_matched_control)` clears the specificity threshold.
 
 ---
 
@@ -529,7 +587,7 @@ export const narrate_flip = narrateFlip;
 1. **Zero LLM Tokens by Default:** When `llm_fn` / `llmFn` is `None` / `null` / `undefined`, `narrate_flip` deterministically builds `summary` strictly from `cause`, decision transitions (`baseline -> perturbed`), top `evidence_span` / `token_deltas` quotes, `spatial_delta_box` coordinates, and `invariance_guard` status (`mode = "deterministic_template"`, `narrator_tokens = 0`, `grounded = true`).
 2. **Strict Citation Check When `llm_fn` Is Supplied:**
    - The prompt supplied to `llm_fn` MUST include ONLY the serialized Level 1/2 receipt (never unverified speculative prompts) and instruct the model to quote only verbatim `cited_spans`, exact `cause`, and observed probabilities/boxes.
-   - `narrate_flip` verifies `grounded`: `cause` (if non-null) is preserved accurately, quoted evidence spans appear verbatim inside the receipt's `evidence_span` / `token_deltas`, and `flipped == false` is never narrated as a flip.
+   - `narrate_flip` verifies `grounded`: `cause` (if non-null) is preserved accurately, `verification_status` (when present on a Level 1 receipt) is never overstated (`"observed_input_edit"` and `"cause_unverified"` receipts MUST NOT be narrated as causally verified), quoted evidence spans appear verbatim inside the receipt's `evidence_span` / `token_deltas`, and `flipped == false` is never narrated as a flip.
    - If `strict_grounding=True` (`strictGrounding=true`) and verification fails (or `llm_fn` raises), `narrate_flip` falls back deterministically to the receipt template (`mode = "deterministic_template"`, `grounded = true`, flagging fallback cleanly) rather than returning an ungrounded hallucinated rationale.
 
 ### 4.4 Enterprise Router Middleware (`deploy/enterprise_kit/examples/frontier_router_middleware.{py,mjs}`)
@@ -558,6 +616,6 @@ Existing `FrontierRouterMiddleware` behavior stays **100% unchanged** unless new
 
 | Workstream | Ticket | Target Files | Acceptance Gate |
 | :--- | :--- | :--- | :--- |
-| **Level 1 Mechanistic Diff + Span Training Parity** | `HER-57` / `HER-28` | `src/testforge/diagnostics/flip_explainer.py`, `scripts/explain_flip_diff.py`, unit tests | Verified `0..23` `layer_logit_trace`, `divergence_layer`, verbatim `token_deltas`, `spatial_delta_box` + `delta_mask_stats`, and `HER-28` F1/UTF-16 gates |
-| **Level 2 Rust Serving + OpenAPI Sync** | `HER-58` | `deploy/herb_serve_rs/src/{api.rs,model/eg2_omni.rs,model/span_head.rs}`, `docs/openapi_systemone.{yaml,json}` | `cargo test --lib --locked`, HTTP `400` when `capabilities.span == false`, single-pass latency parity, `tests/test_openapi_systemone.py` PASS |
+| **Level 1 Mechanistic Diff + Causal Replay Gate (`HER-58` Prerequisite)** | `HER-57` / `HER-28` | `src/testforge/diagnostics/flip_explainer.py`, `scripts/explain_flip_diff.py`, unit tests | **`HER-58` Pre-Inheritance Gate:** Verified `0..23` `diagnostic` `layer_logit_trace`, `divergence_layer`, `token_deltas`, `spatial_delta_box` + `delta_mask_stats`, 3-state `verification_status`, `causal_verification` (`edit_replay` + `restore_replay` + `matched_control` by `semantic_id`), **acceptance tests on order shams, label shams, unverified mask decoys, and true semantic edits**, plus `HER-28` F1/UTF-16 gates |
+| **Level 2 Rust Serving + OpenAPI Sync (Blocked on `HER-57` Contract Gate)** | `HER-58` | `deploy/herb_serve_rs/src/{api.rs,model/eg2_omni.rs,model/span_head.rs}`, `docs/openapi_systemone.{yaml,json}` | Inherits locked schema after `HER-57` order/label sham + semantic edit acceptance passes; `cargo test --lib --locked`, HTTP `400` when `capabilities.span == false`, single-pass latency parity, `tests/test_openapi_systemone.py` PASS |
 | **Level 3 SDK + Middleware + Narrator** | `HER-59` | `deploy/enterprise_kit/sdk/herb_systemone.{py,ts,d.ts,mjs}`, `deploy/enterprise_kit/examples/frontier_router_middleware.{py,mjs}` | Python + `node --test` + `pytest` contract tests covering `narrate_flip` grounding, zero narrator tokens on normal traffic, `invariance_guard` escalation, and `verify_docs_drift.py --strict` |
