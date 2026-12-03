@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import minimize
@@ -66,6 +66,9 @@ class LogCardinalityTemperatureCalibrator:
         l2_reg: float = 1e-4,
         max_iter: int = 200,
         min_slope_samples: int = 50,
+        non_sharpening_types: Sequence[int] = (),
+        a_bounds_by_type: Mapping[int, tuple[float, float]] | None = None,
+        b_bounds_by_type: Mapping[int, tuple[float, float]] | None = None,
     ) -> dict[str, Any]:
         """Fits per-type (a_t, b_t) in vectorized FP64 via L-BFGS-B minimizing weighted NLL + brier_weight * Brier."""
         n = len(logits_list)
@@ -118,11 +121,28 @@ class LogCardinalityTemperatureCalibrator:
                 reg = l2_reg * (a_t * a_t + b_t * b_t)
                 return float(total + reg)
 
+            a_lo, a_hi = (-2.5, 2.5)
+            if a_bounds_by_type and t_id in a_bounds_by_type:
+                a_lo, a_hi = float(a_bounds_by_type[t_id][0]), float(a_bounds_by_type[t_id][1])
+            if t_id in non_sharpening_types:
+                a_lo = max(a_lo, 0.0)
+            b_lo, b_hi = (-1.5, 1.5)
+            if b_bounds_by_type and t_id in b_bounds_by_type:
+                b_lo, b_hi = float(b_bounds_by_type[t_id][0]), float(b_bounds_by_type[t_id][1])
+            if t_id in non_sharpening_types and not (b_bounds_by_type and t_id in b_bounds_by_type):
+                b_lo = max(b_lo, 0.0)
+
             res = minimize(
                 _objective,
-                x0=np.array([self.a[t_id], self.b[t_id] if has_k_spread else 0.0], dtype=np.float64),
+                x0=np.array(
+                    [
+                        min(a_hi, max(a_lo, float(self.a[t_id]))),
+                        min(b_hi, max(b_lo, float(self.b[t_id]))) if has_k_spread else 0.0,
+                    ],
+                    dtype=np.float64,
+                ),
                 method="L-BFGS-B",
-                bounds=[(-2.5, 2.5), (-1.5, 1.5)],
+                bounds=[(a_lo, a_hi), (b_lo, b_hi)],
                 options={"maxiter": max_iter},
             )
             self.a[t_id] = float(res.x[0])

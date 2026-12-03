@@ -38,6 +38,7 @@ from testforge.eval.vision_ood_gate import (
 )
 from testforge.modeling.herb_embeddinggemma2 import (
     HerbEmbeddingGemma2,
+    apply_eg2_type_calibrator,
     move_model_inputs,
     ordered_option_pairs,
     prepare_eg2_box_input,
@@ -62,6 +63,7 @@ def predict_eg2_probs(
     device: torch.device,
     batch_size: int = 8,
     max_seq_len: int | None = None,
+    apply_calibration: bool = True,
 ) -> list[dict[str, float]]:
     """Run batched inference returning `{option_key: probability}` dicts aligned to each item."""
     model.eval()
@@ -86,6 +88,16 @@ def predict_eg2_probs(
             )
         logits = out["logits"].detach().float().cpu()
         opt_mask = out["opt_mask"].detach().cpu()
+        if apply_calibration:
+            cfg = getattr(model, "config", None)
+            if cfg is not None:
+                logits = apply_eg2_type_calibrator(
+                    logits,
+                    batch["q_types"],
+                    opt_mask,
+                    getattr(cfg, "cal_a", (0.0, 0.0, 0.0)),
+                    getattr(cfg, "cal_b", (0.0, 0.0, 0.0)),
+                )
         for bi, keys in enumerate(batch["opt_keys"]):
             k = len(keys)
             valid_logits = logits[bi, :k].masked_fill(~opt_mask[bi, :k], -1e4)
