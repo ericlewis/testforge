@@ -97,7 +97,7 @@ jobs:
             pytest -q tests/test_ops_board.py
           fi
 
-      - name: Run optional Ops, FinOps, SLO & Infra unit tests when present
+      - name: Run optional Ops, FinOps, SLO, Serving & Wave A-C unit tests when present
         run: |
           set -e
           for test_file in \
@@ -108,7 +108,18 @@ jobs:
             tests/test_audit_live_endpoints.py \
             tests/test_spark_stage0_audit.py \
             tests/test_fast_prefetch.py \
-            tests/test_verify_triton_flex_parity.py; do
+            tests/test_verify_triton_flex_parity.py \
+            tests/test_her31_acceptance_chaos.py \
+            tests/test_eg2_candle_tensor_contract.py \
+            tests/test_eg2_api_compat_spec.py \
+            tests/test_eval_eg2_api_parity.py \
+            tests/test_her28_span_adapter_contract.py \
+            tests/test_merge_founder_waves.py \
+            tests/test_verify_docs_orphans.py \
+            tests/test_enterprise_roi_calculator.py \
+            tests/test_pilot_report_generator.py \
+            tests/test_enterprise_case_study.py \
+            tests/test_enterprise_router_middleware.py; do
             if [ -f "$test_file" ]; then
               pytest -q "$test_file"
             fi
@@ -137,6 +148,12 @@ jobs:
         run: |
           if [ -f deploy/cf_linear_agent/worker.test.mjs ]; then
             node --test deploy/cf_linear_agent/worker.test.mjs
+          fi
+
+      - name: Run Enterprise Kit JS tests when present
+        run: |
+          if [ -f tests/test_enterprise_kit_js.mjs ]; then
+            node --test tests/test_enterprise_kit_js.mjs
           fi
 
   rust-lib-tests:
