@@ -48,6 +48,7 @@
 | [TYPED_DECISIONS_MASTER_V1.md](TYPED_DECISIONS_MASTER_V1.md) | `@vp-data`, `@vp-training` | **Active** | `typed_decisions_master_v1` manifest-driven 13-key unified datapack architecture. |
 | [HERB_PROVENANCE.md](HERB_PROVENANCE.md) | `@vp-research`, `@vp-docs` | **Active** | Complete Herb model family provenance graph from foundations and Tern waves to v1.1.x & Omni. |
 | [V115_RESEARCH_ROADMAP.md](V115_RESEARCH_ROADMAP.md) | `@vp-research` | **Active** | Herb-150M v1.1.5 & frontier multimodal research roadmap (DI 0.3 ceiling & KD plans). |
+| [JEV_PUBLIC_RESEARCH_AND_HERB_PLAN.md](research/JEV_PUBLIC_RESEARCH_AND_HERB_PLAN.md) | `@vp-research`, `@svp-eng` | **Archive (2026-12-02)** | Public-source research archive on TypeSafe Jev architecture and TestForge serving/invariance action plan. |
 
 ---
 
@@ -84,6 +85,7 @@
 | `docs/SYSTEM_ONE_VS_GENERATIVE_EXTRACTORS.md` | `@vp-devrel`, `@vp-evals`, `@vp-bench` | **Active** | Latency, VRAM, and COGS comparison of zero-output-token System One vs 9B–27B autoregressive extractors (`Cloudflare/clairic-flash`). |
 | `docs/model_cards/herb-150m/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-150m` (`42.94` DI 0.3, Wave 7 `2.32–3.72 ms` L4, `router` + `span_*`). |
 | `docs/model_cards/herb-380m/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-380m` (`47.92 o1 / 48.64 o4` DI `0.3`, `4.34 ms` live AWS L4, rev `a5985448`). |
+| `docs/model_cards/herb-380m/README.template.md` | `@vp-devrel` | **Staged (Template)** | Pre-launch Hugging Face model card staging template for `ericlewis/herb-380m` (gated pre-launch snapshot). |
 | `docs/model_cards/herb-omni-v3/README.md` | `@vp-devrel` | **Published (Live)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-v3` (`70.00%` `SEALED150` / `64.00%` blind `REAL200`, `044bdd2` live Rust cert, rev `ec64f901`). |
 | `docs/model_cards/herb-omni-fp8/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-omni-fp8` (vision, audio, `box`, backticks). |
 | `docs/model_cards/herb-240m-vl/README.md` | `@vp-devrel` | **Staged (Local)** | Receipt-backed Hugging Face model card for `ericlewis/herb-240m-vl` (vision-language OOD ECE). |
