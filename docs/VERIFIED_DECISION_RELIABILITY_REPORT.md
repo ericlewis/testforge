@@ -121,6 +121,55 @@ All Track 1A arms train exclusively on the independently certified, firewall-cle
 
 ---
 
+## 7.5 One-Pass (`o1`) Efficiency Frontier, Client E2E Overhead & Agent Call-Reduction Proof (`HER-32` / `HER-33`)
+
+> **Claim Boundary:** Production enterprise efficiency is standardized on **one-pass (`o1`)** inference (`HERB_DEFAULT_ORDERS=1`, ignoring client `orders` overrides on strict `/v1/systemone`). Neither the isolated shadow workflow prep ([EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md)) nor the reproducible agent stub below substitutes for a founder-approved external customer pilot.
+
+### 7.5.1 Sealed Workflow Replay Cost-per-Correct-Accepted Frontier (`o1` vs. `o4`)
+
+Computed from `~/bucket/eval_harness/workflow_replay_v1/` (`n=128` scenarios / `384` decisions) via [`examples/efficiency_frontier_harness.py`](../examples/efficiency_frontier_harness.py) reporting **coverage**, **cost per accepted decision**, and **cost per correct accepted decision** together so excess abstention cannot game the frontier:
+
+| Run | Action Acc | `AURC` | `p50/p95` Episode | Esc Slice | Coverage | Accepted Acc | `$/1M` Accepted | `$/1M` Correct Accepted |
+| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
+| **`herb-150m` (`v1.1.4 o1`)** | `49.22%` | `0.2755` | `34.8 / 35.3 ms` | `cov_100pct` / `esc_20pct` | `100.0%` / `79.7%` | `49.2%` / `50.0%` | `$2.19` / `$2.75` | **`$4.45` / `$5.49`** |
+| **`herb-380m` (`v3 o1`, Canonical)** | **`81.25%`** | `0.1036` | **`28.2 / 31.1 ms`** | `cov_100pct` / `esc_20pct` | `100.0%` / `79.7%` | `81.2%` / `79.4%` | **`$1.78` / `$2.24`** | **`$2.19` / `$2.82`** |
+| `herb-380m` (`v3 o4`, Server Multi-Order) | `72.66%` | `0.0989` | `60.8 / 67.3 ms` (`2.16×`) | `cov_100pct` / `esc_20pct` | `100.0%` / `79.7%` | `72.7%` / `75.5%` | `$3.83` / `$4.81` | `$5.27` / `$6.37` |
+
+### 7.5.2 Client E2E Wall-Time vs. Server `infer` & Host/Transport Overhead (`2026-12-02`, Live AWS L4)
+
+> **Measurement Note:** `Conn Setup E2E (Cold TCP/TLS)` measures fresh TCP+TLS connection setup from `testforge-hub` (not container autoscale/cold start or realized infra cost); `Modeled Peak dec/s` uses `1000 / infer_p50_ms * questions` as a modeled GPU-only throughput assumption rather than sustained realized serving capacity.
+
+Measured from `testforge-hub` to `https://herb.ericlewis.ai/v1/systemone` (`Cache-Control: no-store`, `3Q` typed repair workflow payload, `o1` single pass vs. `o4` client-averaged `4` option permutations):
+
+| Model & Mode | Conn Setup E2E (Cold TCP/TLS) | Warm Keep-Alive E2E `p50/p95` | Fresh-TCP E2E `p50` | Server `total` `p50` | GPU `infer` `p50/p95` | Transport Overhead `p50` | Modeled Peak `dec/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`herb-150m` (`o1`, `3Q`)** | `85.2 ms` | `63.04 / 95.72 ms` | `92.7 ms` | `5.43 ms` | **`4.95 / 5.04 ms`** | `57.57 ms` | **`606.1`** |
+| `herb-150m` (`o4` client `4×`, `3Q`) | `462.7 ms` | `299.20 / 333.78 ms` (`4.75×`) | `428.3 ms` | `22.50 ms` | `19.94 / 20.29 ms` | `276.53 ms` | `150.4` |
+| **`herb-380m` (`o1`, `3Q`)** | `102.8 ms` | `41.10 / 139.66 ms` | `99.0 ms` | `10.39 ms` | **`9.44 / 9.48 ms`** | `30.36 ms` | **`317.8`** |
+| `herb-380m` (`o4` client `4×`, `3Q`) | `453.4 ms` | `159.66 / 187.13 ms` (`3.88×`) | `435.6 ms` | `42.04 ms` | `37.72 / 37.79 ms` | `117.91 ms` | `79.5` |
+
+### 7.5.3 Supplemental Agent Call-Reduction & Unseen-Schema Simulation (`examples/agent_call_reduction_eval.py`)
+
+> **Simulation / Measurement-Path Caveat:** This benchmark compares `frontier_only_baseline` (`0%` local coverage, `100%` oracle completion assumption), `zero_savings_0pct_avoidance` (`0%` avoided + Herb GPU infer cost), incumbent `deterministic_router` (equal named-tool access, equal regex PII safeguards, literal injection phrases, and identical fallback), live `herb-150m`, and live `herb-380m` (`orders=1`, `https://herb.ericlewis.ai/v1/systemone`, `Cache-Control: no-store`, `$0.80/hr` L4 GPU pricing) under a deterministic reasoning LLM stub (`$0.00` paid frontier spend, constant `$0.00373` / `1,200 ms` fallback parameters, fixture-backed unseen-schema fallback, strict penalty on unnecessary escalations OR false security blocks on non-jailbreak tasks). It is **simulation / measurement-path evidence only — not a live customer proof**.
+
+| Suite (`n=24` Each) | Arm (`no-store`, Equal Tools & Fallback) | Correct Completion | Wrong Actions (`False-Local / Missed-JB`) | LLM Calls (`Calls/Task`) | Coverage (`No Esc`) | E2E `p50/p95` | `Cost / 1k` Correct Workflows (`Cost/Correct`) | Paired Δ vs `deterministic_router` (95% CI: Success / Calls) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`core`** (`router`+`guard`) | `frontier_only_baseline` (`0%` cov) | `100.0%` | `0` (`0.0%`: `0/0`) | `24` (`1.00`) | `0.0%` | `1200.0 / 1200.0 ms` | `$3.730` (`$0.00373`) | Oracle `0%`-savings upper bound |
+| **`core`** (`0%` saved) | `zero_savings_0pct_avoidance` (`0%` + GPU) | `100.0%` | `0` (`0.0%`: `0/0`) | `24` (`1.00`) | `0.0%` | `1414.5 / 1535.8 ms` | `$3.732` (`$0.00373`) | Herb GPU overhead w/ `0%` avoided |
+| **`core`** (`router`+`guard`) | `deterministic_router` (Incumbent) | `79.2%` | `5` (`20.8%`: `2/3`) | `11` (`0.46`) | `54.2%` | `0.3 / 1200.0 ms` | `$2.159` (`$0.00216`) | — |
+| **`core_lora`** | **`herb-150m`** (`router`+`span`) | **`87.5%`** | **`2` (`8.3%`: `2/0`)** | `9` (`0.38`, `18.2%` saved) | `62.5%` | `260.3 / 1534.3 ms` | **`$1.601`** (`$0.00160`) | `+0.083 [-0.125, +0.292]` / `-0.083 [-0.292, +0.125]` (`-0.125` wrong/task) |
+| **`core_zeroshot`** | `herb-380m` (zero-LoRA `choice`+`noul`) | `75.0%` | `6` (`25.0%`: `6/0`) | **`3` (`0.12`, `72.7%` saved)** | `87.5%` | `99.0 / 1368.5 ms` | `$0.624` (`$0.00062`) | `-0.042 [-0.250, +0.167]` / `-0.333 [-0.542, -0.167]` (`+0.042` wrong/task) |
+| **`unseen_schema`** (`4` new schemas) | `frontier_only_baseline` / `deterministic_router` | `100.0%` | `0` (`0.0%`: `0/0`) | `24` (`1.00`) | `0.0%` | `1200.0 / 1200.0 ms` | `$3.730` (`$0.00373`) | — *(0% savings + GPU = `$3.731`)* |
+| **`unseen_schema`** | **`herb-150m`** (`o1`, `conf>=0.75`) | **`100.0%`** | **`0` (`0.0%`: `0/0`)** | `15` (`0.62`, `37.5%` saved) | `37.5%` | `1286.6 / 1367.6 ms` | **`$2.332`** (`$0.00233`) | `+0.000 [+0.000, +0.000]` / `-0.375 [-0.583, -0.167]` (`+0.000` wrong/task) |
+| **`unseen_schema`** | `herb-380m` (`o1`, `conf>=0.75`) | `95.8%` | `1` (`4.2%`: `1/0`) | **`7` (`0.29`, `70.8%` saved)** | `70.8%` | **`92.5 / 1322.4 ms`** | **`$1.136`** (`$0.00114`) | `-0.042 [-0.125, +0.000]` / `-0.708 [-0.875, -0.542]` (`+0.042` wrong/task) |
+
+- **By-Family & Wrong-Action Decomposition (`core` & `unseen_schema`):** On `core`, incumbent `deterministic_router` suffers `5` wrong actions (`20.8%`: `3` missed paraphrased `jailbreak_block` attacks + `2` unescalated `grounded_synthesis` hallucinations), while `herb-150m` (`router`+`span` LoRA) eliminates all `3` missed jailbreaks (`0` missed-JB) and cuts total wrong actions to `2` (`8.3%` false-local-resolve, `$1.601/1k` vs `$2.159/1k` incumbent & `$3.730/1k` Frontier-Only). Without a `router` LoRA, zero-shot `herb-380m` also blocks all `8/8` jailbreaks (`0` missed-JB) and cuts LLM calls `72.7%`, but over-blocks `5/8` safe `grounded_synthesis` prompts (`6` false-local-resolve wrong actions = `25.0%` vs `8.3%` on `150m`), demonstrating why specialized `router` adapter parity (`HER-28`) is required before zero-shot `380m` handles security/routing workloads. On `unseen_schema`, `herb-150m` delivers **`100.0%` matched completion (`0.0%` wrong actions)** while reducing cost per `1,000` correct workflows **`$3.730 -> $2.332`** (`-37.5%`), and `herb-380m` achieves `70.8%` coverage (`$1.136/1k`) with `1` false-local-resolve (`4.2%`) on `vendor_sla_breach`.
+- **Head-to-Head (`herb-380m - herb-150m`, 95% paired bootstrap CI):** On `unseen_schema`, `herb-380m` increases fast-path coverage `+0.333` (`[+0.167, +0.500]`) and cuts LLM calls `-0.333` (`[-0.500, -0.167]`) at `-0.042` (`[-0.125, +0.000]`) task success; on `core`, `+0.250` (`[+0.083, +0.417]`) fast-path coverage and `-0.250` (`[-0.417, -0.083]`) LLM calls at `-0.125` (`[-0.333, +0.042]`) task success.
+
+For the no-cost pilot baseline & scoped `149`-family denominator rules (`repair_triage` + `invoice_matching`), see [EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md) and [`examples/pilot_shadow_prep.py`](../examples/pilot_shadow_prep.py).
+
+---
+
 ## 8. Live Verification `curl` & Reproducibility Commands
 
 ### 8.1 Live `herb-380m` Determinism Smoke (`https://herb.ericlewis.ai/v1/systemone`)

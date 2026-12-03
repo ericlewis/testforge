@@ -77,7 +77,7 @@ Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_syst
 | :--- | :--- | ---: | :--- |
 | **AWS NVIDIA L4 (`sm_89`, `24 GiB`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `HERB_WARMUP=true` | **`2.32–2.51 ms`** (`150M`) · **`4.34 ms`** (`380M`) | Exact `0.000000` CUDA-Graph parity vs eager BF16; `32K` context (`HERB_MAX_SEQ_LEN=32768`) |
 | **NVIDIA Blackwell GB10 / RTX 5090 / PRO 6000 (`sm_120`/`sm_121`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=true`, `HERB_WARMUP=true` | **`1.96 ms`** (`150M`) · **`3.30 ms`** (`380M`) | Native cuBLASLt FP8 E4M3FN Tensor Cores (`<= 0.0107` / `0.0210` max diff) |
-| **CPU-Only Dev / CI** | `--profile cpu` (`HERB_DEVICE=cpu`, `HERB_DTYPE=fp32`) | — | Zero-GPU contract testing against identical `/v1/systemone` OpenAPI 3.1 contract |
+| **CPU-Only Dev / CI** | `--profile cpu` (`HERB_DEVICE=cpu`, `HERB_DTYPE=fp32`) | — *(benchmark locally via [`efficiency_frontier_harness.py`](../../examples/efficiency_frontier_harness.py))* | Zero-GPU `/v1/systemone` parity on `:8003`; run `python3 examples/efficiency_frontier_harness.py --base-url http://127.0.0.1:8003 --device-label cpu-docker` |
 
 ---
 

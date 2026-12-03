@@ -45,4 +45,17 @@ python3 examples/benchmark_systemone_latency.py --runs 5
 
 - **Script:** [`benchmark_systemone_latency.py`](benchmark_systemone_latency.py)
 
+## Efficiency Frontier, Agent Simulation & Offline Pilot Prep (`HER-32` / `HER-33`)
+
+Zero-spend evaluation harnesses built on existing workflow packages and `/v1/systemone` (`orders=1` canonical; isolated `/tmp` execution only, zero production mutations):
+
+- **One-Pass (`o1`) Efficiency Frontier (`Conn Setup E2E` + `Modeled Peak dec/s` + `$/1M` Correct Accepted):** [`efficiency_frontier_harness.py`](efficiency_frontier_harness.py)
+- **Agent Call-Reduction & Unseen-Schema Simulation (Equal-Access `deterministic_router` vs. `herb-150m`/`herb-380m`):** [`agent_call_reduction_eval.py`](agent_call_reduction_eval.py) *(simulation / measurement-path evidence only — fallback latency/cost are constants and unseen-schema fallback is fixture-backed; not a customer proof)*
+- **Isolated Pilot Shadow Prep & Offline Partner-Intake Validator (`SealAdmissionValidator` + `149`-Family Gate):** [`pilot_shadow_prep.py`](pilot_shadow_prep.py)
+
+```bash
+python3 examples/pilot_shadow_prep.py --validate-intake tests/fixtures/her32_partner_intake_sample.jsonl --export-target public_release
+python3 examples/agent_call_reduction_eval.py --models herb-150m herb-380m --suite all
+```
+
 > **Response Contract:** Every `/v1/systemone` response returns `Server-Timing` in headers and `usage: {"input_tokens": <int>}` in the JSON body (`output_tokens` is never emitted). See [`docs/openapi_systemone.yaml`](../docs/openapi_systemone.yaml).
