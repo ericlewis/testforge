@@ -24,6 +24,7 @@
 | Document | Owner(s) | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [HERB_SPAN_API_CONTRACT.md](HERB_SPAN_API_CONTRACT.md) | `@vp-product`, `@vp-serving`, `@vp-research`, `@vp-design` | **Draft v1.0** | `/v1/systemone` 5th primitive `"type": "span"` API, offset safety, and UX contract. |
+| [EG2_SYSTEMONE_API_COMPATIBILITY_SPEC.md](EG2_SYSTEMONE_API_COMPATIBILITY_SPEC.md) | `@vp-docs`, `@vp-serving`, `@vp-devrel` | **Research / Dev-Only (No Promotion)** | `HER-23` unified sub-1B Omni (`google/embeddinggemma-2`, `744M`) `/v1/systemone` zero-breakage API compatibility, alias map, Stage `2.0a` paired `box` calibration contract, breaking-change risks (`noul` polarity, `span`/`router` parity, `prefix_kv`), and `3 -> 1` AWS L4 COGS rollout/rollback plan (`$2.40/hr -> $0.80/hr`). |
 | [SPATIAL_BOX_V25_SERVING_SPEC.md](SPATIAL_BOX_V25_SERVING_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-evals` | **Active** | `SpatialBoxHead v2.5` multi-image cross-reference & zoom serving contract in `herb-serve`. |
 | [HERB_380M_LAUNCH_GUIDE.md](HERB_380M_LAUNCH_GUIDE.md) | `@vp-docs`, `@svp-devex`, `@vp-serving` | **Live (`2026-12-02`)** | `Herb-380M` launch runbook & live production receipts (`47.92 o1 / 48.64 o4` DI `0.3`, `4.34 ms` AWS L4, `ericlewis/herb-380m@a5985448`, `herb-proxy` routing). |
 | [HERB_PERF_REPORT.md](HERB_PERF_REPORT.md) | `@vp-perf` | **Active** | `herb-serve` Rust/Candle inference performance report (delayed-ACK fix, FP8, GB10/L4). |
