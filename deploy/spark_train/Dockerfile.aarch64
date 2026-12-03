@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.7
+# Clean linux/arm64 (aarch64) NVIDIA GB10 (sm_121) runtime image for HER-30 training & Triton/FlexAttention parity.
+# Repository code and datasets are bind-mounted at runtime (zero repo code baked into image).
+
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.10-py3
+FROM --platform=linux/arm64 ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.description="aarch64 NVIDIA GB10 (sm_121) training & Triton FlexAttention runtime" \
+      com.nvidia.cuda.architectures="121"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TORCH_CUDA_ARCH_LIST="12.1" \
+    CUDA_ARCH_LIST="12.1" \
+    PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" \
+    TOKENIZERS_PARALLELISM="false" \
+    HF_XET_HIGH_PERFORMANCE="1" \
+    TRITON_CACHE_DIR="/var/cache/testforge/triton" \
+    TORCHINDUCTOR_CACHE_DIR="/var/cache/testforge/inductor"
+
+# System toolchain for Triton JIT, TorchInductor C extensions, audio I/O, compression, and fabric inspection
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      curl \
+      gcc \
+      g++ \
+      git \
+      infiniband-diags \
+      iproute2 \
+      jq \
+      libsndfile1 \
+      pkg-config \
+      python3-dev \
+      rdma-core \
+      rsync \
+      zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+# Persistent Triton / TorchInductor JIT compilation caches
+RUN mkdir -p "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}" /workspace \
+    && chmod 1777 /var/cache/testforge "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
+
+# Python runtime dependencies layered cleanly on top of NGC PyTorch aarch64
+RUN python3 -m pip install --no-cache-dir --upgrade pip \
+    && python3 -m pip install --no-cache-dir \
+      "transformers>=5.24.1" \
+      "accelerate>=1.16.0" \
+      "huggingface_hub>=2.5.0" \
+      "hf_xet>=1.8.0" \
+      "soundfile>=0.14.0" \
+      "safetensors>=0.8.0" \
+      "scipy>=1.11.0" \
+      "zstandard>=0.23.0" \
+      pytest
+
+# Build-time verification: guarantee Python.h + gcc + zstd + core wheels exist before shipping
+RUN python3 -c "import os, shutil, sysconfig, transformers, soundfile, safetensors; inc = sysconfig.get_path('include') or ''; assert os.path.isfile(os.path.join(inc, 'Python.h')) or os.path.isfile('/usr/include/python3.12/Python.h'), f'Missing Python.h under {inc}'; assert shutil.which('gcc'), 'Missing gcc'; assert shutil.which('zstd'), 'Missing zstd'"
+
+WORKDIR /workspace
