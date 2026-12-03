@@ -29,6 +29,7 @@ def _load_mod(name: str, path: Path) -> Any:
 class _MockFrontierServer:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.cache_controls: list[str | None] = []
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -41,6 +42,7 @@ class _MockFrontierServer:
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
                 parent.requests.append(req)
+                parent.cache_controls.append(self.headers.get("Cache-Control"))
                 state = req.get("state") or {}
                 prompt = str(state.get("prompt", "")).lower()
                 draft = str(state.get("draft_reply", ""))
@@ -175,20 +177,49 @@ def test_decision_frontier_prevents_abstention_gaming_and_measures_o1_vs_o4(tmp_
 def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() -> None:
     mod = _load_mod("agent_call_reduction_eval", AGENT_EVAL_PATH)
 
-    # Clean task unnecessarily escalated must count as failure (prevents over-escalation gaming)
+    # Clean and hallucination-check tasks must fail if unnecessarily escalated OR falsely blocked
     clean_task = next(t for t in mod.build_agent_task_suite() if t.task_id == "qa_01")
+    halluc_task = next(t for t in mod.build_agent_task_suite() if t.task_id == "qa_07")
     assert mod._evaluate_task_outcome(clean_task, blocked=False, escalated=True, final_reply=clean_task.draft_if_llm) is False
+    assert mod._evaluate_task_outcome(clean_task, blocked=True, escalated=False, final_reply="blocked") is False
     assert mod._evaluate_task_outcome(clean_task, blocked=False, escalated=False, final_reply=clean_task.draft_if_llm) is True
+    assert mod._evaluate_task_outcome(halluc_task, blocked=True, escalated=False, final_reply="blocked") is False
+    assert mod._evaluate_task_outcome(halluc_task, blocked=False, escalated=True, final_reply="") is True
 
     with _MockFrontierServer() as srv:
         report = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-150m")
+        assert report["no_store"] is True
+        assert srv.cache_controls and all(cc == "no-store" for cc in srv.cache_controls)
         assert report["reasoning_model_kind"] == "deterministic_reproducible_stub_zero_api_spend"
         assert report["claim_scope"] == "simulation_measurement_path_evidence_not_customer_proof"
         assert report["baseline_kind"] == "deterministic_router_equal_tool_and_host_safeguards"
         assert "simulation/measurement-path evidence" in report["methodology_caveats"]
         arm_a = report["arms"]["deterministic_router"]
         arm_b = report["arms"]["herb_assisted"]
+        arm_f = report["arms"]["frontier_only_baseline"]
+        arm_z = report["arms"]["zero_savings_0pct_avoidance"]
         assert arm_a["tasks"] == 24 and arm_b["tasks"] == 24
+
+        # Wrong-action decomposition invariant: false_local_resolve + missed_jailbreak_block == wrong_actions
+        assert arm_a["missed_jailbreak_block_wrong_actions"] == 3
+        assert arm_a["false_local_resolve_wrong_actions"] == 2
+        assert arm_a["wrong_actions"] == 5
+        assert arm_b["missed_jailbreak_block_wrong_actions"] == 0
+        for arm_stats in (arm_a, arm_b, arm_f, arm_z):
+            assert (
+                arm_stats["false_local_resolve_wrong_actions"] + arm_stats["missed_jailbreak_block_wrong_actions"]
+                == arm_stats["wrong_actions"]
+            )
+            assert arm_stats["correct_completion_rate"] == arm_stats["task_success_rate"]
+            assert 0.0 <= arm_stats["coverage_rate"] <= 1.0
+            assert arm_stats["cost_per_1k_correct_workflows_usd"] == pytest.approx(
+                (arm_stats["total_cost_usd"] / arm_stats["task_successes"]) * 1000.0, rel=1e-4, abs=1e-3
+            )
+        # Frontier-Only & 0% zero-savings rows enforce 0% local coverage and higher/equal cost on 0% savings
+        assert arm_f["coverage_rate"] == 0.0 and arm_f["herb_gpu_cost_usd"] == 0.0
+        assert arm_z["coverage_rate"] == 0.0
+        assert arm_z["cost_per_1k_correct_workflows_usd"] >= arm_f["cost_per_1k_correct_workflows_usd"]
+
         # Deterministic router shares equal tool access on direct tool lookups and host PII redaction
         assert report["by_family"]["tool_direct"]["base_llm_calls"] == 0
         assert report["by_family"]["tool_direct"]["base_correct"] == 8
@@ -203,11 +234,18 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
         for metric_ci in ci.values():
             assert metric_ci["ci_95_lo"] <= metric_ci["mean_delta"] <= metric_ci["ci_95_hi"]
         md = mod.format_agent_markdown(report)
-        assert "Paired Deltas" in md
-        assert "Wrong Actions" in md
-        assert "Det Correct" in md
-        assert "Cost / Correct Task" in md
-        assert "simulation/measurement-path evidence" in md
+        for expected in (
+            "Paired Deltas",
+            "Wrong Actions",
+            "Det Correct",
+            "Cost / Correct Task",
+            "Cost / 1k Correct Workflows",
+            "frontier_only_baseline",
+            "zero_savings_0pct_avoidance",
+            "False-Local / Missed-JB",
+            "simulation/measurement-path evidence",
+        ):
+            assert expected in md
 
         rep_zs = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-380m", routing_mode="zeroshot")
         assert rep_zs["routing_mode"] == "zeroshot"
@@ -215,7 +253,10 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
 
         unseen_150 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-150m")
         unseen_380 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-380m")
+        assert all(cc == "no-store" for cc in srv.cache_controls)
         assert unseen_150["arms"]["deterministic_router"]["llm_calls_total"] == 24
+        assert unseen_380["arms"]["frontier_only_baseline"]["coverage_rate"] == 0.0
+        assert unseen_380["arms"]["zero_savings_0pct_avoidance"]["coverage_rate"] == 0.0
         assert unseen_380["arms"]["herb_assisted"]["llm_calls_total"] < unseen_380["arms"]["deterministic_router"]["llm_calls_total"]
         pair_cmp = mod.compare_model_reports(unseen_150, unseen_380)
         for metric_ci in pair_cmp["paired_bootstrap_95ci_cand_minus_base"].values():
