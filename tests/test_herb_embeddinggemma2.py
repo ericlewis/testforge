@@ -892,6 +892,237 @@ def test_her20_failure_slice_diag_and_cert_v2_operating_points_and_confirm_exclu
     assert built_ids.isdisjoint({"COCO_val2014_000100", "COCO_val2014_000200"})
 
 
+def test_her28_span_head_pre_projection_r6_ckpt_compat_and_utf16(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify HER-28 SpanBilinearHead R6 layers[-1] tap, 369,988 params, ckpt compat & UTF-16 parity."""
+    from safetensors.torch import load_file
+    import transformers
+    from testforge.modeling.herb_embeddinggemma2 import load_eg2_checkpoint
+    from testforge.modeling.span_head import SpanBilinearHead, candidates_from_head, compute_span_loss, decode_spans
+
+    # 1. Exact H=512 dynamic parameter count & MiB footprint (R6: never H=768)
+    if _has_eg2_transformers():
+        from transformers.models.embedding_gemma2.configuration_embedding_gemma2 import EmbeddingGemma2Config
+        from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import EmbeddingGemma2Model
+
+        cfg_512 = EmbeddingGemma2Config(
+            vocab_size=256,
+            text_config={
+                "vocab_size": 256,
+                "hidden_size": 512,
+                "embedding_dim": 768,
+                "hidden_size_per_layer_input": 16,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "sliding_window": 32,
+                "max_position_embeddings": 256,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "per_layer_config": {"01": {"head_dim": 16, "num_key_value_heads": 1}},
+                "pad_token_id": 0,
+                "bos_token_id": 2,
+                "eos_token_id": 1,
+            },
+            vision_config=None,
+            audio_config=None,
+        )
+        eg2_512 = HerbEmbeddingGemma2(
+            EmbeddingGemma2Model(cfg_512),
+            HerbEmbeddingGemma2Config.from_backbone_config(cfg_512, has_box_head=False, has_span_head=True),
+        )
+        assert eg2_512.span_head is not None
+        n_params = sum(p.numel() for p in eg2_512.span_head.parameters())
+        n_bytes = sum(p.numel() * p.element_size() for p in eg2_512.span_head.parameters())
+    else:
+        head_512 = SpanBilinearHead(hidden_size=512, proj_dim=192, max_span_tokens=64).float()
+        n_params = sum(p.numel() for p in head_512.parameters())
+        n_bytes = sum(p.numel() * p.element_size() for p in head_512.parameters())
+    assert n_params == 369_988
+    assert abs(n_bytes / (1024 * 1024) - 1.4114) < 0.01
+
+    # 2. Forward, R6 pre-projection isolation, loss & backward gradients on tiny EG2
+    if not _has_eg2_transformers():
+        pytest.skip("transformers without embedding_gemma2 module in this venv")
+    from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import EmbeddingGemma2Model
+
+    hf_cfg = _build_tiny_eg2_config()
+    backbone = EmbeddingGemma2Model(hf_cfg)
+    proc = _SyntheticMultimodalProcessor(hf_cfg)
+    cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+        hf_cfg,
+        head_width=32,
+        sab_heads=2,
+        sab_ffn=64,
+        box_head_dim=32,
+        scalar_mix_stride=2,
+        has_span_head=True,
+        span_proj_dim=16,
+        span_max_tokens=16,
+    )
+    model = HerbEmbeddingGemma2(backbone, cfg)
+    configure_trainable_arm(model, "full_unified")
+    pg = build_eg2_param_groups(model)
+    assert audit_zero_wd_names(pg) == []
+    assert any(p_name.startswith("span_head.") for g in pg if g["name"].startswith("head_") for p_name in g["param_names"])
+
+    input_ids = torch.tensor([[2, 10, 11, 12, 13, 14, 15, 1], [2, 20, 21, 22, 23, 1, 0, 0]], dtype=torch.long)
+    attn_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long)
+    tgt_mask = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 0], [0, 0, 1, 1, 1, 0, 0, 0]], dtype=torch.bool)
+    e_labels = torch.randn(1, 2, cfg.text_hidden_size)  # [1, C, H] broadcasts to B=2
+
+    with torch.no_grad():
+        out_before = model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+        assert out_before["last_layer_hs"].shape == (2, 8, cfg.text_hidden_size)
+        # Mutating post-projection `embedding_projection` must NOT change R6 `mode="span"` outputs!
+        model.backbone.language_model.embedding_projection.weight.add_(100.0)
+        out_after_proj = model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+        assert torch.equal(out_before["pair_logits"], out_after_proj["pair_logits"])
+        assert torch.equal(out_before["present_logit"], out_after_proj["present_logit"])
+        model.backbone.language_model.embedding_projection.weight.sub_(100.0)
+
+    out_span = model(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+    assert out_span["pair_logits"].shape == (2, 8, 8)
+    assert out_span["label_logits"].shape == (2, 8, 8, 2)
+    gold_pairs = torch.zeros(2, 8, 8)
+    gold_pairs[0, 2, 4] = 1.0
+    gold_labels = torch.zeros(2, 8, 8, dtype=torch.long)
+    gold_labels[0, 2, 4] = 1
+    losses = compute_span_loss(out_span, gold_pairs, gold_labels)
+    assert torch.isfinite(losses["loss"])
+    losses["loss"].backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.span_head.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.backbone.language_model.layers[0].parameters())
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.backbone.language_model.layers[-1].parameters())
+
+    # 3. Strict backward compatibility: save without span_head -> load identically + optional attach
+    legacy_cfg = HerbEmbeddingGemma2Config.from_backbone_config(
+        hf_cfg, head_width=32, sab_heads=2, sab_ffn=64, box_head_dim=32, scalar_mix_stride=2
+    )
+    assert legacy_cfg.has_span_head is False
+    legacy_model = HerbEmbeddingGemma2(EmbeddingGemma2Model(hf_cfg), legacy_cfg).eval()
+    assert legacy_model.span_head is None
+    c_legacy = configure_trainable_arm(legacy_model, "full_unified")
+    assert c_legacy["trainable_params"] == c_legacy["total_params"] - 1
+    legacy_dir = save_eg2_checkpoint(legacy_model, tmp_path / "legacy_ckpt")
+    assert not any(k.startswith("span_head.") for k in load_file(str(legacy_dir / "herb_eg2_heads.safetensors")))
+    # Simulate historical config lacking `has_span_head` key
+    cfg_raw = json.loads((legacy_dir / "herb_eg2_config.json").read_text(encoding="utf-8"))
+    for k in ("has_span_head", "span_proj_dim", "span_max_tokens"):
+        cfg_raw.pop(k, None)
+    (legacy_dir / "herb_eg2_config.json").write_text(json.dumps(cfg_raw, indent=2), encoding="utf-8")
+
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda *a, **kw: proc))
+    loaded_legacy, _ = load_eg2_checkpoint(legacy_dir, device="cpu")
+    assert loaded_legacy.span_head is None
+    with torch.no_grad():
+        dec_batch = prepare_eg2_decision_batch(
+            proc,
+            [{"state": "x", "question": "Q?", "options": {"a": "A", "b": "B"}, "kind": "choice"}],
+        )
+        ref_dec = legacy_model(
+            mode="decisions",
+            model_inputs=dec_batch["model_inputs"],
+            question_spans=dec_batch["question_spans"],
+            option_spans=dec_batch["option_spans"],
+            q_types=dec_batch["q_types"],
+        )["logits"]
+        got_dec = loaded_legacy(
+            mode="decisions",
+            model_inputs=dec_batch["model_inputs"],
+            question_spans=dec_batch["question_spans"],
+            option_spans=dec_batch["option_spans"],
+            q_types=dec_batch["q_types"],
+        )["logits"]
+        assert torch.allclose(ref_dec, got_dec, atol=0.0)
+        ref_emb = legacy_model(mode="embed", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask})["pooled_emb"]
+        got_emb = loaded_legacy(mode="embed", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask})["pooled_emb"]
+        assert torch.allclose(ref_emb, got_emb, atol=0.0)
+
+    loaded_with_span, _ = load_eg2_checkpoint(legacy_dir, device="cpu", has_span_head=True)
+    assert loaded_with_span.span_head is not None
+    span_dir = save_eg2_checkpoint(model, tmp_path / "span_ckpt")
+    assert any(k.startswith("span_head.") for k in load_file(str(span_dir / "herb_eg2_heads.safetensors")))
+    reloaded_span, _ = load_eg2_checkpoint(span_dir, device="cpu")
+    assert reloaded_span.span_head is not None
+    with torch.no_grad():
+        re_out = reloaded_span.eval()(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+        orig_out = model.eval()(mode="span", model_inputs={"input_ids": input_ids, "attention_mask": attn_mask}, target_mask=tgt_mask, e_labels=e_labels)
+        assert torch.allclose(re_out["pair_logits"], orig_out["pair_logits"], atol=0.0)
+
+    # 4. End-to-end `mode="span"` -> `candidates_from_head` -> `decode_spans` UTF-16 offset parity on non-BMP emoji prompt
+    claim = "👋 Contact Maya Lin at maya.lin@acme.io — refunds arrive in 90 days."
+    tok_pieces = [
+        (2, (0, 0), False),         # [BOS]
+        (50, (0, 0), False),        # context token
+        (51, (0, 0), False),        # pinned delimiter
+        (100, (0, 1), True),        # "👋" (non-BMP emoji: 1 scalar, 2 UTF-16 units)
+        (101, (1, 9), True),        # " Contact"
+        (102, (9, 14), True),       # "▁Maya" (with leading space covering idx 9)
+        (103, (14, 18), True),      # "▁Lin"
+        (104, (18, 21), True),      # " at"
+        (105, (21, 38), True),      # " maya.lin@acme.io"
+        (106, (38, 58), True),      # " — refunds arrive in"
+        (107, (58, 66), True),      # " 90 days"
+        (108, (66, 67), True),      # "."
+        (1, (0, 0), False),         # [EOS]
+    ]
+    ids_u16 = torch.tensor([[tid for tid, _, _ in tok_pieces]], dtype=torch.long)
+    att_u16 = torch.ones_like(ids_u16)
+    mask_u16 = torch.tensor([[flg for _, _, flg in tok_pieces]], dtype=torch.bool)
+    offs_u16 = [off for _, off, _ in tok_pieces]
+
+    with torch.no_grad():
+        span_u16_out = reloaded_span(mode="span", model_inputs={"input_ids": ids_u16, "attention_mask": att_u16}, target_mask=mask_u16, e_labels=e_labels)
+    cands = candidates_from_head(span_u16_out, offs_u16, ["person", "email"], batch_index=0, min_confidence=0.0)
+    assert cands
+    decoded_model = decode_spans(
+        claim,
+        cands,
+        mode="pii",
+        target="claim",
+        threshold=0.0,
+        allow_overlap=False,
+        present_prob=float(span_u16_out["present_prob"][0].item()),
+    )
+    assert decoded_model["target_char_len"] == 67 and len(decoded_model["spans"]) > 0
+    for sp in decoded_model["spans"]:
+        assert sp["text"] == claim[sp["start"] : sp["end"]]
+        if sp["start"] >= 1:
+            assert sp["utf16_start"] == sp["start"] + 1 and sp["utf16_end"] == sp["end"] + 1
+
+    # Verify exact HER-28 §3.3 fixture offsets when head selects (Maya..Lin), (maya.lin@acme.io), (90 days)
+    fixture_pair_logits = torch.full_like(span_u16_out["pair_logits"], -20.0)
+    fixture_pair_logits[0, 5, 6] = 5.0    # toks 5..6 -> " Maya Lin" -> stripped "Maya Lin"
+    fixture_pair_logits[0, 8, 8] = 6.0    # tok 8 -> " maya.lin@acme.io" -> "maya.lin@acme.io"
+    fixture_pair_logits[0, 10, 10] = 4.5  # tok 10 -> " 90 days" -> "90 days"
+    fixture_lp = torch.zeros((1, len(tok_pieces), len(tok_pieces), 3), dtype=torch.float32)
+    fixture_lp[0, 5, 6, 0] = 0.99
+    fixture_lp[0, 8, 8, 1] = 0.99
+    fixture_lp[0, 10, 10, 2] = 0.99
+    cands_fix = candidates_from_head(
+        {"pair_logits": fixture_pair_logits, "label_probs": fixture_lp},
+        offs_u16,
+        ["person", "email", "hallucination"],
+        batch_index=0,
+        min_confidence=0.45,
+    )
+    decoded_fix = decode_spans(
+        claim,
+        cands_fix,
+        mode="pii",
+        target="claim",
+        threshold=0.45,
+        allow_overlap=False,
+        present_prob=float(span_u16_out["present_prob"][0].item()),
+    )
+    assert [(s["text"], s["start"], s["end"], s["utf16_start"], s["utf16_end"], s["label"]) for s in decoded_fix["spans"]] == [
+        ("Maya Lin", 10, 18, 11, 19, "person"),
+        ("maya.lin@acme.io", 22, 38, 23, 39, "email"),
+        ("90 days", 59, 66, 60, 67, "hallucination"),
+    ]
+
+
 
 
 

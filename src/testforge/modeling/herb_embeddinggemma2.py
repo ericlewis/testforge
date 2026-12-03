@@ -32,6 +32,7 @@ from testforge.core.types import KIND_TO_TYPE_ID
 from testforge.modeling.heads import HybridSetAttentionHead
 from testforge.modeling.cross_image_box import clamp_valid_box
 from testforge.modeling.herb_omni_v3 import SpatialBoxHeadV3, box_iou_and_giou
+from testforge.modeling.span_head import SpanBilinearHead
 from testforge.training.losses import audit_zero_wd_names, is_zero_wd_param
 
 DEFAULT_EG2_MODEL_ID = "google/embeddinggemma-2"
@@ -63,6 +64,9 @@ class HerbEmbeddingGemma2Config:
     init_scale: float = 12.0
     box_head_dim: int = 256
     has_box_head: bool = True
+    has_span_head: bool = False
+    span_proj_dim: int = 192
+    span_max_tokens: int = 64
     cal_a: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     cal_b: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
 
@@ -556,6 +560,15 @@ class HerbEmbeddingGemma2(nn.Module):
             if self.config.has_box_head
             else None
         )
+        self.span_head = (
+            SpanBilinearHead(
+                hidden_size=self.config.text_hidden_size,
+                proj_dim=self.config.span_proj_dim,
+                max_span_tokens=self.config.span_max_tokens,
+            ).float()
+            if self.config.has_span_head
+            else None
+        )
         self.logit_scale = nn.Parameter(
             torch.tensor(math.log(1.0 / 0.07), dtype=torch.float32)
         )
@@ -572,15 +585,19 @@ class HerbEmbeddingGemma2(nn.Module):
         model_inputs: Mapping[str, Any],
         *,
         capture_vision_encoder: bool = False,
+        capture_last_layer: bool = False,
+        last_layer_only: bool = False,
     ) -> dict[str, Any]:
         """Run ``EmbeddingGemma2Model`` while hooking selected uniform-width 512-d text layers."""
         layers = self._text_layers()
         n_layers = len(layers)
-        if self.head.scalar_mix is not None:
+        if last_layer_only:
+            wanted = {n_layers - 1}
+        elif self.head.scalar_mix is not None:
             wanted = {i for i in self.head.scalar_mix.selected_indices if 0 <= i < n_layers}
         else:
             wanted = {n_layers - 1}
-        if capture_vision_encoder:
+        if capture_vision_encoder or capture_last_layer:
             wanted.add(n_layers - 1)
 
         captured_text: dict[int, torch.Tensor] = {}
@@ -749,12 +766,42 @@ class HerbEmbeddingGemma2(nn.Module):
             ref_grids=ref_grids if ref_grids else None,
         )
 
+    def forward_span(
+        self,
+        model_inputs: Mapping[str, Any],
+        *,
+        target_mask: torch.Tensor | None = None,
+        e_labels: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Run full-bidirectional EG2 forward pass and score ``SpanBilinearHead`` on R6 ``layers[-1]``."""
+        if self.span_head is None:
+            raise RuntimeError("SpanBilinearHead is disabled (has_span_head=False).")
+        bb = self.forward_backbone(
+            model_inputs,
+            capture_vision_encoder=False,
+            capture_last_layer=True,
+            last_layer_only=True,
+        )
+        last_hs = bb["last_layer_hs"]
+        if last_hs is None:
+            raise RuntimeError("Failed to capture R6 pre-projection language_model.layers[-1] hidden states.")
+        h_target = last_hs.float()
+        mask = target_mask if target_mask is not None else model_inputs.get("attention_mask")
+        if mask is not None:
+            mask = mask.to(device=h_target.device, dtype=torch.bool)
+        e_lab = e_labels.to(device=h_target.device, dtype=h_target.dtype) if e_labels is not None else None
+        if e_lab is not None and e_lab.ndim == 3 and e_lab.shape[0] == 1 and h_target.shape[0] > 1:
+            e_lab = e_lab.expand(h_target.shape[0], -1, -1)
+        out = dict(self.span_head(h_target, attention_mask=mask, e_labels=e_lab))
+        out["last_layer_hs"] = h_target
+        return out
+
     def forward(
         self,
         mode: str = "decisions",
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Unified DDP-safe dispatch entry point for ``decisions``, ``box``, and ``embed``."""
+        """Unified DDP-safe dispatch entry point for ``decisions``, ``box``, ``span``, and ``embed``."""
         m = str(mode or "decisions").strip().lower()
         if m == "decisions":
             return self.forward_decisions(
@@ -769,6 +816,12 @@ class HerbEmbeddingGemma2(nn.Module):
                 scene_image_idx=int(kwargs.get("scene_image_idx", 0)),
                 ref_image_indices=kwargs.get("ref_image_indices", ()),
                 question_span=kwargs.get("question_span"),
+            )
+        if m == "span":
+            return self.forward_span(
+                model_inputs=kwargs["model_inputs"],
+                target_mask=kwargs.get("target_mask", kwargs.get("span_mask")),
+                e_labels=kwargs.get("e_labels"),
             )
         if m == "embed":
             mi = kwargs["model_inputs"]
@@ -802,6 +855,9 @@ def configure_trainable_arm(model: HerbEmbeddingGemma2, arm: str) -> dict[str, i
         if model.box_head is not None:
             for p in model.box_head.parameters():
                 p.requires_grad_(True)
+        if model.span_head is not None:
+            for p in model.span_head.parameters():
+                p.requires_grad_(True)
         model.logit_scale.requires_grad_(False)
     else:
         for p in model.parameters():
@@ -834,7 +890,7 @@ def build_eg2_param_groups(
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        is_head = name.startswith(("head.", "box_head.", "logit_scale"))
+        is_head = name.startswith(("head.", "box_head.", "span_head.", "logit_scale"))
         is_tower = "vision_tower." in name or "audio_tower." in name or "embed_vision." in name or "embed_audio." in name
         no_wd = is_zero_wd_param(name, ndim=param.ndim) or ("embed_tokens" in name)
         prefix = "head" if is_head else ("towers" if is_tower else "trunk")
@@ -878,6 +934,8 @@ def save_eg2_checkpoint(
     head_sd: dict[str, torch.Tensor] = {f"head.{k}": v.detach().cpu().contiguous() for k, v in model.head.state_dict().items()}
     if model.box_head is not None:
         head_sd.update({f"box_head.{k}": v.detach().cpu().contiguous() for k, v in model.box_head.state_dict().items()})
+    if model.span_head is not None:
+        head_sd.update({f"span_head.{k}": v.detach().cpu().contiguous() for k, v in model.span_head.state_dict().items()})
     head_sd["logit_scale"] = model.logit_scale.detach().cpu().contiguous()
     save_file(head_sd, str(out / "herb_eg2_heads.safetensors"))
 
@@ -892,6 +950,7 @@ def load_eg2_checkpoint(
     fallback_backbone_path: str = DEFAULT_EG2_MODEL_ID,
     dtype: torch.dtype = torch.float32,
     device: torch.device | str = "cpu",
+    has_span_head: bool | None = None,
 ) -> tuple[HerbEmbeddingGemma2, Any]:
     """Load ``HerbEmbeddingGemma2`` and matching HF ``AutoProcessor`` from a saved checkpoint dir."""
     from transformers import AutoModel, AutoProcessor
@@ -901,6 +960,8 @@ def load_eg2_checkpoint(
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Missing herb_eg2_config.json in {ckpt}")
     cfg = HerbEmbeddingGemma2Config.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+    if has_span_head is not None:
+        cfg.has_span_head = bool(has_span_head)
 
     bb_dir = ckpt / "backbone"
     bb_src = str(bb_dir) if (bb_dir / "config.json").is_file() else (
@@ -917,6 +978,8 @@ def load_eg2_checkpoint(
     model.head.float()
     if model.box_head is not None:
         model.box_head.float()
+    if model.span_head is not None:
+        model.span_head.float()
 
     heads_path = ckpt / "herb_eg2_heads.safetensors"
     if heads_path.is_file():
@@ -927,6 +990,9 @@ def load_eg2_checkpoint(
         box_sd = {k[len("box_head.") :]: v for k, v in sd.items() if k.startswith("box_head.")}
         if box_sd and model.box_head is not None:
             model.box_head.load_state_dict(box_sd, strict=True)
+        span_sd = {k[len("span_head.") :]: v for k, v in sd.items() if k.startswith("span_head.")}
+        if span_sd and model.span_head is not None:
+            model.span_head.load_state_dict(span_sd, strict=True)
         if "logit_scale" in sd:
             with torch.no_grad():
                 model.logit_scale.copy_(sd["logit_scale"].to(device=model.logit_scale.device, dtype=model.logit_scale.dtype))
