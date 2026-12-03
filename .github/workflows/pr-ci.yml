@@ -97,17 +97,20 @@ jobs:
             pytest -q tests/test_ops_board.py
           fi
 
-      - name: Run FinOps cost tracker unit tests when present
+      - name: Run optional Ops, FinOps, SLO & Infra unit tests when present
         run: |
-          if [ -f tests/test_finops_cost_tracker.py ]; then
-            pytest -q tests/test_finops_cost_tracker.py
-          fi
-
-      - name: Run papers-lint unit tests when present
-        run: |
-          if [ -f tests/test_verify_papers_lint.py ]; then
-            pytest -q tests/test_verify_papers_lint.py
-          fi
+          set -e
+          for test_file in \
+            tests/test_finops_cost_tracker.py \
+            tests/test_verify_papers_lint.py \
+            tests/test_check_live_fleet_slo.py \
+            tests/test_spark_stage0_audit.py \
+            tests/test_fast_prefetch.py \
+            tests/test_verify_triton_flex_parity.py; do
+            if [ -f "$test_file" ]; then
+              pytest -q "$test_file"
+            fi
+          done
 
   cf-workers-tests:
     name: Cloudflare Workers & TS Client Tests
