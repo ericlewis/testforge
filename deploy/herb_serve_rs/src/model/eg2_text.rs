@@ -16,13 +16,14 @@
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor, D};
-use candle_nn::{embedding, linear_no_bias, rotary_emb, Embedding, Linear, Module, VarBuilder};
+use candle_nn::{embedding, rotary_emb, Embedding, Linear, Module, VarBuilder};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::config::Eg2TextConfig;
 use crate::model::nn_ops::l2_normalize_last_dim;
+use crate::model::quant::{try_rmsnorm_bf16_cuda, Eg2Fp8Workspace, Eg2Linear};
 
 const DEFAULT_SDPA_Q_BLOCK: usize = 256;
 const DEFAULT_SDPA_KV_BLOCK: usize = 512;
@@ -71,6 +72,11 @@ impl Eg2RmsNorm {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if !self.unit_offset {
+            if let Some(fast) = try_rmsnorm_bf16_cuda(x, &self.weight, self.eps as f32)? {
+                return Ok(fast);
+            }
+        }
         let (normed, orig_dtype) = rms_norm_unit_var(x, self.eps)?;
         let mut w32 = self.weight.to_dtype(DType::F32)?;
         if self.unit_offset {
@@ -110,6 +116,7 @@ pub struct Eg2LayerNormQuad {
     pub pre_feedforward_layernorm: Eg2RmsNorm,
     pub post_feedforward_layernorm: Eg2RmsNorm,
     pub layer_scalar: Tensor, // [1] F32
+    layer_scalar_f64: f64,
 }
 
 impl Eg2LayerNormQuad {
@@ -132,16 +139,21 @@ impl Eg2LayerNormQuad {
             .context("loading layer_scalar")?
             .to_dtype(DType::F32)?
             .contiguous()?;
+        let layer_scalar_f64 = layer_scalar.to_vec1::<f32>()?[0] as f64;
         Ok(Self {
             input_layernorm,
             post_attention_layernorm,
             pre_feedforward_layernorm,
             post_feedforward_layernorm,
             layer_scalar,
+            layer_scalar_f64,
         })
     }
 
     pub fn scale_output(&self, x: &Tensor) -> Result<Tensor> {
+        if x.dtype() == DType::BF16 {
+            return Ok(x.affine(self.layer_scalar_f64, 0.0)?);
+        }
         let orig_dtype = x.dtype();
         let x32 = x.to_dtype(DType::F32)?;
         Ok(x32
@@ -154,7 +166,7 @@ impl Eg2LayerNormQuad {
 /// maps `inputs_embeds` `[B, L, H]` -> `[B, L, num_layers, per_layer_dim]`.
 #[derive(Debug, Clone)]
 pub struct PleModelProjection {
-    pub proj: Linear,
+    pub proj: Eg2Linear,
     pub norm: Eg2RmsNorm,
     pub num_layers: usize,
     pub per_layer_dim: usize,
@@ -170,10 +182,31 @@ impl PleModelProjection {
         unit_offset: bool,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let proj = linear_no_bias(
+        Self::load_with_fp8(
+            hidden_size,
+            num_layers,
+            per_layer_dim,
+            eps,
+            unit_offset,
+            vb,
+            None,
+        )
+    }
+
+    pub fn load_with_fp8(
+        hidden_size: usize,
+        num_layers: usize,
+        per_layer_dim: usize,
+        eps: f64,
+        unit_offset: bool,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
+        let proj = Eg2Linear::load_no_bias(
             hidden_size,
             num_layers * per_layer_dim,
             vb.pp("per_layer_model_projection"),
+            workspace,
         )
         .context("loading language_model.ple.per_layer_model_projection")?;
         let norm = Eg2RmsNorm::load(
@@ -209,8 +242,8 @@ impl PleModelProjection {
 /// Per-layer gated PLE residual (`language_model.layers.{i}.ple_block.*`).
 #[derive(Debug, Clone)]
 pub struct PleLayerBlock {
-    pub per_layer_input_gate: Linear,
-    pub per_layer_projection: Linear,
+    pub per_layer_input_gate: Eg2Linear,
+    pub per_layer_projection: Eg2Linear,
     pub post_per_layer_input_norm: Eg2RmsNorm,
 }
 
@@ -222,16 +255,29 @@ impl PleLayerBlock {
         unit_offset: bool,
         vb: VarBuilder,
     ) -> Result<Self> {
-        let per_layer_input_gate = linear_no_bias(
+        Self::load_with_fp8(hidden_size, per_layer_dim, eps, unit_offset, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        hidden_size: usize,
+        per_layer_dim: usize,
+        eps: f64,
+        unit_offset: bool,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
+        let per_layer_input_gate = Eg2Linear::load_no_bias(
             hidden_size,
             per_layer_dim,
             vb.pp("per_layer_input_gate"),
+            workspace,
         )
         .context("loading ple_block.per_layer_input_gate")?;
-        let per_layer_projection = linear_no_bias(
+        let per_layer_projection = Eg2Linear::load_no_bias(
             per_layer_dim,
             hidden_size,
             vb.pp("per_layer_projection"),
+            workspace,
         )
         .context("loading ple_block.per_layer_projection")?;
         let post_per_layer_input_norm = Eg2RmsNorm::load(
@@ -257,30 +303,160 @@ impl PleLayerBlock {
     }
 }
 
+#[derive(Clone)]
+pub enum Eg2MlpWeights {
+    Standard {
+        gate_proj: Eg2Linear,
+        up_proj: Eg2Linear,
+        down_proj: Eg2Linear,
+    },
+    #[cfg(feature = "cuda")]
+    FusedFp8 {
+        gate_up_proj: Arc<crate::model::quant::fp8_gemm::NativeFp8Linear>,
+        down_proj: Arc<crate::model::quant::fp8_gemm::NativeFp8Linear>,
+        workspace: Arc<Eg2Fp8Workspace>,
+    },
+}
+
 /// GeLU-tanh gated MLP (`language_model.layers.{i}.mlp.*`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Eg2Mlp {
-    pub gate_proj: Linear,
-    pub up_proj: Linear,
-    pub down_proj: Linear,
+    pub weights: Eg2MlpWeights,
+}
+
+impl std::fmt::Debug for Eg2Mlp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Eg2Mlp").finish_non_exhaustive()
+    }
 }
 
 impl Eg2Mlp {
     pub fn load(hidden_size: usize, intermediate_size: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(hidden_size, intermediate_size, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        hidden_size: usize,
+        intermediate_size: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if let Some(ws) = workspace {
+            if hidden_size > 0
+                && intermediate_size > 0
+                && hidden_size % 16 == 0
+                && intermediate_size % 16 == 0
+                && vb.device().is_cuda()
+                && vb.dtype() == DType::BF16
+            {
+                let gw = vb
+                    .pp("gate_proj")
+                    .get((intermediate_size, hidden_size), "weight")
+                    .context("loading mlp.gate_proj")?;
+                let uw = vb
+                    .pp("up_proj")
+                    .get((intermediate_size, hidden_size), "weight")
+                    .context("loading mlp.up_proj")?;
+                let gu_w = Tensor::cat(&[&gw, &uw], 0)?;
+                drop(gw);
+                drop(uw);
+                let gate_up_proj = Arc::new(
+                    crate::model::quant::fp8_gemm::NativeFp8Linear::from_float_tensor(&gu_w, true)?,
+                );
+                drop(gu_w);
+                let dw = vb
+                    .pp("down_proj")
+                    .get((hidden_size, intermediate_size), "weight")
+                    .context("loading mlp.down_proj")?;
+                let down_proj = Arc::new(
+                    crate::model::quant::fp8_gemm::NativeFp8Linear::from_float_tensor(&dw, true)?,
+                );
+                return Ok(Self {
+                    weights: Eg2MlpWeights::FusedFp8 {
+                        gate_up_proj,
+                        down_proj,
+                        workspace: Arc::clone(ws),
+                    },
+                });
+            }
+        }
         Ok(Self {
-            gate_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj"))
+            weights: Eg2MlpWeights::Standard {
+                gate_proj: Eg2Linear::load_no_bias(
+                    hidden_size,
+                    intermediate_size,
+                    vb.pp("gate_proj"),
+                    workspace,
+                )
                 .context("loading mlp.gate_proj")?,
-            up_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("up_proj"))
+                up_proj: Eg2Linear::load_no_bias(
+                    hidden_size,
+                    intermediate_size,
+                    vb.pp("up_proj"),
+                    workspace,
+                )
                 .context("loading mlp.up_proj")?,
-            down_proj: linear_no_bias(intermediate_size, hidden_size, vb.pp("down_proj"))
+                down_proj: Eg2Linear::load_no_bias(
+                    intermediate_size,
+                    hidden_size,
+                    vb.pp("down_proj"),
+                    workspace,
+                )
                 .context("loading mlp.down_proj")?,
+            },
         })
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_proj.forward(x)?.gelu()?;
-        let up = self.up_proj.forward(x)?;
-        Ok(self.down_proj.forward(&(gate * up)?)?)
+        self.forward_with_pre_norm(x, None)
+    }
+
+    pub fn forward_with_pre_norm(
+        &self,
+        x: &Tensor,
+        pre_norm: Option<&Eg2RmsNorm>,
+    ) -> Result<Tensor> {
+        match &self.weights {
+            #[cfg(feature = "cuda")]
+            Eg2MlpWeights::FusedFp8 {
+                gate_up_proj,
+                down_proj,
+                workspace,
+            } => {
+                if let Some(norm) = pre_norm {
+                    if !norm.unit_offset
+                        && norm.weight.dtype() == DType::BF16
+                        && x.dtype() == DType::BF16
+                        && x.device().is_cuda()
+                        && x.dim(D::Minus1)? % 8 == 0
+                    {
+                        return workspace.forward_rmsnorm_gelu_mlp(
+                            gate_up_proj,
+                            down_proj,
+                            x,
+                            Some((&norm.weight, norm.eps as f32)),
+                        );
+                    }
+                    let normed = norm.forward(x)?;
+                    return workspace.forward_rmsnorm_gelu_mlp(gate_up_proj, down_proj, &normed, None);
+                }
+                workspace.forward_rmsnorm_gelu_mlp(gate_up_proj, down_proj, x, None)
+            }
+            Eg2MlpWeights::Standard {
+                gate_proj,
+                up_proj,
+                down_proj,
+            } => {
+                let h = match pre_norm {
+                    Some(norm) => norm.forward(x)?,
+                    None => x.clone(),
+                };
+                let gate = gate_proj.forward(&h)?.gelu()?;
+                let up = up_proj.forward(&h)?;
+                down_proj.forward(&(gate * up)?)
+            }
+        }
     }
 }
 
@@ -507,14 +683,106 @@ pub fn attention_mask_2d_to_additive(mask_2d: &Tensor) -> Result<Option<Tensor>>
     Ok(Some(valid_f32.affine(1e9_f64, -1e9_f64)?.reshape((b, 1, 1, l))?))
 }
 
+#[cfg(feature = "flash-attn")]
+fn try_build_right_padded_varlen(
+    mask_2d: &Tensor,
+    b: usize,
+    seq_len: usize,
+    device: &Device,
+) -> Result<Option<(Vec<usize>, Tensor, usize, Tensor, Tensor)>> {
+    let rows = mask_2d.to_dtype(DType::U32)?.to_vec2::<u32>()?;
+    if rows.len() != b {
+        return Ok(None);
+    }
+    let mut lens = Vec::with_capacity(b);
+    let mut cu_seqlens = Vec::with_capacity(b + 1);
+    cu_seqlens.push(0_u32);
+    let mut pack_indices = Vec::with_capacity(b * seq_len);
+    let mut pos_indices = Vec::with_capacity(b * seq_len);
+    let mut max_seqlen = 0usize;
+    let mut any_padded = false;
+
+    for (bi, row) in rows.iter().enumerate() {
+        if row.len() != seq_len {
+            return Ok(None);
+        }
+        let mut len_i = 0usize;
+        let mut saw_zero = false;
+        for (ci, &v) in row.iter().enumerate() {
+            if v > 0 {
+                if saw_zero {
+                    // Interleaved non-right-padding mask: let generic additive-mask SDPA handle it.
+                    return Ok(None);
+                }
+                len_i += 1;
+                pack_indices.push((bi * seq_len + ci) as u32);
+                pos_indices.push(ci as u32);
+            } else {
+                saw_zero = true;
+            }
+        }
+        if len_i == 0 {
+            return Ok(None);
+        }
+        if len_i < seq_len {
+            any_padded = true;
+        }
+        max_seqlen = max_seqlen.max(len_i);
+        lens.push(len_i);
+        cu_seqlens.push(pack_indices.len() as u32);
+    }
+    if !any_padded {
+        return Ok(None);
+    }
+    let cu_t = Tensor::from_vec(cu_seqlens, b + 1, device)?;
+    let total_valid = pack_indices.len();
+    let pack_t = Tensor::from_vec(pack_indices, total_valid, device)?;
+    let pos_t = Tensor::from_vec(pos_indices, total_valid, device)?;
+    Ok(Some((lens, cu_t, max_seqlen, pack_t, pos_t)))
+}
+
+#[cfg(feature = "flash-attn")]
+fn unpack_varlen_rows(packed: &Tensor, lens: &[usize], seq_len: usize) -> Result<Tensor> {
+    let d = packed.dim(1)?;
+    let mut rows = Vec::with_capacity(lens.len());
+    let mut offset = 0usize;
+    for &len_i in lens {
+        let valid = packed.narrow(0, offset, len_i)?;
+        let row = if len_i < seq_len {
+            let pad = Tensor::zeros((seq_len - len_i, d), packed.dtype(), packed.device())?;
+            Tensor::cat(&[&valid, &pad], 0)?
+        } else {
+            valid
+        };
+        rows.push(row);
+        offset += len_i;
+    }
+    Ok(Tensor::stack(&rows, 0)?)
+}
+
+#[derive(Clone)]
+pub enum Eg2TextQkvProj {
+    Standard {
+        q_proj: Eg2Linear,
+        k_proj: Eg2Linear,
+        v_proj: Eg2Linear,
+    },
+    #[cfg(feature = "cuda")]
+    FusedFp8 {
+        qkv_proj: Arc<crate::model::quant::fp8_gemm::NativeFp8Linear>,
+        q_out: usize,
+        kv_out: usize,
+        workspace: Arc<Eg2Fp8Workspace>,
+    },
+}
+
 /// Bidirectional EG2 self-attention block with per-layer Q/K/V RMSNorm (`v_norm` unscaled), RoPE, and `scaling=1.0`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Eg2TextAttention {
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub o_proj: Linear,
+    pub qkv: Eg2TextQkvProj,
+    pub o_proj: Eg2Linear,
     pub qk_norm: Eg2QkNorm,
+    v_norm_ones: Option<Tensor>,
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
@@ -523,23 +791,98 @@ pub struct Eg2TextAttention {
     pub rms_norm_eps: f64,
 }
 
+impl std::fmt::Debug for Eg2TextAttention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Eg2TextAttention")
+            .field("num_heads", &self.num_heads)
+            .field("num_kv_heads", &self.num_kv_heads)
+            .field("head_dim", &self.head_dim)
+            .field("sliding_window", &self.sliding_window)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Eg2TextAttention {
     pub fn load(cfg: &Eg2TextConfig, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, layer_idx, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2TextConfig,
+        layer_idx: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let spec = cfg.layer_attention_spec(layer_idx);
         let h = cfg.hidden_size;
         let q_out = spec.num_attention_heads * spec.head_dim;
         let kv_out = spec.num_key_value_heads * spec.head_dim;
+
+        #[allow(unused_mut)]
+        let mut qkv_opt: Option<Eg2TextQkvProj> = None;
+        #[cfg(feature = "cuda")]
+        if let Some(ws) = workspace {
+            if h > 0
+                && q_out > 0
+                && kv_out > 0
+                && h % 16 == 0
+                && q_out % 16 == 0
+                && kv_out % 16 == 0
+                && vb.device().is_cuda()
+                && vb.dtype() == DType::BF16
+            {
+                let qw = vb
+                    .pp("q_proj")
+                    .get((q_out, h), "weight")
+                    .with_context(|| format!("layer {layer_idx} q_proj"))?;
+                let kw = vb
+                    .pp("k_proj")
+                    .get((kv_out, h), "weight")
+                    .with_context(|| format!("layer {layer_idx} k_proj"))?;
+                let vw = vb
+                    .pp("v_proj")
+                    .get((kv_out, h), "weight")
+                    .with_context(|| format!("layer {layer_idx} v_proj"))?;
+                let qkv_w = Tensor::cat(&[&qw, &kw, &vw], 0)?;
+                drop(qw);
+                drop(kw);
+                drop(vw);
+                let qkv_proj = Arc::new(
+                    crate::model::quant::fp8_gemm::NativeFp8Linear::from_float_tensor(&qkv_w, true)?,
+                );
+                qkv_opt = Some(Eg2TextQkvProj::FusedFp8 {
+                    qkv_proj,
+                    q_out,
+                    kv_out,
+                    workspace: Arc::clone(ws),
+                });
+            }
+        }
+        let qkv = match qkv_opt {
+            Some(fused) => fused,
+            None => Eg2TextQkvProj::Standard {
+                q_proj: Eg2Linear::load_no_bias(h, q_out, vb.pp("q_proj"), workspace)
+                    .with_context(|| format!("layer {layer_idx} q_proj"))?,
+                k_proj: Eg2Linear::load_no_bias(h, kv_out, vb.pp("k_proj"), workspace)
+                    .with_context(|| format!("layer {layer_idx} k_proj"))?,
+                v_proj: Eg2Linear::load_no_bias(h, kv_out, vb.pp("v_proj"), workspace)
+                    .with_context(|| format!("layer {layer_idx} v_proj"))?,
+            },
+        };
+        let v_norm_ones = if vb.device().is_cuda() && vb.dtype() == DType::BF16 && spec.head_dim % 8 == 0
+        {
+            Some(Tensor::ones(spec.head_dim, DType::BF16, vb.device())?)
+        } else {
+            None
+        };
+
         Ok(Self {
-            q_proj: linear_no_bias(h, q_out, vb.pp("q_proj"))
-                .with_context(|| format!("layer {layer_idx} q_proj"))?,
-            k_proj: linear_no_bias(h, kv_out, vb.pp("k_proj"))
-                .with_context(|| format!("layer {layer_idx} k_proj"))?,
-            v_proj: linear_no_bias(h, kv_out, vb.pp("v_proj"))
-                .with_context(|| format!("layer {layer_idx} v_proj"))?,
-            o_proj: linear_no_bias(q_out, h, vb.pp("o_proj"))
+            qkv,
+            o_proj: Eg2Linear::load_no_bias(q_out, h, vb.pp("o_proj"), workspace)
                 .with_context(|| format!("layer {layer_idx} o_proj"))?,
             qk_norm: Eg2QkNorm::load(spec.head_dim, cfg.rms_norm_eps, false, vb)
                 .with_context(|| format!("layer {layer_idx} qk_norm"))?,
+            v_norm_ones,
             num_heads: spec.num_attention_heads,
             num_kv_heads: spec.num_key_value_heads,
             head_dim: spec.head_dim,
@@ -549,6 +892,92 @@ impl Eg2TextAttention {
         })
     }
 
+    fn forward_v_norm(&self, v: &Tensor) -> Result<Tensor> {
+        if let Some(ref ones) = self.v_norm_ones {
+            if let Some(fast) = try_rmsnorm_bf16_cuda(v, ones, self.rms_norm_eps as f32)? {
+                return Ok(fast);
+            }
+        }
+        rms_norm_unscaled(v, self.rms_norm_eps)
+    }
+
+    fn compute_qkv_and_norms(
+        &self,
+        hidden_states: &Tensor,
+        pre_norm: Option<&Eg2RmsNorm>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, l, _h) = hidden_states.dims3()?;
+        let (q_flat, k_flat, v_flat) = match &self.qkv {
+            #[cfg(feature = "cuda")]
+            Eg2TextQkvProj::FusedFp8 {
+                qkv_proj,
+                q_out,
+                kv_out,
+                workspace,
+            } => {
+                if let Some(norm) = pre_norm {
+                    if !norm.unit_offset
+                        && norm.weight.dtype() == DType::BF16
+                        && hidden_states.dtype() == DType::BF16
+                        && hidden_states.device().is_cuda()
+                        && hidden_states.dim(D::Minus1)? % 8 == 0
+                    {
+                        workspace.forward_rmsnorm_qkv_split(
+                            qkv_proj,
+                            hidden_states,
+                            Some((&norm.weight, norm.eps as f32)),
+                            *q_out,
+                            *kv_out,
+                        )?
+                    } else {
+                        let normed = norm.forward(hidden_states)?;
+                        workspace.forward_rmsnorm_qkv_split(
+                            qkv_proj,
+                            &normed,
+                            None,
+                            *q_out,
+                            *kv_out,
+                        )?
+                    }
+                } else {
+                    workspace.forward_rmsnorm_qkv_split(
+                        qkv_proj,
+                        hidden_states,
+                        None,
+                        *q_out,
+                        *kv_out,
+                    )?
+                }
+            }
+            Eg2TextQkvProj::Standard {
+                q_proj,
+                k_proj,
+                v_proj,
+            } => {
+                let x_in = match pre_norm {
+                    Some(norm) => norm.forward(hidden_states)?,
+                    None => hidden_states.clone(),
+                };
+                let mut outs = Eg2Linear::forward_same_input(&[q_proj, k_proj, v_proj], &x_in)?;
+                let v = outs.pop().unwrap();
+                let k = outs.pop().unwrap();
+                let q = outs.pop().unwrap();
+                (q, k, v)
+            }
+        };
+
+        let q = self
+            .qk_norm
+            .q_norm
+            .forward(&q_flat.reshape((b, l, self.num_heads, self.head_dim))?)?;
+        let k = self
+            .qk_norm
+            .k_norm
+            .forward(&k_flat.reshape((b, l, self.num_kv_heads, self.head_dim))?)?;
+        let v = self.forward_v_norm(&v_flat.reshape((b, l, self.num_kv_heads, self.head_dim))?)?;
+        Ok((q, k, v))
+    }
+
     pub fn forward(
         &self,
         hidden_states: &Tensor,
@@ -556,29 +985,48 @@ impl Eg2TextAttention {
         sin: &Tensor,
         pad_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let (b, l, _h) = hidden_states.dims3()?;
-        let q = self
-            .q_proj
-            .forward(hidden_states)?
-            .reshape((b, l, self.num_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let k = self
-            .k_proj
-            .forward(hidden_states)?
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
-        let v = self
-            .v_proj
-            .forward(hidden_states)?
-            .reshape((b, l, self.num_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+        self.forward_with_pre_norm(hidden_states, cos, sin, pad_mask, None)
+    }
 
-        let q = self.qk_norm.q_norm.forward(&q)?.contiguous()?;
-        let k = self.qk_norm.k_norm.forward(&k)?.contiguous()?;
-        let v = rms_norm_unscaled(&v, self.rms_norm_eps)?.contiguous()?;
+    pub fn forward_with_pre_norm(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        pad_mask: Option<&Tensor>,
+        pre_norm: Option<&Eg2RmsNorm>,
+    ) -> Result<Tensor> {
+        let (b, l, _h) = hidden_states.dims3()?;
+        let (q, k, v) = self.compute_qkv_and_norms(hidden_states, pre_norm)?;
+
+        #[cfg(feature = "flash-attn")]
+        if pad_mask.is_none()
+            && hidden_states.device().is_cuda()
+            && q.dtype() == DType::BF16
+            && ((self.head_dim == 256) || (self.head_dim == 512 && self.sliding_window.is_none()))
+        {
+            let q = rotary_emb::rope_thd(&q.contiguous()?, cos, sin)?;
+            let k = rotary_emb::rope_thd(&k.contiguous()?, cos, sin)?;
+            let v = v.contiguous()?;
+            // Because q_norm and k_norm normalize Q/K to unit RMS, EmbeddingGemma2Attention sets scaling=1.0.
+            let attn_out = match self.sliding_window {
+                Some(w) => candle_flash_attn::flash_attn_windowed(
+                    &q,
+                    &k,
+                    &v,
+                    1.0_f32,
+                    Some(w),
+                    Some(w),
+                )?,
+                None => candle_flash_attn::flash_attn(&q, &k, &v, 1.0_f32, false)?,
+            };
+            let attn_out = attn_out.reshape((b, l, self.num_heads * self.head_dim))?;
+            return self.o_proj.forward(&attn_out);
+        }
+
+        let q = q.transpose(1, 2)?.contiguous()?;
+        let k = k.transpose(1, 2)?.contiguous()?;
+        let v = v.transpose(1, 2)?.contiguous()?;
 
         let q = rotary_emb::rope(&q, cos, sin)?;
         let k = rotary_emb::rope(&k, cos, sin)?;
@@ -598,7 +1046,52 @@ impl Eg2TextAttention {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, l, self.num_heads * self.head_dim))?;
-        Ok(self.o_proj.forward(&attn)?)
+        self.o_proj.forward(&attn)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_varlen_with_pre_norm(
+        &self,
+        hidden_states: &Tensor, // [1, total_valid, H]
+        cos_packed: &Tensor,    // [total_valid, head_dim / 2]
+        sin_packed: &Tensor,    // [total_valid, head_dim / 2]
+        cu_seqlens: &Tensor,    // [B + 1] U32
+        max_seqlen: usize,
+        pre_norm: Option<&Eg2RmsNorm>,
+    ) -> Result<Tensor> {
+        let (_b1, total_valid, _h) = hidden_states.dims3()?;
+        let (q, k, v) = self.compute_qkv_and_norms(hidden_states, pre_norm)?;
+        let q = rotary_emb::rope_thd(&q.contiguous()?, cos_packed, sin_packed)?.squeeze(0)?;
+        let k = rotary_emb::rope_thd(&k.contiguous()?, cos_packed, sin_packed)?.squeeze(0)?;
+        let v = v.squeeze(0)?.contiguous()?;
+        let attn_out = match self.sliding_window {
+            Some(w) => candle_flash_attn::flash_attn_varlen_windowed(
+                &q,
+                &k,
+                &v,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                1.0_f32,
+                Some(w),
+                Some(w),
+            )?,
+            None => candle_flash_attn::flash_attn_varlen(
+                &q,
+                &k,
+                &v,
+                cu_seqlens,
+                cu_seqlens,
+                max_seqlen,
+                max_seqlen,
+                1.0_f32,
+                false,
+            )?,
+        };
+        let attn_out = attn_out.reshape((1, total_valid, self.num_heads * self.head_dim))?;
+        self.o_proj.forward(&attn_out)
     }
 }
 
@@ -613,21 +1106,56 @@ pub struct Eg2EncoderLayer {
 
 impl Eg2EncoderLayer {
     pub fn load(cfg: &Eg2TextConfig, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, layer_idx, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2TextConfig,
+        layer_idx: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         Ok(Self {
-            self_attn: Eg2TextAttention::load(cfg, layer_idx, vb.pp("self_attn"))?,
-            mlp: Eg2Mlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-                .with_context(|| format!("layer {layer_idx} mlp"))?,
+            self_attn: Eg2TextAttention::load_with_fp8(cfg, layer_idx, vb.pp("self_attn"), workspace)?,
+            mlp: Eg2Mlp::load_with_fp8(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                vb.pp("mlp"),
+                workspace,
+            )
+            .with_context(|| format!("layer {layer_idx} mlp"))?,
             norms: Eg2LayerNormQuad::load(cfg.hidden_size, cfg.rms_norm_eps, false, vb.clone())
                 .with_context(|| format!("layer {layer_idx} norms"))?,
-            ple_block: PleLayerBlock::load(
+            ple_block: PleLayerBlock::load_with_fp8(
                 cfg.hidden_size,
                 cfg.hidden_size_per_layer_input,
                 cfg.rms_norm_eps,
                 false,
                 vb.pp("ple_block"),
+                workspace,
             )
             .with_context(|| format!("layer {layer_idx} ple_block"))?,
         })
+    }
+
+    fn forward_post_attn(
+        &self,
+        residual: &Tensor,
+        attn: &Tensor,
+        per_layer_input: &Tensor,
+    ) -> Result<Tensor> {
+        let post_attn = self.norms.post_attention_layernorm.forward(attn)?;
+        let h = (residual + post_attn)?;
+
+        let residual = &h;
+        let mlp_out = self
+            .mlp
+            .forward_with_pre_norm(&h, Some(&self.norms.pre_feedforward_layernorm))?;
+        let post_ff = self.norms.post_feedforward_layernorm.forward(&mlp_out)?;
+        let h = (residual + post_ff)?;
+
+        let h = self.ple_block.forward(&h, per_layer_input)?;
+        self.norms.scale_output(&h)
     }
 
     pub fn forward(
@@ -638,20 +1166,36 @@ impl Eg2EncoderLayer {
         sin: &Tensor,
         pad_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
-        let residual = hidden_states;
-        let normed_in = self.norms.input_layernorm.forward(hidden_states)?;
-        let attn = self.self_attn.forward(&normed_in, cos, sin, pad_mask)?;
-        let post_attn = self.norms.post_attention_layernorm.forward(&attn)?;
-        let h = (residual + post_attn)?;
+        let attn = self.self_attn.forward_with_pre_norm(
+            hidden_states,
+            cos,
+            sin,
+            pad_mask,
+            Some(&self.norms.input_layernorm),
+        )?;
+        self.forward_post_attn(hidden_states, &attn, per_layer_input)
+    }
 
-        let residual = &h;
-        let pre_ff = self.norms.pre_feedforward_layernorm.forward(&h)?;
-        let mlp_out = self.mlp.forward(&pre_ff)?;
-        let post_ff = self.norms.post_feedforward_layernorm.forward(&mlp_out)?;
-        let h = (residual + post_ff)?;
-
-        let h = self.ple_block.forward(&h, per_layer_input)?;
-        self.norms.scale_output(&h)
+    #[cfg(feature = "flash-attn")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_varlen(
+        &self,
+        hidden_states: &Tensor,
+        per_layer_input: &Tensor,
+        cos_packed: &Tensor,
+        sin_packed: &Tensor,
+        cu_seqlens: &Tensor,
+        max_seqlen: usize,
+    ) -> Result<Tensor> {
+        let attn = self.self_attn.forward_varlen_with_pre_norm(
+            hidden_states,
+            cos_packed,
+            sin_packed,
+            cu_seqlens,
+            max_seqlen,
+            Some(&self.norms.input_layernorm),
+        )?;
+        self.forward_post_attn(hidden_states, &attn, per_layer_input)
     }
 }
 
@@ -754,6 +1298,18 @@ impl Eg2TextModel {
         vb: VarBuilder,
         f32_vb: Option<VarBuilder>,
     ) -> Result<Self> {
+        let dtype = vb.dtype();
+        let device = vb.device().clone();
+        let fp8_ws = Eg2Fp8Workspace::try_new_for_eg2(dtype, &device)?;
+        Self::load_with_f32_head_proj_and_fp8(cfg, vb, f32_vb, fp8_ws)
+    }
+
+    pub fn load_with_f32_head_proj_and_fp8(
+        cfg: &Eg2TextConfig,
+        vb: VarBuilder,
+        f32_vb: Option<VarBuilder>,
+        fp8_ws: Option<Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let root_vb = resolve_eg2_root(vb);
         let proj_vb = f32_vb.map(resolve_eg2_root).unwrap_or_else(|| root_vb.clone());
         let dtype = root_vb.dtype();
@@ -761,18 +1317,53 @@ impl Eg2TextModel {
 
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, root_vb.pp("embed_tokens"))
             .context("loading language_model.embed_tokens")?;
-        let ple = PleModelProjection::load(
+        let boundary = std::env::var("HERB_EG2_FP8_BOUNDARY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| usize::from(cfg.num_hidden_layers > 8));
+
+        let ple_ws = if boundary == 0 || cfg.num_hidden_layers <= 2 * boundary {
+            fp8_ws.as_ref()
+        } else {
+            None
+        };
+        let ple = PleModelProjection::load_with_fp8(
             cfg.hidden_size,
             cfg.num_hidden_layers,
             cfg.hidden_size_per_layer_input,
             cfg.rms_norm_eps,
             false,
             root_vb.pp("ple"),
+            ple_ws,
         )?;
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut fp8_layers = 0usize;
         for i in 0..cfg.num_hidden_layers {
-            layers.push(Eg2EncoderLayer::load(cfg, i, root_vb.pp(format!("layers.{i}")))?);
+            let layer_ws = if fp8_ws.is_some()
+                && (boundary == 0
+                    || cfg.num_hidden_layers <= 2 * boundary
+                    || (i >= boundary && i + boundary < cfg.num_hidden_layers))
+            {
+                fp8_layers += 1;
+                fp8_ws.as_ref()
+            } else {
+                None
+            };
+            layers.push(Eg2EncoderLayer::load_with_fp8(
+                cfg,
+                i,
+                root_vb.pp(format!("layers.{i}")),
+                layer_ws,
+            )?);
+        }
+        if fp8_ws.is_some() {
+            tracing::info!(
+                fp8_layers,
+                total_layers = cfg.num_hidden_layers,
+                boundary_bf16 = boundary,
+                "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on EG2 text backbone"
+            );
         }
 
         let norm_raw = Eg2RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, false, proj_vb.pp("norm"))
@@ -904,7 +1495,6 @@ impl Eg2TextModel {
             None => None,
         };
 
-        let per_layer_inputs = self.ple.forward(inputs_embeds)?;
         let mut rope_by_spec: HashMap<(usize, u64), (Tensor, Tensor)> = HashMap::new();
         for layer in &self.layers {
             let spec_key = (layer.self_attn.head_dim, layer.self_attn.rope_theta.to_bits());
@@ -917,6 +1507,93 @@ impl Eg2TextModel {
             }
         }
 
+        #[cfg(feature = "flash-attn")]
+        if pad_mask.is_some()
+            && b > 1
+            && self.device.is_cuda()
+            && self.dtype == DType::BF16
+            && self.layers.iter().all(|layer| {
+                layer.self_attn.head_dim == 256
+                    || (layer.self_attn.head_dim == 512 && layer.self_attn.sliding_window.is_none())
+            })
+        {
+            if let Some(mask_t) = attention_mask {
+                if let Some((lens, cu_seqlens, max_seqlen, pack_indices, pos_indices)) =
+                    try_build_right_padded_varlen(mask_t, b, seq_len, &self.device)?
+                {
+                    let total_valid = pos_indices.dim(0)?;
+                    let packed_embeds = inputs_embeds
+                        .reshape((b * seq_len, h))?
+                        .index_select(&pack_indices, 0)?
+                        .unsqueeze(0)?
+                        .contiguous()?;
+                    let per_layer_inputs = self.ple.forward(&packed_embeds)?;
+                    let mut packed_rope: HashMap<(usize, u64), (Tensor, Tensor)> =
+                        HashMap::with_capacity(rope_by_spec.len());
+                    for (&key, (c, s)) in &rope_by_spec {
+                        packed_rope.insert(
+                            key,
+                            (
+                                c.index_select(&pos_indices, 0)?.contiguous()?,
+                                s.index_select(&pos_indices, 0)?.contiguous()?,
+                            ),
+                        );
+                    }
+
+                    let mut hidden_states = packed_embeds;
+                    let mut captured_packed: HashMap<usize, Tensor> =
+                        HashMap::with_capacity(wanted_set.len());
+                    for (idx, layer) in self.layers.iter().enumerate() {
+                        let ple_i = PleModelProjection::slice_layer(&per_layer_inputs, idx)?;
+                        let spec_key =
+                            (layer.self_attn.head_dim, layer.self_attn.rope_theta.to_bits());
+                        let (cos_p, sin_p) = packed_rope
+                            .get(&spec_key)
+                            .expect("precomputed packed RoPE table");
+                        hidden_states = layer.forward_varlen(
+                            &hidden_states,
+                            &ple_i,
+                            cos_p,
+                            sin_p,
+                            &cu_seqlens,
+                            max_seqlen,
+                        )?;
+                        if wanted_set.contains(&idx) {
+                            captured_packed.insert(idx, hidden_states.squeeze(0)?);
+                        }
+                    }
+
+                    let mut tapped_layers = Vec::with_capacity(requested.len());
+                    for idx in requested {
+                        if let Some(t) = captured_packed.get(&idx) {
+                            tapped_layers.push((idx, unpack_varlen_rows(t, &lens, seq_len)?));
+                        }
+                    }
+
+                    let last_packed = hidden_states.squeeze(0)?;
+                    let last_layer_hidden_states =
+                        unpack_varlen_rows(&last_packed, &lens, seq_len)?;
+                    let last_f32 = if last_packed.dtype() == DType::F32 {
+                        last_packed
+                    } else {
+                        last_packed.to_dtype(DType::F32)?
+                    };
+                    let post_norm = self.norm.forward(&last_f32)?;
+                    let emb_packed = self.embedding_projection.forward(&post_norm)?;
+                    debug_assert_eq!(emb_packed.dim(0)?, total_valid);
+                    let embedding_hs = unpack_varlen_rows(&emb_packed, &lens, seq_len)?;
+                    let pooled_embedding = Self::pool_embedding_768(&embedding_hs, attention_mask)?;
+                    return Ok(Eg2TextOutput {
+                        tapped_layers,
+                        last_layer_hidden_states,
+                        embedding_hs,
+                        pooled_embedding,
+                    });
+                }
+            }
+        }
+
+        let per_layer_inputs = self.ple.forward(inputs_embeds)?;
         let mut hidden_states = inputs_embeds.clone();
         let mut captured: HashMap<usize, Tensor> = HashMap::with_capacity(wanted_set.len());
         for (idx, layer) in self.layers.iter().enumerate() {
@@ -1482,6 +2159,351 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(emb_equiv_diff < 1e-6, "forward_embeds_with_taps diverged ({emb_equiv_diff})");
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    #[test]
+    fn eg2_text_fa2_hdim256_windowed_and_hdim512_full_match_reference() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let det = |shape: Vec<usize>, salt: f32| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n)
+                .map(|i| (((i as f32) * 0.31 + salt).sin()) * 0.08)
+                .collect();
+            Ok(Tensor::from_vec(v, shape, &dev)?.to_dtype(DType::BF16)?)
+        };
+
+        // Case 1: sliding layer (head_dim=256, GQA 4:2, window=512) at L=1088 (> 2*512 so band mask is active)
+        let mut cfg_slide = tiny_eg2_text_config(1, 512);
+        cfg_slide.hidden_size = 512;
+        cfg_slide.head_dim = 256;
+        cfg_slide.num_attention_heads = 4;
+        cfg_slide.num_key_value_heads = 2;
+        cfg_slide.layer_types = vec!["sliding_attention".into()];
+        cfg_slide.per_layer_config.clear();
+
+        let mut st_map = HashMap::new();
+        st_map.insert("q_proj.weight".into(), det(vec![1024, 512], 1.1)?);
+        st_map.insert("k_proj.weight".into(), det(vec![512, 512], 2.2)?);
+        st_map.insert("v_proj.weight".into(), det(vec![512, 512], 3.3)?);
+        st_map.insert("o_proj.weight".into(), det(vec![512, 1024], 4.4)?);
+        st_map.insert("q_norm.weight".into(), Tensor::ones(256, DType::BF16, &dev)?);
+        st_map.insert("k_norm.weight".into(), Tensor::ones(256, DType::BF16, &dev)?);
+
+        let attn_slide = Eg2TextAttention::load(
+            &cfg_slide,
+            0,
+            VarBuilder::from_tensors(st_map, DType::BF16, &dev),
+        )?;
+        let seq_s = 1088usize;
+        let x_s = det(vec![1, seq_s, 512], 5.5)?;
+        let (cos_s, sin_s) = build_rope_tables(256, 10_000.0, seq_s, DType::BF16, &dev)?;
+
+        // FA2 windowed path (pad_mask = None) vs forced SDPA reference via zero-mask
+        let dummy_zeros = Tensor::zeros((1, 1, 1, seq_s), DType::F32, &dev)?;
+        let out_fa = attn_slide.forward(&x_s, &cos_s, &sin_s, None)?.to_dtype(DType::F32)?;
+        let out_sdpa = attn_slide
+            .forward(&x_s, &cos_s, &sin_s, Some(&dummy_zeros))?
+            .to_dtype(DType::F32)?;
+        let fa_max = out_fa.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(fa_max > 1e-3, "expected non-zero hdim=256 FA2 output, got {fa_max}");
+
+        let fa_flat = out_fa.flatten_all()?;
+        let ref_flat = out_sdpa.flatten_all()?;
+        let cos_sim = (&fa_flat * &ref_flat)?.sum_all()?.to_scalar::<f32>()?
+            / (fa_flat.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt()
+                * ref_flat.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt());
+        assert!(cos_sim > 0.9998, "hdim=256 windowed FA2 cos_sim={cos_sim}");
+        let max_diff = (&out_fa - &out_sdpa)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(max_diff < 1e-2, "hdim=256 windowed FA2 max_diff={max_diff}");
+
+        // Guard that sliding window=512 is truly enforced: with q_proj=+B, k_proj=-B on low-frequency dims (120..128),
+        // self-dot (q_0 . k_0) = -256 while pos 1087 (+tok0) gives q_0 . k_1087 ~= +254 (zero RoPE drift).
+        // Unwindowed SDPA must shift pos 0 sharply (>0.1), whereas FA2 window=512 keeps pos 0 invariant (<1e-6).
+        let mut eye_pos = vec![0.0_f32; 512 * 512];
+        let mut eye_neg = vec![0.0_f32; 512 * 512];
+        for c in 0..512 {
+            eye_pos[c * 512 + c] = 1.0;
+            eye_neg[c * 512 + c] = -1.0;
+        }
+        let eye_p = Tensor::from_vec(eye_pos, (512, 512), &dev)?.to_dtype(DType::BF16)?;
+        let eye_n = Tensor::from_vec(eye_neg, (512, 512), &dev)?.to_dtype(DType::BF16)?;
+        let mut win_map = HashMap::new();
+        win_map.insert("q_proj.weight".into(), Tensor::cat(&[&eye_p, &eye_p], 0)?);
+        win_map.insert("k_proj.weight".into(), eye_n);
+        win_map.insert("v_proj.weight".into(), det(vec![512, 512], 8.2)?);
+        win_map.insert("o_proj.weight".into(), det(vec![512, 1024], 8.3)?);
+        win_map.insert("q_norm.weight".into(), Tensor::ones(256, DType::BF16, &dev)?);
+        win_map.insert("k_norm.weight".into(), Tensor::ones(256, DType::BF16, &dev)?);
+        let attn_win_guard = Eg2TextAttention::load(
+            &cfg_slide,
+            0,
+            VarBuilder::from_tensors(win_map, DType::BF16, &dev),
+        )?;
+        let mut tok0_v = vec![0.0_f32; 512];
+        tok0_v[126] = 1.0;
+        let tok0 = Tensor::from_vec(tok0_v, (1, 1, 512), &dev)?.to_dtype(DType::BF16)?;
+        let rest_quiet = Tensor::zeros((1, seq_s - 2, 512), DType::BF16, &dev)?;
+        let x_mut = Tensor::cat(&[&tok0, &rest_quiet, &tok0], 1)?.contiguous()?;
+        let x_mut2 = Tensor::cat(&[&tok0, &rest_quiet, &tok0.neg()?], 1)?.contiguous()?;
+        let out_fa_m1 = attn_win_guard.forward(&x_mut, &cos_s, &sin_s, None)?.to_dtype(DType::F32)?;
+        let out_fa_m2 = attn_win_guard.forward(&x_mut2, &cos_s, &sin_s, None)?.to_dtype(DType::F32)?;
+        let fa_pos0_leak = (&out_fa_m1.narrow(1, 0, 1)? - &out_fa_m2.narrow(1, 0, 1)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            fa_pos0_leak < 1e-6,
+            "hdim=256 FA2 leaked pos 1087 into pos 0 across window=512 (leak={fa_pos0_leak})"
+        );
+        let mut attn_nowin = attn_win_guard;
+        attn_nowin.sliding_window = None;
+        let out_nowin_m1 = attn_nowin
+            .forward(&x_mut, &cos_s, &sin_s, Some(&dummy_zeros))?
+            .to_dtype(DType::F32)?;
+        let out_nowin_m2 = attn_nowin
+            .forward(&x_mut2, &cos_s, &sin_s, Some(&dummy_zeros))?
+            .to_dtype(DType::F32)?;
+        let nowin_pos0_diff = (&out_nowin_m1.narrow(1, 0, 1)? - &out_nowin_m2.narrow(1, 0, 1)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            nowin_pos0_diff > 1e-2,
+            "unwindowed control must propagate pos 1087 into pos 0 (diff={nowin_pos0_diff})"
+        );
+
+        // Case 2: full-attention layer (head_dim=512, MQA 4:1, sliding_window=None)
+        let mut cfg_full = tiny_eg2_text_config(1, 512);
+        cfg_full.hidden_size = 512;
+        cfg_full.head_dim = 512;
+        cfg_full.num_attention_heads = 4;
+        cfg_full.num_key_value_heads = 1;
+        cfg_full.layer_types = vec!["full_attention".into()];
+        cfg_full.per_layer_config.clear();
+
+        let mut ft_map = HashMap::new();
+        ft_map.insert("q_proj.weight".into(), det(vec![2048, 512], 1.7)?);
+        ft_map.insert("k_proj.weight".into(), det(vec![512, 512], 2.7)?);
+        ft_map.insert("v_proj.weight".into(), det(vec![512, 512], 3.7)?);
+        ft_map.insert("o_proj.weight".into(), det(vec![512, 2048], 4.7)?);
+        ft_map.insert("q_norm.weight".into(), Tensor::ones(512, DType::BF16, &dev)?);
+        ft_map.insert("k_norm.weight".into(), Tensor::ones(512, DType::BF16, &dev)?);
+
+        let attn_full = Eg2TextAttention::load(
+            &cfg_full,
+            0,
+            VarBuilder::from_tensors(ft_map, DType::BF16, &dev),
+        )?;
+        let seq_f = 256usize;
+        let x_f = det(vec![1, seq_f, 512], 6.6)?;
+        let (cos_f, sin_f) = build_rope_tables(512, 1_000_000.0, seq_f, DType::BF16, &dev)?;
+        let zero_f = Tensor::zeros((1, 1, 1, seq_f), DType::F32, &dev)?;
+        let out_fa_f = attn_full.forward(&x_f, &cos_f, &sin_f, None)?.to_dtype(DType::F32)?;
+        let out_sdpa_f = attn_full
+            .forward(&x_f, &cos_f, &sin_f, Some(&zero_f))?
+            .to_dtype(DType::F32)?;
+        let fa_f_flat = out_fa_f.flatten_all()?;
+        let ref_f_flat = out_sdpa_f.flatten_all()?;
+        let cos_f = (&fa_f_flat * &ref_f_flat)?.sum_all()?.to_scalar::<f32>()?
+            / (fa_f_flat.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt()
+                * ref_f_flat.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt());
+        assert!(cos_f > 0.999, "hdim=512 full MQA FA2 cos_sim={cos_f}");
+        let diff_f = (&out_fa_f - &out_sdpa_f)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff_f < 2e-2, "hdim=512 full MQA FA2 max_diff={diff_f}");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn eg2_text_model_fp8_matches_bf16_reference() -> Result<()> {
+        let dev = Device::new_cuda_with_stream(0)?;
+        let mut cfg = tiny_eg2_text_config(6, 512);
+        cfg.vocab_size = 256;
+        cfg.hidden_size = 512;
+        cfg.embedding_dim = 768;
+        cfg.intermediate_size = 1024;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+        cfg.hidden_size_per_layer_input = 512;
+        cfg.max_position_embeddings = 2048;
+        cfg.per_layer_config.clear();
+        cfg.per_layer_config.insert(
+            "05".into(),
+            Eg2PerLayerConfig {
+                head_dim: Some(512),
+                num_key_value_heads: Some(1),
+            },
+        );
+
+        let mut raw_f32 = build_synthetic_eg2_tensors(&cfg, &dev)?;
+        for (k, v) in raw_f32.iter_mut() {
+            if k.contains("post_attention_layernorm") || k.contains("post_feedforward_layernorm") {
+                *v = (v.clone() * 0.2)?;
+            }
+        }
+        let mut bf16_map = HashMap::with_capacity(raw_f32.len());
+        for (k, v) in &raw_f32 {
+            bf16_map.insert(k.clone(), v.to_dtype(DType::BF16)?);
+        }
+
+        let vb_bf16 = VarBuilder::from_tensors(bf16_map, DType::BF16, &dev);
+        let vb_f32 = VarBuilder::from_tensors(raw_f32, DType::F32, &dev);
+        let ws = Arc::new(Eg2Fp8Workspace::new(&dev)?);
+
+        let model_f32 =
+            Eg2TextModel::load_with_f32_head_proj_and_fp8(&cfg, vb_f32.clone(), None, None)?;
+        let model_bf16 =
+            Eg2TextModel::load_with_f32_head_proj_and_fp8(&cfg, vb_bf16.clone(), Some(vb_f32.clone()), None)?;
+        let model_fp8 =
+            Eg2TextModel::load_with_f32_head_proj_and_fp8(&cfg, vb_bf16, Some(vb_f32), Some(ws))?;
+        assert!(model_fp8.ple.proj.is_fp8());
+        assert!(model_fp8.layers[0].self_attn.o_proj.is_fp8());
+
+        let ids = Tensor::from_vec((0..60_u32).collect::<Vec<_>>(), (1, 60), &dev)?;
+        let out_32 = model_f32.forward_with_taps(&ids, None, None)?;
+        let out_b = model_bf16.forward_with_taps(&ids, None, None)?;
+        let out_f = model_fp8.forward_with_taps(&ids, None, None)?;
+        for (i, (((_, t32), (_, tb)), (_, tf))) in out_32
+            .tapped_layers
+            .iter()
+            .zip(out_b.tapped_layers.iter())
+            .zip(out_f.tapped_layers.iter())
+            .enumerate()
+        {
+            let v32 = t32.to_dtype(DType::F32)?.flatten_all()?;
+            let bf = tb.to_dtype(DType::F32)?.flatten_all()?;
+            let ff = tf.to_dtype(DType::F32)?.flatten_all()?;
+            let cs_bf = (&v32 * &bf)?.sum_all()?.to_scalar::<f32>()?
+                / (v32.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt()
+                    * bf.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt())
+                    .max(1e-12);
+            let cs_fp = (&bf * &ff)?.sum_all()?.to_scalar::<f32>()?
+                / (bf.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt()
+                    * ff.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt())
+                    .max(1e-12);
+            eprintln!("  layer {i} BF16vsF32={cs_bf:.5} FP8vsBF16={cs_fp:.5}");
+        }
+        let cos_pool = (&out_b.pooled_embedding * &out_f.pooled_embedding)?
+            .sum_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            cos_pool.is_finite() && cos_pool > 0.98,
+            "EG2 6-layer FP8 vs BF16 pooled cos_sim={cos_pool}"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "cuda", feature = "flash-attn"))]
+    #[test]
+    fn eg2_text_fa2_varlen_padded_batch_matches_single_row_reference() -> Result<()> {
+        use candle_core::IndexOp;
+        let dev = Device::new_cuda_with_stream(0)?;
+        let mut cfg = tiny_eg2_text_config(6, 512);
+        cfg.vocab_size = 256;
+        cfg.hidden_size = 512;
+        cfg.embedding_dim = 768;
+        cfg.intermediate_size = 1024;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+        cfg.hidden_size_per_layer_input = 512;
+        cfg.max_position_embeddings = 2048;
+        cfg.per_layer_config.clear();
+        cfg.per_layer_config.insert(
+            "05".into(),
+            Eg2PerLayerConfig {
+                head_dim: Some(512),
+                num_key_value_heads: Some(1),
+            },
+        );
+
+        let mut raw_f32 = build_synthetic_eg2_tensors(&cfg, &dev)?;
+        for (k, v) in raw_f32.iter_mut() {
+            if k.contains("post_attention_layernorm") || k.contains("post_feedforward_layernorm") {
+                *v = (v.clone() * 0.2)?;
+            }
+        }
+        let mut bf16_map = HashMap::with_capacity(raw_f32.len());
+        for (k, v) in &raw_f32 {
+            bf16_map.insert(k.clone(), v.to_dtype(DType::BF16)?);
+        }
+        let vb_bf16 = VarBuilder::from_tensors(bf16_map, DType::BF16, &dev);
+        let vb_f32 = VarBuilder::from_tensors(raw_f32, DType::F32, &dev);
+        let model = Eg2TextModel::load_with_f32_head_proj_and_fp8(&cfg, vb_bf16, Some(vb_f32), None)?;
+
+        let lens = [17usize, 550usize, 1088usize];
+        let max_len = 1088usize;
+        let b = lens.len();
+        let mut flat_ids = Vec::with_capacity(b * max_len);
+        let mut flat_ids_alt = Vec::with_capacity(b * max_len);
+        let mut flat_mask = Vec::with_capacity(b * max_len);
+        let mut rows_single = Vec::with_capacity(b);
+        for (bi, &len_i) in lens.iter().enumerate() {
+            let tok: Vec<u32> = (0..len_i)
+                .map(|j| (((bi * 37 + j * 13 + 3) % 250) + 1) as u32)
+                .collect();
+            let id_1 = Tensor::from_vec(tok.clone(), (1, len_i), &dev)?;
+            rows_single.push(model.forward_with_taps(&id_1, None, Some(&[1, 3, 5]))?);
+            flat_ids.extend_from_slice(&tok);
+            flat_ids.resize(flat_ids.len() + (max_len - len_i), 0);
+            if bi == 0 {
+                flat_ids_alt.extend_from_slice(&tok);
+            } else {
+                flat_ids_alt.extend((0..len_i).map(|j| (((j * 7 + 19) % 250) + 1) as u32));
+            }
+            flat_ids_alt.resize(flat_ids_alt.len() + (max_len - len_i), 0);
+            flat_mask.resize(flat_mask.len() + len_i, 1_u32);
+            flat_mask.resize(flat_mask.len() + (max_len - len_i), 0_u32);
+        }
+
+        let batch_ids = Tensor::from_vec(flat_ids, (b, max_len), &dev)?;
+        let batch_ids_alt = Tensor::from_vec(flat_ids_alt, (b, max_len), &dev)?;
+        let batch_mask = Tensor::from_vec(flat_mask, (b, max_len), &dev)?;
+        let out_batch = model.forward_with_taps(&batch_ids, Some(&batch_mask), Some(&[1, 3, 5]))?;
+        let out_alt = model.forward_with_taps(&batch_ids_alt, Some(&batch_mask), Some(&[1, 3, 5]))?;
+
+        let row0_bleed = (&out_batch.pooled_embedding.i(0)? - &out_alt.pooled_embedding.i(0)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(
+            row0_bleed < 1e-3,
+            "varlen FA2 row 0 bled from mutated rows 1..2 (bleed={row0_bleed})"
+        );
+
+        for (bi, &len_i) in lens.iter().enumerate() {
+            let p_single = rows_single[bi].pooled_embedding.squeeze(0)?;
+            let p_batch = out_batch.pooled_embedding.i(bi)?;
+            let pool_diff = (&p_single - &p_batch)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                pool_diff < 5e-3,
+                "varlen FA2 batch row {bi} (len={len_i}) pooled diff={pool_diff}"
+            );
+            for (ti, (_, tb_single)) in rows_single[bi].tapped_layers.iter().enumerate() {
+                let ts = tb_single.squeeze(0)?.to_dtype(DType::F32)?;
+                let tb = out_batch.tapped_layers[ti]
+                    .1
+                    .i(bi)?
+                    .narrow(0, 0, len_i)?
+                    .to_dtype(DType::F32)?;
+                let tap_diff = (&ts - &tb)?.abs()?.max_all()?.to_scalar::<f32>()?;
+                let ts_f = ts.flatten_all()?;
+                let tb_f = tb.flatten_all()?;
+                let tap_cos = (&ts_f * &tb_f)?.sum_all()?.to_scalar::<f32>()?
+                    / (ts_f.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt()
+                        * tb_f.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt())
+                    .max(1e-12);
+                let tap_scale = ts_f.abs()?.max_all()?.to_scalar::<f32>()?;
+                // Synthetic unnormalized taps grow ~O(10-50); 1-2 BF16 ULPs across cuBLAS GEMM order differs by ~2-4% on sm_89.
+                assert!(
+                    tap_cos > 0.9995 && tap_diff < (tap_scale * 0.05).max(0.5),
+                    "varlen FA2 batch row {bi} tap {ti} cos={tap_cos}, max_diff={tap_diff}, scale={tap_scale}"
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -20,6 +20,7 @@ use candle_nn::{linear_no_bias, rotary_emb, Linear, Module, VarBuilder};
 use image::imageops::FilterType;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 use crate::config::{Eg2BackboneConfig, Eg2Config, Eg2VisionConfig};
@@ -30,6 +31,7 @@ use crate::model::eg2_text::{
 use crate::model::omni_v3::{
     extract_spatial_box_grid_from_coords, BoxPredictionV3, SpatialBoxGridShape, SpatialBoxHeadV3,
 };
+use crate::model::quant::{try_rmsnorm_bf16_cuda, Eg2Fp8Workspace, Eg2Linear};
 use crate::render::{Eg2PromptRenderer, render_value};
 
 const VISION_SDPA_Q_BLOCK: usize = 256;
@@ -156,14 +158,24 @@ fn parse_position_coords(pixel_position_ids: &Tensor) -> Result<(Vec<Vec<(i64, i
 /// `Gemma4VisionPatchEmbedder` (`vision_tower.patch_embedder.*`).
 #[derive(Debug, Clone)]
 pub struct Eg2VisionPatchEmbedder {
-    pub input_proj: Linear,
+    pub input_proj: Eg2Linear,
     pub position_embedding_table: Tensor, // [2, position_embedding_size, hidden_size]
     pub hidden_size: usize,
     pub patch_pixels: usize,
+    pub dtype: DType,
+    pub device: Device,
 }
 
 impl Eg2VisionPatchEmbedder {
     pub fn load(cfg: &Eg2VisionConfig, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2VisionConfig,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let p = cfg.patch_size_or_default();
         let patch_pixels = 3 * p * p;
         let pos_size = if cfg.position_embedding_size == 0 {
@@ -171,8 +183,15 @@ impl Eg2VisionPatchEmbedder {
         } else {
             cfg.position_embedding_size
         };
-        let input_proj = linear_no_bias(patch_pixels, cfg.hidden_size, vb.pp("input_proj"))
-            .context("loading vision_tower.patch_embedder.input_proj")?;
+        let dtype = vb.dtype();
+        let device = vb.device().clone();
+        let input_proj = Eg2Linear::load_no_bias(
+            patch_pixels,
+            cfg.hidden_size,
+            vb.pp("input_proj"),
+            workspace,
+        )
+        .context("loading vision_tower.patch_embedder.input_proj")?;
         let position_embedding_table = vb
             .get((2, pos_size, cfg.hidden_size), "position_embedding_table")
             .context("loading vision_tower.patch_embedder.position_embedding_table")?
@@ -182,6 +201,8 @@ impl Eg2VisionPatchEmbedder {
             position_embedding_table,
             hidden_size: cfg.hidden_size,
             patch_pixels,
+            dtype,
+            device,
         })
     }
 
@@ -191,8 +212,8 @@ impl Eg2VisionPatchEmbedder {
         pixel_values: &Tensor,
         coords: &[Vec<(i64, i64)>],
     ) -> Result<(Tensor, Tensor)> {
-        let dtype = self.input_proj.weight().dtype();
-        let dev = self.input_proj.weight().device();
+        let dtype = self.dtype;
+        let dev = &self.device;
         let (b, p, d_in) = pixel_values
             .dims3()
             .context("pixel_values must be 3D [B, P, 3*patch^2]")?;
@@ -286,11 +307,12 @@ fn build_axial_2d_rope(
 /// axial 2D RoPE (`rope_theta=100.0`), bidirectional attention at `scaling=1.0`.
 #[derive(Debug, Clone)]
 pub struct Eg2VisionAttention {
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub o_proj: Linear,
+    pub q_proj: Eg2Linear,
+    pub k_proj: Eg2Linear,
+    pub v_proj: Eg2Linear,
+    pub o_proj: Eg2Linear,
     pub qk_norm: Eg2QkNorm,
+    v_norm_ones: Option<Tensor>,
     pub num_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
@@ -299,20 +321,36 @@ pub struct Eg2VisionAttention {
 
 impl Eg2VisionAttention {
     pub fn load(cfg: &Eg2VisionConfig, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, layer_idx, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2VisionConfig,
+        layer_idx: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         let q_out = cfg.num_attention_heads * cfg.head_dim;
         let kv_out = cfg.num_key_value_heads * cfg.head_dim;
+        let v_norm_ones =
+            if vb.device().is_cuda() && vb.dtype() == DType::BF16 && cfg.head_dim % 8 == 0 {
+                Some(Tensor::ones(cfg.head_dim, DType::BF16, vb.device())?)
+            } else {
+                None
+            };
         Ok(Self {
-            q_proj: linear_no_bias(h, q_out, vb.pp("q_proj").pp("linear"))
+            q_proj: Eg2Linear::load_no_bias(h, q_out, vb.pp("q_proj").pp("linear"), workspace)
                 .with_context(|| format!("vision layer {layer_idx} q_proj"))?,
-            k_proj: linear_no_bias(h, kv_out, vb.pp("k_proj").pp("linear"))
+            k_proj: Eg2Linear::load_no_bias(h, kv_out, vb.pp("k_proj").pp("linear"), workspace)
                 .with_context(|| format!("vision layer {layer_idx} k_proj"))?,
-            v_proj: linear_no_bias(h, kv_out, vb.pp("v_proj").pp("linear"))
+            v_proj: Eg2Linear::load_no_bias(h, kv_out, vb.pp("v_proj").pp("linear"), workspace)
                 .with_context(|| format!("vision layer {layer_idx} v_proj"))?,
-            o_proj: linear_no_bias(q_out, h, vb.pp("o_proj").pp("linear"))
+            o_proj: Eg2Linear::load_no_bias(q_out, h, vb.pp("o_proj").pp("linear"), workspace)
                 .with_context(|| format!("vision layer {layer_idx} o_proj"))?,
             qk_norm: Eg2QkNorm::load(cfg.head_dim, cfg.rms_norm_eps, false, vb)
                 .with_context(|| format!("vision layer {layer_idx} qk_norm"))?,
+            v_norm_ones,
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
@@ -332,23 +370,26 @@ impl Eg2VisionAttention {
         let (b, p, _h) = hidden_states.dims3()?;
         let spatial_dim = self.head_dim / 2;
 
-        // Project and shape into [B, H*, P, head_dim] before axial split + RoPE.
-        let q = self
-            .q_proj
-            .forward(hidden_states)?
-            .reshape((b, p, self.num_heads, self.head_dim))?;
-        let k = self
-            .k_proj
-            .forward(hidden_states)?
-            .reshape((b, p, self.num_kv_heads, self.head_dim))?;
-        let v_raw = self
-            .v_proj
-            .forward(hidden_states)?
-            .reshape((b, p, self.num_kv_heads, self.head_dim))?;
+        // Project Q/K/V sharing 1 input quantization in FP8 mode and shape into [B, P, H*, D].
+        let mut qkv =
+            Eg2Linear::forward_same_input(&[&self.q_proj, &self.k_proj, &self.v_proj], hidden_states)?;
+        let v_proj_out = qkv.pop().unwrap();
+        let k_proj_out = qkv.pop().unwrap();
+        let q_proj_out = qkv.pop().unwrap();
+        let q = q_proj_out.reshape((b, p, self.num_heads, self.head_dim))?;
+        let k = k_proj_out.reshape((b, p, self.num_kv_heads, self.head_dim))?;
+        let v_raw = v_proj_out.reshape((b, p, self.num_kv_heads, self.head_dim))?;
 
         let q = self.qk_norm.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
         let k = self.qk_norm.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
-        let v_normed = rms_norm_unscaled(&v_raw, self.rms_norm_eps)?;
+        let v_normed = if let Some(ref ones) = self.v_norm_ones {
+            match try_rmsnorm_bf16_cuda(&v_raw, ones, self.rms_norm_eps as f32)? {
+                Some(fast) => fast,
+                None => rms_norm_unscaled(&v_raw, self.rms_norm_eps)?,
+            }
+        } else {
+            rms_norm_unscaled(&v_raw, self.rms_norm_eps)?
+        };
 
         let qx = rotary_emb::rope(&q.narrow(3, 0, spatial_dim)?.contiguous()?, cos_x, sin_x)?;
         let qy = rotary_emb::rope(&q.narrow(3, spatial_dim, spatial_dim)?.contiguous()?, cos_y, sin_y)?;
@@ -371,7 +412,7 @@ impl Eg2VisionAttention {
             // Gemma4VisionAttention explicitly uses scaling=1.0 (not 1/sqrt(head_dim)).
             let out_fa = candle_flash_attn::flash_attn(&q_fa, &k_fa, &v_fa, 1.0_f32, false)?
                 .reshape((b, p, self.num_heads * self.head_dim))?;
-            return Ok(self.o_proj.forward(&out_fa)?);
+            return self.o_proj.forward(&out_fa);
         }
 
         let v = v_normed.transpose(1, 2)?.contiguous()?;
@@ -389,34 +430,59 @@ impl Eg2VisionAttention {
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, p, self.num_heads * self.head_dim))?;
-        Ok(self.o_proj.forward(&attn)?)
+        self.o_proj.forward(&attn)
     }
 }
 
 /// `Gemma4VisionMLP` (`gate_proj/up_proj/down_proj` with `.linear.weight` + `gelu_pytorch_tanh`).
 #[derive(Debug, Clone)]
 pub struct Eg2VisionMlp {
-    pub gate_proj: Linear,
-    pub up_proj: Linear,
-    pub down_proj: Linear,
+    pub gate_proj: Eg2Linear,
+    pub up_proj: Eg2Linear,
+    pub down_proj: Eg2Linear,
 }
 
 impl Eg2VisionMlp {
     pub fn load(hidden_size: usize, intermediate_size: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(hidden_size, intermediate_size, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        hidden_size: usize,
+        intermediate_size: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         Ok(Self {
-            gate_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj").pp("linear"))
-                .context("loading vision mlp.gate_proj")?,
-            up_proj: linear_no_bias(hidden_size, intermediate_size, vb.pp("up_proj").pp("linear"))
-                .context("loading vision mlp.up_proj")?,
-            down_proj: linear_no_bias(intermediate_size, hidden_size, vb.pp("down_proj").pp("linear"))
-                .context("loading vision mlp.down_proj")?,
+            gate_proj: Eg2Linear::load_no_bias(
+                hidden_size,
+                intermediate_size,
+                vb.pp("gate_proj").pp("linear"),
+                workspace,
+            )
+            .context("loading vision mlp.gate_proj")?,
+            up_proj: Eg2Linear::load_no_bias(
+                hidden_size,
+                intermediate_size,
+                vb.pp("up_proj").pp("linear"),
+                workspace,
+            )
+            .context("loading vision mlp.up_proj")?,
+            down_proj: Eg2Linear::load_no_bias(
+                intermediate_size,
+                hidden_size,
+                vb.pp("down_proj").pp("linear"),
+                workspace,
+            )
+            .context("loading vision mlp.down_proj")?,
         })
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let gate = self.gate_proj.forward(x)?.gelu()?;
-        let up = self.up_proj.forward(x)?;
-        Ok(self.down_proj.forward(&(gate * up)?)?)
+        let mut gu = Eg2Linear::forward_same_input(&[&self.gate_proj, &self.up_proj], x)?;
+        let up = gu.pop().unwrap();
+        let gate = gu.pop().unwrap().gelu()?;
+        self.down_proj.forward(&(gate * up)?)
     }
 }
 
@@ -433,10 +499,29 @@ pub struct Eg2VisionEncoderLayer {
 
 impl Eg2VisionEncoderLayer {
     pub fn load(cfg: &Eg2VisionConfig, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, layer_idx, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2VisionConfig,
+        layer_idx: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         Ok(Self {
-            self_attn: Eg2VisionAttention::load(cfg, layer_idx, vb.pp("self_attn"))?,
-            mlp: Eg2VisionMlp::load(cfg.hidden_size, cfg.intermediate_size, vb.pp("mlp"))
-                .with_context(|| format!("vision layer {layer_idx} mlp"))?,
+            self_attn: Eg2VisionAttention::load_with_fp8(
+                cfg,
+                layer_idx,
+                vb.pp("self_attn"),
+                workspace,
+            )?,
+            mlp: Eg2VisionMlp::load_with_fp8(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                vb.pp("mlp"),
+                workspace,
+            )
+            .with_context(|| format!("vision layer {layer_idx} mlp"))?,
             input_layernorm: Eg2RmsNorm::load(
                 cfg.hidden_size,
                 cfg.rms_norm_eps,
@@ -515,15 +600,24 @@ impl Eg2VisionModel {
         let dtype = vb.dtype();
         let device = vb.device().clone();
         let vt_vb = vb.pp("vision_tower");
+        let fp8_ws = Eg2Fp8Workspace::try_new_for_eg2(dtype, &device)?;
 
-        let patch_embedder = Eg2VisionPatchEmbedder::load(cfg, vt_vb.pp("patch_embedder"))?;
+        let patch_embedder =
+            Eg2VisionPatchEmbedder::load_with_fp8(cfg, vt_vb.pp("patch_embedder"), fp8_ws.as_ref())?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(Eg2VisionEncoderLayer::load(
+            layers.push(Eg2VisionEncoderLayer::load_with_fp8(
                 cfg,
                 i,
                 vt_vb.pp("encoder").pp(format!("layers.{i}")),
+                fp8_ws.as_ref(),
             )?);
+        }
+        if fp8_ws.is_some() {
+            tracing::info!(
+                layers = cfg.num_hidden_layers,
+                "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on EG2 vision encoder"
+            );
         }
         let embedding_projection = linear_no_bias(
             cfg.hidden_size,

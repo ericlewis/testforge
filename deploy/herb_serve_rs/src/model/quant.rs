@@ -1586,6 +1586,521 @@ $L__BB0_8:
     }
 }
 
+/// Fast vectorized PTX `RMSNorm` (`1` kernel vs `~7` Candle ops) for contiguous `BF16` tensors on CUDA
+/// with `hidden % 8 == 0` (`unit_offset = false`). Returns `Ok(None)` on CPU or ineligible inputs.
+pub fn try_rmsnorm_bf16_cuda(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Option<Tensor>> {
+    #[cfg(feature = "cuda")]
+    {
+        use candle_core::D;
+        if x.dtype() != DType::BF16 || weight.dtype() != DType::BF16 || !x.device().is_cuda() {
+            return Ok(None);
+        }
+        let dims = x.dims();
+        if dims.is_empty() {
+            return Ok(None);
+        }
+        let hidden = dims[dims.len() - 1];
+        if hidden == 0 || hidden % 8 != 0 || weight.dim(D::Minus1)? != hidden {
+            return Ok(None);
+        }
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        if rows == 0 {
+            return Ok(Some(x.clone()));
+        }
+        let x_2d = x.reshape((rows, hidden))?.contiguous()?;
+        let w_1d = weight.reshape(hidden)?.contiguous()?;
+        let out_2d = Tensor::zeros((rows, hidden), DType::BF16, x.device())?;
+        fp8_gemm::rmsnorm_amax_bf16_into(&x_2d, &w_1d, &out_2d, None, eps, None)?;
+        Ok(Some(out_2d.reshape(dims)?))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, weight, eps);
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct Eg2Fp8Scratch {
+    scale_buf: fp8_gemm::Fp8DynamicScaleBuf,
+    x_fp8_buf: Option<Tensor>,
+    x_fp8_cap: usize,
+    bf16_buf_a: Option<Tensor>,
+    bf16_cap_a: usize,
+    bf16_buf_b: Option<Tensor>,
+    bf16_cap_b: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl Eg2Fp8Scratch {
+    fn ensure_x_fp8(&mut self, needed: usize, device: &Device) -> Result<Tensor> {
+        if self.x_fp8_cap < needed || self.x_fp8_buf.is_none() {
+            let cap = needed.max(self.x_fp8_cap.saturating_mul(2)).max(4096);
+            self.x_fp8_buf = Some(Tensor::zeros(cap, DType::U8, device)?);
+            self.x_fp8_cap = cap;
+        }
+        Ok(self.x_fp8_buf.as_ref().unwrap().narrow(0, 0, needed)?)
+    }
+
+    fn ensure_bf16_a(&mut self, needed: usize, device: &Device) -> Result<Tensor> {
+        if self.bf16_cap_a < needed || self.bf16_buf_a.is_none() {
+            let cap = needed.max(self.bf16_cap_a.saturating_mul(2)).max(4096);
+            self.bf16_buf_a = Some(Tensor::zeros(cap, DType::BF16, device)?);
+            self.bf16_cap_a = cap;
+        }
+        Ok(self.bf16_buf_a.as_ref().unwrap().narrow(0, 0, needed)?)
+    }
+
+    fn ensure_bf16_b(&mut self, needed: usize, device: &Device) -> Result<Tensor> {
+        if self.bf16_cap_b < needed || self.bf16_buf_b.is_none() {
+            let cap = needed.max(self.bf16_cap_b.saturating_mul(2)).max(4096);
+            self.bf16_buf_b = Some(Tensor::zeros(cap, DType::BF16, device)?);
+            self.bf16_cap_b = cap;
+        }
+        Ok(self.bf16_buf_b.as_ref().unwrap().narrow(0, 0, needed)?)
+    }
+}
+
+/// Reusable zero-sync FP8 workspace & scratch buffers for EG2 linear layers.
+pub struct Eg2Fp8Workspace {
+    #[cfg(feature = "cuda")]
+    pub ctx: Arc<fp8_gemm::CuBlasLtFp8Context>,
+    #[cfg(feature = "cuda")]
+    scratch: std::sync::Mutex<Eg2Fp8Scratch>,
+}
+
+impl std::fmt::Debug for Eg2Fp8Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Eg2Fp8Workspace").finish_non_exhaustive()
+    }
+}
+
+impl Eg2Fp8Workspace {
+    /// Creates an FP8 workspace when `HERB_NATIVE_FP8_GEMM` is enabled and `device`/`dtype` support it.
+    pub fn try_new_for_eg2(dtype: DType, device: &Device) -> Result<Option<Arc<Self>>> {
+        let accel = crate::config::AccelConfig::from_env();
+        if !accel.native_fp8 {
+            return Ok(None);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            if device.is_cuda() && dtype == DType::BF16 {
+                return Ok(Some(Arc::new(Self::new(device)?)));
+            }
+        }
+        let _ = (dtype, device);
+        Ok(None)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn new(device: &Device) -> Result<Self> {
+        let ctx = fp8_gemm::CuBlasLtFp8Context::new(device)?;
+        let scale_buf = fp8_gemm::Fp8DynamicScaleBuf::new(device)?;
+        Ok(Self {
+            ctx,
+            scratch: std::sync::Mutex::new(Eg2Fp8Scratch {
+                scale_buf,
+                x_fp8_buf: None,
+                x_fp8_cap: 0,
+                bf16_buf_a: None,
+                bf16_cap_a: 0,
+                bf16_buf_b: None,
+                bf16_cap_b: 0,
+            }),
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn compute_cap_major(&self) -> i32 {
+        self.ctx.compute_cap_major()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn exec_prequant(
+        &self,
+        lin: &fp8_gemm::NativeFp8Linear,
+        x_fp8: &Tensor,
+        scale_buf: &fp8_gemm::Fp8DynamicScaleBuf,
+        out_scratch: &Tensor,
+        bias: Option<&Tensor>,
+        out_shape: &[usize],
+    ) -> Result<Tensor> {
+        let (m, _) = x_fp8.dims2()?;
+        let n = lin.out_features();
+        let pre = if let Some(rel) = lin.channel_rel_scale() {
+            lin.matmul_fp8_into(&self.ctx, x_fp8, Some(&scale_buf.scale_pair), out_scratch)?;
+            out_scratch.broadcast_mul(rel)?
+        } else {
+            let owned = Tensor::zeros((m, n), DType::BF16, x_fp8.device())?;
+            lin.matmul_fp8_into(&self.ctx, x_fp8, Some(&scale_buf.scale_pair), &owned)?;
+            owned
+        };
+        let with_bias = match bias {
+            Some(b) => pre.broadcast_add(b)?,
+            None => pre,
+        };
+        Ok(with_bias.reshape(out_shape)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn forward_linear(
+        &self,
+        lin: &fp8_gemm::NativeFp8Linear,
+        x: &Tensor,
+        bias: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let dims = x.dims();
+        anyhow::ensure!(dims.len() >= 2, "Eg2Linear requires rank >= 2, got {dims:?}");
+        let k = dims[dims.len() - 1];
+        let m: usize = dims[..dims.len() - 1].iter().product();
+        let n = lin.out_features();
+        let mut out_shape = dims.to_vec();
+        out_shape[dims.len() - 1] = n;
+        if m == 0 {
+            return Ok(Tensor::zeros(out_shape, DType::BF16, x.device())?);
+        }
+
+        let x_2d = x.reshape((m, k))?.contiguous()?;
+        let mut guard = self
+            .scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Eg2Fp8Workspace scratch lock poisoned"))?;
+        let x_fp8 = guard.ensure_x_fp8(m * k, x.device())?.reshape((m, k))?;
+        let out_pre = guard.ensure_bf16_a(m * n, x.device())?.reshape((m, n))?;
+        let scale_buf = &guard.scale_buf;
+        fp8_gemm::quantize_bf16_to_fp8_dynamic_into(&x_2d, &x_fp8, scale_buf)?;
+        self.exec_prequant(lin, &x_fp8, scale_buf, &out_pre, bias, &out_shape)
+    }
+
+    /// Quantizes `x` once and projects all `targets` reusing the same quantized `x_fp8`.
+    #[cfg(feature = "cuda")]
+    pub fn forward_same_input(
+        &self,
+        targets: &[(&fp8_gemm::NativeFp8Linear, Option<&Tensor>)],
+        x: &Tensor,
+    ) -> Result<Vec<Tensor>> {
+        let dims = x.dims();
+        anyhow::ensure!(dims.len() >= 2, "Eg2Linear requires rank >= 2, got {dims:?}");
+        let k = dims[dims.len() - 1];
+        let m: usize = dims[..dims.len() - 1].iter().product();
+        let max_n = targets
+            .iter()
+            .map(|(l, _)| l.out_features())
+            .max()
+            .unwrap_or(0);
+        if m == 0 {
+            let mut outs = Vec::with_capacity(targets.len());
+            for &(lin, _) in targets {
+                let mut os = dims.to_vec();
+                os[dims.len() - 1] = lin.out_features();
+                outs.push(Tensor::zeros(os, DType::BF16, x.device())?);
+            }
+            return Ok(outs);
+        }
+
+        let x_2d = x.reshape((m, k))?.contiguous()?;
+        let mut guard = self
+            .scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Eg2Fp8Workspace scratch lock poisoned"))?;
+        let x_fp8 = guard.ensure_x_fp8(m * k, x.device())?.reshape((m, k))?;
+        let out_pool = guard.ensure_bf16_a(m * max_n, x.device())?;
+        let scale_buf = &guard.scale_buf;
+        fp8_gemm::quantize_bf16_to_fp8_dynamic_into(&x_2d, &x_fp8, scale_buf)?;
+
+        let mut outs = Vec::with_capacity(targets.len());
+        for &(lin, bias) in targets {
+            let n = lin.out_features();
+            let mut os = dims.to_vec();
+            os[dims.len() - 1] = n;
+            let out_pre = out_pool.narrow(0, 0, m * n)?.reshape((m, n))?;
+            outs.push(self.exec_prequant(lin, &x_fp8, scale_buf, &out_pre, bias, &os)?);
+        }
+        Ok(outs)
+    }
+
+    /// Fused optional PTX RMSNorm + dynamic amax -> FP8 cast -> fused QKV GEMM -> PTX Q/K/V scale+split.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_rmsnorm_qkv_split(
+        &self,
+        qkv_lin: &fp8_gemm::NativeFp8Linear,
+        x: &Tensor, // [B, L, H] BF16
+        norm_w_eps: Option<(&Tensor, f32)>,
+        q_dim: usize,
+        kv_dim: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (b, l, h) = x.dims3()?;
+        let rows = b * l;
+        let total_cols = q_dim + 2 * kv_dim;
+        anyhow::ensure!(
+            qkv_lin.in_features() == h && qkv_lin.out_features() == total_cols,
+            "fused QKV shape mismatch: lin ({}, {}), got H={h}, q+2kv={total_cols}",
+            qkv_lin.out_features(),
+            qkv_lin.in_features()
+        );
+        if rows == 0 {
+            return Ok((
+                Tensor::zeros((b, l, q_dim), DType::BF16, x.device())?,
+                Tensor::zeros((b, l, kv_dim), DType::BF16, x.device())?,
+                Tensor::zeros((b, l, kv_dim), DType::BF16, x.device())?,
+            ));
+        }
+
+        let x_2d = x.reshape((rows, h))?.contiguous()?;
+        let mut guard = self
+            .scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Eg2Fp8Workspace scratch lock poisoned"))?;
+        let x_fp8 = guard.ensure_x_fp8(rows * h, x.device())?.reshape((rows, h))?;
+        let qkv_raw = guard
+            .ensure_bf16_a(rows * total_cols, x.device())?
+            .reshape((rows, total_cols))?;
+        let has_pre_norm = norm_w_eps.is_some();
+        let norm_buf = if has_pre_norm {
+            Some(guard.ensure_bf16_b(rows * h, x.device())?.reshape((rows, h))?)
+        } else {
+            None
+        };
+        let scale_buf = &guard.scale_buf;
+
+        if let Some((w, eps)) = norm_w_eps {
+            anyhow::ensure!(w.dtype() == DType::BF16 && h % 8 == 0, "QKV pre-norm requires BF16 H%8==0");
+            let w_1d = w.reshape(h)?.contiguous()?;
+            let nb = norm_buf.as_ref().unwrap();
+            fp8_gemm::rmsnorm_amax_bf16_into(&x_2d, &w_1d, nb, None, eps, Some(scale_buf))?;
+            fp8_gemm::cast_bf16_to_fp8_with_scale_buf_into(nb, &x_fp8, scale_buf)?;
+        } else {
+            fp8_gemm::quantize_bf16_to_fp8_dynamic_into(&x_2d, &x_fp8, scale_buf)?;
+        }
+        qkv_lin.matmul_fp8_into(&self.ctx, &x_fp8, Some(&scale_buf.scale_pair), &qkv_raw)?;
+
+        if let Some(rel) = qkv_lin.channel_rel_scale() {
+            let q_out = Tensor::zeros((rows, q_dim), DType::BF16, x.device())?;
+            let k_out = Tensor::zeros((rows, kv_dim), DType::BF16, x.device())?;
+            let v_out = Tensor::zeros((rows, kv_dim), DType::BF16, x.device())?;
+            fp8_gemm::qkv_scale_split_bf16(
+                &qkv_raw, rel, &q_out, &k_out, &v_out, rows, q_dim, kv_dim,
+            )?;
+            Ok((
+                q_out.reshape((b, l, q_dim))?,
+                k_out.reshape((b, l, kv_dim))?,
+                v_out.reshape((b, l, kv_dim))?,
+            ))
+        } else {
+            let q = qkv_raw.narrow(1, 0, q_dim)?.contiguous()?.reshape((b, l, q_dim))?;
+            let k = qkv_raw
+                .narrow(1, q_dim, kv_dim)?
+                .contiguous()?
+                .reshape((b, l, kv_dim))?;
+            let v = qkv_raw
+                .narrow(1, q_dim + kv_dim, kv_dim)?
+                .contiguous()?
+                .reshape((b, l, kv_dim))?;
+            Ok((q, k, v))
+        }
+    }
+
+    /// Fused optional PTX RMSNorm + amax -> FP8 `gate_up_proj` -> GeLU-mul -> FP8 `down_proj`.
+    #[cfg(feature = "cuda")]
+    pub fn forward_rmsnorm_gelu_mlp(
+        &self,
+        gate_up_lin: &fp8_gemm::NativeFp8Linear,
+        down_lin: &fp8_gemm::NativeFp8Linear,
+        x: &Tensor, // [B, L, H] BF16
+        norm_w_eps: Option<(&Tensor, f32)>,
+    ) -> Result<Tensor> {
+        let (b, l, h) = x.dims3()?;
+        let rows = b * l;
+        let inter = down_lin.in_features();
+        anyhow::ensure!(
+            gate_up_lin.in_features() == h && gate_up_lin.out_features() == 2 * inter,
+            "fused MLP gate_up shape mismatch"
+        );
+        if rows == 0 {
+            return Ok(x.clone());
+        }
+
+        let x_2d = x.reshape((rows, h))?.contiguous()?;
+        let mut guard = self
+            .scratch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Eg2Fp8Workspace scratch lock poisoned"))?;
+        let gu_out = {
+            let x_fp8 = guard.ensure_x_fp8(rows * h, x.device())?.reshape((rows, h))?;
+            let gu_raw = guard
+                .ensure_bf16_a(rows * 2 * inter, x.device())?
+                .reshape((rows, 2 * inter))?;
+            let norm_buf = if norm_w_eps.is_some() {
+                Some(guard.ensure_bf16_b(rows * h, x.device())?.reshape((rows, h))?)
+            } else {
+                None
+            };
+            let scale_buf = &guard.scale_buf;
+            if let Some((w, eps)) = norm_w_eps {
+                let w_1d = w.reshape(h)?.contiguous()?;
+                let nb = norm_buf.as_ref().unwrap();
+                fp8_gemm::rmsnorm_amax_bf16_into(&x_2d, &w_1d, nb, None, eps, Some(scale_buf))?;
+                fp8_gemm::cast_bf16_to_fp8_with_scale_buf_into(nb, &x_fp8, scale_buf)?;
+            } else {
+                fp8_gemm::quantize_bf16_to_fp8_dynamic_into(&x_2d, &x_fp8, scale_buf)?;
+            }
+            gate_up_lin.matmul_fp8_into(&self.ctx, &x_fp8, Some(&scale_buf.scale_pair), &gu_raw)?;
+            if let Some(rel) = gate_up_lin.channel_rel_scale() {
+                gu_raw.broadcast_mul(rel)?
+            } else {
+                gu_raw
+            }
+        };
+
+        let gate = gu_out.narrow(1, 0, inter)?.gelu()?;
+        let up = gu_out.narrow(1, inter, inter)?;
+        let hidden = (gate * up)?.contiguous()?;
+
+        let act_fp8 = guard.ensure_x_fp8(rows * inter, x.device())?.reshape((rows, inter))?;
+        let dn_raw = guard.ensure_bf16_a(rows * h, x.device())?.reshape((rows, h))?;
+        let scale_buf = &guard.scale_buf;
+        fp8_gemm::quantize_bf16_to_fp8_dynamic_into(&hidden, &act_fp8, scale_buf)?;
+        self.exec_prequant(down_lin, &act_fp8, scale_buf, &dn_raw, None, &[b, l, h])
+    }
+}
+
+/// Precision-adaptive linear layer used across EG2 encoders: keeps tiny/BF16 layers as `Linear`,
+/// or quantizes eligible (`% 16 == 0`) BF16 CUDA weights to 1-byte `NativeFp8Linear` on load.
+#[derive(Clone)]
+pub enum Eg2Linear {
+    Standard(candle_nn::Linear),
+    #[cfg(feature = "cuda")]
+    Fp8 {
+        fp8: Arc<fp8_gemm::NativeFp8Linear>,
+        bias: Option<Tensor>,
+        workspace: Arc<Eg2Fp8Workspace>,
+    },
+}
+
+impl std::fmt::Debug for Eg2Linear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Standard(l) => f.debug_tuple("Standard").field(l).finish(),
+            #[cfg(feature = "cuda")]
+            Self::Fp8 { fp8, bias, .. } => f
+                .debug_struct("Fp8")
+                .field("out_features", &fp8.out_features())
+                .field("in_features", &fp8.in_features())
+                .field("has_bias", &bias.is_some())
+                .finish(),
+        }
+    }
+}
+
+impl Eg2Linear {
+    pub fn from_linear(linear: candle_nn::Linear) -> Self {
+        Self::Standard(linear)
+    }
+
+    pub fn load(
+        in_dim: usize,
+        out_dim: usize,
+        has_bias: bool,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if let Some(ws) = workspace {
+            if in_dim > 0
+                && out_dim > 0
+                && in_dim % 16 == 0
+                && out_dim % 16 == 0
+                && vb.device().is_cuda()
+                && vb.dtype() == DType::BF16
+            {
+                let w = vb.get((out_dim, in_dim), "weight")?;
+                let fp8 = Arc::new(fp8_gemm::NativeFp8Linear::from_float_tensor(&w, true)?);
+                let bias = if has_bias {
+                    Some(vb.get(out_dim, "bias")?.to_dtype(DType::BF16)?.contiguous()?)
+                } else {
+                    None
+                };
+                return Ok(Self::Fp8 {
+                    fp8,
+                    bias,
+                    workspace: Arc::clone(ws),
+                });
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = workspace;
+        let lin = if has_bias {
+            candle_nn::linear(in_dim, out_dim, vb)?
+        } else {
+            candle_nn::linear_no_bias(in_dim, out_dim, vb)?
+        };
+        Ok(Self::Standard(lin))
+    }
+
+    pub fn load_no_bias(
+        in_dim: usize,
+        out_dim: usize,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
+        Self::load(in_dim, out_dim, false, vb, workspace)
+    }
+
+    pub fn is_fp8(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if matches!(self, Self::Fp8 { .. }) {
+            return true;
+        }
+        false
+    }
+
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Standard(l) => Ok(candle_nn::Module::forward(l, x)?),
+            #[cfg(feature = "cuda")]
+            Self::Fp8 { fp8, bias, workspace } => {
+                workspace.forward_linear(fp8, x, bias.as_ref())
+            }
+        }
+    }
+
+    /// Evaluates multiple `Eg2Linear` projections sharing the same input `x` with 1 input quantization.
+    pub fn forward_same_input(linears: &[&Self], x: &Tensor) -> Result<Vec<Tensor>> {
+        #[cfg(feature = "cuda")]
+        if !linears.is_empty() {
+            if let Self::Fp8 { workspace, .. } = linears[0] {
+                if linears.iter().all(|l| matches!(l, Self::Fp8 { .. })) {
+                    let mut pairs = Vec::with_capacity(linears.len());
+                    for l in linears {
+                        if let Self::Fp8 { fp8, bias, .. } = l {
+                            pairs.push((fp8.as_ref(), bias.as_ref()));
+                        }
+                    }
+                    return workspace.forward_same_input(&pairs, x);
+                }
+            }
+        }
+        let mut outs = Vec::with_capacity(linears.len());
+        for l in linears {
+            outs.push(l.forward(x)?);
+        }
+        Ok(outs)
+    }
+}
+
+impl candle_nn::Module for Eg2Linear {
+    fn forward(&self, xs: &Tensor) -> std::result::Result<Tensor, CandleError> {
+        match self {
+            Self::Standard(l) => l.forward(xs),
+            #[cfg(feature = "cuda")]
+            Self::Fp8 { fp8, bias, workspace } => workspace
+                .forward_linear(fp8, xs, bias.as_ref())
+                .map_err(|e| CandleError::Msg(e.to_string())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1789,6 +2304,93 @@ mod tests {
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
             eprintln!("[rust_cuda_graph_fp8] {label} (24L, T={t}, H={h}, I={inter}): {ms:.3} ms/pass (1B FP8 weights)");
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn eg2_fp8_workspace_odd_m_fused_qkv_mlp_and_ptx_rmsnorm_parity() -> Result<()> {
+        let dev = Device::new_cuda_with_stream(0)?;
+        let ws = Arc::new(Eg2Fp8Workspace::new(&dev)?);
+
+        // 1. Fast PTX RMSNorm parity across head_dim=256 and hidden_size=512
+        for &(rows, hidden) in &[(1usize, 512usize), (7, 256), (64, 512)] {
+            let x = Tensor::randn(0.0f32, 0.5, (rows, hidden), &dev)?.to_dtype(DType::BF16)?;
+            let w = Tensor::randn(1.0f32, 0.1, hidden, &dev)?.to_dtype(DType::BF16)?;
+            let fast = try_rmsnorm_bf16_cuda(&x, &w, 1e-6)?
+                .context("expected CUDA BF16 PTX rmsnorm")?
+                .to_dtype(DType::F32)?;
+            let x32 = x.to_dtype(DType::F32)?;
+            let inv = (x32.sqr()?.mean_keepdim(candle_core::D::Minus1)? + 1e-6)?.powf(-0.5)?;
+            let ref_out = x32.broadcast_mul(&inv)?.broadcast_mul(&w.to_dtype(DType::F32)?)?;
+            let max_diff = (&fast - &ref_out)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(max_diff < 2e-2, "PTX rmsnorm ({rows}x{hidden}) max_diff={max_diff}");
+        }
+
+        // 2. Eg2Linear per-channel FP8 parity across odd M values (M=1..64)
+        let w = Tensor::randn(0.0f32, 0.04, (512usize, 512usize), &dev)?.to_dtype(DType::BF16)?;
+        let fp8_lin = fp8_gemm::NativeFp8Linear::from_float_tensor(&w, true)?;
+        let eg2_lin = Eg2Linear::Fp8 {
+            fp8: Arc::new(fp8_lin),
+            bias: None,
+            workspace: Arc::clone(&ws),
+        };
+        for m in [1usize, 3, 7, 17, 43, 64] {
+            let x = Tensor::randn(0.0f32, 0.5, (1usize, m, 512usize), &dev)?.to_dtype(DType::BF16)?;
+            let y_fp8 = eg2_lin.forward(&x)?.to_dtype(DType::F32)?;
+            let y_ref = x.squeeze(0)?.matmul(&w.t()?)?.unsqueeze(0)?.to_dtype(DType::F32)?;
+            let ref_norm = y_ref.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt().max(1e-6);
+            let err_norm = (&y_fp8 - &y_ref)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+            let rel_l2 = err_norm / ref_norm;
+            assert!(rel_l2 < 0.05, "Eg2Linear odd M={m} rel_l2={rel_l2:.4}");
+        }
+
+        // 3. Fused RMSNorm + GQA/MQA QKV split parity
+        for &(m, q_dim, kv_dim) in &[(17usize, 1024usize, 512usize), (64, 2048, 512)] {
+            let nw = Tensor::randn(1.0f32, 0.1, 512usize, &dev)?.to_dtype(DType::BF16)?;
+            let w_qkv = Tensor::randn(0.0f32, 0.04, (q_dim + 2 * kv_dim, 512), &dev)?.to_dtype(DType::BF16)?;
+            let qkv_fp8 = fp8_gemm::NativeFp8Linear::from_float_tensor(&w_qkv, true)?;
+            let x = Tensor::randn(0.0f32, 0.5, (1usize, m, 512usize), &dev)?.to_dtype(DType::BF16)?;
+            let (qf, kf, vf) = ws.forward_rmsnorm_qkv_split(&qkv_fp8, &x, Some((&nw, 1e-6)), q_dim, kv_dim)?;
+
+            let x32 = x.squeeze(0)?.to_dtype(DType::F32)?;
+            let inv = (x32.sqr()?.mean_keepdim(candle_core::D::Minus1)? + 1e-6)?.powf(-0.5)?;
+            let xn = x32.broadcast_mul(&inv)?.broadcast_mul(&nw.to_dtype(DType::F32)?)?;
+            let qkv_ref = xn.matmul(&w_qkv.t()?.to_dtype(DType::F32)?)?;
+            let qr = qkv_ref.narrow(1, 0, q_dim)?;
+            let kr = qkv_ref.narrow(1, q_dim, kv_dim)?;
+            let vr = qkv_ref.narrow(1, q_dim + kv_dim, kv_dim)?;
+            for (name, got, r) in [
+                ("q", qf.squeeze(0)?.to_dtype(DType::F32)?, qr),
+                ("k", kf.squeeze(0)?.to_dtype(DType::F32)?, kr),
+                ("v", vf.squeeze(0)?.to_dtype(DType::F32)?, vr),
+            ] {
+                let rn = r.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt().max(1e-6);
+                let en = (&got - &r)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+                assert!(en / rn < 0.05, "fused QKV {name} (M={m}) rel_l2={:.4}", en / rn);
+            }
+        }
+
+        // 4. Fused RMSNorm + GeLU MLP parity
+        let nw = Tensor::ones(512usize, DType::BF16, &dev)?;
+        let w_gu = Tensor::randn(0.0f32, 0.04, (4096usize, 512usize), &dev)?.to_dtype(DType::BF16)?;
+        let w_dn = Tensor::randn(0.0f32, 0.04, (512usize, 2048usize), &dev)?.to_dtype(DType::BF16)?;
+        let gu_fp8 = fp8_gemm::NativeFp8Linear::from_float_tensor(&w_gu, true)?;
+        let dn_fp8 = fp8_gemm::NativeFp8Linear::from_float_tensor(&w_dn, true)?;
+        let x = Tensor::randn(0.0f32, 0.5, (1usize, 43usize, 512usize), &dev)?.to_dtype(DType::BF16)?;
+        let mlp_fp8 = ws
+            .forward_rmsnorm_gelu_mlp(&gu_fp8, &dn_fp8, &x, Some((&nw, 1e-6)))?
+            .squeeze(0)?
+            .to_dtype(DType::F32)?;
+        let x32 = x.squeeze(0)?.to_dtype(DType::F32)?;
+        let inv = (x32.sqr()?.mean_keepdim(candle_core::D::Minus1)? + 1e-6)?.powf(-0.5)?;
+        let xn = x32.broadcast_mul(&inv)?;
+        let gu_r = xn.matmul(&w_gu.t()?.to_dtype(DType::F32)?)?;
+        let mid_r = (gu_r.narrow(1, 0, 2048)?.gelu()? * gu_r.narrow(1, 2048, 2048)?)?;
+        let mlp_ref = mid_r.matmul(&w_dn.t()?.to_dtype(DType::F32)?)?;
+        let rn = mlp_ref.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt().max(1e-6);
+        let en = (&mlp_fp8 - &mlp_ref)?.sqr()?.sum_all()?.to_scalar::<f32>()?.sqrt();
+        assert!(en / rn < 0.08, "two-stage fused GeLU MLP rel_l2={:.4}", en / rn);
         Ok(())
     }
 }

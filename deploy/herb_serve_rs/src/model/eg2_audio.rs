@@ -17,9 +17,11 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::{linear, linear_no_bias, ops, Linear, Module, VarBuilder};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::config::Eg2AudioConfig;
 use crate::model::eg2_text::{rms_norm_unscaled, Eg2RmsNorm};
+use crate::model::quant::{Eg2Fp8Workspace, Eg2Linear};
 
 fn apply_clamp_bounds(x: &Tensor, min_val: f64, max_val: f64) -> Result<Tensor> {
     let min_fin = min_val.is_finite();
@@ -82,7 +84,7 @@ fn glu_last_dim(x: &Tensor) -> Result<Tensor> {
 /// `Gemma4ClippableLinear` supporting optional checkpoint `input_{min,max}` / `output_{min,max}` clamps.
 #[derive(Debug, Clone)]
 pub struct Eg2ClippedLinear {
-    pub linear: Linear,
+    pub linear: Eg2Linear,
     pub use_clipped: bool,
     pub input_min: f64,
     pub input_max: f64,
@@ -92,7 +94,17 @@ pub struct Eg2ClippedLinear {
 
 impl Eg2ClippedLinear {
     pub fn load(in_dim: usize, out_dim: usize, use_clipped: bool, vb: VarBuilder) -> Result<Self> {
-        let lin = linear_no_bias(in_dim, out_dim, vb.pp("linear"))
+        Self::load_with_fp8(in_dim, out_dim, use_clipped, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        in_dim: usize,
+        out_dim: usize,
+        use_clipped: bool,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
+        let lin = Eg2Linear::load_no_bias(in_dim, out_dim, vb.pp("linear"), workspace)
             .context("loading Gemma4ClippableLinear .linear")?;
         let (input_min, input_max, output_min, output_max) = if use_clipped {
             (
@@ -212,11 +224,19 @@ impl Eg2AudioSubsampleLayer {
 pub struct Eg2AudioSubsampleProjection {
     pub layer0: Eg2AudioSubsampleLayer,
     pub layer1: Eg2AudioSubsampleLayer,
-    pub input_proj_linear: Linear,
+    pub input_proj_linear: Eg2Linear,
 }
 
 impl Eg2AudioSubsampleProjection {
     pub fn load(cfg: &Eg2AudioConfig, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2AudioConfig,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let ch = if cfg.subsampling_conv_channels.len() >= 2 {
             (cfg.subsampling_conv_channels[0], cfg.subsampling_conv_channels[1])
         } else {
@@ -225,8 +245,13 @@ impl Eg2AudioSubsampleProjection {
         let layer0 = Eg2AudioSubsampleLayer::load(1, ch.0, cfg.rms_norm_eps, vb.pp("layer0"))?;
         let layer1 = Eg2AudioSubsampleLayer::load(ch.0, ch.1, cfg.rms_norm_eps, vb.pp("layer1"))?;
         let proj_in_dim = (ch.0 / 4) * ch.1;
-        let input_proj_linear = linear_no_bias(proj_in_dim, cfg.hidden_size, vb.pp("input_proj_linear"))
-            .context("loading subsample_conv_projection.input_proj_linear")?;
+        let input_proj_linear = Eg2Linear::load_no_bias(
+            proj_in_dim,
+            cfg.hidden_size,
+            vb.pp("input_proj_linear"),
+            workspace,
+        )
+        .context("loading subsample_conv_projection.input_proj_linear")?;
         Ok(Self {
             layer0,
             layer1,
@@ -364,7 +389,7 @@ pub struct Eg2AudioAttention {
     pub k_proj: Eg2ClippedLinear,
     pub v_proj: Eg2ClippedLinear,
     pub post: Eg2ClippedLinear,
-    pub relative_k_proj: Linear,
+    pub relative_k_proj: Eg2Linear,
     pub q_scale_per_dim: Tensor, // [1, 1, 1, head_dim] F32 = ((head_dim^-0.5)/ln2) * softplus(per_dim_scale)
     pub k_scale: f64,
     pub softcap: f64,
@@ -379,16 +404,53 @@ pub struct Eg2AudioAttention {
 
 impl Eg2AudioAttention {
     pub fn load(cfg: &Eg2AudioConfig, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2AudioConfig,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let num_heads = cfg.num_attention_heads;
         let head_dim = cfg.hidden_size / num_heads;
         let proj_dim = num_heads * head_dim;
 
-        let q_proj = Eg2ClippedLinear::load(cfg.hidden_size, proj_dim, cfg.use_clipped_linears, vb.pp("q_proj"))?;
-        let k_proj = Eg2ClippedLinear::load(cfg.hidden_size, proj_dim, cfg.use_clipped_linears, vb.pp("k_proj"))?;
-        let v_proj = Eg2ClippedLinear::load(cfg.hidden_size, proj_dim, cfg.use_clipped_linears, vb.pp("v_proj"))?;
-        let post = Eg2ClippedLinear::load(cfg.hidden_size, cfg.hidden_size, cfg.use_clipped_linears, vb.pp("post"))?;
-        let relative_k_proj = linear_no_bias(cfg.hidden_size, proj_dim, vb.pp("relative_k_proj"))
-            .context("loading audio self_attn.relative_k_proj")?;
+        let q_proj = Eg2ClippedLinear::load_with_fp8(
+            cfg.hidden_size,
+            proj_dim,
+            cfg.use_clipped_linears,
+            vb.pp("q_proj"),
+            workspace,
+        )?;
+        let k_proj = Eg2ClippedLinear::load_with_fp8(
+            cfg.hidden_size,
+            proj_dim,
+            cfg.use_clipped_linears,
+            vb.pp("k_proj"),
+            workspace,
+        )?;
+        let v_proj = Eg2ClippedLinear::load_with_fp8(
+            cfg.hidden_size,
+            proj_dim,
+            cfg.use_clipped_linears,
+            vb.pp("v_proj"),
+            workspace,
+        )?;
+        let post = Eg2ClippedLinear::load_with_fp8(
+            cfg.hidden_size,
+            cfg.hidden_size,
+            cfg.use_clipped_linears,
+            vb.pp("post"),
+            workspace,
+        )?;
+        let relative_k_proj = Eg2Linear::load_no_bias(
+            cfg.hidden_size,
+            proj_dim,
+            vb.pp("relative_k_proj"),
+            workspace,
+        )
+        .context("loading audio self_attn.relative_k_proj")?;
 
         let per_dim_raw = vb
             .get(head_dim, "per_dim_scale")
@@ -608,10 +670,30 @@ pub struct Eg2AudioFeedForward {
 
 impl Eg2AudioFeedForward {
     pub fn load(cfg: &Eg2AudioConfig, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2AudioConfig,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         Ok(Self {
-            ffw_layer_1: Eg2ClippedLinear::load(h, h * 4, cfg.use_clipped_linears, vb.pp("ffw_layer_1"))?,
-            ffw_layer_2: Eg2ClippedLinear::load(h * 4, h, cfg.use_clipped_linears, vb.pp("ffw_layer_2"))?,
+            ffw_layer_1: Eg2ClippedLinear::load_with_fp8(
+                h,
+                h * 4,
+                cfg.use_clipped_linears,
+                vb.pp("ffw_layer_1"),
+                workspace,
+            )?,
+            ffw_layer_2: Eg2ClippedLinear::load_with_fp8(
+                h * 4,
+                h,
+                cfg.use_clipped_linears,
+                vb.pp("ffw_layer_2"),
+                workspace,
+            )?,
             pre_layer_norm: Eg2RmsNorm::load(h, 1e-6, false, vb.pp("pre_layer_norm"))?,
             post_layer_norm: Eg2RmsNorm::load(h, 1e-6, false, vb.pp("post_layer_norm"))?,
             gradient_clipping: cfg.gradient_clipping,
@@ -644,6 +726,14 @@ pub struct Eg2AudioLightConv1d {
 
 impl Eg2AudioLightConv1d {
     pub fn load(cfg: &Eg2AudioConfig, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2AudioConfig,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         let k = cfg.conv_kernel_size.max(1);
         let dw_w = vb
@@ -659,10 +749,22 @@ impl Eg2AudioLightConv1d {
         }
         Ok(Self {
             pre_layer_norm: Eg2RmsNorm::load(h, cfg.rms_norm_eps, false, vb.pp("pre_layer_norm"))?,
-            linear_start: Eg2ClippedLinear::load(h, h * 2, cfg.use_clipped_linears, vb.pp("linear_start"))?,
+            linear_start: Eg2ClippedLinear::load_with_fp8(
+                h,
+                h * 2,
+                cfg.use_clipped_linears,
+                vb.pp("linear_start"),
+                workspace,
+            )?,
             dw_taps,
             conv_norm: Eg2RmsNorm::load(h, cfg.rms_norm_eps, false, vb.pp("conv_norm"))?,
-            linear_end: Eg2ClippedLinear::load(h, h, cfg.use_clipped_linears, vb.pp("linear_end"))?,
+            linear_end: Eg2ClippedLinear::load_with_fp8(
+                h,
+                h,
+                cfg.use_clipped_linears,
+                vb.pp("linear_end"),
+                workspace,
+            )?,
             kernel_size: k,
             gradient_clipping: cfg.gradient_clipping,
         })
@@ -712,12 +814,28 @@ pub struct Eg2AudioLayer {
 
 impl Eg2AudioLayer {
     pub fn load(cfg: &Eg2AudioConfig, vb: VarBuilder) -> Result<Self> {
+        Self::load_with_fp8(cfg, vb, None)
+    }
+
+    pub fn load_with_fp8(
+        cfg: &Eg2AudioConfig,
+        vb: VarBuilder,
+        workspace: Option<&Arc<Eg2Fp8Workspace>>,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         Ok(Self {
-            feed_forward1: Eg2AudioFeedForward::load(cfg, vb.pp("feed_forward1"))?,
-            self_attn: Eg2AudioAttention::load(cfg, vb.pp("self_attn"))?,
-            lconv1d: Eg2AudioLightConv1d::load(cfg, vb.pp("lconv1d"))?,
-            feed_forward2: Eg2AudioFeedForward::load(cfg, vb.pp("feed_forward2"))?,
+            feed_forward1: Eg2AudioFeedForward::load_with_fp8(
+                cfg,
+                vb.pp("feed_forward1"),
+                workspace,
+            )?,
+            self_attn: Eg2AudioAttention::load_with_fp8(cfg, vb.pp("self_attn"), workspace)?,
+            lconv1d: Eg2AudioLightConv1d::load_with_fp8(cfg, vb.pp("lconv1d"), workspace)?,
+            feed_forward2: Eg2AudioFeedForward::load_with_fp8(
+                cfg,
+                vb.pp("feed_forward2"),
+                workspace,
+            )?,
             norm_pre_attn: Eg2RmsNorm::load(h, 1e-6, false, vb.pp("norm_pre_attn"))?,
             norm_post_attn: Eg2RmsNorm::load(h, 1e-6, false, vb.pp("norm_post_attn"))?,
             norm_out: Eg2RmsNorm::load(h, 1e-6, false, vb.pp("norm_out"))?,
@@ -770,13 +888,27 @@ impl Eg2AudioModel {
         let dtype = vb.dtype();
         let device = vb.device().clone();
         let at_vb = vb.pp("audio_tower");
+        let fp8_ws = Eg2Fp8Workspace::try_new_for_eg2(dtype, &device)?;
 
-        let subsample_conv_projection =
-            Eg2AudioSubsampleProjection::load(cfg, at_vb.pp("subsample_conv_projection"))?;
+        let subsample_conv_projection = Eg2AudioSubsampleProjection::load_with_fp8(
+            cfg,
+            at_vb.pp("subsample_conv_projection"),
+            fp8_ws.as_ref(),
+        )?;
         let rel_pos_enc = build_audio_rel_pos_embeddings(cfg, dtype, &device)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(Eg2AudioLayer::load(cfg, at_vb.pp(format!("layers.{i}")))?);
+            layers.push(Eg2AudioLayer::load_with_fp8(
+                cfg,
+                at_vb.pp(format!("layers.{i}")),
+                fp8_ws.as_ref(),
+            )?);
+        }
+        if fp8_ws.is_some() {
+            tracing::info!(
+                layers = cfg.num_hidden_layers,
+                "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on EG2 audio conformer"
+            );
         }
         let output_proj = linear(cfg.hidden_size, cfg.output_proj_dims, at_vb.pp("output_proj"))
             .context("loading audio_tower.output_proj")?;
