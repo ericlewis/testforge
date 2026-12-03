@@ -614,43 +614,75 @@ def apply_pcgrad_and_set_grads(
     rng: random.Random | None = None,
 ) -> dict[str, int]:
     """Optionally project conflicting task gradients on shared params (Yu et al., 2020) and write `.grad`."""
-    projected: list[dict[int, torch.Tensor]] = [
-        {pid: g.float() for pid, g in tg.items()} for tg in task_grads
-    ]
+    p_by_id = {id(p): p for p in params}
     conflicts = 0
     pairs_checked = 0
 
-    if apply_pcgrad and len(projected) >= 2:
-        n_tasks = len(projected)
-        order_base = list(range(n_tasks))
-        for i in range(n_tasks):
-            others = [j for j in order_base if j != i]
-            if rng is not None:
-                rng.shuffle(others)
-            gi = projected[i]
-            for j in others:
-                gj = projected[j]
-                common = [pid for pid in gi if pid in gj and pid in shared_param_ids]
-                if not common:
-                    continue
-                pairs_checked += 1
-                dot = sum(float((gi[pid] * gj[pid]).sum().item()) for pid in common)
-                if dot < 0.0:
-                    norm_sq = sum(float((gj[pid] * gj[pid]).sum().item()) for pid in common)
-                    if norm_sq > 1e-12:
-                        coeff = dot / (norm_sq + 1e-12)
-                        for pid in common:
-                            gi[pid] = gi[pid] - coeff * gj[pid]
-                        conflicts += 1
+    if not apply_pcgrad or len(task_grads) < 2:
+        accum: dict[int, torch.Tensor] = {}
+        for tg in task_grads:
+            by_dev: dict[torch.device, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+            for pid, g in tg.items():
+                gf = g if g.dtype == torch.float32 else g.float()
+                if pid not in accum:
+                    accum[pid] = gf.clone()
+                else:
+                    by_dev.setdefault(accum[pid].device, []).append((accum[pid], gf))
+            for pairs in by_dev.values():
+                if pairs:
+                    torch._foreach_add_([d for d, _ in pairs], [s for _, s in pairs])
+        for pid, p in p_by_id.items():
+            p.grad = accum[pid].to(device=p.device, dtype=p.dtype) if pid in accum else None
+        return {"conflicts_resolved": 0, "pairs_checked": 0}
 
-    p_by_id = {id(p): p for p in params}
-    accum: dict[int, torch.Tensor] = {}
+    projected: list[dict[int, torch.Tensor]] = [
+        {pid: g.float() for pid, g in tg.items()} for tg in task_grads
+    ]
+    n_tasks = len(projected)
+    order_base = list(range(n_tasks))
+    for i in range(n_tasks):
+        others = [j for j in order_base if j != i]
+        if rng is not None:
+            rng.shuffle(others)
+        gi = projected[i]
+        for j in others:
+            gj = projected[j]
+            common = [pid for pid in gi if pid in gj and pid in shared_param_ids]
+            if not common:
+                continue
+            pairs_checked += 1
+            by_dev_common: dict[torch.device, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+            for pid in common:
+                gi_p, gj_p = gi[pid], gj[pid]
+                pair_lists = by_dev_common.setdefault(gi_p.device, ([], []))
+                pair_lists[0].append(gi_p)
+                pair_lists[1].append(gj_p)
+            dot = 0.0
+            for g1_list, g2_list in by_dev_common.values():
+                prods = torch._foreach_mul(g1_list, g2_list)
+                dot += float(torch.stack([t.sum() for t in prods]).sum().item())
+            if dot < 0.0:
+                norm_sq = 0.0
+                for _, g2_list in by_dev_common.values():
+                    sq = torch._foreach_mul(g2_list, g2_list)
+                    norm_sq += float(torch.stack([t.sum() for t in sq]).sum().item())
+                if norm_sq > 1e-12:
+                    coeff = dot / (norm_sq + 1e-12)
+                    for g1_list, g2_list in by_dev_common.values():
+                        torch._foreach_add_(g1_list, g2_list, alpha=-coeff)
+                    conflicts += 1
+
+    accum = {}
     for tg in projected:
+        by_dev_acc: dict[torch.device, list[tuple[torch.Tensor, torch.Tensor]]] = {}
         for pid, g in tg.items():
             if pid not in accum:
                 accum[pid] = g.clone()
             else:
-                accum[pid].add_(g)
+                by_dev_acc.setdefault(accum[pid].device, []).append((accum[pid], g))
+        for pairs in by_dev_acc.values():
+            if pairs:
+                torch._foreach_add_([d for d, _ in pairs], [s for _, s in pairs])
     for pid, p in p_by_id.items():
         if pid in accum:
             p.grad = accum[pid].to(device=p.device, dtype=p.dtype)
@@ -1200,6 +1232,17 @@ def _train_and_certify(args: argparse.Namespace) -> int:
             (float(args.needle_weight) * loss_n).backward()
             extra_log += f" needle({n_toks})={loss_n.item():.4f}"
 
+        if int(getattr(args, "add_needle_every", 0)) > 0 and args.arm != "full_unified_32k" and step % int(args.add_needle_every) == 0:
+            n_toks = rng.randint(int(args.needle_min_tokens), int(args.needle_max_tokens))
+            n_items = make_disjoint_needle_batch(
+                rng,
+                target_tokens=n_toks,
+                filler_tokens_per_unit=needle_filler_density,
+            )
+            loss_n, _ = _compute_decision_batch_loss(model, proc, n_items, device=device, max_seq_len=32768)
+            (float(args.needle_weight) * loss_n).backward()
+            extra_log += f" needle({n_toks})={loss_n.item():.4f}"
+
         if use_pcgrad_collect:
             pcg_stats = apply_pcgrad_and_set_grads(
                 all_trainable,
@@ -1328,6 +1371,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--contrastive-weight", type=float, default=0.35)
     p.add_argument("--invariance-weight", type=float, default=0.50)
     p.add_argument("--needle-weight", type=float, default=0.75)
+    p.add_argument("--add-needle-every", type=int, default=0, help="Optional long-context needle cadence for multimodal+32K Stage 2.2")
     p.add_argument("--needle-min-tokens", type=int, default=16384)
     p.add_argument("--needle-max-tokens", type=int, default=28000)
     p.add_argument("--grad-checkpoint", action=argparse.BooleanOptionalAction, default=False)

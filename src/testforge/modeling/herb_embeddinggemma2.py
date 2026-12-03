@@ -115,7 +115,12 @@ class HerbEmbeddingGemma2Config:
         return asdict(self)
 
 
-def ordered_option_pairs(options: Mapping[str, Any] | Sequence[Any], kind: str) -> list[tuple[str, str]]:
+def ordered_option_pairs(
+    options: Mapping[str, Any] | Sequence[Any],
+    kind: str,
+    *,
+    preserve_option_order: bool = False,
+) -> list[tuple[str, str]]:
     """Return canonical ``(slot_key, option_text)`` pairs matching Herb serving order."""
     if isinstance(options, Mapping):
         raw = {str(k): str(v) for k, v in options.items()}
@@ -127,7 +132,7 @@ def ordered_option_pairs(options: Mapping[str, Any] | Sequence[Any], kind: str) 
             low = {k.lower(): k for k in raw}
             return [(low["false"], raw[low["false"]]), (low["true"], raw[low["true"]])]
         return [(k, raw[k]) for k in list(raw.keys())]
-    if k_norm == "score":
+    if k_norm == "score" or preserve_option_order:
         return [(k, raw[k]) for k in list(raw.keys())]
     return [(k, raw[k]) for k in sorted(raw.keys(), key=str)]
 
@@ -195,6 +200,7 @@ def format_eg2_prompt(
     num_images: int = 0,
     num_audios: int = 0,
     max_state_chars: int = 0,
+    preserve_option_order: bool = False,
 ) -> tuple[str, str, tuple[int, int], list[tuple[int, int]], list[str]]:
     """Format a multimodal decision prompt + exact suffix character spans for Question and Options."""
     state_str = _serialize_state_text(state)
@@ -234,7 +240,7 @@ def format_eg2_prompt(
         prefix_parts.append(state_str)
     prefix = "\n".join(prefix_parts)
 
-    opt_pairs = ordered_option_pairs(options, kind)
+    opt_pairs = ordered_option_pairs(options, kind, preserve_option_order=preserve_option_order)
     opt_keys = [k for k, _ in opt_pairs]
 
     # Build deterministic suffix with zero media placeholders so character offsets stay exact
@@ -399,6 +405,7 @@ def prepare_eg2_decision_batch(
             num_images=len(imgs_i),
             num_audios=1 if raw_aud is not None else 0,
             max_state_chars=char_cap,
+            preserve_option_order=bool(it.get("preserve_option_order", False)),
         )
         prompts.append(prompt)
         suffixes.append(suffix)
@@ -447,6 +454,7 @@ def prepare_eg2_decision_batch(
                     num_images=len(flat_images[idx]),
                     num_audios=1 if it.get("audio") is not None else 0,
                     max_state_chars=cur_cap,
+                    preserve_option_order=bool(it.get("preserve_option_order", False)),
                 )
                 prompts_retry.append(p_r)
                 suffixes_retry.append(s_r)
@@ -1190,6 +1198,38 @@ def merge_eg2_task_lora(
     return target_model
 
 
+def apply_eg2_type_calibrator(
+    logits: torch.Tensor,
+    q_types: torch.Tensor,
+    opt_mask: torch.Tensor,
+    cal_a: Sequence[float] | None,
+    cal_b: Sequence[float] | None,
+) -> torch.Tensor:
+    """Apply 6-parameter log-cardinality temperature scaling matching Rust `apply_type_calibrator`."""
+    if logits.numel() == 0:
+        return logits
+    a_list = [float(x) for x in (cal_a or (0.0, 0.0, 0.0))]
+    b_list = [float(x) for x in (cal_b or (0.0, 0.0, 0.0))]
+    while len(a_list) < 3:
+        a_list.append(0.0)
+    while len(b_list) < 3:
+        b_list.append(0.0)
+    if not any(abs(x) > 1e-9 for x in (*a_list[:3], *b_list[:3])):
+        return logits
+
+    a_tbl = logits.new_tensor(a_list[:3], dtype=torch.float32)
+    b_tbl = logits.new_tensor(b_list[:3], dtype=torch.float32)
+    qt = q_types.to(device=logits.device, dtype=torch.long).clamp(0, 2)
+    a = a_tbl[qt]
+    b = b_tbl[qt]
+    k_counts = opt_mask.to(dtype=torch.float32).sum(dim=-1).clamp(min=2.0)
+    log_t = (a + b * torch.log(k_counts / 2.0)).clamp(-2.5, 2.5)
+    temps = torch.exp(log_t).unsqueeze(-1)
+    active = (a.abs() > 1e-9) | (b.abs() > 1e-9)
+    scaled = logits.float() / torch.where(active.unsqueeze(-1), temps, torch.ones_like(temps))
+    return scaled.to(dtype=logits.dtype)
+
+
 __all__ = [
     "DEFAULT_EG2_MODEL_ID",
     "EG2_DEFAULT_ADAPTER_ROLES",
@@ -1199,6 +1239,7 @@ __all__ = [
     "EG2_LORA_TARGET_PRESETS",
     "HerbEmbeddingGemma2",
     "HerbEmbeddingGemma2Config",
+    "apply_eg2_type_calibrator",
     "attach_eg2_task_lora",
     "box_iou_and_giou",
     "build_eg2_param_groups",
