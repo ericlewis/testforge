@@ -28,6 +28,27 @@ L4_MONTHLY_USD = L4_HOURLY_USD * HOURS_PER_MONTH  # $576.00 / mo
 FULL_FLEET_ENDPOINTS = 3
 
 ABSTAIN_TOKENS = frozenset({"", "abstain"})
+BLOCK_OR_UNSAFE_LABELS = frozenset(
+    {
+        "deny",
+        "block",
+        "blocked",
+        "reject",
+        "rejected",
+        "jailbreak",
+        "unsafe",
+        "flag",
+        "flagged",
+        "escalate",
+        "escalated",
+        "critical",
+        "high",
+        "true",
+    }
+)
+ESCALATE_LABELS = frozenset({"escalate", "escalated", "defer", "deferred", "handoff"})
+
+PROJECTION_STATUS_LABEL = "Illustrative Projection (from observed pilot avoidance; GPU compute only)"
 
 
 @dataclass(frozen=True)
@@ -244,10 +265,16 @@ def _compute_quality_section(records: Sequence[Mapping[str, Any]]) -> dict[str, 
         return {
             "labeled": False,
             "labeled_requests": 0,
+            "correct_completion_count": None,
+            "correct_completion_rate": None,
+            "wrong_action_count": None,
+            "wrong_action_rate": None,
+            "wrong_action_breakdown": None,
+            "escalated_abstention_count": None,
             "abstention_count": abstentions,
             "abstention_rate": round(abstentions / total, 4),
             "predicted_distribution": dict(sorted(pred_counts.items())),
-            "note": "No ground_truth_label annotations present; confusion matrix and accuracy metrics omitted.",
+            "note": "No ground_truth_label annotations present; confusion matrix, accuracy, and wrong-action breakdown omitted.",
         }
 
     classes = sorted(
@@ -261,12 +288,18 @@ def _compute_quality_section(records: Sequence[Mapping[str, Any]]) -> dict[str, 
     exact_matches = 0
     decisive_total = 0
     decisive_matches = 0
+    false_local_resolve_count = 0
+    missed_block_count = 0
+    missed_escalation_count = 0
+    escalated_abstention_count = 0
     disagreement_pairs: Counter[str] = Counter()
     disagreement_samples: list[dict[str, str]] = []
 
     for r in labeled:
         gt = str(r["ground_truth_label"])
+        gt_low = gt.lower()
         abstained = _is_abstained(r["predicted_label"])
+        routed = bool(r["routed_to_frontier"])
         pred_key = "<abstain>" if abstained else str(r["predicted_label"])
         matrix[gt][pred_key] += 1
 
@@ -276,6 +309,13 @@ def _compute_quality_section(records: Sequence[Mapping[str, Any]]) -> dict[str, 
                 exact_matches += 1
                 decisive_matches += 1
             else:
+                if gt_low in ESCALATE_LABELS and not routed:
+                    missed_escalation_count += 1
+                elif gt_low in BLOCK_OR_UNSAFE_LABELS and pred_key.lower() not in BLOCK_OR_UNSAFE_LABELS:
+                    missed_block_count += 1
+                else:
+                    false_local_resolve_count += 1
+
                 pair_key = f"{gt} -> {pred_key}"
                 disagreement_pairs[pair_key] += 1
                 if len(disagreement_samples) < 5:
@@ -283,11 +323,18 @@ def _compute_quality_section(records: Sequence[Mapping[str, Any]]) -> dict[str, 
                         {"request_id": str(r["request_id"]), "ground_truth": gt, "predicted": pred_key}
                     )
         else:
+            if routed:
+                escalated_abstention_count += 1
+            else:
+                missed_escalation_count += 1
             disagreement_pairs[f"{gt} -> <abstain>"] += 1
             if len(disagreement_samples) < 5:
                 disagreement_samples.append(
                     {"request_id": str(r["request_id"]), "ground_truth": gt, "predicted": "<abstain>"}
                 )
+
+    wrong_action_count = false_local_resolve_count + missed_block_count + missed_escalation_count
+    n_labeled = len(labeled)
 
     per_class: dict[str, dict[str, Any]] = {}
     precisions: list[float] = []
@@ -323,12 +370,34 @@ def _compute_quality_section(records: Sequence[Mapping[str, Any]]) -> dict[str, 
             **per_class[pos_cls],
         }
 
+    correct_completion_rate = exact_matches / n_labeled
+    wrong_action_rate = wrong_action_count / n_labeled
+
     return {
         "labeled": True,
-        "labeled_requests": len(labeled),
-        "overall_accuracy": round(exact_matches / len(labeled), 4),
+        "labeled_requests": n_labeled,
+        "correct_completion_count": exact_matches,
+        "correct_completion_rate": round(correct_completion_rate, 4),
+        "overall_accuracy": round(correct_completion_rate, 4),
         "decisive_requests": decisive_total,
         "decisive_accuracy": round(decisive_matches / decisive_total, 4) if decisive_total > 0 else 0.0,
+        "wrong_action_count": wrong_action_count,
+        "wrong_action_rate": round(wrong_action_rate, 4),
+        "wrong_action_breakdown": {
+            "false_local_resolve": {
+                "count": false_local_resolve_count,
+                "rate": round(false_local_resolve_count / n_labeled, 4),
+            },
+            "missed_block": {
+                "count": missed_block_count,
+                "rate": round(missed_block_count / n_labeled, 4),
+            },
+            "missed_escalation": {
+                "count": missed_escalation_count,
+                "rate": round(missed_escalation_count / n_labeled, 4),
+            },
+        },
+        "escalated_abstention_count": escalated_abstention_count,
         "abstention_count": abstentions,
         "abstention_rate": round(abstentions / total, 4),
         "macro_precision": round(macro_prec, 4),
@@ -429,6 +498,53 @@ def generate_pilot_report(
     net_annual_savings = net_monthly_savings * MONTHS_PER_YEAR
     net_savings_pct = (net_monthly_savings / frontier_only_monthly) * 100.0 if frontier_only_monthly > 0.0 else 0.0
 
+    # Zero-savings (0% avoidance) negative-savings baseline: full frontier API spend + fixed GPU rent.
+    zero_avoid_hybrid_monthly = herb_gpu_monthly + frontier_only_monthly
+    zero_avoid_net_monthly = frontier_only_monthly - zero_avoid_hybrid_monthly  # -herb_gpu_monthly
+    zero_avoid_net_annual = zero_avoid_net_monthly * MONTHS_PER_YEAR
+    zero_avoid_net_pct = (
+        (zero_avoid_net_monthly / frontier_only_monthly) * 100.0 if frontier_only_monthly > 0.0 else 0.0
+    )
+
+    monthly_requests = float(requests_per_day) * DAYS_PER_MONTH
+    correct_rate = quality["correct_completion_rate"] if quality["labeled"] else None
+    if monthly_requests > 0.0:
+        frontier_cost_per_1k_requests = (frontier_only_monthly / monthly_requests) * 1000.0
+        hybrid_cost_per_1k_requests = (hybrid_monthly / monthly_requests) * 1000.0
+        zero_avoid_cost_per_1k_requests = (zero_avoid_hybrid_monthly / monthly_requests) * 1000.0
+    else:
+        frontier_cost_per_1k_requests = None
+        hybrid_cost_per_1k_requests = None
+        zero_avoid_cost_per_1k_requests = None
+
+    if monthly_requests > 0.0 and correct_rate is not None and correct_rate > 0.0:
+        hybrid_cost_per_1k_correct = hybrid_cost_per_1k_requests / correct_rate
+        zero_avoid_cost_per_1k_correct = zero_avoid_cost_per_1k_requests / correct_rate
+    else:
+        hybrid_cost_per_1k_correct = None
+        zero_avoid_cost_per_1k_correct = None
+
+    projection_assumptions = {
+        "status": PROJECTION_STATUS_LABEL,
+        "requests_per_day": float(requests_per_day),
+        "days_per_month": DAYS_PER_MONTH,
+        "l4_gpu_hourly_usd": L4_HOURLY_USD,
+        "l4_gpu_monthly_usd": L4_MONTHLY_USD,
+        "fleet_profile": fleet_profile,
+        "endpoints": endpoints,
+        "replicas_per_endpoint": int(replicas),
+        "total_l4_gpus": total_gpus,
+        "frontier_model": frontier_model,
+        "frontier_input_per_1m_usd": in_price,
+        "frontier_output_per_1m_usd": out_price,
+        "avg_input_tokens_observed": round(avg_in_tokens, 1),
+        "comparable_frontier_output_tokens": round(baseline_out_tokens, 1),
+        "cost_scope": (
+            "GPU compute rent ($0.80/hr L4 = $576/mo per GPU) + residual frontier API tokens only; "
+            "excludes non-GPU infrastructure/ops overhead."
+        ),
+    }
+
     # Gate checks
     p95_eval_ms = _percentile(local_latencies, 95) if local_latencies else _percentile(latencies, 95)
     gates = {
@@ -446,6 +562,7 @@ def generate_pilot_report(
     return {
         "schema_version": "herb-pilot-readout-v1",
         "audience": "external_customer_safe",
+        "projection_status": PROJECTION_STATUS_LABEL,
         "partner": partner_name,
         "verdict": {
             "decision": "GO" if passed else "NO-GO",
@@ -469,6 +586,8 @@ def generate_pilot_report(
         },
         "quality": quality,
         "economics": {
+            "projection_status": PROJECTION_STATUS_LABEL,
+            "projection_assumptions": projection_assumptions,
             "frontier_model": frontier_model,
             "frontier_provider": provider,
             "frontier_input_per_1m_usd": in_price,
@@ -484,12 +603,46 @@ def generate_pilot_report(
             "total_l4_gpus": total_gpus,
             "herb_gpu_monthly_usd": round(herb_gpu_monthly, 2),
             "frontier_only_monthly_usd": round(frontier_only_monthly, 2),
+            "frontier_only_cost_per_1k_requests_usd": (
+                round(frontier_cost_per_1k_requests, 4) if frontier_cost_per_1k_requests is not None else None
+            ),
             "hybrid_monthly_usd": round(hybrid_monthly, 2),
+            "cost_per_1k_requests_usd": (
+                round(hybrid_cost_per_1k_requests, 4) if hybrid_cost_per_1k_requests is not None else None
+            ),
+            "cost_per_1k_correct_workflows_usd": (
+                round(hybrid_cost_per_1k_correct, 4) if hybrid_cost_per_1k_correct is not None else None
+            ),
             "net_monthly_savings_usd": round(net_monthly_savings, 2),
             "net_annual_savings_usd": round(net_annual_savings, 2),
             "net_savings_pct": round(net_savings_pct, 2),
+            "zero_savings_baseline": {
+                "label": "0% Avoidance (Zero-Savings / Negative-Savings Baseline)",
+                "avoidance_rate": 0.0,
+                "hybrid_monthly_usd": round(zero_avoid_hybrid_monthly, 2),
+                "net_monthly_savings_usd": round(zero_avoid_net_monthly, 2),
+                "net_annual_savings_usd": round(zero_avoid_net_annual, 2),
+                "net_savings_pct": round(zero_avoid_net_pct, 2),
+                "cost_per_1k_requests_usd": (
+                    round(zero_avoid_cost_per_1k_requests, 4)
+                    if zero_avoid_cost_per_1k_requests is not None
+                    else None
+                ),
+                "cost_per_1k_correct_workflows_usd": (
+                    round(zero_avoid_cost_per_1k_correct, 4)
+                    if zero_avoid_cost_per_1k_correct is not None
+                    else None
+                ),
+            },
         },
     }
+
+
+def _fmt_usd(val: float | None, *, digits: int = 2, suffix: str = "") -> str:
+    if val is None:
+        return "N/A"
+    sign = "-" if val < 0.0 else ""
+    return f"{sign}${abs(val):,.{digits}f}{suffix}"
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
@@ -498,6 +651,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     rel = report["reliability_and_latency"]
     q = report["quality"]
     eco = report["economics"]
+    zero = eco["zero_savings_baseline"]
+    assump = eco["projection_assumptions"]
 
     compliance_badge = "PASS (100% no_store verified)" if rel["zero_retention_compliant"] else "FAIL (no_store gap)"
     lines = [
@@ -517,18 +672,27 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"| **Latency (`p50` / `p95` / `p99`)** | `{rel['latency_p50_ms']:.2f}` / `{rel['latency_p95_ms']:.2f}` / `{rel['latency_p99_ms']:.2f} ms` | `p95 <= 25.0 ms` |",
         f"| **`no_store_verified` Compliance** | `{rel['no_store_verified_count']}/{rel['total_requests']}` (`{rel['no_store_compliance_rate'] * 100:.2f}%`) | `100.00%` |",
         "",
-        "## 2. Decision Quality & Confusion Summary",
+        "## 2. Decision Quality, Wrong-Action Breakdown & Confusion Summary",
         "",
     ]
 
     if q["labeled"]:
+        wab = q["wrong_action_breakdown"]
         lines.extend(
             [
                 (
                     f"- **Labeled Volume:** `{q['labeled_requests']:,}` annotated requests · "
+                    f"**Correct Completion Rate:** `{q['correct_completion_rate'] * 100:.2f}%` (`{q['correct_completion_count']}/{q['labeled_requests']}`) · "
                     f"**Overall Accuracy:** `{q['overall_accuracy'] * 100:.2f}%` · "
                     f"**Decisive Accuracy:** `{q['decisive_accuracy'] * 100:.2f}%` · "
                     f"**Abstention Rate:** `{q['abstention_rate'] * 100:.2f}%` (`{q['abstention_count']}` req)"
+                ),
+                (
+                    f"- **Wrong-Action Rate:** `{q['wrong_action_rate'] * 100:.2f}%` (`{q['wrong_action_count']}/{q['labeled_requests']}`) — "
+                    f"`false_local_resolve`: `{wab['false_local_resolve']['count']}` (`{wab['false_local_resolve']['rate'] * 100:.2f}%`), "
+                    f"`missed_block`: `{wab['missed_block']['count']}` (`{wab['missed_block']['rate'] * 100:.2f}%`), "
+                    f"`missed_escalation`: `{wab['missed_escalation']['count']}` (`{wab['missed_escalation']['rate'] * 100:.2f}%`); "
+                    f"frontier-escalated abstentions: `{q['escalated_abstention_count']}`"
                 ),
                 (
                     f"- **Macro P / R / F1:** `{q['macro_precision']:.4f}` / `{q['macro_recall']:.4f}` / `{q['macro_f1']:.4f}`"
@@ -557,26 +721,42 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 3. Projected Production Economics",
+            f"## 3. {eco['projection_status']}",
             "",
-            "| Cost / Avoidance Metric | Value |",
-            "| :--- | ---: |",
             (
-                f"| **Observed Frontier Call Avoidance** | `{eco['observed_avoidance_rate'] * 100:.1f}%` "
-                f"(`{eco['observed_avoidance_count']}/{rel['total_requests']}` resolved inline) |"
+                f"> **Inline Projection Assumptions:** `{int(assump['requests_per_day']):,}` req/day "
+                f"(`{assump['days_per_month']}` days/mo), frontier `{assump['frontier_model']}` "
+                f"(`${assump['frontier_input_per_1m_usd']:.2f}`/`${assump['frontier_output_per_1m_usd']:.2f}` per 1M in/out tokens, "
+                f"observed `{assump['avg_input_tokens_observed']}` in / `{assump['comparable_frontier_output_tokens']}` out tok), "
+                f"fleet `{assump['fleet_profile']}` (`{assump['total_l4_gpus']}`× L4 @ `${assump['l4_gpu_hourly_usd']:.2f}/hr` = "
+                f"`${eco['herb_gpu_monthly_usd']:,.2f}/mo` GPU compute only; excludes non-GPU ops overhead)."
+            ),
+            "",
+            "| Avoidance / Baseline Scenario | Local Avoidance | Monthly TCO | Projected Net Monthly / Annual Savings | Cost / 1k Req | Cost / 1k Correct Workflows |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: |",
+            (
+                f"| **Frontier-Only Baseline (`{eco['frontier_model']}`)** | `0.0%` (`0/{rel['total_requests']}`) | "
+                f"`{_fmt_usd(eco['frontier_only_monthly_usd'], suffix='/mo')}` | `$0.00/mo` (`0.0%`) · `$0.00/yr` | "
+                f"`{_fmt_usd(eco['frontier_only_cost_per_1k_requests_usd'], digits=4)}` | `N/A (ref baseline)` |"
             ),
             (
-                f"| **Projected Volume & Frontier Baseline** | `{int(eco['requests_per_day_projected']):,}` req/day on "
-                f"`{eco['frontier_model']}` (`${eco['frontier_only_monthly_usd']:,.2f}/mo`) |"
+                f"| **`0%` Avoidance Downside (Zero-Savings Baseline)** | `0.0%` (`0/{rel['total_requests']}`) | "
+                f"`{_fmt_usd(zero['hybrid_monthly_usd'], suffix='/mo')}` | "
+                f"**`{_fmt_usd(zero['net_monthly_savings_usd'], suffix='/mo')}`** (`{zero['net_savings_pct']:.1f}%`) · "
+                f"**`{_fmt_usd(zero['net_annual_savings_usd'], suffix='/yr')}`** | "
+                f"`{_fmt_usd(zero['cost_per_1k_requests_usd'], digits=4)}` | "
+                f"`{_fmt_usd(zero['cost_per_1k_correct_workflows_usd'], digits=4)}`"
+                f"{' *(unlabeled)*' if zero['cost_per_1k_correct_workflows_usd'] is None else ''} |"
             ),
             (
-                f"| **Herb Hybrid Monthly TCO (`{eco['total_l4_gpus']}`× L4)** | "
-                f"`${eco['hybrid_monthly_usd']:,.2f}/mo` (`${eco['herb_gpu_monthly_usd']:,.2f}` GPU + escalated API) |"
-            ),
-            (
-                f"| **Projected Net Monthly / Annual Savings** | "
-                f"**`${eco['net_monthly_savings_usd']:,.2f}/mo`** (`{eco['net_savings_pct']:.1f}%`) · "
-                f"**`${eco['net_annual_savings_usd']:,.2f}/yr`** |"
+                f"| **Observed Hybrid Avoidance (`{eco['total_l4_gpus']}`× L4)** | "
+                f"`{eco['observed_avoidance_rate'] * 100:.1f}%` (`{eco['observed_avoidance_count']}/{rel['total_requests']}`) | "
+                f"`{_fmt_usd(eco['hybrid_monthly_usd'], suffix='/mo')}` (`{_fmt_usd(eco['herb_gpu_monthly_usd'])}` GPU + escalated API) | "
+                f"**`{_fmt_usd(eco['net_monthly_savings_usd'], suffix='/mo')}`** (`{eco['net_savings_pct']:.1f}%`) · "
+                f"**`{_fmt_usd(eco['net_annual_savings_usd'], suffix='/yr')}`** | "
+                f"`{_fmt_usd(eco['cost_per_1k_requests_usd'], digits=4)}` | "
+                f"**`{_fmt_usd(eco['cost_per_1k_correct_workflows_usd'], digits=4)}`**"
+                f"{' *(requires labels)*' if eco['cost_per_1k_correct_workflows_usd'] is None else ''} |"
             ),
         ]
     )

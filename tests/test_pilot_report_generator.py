@@ -23,6 +23,7 @@ import pilot_report_generator as prg  # noqa: E402
 
 STEALTH_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("embeddinggemma", re.compile(r"embedding[-_]?gemma", re.IGNORECASE)),
+    ("gemma4", re.compile(r"(?<![a-z0-9_])gemma[-_]?4(?![a-z0-9_])", re.IGNORECASE)),
     ("eg2", re.compile(r"(?<![a-z0-9_])eg[-_]?2(?![a-z0-9_])", re.IGNORECASE)),
     ("744m", re.compile(r"\b744\s*m\b", re.IGNORECASE)),
     ("hermes", re.compile(r"(?<![a-z0-9_])hermes(?![a-z0-9_])", re.IGNORECASE)),
@@ -62,8 +63,21 @@ class PilotReportGeneratorTests(unittest.TestCase):
 
         q = report["quality"]
         self.assertTrue(q["labeled"])
+        self.assertEqual(q["correct_completion_count"], 47)
+        self.assertAlmostEqual(q["correct_completion_rate"], 0.94, places=4)
         self.assertAlmostEqual(q["overall_accuracy"], 0.94, places=4)
         self.assertAlmostEqual(q["decisive_accuracy"], 47 / 48, places=4)
+        self.assertEqual(q["wrong_action_count"], 1)
+        self.assertAlmostEqual(q["wrong_action_rate"], 0.02, places=4)
+        self.assertEqual(
+            q["wrong_action_breakdown"],
+            {
+                "false_local_resolve": {"count": 1, "rate": 0.02},
+                "missed_block": {"count": 0, "rate": 0.0},
+                "missed_escalation": {"count": 0, "rate": 0.0},
+            },
+        )
+        self.assertEqual(q["escalated_abstention_count"], 2)
         self.assertEqual(q["abstention_count"], 2)
         self.assertAlmostEqual(q["abstention_rate"], 0.04, places=4)
         self.assertEqual(q["confusion_matrix"]["approve"], {"approve": 31, "deny": 1, "<abstain>": 2})
@@ -71,8 +85,20 @@ class PilotReportGeneratorTests(unittest.TestCase):
         self.assertEqual(q["disagreement_slices"], {"approve -> <abstain>": 2, "approve -> deny": 1})
 
         eco = report["economics"]
+        self.assertEqual(report["projection_status"], prg.PROJECTION_STATUS_LABEL)
+        self.assertEqual(eco["projection_status"], prg.PROJECTION_STATUS_LABEL)
         self.assertAlmostEqual(eco["observed_avoidance_rate"], 0.72, places=4)
         self.assertGreater(eco["net_monthly_savings_usd"], 80_000.0)
+        self.assertGreater(eco["cost_per_1k_correct_workflows_usd"], eco["cost_per_1k_requests_usd"])
+        expected_c1k_correct = round((eco["hybrid_monthly_usd"] / (30_000_000 * 0.94)) * 1000.0, 4)
+        self.assertAlmostEqual(eco["cost_per_1k_correct_workflows_usd"], expected_c1k_correct, places=3)
+
+        zero = eco["zero_savings_baseline"]
+        self.assertEqual(zero["avoidance_rate"], 0.0)
+        self.assertEqual(zero["net_monthly_savings_usd"], -1728.0)
+        self.assertEqual(zero["net_annual_savings_usd"], -20736.0)
+        self.assertLess(zero["net_savings_pct"], 0.0)
+        self.assertGreater(zero["cost_per_1k_correct_workflows_usd"], eco["cost_per_1k_correct_workflows_usd"])
 
         both_proc = subprocess.run(
             [sys.executable, str(SCRIPT_PATH), "--mock", "--format", "both", "--partner", "Acme FinOps"],
@@ -82,6 +108,12 @@ class PilotReportGeneratorTests(unittest.TestCase):
         )
         self.assertEqual(both_proc.returncode, 0, both_proc.stderr)
         self.assertIn("# Executive Shadow-Pilot Readout — Acme FinOps", both_proc.stdout)
+        self.assertIn("Illustrative Projection (from observed pilot avoidance; GPU compute only)", both_proc.stdout)
+        self.assertIn("`0%` Avoidance Downside (Zero-Savings Baseline)", both_proc.stdout)
+        self.assertIn("-$1,728.00/mo", both_proc.stdout)
+        self.assertIn("Wrong-Action Rate", both_proc.stdout)
+        self.assertIn("`false_local_resolve`: `1`", both_proc.stdout)
+        self.assertIn("Cost / 1k Correct Workflows", both_proc.stdout)
         self.assertIn("`approve -> deny`: 1", both_proc.stdout)
 
     def test_labeled_multiclass_confusion_and_unlabeled_graceful_degradation(self) -> None:
@@ -149,11 +181,56 @@ class PilotReportGeneratorTests(unittest.TestCase):
             loaded = prg.load_pilot_jsonl(jsonl_path)
         rep_unlabeled = prg.generate_pilot_report(loaded)
         self.assertFalse(rep_unlabeled["quality"]["labeled"])
+        self.assertIsNone(rep_unlabeled["quality"]["wrong_action_rate"])
+        self.assertIsNone(rep_unlabeled["quality"]["wrong_action_breakdown"])
+        self.assertIsNone(rep_unlabeled["quality"]["correct_completion_rate"])
+        self.assertIsNone(rep_unlabeled["economics"]["cost_per_1k_correct_workflows_usd"])
+        self.assertEqual(rep_unlabeled["economics"]["zero_savings_baseline"]["net_monthly_savings_usd"], -1728.0)
         self.assertEqual(rep_unlabeled["quality"]["abstention_count"], 1)
         self.assertEqual(rep_unlabeled["verdict"]["decision"], "GO")
         md_unlabeled = prg.render_markdown(rep_unlabeled)
         self.assertIn("No ground_truth_label annotations present", md_unlabeled)
+        self.assertIn("Illustrative Projection (from observed pilot avoidance; GPU compute only)", md_unlabeled)
+        self.assertIn("`0%` Avoidance Downside", md_unlabeled)
         self.assertNotIn("Actual \\ Predicted", md_unlabeled)
+
+    def test_wrong_action_decomposition_false_local_vs_missed_block_and_escalation(self) -> None:
+        base = {
+            "endpoint": "herb-380m-rs",
+            "latency_ms": 4.0,
+            "http_status": 200,
+            "no_store_verified": True,
+            "input_tokens": 500,
+            "output_tokens": 120,
+        }
+        rows = [
+            {**base, "request_id": "w1", "routed_to_frontier": False, "predicted_label": "approve", "ground_truth_label": "approve"},
+            {**base, "request_id": "w2", "routed_to_frontier": False, "predicted_label": "deny", "ground_truth_label": "deny"},
+            # False local resolve: safe request over-denied locally
+            {**base, "request_id": "w3", "routed_to_frontier": False, "predicted_label": "deny", "ground_truth_label": "approve"},
+            # Missed block: unsafe/deny request approved locally
+            {**base, "request_id": "w4", "routed_to_frontier": False, "predicted_label": "approve", "ground_truth_label": "deny"},
+            # Missed escalation: abstained locally without routing to frontier
+            {**base, "request_id": "w5", "routed_to_frontier": False, "predicted_label": "abstain", "ground_truth_label": "approve"},
+            # Cleanly escalated abstention: not counted as local wrong action
+            {**base, "request_id": "w6", "routed_to_frontier": True, "predicted_label": None, "ground_truth_label": "approve"},
+        ]
+        rep = prg.generate_pilot_report(rows, min_accuracy=0.2)
+        q = rep["quality"]
+        self.assertEqual(q["correct_completion_count"], 2)
+        self.assertAlmostEqual(q["correct_completion_rate"], round(2 / 6, 4), places=4)
+        self.assertEqual(q["wrong_action_count"], 3)
+        self.assertAlmostEqual(q["wrong_action_rate"], 0.5, places=4)
+        self.assertEqual(q["escalated_abstention_count"], 1)
+        self.assertEqual(
+            q["wrong_action_breakdown"],
+            {
+                "false_local_resolve": {"count": 1, "rate": round(1 / 6, 4)},
+                "missed_block": {"count": 1, "rate": round(1 / 6, 4)},
+                "missed_escalation": {"count": 1, "rate": round(1 / 6, 4)},
+            },
+        )
+        self.assertGreater(rep["economics"]["cost_per_1k_correct_workflows_usd"], 0.0)
 
     def test_no_store_verified_false_fails_compliance_and_strict_exit(self) -> None:
         rows = prg.build_mock_pilot_records()
