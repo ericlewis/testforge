@@ -566,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
         mult = wsd_lr_multiplier(
             step - 1,
             total_steps=int(args.steps),
-            warmup_steps=int(args.warmup_steps),
+            warmup_frac=min(0.25, float(args.warmup_steps) / float(max(1, int(args.steps)))),
             stable_frac=0.65,
             min_lr_ratio=0.10,
         )
