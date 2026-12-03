@@ -276,6 +276,18 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
 
     def test_g_strict_stealth_hygiene(self) -> None:
         src = SCRIPT_PATH.read_text(encoding="utf-8")
+        readme_text = (KIT_DIR / "README.md").read_text(encoding="utf-8")
+        for kit_item in (
+            "sdk/herb_systemone.py",
+            "sdk/herb_systemone.mjs",
+            ".d.ts",
+            "examples/frontier_router_middleware.py",
+            "roi_calculator.py",
+            "pilot_report_generator.py",
+            "CASE_STUDY_FRONTIER_ROUTING.md",
+            "SECURITY_AND_COMPLIANCE_FAQ.md",
+        ):
+            self.assertIn(kit_item, readme_text)
         forbidden = (
             ("stealth_gemma", re.compile(r"embedding[-_]?ge" + "mma", re.IGNORECASE)),
             ("stealth_eg2", re.compile(r"(?<![a-z0-9_])e" + r"g[-_]?2(?![a-z0-9_])", re.IGNORECASE)),
@@ -290,8 +302,9 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
                 ),
             ),
         )
-        for label, pat in forbidden:
-            self.assertIsNone(pat.search(src), f"Forbidden stealth pattern {label!r} in {SCRIPT_PATH}")
+        for name, content in (("frontier_router_middleware.py", src), ("README.md", readme_text)):
+            for label, pat in forbidden:
+                self.assertIsNone(pat.search(content), f"Forbidden stealth pattern {label!r} in {name}")
 
 
 if __name__ == "__main__":
