@@ -110,8 +110,17 @@ def build_english_breakout_report(
         weights: list[float] = []
         bw = index02.bench_weights(list(by_cid.keys()), spec) if by_cid else {}
         for cid, info in by_cid.items():
-            ch = index02.chance_of(cid, spec)
-            sk = index02.skill(info["raw_score"], ch)
+            key_str = str(cid)
+            raw_sc = float(info["raw_score"])
+            if key_str in spec.get("loss_rules", {}):
+                val = index02.loss_value(raw_sc, 1, 1, spec["loss_rules"][key_str])
+                sk = float(val["skill"])
+            elif key_str in spec.get("chance", {}):
+                ch = float(index02.chance_of(cid, spec))
+                val = index02.display_value(raw_sc, 1, 1, ch)
+                sk = float(val["skill"])
+            else:
+                sk = raw_sc
             w = float(bw.get(cid, 1.0))
             skill_vals.append(sk * w)
             weights.append(w)
