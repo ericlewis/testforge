@@ -6759,4 +6759,181 @@ mod tests {
         assert_eq!(eg2.vision_encode_count(), 3, "img0 should stay cached alongside new aud1");
         assert_eq!(eg2.audio_encode_count(), 4, "fresh aud1 should encode strictly 1x");
     }
+
+    #[tokio::test]
+    async fn test_eg2_omni_span_head_sentencepiece_utf16_r6_tap_and_default_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::model::eg2_omni::write_synthetic_eg2_full_bundle_with_opts(dir.path(), true, true)
+            .unwrap();
+
+        let engine = Arc::new(
+            HerbEngine::load(
+                dir.path().to_str().unwrap(),
+                Device::Cpu,
+                DType::F32,
+                Some(256),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(engine.is_eg2());
+        assert!(engine.capabilities.span);
+        assert!(!engine.capabilities.router);
+        assert!(!engine.capabilities.guardrail_tool);
+
+        let batcher = DynamicBatcher::spawn(
+            engine.clone(),
+            BatcherConfig {
+                max_batch_size: 8,
+                max_batch_tokens: 4096,
+                batch_wait_us: 200,
+                queue_capacity: 64,
+            },
+        );
+        let state = Arc::new(AppState {
+            engine,
+            batcher,
+            default_orders: 1,
+            orders_margin: 0.25,
+            orders_inline_max_tokens: 512,
+            max_seq_len: 256,
+            standard_max_seq_len: None,
+            long_context_max_seq_len: Some(256),
+            on_overflow: OverflowPolicy::Truncate,
+            api_keys: vec![],
+            device_label: "cpu".into(),
+            accel: Default::default(),
+        });
+        let app = build_router(state);
+
+        // 1. /health exposes span=true while disabled adapters remain false
+        let (st, health) = call_json(
+            &app,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["capabilities"]["span"], true);
+        assert_eq!(health["capabilities"]["router"], false);
+        assert_eq!(health["capabilities"]["guardrail_tool"], false);
+        assert_eq!(health["prefix_kv_supported"], false);
+
+        // 2. Default unified-omni fleet aliases must ALL return 200 without --model-aliases
+        for alias in ["herb-omni", "herb-omni-v3", "herb-380m", "herb-150m"] {
+            let alias_req = serde_json::json!({
+                "model": alias,
+                "state": "State tok0 tok1",
+                "questions": {
+                    "q": { "type": "noul", "instructions": "Healthy?" }
+                }
+            });
+            let (ast, abody) = call_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/systemone")
+                    .header("content-type", "application/json")
+                    .body(Body::from(alias_req.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(ast, StatusCode::OK, "alias {alias} rejected: {abody}");
+        }
+
+        // 3. SentencePiece Metaspace span extraction + non-BMP emoji UTF-16 alignment + mixed noul
+        let target_log = "Alert 😀 token99 here";
+        let span_req = serde_json::json!({
+            "model": "herb-380m",
+            "state": {
+                "ctx": "State Extract",
+                "log": target_log
+            },
+            "questions": {
+                "q_span": {
+                    "type": "span",
+                    "mode": "pii",
+                    "target": "log",
+                    "instructions": "Extract pii",
+                    "labels": {
+                        "pii": "personal identifier",
+                        "email": "email address"
+                    },
+                    "threshold": 0.4,
+                    "max_spans": 4,
+                    "allow_overlap": false
+                },
+                "q_noul": {
+                    "type": "noul",
+                    "instructions": "Healthy?"
+                }
+            }
+        });
+        let (st_sp, sp_body) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(span_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_sp, StatusCode::OK, "span request failed: {sp_body}");
+        assert!(sp_body["usage"].get("output_tokens").is_none());
+        let span_ans = &sp_body["answers"]["q_span"];
+        assert_eq!(span_ans["type"], "span");
+        assert_eq!(span_ans["mode"], "pii");
+        assert_eq!(span_ans["target"], "log");
+        assert_eq!(
+            span_ans["target_char_len"].as_u64().unwrap() as usize,
+            target_log.chars().count()
+        );
+        let spans = span_ans["spans"].as_array().unwrap();
+        assert!(!spans.is_empty(), "expected >= 1 span from SpanBilinearHead, got {sp_body}");
+
+        let target_chars: Vec<char> = target_log.chars().collect();
+        let mut saw_post_emoji = false;
+        for sp in spans {
+            let s = sp["start"].as_u64().unwrap() as usize;
+            let e = sp["end"].as_u64().unwrap() as usize;
+            let txt = sp["text"].as_str().unwrap();
+            assert!(!txt.starts_with('▁'), "raw SentencePiece marker leaked: {txt:?}");
+            let expected: String = target_chars[s..e].iter().collect();
+            assert_eq!(txt, expected, "scalar offset mismatch: {sp}");
+            if txt == "token99" || txt == "here" {
+                saw_post_emoji = true;
+                let u0 = sp["utf16_start"].as_u64().expect("missing utf16_start after non-BMP emoji") as usize;
+                let u1 = sp["utf16_end"].as_u64().expect("missing utf16_end after non-BMP emoji") as usize;
+                let exp_u0: usize = target_chars[..s].iter().map(|c| c.len_utf16()).sum();
+                let exp_u1: usize = exp_u0 + txt.encode_utf16().count();
+                assert_eq!((u0, u1), (exp_u0, exp_u1), "UTF-16 alignment mismatch: {sp}");
+                assert_eq!(u0, s + 1);
+                assert_eq!(u1, e + 1);
+            }
+        }
+        assert!(saw_post_emoji, "expected at least one post-emoji span ('token99'/'here'), got {spans:?}");
+
+        // 4. Unsupported TaskLoRA adapter still returns HTTP 400 when router=false
+        let bad_adapter = serde_json::json!({
+            "model": "herb-omni",
+            "adapter": "router",
+            "state": "State tok0 tok1",
+            "questions": { "q": { "type": "noul", "instructions": "Healthy?" } }
+        });
+        let (st_bad, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(bad_adapter.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    }
 }

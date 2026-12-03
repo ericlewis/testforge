@@ -29,6 +29,7 @@ use crate::model::eg2_text::Eg2TextModel;
 use crate::model::eg2_vision::{splice_eg2_image_embeds, Eg2VisionModel};
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::omni_v3::{compute_spatial_box_grid, SpatialBoxHeadV3};
+use crate::model::span_head::{SpanBilinearHead, SpanHeadConfig};
 use crate::model::{apply_type_calibrator, vec_to_cal3};
 use crate::render::{
     option_orders, parsed_state, render_value, softmax_f32, Eg2PromptRenderer, Eg2RenderedPrompt,
@@ -341,6 +342,7 @@ pub struct Eg2OmniRuntime {
     pub audio_model: Eg2AudioModel,
     pub head: HybridSetAttentionHead,
     pub box_head: Option<SpatialBoxHeadV3>,
+    pub span_head: Option<SpanBilinearHead>,
     pub tokenizer: Tokenizer,
     pub renderer: Eg2PromptRenderer,
     pub selected_indices: Vec<usize>,
@@ -448,6 +450,22 @@ impl Eg2OmniRuntime {
             None
         };
 
+        let span_head = if root_head_vb.contains_tensor("span_head.start_proj.weight") {
+            let span_cfg = SpanHeadConfig {
+                hidden_size: eg2_config.text_hidden_size,
+                proj_dim: eg2_config.span_proj_dim.max(1),
+                max_span_tokens: eg2_config.span_max_tokens.max(1),
+                cal_span_t: 1.0,
+                label_scale: 10.0,
+            };
+            Some(
+                SpanBilinearHead::load(&span_cfg, root_head_vb.pp("span_head"))
+                    .context("loading EG2 SpanBilinearHead")?,
+            )
+        } else {
+            None
+        };
+
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| anyhow::anyhow!("loading tokenizer {}: {e}", tokenizer_path.display()))?;
         let boi_token_id = backbone_config.boi_token_id.unwrap_or(255_999);
@@ -479,6 +497,7 @@ impl Eg2OmniRuntime {
             audio_model,
             head,
             box_head,
+            span_head,
             boi_token: resolve_tok(boi_token_id, "<|image>"),
             eoi_token: resolve_tok(eoi_token_id, "<image|>"),
             boa_token: resolve_tok(boa_token_id, "<|audio>"),
@@ -519,6 +538,26 @@ impl Eg2OmniRuntime {
             .text_config
             .max_position_embeddings
             .clamp(1024, 32768)
+    }
+
+    /// Run bidirectional EG2 text trunk and capture R6 pre-projection `language_model.layers[-1]`
+    /// hidden states `[1, L, text_hidden_size]` (never post-`embedding_projection` `768`-d outputs)
+    /// for optional `HER-28` [`SpanBilinearHead`] scoring.
+    pub fn forward_span_hidden(&self, ids: &[u32]) -> Result<Tensor> {
+        if ids.is_empty() {
+            bail!("Eg2OmniRuntime::forward_span_hidden requires non-empty input_ids");
+        }
+        let last_layer_idx = self
+            .text_model
+            .layers
+            .len()
+            .checked_sub(1)
+            .context("EG2 text model has 0 layers")?;
+        let ids_t = Tensor::from_slice(ids, (1, ids.len()), &self.device)?;
+        let out = self
+            .text_model
+            .forward_with_taps(&ids_t, None, Some(&[last_layer_idx]))?;
+        Ok(out.last_layer_hidden_states)
     }
 
     pub fn encode_media_batch(
@@ -1215,6 +1254,15 @@ impl Eg2OmniRuntime {
 
 #[cfg(test)]
 pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
+    write_synthetic_eg2_full_bundle_with_opts(dir, false, false)
+}
+
+#[cfg(test)]
+pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
+    dir: &Path,
+    include_span_head: bool,
+    use_metaspace_sp: bool,
+) -> Result<()> {
     use std::collections::HashMap;
     let dev = Device::Cpu;
     let bb_dir = dir.join("backbone");
@@ -1252,6 +1300,8 @@ pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
     let sab_heads = 4usize;
     let sab_ffn = 48usize;
     let box_d = 24usize;
+    let span_proj_d = 16usize;
+    let span_max_toks = 16usize;
 
     std::fs::write(
         dir.join("herb_eg2_config.json"),
@@ -1272,6 +1322,9 @@ pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
             "init_scale": 12.0,
             "box_head_dim": box_d,
             "has_box_head": true,
+            "has_span_head": include_span_head,
+            "span_proj_dim": span_proj_d,
+            "span_max_tokens": span_max_toks,
             "cal_a": [0.1, -0.05, 0.2],
             "cal_b": [0.0, 0.05, 0.0]
         })
@@ -1384,11 +1437,37 @@ pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
     for (i, w) in words.iter().enumerate() {
         vocab_map.insert((*w).into(), serde_json::Value::from(10 + i));
     }
-    let word_base = 10 + words.len();
+    let word_base = if use_metaspace_sp {
+        let sp_words = [
+            "▁Alert", "▁😀", "▁token99", "▁here", "▁State", "▁Extract", "▁pii", "▁email",
+            "▁name", "▁pii:", "▁email:", "▁name:", "▁tok0", "▁tok1",
+        ];
+        for (i, w) in sp_words.iter().enumerate() {
+            vocab_map.insert((*w).into(), serde_json::Value::from(10 + words.len() + i));
+        }
+        10 + words.len() + sp_words.len()
+    } else {
+        10 + words.len()
+    };
     for idx in word_base..vocab {
         let tok_idx = idx - word_base;
-        vocab_map.insert(format!("tok{tok_idx}"), serde_json::Value::from(idx));
+        let tok_str = if use_metaspace_sp {
+            format!("▁tokw{tok_idx}")
+        } else {
+            format!("tok{tok_idx}")
+        };
+        vocab_map.insert(tok_str, serde_json::Value::from(idx));
     }
+    let pre_tokenizer = if use_metaspace_sp {
+        serde_json::json!({
+            "type": "Metaspace",
+            "replacement": "\u{2581}",
+            "prepend_scheme": "always",
+            "split": true
+        })
+    } else {
+        serde_json::json!({ "type": "BertPreTokenizer" })
+    };
     std::fs::write(
         dir.join("tokenizer.json"),
         serde_json::json!({
@@ -1397,7 +1476,7 @@ pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
             "padding": null,
             "added_tokens": added_tokens,
             "normalizer": null,
-            "pre_tokenizer": { "type": "BertPreTokenizer" },
+            "pre_tokenizer": pre_tokenizer,
             "post_processor": null,
             "decoder": null,
             "model": {
@@ -1616,6 +1695,28 @@ pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
     add_ln(&mut hd, "box_head.conf_head.0", box_d * 2 + 10)?;
     add_lin(&mut hd, "box_head.conf_head.1", box_d, box_d * 2 + 10, true, 89.0)?;
     add_lin(&mut hd, "box_head.conf_head.3", 1, box_d, true, 90.0)?;
+
+    if include_span_head {
+        add_lin(&mut hd, "span_head.start_proj", span_proj_d, h, true, 91.0)?;
+        add_lin(&mut hd, "span_head.end_proj", span_proj_d, h, true, 92.0)?;
+        add_lin(&mut hd, "span_head.start_out", 1, span_proj_d, true, 93.0)?;
+        add_lin(&mut hd, "span_head.end_out", 1, span_proj_d, true, 94.0)?;
+        hd.insert("span_head.biaffine".into(), Tensor::eye(span_proj_d, DType::F32, &dev)?);
+        let mut width_vals = vec![-5.0_f32; span_max_toks];
+        width_vals[0] = 5.0;
+        hd.insert(
+            "span_head.width_emb.weight".into(),
+            Tensor::from_vec(width_vals, (span_max_toks, 1), &dev)?,
+        );
+        hd.insert(
+            "span_head.span_proj.weight".into(),
+            Tensor::eye(span_proj_d, DType::F32, &dev)?,
+        );
+        add_lin(&mut hd, "span_head.label_proj", span_proj_d, h, false, 95.0)?;
+        add_lin(&mut hd, "span_head.present", 1, h + 1, true, 96.0)?;
+        hd.insert("span_head.present.bias".into(), Tensor::from_vec(vec![3.0_f32], 1, &dev)?);
+        hd.insert("span_head.cal_span_T".into(), Tensor::new(1.0_f32, &dev)?);
+    }
 
     candle_core::safetensors::save(&hd, dir.join("herb_eg2_heads.safetensors"))?;
     Ok(())
@@ -1974,6 +2075,72 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_eg2_span_head_optional_loading_and_r6_tap_contract() -> Result<()> {
+        let tmp_off = tempdir()?;
+        write_synthetic_eg2_full_bundle_with_opts(tmp_off.path(), false, false)?;
+        let bundle_off = crate::config::ModelFiles::resolve(&tmp_off.path().to_string_lossy())?
+            .eg2_bundle
+            .expect("eg2 bundle");
+        let rt_off = Eg2OmniRuntime::load_from_bundle(
+            &bundle_off,
+            &tmp_off.path().join("tokenizer.json"),
+            DType::F32,
+            &Device::Cpu,
+        )?;
+        assert!(rt_off.span_head.is_none());
+
+        // Even if herb_eg2_config.json flips has_span_head=true, omitting span_head.* tensors keeps span_head None.
+        let cfg_path = tmp_off.path().join("herb_eg2_config.json");
+        let mut cfg_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+        cfg_json["has_span_head"] = serde_json::Value::Bool(true);
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json)?)?;
+        let rt_stale = Eg2OmniRuntime::load_from_bundle(
+            &bundle_off,
+            &tmp_off.path().join("tokenizer.json"),
+            DType::F32,
+            &Device::Cpu,
+        )?;
+        assert!(rt_stale.span_head.is_none());
+
+        // With span_head.* tensors present: loads SpanBilinearHead and forward_span_hidden returns
+        // R6 pre-projection language_model.layers[-1] [1, L, h] (NOT post-projection embed_dim).
+        let tmp_on = tempdir()?;
+        write_synthetic_eg2_full_bundle_with_opts(tmp_on.path(), true, true)?;
+        let bundle_on = crate::config::ModelFiles::resolve(&tmp_on.path().to_string_lossy())?
+            .eg2_bundle
+            .expect("eg2 bundle");
+        let rt_on = Eg2OmniRuntime::load_from_bundle(
+            &bundle_on,
+            &tmp_on.path().join("tokenizer.json"),
+            DType::BF16,
+            &Device::Cpu,
+        )?;
+        let head = rt_on.span_head.as_ref().expect("expected loaded span_head");
+        assert_eq!(head.proj_dim, rt_on.eg2_config.span_proj_dim);
+        assert_eq!(head.dtype, DType::F32);
+
+        let ids = [2u32, 30, 31, 32, 33, 1];
+        let h_r6 = rt_on.forward_span_hidden(&ids)?;
+        let (b, l, d) = h_r6.dims3()?;
+        assert_eq!((b, l, d), (1, ids.len(), rt_on.eg2_config.text_hidden_size));
+        assert_ne!(d, rt_on.eg2_config.embedding_dim);
+
+        let last_idx = rt_on.num_layers() - 1;
+        let ids_t = Tensor::from_slice(&ids, (1, ids.len()), &Device::Cpu)?;
+        let ref_out = rt_on
+            .text_model
+            .forward_with_taps(&ids_t, None, Some(&[last_idx]))?;
+        let diff = (h_r6.to_dtype(DType::F32)?
+            - ref_out.last_layer_hidden_states.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 1e-6, "R6 span hidden tap drifted: {diff}");
         Ok(())
     }
 }

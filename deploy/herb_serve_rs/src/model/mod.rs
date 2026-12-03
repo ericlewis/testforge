@@ -45,7 +45,7 @@ use crate::model::omni_v3::{
 };
 use crate::model::span_head::{
     decode_spans, DecodeOptions, LoraPair, OffsetUnit, SpanAdapterWeights, SpanAnswer,
-    SpanHeadConfig, TaskLoRARegistry,
+    SpanBilinearHead, SpanHeadConfig, TaskLoRARegistry,
 };
 use crate::model::ultrabert::UltrabertBackbone;
 use crate::model::vision::{NaFlexPixelShuffleProjector, Siglip2VisionEncoder};
@@ -781,7 +781,7 @@ impl HerbEngine {
             vision: true,
             audio: true,
             box_head: runtime.box_head.is_some(),
-            span: false,
+            span: runtime.span_head.is_some(),
             router: false,
             guardrail_tool: false,
         };
@@ -797,10 +797,23 @@ impl HerbEngine {
         );
 
         let raw_tokenizer = runtime.tokenizer.clone();
-        let eos_fallback = raw_tokenizer.token_to_id("<eos>").or(Some(1));
+        let bos_id = runtime
+            .backbone_config
+            .text_config
+            .bos_token_id
+            .or_else(|| raw_tokenizer.token_to_id("<bos>"))
+            .or_else(|| raw_tokenizer.token_to_id("[BOS]"))
+            .or(Some(2));
+        let eos_fallback = runtime
+            .backbone_config
+            .text_config
+            .eos_token_id
+            .or_else(|| raw_tokenizer.token_to_id("<eos>"))
+            .or_else(|| raw_tokenizer.token_to_id("</s>"))
+            .or(Some(1));
         let tokenizer = TokenizerAdapter::from_raw(
             raw_tokenizer.clone(),
-            Some(2),
+            bos_id,
             eos_fallback,
             runtime.pad_token_id,
         );
@@ -2489,28 +2502,55 @@ impl HerbEngine {
         )
     }
 
-    /// Run full-bidirectional gated-LoRA span extraction over raw unescaped `target_text`.
-    pub fn predict_span(&self, req: &SpanRequest) -> Result<(SpanAnswer, usize)> {
-        if self.span_registry.is_empty() {
-            bail!("This model does not have any span adapters loaded.");
+    fn forward_span_hidden_states(
+        &self,
+        seqs: &[&[u32]],
+        adapter_mode: Option<&str>,
+    ) -> Result<Vec<Tensor>> {
+        if let Some(ref eg2) = self.eg2 {
+            let mut out = Vec::with_capacity(seqs.len());
+            for seq in seqs {
+                out.push(eg2.forward_span_hidden(seq)?.squeeze(0)?);
+            }
+            return Ok(out);
         }
-        let adapter_mode: &str = if self.span_registry.get(&req.mode).is_some() {
-            req.mode.as_str()
-        } else if self.span_registry.get("custom").is_some() {
-            "custom"
-        } else if self.span_registry.get("pii").is_some() {
-            "pii"
-        } else {
-            self.span_registry
-                .modes()
-                .into_iter()
-                .next()
-                .context("No span adapters registered")?
-        };
-        let head = self
-            .span_registry
-            .head_for(adapter_mode)
-            .with_context(|| format!("Span adapter '{adapter_mode}' is missing span_head weights"))?;
+        let backbone = self.ultrabert()?;
+        backbone.forward_last_hidden_with_adapter(seqs, None, self.tokenizer.pad_id, adapter_mode)
+    }
+
+    /// Run full-bidirectional span extraction over raw unescaped `target_text`
+    /// (`UltraBERT` gated-LoRA or `HER-28` EG2 R6 pre-projection `SpanBilinearHead`).
+    pub fn predict_span(&self, req: &SpanRequest) -> Result<(SpanAnswer, usize)> {
+        let (head, max_pos, span_adapter): (&SpanBilinearHead, usize, Option<&str>) =
+            if let Some(ref eg2) = self.eg2 {
+                let head = eg2
+                    .span_head
+                    .as_ref()
+                    .context("This EG2 model does not have span_head weights loaded.")?;
+                (head, eg2.max_pos(), None)
+            } else {
+                if self.span_registry.is_empty() {
+                    bail!("This model does not have any span adapters loaded.");
+                }
+                let adapter_mode: &str = if self.span_registry.get(&req.mode).is_some() {
+                    req.mode.as_str()
+                } else if self.span_registry.get("custom").is_some() {
+                    "custom"
+                } else if self.span_registry.get("pii").is_some() {
+                    "pii"
+                } else {
+                    self.span_registry
+                        .modes()
+                        .into_iter()
+                        .next()
+                        .context("No span adapters registered")?
+                };
+                let head = self
+                    .span_registry
+                    .head_for(adapter_mode)
+                    .with_context(|| format!("Span adapter '{adapter_mode}' is missing span_head weights"))?;
+                (head, self.ultrabert()?.max_pos, Some(adapter_mode))
+            };
 
         let target_char_len = req.target_text.chars().count();
         if req.target_text.is_empty() {
@@ -2527,8 +2567,6 @@ impl HerbEngine {
             ));
         }
 
-        let backbone = self.ultrabert()?;
-        let max_pos = backbone.max_pos;
         let ctx_trimmed = req
             .context
             .as_deref()
@@ -2671,12 +2709,7 @@ impl HerbEngine {
                     label_id_vecs.push(l_ids);
                 }
                 let label_slices: Vec<&[u32]> = label_id_vecs.iter().map(|v| v.as_slice()).collect();
-                let proto_h = backbone.forward_last_hidden_with_adapter(
-                    &label_slices,
-                    None,
-                    self.tokenizer.pad_id,
-                    None,
-                )?;
+                let proto_h = self.forward_span_hidden_states(&label_slices, None)?;
                 let mut proto_vecs: Vec<Tensor> = Vec::with_capacity(proto_h.len());
                 for h in proto_h {
                     proto_vecs.push(h.mean(0)?);
@@ -2689,13 +2722,8 @@ impl HerbEngine {
             None
         };
 
-        // Full-bidirectional backbone pass with active mode-scoped TaskLoRA adapter.
-        let h_list = backbone.forward_last_hidden_with_adapter(
-            &[ids],
-            None,
-            self.tokenizer.pad_id,
-            Some(adapter_mode),
-        )?;
+        // Full-bidirectional backbone pass capturing R6 last-layer hidden states.
+        let h_list = self.forward_span_hidden_states(&[ids], span_adapter)?;
         let h_target = h_list.into_iter().next().unwrap().unsqueeze(0)?; // [1, L, D]
 
         let (present_prob, cands) = head.forward_single_candidates(

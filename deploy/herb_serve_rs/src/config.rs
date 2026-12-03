@@ -672,6 +672,11 @@ impl ModelCatalog {
             accepted_names.insert("herb-latest".to_string());
             accepted_names.insert("herb-150m".to_string());
         }
+        if caps.vision && caps.audio {
+            accepted_names.insert("herb-omni".to_string());
+            accepted_names.insert("herb-omni-v3".to_string());
+            accepted_names.insert("herb-380m".to_string());
+        }
 
         Self {
             model_name,
@@ -721,6 +726,12 @@ fn default_eg2_init_scale() -> f64 {
 fn default_eg2_box_head_dim() -> usize {
     256
 }
+fn default_eg2_span_proj_dim() -> usize {
+    192
+}
+fn default_eg2_span_max_tokens() -> usize {
+    64
+}
 fn default_eg2_sliding_window() -> usize {
     512
 }
@@ -762,6 +773,12 @@ pub struct Eg2Config {
     pub box_head_dim: usize,
     #[serde(default = "default_true")]
     pub has_box_head: bool,
+    #[serde(default)]
+    pub has_span_head: bool,
+    #[serde(default = "default_eg2_span_proj_dim")]
+    pub span_proj_dim: usize,
+    #[serde(default = "default_eg2_span_max_tokens")]
+    pub span_max_tokens: usize,
     #[serde(default = "default_cal")]
     pub cal_a: Vec<f32>,
     #[serde(default = "default_cal")]
@@ -781,6 +798,9 @@ impl Eg2Config {
         }
         if self.pooling_kernel_size == 0 {
             bail!("Eg2Config pooling_kernel_size must be > 0");
+        }
+        if self.has_span_head && (self.span_proj_dim == 0 || self.span_max_tokens == 0) {
+            bail!("Eg2Config span_proj_dim and span_max_tokens must be > 0 when has_span_head is true");
         }
         if self.cal_a.len() != 3 || self.cal_b.len() != 3 {
             bail!(
@@ -1516,6 +1536,44 @@ mod tests {
         // Missing heads file must fail closed.
         std::fs::remove_file(root.join("herb_eg2_heads.safetensors"))?;
         assert!(ModelFiles::resolve(&root.to_string_lossy()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_eg2_span_config_defaults_and_unified_omni_aliases() -> Result<()> {
+        let eg2: Eg2Config = serde_json::from_str(sample_eg2_config_json())?;
+        assert!(!eg2.has_span_head);
+        assert_eq!(eg2.span_proj_dim, 192);
+        assert_eq!(eg2.span_max_tokens, 64);
+
+        let caps = ModelCapabilities {
+            vision: true,
+            audio: true,
+            box_head: true,
+            span: false,
+            router: false,
+            guardrail_tool: false,
+        };
+        let dec = DecisionConfig {
+            backbone_id: Some("herb-eg2-omni".to_string()),
+            ..Default::default()
+        };
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            "/tmp/eg2-ckpt",
+            &dec,
+            caps,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(catalog.model_name, "herb-omni");
+        for alias in ["herb-omni", "herb-omni-v3", "herb-380m", "herb-150m", "herb-latest"] {
+            assert!(catalog.is_accepted(alias), "expected omni alias {alias} to be accepted");
+        }
+        assert!(!catalog.is_accepted("nonexistent-model"));
+        assert!(!catalog.entries.iter().any(|e| e.name == "herb-380m"));
         Ok(())
     }
 }
