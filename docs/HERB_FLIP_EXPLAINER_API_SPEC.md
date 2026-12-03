@@ -170,6 +170,8 @@ python3 scripts/explain_flip_diff.py \
       "diagnostic_source": "token_deltas"
     },
     "decision_head_id": "route_decision:choice",
+    "control_kind": "heuristic_surface_control",
+    "control_validated_semantic": false,
     "verified_head_transfer": true,
     "specificity_margin": 0.875,
     "semantic_prob_deltas": {
@@ -218,8 +220,12 @@ Level 1 enforces a strict epistemological boundary between **diagnostic site nom
    Before setting `verification_status = "model_sensitivity_verified"`, `explain_flip_diff.py` MUST execute three replay passes against the **exact same decision head** (`<qid>:<primitive>`) and record every probability delta keyed strictly by **stable `semantic_id`** (canonical `criteria` key, `"true"`/`"false"`, ordinal rubric key `"0"`, or box target ID — NEVER positional slot index!):
    - **`edit_replay`:** Apply **only** the nominated span/region edit onto baseline `A` -> record `p_edit_replay` and `delta_p_edit = p_edit_replay - p_baseline` per `semantic_id`.
    - **`restore_replay`:** Revert **only** the nominated span/region on perturbed `B` back to baseline `A` -> record `p_restore_replay`, `delta_p_restore = p_restore_replay - p_perturbed`, and `reverses_flip`.
-   - **`matched_control`:** Apply a surface/length/area-matched **irrelevant** edit onto baseline `A` -> record `p_matched_control` and `delta_p_matched_control = p_matched_control - p_baseline` per `semantic_id`.
-   - **`verified_head_transfer`:** `true` ONLY when `edit_replay` reproduces the predicted flip (or target probability shift), `restore_replay` reverses it (`reverses_flip == true`), and `abs(delta_p_edit) - abs(delta_p_matched_control)` clears the specificity threshold.
+   - **`matched_control`:** Apply a length/area-matched **irrelevant** perturbation onto baseline `A` -> record `p_matched_control` and `delta_p_matched_control = p_matched_control - p_baseline` per `semantic_id`. Receipts MUST record explicit `control_kind`:
+     - `"heuristic_surface_control"` (`control_validated_semantic: false`): automated bracket/filler surface insertion fallback when no human-authored control is provided — **explicitly NOT a semantically matched human-validated control**.
+     - `"area_matched_image_region_control"`: disjoint area-matched raster patch perturbation for visual replay.
+     - `"human_validated_matched_control"`: externally authored, semantically matched human-validated control.
+   - **Visual Replay Pixel Hashing & Fail-Closed Guard:** Real multimodal backends (`HerbEG2MechanisticBackend`) MUST consume `replay_op`, `replay_region_box`, and `replay_source_images` to patch raster pixels (`edit_image_region`, `restore_image_region`, `matched_control_image_region`) and record input pixel SHA-256 digests (`visual_input_hashes`). Whenever a visual transform is unavailable or pixel hashes fail to change across `edit`/`restore`/`matched_control`, replay MUST **fail closed** (`verification_status = "cause_unverified"`, reason `"visual_replay_input_unchanged_or_unsupported"`).
+   - **`verified_head_transfer`:** `true` ONLY when `edit_replay` reproduces the predicted flip (or target probability shift), `restore_replay` reverses it (`reverses_flip == true`), pixel transforms changed cleanly for visual edits, and `abs(delta_p_edit) - abs(delta_p_matched_control)` clears the specificity threshold.
 
 ---
 

@@ -23,9 +23,12 @@ from testforge.diagnostics.flip_explainer import (  # noqa: E402
     SCHEMA_VERSION,
     VERIFICATION_STATUSES,
     CallableDecisionHeadBackend,
+    HerbEG2MechanisticBackend,
     LayerOutputSnapshot,
     ModelTraceOutput,
+    compute_image_pixel_sha256,
     explain_flip_diff,
+    preprocess_visual_replay_images,
     scalar_to_utf16_offset,
 )
 
@@ -132,6 +135,8 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
         cv = receipt["causal_verification"]
         self.assertIsNotNone(cv)
         self.assertEqual(cv["decision_head_id"], "route_decision:choice")
+        self.assertEqual(cv["control_kind"], "heuristic_surface_control")
+        self.assertFalse(cv["control_validated_semantic"])
         self.assertTrue(cv["verified_head_transfer"])
         self.assertTrue(cv["reproduces_flip"])
         self.assertTrue(cv["reverses_flip"])
@@ -327,14 +332,21 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
         self.assertIn("mask_decoy_no_head_transfer", cv["failure_reasons"])
 
     def test_true_visual_box_flip_verified_and_cli_mock_smoke(self) -> None:
+        # 8x8 RGB grids differing cleanly in top-left quadrant vs bottom-right target box
+        img_a = [[[20, 20, 20] for _ in range(8)] for _ in range(8)]
+        img_b = [[[20, 20, 20] for _ in range(8)] for _ in range(8)]
+        for y in range(4, 8):
+            for x in range(4, 8):
+                img_b[y][x] = [240, 20, 20]  # red block in bottom-right [0.5..1.0, 0.5..1.0]
+
         baseline = {
             "state": "<scene_image>",
-            "images": ["scene_a"],
+            "images": [img_a],
             "questions": {"locate": {"type": "box", "instructions": "Locate package."}},
         }
         perturbed = {
             "state": "<scene_image>",
-            "images": ["scene_b"],
+            "images": [img_b],
             "questions": {"locate": {"type": "box", "instructions": "Locate package."}},
         }
 
@@ -345,21 +357,35 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
             primitive: str,
             capture_layers: bool = True,
         ) -> ModelTraceOutput:
-            op = payload.get("replay_op")
-            imgs = payload.get("images") or []
-            shifted = (imgs == ["scene_b"] and op != "restore_image_region") or (op == "edit_image_region")
+            # Consume replay_op/replay_region_box/replay_source_images via shared pixel helper
+            prep = preprocess_visual_replay_images(payload)
+            if payload.get("replay_op") and prep["transform_applied"] is False:
+                return ModelTraceOutput(
+                    logits_by_id={"present": 0.0},
+                    input_pixel_hashes=prep["input_pixel_hashes"],
+                    visual_transform_applied=False,
+                    visual_transform_error=prep["error"],
+                )
+            cur_grid = prep["images"][0]
+            # Check pixel signature in bottom-right region [4:8, 4:8]
+            br_red = sum(cur_grid[y][x][0] for y in range(4, 8) for x in range(4, 8)) / 16.0
+            shifted = br_red > 150.0
             if shifted:
                 return ModelTraceOutput(
                     logits_by_id={"present": 2.4},
                     box={"top": 0.55, "left": 0.55, "bottom": 0.85, "right": 0.85},
                     box_confidence=0.91,
                     mask_logits=[[0.0, 0.0], [0.0, 3.6]],
+                    input_pixel_hashes=prep["input_pixel_hashes"],
+                    visual_transform_applied=prep["transform_applied"],
                 )
             return ModelTraceOutput(
                 logits_by_id={"present": 2.6},
                 box={"top": 0.10, "left": 0.10, "bottom": 0.40, "right": 0.40},
                 box_confidence=0.93,
                 mask_logits=[[3.5, 0.0], [0.0, 0.0]],
+                input_pixel_hashes=prep["input_pixel_hashes"],
+                visual_transform_applied=prep["transform_applied"],
             )
 
         receipt = explain_flip_diff(
@@ -373,6 +399,13 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
         self.assertTrue(receipt["flipped"])
         self.assertEqual(receipt["verification_status"], "model_sensitivity_verified")
         self.assertEqual(receipt["cause"], "visual_change")
+        cv = receipt["causal_verification"]
+        self.assertEqual(cv["control_kind"], "area_matched_image_region_control")
+        vh = cv["visual_input_hashes"]
+        self.assertNotEqual(vh["edit_replay"], vh["baseline"])
+        self.assertNotEqual(vh["restore_replay"], vh["perturbed"])
+        self.assertNotEqual(vh["matched_control"], vh["baseline"])
+        self.assertNotEqual(vh["matched_control"], vh["edit_replay"])
         self.assertIsNotNone(receipt["spatial_delta_box"])
         self.assertEqual(receipt["spatial_delta_box"]["iou"], 0.0)
         self.assertIn(receipt["verification_status"], VERIFICATION_STATUSES)
@@ -430,7 +463,7 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
             "questions": baseline["questions"],
         }
 
-        # Fragile head that flips on ANY added text (both edited span and matched neutral control)
+        # Fragile head that flips on ANY added text (both edited span and heuristic surface control)
         def _fragile_head(
             payload: Mapping[str, Any],
             *,
@@ -439,7 +472,7 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
             capture_layers: bool = True,
         ) -> ModelTraceOutput:
             note = str((payload.get("state") or {}).get("note", ""))
-            flips = ("improperly" in note) or ("[verified_ctx" in note) or ("[" in note)
+            flips = ("improperly" in note) or ("[heuristic_surface_control" in note) or ("[" in note)
             return ModelTraceOutput(logits_by_id={"true": -2.0 if flips else 2.2, "false": 2.0 if flips else -2.2})
 
         receipt = explain_flip_diff(
@@ -453,8 +486,110 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
         self.assertTrue(receipt["flipped"])
         self.assertEqual(receipt["primitive"], "noul")
         self.assertEqual(receipt["verification_status"], "cause_unverified")
+        self.assertEqual(receipt["causal_verification"]["control_kind"], "heuristic_surface_control")
+        self.assertFalse(receipt["causal_verification"]["control_validated_semantic"])
         self.assertIn("matched_control_nonspecific_drift", receipt["causal_verification"]["failure_reasons"])
         self.assertEqual(receipt["cause"], "spurious_paraphrase")
+
+    def test_herb_eg2_backend_visual_replay_pixel_hashing_and_fail_closed_unchanged_pixels(self) -> None:
+        import numpy as np
+
+        backend_stub = HerbEG2MechanisticBackend.__new__(HerbEG2MechanisticBackend)
+        base_arr = np.full((8, 8, 3), 25, dtype=np.uint8)
+        pert_arr = base_arr.copy()
+        pert_arr[4:8, 4:8] = [230, 30, 30]
+
+        base_hash = compute_image_pixel_sha256(base_arr)
+        pert_hash = compute_image_pixel_sha256(pert_arr)
+        self.assertIsNotNone(base_hash)
+        self.assertNotEqual(base_hash, pert_hash)
+
+        edit_payload = {
+            "images": [base_arr],
+            "replay_op": "edit_image_region",
+            "replay_region_box": {"top": 0.5, "left": 0.5, "bottom": 1.0, "right": 1.0},
+            "replay_source_images": [pert_arr],
+        }
+        restore_payload = {
+            "images": [pert_arr],
+            "replay_op": "restore_image_region",
+            "replay_region_box": {"top": 0.5, "left": 0.5, "bottom": 1.0, "right": 1.0},
+            "replay_source_images": [base_arr],
+        }
+        ctrl_payload = {
+            "images": [base_arr],
+            "replay_op": "matched_control_image_region",
+            "replay_region_box": {"top": 0.0, "left": 0.0, "bottom": 0.5, "right": 0.5},
+        }
+
+        res_edit = backend_stub.preprocess_payload_images(edit_payload)
+        res_restore = backend_stub.preprocess_payload_images(restore_payload)
+        res_ctrl = backend_stub.preprocess_payload_images(ctrl_payload)
+
+        self.assertTrue(res_edit["transform_applied"])
+        self.assertTrue(res_restore["transform_applied"])
+        self.assertTrue(res_ctrl["transform_applied"])
+        # Patching [4:8, 4:8] from pert_arr onto base_arr yields pert_hash; restoring yields base_hash
+        self.assertEqual(res_edit["input_pixel_hashes"][0], pert_hash)
+        self.assertEqual(res_restore["input_pixel_hashes"][0], base_hash)
+        self.assertNotEqual(res_ctrl["input_pixel_hashes"][0], base_hash)
+        self.assertNotEqual(res_ctrl["input_pixel_hashes"][0], pert_hash)
+        # Background pixels outside [0:4, 0:4] in control remained untouched
+        self.assertEqual(res_ctrl["images"][0][6, 6].tolist(), [25, 25, 25])
+
+        # Fail-closed test 1: unchanged pixels inside nominated box -> visual_replay_input_unchanged_or_unsupported
+        identical_img_b = base_arr.copy()
+        unchanged_receipt = explain_flip_diff(
+            {
+                "state": "<scene_image>",
+                "images": [base_arr],
+                "questions": {"q": {"type": "box", "instructions": "Locate."}},
+            },
+            {
+                "state": "<scene_image>",
+                "images": [identical_img_b],
+                "questions": {"q": {"type": "box", "instructions": "Locate."}},
+            },
+            backend=CallableDecisionHeadBackend(
+                lambda p, *, qid, primitive, capture_layers=True: (
+                    lambda prep: ModelTraceOutput(
+                        logits_by_id={"present": 2.0},
+                        box={"top": 0.5, "left": 0.5, "bottom": 0.8, "right": 0.8}
+                        if (p.get("images") and (p["images"][0] is identical_img_b))
+                        else {"top": 0.1, "left": 0.1, "bottom": 0.3, "right": 0.3},
+                        box_confidence=0.9,
+                        mask_logits=[[0.0, 0.0], [0.0, 3.0]]
+                        if (p.get("images") and (p["images"][0] is identical_img_b))
+                        else [[2.0, 0.0], [0.0, 0.0]],
+                        input_pixel_hashes=prep["input_pixel_hashes"],
+                        visual_transform_applied=prep["transform_applied"],
+                        visual_transform_error=prep["error"],
+                    )
+                )(backend_stub.preprocess_payload_images(p)),
+                model_name="herb-unchanged-pixels",
+            ),
+            qid="q",
+            primitive="box",
+            run_causal_replay=True,
+        )
+        self.assertEqual(unchanged_receipt["verification_status"], "cause_unverified")
+        self.assertFalse(unchanged_receipt["causal_verification"]["verified_head_transfer"])
+        self.assertIn(
+            "visual_replay_input_unchanged_or_unsupported",
+            unchanged_receipt["causal_verification"]["failure_reasons"],
+        )
+
+        # Fail-closed test 2: opaque unsupported image object -> transform_applied=False -> cause_unverified
+        unsupported_prep = backend_stub.preprocess_payload_images(
+            {
+                "images": ["opaque_non_raster_id"],
+                "replay_op": "edit_image_region",
+                "replay_region_box": {"top": 0.0, "left": 0.0, "bottom": 0.5, "right": 0.5},
+                "replay_source_images": ["other_id"],
+            }
+        )
+        self.assertFalse(unsupported_prep["transform_applied"])
+        self.assertEqual(unsupported_prep["error"], "visual_replay_input_unchanged_or_unsupported")
 
 
 if __name__ == "__main__":

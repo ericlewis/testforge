@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import hashlib
 import math
 import re
 from dataclasses import dataclass, field
@@ -128,6 +129,227 @@ class ModelTraceOutput:
     box: dict[str, float] | None = None
     box_confidence: float | None = None
     mask_logits: list[list[float]] | None = None
+    input_pixel_hashes: list[str] = field(default_factory=list)
+    visual_transform_applied: bool | None = None
+    visual_transform_error: str | None = None
+
+
+def _clamp_byte(v: float) -> int:
+    iv = int(round(float(v)))
+    return max(0, min(255, iv))
+
+
+def _image_to_rgb_grid(img: Any) -> tuple[list[list[list[int]]], str, Any] | None:
+    """Decode PIL Image, numpy array, or nested RGB list into normalized uint8 `H x W x C` grid."""
+    if img is None:
+        return None
+    # Nested Python list: [H][W][C] or [H][W]
+    if isinstance(img, list) and img and isinstance(img[0], list):
+        h = len(img)
+        w = len(img[0]) if h > 0 else 0
+        if w == 0:
+            return None
+        first_px = img[0][0]
+        if isinstance(first_px, list):
+            c = len(first_px)
+            grid = [[[_clamp_byte(px[k]) for k in range(c)] for px in row] for row in img]
+        else:
+            grid = [[[_clamp_byte(px)] for px in row] for row in img]
+        return grid, "list", None
+
+    # NumPy ndarray (check via attributes without requiring top-level numpy edge cases)
+    if hasattr(img, "ndim") and hasattr(img, "tolist") and hasattr(img, "shape"):
+        shape = tuple(int(s) for s in img.shape)
+        if len(shape) == 2:
+            raw = img.tolist()
+            grid = [[[_clamp_byte(px)] for px in row] for row in raw]
+            return grid, "numpy_2d", (getattr(img, "dtype", None), shape)
+        if len(shape) == 3:
+            raw = img.tolist()
+            grid = [[[_clamp_byte(v) for v in px] for px in row] for row in raw]
+            return grid, "numpy_3d", (getattr(img, "dtype", None), shape)
+        return None
+
+    # PIL.Image.Image-like interface (avoid unconditional PIL import at module load)
+    if hasattr(img, "size") and hasattr(img, "mode") and hasattr(img, "tobytes"):
+        rgb = img.convert("RGB") if getattr(img, "mode", None) != "RGB" else img
+        w, h = int(rgb.size[0]), int(rgb.size[1])
+        if w <= 0 or h <= 0:
+            return None
+        raw_bytes = rgb.tobytes()
+        expected = h * w * 3
+        if len(raw_bytes) != expected:
+            return None
+        grid = [
+            [
+                [raw_bytes[(y * w + x) * 3], raw_bytes[(y * w + x) * 3 + 1], raw_bytes[(y * w + x) * 3 + 2]]
+                for x in range(w)
+            ]
+            for y in range(h)
+        ]
+        return grid, "pil", img
+
+    return None
+
+
+def _rgb_grid_to_image(grid: list[list[list[int]]], fmt: str, meta: Any) -> Any:
+    """Serialize normalized `H x W x C` grid back into caller's image representation."""
+    h = len(grid)
+    w = len(grid[0]) if h > 0 else 0
+    c = len(grid[0][0]) if w > 0 else 0
+    if fmt == "list":
+        if c == 1:
+            return [[row[x][0] for x in range(w)] for row in grid]
+        return copy.deepcopy(grid)
+    if fmt.startswith("numpy_"):
+        import numpy as np
+
+        dtype, _ = meta
+        if fmt == "numpy_2d":
+            arr = [[row[x][0] for x in range(w)] for row in grid]
+        else:
+            arr = grid
+        return np.asarray(arr, dtype=dtype or np.uint8)
+    if fmt == "pil":
+        raw = bytes(v for row in grid for px in row for v in px[:3])
+        return type(meta).frombytes("RGB", (w, h), raw) if hasattr(type(meta), "frombytes") else meta
+    return grid
+
+
+def compute_image_pixel_sha256(img: Any) -> str | None:
+    """Compute canonical SHA-256 hex digest over decoded image dimensions and uint8 raster pixels."""
+    decoded = _image_to_rgb_grid(img)
+    if decoded is None:
+        return None
+    grid, _, _ = decoded
+    h = len(grid)
+    w = len(grid[0]) if h > 0 else 0
+    c = len(grid[0][0]) if (h > 0 and w > 0) else 0
+    hasher = hashlib.sha256()
+    hasher.update(f"{h}x{w}x{c}:".encode("ascii"))
+    hasher.update(bytes(v for row in grid for px in row for v in px))
+    return hasher.hexdigest()
+
+
+def _norm_box_to_pixel_bounds(box: Mapping[str, Any] | None, h: int, w: int) -> tuple[int, int, int, int] | None:
+    if not isinstance(box, Mapping) or h <= 0 or w <= 0:
+        return None
+    try:
+        top = max(0.0, min(1.0, float(box["top"])))
+        left = max(0.0, min(1.0, float(box["left"])))
+        bottom = max(0.0, min(1.0, float(box["bottom"])))
+        right = max(0.0, min(1.0, float(box["right"])))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if bottom <= top or right <= left:
+        return None
+    y0 = max(0, min(h - 1, int(math.floor(top * h))))
+    x0 = max(0, min(w - 1, int(math.floor(left * w))))
+    y1 = max(y0 + 1, min(h, int(math.ceil(bottom * h))))
+    x1 = max(x0 + 1, min(w, int(math.ceil(right * w))))
+    return y0, x0, y1, x1
+
+
+def preprocess_visual_replay_images(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply region-box visual replay transforms (`edit`, `restore`, `matched_control`) and hash pixels.
+
+    Returns `{images, input_pixel_hashes, orig_pixel_hashes, transform_applied, error}` and
+    deterministically fails closed (`transform_applied=False`) if pixels do not change or image
+    raster decoding/patching is unavailable.
+    """
+    raw_imgs = payload.get("images")
+    if raw_imgs is None:
+        base_imgs: list[Any] = []
+    elif isinstance(raw_imgs, (list, tuple)):
+        base_imgs = list(raw_imgs)
+    else:
+        base_imgs = [raw_imgs]
+
+    orig_hashes = [h for h in (compute_image_pixel_sha256(im) for im in base_imgs) if h is not None]
+    replay_op = payload.get("replay_op")
+    if replay_op not in ("edit_image_region", "restore_image_region", "matched_control_image_region"):
+        return {
+            "images": base_imgs,
+            "input_pixel_hashes": orig_hashes,
+            "orig_pixel_hashes": orig_hashes,
+            "transform_applied": None,
+            "error": None,
+        }
+
+    if not base_imgs:
+        return {
+            "images": base_imgs,
+            "input_pixel_hashes": [],
+            "orig_pixel_hashes": [],
+            "transform_applied": False,
+            "error": "visual_replay_input_unchanged_or_unsupported",
+        }
+
+    decoded_base = _image_to_rgb_grid(base_imgs[0])
+    if decoded_base is None:
+        return {
+            "images": base_imgs,
+            "input_pixel_hashes": orig_hashes,
+            "orig_pixel_hashes": orig_hashes,
+            "transform_applied": False,
+            "error": "visual_replay_input_unchanged_or_unsupported",
+        }
+    base_grid, fmt, meta = decoded_base
+    h = len(base_grid)
+    w = len(base_grid[0]) if h > 0 else 0
+    bounds = _norm_box_to_pixel_bounds(payload.get("replay_region_box"), h, w)
+    if bounds is None:
+        return {
+            "images": base_imgs,
+            "input_pixel_hashes": orig_hashes,
+            "orig_pixel_hashes": orig_hashes,
+            "transform_applied": False,
+            "error": "visual_replay_input_unchanged_or_unsupported",
+        }
+    y0, x0, y1, x1 = bounds
+    patched_grid = copy.deepcopy(base_grid)
+
+    if replay_op in ("edit_image_region", "restore_image_region"):
+        src_raw = payload.get("replay_source_images")
+        src_list = list(src_raw) if isinstance(src_raw, (list, tuple)) else ([src_raw] if src_raw is not None else [])
+        decoded_src = _image_to_rgb_grid(src_list[0]) if src_list else None
+        if decoded_src is None:
+            return {
+                "images": base_imgs,
+                "input_pixel_hashes": orig_hashes,
+                "orig_pixel_hashes": orig_hashes,
+                "transform_applied": False,
+                "error": "visual_replay_input_unchanged_or_unsupported",
+            }
+        src_grid, _, _ = decoded_src
+        sh = len(src_grid)
+        sw = len(src_grid[0]) if sh > 0 else 0
+        for y in range(y0, y1):
+            sy = min(sh - 1, int((y * sh) / h)) if sh != h else y
+            for x in range(x0, x1):
+                sx = min(sw - 1, int((x * sw) / w)) if sw != w else x
+                c_copy = min(len(patched_grid[y][x]), len(src_grid[sy][sx]))
+                for k in range(c_copy):
+                    patched_grid[y][x][k] = src_grid[sy][sx][k]
+    else:
+        # Area-matched irrelevant visual control inside disjoint `ctrl_box`:
+        # apply neutral non-semantic deterministic shift guaranteed to alter pixel digest.
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                for k in range(len(patched_grid[y][x])):
+                    patched_grid[y][x][k] = (patched_grid[y][x][k] + 37) % 256
+
+    out_imgs = list(base_imgs)
+    out_imgs[0] = _rgb_grid_to_image(patched_grid, fmt, meta)
+    new_hashes = [h for h in (compute_image_pixel_sha256(im) for im in out_imgs) if h is not None]
+    changed = bool(orig_hashes and new_hashes and new_hashes != orig_hashes)
+    return {
+        "images": out_imgs,
+        "input_pixel_hashes": new_hashes,
+        "orig_pixel_hashes": orig_hashes,
+        "transform_applied": changed,
+        "error": None if changed else "visual_replay_input_unchanged_or_unsupported",
+    }
 
 
 class DecisionHeadBackend(Protocol):
@@ -211,6 +433,10 @@ class HerbEG2MechanisticBackend:
         pooled = q_vec[0].detach().cpu().tolist()
         return [float(v) for v in logits.detach().cpu().tolist()], [float(v) for v in pooled]
 
+    def preprocess_payload_images(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute shared deterministic visual replay pixel transform + SHA-256 hashing."""
+        return preprocess_visual_replay_images(payload)
+
     def predict_trace(
         self,
         payload: Mapping[str, Any],
@@ -228,12 +454,30 @@ class HerbEG2MechanisticBackend:
         torch = self._torch
         state = payload.get("state")
         q_spec = _extract_question_spec(payload, qid)
-        images = payload.get("images")
+        vis_prep = self.preprocess_payload_images(payload)
+        images = vis_prep["images"]
+        pixel_hashes = list(vis_prep["input_pixel_hashes"])
+        vis_applied = vis_prep["transform_applied"]
+        vis_err = vis_prep["error"]
+
+        if payload.get("replay_op") in (
+            "edit_image_region",
+            "restore_image_region",
+            "matched_control_image_region",
+        ) and vis_applied is False:
+            # Fail-closed signal: do not pretend visual replay altered inputs when transform failed or left pixels unchanged.
+            empty_logits = {"present": 0.0} if primitive == "box" else {}
+            return ModelTraceOutput(
+                logits_by_id=empty_logits,
+                input_pixel_hashes=pixel_hashes,
+                visual_transform_applied=False,
+                visual_transform_error=vis_err or "visual_replay_input_unchanged_or_unsupported",
+            )
 
         if primitive == "box":
             if self.model.box_head is None:
                 raise RuntimeError("Checkpoint has no SpatialBoxHeadV3 (`box_head is None`).")
-            if not isinstance(images, Sequence) or len(images) < 1:
+            if not images:
                 raise ValueError("`box` evaluation requires at least 1 scene image.")
             scene_img = images[0]
             ref_img = images[1] if len(images) > 1 else None
@@ -265,6 +509,9 @@ class HerbEG2MechanisticBackend:
                 box=box_dict,
                 box_confidence=conf,
                 mask_logits=mask_logits,
+                input_pixel_hashes=pixel_hashes,
+                visual_transform_applied=vis_applied,
+                visual_transform_error=vis_err,
             )
 
         options_raw = _resolve_raw_options(q_spec, primitive)
@@ -377,6 +624,9 @@ class HerbEG2MechanisticBackend:
             box=box_dict,
             box_confidence=box_conf,
             mask_logits=mask_logits,
+            input_pixel_hashes=pixel_hashes,
+            visual_transform_applied=vis_applied,
+            visual_transform_error=vis_err,
         )
 
 
@@ -832,14 +1082,14 @@ def _restore_edit_on_perturbed(perturbed_payload: Mapping[str, Any], edit: Candi
     return out
 
 
-def _apply_matched_irrelevant_text_control(
+def _apply_heuristic_surface_text_control(
     baseline_payload: Mapping[str, Any],
     edit: CandidateTextEdit,
 ) -> dict[str, Any]:
-    """Apply a character-length-matched neutral perturbation disjoint from `edit`."""
+    """Apply a character-length-matched benign bracket-filler surface control (heuristic, non-semantic)."""
     out = copy.deepcopy(dict(baseline_payload))
+    out["replay_op"] = "heuristic_surface_control"
     leaves = _flatten_string_leaves(out.get("state"))
-    # Prefer another leaf or an untouched prefix/suffix outside [a_start, a_end)
     target_path = edit.target
     target_str = dict(leaves).get(target_path, "")
     match_len = max(4, min(24, len(edit.display_text) or (edit.a_end - edit.a_start) or 8))
@@ -849,16 +1099,16 @@ def _apply_matched_irrelevant_text_control(
     if candidate_leaf is not None:
         c_path, c_str = candidate_leaf
         filler = (" note" * ((match_len // 5) + 1))[:match_len]
-        new_str = c_str + " [" + filler.strip() + "]"
+        new_str = c_str + " [heuristic_surface_control " + filler.strip() + "]"
         out["state"] = _set_nested_value(out.get("state"), c_path, new_str)
         return out
 
     # Single string leaf: insert neutral annotation safely outside nominated span
-    filler = (" verified_ctx" * ((match_len // 13) + 1))[:match_len].strip() or "ref"
+    filler = (" heuristic_ctx" * ((match_len // 14) + 1))[:match_len].strip() or "ref"
     if edit.a_start > 4:
-        new_str = f"[{filler}] " + target_str
+        new_str = f"[heuristic_surface_control {filler}] " + target_str
     else:
-        new_str = target_str + f" [{filler}]"
+        new_str = target_str + f" [heuristic_surface_control {filler}]"
     out["state"] = _set_nested_value(out.get("state"), target_path, new_str)
     return out
 
@@ -1094,6 +1344,8 @@ class CausalVerificationReplay:
         candidate_edits: Sequence[CandidateTextEdit],
         delta_mask_stats: Mapping[str, Any] | None,
         alignment: SemanticAlignment,
+        trace_a: ModelTraceOutput | None = None,
+        trace_b: ModelTraceOutput | None = None,
     ) -> tuple[str, dict[str, Any], str | None]:
         """Return `(verification_status, causal_verification_dict, cause_override)`."""
         decision_head_id = f"{qid}:{primitive}"
@@ -1149,6 +1401,7 @@ class CausalVerificationReplay:
 
         if alignment.order_sham_detected or alignment.label_sham_detected or (not candidate_edits and not has_visual_change):
             # Still execute baseline/perturbed/control replay passes against the target head
+            control_kind = "heuristic_surface_control"
             p_edit = copy.deepcopy(dict(baseline_payload))
             p_restore = copy.deepcopy(dict(perturbed_payload))
             if alignment.order_sham_detected or alignment.label_sham_detected:
@@ -1159,16 +1412,19 @@ class CausalVerificationReplay:
                     p_restore["questions"][qid] = copy.deepcopy(qa)
                 p_edit["state"] = copy.deepcopy(perturbed_payload.get("state"))
             p_ctrl = copy.deepcopy(dict(baseline_payload))
+            p_ctrl["replay_op"] = "heuristic_surface_control"
             ctrl_target = _flatten_string_leaves(p_ctrl.get("state"))
             if ctrl_target:
                 cp, cs = ctrl_target[0]
-                p_ctrl["state"] = _set_nested_value(p_ctrl.get("state"), cp, cs + " [control]")
+                p_ctrl["state"] = _set_nested_value(p_ctrl.get("state"), cp, cs + " [heuristic_surface_control]")
         elif candidate_edits:
+            control_kind = "heuristic_surface_control"
             top_edit = candidate_edits[0]
             p_edit = _apply_edit_to_baseline(baseline_payload, top_edit)
             p_restore = _restore_edit_on_perturbed(perturbed_payload, top_edit)
-            p_ctrl = _apply_matched_irrelevant_text_control(baseline_payload, top_edit)
+            p_ctrl = _apply_heuristic_surface_text_control(baseline_payload, top_edit)
         else:
+            control_kind = "area_matched_image_region_control"
             p_edit, p_restore, p_ctrl, _ = _make_visual_replay_payloads(
                 baseline_payload, perturbed_payload, delta_mask_stats
             )
@@ -1176,6 +1432,53 @@ class CausalVerificationReplay:
         tr_edit = backend.predict_trace(p_edit, qid=qid, primitive=primitive, capture_layers=False)
         tr_restore = backend.predict_trace(p_restore, qid=qid, primitive=primitive, capture_layers=False)
         tr_ctrl = backend.predict_trace(p_ctrl, qid=qid, primitive=primitive, capture_layers=False)
+
+        # Compute / inspect input pixel SHA-256 hashes for visual replay passes cleanly
+        def _resolve_hashes(payload: Mapping[str, Any], tr: ModelTraceOutput | None) -> list[str]:
+            if tr is not None and tr.input_pixel_hashes:
+                return list(tr.input_pixel_hashes)
+            return list(preprocess_visual_replay_images(payload)["input_pixel_hashes"])
+
+        hashes_base = _resolve_hashes(baseline_payload, trace_a)
+        hashes_pert = _resolve_hashes(perturbed_payload, trace_b)
+        hashes_edit = _resolve_hashes(p_edit, tr_edit)
+        hashes_restore = _resolve_hashes(p_restore, tr_restore)
+        hashes_ctrl = _resolve_hashes(p_ctrl, tr_ctrl)
+        visual_input_hashes = {
+            "baseline": hashes_base,
+            "perturbed": hashes_pert,
+            "edit_replay": hashes_edit,
+            "restore_replay": hashes_restore,
+            "matched_control": hashes_ctrl,
+        }
+
+        visual_replay_failed_or_unchanged = False
+        is_visual_replay = nominated_site["kind"] == "image_region"
+        any_transform_rejected = any(
+            tr.visual_transform_applied is False
+            for tr in (tr_edit, tr_restore, tr_ctrl)
+        )
+        if any_transform_rejected:
+            visual_replay_failed_or_unchanged = True
+        elif is_visual_replay:
+            # Fail closed whenever visual replay transform is unavailable or pixel hashes did not change cleanly
+            has_raster = bool(hashes_base and hashes_pert)
+            if has_raster:
+                if (
+                    not hashes_edit
+                    or not hashes_restore
+                    or not hashes_ctrl
+                    or hashes_edit == hashes_base
+                    or hashes_restore == hashes_pert
+                    or hashes_ctrl == hashes_base
+                    or hashes_ctrl == hashes_edit
+                ):
+                    visual_replay_failed_or_unchanged = True
+            else:
+                # Non-raster placeholders cannot prove pixel-level image replay unless raster hashes were supplied
+                # and explicitly verified transformed (`visual_transform_applied is True`).
+                if tr_edit.visual_transform_applied is not True or tr_restore.visual_transform_applied is not True:
+                    visual_replay_failed_or_unchanged = True
 
         edit_b_to_sem = alignment.b_to_semantic if "questions" in p_edit and p_edit.get("questions") == perturbed_payload.get("questions") else None
         restore_b_to_sem = alignment.b_to_semantic if p_restore.get("questions") == perturbed_payload.get("questions") else None
@@ -1264,6 +1567,8 @@ class CausalVerificationReplay:
             )
         if flipped and not reverses_flip:
             failure_reasons.append("restore_replay_did_not_reverse_flip")
+        if visual_replay_failed_or_unchanged:
+            failure_reasons.append("visual_replay_input_unchanged_or_unsupported")
         if control_induced_flip or (flipped and specificity_margin < self.specificity_threshold):
             failure_reasons.append("matched_control_nonspecific_drift")
 
@@ -1271,6 +1576,7 @@ class CausalVerificationReplay:
             flipped
             and not alignment.order_sham_detected
             and not alignment.label_sham_detected
+            and not visual_replay_failed_or_unchanged
             and reproduces_flip
             and reverses_flip
             and not control_induced_flip
@@ -1287,10 +1593,13 @@ class CausalVerificationReplay:
         causal_verification = {
             "nominated_site": nominated_site,
             "decision_head_id": decision_head_id,
+            "control_kind": control_kind,
+            "control_validated_semantic": False if control_kind == "heuristic_surface_control" else None,
             "verified_head_transfer": verified_head_transfer,
             "reproduces_flip": reproduces_flip,
             "reverses_flip": reverses_flip,
             "specificity_margin": round(specificity_margin, 6),
+            "visual_input_hashes": visual_input_hashes,
             "failure_reasons": list(dict.fromkeys(failure_reasons)),
             "semantic_prob_deltas": semantic_prob_deltas,
         }
@@ -1418,6 +1727,8 @@ def explain_flip_diff(
             candidate_edits=candidate_edits,
             delta_mask_stats=delta_mask_stats,
             alignment=alignment,
+            trace_a=trace_a,
+            trace_b=trace_b,
         )
 
     cause = _infer_flip_cause(
@@ -1483,9 +1794,11 @@ __all__ = [
     "LayerOutputSnapshot",
     "ModelTraceOutput",
     "SemanticAlignment",
+    "compute_image_pixel_sha256",
     "compute_layer_logit_trace",
     "compute_spatial_delta_box_and_mask",
     "explain_flip_diff",
+    "preprocess_visual_replay_images",
     "resolve_semantic_alignment",
     "scalar_to_utf16_offset",
 ]
