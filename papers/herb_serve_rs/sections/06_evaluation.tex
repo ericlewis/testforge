@@ -132,3 +132,25 @@ Cost / 1M req @ cap.          & \$1.71   & \$1.06                 & \textbf{$\le
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Opt-In $1\times$ Shared-State Prefix KV Caching (\texttt{986ce14}, \texttt{fdd54c3})}
+\label{sec:prefix-kv-eval}
+To eliminate $Q\times$ redundant prefix encoding when scoring multiple questions or orders over $32\text{k}$-token states, commit \texttt{986ce14} added \texttt{StatePrefixKv} (\texttt{bench\_shared\_state\_prefix.rs}) and commit \texttt{fdd54c3} wired it into \texttt{POST /v1/systemone} via \texttt{PrefixKvCache} (\texttt{HERB\_PREFIX\_KV=1} / \texttt{--enable-prefix-kv}, default OFF; CI run \texttt{46999945571} green).
+
+\begin{table}[t]
+\centering
+\small
+\caption{Opt-in $1\times$ shared-state \texttt{StatePrefixKv} speedup on NVIDIA GB10 (\texttt{bunny}, \texttt{986ce14} \& \texttt{fdd54c3}, \texttt{HER-10}).}
+\label{tab:prefix-kv}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Benchmark (\texttt{bunny} GB10 CUDA/FA2) & Baseline (OFF) & Prefix KV Cold & Prefix KV Warm \\
+\midrule
+\texttt{Herb-380M} $32.6\text{k}$ $4\text{Q}$ kernel (\texttt{986ce14}) & 3,829 ms & 1,137 ms (\textbf{3.37$\times$}) & \textbf{180.6 ms} (\textbf{21.21$\times$}) \\
+\texttt{Herb-150M} $32.6\text{k}$ $4\text{Q}$ kernel (\texttt{986ce14}) & --- & 3.19$\times$ & \textbf{136.8 ms} (\textbf{16.87$\times$}) \\
+\texttt{Herb-150M} HTTP $3\text{Q}$ \texttt{o4} (\texttt{fdd54c3}) & 300.75 ms & 145.46 ms (\textbf{2.07$\times$}) & \textbf{31.75 ms} (\textbf{9.47$\times$}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+As Table~\ref{tab:prefix-kv} shows, single-pass prefix encoding accelerates $32.6\text{k}$ four-question inference by \textbf{$3.37\times$ cold / $21.21\times$ warm} on \texttt{Herb-380M} ($3{,}829 \to 1{,}137 \to 180.6\text{ms}$) and live HTTP \texttt{/v1/systemone} (\texttt{Herb-150M}, $3\text{Q}$, \texttt{orders=4}) by \textbf{$2.07\times$ cold / $9.47\times$ warm} ($300.75 \to 145.46 \to 31.75\text{ms}$), with exact cold-vs.-warm bit-identical outputs ($70/70$ release + $72/72$ CUDA+FA2 Rust tests pass). Crucially, however, \texttt{eval} verification (\texttt{diag2\_query\_sandwich\_32k\_20261202.json}, \texttt{HER-10}) surfaced \textbf{$1/4$ middle/end needle flips} when forcing causal prefix reuse onto bidirectionally trained weights. In contrast, standard bidirectional varlen packing keeps \textbf{$0/4$ cross-question flips} ($\max\text{TV} = 0.000017$ on \texttt{Herb-380M}, \texttt{8e9eb49}). Consequently, \texttt{HERB\_PREFIX\_KV} remains \textbf{strictly opt-in and OFF in production} until future checkpoints are trained with prefix-isolated attention.
