@@ -163,9 +163,151 @@ def _load_canonical_03_rows(suite_dir: Path, kit_dir: Path) -> Iterable[dict[str
     return Suite(suite_dir, edition="0.3").rows(apply_exclusions=False)
 
 
+def _run_chunk_worker(
+    *,
+    shard_path: Path,
+    out_dir: Path,
+    kit_dir: Path,
+    engine_spec: str,
+    model: str,
+    revision: str,
+    max_seq_len: int,
+    orders: int,
+    batch_size: int | None,
+    chunk_rows: int,
+    compact: bool,
+) -> int:
+    """Process one GPU shard in length-sorted cross-row chunks (`--chunk-rows > 1`)."""
+    import time
+
+    if str(kit_dir) not in sys.path:
+        sys.path.insert(0, str(kit_dir))
+    from decision_index.engines import Unsupported, load_engine, validate  # type: ignore
+    from decision_index.suite.io import read_jsonl  # type: ignore
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    opts: dict[str, Any] = {
+        "model": model,
+        "revision": revision,
+        "max_seq_len": max_seq_len,
+        "orders": orders,
+    }
+    if batch_size is not None:
+        opts["batch_size"] = int(batch_size)
+
+    engine = load_engine(engine_spec, **opts)
+    engine.synchronize()
+    engine.warmup()
+    engine.synchronize()
+
+    has_batch = callable(getattr(engine, "evaluate_many", None))
+    results_path = out_dir / "results.jsonl"
+    ok_cnt = 0
+    unsup_cnt = 0
+    t_all = time.perf_counter()
+
+    def _flush(buf: list[dict[str, Any]], out_fh: Any) -> None:
+        nonlocal ok_cnt, unsup_cnt
+        t0 = time.perf_counter()
+        if has_batch:
+            pair_list = [(r["state"], r["questions"]) for r in buf]
+            outs = engine.evaluate_many(pair_list)
+        else:
+            outs = []
+            for r in buf:
+                try:
+                    resp, _ = engine(r["state"], r["questions"])
+                    outs.append((resp, None))
+                except Unsupported as exc:
+                    outs.append((None, str(exc)))
+
+        elapsed_s = max(1e-9, time.perf_counter() - t0)
+        amortized_ms = round((elapsed_s * 1000.0) / max(1, len(buf)), 2)
+        timing_meta = {
+            "timing_granularity": "chunk",
+            "per_request_timing_available": False,
+            "chunk_wall_ms": round(elapsed_s * 1000.0, 2),
+            "chunk_rows": len(buf),
+            "chunk_rows_per_sec": round(len(buf) / elapsed_s, 2),
+            "total_wall_ms": amortized_ms,
+            "model_request_wall_ms": amortized_ms,
+        }
+        for row, (resp, err) in zip(buf, outs):
+            ev = row["_evaluation"]
+            qs = row["questions"]
+            if resp is not None:
+                validate(qs, resp)
+                rec: dict[str, Any] = {
+                    **ev,
+                    "engine": engine_spec,
+                    "status": "ok",
+                    **timing_meta,
+                    "response": resp,
+                }
+                if not compact:
+                    rec["payload"] = {"state": row["state"], "questions": qs}
+                ok_cnt += 1
+            else:
+                rec = {
+                    **ev,
+                    "engine": engine_spec,
+                    "status": "unsupported",
+                    **timing_meta,
+                    "error": err or "unsupported",
+                }
+                unsup_cnt += 1
+            out_fh.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
+        out_fh.flush()
+
+    with results_path.open("w", encoding="utf-8") as out_fh:
+        buf: list[dict[str, Any]] = []
+        for row in read_jsonl(shard_path):
+            buf.append(row)
+            if len(buf) >= chunk_rows:
+                _flush(buf, out_fh)
+                buf.clear()
+                if (ok_cnt + unsup_cnt) % (chunk_rows * 2) == 0:
+                    tot_s = max(1e-6, time.perf_counter() - t_all)
+                    print(
+                        json.dumps(
+                            {
+                                "event": "chunk_progress",
+                                "shard": shard_path.name,
+                                "completed": ok_cnt + unsup_cnt,
+                                "ok": ok_cnt,
+                                "unsupported": unsup_cnt,
+                                "rows_per_sec": round((ok_cnt + unsup_cnt) / tot_s, 2),
+                                "elapsed_s": round(tot_s, 1),
+                            }
+                        ),
+                        flush=True,
+                    )
+        if buf:
+            _flush(buf, out_fh)
+            buf.clear()
+
+    engine.close()
+    tot_s = max(1e-6, time.perf_counter() - t_all)
+    print(
+        json.dumps(
+            {
+                "event": "chunk_done",
+                "shard": shard_path.name,
+                "completed": ok_cnt + unsup_cnt,
+                "ok": ok_cnt,
+                "unsupported": unsup_cnt,
+                "rows_per_sec": round((ok_cnt + unsup_cnt) / tot_s, 2),
+                "elapsed_s": round(tot_s, 1),
+            }
+        ),
+        flush=True,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--suite-dir", type=Path, required=True, help="Path to staged suite-0.3/ directory")
+    p.add_argument("--suite-dir", type=Path, required=False, help="Path to staged suite-0.3/ directory")
     p.add_argument("--kit-dir", type=Path, required=True, help="Path to apolinario/decision-index clone")
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for merged run + packet")
     p.add_argument("--model", default="ericlewis/herb-150m")
@@ -176,11 +318,30 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--orders", type=int, default=1)
     p.add_argument("--engine", default="testforge.eval.di_herb_engine:HerbEngine")
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--chunk-rows", type=int, default=1)
     p.add_argument("--compact", action="store_true")
     p.add_argument("--hardware", default="8x NVIDIA GPU (sharded 1 GPU/process)")
     p.add_argument("--kit-commit", default="<KIT_COMMIT_SHA>")
     p.add_argument("--dry-run", action="store_true", help="Shard rows and print worker commands without running")
+    p.add_argument("--worker-shard", type=Path, default=None, help=argparse.SUPPRESS)
     args = p.parse_args(argv)
+
+    if args.worker_shard is not None:
+        return _run_chunk_worker(
+            shard_path=args.worker_shard,
+            out_dir=args.out_dir,
+            kit_dir=args.kit_dir,
+            engine_spec=args.engine,
+            model=args.model,
+            revision=args.revision,
+            max_seq_len=args.max_seq_len,
+            orders=args.orders,
+            batch_size=args.batch_size,
+            chunk_rows=max(1, int(args.chunk_rows)),
+            compact=args.compact,
+        )
+    if args.suite_dir is None:
+        p.error("--suite-dir is required")
 
     shard_dir = args.out_dir / "shards"
     rows = _load_canonical_03_rows(args.suite_dir, args.kit_dir)
@@ -197,18 +358,46 @@ def main(argv: list[str] | None = None) -> int:
     for gpu_idx, shard_path in enumerate(shard_paths):
         shard_out = shard_dir / f"out_{gpu_idx:02d}"
         shard_result_files.append(shard_out / "results.jsonl")
-        cmd = build_shard_command(
-            python_exe=sys.executable,
-            shard_rows_path=shard_path,
-            shard_out_dir=shard_out,
-            model=args.model,
-            revision=args.revision,
-            max_seq_len=args.max_seq_len,
-            orders=args.orders,
-            engine=args.engine,
-            batch_size=args.batch_size,
-            compact=args.compact,
-        )
+        if int(args.chunk_rows) > 1:
+            cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--worker-shard",
+                str(shard_path),
+                "--kit-dir",
+                str(args.kit_dir),
+                "--out-dir",
+                str(shard_out),
+                "--model",
+                str(args.model),
+                "--revision",
+                str(args.revision),
+                "--max-seq-len",
+                str(args.max_seq_len),
+                "--orders",
+                str(args.orders),
+                "--engine",
+                str(args.engine),
+                "--chunk-rows",
+                str(int(args.chunk_rows)),
+            ]
+            if args.batch_size is not None:
+                cmd.extend(["--batch-size", str(int(args.batch_size))])
+            if args.compact:
+                cmd.append("--compact")
+        else:
+            cmd = build_shard_command(
+                python_exe=sys.executable,
+                shard_rows_path=shard_path,
+                shard_out_dir=shard_out,
+                model=args.model,
+                revision=args.revision,
+                max_seq_len=args.max_seq_len,
+                orders=args.orders,
+                engine=args.engine,
+                batch_size=args.batch_size,
+                compact=args.compact,
+            )
         if args.dry_run:
             print(f"[DRY-RUN GPU {gpu_idx}] CUDA_VISIBLE_DEVICES={gpu_idx} " + " ".join(cmd))
             continue
