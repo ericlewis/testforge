@@ -281,7 +281,11 @@ class HerbEG2Engine(_BaseEngine):
             )
 
         # Prevent massive OOMs on multi-question long-context rows (e.g., 31 ToolRet questions * ~10k tokens).
-        token_budget = 24576 if dev.type == "cuda" else 65536
+        if dev.type == "cuda":
+            total_mem = int(torch.cuda.get_device_properties(dev).total_memory)
+            token_budget = 49152 if total_mem >= 64 * (1024 ** 3) else 24576
+        else:
+            token_budget = 65536
         if len(chunk) > 1 and (len(chunk) * seq_len) > token_budget:
             del batch
             sub_bs = max(1, min(len(chunk) // 2, token_budget // max(seq_len, 1)))
@@ -341,7 +345,13 @@ class HerbEG2Engine(_BaseEngine):
                 all_probs.extend(self._run_chunk(chunk, allow_split_on_oom=True))
         return all_probs
 
-    def __call__(self, state: Any, questions: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, Any], None]:
+    def _prepare_row_items(
+        self,
+        state: Any,
+        questions: Mapping[str, Mapping[str, Any]],
+        *,
+        base_idx: int = 0,
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, str, list[str] | None, list[int]]]]:
         qids = list(questions.keys())
         flat_items: list[dict[str, Any]] = []
         meta_per_q: list[tuple[str, str, list[str] | None, list[int]]] = []
@@ -361,7 +371,7 @@ class HerbEG2Engine(_BaseEngine):
                     opts_dict = {str(k): str(v or "") for k, v in crit.items()}
                 else:
                     opts_dict = {"false": "No / False", "true": "Yes / True"}
-                run_indices = [len(flat_items)]
+                run_indices = [base_idx + len(flat_items)]
                 flat_items.append(
                     {
                         "state": state,
@@ -374,7 +384,7 @@ class HerbEG2Engine(_BaseEngine):
             elif kind == "score":
                 levels = list(payload["criteria"])
                 opts_dict = {str(i): str(v if v is not None else i) for i, v in enumerate(levels)}
-                run_indices = [len(flat_items)]
+                run_indices = [base_idx + len(flat_items)]
                 flat_items.append(
                     {
                         "state": state,
@@ -389,7 +399,7 @@ class HerbEG2Engine(_BaseEngine):
                 perms = _build_choice_permutations(crit, self.orders, seed_key=str(qid))
                 run_indices = []
                 for perm_opts, preserve_order in perms:
-                    run_indices.append(len(flat_items))
+                    run_indices.append(base_idx + len(flat_items))
                     flat_items.append(
                         {
                             "state": state,
@@ -403,9 +413,13 @@ class HerbEG2Engine(_BaseEngine):
                 raise Unsupported(f"Unsupported question kind for HerbEG2Engine: {kind!r}")
 
             meta_per_q.append((str(qid), kind, score_remap, run_indices))
+        return flat_items, meta_per_q
 
-        raw_prob_runs = self._run_items(flat_items)
-
+    def _assemble_row_response(
+        self,
+        meta_per_q: Sequence[tuple[str, str, list[str] | None, list[int]]],
+        raw_prob_runs: Sequence[dict[str, float]],
+    ) -> dict[str, Any]:
         answers: dict[str, Any] = {}
         for qid, kind, score_remap, run_indices in meta_per_q:
             if kind == "noul":
@@ -456,8 +470,77 @@ class HerbEG2Engine(_BaseEngine):
                     "probabilities": final_probs,
                 }
             answers[qid] = ans
+        return {"model": self.model_id, "answers": answers}
 
-        return {"model": self.model_id, "answers": answers}, None
+    def evaluate_many(
+        self,
+        rows: Sequence[tuple[Any, Mapping[str, Mapping[str, Any]]]],
+    ) -> list[tuple[dict[str, Any] | None, str | None]]:
+        """Length-sorted cross-row batch evaluation with strict per-row `Unsupported` isolation."""
+        if not rows:
+            return []
+
+        all_items: list[dict[str, Any]] = []
+        item_row_idx: list[int] = []
+        item_lengths: list[int] = []
+        row_metas: dict[int, list[tuple[str, str, list[str] | None, list[int]]]] = {}
+        row_errors: dict[int, str] = {}
+
+        for row_idx, (state, questions) in enumerate(rows):
+            state_len = len(state) if isinstance(state, str) else len(json.dumps(state, ensure_ascii=False))
+            try:
+                r_items, r_meta = self._prepare_row_items(state, questions, base_idx=len(all_items))
+            except Unsupported as exc:
+                row_errors[row_idx] = str(exc)
+                continue
+            row_metas[row_idx] = r_meta
+            for it in r_items:
+                opt_len = sum(len(str(v)) for v in it["options"].values())
+                all_items.append(it)
+                item_row_idx.append(row_idx)
+                item_lengths.append(state_len + len(str(it["question"])) + opt_len)
+
+        raw_probs: list[dict[str, float] | None] = [None] * len(all_items)
+        if all_items:
+            sorted_indices = sorted(range(len(all_items)), key=lambda idx: item_lengths[idx])
+            self.model.eval()
+            with torch.inference_mode():
+                for start in range(0, len(sorted_indices), self.batch_size):
+                    grp_idx = sorted_indices[start : start + self.batch_size]
+                    grp_items = [all_items[i] for i in grp_idx]
+                    try:
+                        grp_out = self._run_chunk(grp_items, allow_split_on_oom=True)
+                        for orig_i, pmap in zip(grp_idx, grp_out):
+                            raw_probs[orig_i] = pmap
+                    except Unsupported:
+                        # Isolate exact overflowing item(s) without failing sibling rows in the batch.
+                        for orig_i, single_it in zip(grp_idx, grp_items):
+                            r_idx = item_row_idx[orig_i]
+                            if r_idx in row_errors:
+                                continue
+                            try:
+                                raw_probs[orig_i] = self._run_chunk([single_it], allow_split_on_oom=True)[0]
+                            except Unsupported as single_exc:
+                                row_errors[r_idx] = str(single_exc)
+
+        safe_probs = [p if p is not None else {} for p in raw_probs]
+        results: list[tuple[dict[str, Any] | None, str | None]] = []
+        for row_idx in range(len(rows)):
+            if row_idx in row_errors:
+                results.append((None, row_errors[row_idx]))
+                continue
+            r_meta = row_metas[row_idx]
+            missing_p = any(raw_probs[ri] is None for _, _, _, ris in r_meta for ri in ris)
+            if missing_p:
+                results.append((None, row_errors.get(row_idx, "unsupported")))
+                continue
+            results.append((self._assemble_row_response(r_meta, safe_probs), None))
+        return results
+
+    def __call__(self, state: Any, questions: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, Any], None]:
+        flat_items, meta_per_q = self._prepare_row_items(state, questions, base_idx=0)
+        raw_prob_runs = self._run_items(flat_items)
+        return self._assemble_row_response(meta_per_q, raw_prob_runs), None
 
 
 __all__ = [
