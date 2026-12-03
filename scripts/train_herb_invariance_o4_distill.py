@@ -891,6 +891,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     calibration_mode=arm.calibration_mode,
                     w_cal=arm.w_cal,
                     w_brier=w_brier,
+                    is_score=(str(fam.kind).lower() == "score"),
+                    w_rps=(0.5 if str(fam.kind).lower() == "score" else 0.0),
                     w_o4_kl=w_o4_kl,
                     o4_tau=o4_tau,
                     w_inv=w_inv,

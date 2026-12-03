@@ -228,3 +228,56 @@ def test_firewall_verifier_fail_closed(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="Firewall gate rejected"):
         verify_pack_firewalls([bad_dir])
+
+
+def test_stage2_diagnostics_platt_sampling_wilson_and_clopper_pearson() -> None:
+    from diag_eg2_stage2_ab import compute_arm2_vs_arm3_sampling_audit, fit_dev_and_transfer_to_sealed
+    from diag_eg2_stage2_c import wilson_ci_95
+    from diag_eg2_stage2_d import clopper_pearson_one_sided_upper
+
+    # Clopper-Pearson exact 95% upper bounds
+    assert clopper_pearson_one_sided_upper(0, 30, 0.05) == 0.09503
+    assert clopper_pearson_one_sided_upper(0, 320, 0.05) <= 0.01
+    assert clopper_pearson_one_sided_upper(1, 320, 0.05) > 0.01
+
+    # Wilson 95% binomial CI
+    lo, hi = wilson_ci_95(57, 60)
+    assert 0.85 < lo < 0.95 < hi <= 1.0
+
+    # Sampling audit & zero-leak dev Platt scaling
+    sa = compute_arm2_vs_arm3_sampling_audit(None)
+    assert sa["relative_changes_arm3_vs_arm2"]["box_weight_share_pp"] < 0.0
+    dev = [
+        {"present": True, "difficulty": "easy", "iou": 0.8, "point_in": True, "conf_logit": 2.0, "confidence": 0.88, "mask_max": 0.9},
+        {"present": True, "difficulty": "hard_distractor", "iou": 0.7, "point_in": True, "conf_logit": 1.6, "confidence": 0.83, "mask_max": 0.85},
+        {"present": False, "difficulty": "absent", "iou": 0.0, "point_in": False, "conf_logit": 0.5, "confidence": 0.62, "mask_max": 0.3},
+    ]
+    sealed = [
+        {"present": True, "difficulty": "easy", "iou": 0.75, "point_in": True, "conf_logit": 1.8, "confidence": 0.86, "mask_max": 0.88},
+        {"present": False, "difficulty": "absent", "iou": 0.0, "point_in": False, "conf_logit": 0.4, "confidence": 0.60, "mask_max": 0.3},
+    ]
+    tr = fit_dev_and_transfer_to_sealed(dev, sealed)
+    assert tr["platt_params_fit_on_dev"]["a"] > 0.0
+    assert tr["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]["absent_fp_rate"] == 0.0
+
+
+def test_her20_score_and_evidence_wire_trace() -> None:
+    if not _has_eg2_transformers():
+        pytest.skip("transformers without embedding_gemma2 module in this venv")
+    from diag_her20_wire_trace import trace_wire_end_to_end
+    from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import EmbeddingGemma2Model
+
+    hf_cfg = _build_tiny_eg2_config()
+    cfg = HerbEmbeddingGemma2Config.from_backbone_config(hf_cfg, head_width=32, sab_heads=2, sab_ffn=64, box_head_dim=32)
+    model = HerbEmbeddingGemma2(EmbeddingGemma2Model(hf_cfg), cfg)
+    proc = _SyntheticMultimodalProcessor(hf_cfg)
+    wt = trace_wire_end_to_end(model, proc, device=torch.device("cpu"), train_probe_steps=3)
+    assert wt["status"] == "PASS"
+    assert wt["head_probe_loss_decreased"] is True
+    assert wt["rps_ordinal_distance_delta"] > 0.15
+    assert wt["track1a_clef_score_preserved_order"] == ["low", "moderate", "high", "critical"]
+    assert wt["eval_scorer_areas"] == ["evidence_grounding", "ordinal_scoring"]
+    assert all(t["new_target_kept"] for t in wt["stage_edge_traces"])
+    assert not wt["stage_edge_traces"][0]["old_target_kept"]  # proves pre-fix score={"score":"2"} silently dropped
+
+

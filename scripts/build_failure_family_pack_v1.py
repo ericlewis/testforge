@@ -813,13 +813,15 @@ def _extract_family_from_clef_row(
         return None
 
     qt = str(q_spec.get("type") or row.get("task_type") or "choice").strip().lower()
-    if qt not in ("choice", "noul"):
+    if qt not in ("choice", "noul", "score"):
         return None
     q_prompt = str(q_spec.get("instructions") or q_spec.get("question") or "").strip()
     if not q_prompt:
         return None
 
-    crit = q_spec.get("criteria")
+    crit = q_spec.get("criteria") if q_spec.get("criteria") is not None else q_spec.get("levels")
+    if isinstance(crit, list) and qt == "score":
+        crit = {str(x): str(x) for x in crit}
     if not isinstance(crit, Mapping):
         return None
 
@@ -836,6 +838,22 @@ def _extract_family_from_clef_row(
         else:
             return None
         gold_id = "true" if is_true else "false"
+    elif qt == "score":
+        if len(crit) < 2 or len(crit) > 10:
+            return None
+        # Preserve strict ordinal insertion order for score rubrics!
+        items = [(str(k), str(v)) for k, v in crit.items()]
+        opts = tuple((k, v) for k, v in items)
+        key_set = {k for k, _ in items}
+        gold_raw = g_spec.get("score") if g_spec.get("score") is not None else g_spec.get("choice")
+        if gold_raw is None:
+            probs = g_spec.get("probabilities") if isinstance(g_spec.get("probabilities"), Mapping) else {}
+            if not probs:
+                return None
+            gold_raw = max(probs.items(), key=lambda kv: float(kv[1]))[0]
+        if str(gold_raw) not in key_set:
+            return None
+        gold_id = str(gold_raw)
     else:
         if len(crit) < 2 or len(crit) > 5:
             return None
@@ -1208,14 +1226,14 @@ def score_views_herb380m_o4(
     scored = 0
     with torch.inference_mode():
         for st_val, grp_rows in groups.values():
-            q_specs = [
-                {
-                    "type": r["kind"],
-                    "instructions": r["question"],
-                    "options": r["options"],
-                }
-                for r in grp_rows
-            ]
+            q_specs = []
+            for r in grp_rows:
+                qs: dict[str, Any] = {"type": r["kind"], "instructions": r["question"]}
+                if r["kind"] == "score":
+                    qs["levels"] = list(r["options"].keys())
+                else:
+                    qs["options"] = r["options"]
+                q_specs.append(qs)
             results = model.ask_many(
                 st_val,
                 q_specs,
@@ -1228,8 +1246,13 @@ def score_views_herb380m_o4(
                 slot_probs = res.get("probabilities") or {}
                 s2c = row["slot_to_choice_id"]
                 mapped: dict[str, float] = {}
-                for slot_k, cid in s2c.items():
-                    mapped[cid] = float(slot_probs.get(slot_k, 0.0))
+                for slot_idx, (slot_k, cid) in enumerate(s2c.items()):
+                    if slot_k in slot_probs:
+                        mapped[cid] = float(slot_probs[slot_k])
+                    elif row["kind"] == "score" and str(slot_idx) in slot_probs:
+                        mapped[cid] = float(slot_probs[str(slot_idx)])
+                    else:
+                        mapped[cid] = 0.0
                 tot = sum(mapped.values())
                 if tot > 0.0:
                     mapped = {cid: round(val / tot, 8) for cid, val in mapped.items()}

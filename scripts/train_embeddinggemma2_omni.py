@@ -123,13 +123,25 @@ def _extract_gold_target_vector(canon: Mapping[str, Any], opt_keys: Sequence[str
             s = sum(vec)
             if s > 0:
                 return [v / s for v in vec]
-        for key_field in ("choice", "answer", "gold_key", "label", "value"):
+        for key_field in ("choice", "score", "answer", "gold_key", "label", "value", "noul"):
             if key_field in gold and gold[key_field] is not None:
                 val = gold[key_field]
-                if isinstance(val, bool) and kind == "noul":
-                    target_key = "true" if val else "false"
-                    idx = opt_keys.index(target_key) if target_key in opt_keys else (1 if val else 0)
-                    return [1.0 if i == idx else 0.0 for i in range(k)]
+                if kind == "noul":
+                    is_true: bool | None = None
+                    if isinstance(val, bool):
+                        is_true = val
+                    elif isinstance(val, (int, float)):
+                        is_true = float(val) >= 0.5
+                    else:
+                        sv = str(val).strip().lower()
+                        if sv in ("true", "yes", "1", "present", "supported", "valid"):
+                            is_true = True
+                        elif sv in ("false", "no", "0", "absent", "unsupported", "invalid"):
+                            is_true = False
+                    if is_true is not None:
+                        target_key = "true" if is_true else "false"
+                        idx = opt_keys.index(target_key) if target_key in opt_keys else (1 if is_true else 0)
+                        return [1.0 if i == idx else 0.0 for i in range(k)]
                 s_val = str(val)
                 if s_val in opt_keys:
                     idx = opt_keys.index(s_val)
@@ -137,6 +149,9 @@ def _extract_gold_target_vector(canon: Mapping[str, Any], opt_keys: Sequence[str
                 low = [x.lower() for x in opt_keys]
                 if s_val.lower() in low:
                     idx = low.index(s_val.lower())
+                    return [1.0 if i == idx else 0.0 for i in range(k)]
+                if isinstance(val, int) and not isinstance(val, bool) and 0 <= int(val) < k:
+                    idx = int(val)
                     return [1.0 if i == idx else 0.0 for i in range(k)]
     if isinstance(gold, (int, float)) and 0 <= int(gold) < k:
         idx = int(gold)
@@ -518,6 +533,8 @@ def _compute_family_invariance_loss(
         calibration_mode="nll_brier",
         w_cal=1.0,
         w_brier=0.5,
+        is_score=(str(fam.kind).lower() == "score"),
+        w_rps=(0.5 if str(fam.kind).lower() == "score" else 0.0),
         w_o4_kl=0.0,
         w_inv=0.75,
         w_cf=1.0,

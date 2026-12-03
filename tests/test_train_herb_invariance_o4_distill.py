@@ -299,3 +299,49 @@ def test_repack_herb_export_dir_splits_head_and_backbone(tmp_path: Path) -> None
         assert tuple(rg.shape) == () and rg.dtype == torch.float32
     # Idempotent on already canonical dir
     assert repack_herb_export_dir(out_dir, base_dir) is False
+
+
+def test_score_ordered_slot_keys_and_ordinal_rps() -> None:
+    """Preserves insertion order on `score` rubric keys (preventing alphabetical scramble) & ordinal RPS."""
+    score_rows = [
+        {
+            "family_id": "score_ord_001",
+            "slice": "ordinal_scoring",
+            "split": "train",
+            "kind": "score",
+            "view_type": "base",
+            "state": {"incident": "Staging UI tweak"},
+            "question": "Rate severity",
+            "options": {"low": "low", "moderate": "moderate", "high": "high", "critical": "critical"},
+            "slot_to_choice_id": {"low": "s0", "moderate": "s1", "high": "s2", "critical": "s3"},
+            "gold_id": "s0",
+            "gold_slot": "low",
+        },
+        {
+            "family_id": "score_ord_001",
+            "slice": "ordinal_scoring",
+            "split": "train",
+            "kind": "score",
+            "view_type": "option_rename",
+            "state": {"incident": "Staging UI tweak"},
+            "question": "Rate severity",
+            "options": {"1_low": "1_low", "2_moderate": "2_moderate", "3_high": "3_high", "4_critical": "4_critical"},
+            "slot_to_choice_id": {"1_low": "s0", "2_moderate": "s1", "3_high": "s2", "4_critical": "s3"},
+            "gold_id": "s0",
+            "gold_slot": "1_low",
+        },
+    ]
+    fams = group_rows_into_families(score_rows)
+    assert len(fams) == 1
+    assert fams[0].base_view.ordered_slot_keys == ["low", "moderate", "high", "critical"]
+    assert fams[0].base_view.option_ids == ["s0", "s1", "s2", "s3"]
+    assert fams[0].invariant_views[1].ordered_slot_keys == ["1_low", "2_moderate", "3_high", "4_critical"]
+    assert fams[0].invariant_views[1].option_ids == ["s0", "s1", "s2", "s3"]
+
+    adj_logits = torch.tensor([0.0, 2.5, 0.0, 0.0])
+    far_logits = torch.tensor([0.0, 0.0, 0.0, 2.5])
+    cal_adj = compute_calibration_loss([adj_logits], gold_idx=0, is_score=True, w_rps=0.5)
+    cal_far = compute_calibration_loss([far_logits], gold_idx=0, is_score=True, w_rps=0.5)
+    assert cal_far["rps"].item() > cal_adj["rps"].item() + 0.15
+    assert cal_far["loss"].item() > cal_adj["loss"].item()
+

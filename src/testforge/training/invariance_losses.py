@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.nn.functional as F
 
-from testforge.training.losses import stable_forward_kl_from_log_probs
+from testforge.training.losses import exact_differentiable_rps, stable_forward_kl_from_log_probs
 
 INVARIANT_VIEW_PREFIXES: tuple[str, ...] = (
     "base",
@@ -74,11 +74,13 @@ class FamilyView:
 
     @property
     def ordered_slot_keys(self) -> list[str]:
-        """Exact slot key order used by `HerbForDecisions` (`sorted` on choice, `[false, true]` on noul)."""
+        """Exact slot key order: ``[false, true]`` on noul, insertion order preserved on ``score``, ``sorted`` on ``choice``."""
         keys = list(self.options.keys())
         if self.kind == "noul" and set(k.lower() for k in keys) == {"false", "true"}:
             low_to_k = {k.lower(): k for k in keys}
             return [low_to_k["false"], low_to_k["true"]]
+        if self.kind == "score":
+            return keys
         return sorted(keys, key=str)
 
     @property
@@ -184,7 +186,7 @@ def _extract_gold_id(
             gid = str(val).strip().lower()
     if gid is None and "gold_idx" in raw:
         idx = int(raw["gold_idx"])
-        keys = sorted(options.keys(), key=str) if kind != "noul" else list(options.keys())
+        keys = sorted(options.keys(), key=str) if kind not in ("noul", "score") else list(options.keys())
         if 0 <= idx < len(keys):
             gid = slot_to_choice_id[keys[idx]]
     if gid is None:
@@ -400,13 +402,15 @@ def compute_calibration_loss(
     mode: str = "nll_brier",
     nll_weight: float = 1.0,
     brier_weight: float = 1.0,
+    is_score: bool = False,
+    w_rps: float = 0.0,
     rlcd_worst_weight: float = 0.5,
     rlcd_adv_weight: float = 0.25,
 ) -> dict[str, torch.Tensor]:
     """Computes strictly proper calibration loss across a family's invariant views.
 
     Modes:
-      - `nll_brier`: mean across views of `nll_weight * NLL + brier_weight * Brier`.
+      - `nll_brier`: mean across views of `nll_weight * NLL + brier_weight * Brier (+ w_rps * RPS on score)`.
       - `rlcd_brier`: RLCD-style group-relative Brier calibration — adds worst-view Brier
         emphasis and group-relative advantage weighting so the hardest permutation / noise
         view gets stronger calibrated correction while preserving `p* = y` optimality.
@@ -422,10 +426,20 @@ def compute_calibration_loss(
     y_oh = torch.zeros_like(probs)
     y_oh[:, int(gold_idx)] = 1.0
     per_view_brier = (probs - y_oh).pow(2).sum(dim=-1)  # [M]
+    if is_score and float(w_rps) > 0.0 and stacked.shape[1] >= 2:
+        q_num = torch.full((stacked.shape[0],), int(stacked.shape[1]), dtype=torch.long, device=stacked.device)
+        per_view_rps = exact_differentiable_rps(probs, y_oh, q_num)  # [M]
+    else:
+        per_view_rps = per_view_brier.new_zeros(per_view_brier.shape)
 
     mean_nll = per_view_nll.mean()
     mean_brier = per_view_brier.mean()
-    base_loss = float(nll_weight) * mean_nll + float(brier_weight) * mean_brier
+    mean_rps = per_view_rps.mean()
+    base_loss = (
+        float(nll_weight) * mean_nll
+        + float(brier_weight) * mean_brier
+        + (float(w_rps) * mean_rps if is_score else 0.0)
+    )
 
     if mode == "rlcd_brier" and stacked.shape[0] > 1:
         # Group-relative Brier reward: views with WORSE Brier (negative advantage) receive higher weight
@@ -440,6 +454,7 @@ def compute_calibration_loss(
             float(nll_weight) * (diff_w * per_view_nll).mean()
             + float(brier_weight) * weighted_brier
             + float(rlcd_worst_weight) * worst_brier
+            + (float(w_rps) * (diff_w * per_view_rps).mean() if (is_score and float(w_rps) > 0.0) else 0.0)
         )
     elif mode in ("nll_brier", "rlcd_brier"):
         loss = base_loss
@@ -450,6 +465,7 @@ def compute_calibration_loss(
         "loss": loss,
         "nll": mean_nll.detach(),
         "brier": mean_brier.detach(),
+        "rps": mean_rps.detach(),
     }
 
 
@@ -579,6 +595,8 @@ def compute_family_total_loss(
     calibration_mode: str = "nll_brier",
     w_cal: float = 1.0,
     w_brier: float = 1.0,
+    is_score: bool = False,
+    w_rps: float = 0.0,
     w_o4_kl: float = 1.0,
     o4_tau: float = 1.0,
     w_inv: float = 1.0,
@@ -595,6 +613,8 @@ def compute_family_total_loss(
         mode=calibration_mode,
         nll_weight=1.0,
         brier_weight=w_brier,
+        is_score=is_score,
+        w_rps=w_rps,
     )
     inv = compute_multiview_invariance_loss(aligned_invariant_logits, metric=inv_metric)
 
@@ -641,6 +661,7 @@ def compute_family_total_loss(
         "cal": cal["loss"].detach(),
         "nll": cal["nll"],
         "brier": cal["brier"],
+        "rps": cal["rps"],
         "o4_kl": o4_kl.detach(),
         "inv": inv["loss"].detach(),
         "max_tv": inv["max_tv"],

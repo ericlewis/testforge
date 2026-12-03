@@ -877,6 +877,54 @@ def save_eg2_checkpoint(
     return out
 
 
+def load_eg2_checkpoint(
+    ckpt_dir: Path | str,
+    *,
+    fallback_backbone_path: str = DEFAULT_EG2_MODEL_ID,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | str = "cpu",
+) -> tuple[HerbEmbeddingGemma2, Any]:
+    """Load ``HerbEmbeddingGemma2`` and matching HF ``AutoProcessor`` from a saved checkpoint dir."""
+    from transformers import AutoModel, AutoProcessor
+
+    ckpt = Path(ckpt_dir)
+    cfg_path = ckpt / "herb_eg2_config.json"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing herb_eg2_config.json in {ckpt}")
+    cfg = HerbEmbeddingGemma2Config.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+
+    bb_dir = ckpt / "backbone"
+    bb_src = str(bb_dir) if (bb_dir / "config.json").is_file() else (
+        cfg.backbone_name_or_path if Path(cfg.backbone_name_or_path).exists() else fallback_backbone_path
+    )
+    proc_src = (
+        str(bb_dir)
+        if (bb_dir / "tokenizer.json").is_file()
+        else (cfg.backbone_name_or_path if Path(cfg.backbone_name_or_path).exists() else fallback_backbone_path)
+    )
+    proc = AutoProcessor.from_pretrained(proc_src)
+    backbone = AutoModel.from_pretrained(bb_src, dtype=dtype).to(device)
+    model = HerbEmbeddingGemma2(backbone, cfg).to(device)
+    model.head.float()
+    if model.box_head is not None:
+        model.box_head.float()
+
+    heads_path = ckpt / "herb_eg2_heads.safetensors"
+    if heads_path.is_file():
+        sd = load_file(str(heads_path), device="cpu")
+        head_sd = {k[len("head.") :]: v for k, v in sd.items() if k.startswith("head.")}
+        if head_sd:
+            model.head.load_state_dict(head_sd, strict=True)
+        box_sd = {k[len("box_head.") :]: v for k, v in sd.items() if k.startswith("box_head.")}
+        if box_sd and model.box_head is not None:
+            model.box_head.load_state_dict(box_sd, strict=True)
+        if "logit_scale" in sd:
+            with torch.no_grad():
+                model.logit_scale.copy_(sd["logit_scale"].to(device=model.logit_scale.device, dtype=model.logit_scale.dtype))
+
+    return model, proc
+
+
 __all__ = [
     "DEFAULT_EG2_MODEL_ID",
     "HerbEmbeddingGemma2",
@@ -889,6 +937,7 @@ __all__ = [
     "extract_spans_from_offsets",
     "find_image_content_spans",
     "format_eg2_prompt",
+    "load_eg2_checkpoint",
     "move_model_inputs",
     "ordered_option_pairs",
     "prepare_eg2_box_input",
