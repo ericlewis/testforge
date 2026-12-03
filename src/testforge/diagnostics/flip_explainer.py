@@ -211,8 +211,10 @@ def _rgb_grid_to_image(grid: list[list[list[int]]], fmt: str, meta: Any) -> Any:
             arr = grid
         return np.asarray(arr, dtype=dtype or np.uint8)
     if fmt == "pil":
+        from PIL import Image
+
         raw = bytes(v for row in grid for px in row for v in px[:3])
-        return type(meta).frombytes("RGB", (w, h), raw) if hasattr(type(meta), "frombytes") else meta
+        return Image.frombytes("RGB", (w, h), raw)
     return grid
 
 

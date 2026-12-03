@@ -591,6 +591,74 @@ class FlipExplainerAcceptanceTests(unittest.TestCase):
         self.assertFalse(unsupported_prep["transform_applied"])
         self.assertEqual(unsupported_prep["error"], "visual_replay_input_unchanged_or_unsupported")
 
+    def test_pil_rgb_image_preprocessor_handoff_edit_restore_and_disjoint_control(self) -> None:
+        import pytest
+
+        Image = pytest.importorskip("PIL.Image")
+
+        backend_stub = HerbEG2MechanisticBackend.__new__(HerbEG2MechanisticBackend)
+        base_img = Image.new("RGB", (8, 8), color=(20, 40, 60))
+        pert_img = base_img.copy()
+        for y in range(4, 8):
+            for x in range(4, 8):
+                pert_img.putpixel((x, y), (220, 30, 50))
+        # Also test multi-region difference outside nominated box to prove only peak box moves in edit_replay
+        pert_full_img = pert_img.copy()
+        pert_full_img.putpixel((1, 1), (99, 88, 77))
+
+        base_hash = compute_image_pixel_sha256(base_img)
+        pert_hash = compute_image_pixel_sha256(pert_img)
+        self.assertIsNotNone(base_hash)
+        self.assertNotEqual(base_hash, pert_hash)
+
+        edit_res = backend_stub.preprocess_payload_images(
+            {
+                "images": [base_img],
+                "replay_op": "edit_image_region",
+                "replay_region_box": {"top": 0.5, "left": 0.5, "bottom": 1.0, "right": 1.0},
+                "replay_source_images": [pert_full_img],
+            }
+        )
+        self.assertTrue(edit_res["transform_applied"])
+        edited_out = edit_res["images"][0]
+        self.assertIsInstance(edited_out, Image.Image)
+        self.assertEqual(edited_out.mode, "RGB")
+        self.assertEqual(edited_out.size, (8, 8))
+        # Edited pixels inside [4:8, 4:8] match pert_full_img, while untouched (1, 1) retains base pixel
+        self.assertEqual(edited_out.getpixel((6, 6)), (220, 30, 50))
+        self.assertEqual(edited_out.getpixel((1, 1)), (20, 40, 60))
+        self.assertEqual(edit_res["input_pixel_hashes"][0], pert_hash)
+
+        restore_res = backend_stub.preprocess_payload_images(
+            {
+                "images": [edited_out],
+                "replay_op": "restore_image_region",
+                "replay_region_box": {"top": 0.5, "left": 0.5, "bottom": 1.0, "right": 1.0},
+                "replay_source_images": [base_img],
+            }
+        )
+        self.assertTrue(restore_res["transform_applied"])
+        restored_out = restore_res["images"][0]
+        self.assertIsInstance(restored_out, Image.Image)
+        self.assertEqual(restore_res["input_pixel_hashes"][0], base_hash)
+        self.assertEqual(restored_out.tobytes(), base_img.tobytes())
+
+        ctrl_res = backend_stub.preprocess_payload_images(
+            {
+                "images": [base_img],
+                "replay_op": "matched_control_image_region",
+                "replay_region_box": {"top": 0.0, "left": 0.0, "bottom": 0.5, "right": 0.5},
+            }
+        )
+        self.assertTrue(ctrl_res["transform_applied"])
+        ctrl_out = ctrl_res["images"][0]
+        self.assertIsInstance(ctrl_out, Image.Image)
+        # Disjoint control modifies [0:4, 0:4] while leaving nominated [4:8, 4:8] exact baseline pixels
+        self.assertNotEqual(ctrl_out.getpixel((1, 1)), base_img.getpixel((1, 1)))
+        self.assertEqual(ctrl_out.getpixel((6, 6)), (20, 40, 60))
+        self.assertNotEqual(ctrl_res["input_pixel_hashes"][0], base_hash)
+        self.assertNotEqual(ctrl_res["input_pixel_hashes"][0], edit_res["input_pixel_hashes"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
