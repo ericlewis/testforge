@@ -345,12 +345,14 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--suite-dir is required")
 
     shard_dir = args.out_dir / "shards"
+    screen_rows: list[dict[str, Any]] | None = None
     if args.rows_file is not None:
         if str(args.kit_dir) not in sys.path:
             sys.path.insert(0, str(args.kit_dir))
         from decision_index.suite.io import read_jsonl  # type: ignore
 
-        rows = read_jsonl(args.rows_file)
+        screen_rows = list(read_jsonl(args.rows_file))
+        rows: Iterable[dict[str, Any]] = iter(screen_rows)
     else:
         rows = _load_canonical_03_rows(args.suite_dir, args.kit_dir)
     shard_paths, canonical_ids = shard_jsonl_round_robin(rows, args.gpus, shard_dir)
@@ -447,26 +449,41 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Run official decision_index score --edition 0.3
-    score_cmd = [
-        sys.executable,
-        "-m",
-        "decision_index",
-        "score",
-        "--edition",
-        "0.3",
-        "--results",
-        str(jsonl_path),
-        "--suite-dir",
-        str(args.suite_dir),
-        "--engine",
-        args.engine,
-        "--out",
-        str(args.out_dir),
-    ]
-    subprocess.run(score_cmd, env=base_env, check=True)
+    is_screen = screen_rows is not None
+    if is_screen:
+        if str(args.kit_dir) not in sys.path:
+            sys.path.insert(0, str(args.kit_dir))
+        from decision_index import editions  # type: ignore
+        from decision_index.pipeline import score_run  # type: ignore
+
+        class _SampleSuite:
+            edition = editions.get("0.3")
+
+            def rows(self, apply_exclusions: bool = False):
+                _ = apply_exclusions
+                return iter(screen_rows or [])
+
+        score_run(_SampleSuite(), jsonl_path, args.engine, args.out_dir)
+    else:
+        score_cmd = [
+            sys.executable,
+            "-m",
+            "decision_index",
+            "score",
+            "--edition",
+            "0.3",
+            "--results",
+            str(jsonl_path),
+            "--suite-dir",
+            str(args.suite_dir),
+            "--engine",
+            args.engine,
+            "--out",
+            str(args.out_dir),
+        ]
+        subprocess.run(score_cmd, env=base_env, check=True)
 
     # Validate & auto-render turnkey submission packet (strictly local)
-    is_screen = args.rows_file is not None
     report = validate_run_dir(args.out_dir, model_revision=args.revision, require_complete=not is_screen)
     if not report.ok:
         raise RuntimeError(f"Validation failed: {report.errors}")
