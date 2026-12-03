@@ -114,9 +114,10 @@ def build_shard_command(
     max_seq_len: int,
     orders: int,
     engine: str = "testforge.eval.di_herb_engine:HerbEngine",
+    batch_size: int | None = None,
 ) -> list[str]:
     """Build the exact `decision_index run --edition 0.3` CLI command for one GPU shard."""
-    return [
+    cmd = [
         python_exe,
         "-m",
         "decision_index",
@@ -135,9 +136,11 @@ def build_shard_command(
         f"max_seq_len={max_seq_len}",
         "--option",
         f"orders={orders}",
-        "--out",
-        str(shard_out_dir),
     ]
+    if batch_size is not None:
+        cmd.extend(["--option", f"batch_size={int(batch_size)}"])
+    cmd.extend(["--out", str(shard_out_dir)])
+    return cmd
 
 
 def _load_canonical_03_rows(suite_dir: Path, kit_dir: Path) -> Iterable[dict[str, Any]]:
@@ -160,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gpus", type=int, default=8)
     p.add_argument("--max-seq-len", type=int, default=32768)
     p.add_argument("--orders", type=int, default=1)
+    p.add_argument("--engine", default="testforge.eval.di_herb_engine:HerbEngine")
+    p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--hardware", default="8x NVIDIA GPU (sharded 1 GPU/process)")
     p.add_argument("--kit-commit", default="<KIT_COMMIT_SHA>")
     p.add_argument("--dry-run", action="store_true", help="Shard rows and print worker commands without running")
@@ -188,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
             revision=args.revision,
             max_seq_len=args.max_seq_len,
             orders=args.orders,
+            engine=args.engine,
+            batch_size=args.batch_size,
         )
         if args.dry_run:
             print(f"[DRY-RUN GPU {gpu_idx}] CUDA_VISIBLE_DEVICES={gpu_idx} " + " ".join(cmd))
@@ -239,6 +246,12 @@ def main(argv: list[str] | None = None) -> int:
         "0.3",
         "--results",
         str(jsonl_path),
+        "--suite-dir",
+        str(args.suite_dir),
+        "--engine",
+        args.engine,
+        "--out",
+        str(args.out_dir),
     ]
     subprocess.run(score_cmd, env=base_env, check=True)
 
