@@ -434,7 +434,7 @@ export class LinearBridgeStore {
     );
   }
 
-  getExecutionMode(defaultMode = "native_full") {
+  getExecutionMode(defaultMode = "legacy_mcp") {
     const mode = this._getMetaStr("execution_mode", defaultMode).trim() || defaultMode;
     let canaryIssues = [];
     try {
@@ -445,7 +445,7 @@ export class LinearBridgeStore {
     }
     const canaryLabel = this._getMetaStr("canary_label", "native-agent").trim();
     return {
-      execution_mode: VALID_EXECUTION_MODES.has(mode) ? mode : "native_full",
+      execution_mode: VALID_EXECUTION_MODES.has(mode) ? mode : "legacy_mcp",
       canary_issues: canaryIssues,
       canary_label: canaryLabel,
       fence_epoch: this._getMetaInt("fence_epoch", 0),
@@ -474,7 +474,7 @@ export class LinearBridgeStore {
     return this.getExecutionMode();
   }
 
-  shouldAcceptWebhookForMode(payload, defaultMode = "native_full") {
+  shouldAcceptWebhookForMode(payload, defaultMode = "legacy_mcp") {
     const cfg = this.getExecutionMode(defaultMode);
     if (cfg.execution_mode === "legacy_mcp") {
       return { accepted: false, reason: "legacy_mcp", cfg };
@@ -586,7 +586,7 @@ export class LinearBridgeStore {
     return { requeued, deadLettered };
   }
 
-  leaseDueEvents({ limit = 20, leaseMs = 900_000, nowMs = Date.now(), defaultMode = "native_full" } = {}) {
+  leaseDueEvents({ limit = 20, leaseMs = 900_000, nowMs = Date.now(), defaultMode = "legacy_mcp" } = {}) {
     const modeCfg = this.getExecutionMode(defaultMode);
     if (modeCfg.execution_mode === "legacy_mcp") {
       return [];
@@ -857,24 +857,38 @@ export class LinearBridgeStore {
     return next;
   }
 
-  nextAlarmTimestamp() {
-    const rows = this.sql
+  nextAlarmTimestamp({ includeQueued = false, nowMs = Date.now() } = {}) {
+    const candidates = [];
+    if (includeQueued) {
+      const qRows = this.sql
+        .exec("SELECT MIN(next_attempt_at) AS ts FROM events WHERE status = 'queued'")
+        .toArray();
+      if (qRows.length && qRows[0].ts != null) {
+        candidates.push(Number(qRows[0].ts));
+      }
+    }
+    const fRows = this.sql
+      .exec("SELECT MIN(lease_until) AS ts FROM events WHERE status = 'in_flight' AND lease_until IS NOT NULL")
+      .toArray();
+    if (fRows.length && fRows[0].ts != null) {
+      candidates.push(Number(fRows[0].ts));
+    }
+    const tRows = this.sql
       .exec(
-        `SELECT MIN(ts) AS next_ts FROM (
-          SELECT MIN(next_attempt_at) AS ts FROM events WHERE status = 'queued'
-          UNION ALL
-          SELECT MIN(lease_until) AS ts FROM events WHERE status = 'in_flight' AND lease_until IS NOT NULL
-          UNION ALL
-          SELECT MIN(expires_at) - ? AS ts FROM oauth_tokens WHERE refresh_token IS NOT NULL AND auth_status != 'auth_revoked'
-        ) WHERE ts IS NOT NULL`,
+        "SELECT MIN(expires_at) - ? AS ts FROM oauth_tokens WHERE refresh_token IS NOT NULL AND auth_status != 'auth_revoked'",
         OAUTH_PROACTIVE_RENEW_MS,
       )
       .toArray();
-    if (!rows.length || rows[0].next_ts == null) return null;
-    return Number(rows[0].next_ts);
+    if (tRows.length && tRows[0].ts != null) {
+      const renewTs = Number(tRows[0].ts);
+      // Never tight-loop on a transient refresh error whose renewal deadline is already in the past.
+      candidates.push(renewTs <= nowMs ? nowMs + 300_000 : renewTs);
+    }
+    if (!candidates.length) return null;
+    return Math.min(...candidates);
   }
 
-  getStats({ hubConnected = false, nowMs = Date.now(), defaultMode = "native_full" } = {}) {
+  getStats({ hubConnected = false, nowMs = Date.now(), defaultMode = "legacy_mcp" } = {}) {
     const counts = { queued: 0, in_flight: 0, acked: 0, dead_letter: 0 };
     for (const row of this.sql
       .exec("SELECT status, COUNT(*) AS cnt FROM events GROUP BY status")
@@ -953,9 +967,15 @@ export class LinearBridgeDOController {
   }
 
   async _scheduleNextAlarm() {
-    const nextTs = this.store.nextAlarmTimestamp();
-    if (nextTs && typeof this.ctx.storage?.setAlarm === "function") {
-      await this.ctx.storage.setAlarm(Math.max(this.nowFn() + 1000, nextTs));
+    const now = this.nowFn();
+    const hasSockets = this._getOpenSockets().length > 0;
+    const modeCfg = this.getExecutionMode();
+    const includeQueued = hasSockets && modeCfg.execution_mode !== "legacy_mcp";
+    const nextTs = this.store.nextAlarmTimestamp({ includeQueued, nowMs: now });
+    if (nextTs != null && typeof this.ctx.storage?.setAlarm === "function") {
+      await this.ctx.storage.setAlarm(Math.max(now + 1000, nextTs));
+    } else if (nextTs == null && typeof this.ctx.storage?.deleteAlarm === "function") {
+      await this.ctx.storage.deleteAlarm();
     }
   }
 
@@ -990,8 +1010,8 @@ export class LinearBridgeDOController {
   }
 
   _defaultMode() {
-    const raw = String(this.env?.DEFAULT_EXECUTION_MODE || "native_full").trim();
-    return VALID_EXECUTION_MODES.has(raw) ? raw : "native_full";
+    const raw = String(this.env?.DEFAULT_EXECUTION_MODE || "legacy_mcp").trim();
+    return VALID_EXECUTION_MODES.has(raw) ? raw : "legacy_mcp";
   }
 
   getExecutionMode() {

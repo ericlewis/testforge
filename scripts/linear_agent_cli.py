@@ -212,7 +212,6 @@ async def _cmd_run(args: argparse.Namespace, env: dict[str, str]) -> int:
     if not bridge_token:
         raise SystemExit("HUB_BRIDGE_TOKEN missing; cannot connect to Cloudflare Bridge DO")
 
-    extra_env = {k: v for k, v in env.items() if k in ("OPENAI_API_KEY", "HF_TOKEN", "TYPESAFE_API_KEY")}
     cfg = RunnerConfig(
         bridge_url=bridge_url,
         bridge_token=bridge_token,
@@ -226,7 +225,6 @@ async def _cmd_run(args: argparse.Namespace, env: dict[str, str]) -> int:
         heartbeat_interval_s=args.heartbeat_interval,
         pull_interval_s=args.pull_interval,
         approval_signing_secret=env.get("APPROVAL_SIGNING_SECRET") or None,
-        extra_env=extra_env,
     )
     runner = LinearAgentRunner(cfg)
 
@@ -299,7 +297,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mint.add_argument("--max-budget-usd", type=float, required=True)
     p_mint.add_argument("--target-scope", required=True)
     p_mint.add_argument("--ttl-seconds", type=int, default=1800)
-    p_mint.add_argument("--mint-source", default="founder_cli", choices=["founder_cli", "elicitation_callback"])
+    p_mint.add_argument("--mint-source", default="founder_cli", choices=["founder_cli"])
     p_mint.add_argument("--signing-secret", default="")
 
     p_con = sub.add_parser("consume-approval", help="Consume a founder-signed single-use approval")

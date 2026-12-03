@@ -255,20 +255,30 @@ class MockSqlStorage {
     if (q.startsWith("SELECT app_slug, viewer_id, viewer_name")) {
       return wrap([...this.oauthTokens.values()]);
     }
-    if (q.startsWith("SELECT MIN(ts) AS next_ts")) {
-      const renewBeforeMs = params[0] || 0;
+    if (q.startsWith("SELECT MIN(next_attempt_at) AS ts FROM events")) {
       let min = null;
       for (const r of this.events.values()) {
         if (r.status === "queued" && (min === null || r.next_attempt_at < min)) min = r.next_attempt_at;
+      }
+      return wrap([{ ts: min }]);
+    }
+    if (q.startsWith("SELECT MIN(lease_until) AS ts FROM events")) {
+      let min = null;
+      for (const r of this.events.values()) {
         if (r.status === "in_flight" && r.lease_until !== null && (min === null || r.lease_until < min)) min = r.lease_until;
       }
+      return wrap([{ ts: min }]);
+    }
+    if (q.startsWith("SELECT MIN(expires_at) - ? AS ts FROM oauth_tokens")) {
+      const renewBeforeMs = params[0] || 0;
+      let min = null;
       for (const t of this.oauthTokens.values()) {
         if (t.refresh_token && t.auth_status !== "auth_revoked") {
           const ts = t.expires_at - renewBeforeMs;
           if (min === null || ts < min) min = ts;
         }
       }
-      return wrap([{ next_ts: min }]);
+      return wrap([{ ts: min }]);
     }
     if (q.startsWith("SELECT status, COUNT(*) AS cnt FROM events")) {
       const counts = new Map();
@@ -376,6 +386,7 @@ test("POST /webhook/:appSlug rejects bad sig / stale timestamp and acks valid ev
     },
   });
   await h.init();
+  await h.doCtrl.setExecutionMode({ mode: "native_full" });
   await h.doCtrl.saveOAuthToken({
     appSlug: "chief",
     accessToken: "app-token-chief",
@@ -547,6 +558,7 @@ test("DO replay, exponential backoff, max attempts dead-letter queue, and WS rec
   const fakeWs = { readyState: 1, send: (m) => sentFrames.push(JSON.parse(m)) };
   const h = makeHarness();
   await h.init();
+  await h.doCtrl.setExecutionMode({ mode: "native_full" });
 
   const enq = await h.doCtrl.enqueueAndPush({
     appSlug: "ops",
@@ -627,11 +639,13 @@ test("signal: stop classifies as stop kind and cron trigger deduplicates per 15m
   assert.equal(c1.deduplicated, false);
   assert.equal(c2.deduplicated, true);
   assert.equal((await h.doCtrl.getHealth()).cron_checks_total, 2);
+  assert.equal(h.alarms.length, 0);
 });
 
 test("POST /webhook returns HTTP 503 when durable DO enqueue fails (Commit-Before-200)", async () => {
   const h = makeHarness();
   await h.init();
+  await h.doCtrl.setExecutionMode({ mode: "native_full" });
   const payload = {
     type: "AgentSessionEvent",
     action: "created",
@@ -682,6 +696,7 @@ test("24h OAuth token alarm proactive renewal and invalid_grant auth_revoked hea
     },
   });
   await h.init();
+  await h.doCtrl.setExecutionMode({ mode: "native_full" });
   await h.doCtrl.saveOAuthToken({
     appSlug: "chief",
     accessToken: "tok-day0",
@@ -709,12 +724,38 @@ test("24h OAuth token alarm proactive renewal and invalid_grant auth_revoked hea
   assert.equal(health.authorized_apps[0].auth_status, "auth_revoked");
 });
 
-test("Exclusive execution_mode (native_canary / legacy_mcp) and monotonic fence_epoch block split-brain drain", async () => {
+test("Exclusive execution_mode defaults to legacy_mcp and blocks split-brain drain across native_canary / legacy_mcp transitions", async () => {
   const sentFrames = [];
   const fakeWs = { readyState: 1, send: (m) => sentFrames.push(JSON.parse(m)) };
   const h = makeHarness();
   await h.init();
   h.sockets.push(fakeWs);
+
+  // Default & recovery mode MUST be legacy_mcp (zero native drain before explicit promotion)
+  const initialHealth = await (await h.callWorker(new Request("https://linear-agents.ericlewis.ai/health"))).json();
+  assert.equal(initialHealth.execution_mode, "legacy_mcp");
+  assert.equal(initialHealth.fence_epoch, 0);
+
+  const pLegacy = {
+    type: "AgentSessionEvent",
+    action: "created",
+    webhookId: "wh-default-legacy",
+    webhookTimestamp: h.now(),
+    agentSession: { id: "sess-legacy", issue: { identifier: "HER-31" } },
+  };
+  const rLegacy = JSON.stringify(pLegacy);
+  const sigLegacy = await signLinearBodyHex("whsec-chief", new TextEncoder().encode(rLegacy));
+  const resLegacy = await h.callWorker(
+    new Request("https://linear-agents.ericlewis.ai/webhook/chief", {
+      method: "POST",
+      headers: { "linear-signature": sigLegacy },
+      body: rLegacy,
+    }),
+  );
+  assert.equal(resLegacy.status, 200);
+  const jLegacy = await resLegacy.json();
+  assert.equal(jLegacy.enqueued, false);
+  assert.equal(jLegacy.skipped_mode, "legacy_mcp");
 
   // Set mode to native_canary for HER-31 / label native-agent
   const modeResp = await h.callWorker(

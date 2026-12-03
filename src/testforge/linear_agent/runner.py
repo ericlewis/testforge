@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from testforge.linear_agent.gateway import ActionGatewayServer
 from testforge.linear_agent.linear_api import BridgeClient, LinearGraphQLClient
 from testforge.linear_agent.prompts import (
     build_turn_prompt,
@@ -18,7 +20,11 @@ from testforge.linear_agent.prompts import (
     normalize_bridge_event,
     parse_elicitation_block,
 )
-from testforge.linear_agent.security import scrub_secrets
+from testforge.linear_agent.security import (
+    build_isolated_child_env,
+    scrub_secrets,
+    sign_session_fence_token,
+)
 from testforge.linear_agent.store import FenceError, LinearSessionStore
 from testforge.linear_agent.ws_client import AsyncWebSocketClient
 
@@ -42,6 +48,8 @@ class RunnerConfig:
     action_throttle_s: float = 2.5
     stop_grace_s: float = 5.0
     approval_signing_secret: str | None = None
+    gateway_secret: str = ""
+    isolated_runtime_root: Path | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
 
 
@@ -63,12 +71,19 @@ class LinearAgentRunner:
         bridge: BridgeClient | None = None,
         linear: LinearGraphQLClient | None = None,
         remote_job_reaper: RemoteJobReaper | None = None,
+        gateway: ActionGatewayServer | None = None,
     ) -> None:
         self.config = config
         self.store = store or LinearSessionStore(config.db_path)
         self.bridge = bridge or BridgeClient(config.bridge_url, config.bridge_token)
         self.linear = linear or LinearGraphQLClient(bridge_client=self.bridge)
         self.remote_job_reaper = remote_job_reaper
+        self._gateway_secret = config.gateway_secret or secrets.token_hex(32)
+        self.gateway = gateway or ActionGatewayServer(
+            self.store,
+            gateway_secret=self._gateway_secret,
+            approval_signing_secret=config.approval_signing_secret,
+        )
 
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._app_semaphores: dict[str, asyncio.Semaphore] = {
@@ -114,11 +129,12 @@ class LinearAgentRunner:
         try:
             mode_info = await self.bridge.get_mode()
             self.store.update_fence_state(
-                execution_mode=str(mode_info.get("execution_mode") or "native_full"),
+                execution_mode=str(mode_info.get("execution_mode") or "legacy_mcp"),
                 fence_epoch=int(mode_info.get("fence_epoch") or 0),
             )
         except Exception:
             pass
+        self.gateway.start()
         return rec
 
     async def _reap_remote_job(self, job: dict[str, Any]) -> None:
@@ -131,7 +147,7 @@ class LinearAgentRunner:
         if mtype in ("mode", "mode_update", "hello"):
             if "execution_mode" in msg and "fence_epoch" in msg:
                 self.store.update_fence_state(
-                    execution_mode=str(msg.get("execution_mode") or "native_full"),
+                    execution_mode=str(msg.get("execution_mode") or "legacy_mcp"),
                     fence_epoch=int(msg.get("fence_epoch") or 0),
                 )
             return
@@ -162,24 +178,27 @@ class LinearAgentRunner:
         """Main supervisor loop: startup reconciliation, WS live stream, heartbeat & HTTP pull fallback."""
         await self.startup()
         backoff_s = 1.0
-        while not self._stop_event.is_set():
-            ws_task = asyncio.create_task(self._ws_loop())
-            pull_task = asyncio.create_task(self._pull_loop())
-            done, pending = await asyncio.wait(
-                {ws_task, pull_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            for p in pending:
-                p.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for d in done:
-                _ = d.exception()
-            if self._stop_event.is_set():
-                break
-            await asyncio.sleep(backoff_s)
-            backoff_s = min(30.0, backoff_s * 1.5)
+        try:
+            while not self._stop_event.is_set():
+                ws_task = asyncio.create_task(self._ws_loop())
+                pull_task = asyncio.create_task(self._pull_loop())
+                done, pending = await asyncio.wait(
+                    {ws_task, pull_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for d in done:
+                    _ = d.exception()
+                if self._stop_event.is_set():
+                    break
+                await asyncio.sleep(backoff_s)
+                backoff_s = min(30.0, backoff_s * 1.5)
 
-        if self._inflight_tasks:
-            await asyncio.gather(*list(self._inflight_tasks), return_exceptions=True)
+            if self._inflight_tasks:
+                await asyncio.gather(*list(self._inflight_tasks), return_exceptions=True)
+        finally:
+            self.gateway.stop()
 
     async def _pull_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -526,8 +545,24 @@ class LinearAgentRunner:
             cmd.append(f"--conversation={conv_id}")
         cmd.append(f"-p={prompt}")
 
-        env = os.environ.copy()
-        env.update(self.config.extra_env)
+        gateway_url = self.gateway.start()
+        session_fence_token = sign_session_fence_token(
+            self._gateway_secret,
+            session_id=agent_session_id,
+            app_slug=app_slug,
+            fence_epoch=expected_fence_epoch,
+            expires_at_epoch_s=int(time.time()) + int(self.config.print_timeout_s) + 120,
+        )
+        runtime_root = self.config.isolated_runtime_root or (self.config.db_path.parent / "agy_isolated_homes")
+        safe_session = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in agent_session_id)[:64] or "session"
+        isolated_home = runtime_root / f"{app_slug}_{safe_session}"
+        parent_env = os.environ.copy()
+        env = build_isolated_child_env(
+            parent_env,
+            isolated_home=isolated_home,
+            gateway_url=gateway_url,
+            session_fence_token=session_fence_token,
+        )
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,

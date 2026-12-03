@@ -20,11 +20,17 @@ import pytest
 
 from testforge.linear_agent import (
     ERIC_LINEAR_USER_ID,
+    ActionGatewayServer,
     ApprovalError,
     FenceError,
+    GatewayDeniedError,
     LinearSessionStore,
+    build_isolated_child_env,
+    call_action_gateway,
     scrub_secrets,
     sign_approval_token,
+    sign_session_fence_token,
+    validate_approval_mint_source,
 )
 from testforge.linear_agent.linear_api import BridgeClient, LinearGraphQLClient
 from testforge.linear_agent.prompts import (
@@ -138,6 +144,16 @@ def test_store_rejects_bucket_paths_and_dedups(tmp_path: Path) -> None:
     db_path = tmp_path / "ext4_state.sqlite"
     store = LinearSessionStore(db_path)
 
+    # Store MUST default to legacy_mcp and fail closed until promoted
+    assert store.get_fence_state() == ("legacy_mcp", 0)
+    fenced_claim = store.try_claim_event(
+        event_id="ev-fenced", agent_session_id="sess-1", event_key="wh-0", app_slug="ops", fence_epoch=0
+    )
+    assert fenced_claim.claimed is False
+    assert "legacy_mcp" in fenced_claim.reason
+
+    store.update_fence_state(execution_mode="native_full", fence_epoch=1)
+
     r1 = store.try_claim_event(
         event_id="ev-1", agent_session_id="sess-1", event_key="wh-1", app_slug="ops", fence_epoch=1
     )
@@ -205,23 +221,27 @@ def test_action_boundary_fence_paused_worker_rollback_and_concurrent_acquisition
 
 def test_founder_only_approval_signing_replay_expiry_and_cumulative_cap(tmp_path: Path) -> None:
     store = LinearSessionStore(tmp_path / "approvals.sqlite")
+    store.update_fence_state(execution_mode="native_full", fence_epoch=1)
     secret = "test-approval-signing-secret-xyz"
     now = datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc)
 
-    # Comment text MUST never mint approvals
-    with pytest.raises(ApprovalError, match="untrusted source"):
-        store.create_approval(
-            approval_id="apr-comment",
-            issue_id="HER-31",
-            agent_session_id="sess-1",
-            app_slug="ops",
-            action_type="vast_launch",
-            max_budget_usd=20.0,
-            target_scope="offer:1",
-            mint_source="comment_text",
-            signing_secret=secret,
-            now=now,
-        )
+    # Comment text AND Linear elicitation_callback MUST never mint approvals (founder_cli only!)
+    for bad_source in ("comment_text", "elicitation_callback", "webhook"):
+        with pytest.raises(ValueError, match="founder_cli"):
+            validate_approval_mint_source(bad_source)
+        with pytest.raises(ApprovalError, match="founder_cli"):
+            store.create_approval(
+                approval_id=f"apr-{bad_source}",
+                issue_id="HER-31",
+                agent_session_id="sess-1",
+                app_slug="ops",
+                action_type="vast_launch",
+                max_budget_usd=20.0,
+                target_scope="offer:1",
+                mint_source=bad_source,
+                signing_secret=secret,
+                now=now,
+            )
 
     assert (
         extract_interactive_approval(
@@ -234,7 +254,7 @@ def test_founder_only_approval_signing_replay_expiry_and_cumulative_cap(tmp_path
         is None
     )
 
-    # Interactive elicitation selection callback with signed payload IS recognized
+    # Interactive elicitation selection payload can CARRY a pre-minted founder_cli HMAC token (never mint!)
     sig_event_payload = {
         "approval_id": "apr-1",
         "nonce": "n1",
@@ -272,7 +292,7 @@ def test_founder_only_approval_signing_replay_expiry_and_cumulative_cap(tmp_path
         max_budget_usd=30.0,
         target_scope="offer:101",
         ttl_seconds=600,
-        mint_source="elicitation_callback",
+        mint_source="founder_cli",
         signing_secret=secret,
         nonce="n1",
         now=now,
@@ -481,6 +501,7 @@ with open(log_path, "a", encoding="utf-8") as f:
 
     async def _run() -> None:
         store = LinearSessionStore(tmp_path / "runner.sqlite")
+        store.update_fence_state(execution_mode="native_full", fence_epoch=1)
         bridge = FakeBridge()
         linear = FakeLinear()
         reaped: list[str] = []
@@ -556,6 +577,7 @@ with open(log_path, "a", encoding="utf-8") as f:
             bridge=FakeBridge(),
             linear=linear,
         )
+        keepalive_runner.store.update_fence_state(execution_mode="native_full", fence_epoch=1)
         assert (
             await keepalive_runner.process_event(
                 {
@@ -600,6 +622,7 @@ with open(log_path, "a", encoding="utf-8") as f:
             linear=linear,
             remote_job_reaper=reaper,
         )
+        stop_runner.store.update_fence_state(execution_mode="native_full", fence_epoch=1)
         stop_runner.store.register_remote_job(
             job_id="vast-stop-1",
             session_id="sess-stop",
@@ -741,7 +764,7 @@ def test_bootstrap_manifest_urls_dry_run_and_cli_delegate(tmp_path: Path, capsys
     out_dry = json.loads(capsys.readouterr().out)
     assert out_dry["dry_run"] is True
 
-    # CLI mint-approval & consume-approval + mock GraphQL delegate
+    # CLI mint-approval works in legacy_mcp; consume-approval fails closed until native mode is promoted
     sec_file = tmp_path / "secrets.env"
     sec_file.write_text("APPROVAL_SIGNING_SECRET=cli-sign-secret\n", encoding="utf-8")
     db_path = tmp_path / "cli.sqlite"
@@ -774,6 +797,37 @@ def test_bootstrap_manifest_urls_dry_run_and_cli_delegate(tmp_path: Path, capsys
     )
     mint_out = json.loads(capsys.readouterr().out)
     apr = mint_out["approval"]
+    assert (
+        linear_agent_cli.main(
+            [
+                "--secrets-env",
+                str(sec_file),
+                "--db-path",
+                str(db_path),
+                "consume-approval",
+                "--approval-id",
+                "apr-cli-1",
+                "--issue",
+                "HER-31",
+                "--action-type",
+                "vast_launch",
+                "--cost-usd",
+                "25",
+                "--max-budget-usd",
+                "40",
+                "--target-scope",
+                "offer:77",
+                "--nonce",
+                apr["nonce"],
+                "--approval-sig",
+                apr["mint_sig"],
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    LinearSessionStore(db_path).update_fence_state(execution_mode="native_full", fence_epoch=1)
     assert (
         linear_agent_cli.main(
             [
@@ -909,3 +963,213 @@ def test_bootstrap_manifest_urls_dry_run_and_cli_delegate(tmp_path: Path, capsys
     assert norm["prompt_context"] == "Issue context here"
     assert norm["prompt_body"] == "Check Sparks"
     assert norm["actor_id"] == ERIC_LINEAR_USER_ID
+
+
+def test_credential_isolation_and_guarded_action_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Environment & path stripping verifies privileged secrets are never passed to agy child processes
+    isolated_home = tmp_path / "iso_home"
+    parent_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin"),
+        "HOME": "/home/real_user_should_not_leak",
+        "VAST_API_KEY": "vast-secret",
+        "HF_TOKEN": "hf_secret_12345",
+        "CLOUDFLARE_API_TOKEN": "cf-secret",
+        "HUB_BRIDGE_TOKEN": "hub-secret",
+        "APPROVAL_SIGNING_SECRET": "apr-secret",
+        "LINEAR_ADMIN_API_KEY": "lin_api_secret",
+        "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+        "TESTFORGE_SECRETS_ENV": "/home/real/.config/testforge/secrets.env",
+        "OPENAI_API_KEY": "sk-allowed-model-only",
+    }
+    child_env = build_isolated_child_env(
+        parent_env,
+        isolated_home=isolated_home,
+        gateway_url="http://127.0.0.1:9999",
+        session_fence_token="v1|s|ops|1|9999999999|abc",
+    )
+    for forbidden in (
+        "VAST_API_KEY",
+        "HF_TOKEN",
+        "CLOUDFLARE_API_TOKEN",
+        "HUB_BRIDGE_TOKEN",
+        "APPROVAL_SIGNING_SECRET",
+        "LINEAR_ADMIN_API_KEY",
+    ):
+        assert forbidden not in child_env
+    assert child_env["HOME"] == str(isolated_home)
+    assert child_env["SSH_AUTH_SOCK"] == ""
+    assert child_env["GIT_SSH_COMMAND"] == "/bin/false"
+    assert child_env["LINEAR_ACTION_GATEWAY_URL"] == "http://127.0.0.1:9999"
+    assert child_env["LINEAR_SESSION_FENCE_TOKEN"].startswith("v1|")
+
+    # 2. Live child process spawned via LinearAgentRunner sees ONLY stripped env + gateway URL,
+    #    and Guarded Action Gateway denies missing/unapproved/stale-epoch/legacy_mcp bypasses!
+    monkeypatch.setenv("VAST_API_KEY", "leak-probe-vast")
+    monkeypatch.setenv("HF_TOKEN", "hf_leak_probe_123456")
+    monkeypatch.setenv("HUB_BRIDGE_TOKEN", "leak-probe-hub")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+
+    store = LinearSessionStore(tmp_path / "gw.sqlite")
+    store.update_fence_state(execution_mode="native_full", fence_epoch=1)
+
+    dispatched: list[dict] = []
+    approval_secret = "apr-signing-secret"
+    gw_secret = "gw-signing-secret"
+    gw = ActionGatewayServer(
+        store,
+        gateway_secret=gw_secret,
+        approval_signing_secret=approval_secret,
+        handlers={"vast_launch": lambda payload: dispatched.append(payload) or {"instance": "i-42"}},
+    )
+    gw_url = gw.start()
+    try:
+        apr = store.create_approval(
+            approval_id="apr-gw-1",
+            issue_id="HER-31",
+            agent_session_id="sess-gw",
+            app_slug="ops",
+            action_type="vast_launch",
+            max_budget_usd=35.0,
+            target_scope="offer:42",
+            mint_source="founder_cli",
+            signing_secret=approval_secret,
+        )
+
+        # Missing approval fails closed (HTTP 403, handler NOT invoked)
+        tok_epoch1 = sign_session_fence_token(
+            gw_secret,
+            session_id="sess-gw",
+            app_slug="ops",
+            fence_epoch=1,
+            expires_at_epoch_s=int(time.time()) + 300,
+        )
+        with pytest.raises(GatewayDeniedError, match="403"):
+            call_action_gateway(
+                gw_url,
+                tok_epoch1,
+                {
+                    "operation_id": "op-no-apr",
+                    "action_type": "vast_launch",
+                    "issue_id": "HER-31",
+                    "target_payload": {"offer": 42},
+                },
+            )
+        assert dispatched == []
+
+        # Forged token fails closed
+        with pytest.raises(GatewayDeniedError, match="403"):
+            call_action_gateway(gw_url, "v1|sess-gw|ops|1|9999999999|deadbeef", {"operation_id": "op-1", "action_type": "vast_launch"})
+
+        # Child subprocess inspects isolated env cleanly and exercises valid gateway call
+        observed_env_path = tmp_path / "observed_child_env.json"
+        fake_agy = _make_fake_agy_script(
+            tmp_path,
+            f"""
+import urllib.request
+snap = {{
+    "HOME": os.environ.get("HOME"),
+    "VAST_API_KEY": os.environ.get("VAST_API_KEY"),
+    "HF_TOKEN": os.environ.get("HF_TOKEN"),
+    "HUB_BRIDGE_TOKEN": os.environ.get("HUB_BRIDGE_TOKEN"),
+    "SSH_AUTH_SOCK": os.environ.get("SSH_AUTH_SOCK"),
+    "GIT_SSH_COMMAND": os.environ.get("GIT_SSH_COMMAND"),
+    "LINEAR_ACTION_GATEWAY_URL": os.environ.get("LINEAR_ACTION_GATEWAY_URL"),
+    "HAS_FENCE_TOKEN": bool(os.environ.get("LINEAR_SESSION_FENCE_TOKEN")),
+}}
+req = urllib.request.Request(
+    os.environ["LINEAR_ACTION_GATEWAY_URL"] + "/v1/action",
+    data=json.dumps({{
+        "operation_id": "op-child-valid",
+        "action_type": "vast_launch",
+        "issue_id": "HER-31",
+        "approval_id": "apr-gw-1",
+        "approval_sig": {apr["mint_sig"]!r},
+        "requested_cost_usd": 20.0,
+        "target_scope": "offer:42",
+        "target_payload": {{"offer": 42}},
+    }}).encode("utf-8"),
+    method="POST",
+    headers={{
+        "Authorization": "Bearer " + os.environ["LINEAR_SESSION_FENCE_TOKEN"],
+        "Content-Type": "application/json",
+    }},
+)
+with urllib.request.urlopen(req, timeout=5) as r:
+    snap["gw_resp"] = json.loads(r.read().decode())
+with open({str(observed_env_path)!r}, "w", encoding="utf-8") as f:
+    json.dump(snap, f)
+print(json.dumps({{"event": "init", "conversation_id": "conv-gw"}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-gw", "status": "SUCCESS", "response": "ok"}}}}), flush=True)
+""",
+        )
+
+        runner = LinearAgentRunner(
+            RunnerConfig(
+                bridge_url="https://example.invalid",
+                bridge_token="parent-only-secret",
+                repo_dir=tmp_path,
+                db_path=tmp_path / "gw.sqlite",
+                agy_bin=fake_agy,
+                approval_signing_secret=approval_secret,
+                gateway_secret=gw_secret,
+            ),
+            store=store,
+            bridge=FakeBridge(mode="native_full", fence_epoch=1),
+            linear=FakeLinear(),
+            gateway=gw,
+        )
+        res = asyncio.run(
+            runner.process_event(
+                {
+                    "event_id": "ev-gw-1",
+                    "event_key": "wh-gw-1",
+                    "app_slug": "ops",
+                    "agent_session_id": "sess-gw",
+                    "issue_id": "HER-31",
+                    "prompt_body": "Launch via gateway",
+                    "fence_epoch": 1,
+                }
+            )
+        )
+        assert res == "ok"
+        snap = json.loads(observed_env_path.read_text(encoding="utf-8"))
+        assert snap["VAST_API_KEY"] is None
+        assert snap["HF_TOKEN"] is None
+        assert snap["HUB_BRIDGE_TOKEN"] is None
+        assert snap["SSH_AUTH_SOCK"] == ""
+        assert snap["GIT_SSH_COMMAND"] == "/bin/false"
+        assert snap["HAS_FENCE_TOKEN"] is True
+        assert snap["gw_resp"]["result"]["instance"] == "i-42"
+        assert len(dispatched) == 1
+
+        # Rollback / epoch advance -> stale child epoch-1 token MUST fail closed (403, handler NOT called)
+        store.acquire_mode_fence("legacy_mcp", min_expected_epoch=1)
+        apr2 = store.create_approval(
+            approval_id="apr-gw-stale",
+            issue_id="HER-31",
+            agent_session_id="sess-gw",
+            app_slug="ops",
+            action_type="vast_launch",
+            max_budget_usd=35.0,
+            target_scope="offer:43",
+            mint_source="founder_cli",
+            signing_secret=approval_secret,
+        )
+        with pytest.raises(GatewayDeniedError, match="403"):
+            call_action_gateway(
+                gw_url,
+                tok_epoch1,
+                {
+                    "operation_id": "op-stale-bypass",
+                    "action_type": "vast_launch",
+                    "issue_id": "HER-31",
+                    "approval_id": "apr-gw-stale",
+                    "approval_sig": apr2["mint_sig"],
+                    "requested_cost_usd": 10.0,
+                    "target_scope": "offer:43",
+                    "target_payload": {"offer": 43},
+                },
+            )
+        assert len(dispatched) == 1
+    finally:
+        gw.stop()

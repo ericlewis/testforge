@@ -166,3 +166,142 @@ def upsert_env_vars(path: Path, updates: dict[str, str]) -> None:
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+PRIVILEGED_ENV_KEYS = frozenset(
+    {
+        "VAST_API_KEY",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HIVE_STATUS_TOKEN",
+        "HUB_BRIDGE_TOKEN",
+        "APPROVAL_SIGNING_SECRET",
+        "LINEAR_ADMIN_API_KEY",
+        "LINEAR_API_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "TYPESAFE_API_KEY",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "TESTFORGE_SECRETS_ENV",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    }
+)
+
+PRIVILEGED_ENV_PREFIXES = ("CF_", "AWS_", "VAST_", "HF_", "LINEAR_", "GCP_", "SSH_")
+SAFE_CHILD_PASSTHROUGH_KEYS = ("PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "TMPDIR", "PYTHONUNBUFFERED", "OPENAI_API_KEY")
+
+
+def validate_approval_mint_source(source: str) -> str:
+    """Allow ONLY `founder_cli` to mint single-use approvals (never Linear callbacks or comment text)."""
+    cleaned = str(source or "").strip()
+    if cleaned != "founder_cli":
+        raise ValueError(
+            f"Approvals may ONLY be minted via explicit local `founder_cli` channel, got {cleaned!r}"
+        )
+    return cleaned
+
+
+def sign_session_fence_token(
+    secret: str,
+    *,
+    session_id: str,
+    app_slug: str,
+    fence_epoch: int,
+    expires_at_epoch_s: int,
+) -> str:
+    """Mint a short-lived HMAC token binding an `agy` child turn to `(session_id, app_slug, fence_epoch)`."""
+    key = str(secret or "").encode("utf-8")
+    if not key:
+        raise ValueError("Gateway signing secret must be non-empty")
+    body = f"v1|{session_id}|{app_slug}|{int(fence_epoch)}|{int(expires_at_epoch_s)}"
+    sig = hmac.new(key, body.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{body}|{sig}"
+
+
+def verify_session_fence_token(
+    secret: str,
+    token: str,
+    *,
+    now_epoch_s: int | None = None,
+) -> dict[str, Any]:
+    """Verify a short-lived child session fence token against HMAC + expiry."""
+    import time
+
+    parts = str(token or "").strip().split("|")
+    if len(parts) != 6 or parts[0] != "v1":
+        raise ValueError("Malformed session fence token")
+    _, session_id, app_slug, epoch_s, exp_s, provided_sig = parts
+    try:
+        fence_epoch = int(epoch_s)
+        expires_at = int(exp_s)
+    except ValueError as exc:
+        raise ValueError("Invalid numeric fields in session fence token") from exc
+    cur_s = int(now_epoch_s if now_epoch_s is not None else time.time())
+    if expires_at < cur_s:
+        raise ValueError("Session fence token expired")
+    expected = sign_session_fence_token(
+        secret,
+        session_id=session_id,
+        app_slug=app_slug,
+        fence_epoch=fence_epoch,
+        expires_at_epoch_s=expires_at,
+    ).rsplit("|", 1)[1]
+    if not hmac.compare_digest(expected, provided_sig):
+        raise ValueError("Session fence token HMAC mismatch")
+    return {
+        "session_id": session_id,
+        "app_slug": app_slug,
+        "fence_epoch": fence_epoch,
+        "expires_at_epoch_s": expires_at,
+    }
+
+
+def build_isolated_child_env(
+    parent_env: dict[str, str],
+    *,
+    isolated_home: Path,
+    gateway_url: str,
+    session_fence_token: str,
+) -> dict[str, str]:
+    """Build a credential-stripped environment for `--dangerously-skip-permissions` `agy` child processes.
+
+    Strips SSH sockets, host secret paths (`HOME`, `XDG_CONFIG_HOME`, `HF_HOME`, `VAST_CONFIG_DIR`),
+    and all Vast/HF/CF/Linear/SSH tokens so privileged side effects can ONLY pass through
+    `LINEAR_ACTION_GATEWAY_URL` + `LINEAR_SESSION_FENCE_TOKEN`.
+    """
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    os.chmod(isolated_home, 0o700)
+    cfg_dir = isolated_home / ".config"
+    cache_dir = isolated_home / ".cache"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    env: dict[str, str] = {}
+    for key in SAFE_CHILD_PASSTHROUGH_KEYS:
+        val = parent_env.get(key)
+        if val:
+            env[key] = val
+
+    # Defense-in-depth scrub if any key slipped in
+    for key in list(env.keys()):
+        if key in PRIVILEGED_ENV_KEYS or key.startswith(PRIVILEGED_ENV_PREFIXES):
+            env.pop(key, None)
+
+    env["HOME"] = str(isolated_home)
+    env["XDG_CONFIG_HOME"] = str(cfg_dir)
+    env["XDG_CACHE_HOME"] = str(cache_dir)
+    env["HF_HOME"] = str(cache_dir / "huggingface")
+    env["HF_TOKEN_PATH"] = str(isolated_home / "disabled_hf_token")
+    env["VAST_CONFIG_DIR"] = str(cfg_dir / "vastai")
+    env["CLOUDFLARE_HOME"] = str(cfg_dir / "cloudflare")
+    env["GIT_SSH_COMMAND"] = "/bin/false"
+    env["SSH_AUTH_SOCK"] = ""
+    env["TESTFORGE_SECRETS_ENV"] = str(isolated_home / "disabled_secrets.env")
+    env["LINEAR_ACTION_GATEWAY_URL"] = gateway_url
+    env["LINEAR_SESSION_FENCE_TOKEN"] = session_fence_token
+    return env

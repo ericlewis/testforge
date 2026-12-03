@@ -20,7 +20,7 @@ from testforge.linear_agent.security import (
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "testforge" / "linear_agent_sessions.sqlite"
 VALID_CANCEL_POLICIES = frozenset({"detach_continue", "stop_reap"})
 VALID_EXECUTION_MODES = frozenset({"legacy_mcp", "native_canary", "native_full"})
-VALID_APPROVAL_MINT_SOURCES = frozenset({"founder_cli", "elicitation_callback"})
+VALID_APPROVAL_MINT_SOURCES = frozenset({"founder_cli"})
 
 
 class ApprovalError(ValueError):
@@ -199,12 +199,12 @@ class LinearSessionStore:
 
     def get_fence_state(self) -> tuple[str, int]:
         with self._connect() as conn:
-            mode = self._get_meta(conn, "execution_mode", "native_full")
+            mode = self._get_meta(conn, "execution_mode", "legacy_mcp")
             epoch = int(self._get_meta(conn, "fence_epoch", "0") or 0)
             return mode, epoch
 
     def update_fence_state(self, *, execution_mode: str, fence_epoch: int) -> None:
-        mode = str(execution_mode or "native_full").strip()
+        mode = str(execution_mode or "legacy_mcp").strip()
         if mode not in VALID_EXECUTION_MODES:
             raise ValueError(f"Unsupported execution_mode: {mode!r}")
         with self._connect() as conn:
@@ -224,7 +224,7 @@ class LinearSessionStore:
             conn.execute("BEGIN IMMEDIATE")
             cur_epoch = int(self._get_meta(conn, "fence_epoch", "0") or 0)
             if min_expected_epoch is not None and cur_epoch != int(min_expected_epoch):
-                cur_mode = self._get_meta(conn, "execution_mode", "native_full")
+                cur_mode = self._get_meta(conn, "execution_mode", "legacy_mcp")
                 conn.execute("ROLLBACK")
                 raise FenceError(
                     f"Concurrent mode transition conflict: expected epoch {min_expected_epoch}, saw {cur_epoch} ({cur_mode})"
@@ -246,7 +246,7 @@ class LinearSessionStore:
     def _check_fence_conn(
         self, conn: sqlite3.Connection, expected_fence_epoch: int | None = None
     ) -> tuple[str, int]:
-        cur_mode = self._get_meta(conn, "execution_mode", "native_full")
+        cur_mode = self._get_meta(conn, "execution_mode", "legacy_mcp")
         cur_epoch = int(self._get_meta(conn, "fence_epoch", "0") or 0)
         if cur_mode == "legacy_mcp":
             raise FenceError(f"Operation fenced: execution_mode={cur_mode} at epoch={cur_epoch}")
@@ -269,7 +269,7 @@ class LinearSessionStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                cur_mode = self._get_meta(conn, "execution_mode", "native_full")
+                cur_mode = self._get_meta(conn, "execution_mode", "legacy_mcp")
                 cur_epoch = int(self._get_meta(conn, "fence_epoch", "0") or 0)
                 if cur_mode == "legacy_mcp" or int(fence_epoch) < cur_epoch:
                     conn.execute("ROLLBACK")
@@ -406,7 +406,7 @@ class LinearSessionStore:
         source = str(mint_source or "").strip()
         if source not in VALID_APPROVAL_MINT_SOURCES:
             raise ApprovalError(
-                f"Approvals cannot be minted from untrusted source {source!r}; require interactive founder_cli or elicitation_callback"
+                f"Approvals cannot be minted from untrusted source {source!r}; require explicit founder_cli channel only"
             )
         cur_nonce = str(nonce or generate_nonce()).strip()
         sig = str(mint_sig or "").strip() or None

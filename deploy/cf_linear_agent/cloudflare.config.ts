@@ -37,6 +37,7 @@ export default {
     },
   },
   vars: {
+    DEFAULT_EXECUTION_MODE: "legacy_mcp",
     LINEAR_ALLOWED_APPS: "chief,science,ops,gtm",
     LINEAR_OAUTH_SCOPES: "read,write,app:assignable,app:mentionable",
     HUB_LEASE_MS: "900000",
