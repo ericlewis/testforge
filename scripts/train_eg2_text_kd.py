@@ -315,6 +315,8 @@ def load_english_text_kd_corpus(
     max_per_source: int = 24000,
     max_state_chars: int = 8000,
     filter_english: bool = True,
+    include_herb380_v2: bool = False,
+    require_kd: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Load English-primary Stage 1/2/3/allow380/h380v2 + Entity + FailureFamily sharded per rank."""
     items: list[dict[str, Any]] = []
@@ -374,6 +376,8 @@ def load_english_text_kd_corpus(
                             continue
                         item = parsed_example_to_eg2_item(ex, max_state_chars=max_state_chars)
                         if item is None:
+                            continue
+                        if require_kd and item.get("teacher_map") is None:
                             continue
                         items.append(item)
                         source_counts[tag] = source_counts.get(tag, 0) + 1
@@ -437,6 +441,8 @@ def load_english_text_kd_corpus(
                         item = parsed_example_to_eg2_item(ex, max_state_chars=max_state_chars)
                         if item is None:
                             continue
+                        if require_kd and item.get("teacher_map") is None:
+                            continue
                         items.append(item)
                         source_counts[tag] = source_counts.get(tag, 0) + 1
                 seen += 1
@@ -447,8 +453,9 @@ def load_english_text_kd_corpus(
         _stream_pq(f"stage3_{tag}", data_root / "stage3_ready" / fn, max(4000, max_per_source // 3), exclude_seed9115=True)
     for tag, fn in EXTRA_KD_FILES:
         _stream_pq(tag, data_root / "stage3_ready" / fn, max_per_source, exclude_seed9115=True)
-    for tag, fn in HERB380_V2_FILES:
-        _stream_pq(tag, data_root / fn, max_per_source, exclude_seed9115=True)
+    if include_herb380_v2:
+        for tag, fn in HERB380_V2_FILES:
+            _stream_pq(tag, data_root / fn, max_per_source, exclude_seed9115=True)
     _stream_pq("replay_longctx", data_root / "replay/replay_longctx_48000.parquet", max_per_source // 2)
 
     _stream_jsonl("entity_other", data_root / "data_packs/entity_other_v1/train.jsonl", repeat=2)
@@ -654,10 +661,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--short-bs", type=int, default=16)
     p.add_argument("--med-bs", type=int, default=8)
     p.add_argument("--long-bs", type=int, default=4)
+    p.add_argument("--max-batch-tokens", type=int, default=9600)
+    p.add_argument("--max-fwd-tokens", type=int, default=12000)
     p.add_argument("--max-seq-len", type=int, default=3072)
     p.add_argument("--max-state-chars", type=int, default=9000)
     p.add_argument("--max-per-source", type=int, default=24000)
     p.add_argument("--lr-trunk", type=float, default=2.5e-5)
+    p.add_argument("--llrd", type=float, default=1.0)
+    p.add_argument("--embed-lr-mult", type=float, default=-1.0)
     p.add_argument("--lr-head", type=float, default=4.0e-4)
     p.add_argument("--warmup-steps", type=int, default=120)
     p.add_argument("--weight-decay", type=float, default=0.01)
@@ -672,6 +683,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=20261203)
     p.add_argument("--grad-checkpoint", action="store_true")
     p.add_argument("--include-non-english", action="store_true")
+    p.add_argument("--include-herb380-v2", action="store_true")
+    p.add_argument("--allow-non-kd", action="store_true")
     return p
 
 
@@ -719,6 +732,8 @@ def main(argv: list[str] | None = None) -> int:
         lr_towers=0.0,
         lr_head=float(args.lr_head),
         weight_decay=float(args.weight_decay),
+        llrd=float(args.llrd),
+        embed_lr_mult=(None if float(args.embed_lr_mult) < 0.0 else float(args.embed_lr_mult)),
     )
     leaked = audit_zero_wd_names(param_groups)
     if leaked:
@@ -740,6 +755,8 @@ def main(argv: list[str] | None = None) -> int:
         max_per_source=int(args.max_per_source),
         max_state_chars=int(args.max_state_chars),
         filter_english=not bool(args.include_non_english),
+        include_herb380_v2=bool(args.include_herb380_v2),
+        require_kd=not bool(args.allow_non_kd),
     )
     if not items:
         raise RuntimeError(f"Rank {rank}: loaded zero English training items from {args.data_root}")
@@ -757,6 +774,7 @@ def main(argv: list[str] | None = None) -> int:
         short_bs=int(args.short_bs),
         med_bs=int(args.med_bs),
         long_bs=int(args.long_bs),
+        max_batch_tokens=int(args.max_batch_tokens),
         max_seq_len=int(args.max_seq_len),
     )
     b_idx = 0
@@ -787,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
                     short_bs=int(args.short_bs),
                     med_bs=int(args.med_bs),
                     long_bs=int(args.long_bs),
+                    max_batch_tokens=int(args.max_batch_tokens),
                     max_seq_len=int(args.max_seq_len),
                 )
                 b_idx = 0
@@ -807,6 +826,7 @@ def main(argv: list[str] | None = None) -> int:
                 js_weight=float(args.js_weight),
                 js_pairs=int(args.js_pairs),
                 backward_scale=1.0 / float(accum),
+                max_fwd_tokens=int(args.max_fwd_tokens),
             )
             for k in agg_stats:
                 agg_stats[k] += st[k] / float(accum)
@@ -825,7 +845,8 @@ def main(argv: list[str] | None = None) -> int:
             rate = step / max(elapsed, 1e-3)
             eta = (int(args.steps) - step) / max(rate, 1e-6)
             lr_by_name = {str(pg.get("name", "")): float(pg["lr"]) for pg in optimizer.param_groups}
-            t_lr = lr_by_name.get("trunk_decay", float(optimizer.param_groups[0]["lr"]))
+            trunk_lrs = [float(pg["lr"]) for pg in optimizer.param_groups if str(pg.get("name", "")).startswith("trunk")]
+            t_lr = max(trunk_lrs) if trunk_lrs else float(optimizer.param_groups[0]["lr"])
             h_lr = lr_by_name.get("head_decay", float(optimizer.param_groups[0]["lr"]))
             print(
                 f"[eg2_text_kd] step {step}/{args.steps} lr_trunk={t_lr:.2e} lr_head={h_lr:.2e} "
