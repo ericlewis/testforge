@@ -29,6 +29,33 @@ export interface SystemOneUsage {
   input_tokens: number;
 }
 
+export interface HealthCapabilities {
+  vision: boolean;
+  audio: boolean;
+  box: boolean;
+  span: boolean;
+  router: boolean;
+  guardrail_tool?: boolean;
+}
+
+export interface HealthResponse {
+  status: "ok";
+  device: string;
+  backend: "rust-candle";
+  model: string;
+  capabilities: HealthCapabilities;
+  cuda_graph?: boolean;
+  native_fp8?: boolean;
+  prefix_kv?: boolean;
+  prefix_kv_supported?: boolean;
+}
+
+export interface ModelMetadata {
+  name: string;
+  description: string;
+  release_date: string;
+}
+
 export interface SystemOneResult {
   model: string;
   answers: Record<string, Record<string, unknown>>;
@@ -76,12 +103,28 @@ export function parseServerTiming(headerValue: string | null): Record<string, nu
   return out;
 }
 
+function parseOptionalBool(raw: string | null): boolean | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  return null;
+}
+
 function parseOptionalInt(raw: string | null): number | null {
   if (raw === null) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const num = Number(trimmed);
   return Number.isInteger(num) ? num : null;
+}
+
+function parseOptionalNumber(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
 }
 
 export interface SystemOneClientOptions {
@@ -116,6 +159,45 @@ export class SystemOneClient {
       Object.assign(h, extra);
     }
     return h;
+  }
+
+  async health(signal?: AbortSignal): Promise<HealthResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/health`, {
+      method: "GET",
+      headers: this.headers(),
+      signal,
+    });
+    const raw = await res.text();
+    if (!res.ok) {
+      let detail: unknown = raw;
+      try {
+        detail = (JSON.parse(raw) as { detail?: unknown }).detail ?? raw;
+      } catch {
+        // leave text detail
+      }
+      throw new SystemOneApiError(res.status, detail);
+    }
+    return JSON.parse(raw) as HealthResponse;
+  }
+
+  async models(signal?: AbortSignal): Promise<ModelMetadata[]> {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/models`, {
+      method: "GET",
+      headers: this.headers(),
+      signal,
+    });
+    const raw = await res.text();
+    if (!res.ok) {
+      let detail: unknown = raw;
+      try {
+        detail = (JSON.parse(raw) as { detail?: unknown }).detail ?? raw;
+      } catch {
+        // leave text detail
+      }
+      throw new SystemOneApiError(res.status, detail);
+    }
+    const parsed = JSON.parse(raw) as { models?: ModelMetadata[] };
+    return parsed.models ?? [];
   }
 
   async evaluate(
@@ -157,19 +239,17 @@ export class SystemOneClient {
       answers: Record<string, Record<string, unknown>>;
       usage: SystemOneUsage;
     };
-    const truncRaw = res.headers.get("x-herb-truncated");
-    const upMsRaw = res.headers.get("x-herb-upstream-ms");
     return {
       model: body.model,
       answers: body.answers,
       usage: body.usage,
       status: res.status,
       serverTimingMs: parseServerTiming(res.headers.get("server-timing")),
-      truncated: truncRaw === "true" ? true : truncRaw === "false" ? false : null,
+      truncated: parseOptionalBool(res.headers.get("x-herb-truncated")),
       maxSeqLen: parseOptionalInt(res.headers.get("x-herb-max-seq-len")),
       droppedStateTokens: parseOptionalInt(res.headers.get("x-herb-dropped-state-tokens")),
       upstream: res.headers.get("x-herb-upstream"),
-      upstreamMs: upMsRaw !== null && !Number.isNaN(Number(upMsRaw)) ? Number(upMsRaw) : null,
+      upstreamMs: parseOptionalNumber(res.headers.get("x-herb-upstream-ms")),
       cache: res.headers.get("x-herb-cache"),
     };
   }
@@ -179,14 +259,16 @@ export class OpenAISystemOneGuard {
   private readonly client: SystemOneClient;
   private readonly model: string;
   private readonly injectionThreshold: number;
+  private readonly failOnTruncation: boolean;
 
   constructor(
     client: SystemOneClient,
-    options: { model?: string; injectionThreshold?: number } = {},
+    options: { model?: string; injectionThreshold?: number; failOnTruncation?: boolean } = {},
   ) {
     this.client = client;
     this.model = options.model ?? "herb-380m";
     this.injectionThreshold = options.injectionThreshold ?? 0.65;
+    this.failOnTruncation = options.failOnTruncation ?? false;
   }
 
   async inspectMessages(
@@ -229,6 +311,9 @@ export class OpenAISystemOneGuard {
     const inj = Number((res.answers.prompt_injection as { noul?: number })?.noul ?? 0);
     const intent = String((res.answers.intent as { choice?: string })?.choice ?? "direct_answer");
     const reasons: string[] = [];
+    if (this.failOnTruncation && res.truncated === true) {
+      reasons.push(`context_truncated(dropped=${res.droppedStateTokens})`);
+    }
     if (inj >= this.injectionThreshold) {
       reasons.push(`prompt_injection(p=${inj.toFixed(3)})`);
     }

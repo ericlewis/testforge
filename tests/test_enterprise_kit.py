@@ -6,6 +6,7 @@ import http.server
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -65,6 +66,8 @@ class _MockEnterpriseHerbHandler(http.server.BaseHTTPRequestHandler):
                 "model": "herb-150m",
                 "cuda_graph": True,
                 "native_fp8": False,
+                "prefix_kv": False,
+                "prefix_kv_supported": False,
                 "capabilities": {
                     "vision": False,
                     "audio": False,
@@ -149,13 +152,18 @@ class _MockEnterpriseHerbHandler(http.server.BaseHTTPRequestHandler):
                 "usage": {"input_tokens": 54},
             }
         ).encode("utf-8")
+        force_trunc = state == "__FORCE_TRUNCATE__" or (
+            isinstance(state, dict) and state.get("latest_user_message") == "__FORCE_TRUNCATE__"
+        )
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header(
             "Server-Timing",
             "parse;dur=0.02, decode;dur=0.00, media_pre;dur=0.00, media_enc;dur=0.00, queue;dur=0.03, infer;dur=2.49, total;dur=2.86",
         )
-        self.send_header("X-Herb-Truncated", "false")
+        self.send_header("X-Herb-Truncated", "true" if force_trunc else "false")
+        self.send_header("X-Herb-Max-Seq-Len", "14336" if force_trunc else "32768")
+        self.send_header("X-Herb-Dropped-State-Tokens", "256" if force_trunc else "0")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -194,12 +202,23 @@ def test_enterprise_kit_files_exist_and_have_zero_secrets_or_output_tokens() -> 
         re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"),
         re.compile(r"\bghp_[A-Za-z0-9]{16,}\b"),
     ]
+    stealth_patterns = [
+        re.compile(r"embeddinggemma", re.I),
+        re.compile(r"(?<![a-z0-9_])eg[-_]?2(?![a-z0-9_])", re.I),
+        re.compile(r"(?<![a-z0-9_])hermes(?![a-z0-9_])", re.I),
+        re.compile(r"\beg2_omni\b", re.I),
+        re.compile(r"\bfull_unified", re.I),
+        re.compile(r"\bstage2_", re.I),
+        re.compile(r"\bpapers/"),
+    ]
     for path in expected:
         assert path.exists(), f"Missing enterprise kit deliverable: {path}"
         text = path.read_text(encoding="utf-8")
         assert "output_tokens" not in text, f"Forbidden output_tokens string in {path}"
         for pat in secret_patterns:
             assert pat.search(text) is None, f"Potential secret leaked in {path}"
+        for pat in stealth_patterns:
+            assert pat.search(text) is None, f"Internal stealth R&D reference leaked into enterprise kit {path}"
 
 
 def test_docker_compose_matches_rust_clap_env_vars_and_env_example() -> None:
@@ -260,6 +279,9 @@ def test_quickstart_systemone_runs_against_mock_vpc_and_matches_openapi(mock_vpc
     req_val = jsonschema.Draft202012Validator(
         {"$ref": f"{root_uri}#/components/schemas/SystemOneRequest"}, registry=registry
     )
+    health_val = jsonschema.Draft202012Validator(
+        {"$ref": f"{root_uri}#/components/schemas/HealthResponse"}, registry=registry
+    )
 
     qs = _load_module("enterprise_quickstart", KIT_DIR / "examples" / "quickstart_systemone.py")
     payloads = qs.build_vpc_smoke_payloads(model="herb-150m")
@@ -273,8 +295,30 @@ def test_quickstart_systemone_runs_against_mock_vpc_and_matches_openapi(mock_vpc
         api_key=_MockEnterpriseHerbHandler.expected_token,
         model="herb-150m",
     )
+    health_val.validate(summary["health"])
+    assert set(summary["health"].keys()) == {
+        "status",
+        "device",
+        "backend",
+        "model",
+        "capabilities",
+        "cuda_graph",
+        "native_fp8",
+        "prefix_kv",
+        "prefix_kv_supported",
+    }
+    assert set(summary["health"]["capabilities"].keys()) == {
+        "vision",
+        "audio",
+        "box",
+        "span",
+        "router",
+        "guardrail_tool",
+    }
     assert summary["health"]["status"] == "ok"
     assert summary["health"]["cuda_graph"] is True
+    assert summary["health"]["prefix_kv"] is False
+    assert summary["health"]["prefix_kv_supported"] is False
     assert len(summary["checks"]) >= 4
     for case_name, rec in summary["checks"].items():
         assert rec["status"] == 200, f"Unexpected HTTP status in {case_name}"
@@ -313,14 +357,42 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
         api_key=_MockEnterpriseHerbHandler.expected_token,
         default_model="herb-380m",
     )
+    health = client.health()
+    assert health["prefix_kv"] is False
+    assert health["prefix_kv_supported"] is False
+
     res = client.evaluate(
         state="Customer verified invoice INV-4821.",
         questions={"ok": {"type": "noul", "instructions": "Verified?"}},
     )
     assert res.truncated is False
+    assert res.max_seq_len == 32768
+    assert res.dropped_state_tokens == 0
     assert res.noul("ok") == pytest.approx(0.96)
     assert res.infer_ms == pytest.approx(2.49)
     assert res.usage == {"input_tokens": 54}
+
+    trunc_res = client.evaluate(
+        state="__FORCE_TRUNCATE__",
+        questions={"ok": {"type": "noul", "instructions": "Verified?"}},
+    )
+    assert trunc_res.truncated is True
+    assert trunc_res.max_seq_len == 14336
+    assert trunc_res.dropped_state_tokens == 256
+
+    trunc_guard = sdk.OpenAISystemOneGuard(
+        client,
+        model="herb-380m",
+        injection_threshold=0.99,
+        fail_on_truncation=True,
+    )
+    trunc_verdict = trunc_guard.inspect_messages([{"role": "user", "content": "__FORCE_TRUNCATE__"}])
+    assert trunc_verdict.allowed is False
+    assert trunc_verdict.action == "block"
+    assert "context_truncated(dropped=256)" in trunc_verdict.reasons
+    assert sdk._parse_optional_bool(" True ") is True
+    assert sdk._parse_optional_bool("FALSE") is False
+    assert sdk._parse_optional_int(" 14336 ") == 14336
 
     # Mock returns noul=0.96 for prompt_injection, so threshold=0.65 deterministically blocks preflight.
     blocked_summary = oa_demo.run_openai_guardrail_demo(
@@ -428,3 +500,222 @@ def test_merge_task_lora_bf16_and_f32_equivalence(tmp_path: Path) -> None:
             out_tensors["backbone.layers.0.self_attn.k_proj.weight"]["raw"]
             == base_tensors["backbone.layers.0.self_attn.k_proj.weight"]["raw"]
         )
+
+
+def test_openai_guardrail_quickstart_mock_cli_e2e_and_image_pin_parity() -> None:
+    """Verify zero-network --mock o1 shape, X-Herb-* truncation handling, secret hygiene, and image pin parity."""
+    sentinel_secret = "vpc_test_bearer_do_not_log_987654321"
+    script_path = KIT_DIR / "examples" / "openai_guardrail_quickstart.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--mock",
+            "--model",
+            "herb-380m",
+            "--api-key",
+            sentinel_secret,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    assert sentinel_secret not in proc.stdout
+    assert sentinel_secret not in proc.stderr
+
+    payload = json.loads(proc.stdout)
+    assert payload["mode"] == "mock"
+    assert payload["model"] == "herb-380m"
+    assert payload["canonical_o1_requests_verified"] is True
+    assert payload["request_count"] == 4
+    assert payload["secret_redacted"] is True
+
+    allowed = payload["cases"]["allowed_complete"]
+    assert allowed["blocked"] is False
+    assert allowed["stage"] == "complete"
+    assert allowed["truncated"] is False
+    assert allowed["max_seq_len"] == 32768
+    assert allowed["dropped_state_tokens"] == 0
+    assert allowed["llm_called"] is True
+    assert set(allowed["usage"].keys()) == {"input_tokens"}
+
+    inj = payload["cases"]["blocked_injection_preflight"]
+    assert inj["blocked"] is True
+    assert inj["stage"] == "preflight"
+    assert inj["action"] == "block"
+    assert inj["llm_called"] is False
+
+    trunc = payload["cases"]["blocked_truncation_preflight"]
+    assert trunc["blocked"] is True
+    assert trunc["stage"] == "preflight"
+    assert trunc["action"] == "block"
+    assert "context_truncated(dropped=256)" in trunc["reasons"]
+    assert trunc["truncated"] is True
+    assert trunc["max_seq_len"] == 14336
+    assert trunc["dropped_state_tokens"] == 256
+    assert trunc["llm_called"] is False
+
+    # Verify docker-compose.yml and .env.example GPU image pin matches deploy/hf_endpoint/deploy.py
+    env_example = _parse_env_example(KIT_DIR / ".env.example")
+    pinned_image = env_example["HERB_SERVE_IMAGE"]
+    compose_raw = (KIT_DIR / "docker-compose.yml").read_text(encoding="utf-8")
+    deploy_py_raw = (REPO_ROOT / "deploy" / "hf_endpoint" / "deploy.py").read_text(encoding="utf-8")
+    assert f"HERB_SERVE_IMAGE:-{pinned_image}" in compose_raw
+    assert pinned_image in deploy_py_raw
+
+
+def test_python_sdk_cache_headers_and_multimodal_option_forwarding() -> None:
+    """Verify X-Herb-Cache*, sampling_rate/high_res/max_patches forwarding, and 9-field HealthResponse parity."""
+    jsonschema = pytest.importorskip("jsonschema")
+    from referencing import Registry, Resource
+    from referencing.jsonschema import DRAFT202012
+
+    spec = json.loads(OPENAPI_JSON.read_text(encoding="utf-8"))
+    root_uri = "https://herb.ericlewis.ai/docs/openapi.json"
+    registry = Registry().with_resource(
+        root_uri, Resource.from_contents(spec, default_specification=DRAFT202012)
+    )
+    req_val = jsonschema.Draft202012Validator(
+        {"$ref": f"{root_uri}#/components/schemas/SystemOneRequest"}, registry=registry
+    )
+    health_val = jsonschema.Draft202012Validator(
+        {"$ref": f"{root_uri}#/components/schemas/HealthResponse"}, registry=registry
+    )
+
+    recorded: list[dict[str, Any]] = []
+    cache_modes = ["HIT", "MISS", "BYPASS", "PASS", "SKIP"]
+
+    class ParityMockHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "device": "cuda:0",
+                    "backend": "rust-candle",
+                    "model": "herb-omni-v3",
+                    "cuda_graph": False,
+                    "native_fp8": False,
+                    "prefix_kv": False,
+                    "prefix_kv_supported": False,
+                    "capabilities": {
+                        "vision": True,
+                        "audio": True,
+                        "box": True,
+                        "span": False,
+                        "router": False,
+                        "guardrail_tool": False,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            idx = len(recorded)
+            mode = cache_modes[idx % len(cache_modes)]
+            recorded.append(
+                {
+                    "payload": payload,
+                    "cache_control": self.headers.get("Cache-Control"),
+                    "dz_images": self.headers.get("TypeSafe-Danger-Zone-Images"),
+                    "dz_audio": self.headers.get("TypeSafe-Danger-Zone-Audio"),
+                    "dz_long": self.headers.get("TypeSafe-Danger-Zone-Long-Context"),
+                }
+            )
+            body = json.dumps(
+                {
+                    "model": "herb-omni-v3",
+                    "answers": {
+                        "item_box": {
+                            "type": "box",
+                            "box": {"top": 0.1, "bottom": 0.6, "left": 0.2, "right": 0.7},
+                            "confidence": 0.91,
+                        },
+                        "audio_ok": {"type": "noul", "noul": 0.93},
+                    },
+                    "usage": {"input_tokens": 112},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Server-Timing", "parse;dur=0.02, infer;dur=4.30, total;dur=4.55")
+            self.send_header("X-Herb-Cache", mode)
+            self.send_header("X-Herb-Cache-Key", f"ck_{mode.lower()}")
+            self.send_header("X-Herb-Model", "herb-omni-v3")
+            self.send_header("X-Herb-Upstream", "herb-omni-v3-rs")
+            self.send_header("X-Herb-Upstream-Ms", "4.41")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ParityMockHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sdk = _load_module("enterprise_sdk_systemone_parity", KIT_DIR / "sdk" / "herb_systemone.py")
+        client = sdk.SystemOneClient(base_url=f"http://127.0.0.1:{server.server_port}", default_model="herb-omni-v3")
+
+        health = client.health()
+        health_val.validate(health)
+        assert set(health.keys()) == {
+            "status",
+            "device",
+            "backend",
+            "model",
+            "capabilities",
+            "cuda_graph",
+            "native_fp8",
+            "prefix_kv",
+            "prefix_kv_supported",
+        }
+        assert set(health["capabilities"].keys()) == {"vision", "audio", "box", "span", "router", "guardrail_tool"}
+
+        for i, mode in enumerate(cache_modes):
+            call_fn = client.decide if i % 2 == 1 else client.evaluate
+            res = call_fn(
+                state={"photo": "<photo>", "clip": "<clip>"},
+                assets={
+                    "photo": {"type": "image", "format": "png", "data_base64": "AQID"},
+                    "clip": {"type": "audio", "array": [0.0, 0.1, -0.1], "sampling_rate": 16000},
+                },
+                questions={
+                    "item_box": {"type": "box", "instructions": "Locate target in `photo`."},
+                    "audio_ok": {"type": "noul", "instructions": "Clear speech in `clip`?"},
+                },
+                high_res=True,
+                max_patches=512,
+                sampling_rate=16000,
+                long_context=True,
+                no_store=True,
+            )
+            req_val.validate(recorded[i]["payload"])
+            assert recorded[i]["payload"]["high_res"] is True
+            assert recorded[i]["payload"]["max_patches"] == 512
+            assert recorded[i]["payload"]["sampling_rate"] == 16000
+            assert recorded[i]["cache_control"] == "no-store"
+            assert recorded[i]["dz_images"] == "true"
+            assert recorded[i]["dz_audio"] == "true"
+            assert recorded[i]["dz_long"] == "true"
+
+            assert res.cache == mode
+            assert res.cache_status == mode
+            assert res.cache_key == f"ck_{mode.lower()}"
+            assert res.header_model == "herb-omni-v3"
+            assert res.upstream == "herb-omni-v3-rs"
+            assert res.upstream_ms == pytest.approx(4.41)
+            assert res.box("item_box")["box"]["right"] == pytest.approx(0.7)
+            assert res.noul("audio_ok") == pytest.approx(0.93)
+    finally:
+        server.shutdown()
+        server.server_close()
+

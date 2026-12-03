@@ -182,6 +182,8 @@ class ModelCapabilities(_ModelCapabilitiesOptional):
 class _HealthBodyOptional(TypedDict, total=False):
     cuda_graph: bool
     native_fp8: bool
+    prefix_kv: bool
+    prefix_kv_supported: bool
 
 
 class HealthBody(_HealthBodyOptional):

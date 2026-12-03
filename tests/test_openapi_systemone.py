@@ -75,9 +75,33 @@ class OpenApiSystemOneTests(unittest.TestCase):
         ):
             self.assertIn(field, config_rs)
         health_props = set(self.spec["components"]["schemas"]["HealthResponse"]["properties"].keys())
-        self.assertTrue({"cuda_graph", "native_fp8"}.issubset(health_props))
+        self.assertTrue({"cuda_graph", "native_fp8", "prefix_kv", "prefix_kv_supported"}.issubset(health_props))
         self.assertIn('"cuda_graph":', api_rs)
         self.assertIn('"native_fp8":', api_rs)
+        self.assertIn('"prefix_kv":', api_rs)
+        self.assertIn('"prefix_kv_supported":', api_rs)
+
+        health_val = _make_validator(self.spec, "HealthResponse")
+        health_val.validate(
+            {
+                "status": "ok",
+                "device": "cuda:0",
+                "backend": "rust-candle",
+                "model": "herb-150m",
+                "capabilities": {
+                    "vision": False,
+                    "audio": False,
+                    "box": False,
+                    "span": True,
+                    "router": True,
+                    "guardrail_tool": True,
+                },
+                "cuda_graph": True,
+                "native_fp8": False,
+                "prefix_kv": False,
+                "prefix_kv_supported": True,
+            }
+        )
 
         # 2. Usage strictly contains input_tokens only (no output_tokens in api.rs or OpenAPI)
         usage_schema = self.spec["components"]["schemas"]["Usage"]
@@ -354,6 +378,88 @@ class OpenApiSystemOneTests(unittest.TestCase):
         sys1_op = self.spec["paths"]["/v1/systemone"]["post"]
         self.assertIn("herbOmniV3CrossRefBox", sys1_op["requestBody"]["content"]["application/json"]["examples"])
         self.assertIn("herbOmniV3CrossRefBoxResponse", sys1_op["responses"]["200"]["content"]["application/json"]["examples"])
+
+    def test_health_response_keys_match_api_rs_exactly(self) -> None:
+        api_rs = API_RS_PATH.read_text(encoding="utf-8")
+        config_rs = CONFIG_RS_PATH.read_text(encoding="utf-8")
+
+        health_match = re.search(
+            r"async fn health\b.*?Json\(serde_json::json!\(\{(?P<body>.*?)\}\)\)",
+            api_rs,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(health_match, "Could not locate async fn health() JSON builder in api.rs")
+        health_rust_keys = set(re.findall(r'^\s*"([a-z0-9_]+)"\s*:', health_match.group("body"), re.MULTILINE))
+        self.assertGreaterEqual(len(health_rust_keys), 9)
+
+        health_schema = self.spec["components"]["schemas"]["HealthResponse"]
+        health_props = set(health_schema["properties"].keys())
+        health_required = set(health_schema["required"])
+        self.assertFalse(health_schema.get("additionalProperties", True))
+        self.assertEqual(health_props, health_rust_keys)
+        self.assertEqual(health_required, {"status", "device", "backend", "model", "capabilities"})
+
+        # Edge cache header contract matches deploy/cf_proxy/src/worker.js
+        cache_enum = set(self.spec["components"]["headers"]["XHerbCache"]["schema"]["enum"])
+        self.assertEqual(cache_enum, {"HIT", "MISS", "BYPASS", "PASS", "SKIP"})
+        self.assertIn("XHerbCacheKey", self.spec["components"]["headers"])
+
+        caps_match = re.search(
+            r"pub struct ModelCapabilities\s*\{(?P<body>.*?)\}",
+            config_rs,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(caps_match, "Could not locate pub struct ModelCapabilities in config.rs")
+        caps_rust_keys: set[str] = set()
+        pending_rename: str | None = None
+        for line in caps_match.group("body").splitlines():
+            rename_m = re.search(r'#\[serde\(rename\s*=\s*"([^"]+)"\)\]', line)
+            if rename_m:
+                pending_rename = rename_m.group(1)
+                continue
+            field_m = re.search(r"\bpub\s+([a-z0-9_]+)\s*:\s*bool\b", line)
+            if field_m:
+                caps_rust_keys.add(pending_rename or field_m.group(1))
+                pending_rename = None
+
+        caps_schema = self.spec["components"]["schemas"]["ModelCapabilities"]
+        caps_props = set(caps_schema["properties"].keys())
+        caps_required = set(caps_schema["required"])
+        self.assertFalse(caps_schema.get("additionalProperties", True))
+        self.assertEqual(caps_props, caps_rust_keys)
+        self.assertEqual(caps_required, caps_rust_keys)
+
+        # Verify undocumented extra keys are rejected by HealthResponse & ModelCapabilities
+        health_val = _make_validator(self.spec, "HealthResponse")
+        with self.assertRaises(jsonschema.ValidationError):
+            health_val.validate(
+                {
+                    "status": "ok",
+                    "device": "cuda:0",
+                    "backend": "rust-candle",
+                    "model": "herb-150m",
+                    "capabilities": {k: False for k in caps_rust_keys},
+                    "cuda_graph": True,
+                    "native_fp8": False,
+                    "prefix_kv": False,
+                    "prefix_kv_supported": True,
+                    "undocumented_field": 1,
+                }
+            )
+        with self.assertRaises(jsonschema.ValidationError):
+            health_val.validate(
+                {
+                    "status": "ok",
+                    "device": "cuda:0",
+                    "backend": "rust-candle",
+                    "model": "herb-150m",
+                    "capabilities": {**{k: False for k in caps_rust_keys}, "undocumented_cap": True},
+                    "cuda_graph": True,
+                    "native_fp8": False,
+                    "prefix_kv": False,
+                    "prefix_kv_supported": True,
+                }
+            )
 
     def test_herb_380m_and_truncation_headers_coverage(self) -> None:
         aliases_380m = {"herb-380m", "herb-380m-latest", "ericlewis/herb-380m"}

@@ -93,4 +93,103 @@ test("herb_client.ts wire contract: zero output_tokens, rejects array assets, su
   assert.match(src, /TypeSafe-Danger-Zone-Images/);
   assert.match(src, /evaluateMultipart\s*</);
   assert.match(src, /new FormData\(\)/);
+  assert.match(src, /prefix_kv\?: boolean/);
+  assert.match(src, /prefix_kv_supported\?: boolean/);
+});
+
+test("enterprise_kit herb_systemone.ts parses /health prefix_kv and X-Herb-* truncation headers", async () => {
+  const sdkTsPath = path.join(REPO_ROOT, "deploy", "enterprise_kit", "sdk", "herb_systemone.ts");
+  const tsSrc = readFileSync(sdkTsPath, "utf-8");
+
+  // Compile pure runtime subset of enterprise_kit/sdk/herb_systemone.ts for Node 18 execution
+  const js = tsSrc
+    .replace(/export interface [\s\S]*?\n\}\n/g, "")
+    .replace(/export type AnswerType = .*;\n/g, "")
+    .replace(/^\s*(?:private\s+|readonly\s+)+[A-Za-z0-9_]+\s*:\s*[^;\n]+;\n/gm, "")
+    .replace(/\bexport /g, "")
+    .replace(/\bprivate /g, "")
+    .replace(/\breadonly /g, "")
+    .replace(/(const|let)\s+([A-Za-z0-9_]+)\s*:\s*[^=;\n]+=/g, "$1 $2 =")
+    .replace(/constructor\(status: number, detail: unknown\)/g, "constructor(status, detail)")
+    .replace(/function parseServerTiming\(headerValue: string \| null\): Record<string, number>/g, "function parseServerTiming(headerValue)")
+    .replace(/function parseOptionalBool\(raw: string \| null\): boolean \| null/g, "function parseOptionalBool(raw)")
+    .replace(/function parseOptionalInt\(raw: string \| null\): number \| null/g, "function parseOptionalInt(raw)")
+    .replace(/function parseOptionalNumber\(raw: string \| null\): number \| null/g, "function parseOptionalNumber(raw)")
+    .replace(/constructor\(options: SystemOneClientOptions = \{\}\)/g, "constructor(options = {})")
+    .replace(/headers\(extra\?: Record<string, string>\): Record<string, string>/g, "headers(extra)")
+    .replace(/async health\(signal\?: AbortSignal\): Promise<HealthResponse>/g, "async health(signal)")
+    .replace(/ as \{ detail\?: unknown \}/g, "")
+    .replace(/ as HealthResponse/g, "")
+    .replace(/async models\(signal\?: AbortSignal\): Promise<ModelMetadata\[\]>/g, "async models(signal)")
+    .replace(/ as \{ models\?: ModelMetadata\[\] \}/g, "")
+    .replace(/async evaluate\(\s*request: SystemOneEvaluateRequest,\s*options: \{ longContext\?: boolean; noCache\?: boolean; signal\?: AbortSignal \} = \{\},\s*\): Promise<SystemOneResult>/g, "async evaluate(request, options = {})")
+    .replace(/ as \{\s*model: string;\s*answers: Record<string, Record<string, unknown>>;\s*usage: SystemOneUsage;\s*\}/g, "")
+    .replace(/constructor\(\s*client: SystemOneClient,\s*options: \{ model\?: string; injectionThreshold\?: number; failOnTruncation\?: boolean \} = \{\},\s*\)/g, "constructor(client, options = {})")
+    .replace(/async inspectMessages\(\s*messages: OpenAIChatMessage\[\],\s*options: \{ longContext\?: boolean; signal\?: AbortSignal \} = \{\},\s*\): Promise<GuardrailVerdict>/g, "async inspectMessages(messages, options = {})")
+    .replace(/ as \{ noul\?: number \}/g, "")
+    .replace(/ as \{ choice\?: string \}/g, "");
+
+  const { SystemOneClient, OpenAISystemOneGuard } = new Function(
+    `${js}\nreturn { SystemOneClient, OpenAISystemOneGuard };`
+  )();
+
+  const mockFetch = async (url, init) => {
+    if (url.endsWith("/health")) {
+      return new Response(
+        JSON.stringify({
+          status: "ok",
+          device: "cuda:0",
+          backend: "rust-candle",
+          model: "herb-150m",
+          cuda_graph: true,
+          native_fp8: false,
+          prefix_kv: false,
+          prefix_kv_supported: true,
+          capabilities: { vision: false, audio: false, box: false, span: true, router: true, guardrail_tool: true },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    const payload = JSON.parse(init.body);
+    const trunc = payload.state?.latest_user_message === "TRUNC";
+    return new Response(
+      JSON.stringify({
+        model: payload.model,
+        answers: {
+          prompt_injection: { type: "noul", noul: 0.05 },
+          intent: { type: "choice", choice: "direct_answer", confidence: 0.99, probabilities: { direct_answer: 0.99 } },
+        },
+        usage: { input_tokens: 64 },
+      }),
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Server-Timing": "parse;dur=0.02, infer;dur=2.49, total;dur=2.86",
+          "X-Herb-Truncated": trunc ? "true" : "false",
+          "X-Herb-Max-Seq-Len": trunc ? "14336" : "32768",
+          "X-Herb-Dropped-State-Tokens": trunc ? "128" : "0",
+        },
+      }
+    );
+  };
+
+  const client = new SystemOneClient({ baseUrl: "http://127.0.0.1:8000", fetchImpl: mockFetch });
+  const health = await client.health();
+  assert.equal(health.prefix_kv, false);
+  assert.equal(health.prefix_kv_supported, true);
+
+  const okRes = await client.evaluate({ state: { text: "ok" }, questions: { q: { type: "noul", instructions: "ok?" } } });
+  assert.equal(okRes.truncated, false);
+  assert.equal(okRes.maxSeqLen, 32768);
+  assert.equal(okRes.droppedStateTokens, 0);
+
+  const guard = new OpenAISystemOneGuard(client, { failOnTruncation: true });
+  const blocked = await guard.inspectMessages([{ role: "user", content: "TRUNC" }]);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.action, "block");
+  assert.ok(blocked.reasons.includes("context_truncated(dropped=128)"));
+  assert.equal(blocked.systemone.truncated, true);
+  assert.equal(blocked.systemone.maxSeqLen, 14336);
+  assert.equal(blocked.systemone.droppedStateTokens, 128);
 });

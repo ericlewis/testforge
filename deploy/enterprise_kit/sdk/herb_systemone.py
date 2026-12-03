@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -40,9 +41,12 @@ def parse_server_timing(header: str | None) -> dict[str, float]:
 
 
 def _parse_optional_bool(raw: str | None) -> bool | None:
-    if raw == "true":
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned == "true":
         return True
-    if raw == "false":
+    if cleaned == "false":
         return False
     return None
 
@@ -54,6 +58,19 @@ def _parse_optional_int(raw: str | None) -> int | None:
     if cleaned.isdigit():
         return int(cleaned)
     return None
+
+
+def _parse_optional_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
 
 
 @dataclass(frozen=True)
@@ -71,6 +88,12 @@ class SystemOneResponse:
     upstream: str | None = None
     upstream_ms: float | None = None
     cache: str | None = None
+    cache_key: str | None = None
+    header_model: str | None = None
+
+    @property
+    def cache_status(self) -> str | None:
+        return self.cache
 
     @property
     def infer_ms(self) -> float | None:
@@ -97,6 +120,12 @@ class SystemOneResponse:
         if ans.get("type") != "score":
             raise KeyError(f"Answer {key!r} is type {ans.get('type')!r}, expected 'score'")
         return float(ans["score"])
+
+    def box(self, key: str) -> dict[str, Any]:
+        ans = self.answers[key]
+        if ans.get("type") != "box":
+            raise KeyError(f"Answer {key!r} is type {ans.get('type')!r}, expected 'box'")
+        return dict(ans)
 
     def spans(self, key: str) -> list[dict[str, Any]]:
         ans = self.answers[key]
@@ -177,8 +206,12 @@ class SystemOneClient:
         model: str | None = None,
         adapter: str | None = None,
         assets: Mapping[str, Any] | None = None,
+        high_res: bool | None = None,
+        max_patches: int | None = None,
+        sampling_rate: int | None = None,
         long_context: bool = False,
         no_cache: bool = False,
+        no_store: bool | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> SystemOneResponse:
         """Evaluate typed System One questions in a single forward pass."""
@@ -191,18 +224,29 @@ class SystemOneClient:
             payload["adapter"] = adapter
         if assets is not None:
             payload["assets"] = dict(assets)
+        if high_res is not None:
+            payload["high_res"] = bool(high_res)
+        if max_patches is not None:
+            payload["max_patches"] = int(max_patches)
+        if sampling_rate is not None:
+            payload["sampling_rate"] = int(sampling_rate)
 
         hdrs: dict[str, str] = {}
         if long_context:
             hdrs["TypeSafe-Danger-Zone-Long-Context"] = "true"
-        if no_cache:
+        if assets:
+            asset_vals = list(assets.values())
+            if any(isinstance(a, Mapping) and a.get("type") == "image" for a in asset_vals):
+                hdrs["TypeSafe-Danger-Zone-Images"] = "true"
+            if any(isinstance(a, Mapping) and a.get("type") == "audio" for a in asset_vals):
+                hdrs["TypeSafe-Danger-Zone-Audio"] = "true"
+        use_no_store = no_store if no_store is not None else no_cache
+        if use_no_store:
             hdrs["Cache-Control"] = "no-store"
         if extra_headers:
             hdrs.update(extra_headers)
 
         status, resp_hdrs, body = self._request_json("POST", "/v1/systemone", payload, extra_headers=hdrs)
-        up_ms_raw = resp_hdrs.get("x-herb-upstream-ms")
-        up_ms = float(up_ms_raw) if up_ms_raw and up_ms_raw.replace(".", "", 1).isdigit() else None
         return SystemOneResponse(
             model=str(body["model"]),
             answers=dict(body["answers"]),
@@ -213,8 +257,42 @@ class SystemOneClient:
             max_seq_len=_parse_optional_int(resp_hdrs.get("x-herb-max-seq-len")),
             dropped_state_tokens=_parse_optional_int(resp_hdrs.get("x-herb-dropped-state-tokens")),
             upstream=resp_hdrs.get("x-herb-upstream"),
-            upstream_ms=up_ms,
+            upstream_ms=_parse_optional_float(resp_hdrs.get("x-herb-upstream-ms")),
             cache=resp_hdrs.get("x-herb-cache"),
+            cache_key=resp_hdrs.get("x-herb-cache-key"),
+            header_model=resp_hdrs.get("x-herb-model"),
+        )
+
+    def decide(
+        self,
+        *,
+        state: Any,
+        questions: Mapping[str, Mapping[str, Any]],
+        model: str | None = None,
+        adapter: str | None = None,
+        assets: Mapping[str, Any] | None = None,
+        high_res: bool | None = None,
+        max_patches: int | None = None,
+        sampling_rate: int | None = None,
+        long_context: bool = False,
+        no_cache: bool = False,
+        no_store: bool | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> SystemOneResponse:
+        """Alias for :meth:`evaluate` matching the TypeScript SDK."""
+        return self.evaluate(
+            state=state,
+            questions=questions,
+            model=model,
+            adapter=adapter,
+            assets=assets,
+            high_res=high_res,
+            max_patches=max_patches,
+            sampling_rate=sampling_rate,
+            long_context=long_context,
+            no_cache=no_cache,
+            no_store=no_store,
+            extra_headers=extra_headers,
         )
 
 
