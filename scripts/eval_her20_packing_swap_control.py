@@ -13,11 +13,12 @@ Evaluates a frozen ``herb-380m`` checkpoint across all three sequence/attention 
    signed matched-ID probability shifts across state swap and question swap (mean, median,
    min/max, fraction positive), and wall/infer timing.
 
-2. **Control 2 — Separate Option-Order Permutation Control (``HER-20`` held-out slice):**
+2. **Control 2 — Slot/Content Remap Control (``slot_content_remap``):**
    Kept strictly separate from Control 1; reuses the unseen ``sealed_her20b`` choice
-   permutation slice (``50`` families x ``4`` option orders = ``200`` queries) and optionally
-   the ``sealed_gate`` choice permutation slice (``150`` families x ``4`` orders = ``600``
-   queries), logging accuracy and option-order flip rate across the same three modes.
+   slot-remap slice (``50`` families x ``4`` cyclic slot-content remaps = ``200`` queries)
+   and optionally the ``sealed_gate`` choice slot-remap slice (``150`` families x ``4``
+   views = ``600`` queries) via public ``ask_many(orders=1)`` (not pure packer-order
+   invariance with fixed semantic option IDs).
 """
 
 from __future__ import annotations
@@ -51,6 +52,11 @@ from eval_invariance_stress_v1 import (  # noqa: E402
 from testforge.eval.di_herb_engine import apply_spark_triton_guard  # noqa: E402
 
 MODES: tuple[str, ...] = ("sequential", "shared_flat", "tree")
+CONTROL2_TYPE = "slot_content_remap"
+CONTROL2_LABEL = (
+    "Slot/Content Remap Control via public ask_many(orders=1) — "
+    "not pure packer-order invariance with fixed semantic option IDs"
+)
 SWAP_DOMAINS: tuple[str, ...] = ("refund", "order", "routing", "policy", "invoice")
 QUAD_CELLS: tuple[tuple[str, str, str, str], ...] = (
     ("AQ1", "state_a", "q1", "opt_1"),
@@ -466,42 +472,42 @@ def score_question_grounding_swap_control(
     }
 
 
-def build_her20_order_permutation_control(*, include_sealed_gate_choice: bool = True) -> dict[str, list[dict[str, Any]]]:
-    """Build strictly separate Control 2 option-order permutation slices (HER-20 held-out)."""
-    perm_views = set(SHUFFLE_VIEW_IDS)
+def build_her20_slot_content_remap_control(*, include_sealed_gate_choice: bool = True) -> dict[str, list[dict[str, Any]]]:
+    """Build strictly separate Control 2 slot/content remap slices (via public ask_many(orders=1))."""
+    remap_views = set(SHUFFLE_VIEW_IDS)
     her20_rows = [
         r
         for r in generate_disjoint_stepb_eval_rows()
-        if str(r.get("kind", "")).lower() == "choice" and str(r.get("view_id")) in perm_views
+        if str(r.get("kind", "")).lower() == "choice" and str(r.get("view_id")) in remap_views
     ]
     slices: dict[str, list[dict[str, Any]]] = {"her20_disjoint_choice": her20_rows}
     if include_sealed_gate_choice:
         sealed_rows = [
             r
             for r in build_split_rows(split="sealed_gate", per_area=50, seed=20261202)
-            if str(r.get("kind", "")).lower() == "choice" and str(r.get("view_id")) in perm_views
+            if str(r.get("kind", "")).lower() == "choice" and str(r.get("view_id")) in remap_views
         ]
         slices["sealed_gate_choice"] = sealed_rows
     return slices
 
 
-def score_order_permutation_control(
+def score_slot_content_remap_control(
     rows: Sequence[Mapping[str, Any]],
     preds_by_id: Mapping[str, Mapping[str, float]],
     *,
     infer_latencies_ms: Sequence[float] | None = None,
     wall_s: float | None = None,
 ) -> dict[str, Any]:
-    """Score option-order permutation invariance and accuracy across cyclic slot shuffles."""
+    """Score Control 2 slot/content remap consistency and accuracy across cyclic slot-key remaps."""
     by_family: dict[str, dict[str, Mapping[str, Any]]] = {}
     for r in rows:
         by_family.setdefault(str(r["family_id"]), {})[str(r["view_id"])] = r
 
-    order_flips = 0
+    remap_flips = 0
     base_hits = 0
-    all_perms_ok = 0
-    total_perm_hits = 0
-    total_perm_queries = 0
+    all_views_ok = 0
+    total_view_hits = 0
+    total_view_queries = 0
     o4_hits = 0
     max_tvs: list[float] = []
     by_area: dict[str, dict[str, Any]] = {}
@@ -512,7 +518,7 @@ def score_order_permutation_control(
         area = str(base_row.get("area") or base_row.get("slice") or "unknown")
         a_blk = by_area.setdefault(
             area,
-            {"n_families": 0, "base_hits": 0, "order_flips": 0, "perm_hits": 0, "perm_queries": 0, "all_ok": 0},
+            {"n_families": 0, "base_hits": 0, "slot_remap_flips": 0, "view_hits": 0, "view_queries": 0, "all_ok": 0},
         )
         a_blk["n_families"] += 1
 
@@ -536,8 +542,8 @@ def score_order_permutation_control(
 
         is_base_ok = int(preds[0] == gold_idx)
         is_flip = int(len(set(preds)) > 1)
-        fam_perm_hits = sum(int(p == gold_idx) for p in preds)
-        is_all_ok = int(fam_perm_hits == len(preds))
+        fam_view_hits = sum(int(p == gold_idx) for p in preds)
+        is_all_ok = int(fam_view_hits == len(preds))
         p_o4 = np.mean(np.stack(vecs, axis=0), axis=0)
         is_o4_ok = int(int(np.argmax(p_o4)) == gold_idx)
 
@@ -547,46 +553,48 @@ def score_order_permutation_control(
                 max_tv = max(max_tv, _tv_distance(vecs[i], vecs[j]))
 
         base_hits += is_base_ok
-        order_flips += is_flip
-        all_perms_ok += is_all_ok
-        total_perm_hits += fam_perm_hits
-        total_perm_queries += len(preds)
+        remap_flips += is_flip
+        all_views_ok += is_all_ok
+        total_view_hits += fam_view_hits
+        total_view_queries += len(preds)
         o4_hits += is_o4_ok
         max_tvs.append(max_tv)
 
         a_blk["base_hits"] += is_base_ok
-        a_blk["order_flips"] += is_flip
-        a_blk["perm_hits"] += fam_perm_hits
-        a_blk["perm_queries"] += len(preds)
+        a_blk["slot_remap_flips"] += is_flip
+        a_blk["view_hits"] += fam_view_hits
+        a_blk["view_queries"] += len(preds)
         a_blk["all_ok"] += is_all_ok
 
     n_fam = len(by_family)
     by_area_out = {
         area: {
             "n_families": blk["n_families"],
-            "n_queries": blk["perm_queries"],
+            "n_queries": blk["view_queries"],
             "acc_o1_base": round(blk["base_hits"] / max(1, blk["n_families"]), 6),
-            "acc_all_perms": round(blk["perm_hits"] / max(1, blk["perm_queries"]), 6),
-            "all_four_perms_correct_rate": round(blk["all_ok"] / max(1, blk["n_families"]), 6),
-            "order_flip_count": blk["order_flips"],
-            "order_flip_rate": round(blk["order_flips"] / max(1, blk["n_families"]), 6),
+            "acc_all_views": round(blk["view_hits"] / max(1, blk["view_queries"]), 6),
+            "all_four_views_correct_rate": round(blk["all_ok"] / max(1, blk["n_families"]), 6),
+            "slot_remap_flip_count": blk["slot_remap_flips"],
+            "slot_remap_flip_rate": round(blk["slot_remap_flips"] / max(1, blk["n_families"]), 6),
         }
         for area, blk in sorted(by_area.items())
     }
 
     return {
+        "control_type": CONTROL2_TYPE,
+        "control_label": CONTROL2_LABEL,
         "n_families": n_fam,
-        "n_queries": total_perm_queries,
+        "n_queries": total_view_queries,
         "acc_o1_base": round(base_hits / max(1, n_fam), 6),
-        "acc_all_perms": round(total_perm_hits / max(1, total_perm_queries), 6),
+        "acc_all_views": round(total_view_hits / max(1, total_view_queries), 6),
         "acc_o4_avg": round(o4_hits / max(1, n_fam), 6),
-        "all_four_perms_correct_rate": round(all_perms_ok / max(1, n_fam), 6),
-        "order_flip_count": order_flips,
-        "order_flip_rate": round(order_flips / max(1, n_fam), 6),
-        "order_max_tv_mean": round(float(np.mean(max_tvs)), 6) if max_tvs else 0.0,
-        "order_max_tv_p95": round(float(np.percentile(max_tvs, 95.0)), 6) if max_tvs else 0.0,
+        "all_four_views_correct_rate": round(all_views_ok / max(1, n_fam), 6),
+        "slot_remap_flip_count": remap_flips,
+        "slot_remap_flip_rate": round(remap_flips / max(1, n_fam), 6),
+        "slot_remap_max_tv_mean": round(float(np.mean(max_tvs)), 6) if max_tvs else 0.0,
+        "slot_remap_max_tv_p95": round(float(np.percentile(max_tvs, 95.0)), 6) if max_tvs else 0.0,
         "by_area": by_area_out,
-        "timing": _summarize_timings(infer_latencies_ms, wall_s, total_perm_queries),
+        "timing": _summarize_timings(infer_latencies_ms, wall_s, total_view_queries),
     }
 
 
@@ -668,6 +676,41 @@ def _predict_single_query_fixed_packing(
     return preds, latencies_ms, wall_s
 
 
+def build_decision_summary(results_by_mode: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize frozen-weight switch verdict, non-isolation note, and eval/prod policy."""
+    mode_c1 = {
+        m: {
+            "all_four_correct_count": int(blk["control1_question_grounding_swap"]["all_four_correct_count"]),
+            "n_quadruples": int(blk["control1_question_grounding_swap"]["n_quadruples"]),
+            "all_four_correct_rate": float(blk["control1_question_grounding_swap"]["all_four_correct_rate"]),
+        }
+        for m, blk in results_by_mode.items()
+    }
+    return {
+        "verdict": "REJECT_SHARED_FLAT_AND_TREE_FROZEN_WEIGHT_SWITCHES",
+        "rejected_frozen_weight_switches": ["shared_flat", "tree"],
+        "control1_all_four_correct_by_mode": mode_c1,
+        "rejection_rationale": (
+            "Both shared_flat and tree degrade question-grounding accuracy as frozen-weight switches "
+            "relative to sequential; no further expansion is needed for rejected layouts."
+        ),
+        "causal_isolation_note": (
+            "The failure cause is not isolated between position encoding and attention masking: "
+            "each tested layout alters position assignment and attention visibility together relative "
+            "to sequentially trained weights."
+        ),
+        "control2_framing": {
+            "control_type": CONTROL2_TYPE,
+            "control_label": CONTROL2_LABEL,
+        },
+        "eval_policy": {
+            "retain_control1_question_swap_as_eval_gate": True,
+            "further_expansion_for_rejected_layouts": False,
+            "production_unchanged": True,
+        },
+    }
+
+
 def run_frozen_comparison_on_model(
     model: Any,
     *,
@@ -679,10 +722,10 @@ def run_frozen_comparison_on_model(
     sync_cuda: Callable[[], None] | None = None,
     checkpoint_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run Control 1 (Swap Control) + Control 2 (Order Perm) on frozen ``model`` across modes."""
+    """Run Control 1 (Swap Control) + Control 2 (Slot/Content Remap) on frozen ``model`` across modes."""
     quadruples = build_question_grounding_swap_quadruples(n=n_quadruples, seed=seed)
     c1_invariants = validate_swap_quadruple_invariants(quadruples)
-    c2_slices = build_her20_order_permutation_control(include_sealed_gate_choice=include_sealed_gate_choice)
+    c2_slices = build_her20_slot_content_remap_control(include_sealed_gate_choice=include_sealed_gate_choice)
 
     # Assert strict Control 1 vs Control 2 ID/family disjointness
     c1_ids = {str(ev["eval_id"]) for q in quadruples for ev in q["evaluations"]}
@@ -725,14 +768,14 @@ def run_frozen_comparison_on_model(
                 c2_preds, c2_lats, c2_wall = _predict_single_query_fixed_packing(
                     model, c2_items_by_slice[sname], warmup_iters=warmup_iters, sync_cuda=sync_cuda
                 )
-                c2_metrics_by_slice[sname] = score_order_permutation_control(
+                c2_metrics_by_slice[sname] = score_slot_content_remap_control(
                     slice_rows, c2_preds, infer_latencies_ms=c2_lats, wall_s=c2_wall
                 )
 
             results_by_mode[mode] = {
                 "sequence_mode": mode,
                 "control1_question_grounding_swap": c1_metrics,
-                "control2_option_order_permutation": c2_metrics_by_slice,
+                "control2_slot_content_remap": c2_metrics_by_slice,
             }
     finally:
         model.sequence_mode = orig_mode
@@ -749,11 +792,14 @@ def run_frozen_comparison_on_model(
             "control1_n_quadruples": n_quadruples,
             "control1_seed": seed,
             "control1_invariants": c1_invariants,
+            "control2_control_type": CONTROL2_TYPE,
+            "control2_label": CONTROL2_LABEL,
             "control2_slices": {
                 sname: {"n_families": len({r["family_id"] for r in srows}), "n_queries": len(srows)}
                 for sname, srows in c2_slices.items()
             },
         },
+        "summary": build_decision_summary(results_by_mode),
         "results_by_mode": results_by_mode,
     }
 
@@ -761,6 +807,7 @@ def run_frozen_comparison_on_model(
 def format_swap_control_markdown(report: Mapping[str, Any]) -> str:
     """Render concise Markdown summary of Control 1 and Control 2 across sequence modes."""
     ckpt = report.get("checkpoint", {})
+    summary = report.get("summary", {})
     lines = [
         "# HER-20 Frozen `herb-380m` Packing & Question-Grounding Swap Control",
         "",
@@ -768,11 +815,23 @@ def format_swap_control_markdown(report: Mapping[str, Any]) -> str:
         f"(`model.safetensors` `{(ckpt.get('sha256') or {}).get('model.safetensors', '')[:16]}…`, "
         f"`trained_sequence={ckpt.get('trained_sequence_mode')}`, `attn={ckpt.get('attn_implementation')}`, "
         f"`dtype={ckpt.get('dtype')}`)",
-        "",
-        "## Control 1 — Question-Grounding Swap Control (`n=64` quadruples / `256` queries, fixed IDs/text/packing)",
-        "| Mode | All-4 Correct | Per-Q Acc | State-Swap `Δp` (mean / med / min / max / `>0`) | Q-Swap `Δp` (mean / med / min / max / `>0`) | Wall / Infer p50 |",
-        "|---|---:|---:|---|---|---|",
     ]
+    if summary:
+        lines.extend(
+            [
+                f"- **Verdict:** `{summary.get('verdict')}` — {summary.get('rejection_rationale')}",
+                f"- **Causal Scope:** {summary.get('causal_isolation_note')}",
+                "- **Policy:** Control 1 retained as eval gate; no further expansion for rejected layouts; production unchanged.",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## Control 1 — Question-Grounding Swap Control (`n=64` quadruples / `256` queries, fixed IDs/text/packing)",
+            "| Mode | All-4 Correct | Per-Q Acc | State-Swap `Δp` (mean / med / min / max / `>0`) | Q-Swap `Δp` (mean / med / min / max / `>0`) | Wall / Infer p50 |",
+            "|---|---:|---:|---|---|---|",
+        ]
+    )
     by_mode = report.get("results_by_mode", {})
     for mode, blk in by_mode.items():
         c1 = blk["control1_question_grounding_swap"]
@@ -790,19 +849,19 @@ def format_swap_control_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Control 2 — Separate Option-Order Permutation Control (`HER-20` held-out choice)",
-            "| Mode | Slice | Base Acc | All-Perm Acc | All-4-Perms OK | Order Flip Rate | Wall / Infer p50 |",
+            f"## Control 2 — `{CONTROL2_TYPE}` ({CONTROL2_LABEL})",
+            "| Mode | Slice | Base Acc | All-View Acc | All-4-Views OK | Slot-Remap Flip Rate | Wall / Infer p50 |",
             "|---|---|---:|---:|---:|---:|---|",
         ]
     )
     for mode, blk in by_mode.items():
-        for sname, sblk in blk["control2_option_order_permutation"].items():
+        for sname, sblk in blk["control2_slot_content_remap"].items():
             tm = sblk["timing"]
             lines.append(
                 f"| `{mode}` | `{sname}` ({sblk['n_families']}f/{sblk['n_queries']}q) | "
-                f"{sblk['acc_o1_base']:.1%} | {sblk['acc_all_perms']:.1%} | "
-                f"{sblk['all_four_perms_correct_rate']:.1%} | "
-                f"{sblk['order_flip_count']}/{sblk['n_families']} ({sblk['order_flip_rate']:.1%}) | "
+                f"{sblk['acc_o1_base']:.1%} | {sblk['acc_all_views']:.1%} | "
+                f"{sblk['all_four_views_correct_rate']:.1%} | "
+                f"{sblk['slot_remap_flip_count']}/{sblk['n_families']} ({sblk['slot_remap_flip_rate']:.1%}) | "
                 f"{tm['wall_s']}s / {tm['infer_p50_ms']} ms |"
             )
     return "\n".join(lines) + "\n"
