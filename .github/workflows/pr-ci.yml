@@ -129,6 +129,9 @@ jobs:
           if [ -f tests/test_flip_explainer.py ]; then
             pytest -v tests/test_flip_explainer.py
           fi
+          if [ -f tests/test_efficiency_frontier_and_agent_eval.py ]; then
+            pytest -v tests/test_efficiency_frontier_and_agent_eval.py
+          fi
 
   cf-workers-tests:
     name: Cloudflare Workers & TS Client Tests
