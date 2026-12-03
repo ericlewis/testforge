@@ -319,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--engine", default="testforge.eval.di_herb_engine:HerbEngine")
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--chunk-rows", type=int, default=1)
+    p.add_argument("--rows-file", type=Path, default=None, help="Optional subset rows JSONL(.gz) (e.g. fixed-1k.jsonl.gz screen)")
     p.add_argument("--compact", action="store_true")
     p.add_argument("--hardware", default="8x NVIDIA GPU (sharded 1 GPU/process)")
     p.add_argument("--kit-commit", default="<KIT_COMMIT_SHA>")
@@ -344,7 +345,14 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--suite-dir is required")
 
     shard_dir = args.out_dir / "shards"
-    rows = _load_canonical_03_rows(args.suite_dir, args.kit_dir)
+    if args.rows_file is not None:
+        if str(args.kit_dir) not in sys.path:
+            sys.path.insert(0, str(args.kit_dir))
+        from decision_index.suite.io import read_jsonl  # type: ignore
+
+        rows = read_jsonl(args.rows_file)
+    else:
+        rows = _load_canonical_03_rows(args.suite_dir, args.kit_dir)
     shard_paths, canonical_ids = shard_jsonl_round_robin(rows, args.gpus, shard_dir)
 
     repo_src = str(Path(__file__).resolve().parents[1] / "src")
@@ -458,9 +466,25 @@ def main(argv: list[str] | None = None) -> int:
     subprocess.run(score_cmd, env=base_env, check=True)
 
     # Validate & auto-render turnkey submission packet (strictly local)
-    report = validate_run_dir(args.out_dir, model_revision=args.revision, require_complete=True)
+    is_screen = args.rows_file is not None
+    report = validate_run_dir(args.out_dir, model_revision=args.revision, require_complete=not is_screen)
     if not report.ok:
         raise RuntimeError(f"Validation failed: {report.errors}")
+    if is_screen:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "screen": True,
+                    "public_index": report.public_index,
+                    "raw_score": report.raw_score,
+                    "breadth_score": report.breadth_score,
+                    "completed": report.completed,
+                    "counts": counts,
+                }
+            )
+        )
+        return 0
 
     files = render_submission_files(
         report,
