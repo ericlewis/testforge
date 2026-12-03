@@ -68,6 +68,11 @@ Random band distribution across 8 GPUs on heavy-tailed lengths (80–8,192 token
 - **FlexAttention partial tiles:** Short options (~16 tokens on Finance 20-way) pack 7–8 options per 128×128 tile, making those tiles partial blocks. Pad sequences to multiples of 128 to avoid recompile storms, and benchmark `BLOCK_SIZE=64` vs. `128` vs. SDPA.
 - **Memory-safe `LayerScalarMix`:** At 8K–32K context on 380M–7B backbones, caching all $L$ hidden states multiplies activation memory by $L$. Support `layer_stride` / strided subset selection or hook-based online accumulation.
 
+### Frozen-Activation Reuse (`HER-30`) & Stage `2.1` Lean 3-Arm Mechanics (`900c5db`)
+- **Frozen suffix activation cache (`scripts/bench_frozen_activation_reuse.py`):** Caching frozen backbone suffix layers once via `extract_suffix_layer_cache` and training/evaluating `HybridSetAttentionHead` via `forward_head_from_cached_item` across `2K–16K` achieves **`67.42×` steady-state epoch speedup** (`36.51s → 0.54s`), **`15.74×` cold 20-epoch speedup** (`730.1s → 46.4s` incl. extraction; **`10.8s`** warm cache reuse), **`break_even = 0.99` epochs**, and **`5×` lower peak VRAM** (`7,856 MB → 1,570 MB`).
+- **Mixed-precision autocast parity trap (Critical):** Cached suffix tensors from BF16 backbone extraction triggered an initial **`0.028` max abs logit mismatch** when fed into an FP32 head without matching autocast context. Enclosing `forward_head_from_cached_item` inside `torch.autocast("cuda", dtype=torch.bfloat16)` restores **`0.0` forward logit, proper-scoring loss, and 1-step AdamW parameter `max_abs_diff`** (`grad_max_abs_diff = 2e-7`).
+- **Stage `2.1` Lean `2A/2C/2D` Pre-Flight (`scripts/train_embeddinggemma2_omni.py`, `tests/test_herb_embeddinggemma2.py`, `29/29` PASS):** Verify bit-for-bit `ckpt_step_N` + `trainer_state.pt` optimizer/RNG resume (`2A` `stage2_1_control`), shared-trunk `apply_pcgrad_and_set_grads` conflict projection (`4/30–20/30` resolved per step on `2C` `stage2_1_pcgrad_contrastive`), and `compute_box_distill_and_margin_loss` spatial mask/box KD + asymmetric confidence margin hinge (`2D` `stage2_1_grounding_distill`) before paid cluster launch.
+
 ### Gate 3 CoT-SC Token Budget Reality Check
 Before launching `M=8` CoT-SC with a 27B teacher, compute exact output tokens:
 $$\text{Total Output Tokens} = N_{\text{rows}} \times M \times \bar{L}_{\text{cot}}$$
