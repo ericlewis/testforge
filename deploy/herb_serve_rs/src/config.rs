@@ -217,6 +217,7 @@ pub struct TokenizerConfig {
 pub struct AccelConfig {
     pub cuda_graph: bool,
     pub native_fp8: bool,
+    pub prefix_kv: bool,
 }
 
 impl AccelConfig {
@@ -234,6 +235,7 @@ impl AccelConfig {
         Self {
             cuda_graph: parse("HERB_CUDA_GRAPH"),
             native_fp8: parse("HERB_NATIVE_FP8_GEMM"),
+            prefix_kv: parse("HERB_PREFIX_KV"),
         }
     }
 }

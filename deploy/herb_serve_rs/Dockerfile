@@ -57,7 +57,7 @@ COPY Cargo.toml Cargo.lock ./
 # `src/**` skip dependency + CUDA kernel + FlashAttention-2 compilation completely.
 RUN set -eu; \
     FEATURES_CLEAN=$(printf '%s' "${CARGO_FEATURES}" | tr -d '[:space:]'); \
-    mkdir -p /build/src; \
+    mkdir -p /build/src /build/.fa_cache; \
     printf 'pub fn _herb_deps_cache_stub() {}\n' > /build/src/lib.rs; \
     printf 'fn main() {}\n' > /build/src/main.rs; \
     set -- --release --bin herb-serve --features "${FEATURES_CLEAN}"; \

@@ -283,6 +283,10 @@ struct Args {
     /// Enable native cuBLASLt FP8 E4M3FN Tensor Core GEMMs (requires CUDA sm_80+)
     #[arg(long, env = "HERB_NATIVE_FP8_GEMM", default_value_t = false, action = clap::ArgAction::SetTrue)]
     enable_native_fp8: bool,
+
+    /// Opt-in 1x shared-state prefix KV encoding for multi-question text requests (requires CUDA FlashAttention-2; env HERB_PREFIX_KV=1/true)
+    #[arg(long, default_value_t = false, action = clap::ArgAction::SetTrue)]
+    enable_prefix_kv: bool,
 }
 
 fn new_cuda_device(capture_safe: bool) -> Result<Device> {
@@ -406,6 +410,9 @@ async fn main() -> Result<()> {
     if args.enable_native_fp8 {
         std::env::set_var("HERB_NATIVE_FP8_GEMM", "1");
     }
+    if args.enable_prefix_kv {
+        std::env::set_var("HERB_PREFIX_KV", "1");
+    }
     let accel = herb_serve::config::AccelConfig::from_env();
     let (device, device_label) = select_device(&args.device, accel.cuda_graph)?;
     let dtype = select_dtype(&args.dtype, &device)?;
@@ -417,6 +424,7 @@ async fn main() -> Result<()> {
         dtype = ?dtype,
         cuda_graph = accel.cuda_graph,
         native_fp8 = accel.native_fp8,
+        prefix_kv = accel.prefix_kv,
         "Loading Herb decision model..."
     );
     let t0 = std::time::Instant::now();

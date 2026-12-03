@@ -292,6 +292,27 @@ impl SequencePass {
         }
         (start, end)
     }
+
+    /// Remove a leading BOS token when moving BOS + state into a shared `StatePrefixKv`.
+    /// Shifts `q_span` and `o_spans` left by 1 and updates `unpadded_len`.
+    pub fn strip_bos_for_prefix_suffix(&mut self, bos_id: Option<u32>) -> bool {
+        let Some(bos) = bos_id else {
+            return false;
+        };
+        if self.input_ids.first() != Some(&bos) || self.q_span.0 == 0 {
+            return false;
+        }
+        if self.o_spans.iter().any(|&(s, _)| s == 0) {
+            return false;
+        }
+        self.input_ids.remove(0);
+        self.unpadded_len = self.input_ids.len();
+        self.q_span = (self.q_span.0 - 1, self.q_span.1 - 1);
+        for os in &mut self.o_spans {
+            *os = (os.0 - 1, os.1 - 1);
+        }
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,6 +492,40 @@ impl PreparedQuestionMeta {
                 dropped_state_tokens,
                 ..
             } => *dropped_state_tokens,
+        }
+    }
+
+    /// Update usage/overflow counters when suffix passes share a separate `prefix_ids` KV.
+    pub fn apply_prefix_metrics(
+        &mut self,
+        prefix_len: usize,
+        max_suffix_len: usize,
+        is_truncated: bool,
+        dropped_tokens: usize,
+    ) {
+        let total = prefix_len + max_suffix_len;
+        match self {
+            Self::Noul {
+                input_tokens,
+                truncated,
+                dropped_state_tokens,
+            }
+            | Self::Choice {
+                input_tokens,
+                truncated,
+                dropped_state_tokens,
+                ..
+            }
+            | Self::Score {
+                input_tokens,
+                truncated,
+                dropped_state_tokens,
+                ..
+            } => {
+                *input_tokens = total;
+                *truncated = is_truncated;
+                *dropped_state_tokens = dropped_tokens;
+            }
         }
     }
 }
@@ -1225,5 +1280,50 @@ mod tests {
         let s_ans = format_systemone_answer(&s_meta, &s_logits, true).unwrap();
         assert!((s_ans["score"].as_f64().unwrap() - 1.7).abs() < 1e-6);
         assert!((s_ans["confidence"].as_f64().unwrap() - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_strip_bos_for_prefix_suffix_matches_full_sequence() {
+        let state = vec![10u32, 11, 12, 13];
+        let q = vec![20u32, 21];
+        let opts = vec![vec![30u32], vec![31u32, 32]];
+        let bos = Some(1u32);
+        let sep = Some(2u32);
+
+        let full = assemble_sequence(&state, &q, &opts, QTYPE_CHOICE, bos, sep, 64, OverflowPolicy::Truncate).unwrap();
+        let mut suffix = assemble_sequence(&[], &q, &opts, QTYPE_CHOICE, bos, sep, 64, OverflowPolicy::Truncate).unwrap();
+        assert!(suffix.strip_bos_for_prefix_suffix(bos));
+
+        let mut prefix_ids = vec![bos.unwrap()];
+        prefix_ids.extend_from_slice(&state);
+        let mut combined = prefix_ids.clone();
+        combined.extend_from_slice(&suffix.input_ids);
+
+        assert_eq!(combined, full.input_ids);
+        assert_eq!(
+            (suffix.q_span.0 + prefix_ids.len(), suffix.q_span.1 + prefix_ids.len()),
+            full.q_span
+        );
+        let shifted_o: Vec<(usize, usize)> = suffix
+            .o_spans
+            .iter()
+            .map(|&(s, e)| (s + prefix_ids.len(), e + prefix_ids.len()))
+            .collect();
+        assert_eq!(shifted_o, full.o_spans);
+
+        // No-op when bos_id is None
+        let mut nobos = assemble_sequence(&[], &q, &opts, QTYPE_NOUL, None, sep, 64, OverflowPolicy::Truncate).unwrap();
+        assert!(!nobos.strip_bos_for_prefix_suffix(None));
+        assert_eq!(nobos.q_span, (1, 3));
+
+        let mut meta = PreparedQuestionMeta::Noul {
+            input_tokens: 0,
+            truncated: false,
+            dropped_state_tokens: 0,
+        };
+        meta.apply_prefix_metrics(prefix_ids.len(), suffix.unpadded_len, true, 7);
+        assert_eq!(meta.input_tokens(), full.unpadded_len);
+        assert!(meta.is_truncated());
+        assert_eq!(meta.dropped_state_tokens(), 7);
     }
 }

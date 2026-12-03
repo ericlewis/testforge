@@ -80,8 +80,18 @@ struct SpanJob {
     reply: oneshot::Sender<Result<(SpanAnswer, usize, f64)>>,
 }
 
+#[cfg_attr(not(feature = "flash-attn"), allow(dead_code))]
+struct PrefixScoreJob {
+    prefix_ids: Vec<u32>,
+    adapter: Option<String>,
+    suffix_passes: Vec<SequencePass>,
+    calibrate: bool,
+    reply: oneshot::Sender<Result<(Vec<Vec<f32>>, f64)>>,
+}
+
 enum WorkerMsg {
     ScoreMany(Vec<BatchItem>),
+    ScoreWithPrefix(PrefixScoreJob),
     EncodeMedia(MediaEncodeJob),
     Box(BoxJob),
     BoxWithMedia(BoxMediaJob),
@@ -285,6 +295,35 @@ impl DynamicBatcher {
         }
         let gpu_ms = aggregate_batch_gpu_ms(&timing_samples);
         Ok((results, gpu_ms))
+    }
+
+    /// Encode (or hit LRU cache) `StatePrefixKv` once and score `suffix_passes` on the
+    /// GPU worker thread so cached prefix KV CUDA tensors are always created and evicted
+    /// on the single GPU worker thread.
+    pub async fn submit_with_prefix_timed(
+        &self,
+        prefix_ids: Vec<u32>,
+        adapter: Option<String>,
+        suffix_passes: Vec<SequencePass>,
+        calibrate: bool,
+    ) -> Result<(Vec<Vec<f32>>, f64)> {
+        if suffix_passes.is_empty() {
+            return Ok((Vec::new(), 0.0));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WorkerMsg::ScoreWithPrefix(PrefixScoreJob {
+                prefix_ids,
+                adapter,
+                suffix_passes,
+                calibrate,
+                reply: reply_tx,
+            }))
+            .await
+            .map_err(|_| anyhow!("inference batcher worker has shut down"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("inference batcher dropped response channel"))?
     }
 }
 
@@ -540,6 +579,40 @@ fn worker_loop(
                 let _ = job
                     .reply
                     .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
+                if !rx.is_empty() {
+                    concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
+                }
+                continue;
+            }
+            WorkerMsg::ScoreWithPrefix(job) => {
+                let t_gpu = Instant::now();
+                let res = {
+                    #[cfg(feature = "flash-attn")]
+                    {
+                        engine
+                            .encode_state_prefix_kv_for_adapter(
+                                &job.prefix_ids,
+                                job.adapter.as_deref(),
+                            )
+                            .and_then(|kv| {
+                                engine.score_batch_with_prefix_kv_for_adapter(
+                                    &kv,
+                                    &job.suffix_passes,
+                                    job.calibrate,
+                                    job.adapter.as_deref(),
+                                )
+                            })
+                    }
+                    #[cfg(not(feature = "flash-attn"))]
+                    {
+                        let _ = &job;
+                        Err(anyhow!(
+                            "1x prefix KV requires `--features cuda,flash-attn`"
+                        ))
+                    }
+                };
+                let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                let _ = job.reply.send(res.map(|logits| (logits, gpu_ms)));
                 if !rx.is_empty() {
                     concurrent_until = Some(Instant::now() + CONCURRENT_COALESCE_WINDOW);
                 }

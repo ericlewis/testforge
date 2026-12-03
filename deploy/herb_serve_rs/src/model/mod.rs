@@ -30,6 +30,8 @@ use crate::model::audio::{DashengAudioEncoder, DashengAudioProjector};
 use crate::model::audio_fusion::AudioCrossAttnBridge;
 use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::head::HybridSetAttentionHead;
+#[cfg(feature = "flash-attn")]
+use crate::model::media_cache::{prefix_kv_cache_from_env, prefix_kv_cache_key, PrefixKvCache};
 use crate::model::media_cache::MediaContextCache;
 use crate::model::omni_v3::{
     EarlyInlineMediaConfig, FusionMode, MediaModality, MediaSpan, PlaceholderSpan, SpatialBoxHeadV3,
@@ -360,6 +362,8 @@ pub struct HerbEngine {
     pub omni_cal_a: [f32; 3],
     pub omni_cal_b: [f32; 3],
     pub media_cache: MediaContextCache,
+    #[cfg(feature = "flash-attn")]
+    pub prefix_kv_cache: PrefixKvCache,
     pub span_label_cache: SpanLabelProtoCache,
     pub device: Device,
     pub dtype: DType,
@@ -635,6 +639,8 @@ impl HerbEngine {
             omni_cal_a: [0.0; 3],
             omni_cal_b: [0.0; 3],
             media_cache: MediaContextCache::new(0),
+            #[cfg(feature = "flash-attn")]
+            prefix_kv_cache: prefix_kv_cache_from_env(),
             span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
             device,
             dtype,
@@ -1024,6 +1030,8 @@ impl HerbEngine {
             omni_cal_a: vec_to_cal3(&mm_cfg.omni_cal_a),
             omni_cal_b: vec_to_cal3(&mm_cfg.omni_cal_b),
             media_cache: MediaContextCache::from_env(),
+            #[cfg(feature = "flash-attn")]
+            prefix_kv_cache: prefix_kv_cache_from_env(),
             span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
             device,
             dtype,
@@ -1565,9 +1573,57 @@ impl HerbEngine {
         Ok(out)
     }
 
+    pub fn supports_prefix_kv(&self) -> bool {
+        cfg!(feature = "flash-attn")
+            && self.device.is_cuda()
+            && matches!(self.dtype, DType::BF16 | DType::F16)
+    }
+
+    pub fn has_cached_prefix_kv(&self, prefix_ids: &[u32], adapter_name: Option<&str>) -> bool {
+        #[cfg(feature = "flash-attn")]
+        {
+            if !self.prefix_kv_cache.is_enabled() || prefix_ids.is_empty() {
+                return false;
+            }
+            let key = prefix_kv_cache_key(prefix_ids, adapter_name);
+            self.prefix_kv_cache.contains(&key)
+        }
+        #[cfg(not(feature = "flash-attn"))]
+        {
+            let _ = (prefix_ids, adapter_name);
+            false
+        }
+    }
+
+    pub fn prefix_kv_cache_enabled(&self) -> bool {
+        #[cfg(feature = "flash-attn")]
+        {
+            self.prefix_kv_cache.is_enabled()
+        }
+        #[cfg(not(feature = "flash-attn"))]
+        {
+            false
+        }
+    }
+
     #[cfg(feature = "flash-attn")]
     pub fn encode_state_prefix_kv(&self, prefix_ids: &[u32]) -> Result<ultrabert::StatePrefixKv> {
         self.backbone.encode_state_prefix_kv(prefix_ids, None)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    pub fn encode_state_prefix_kv_for_adapter(
+        &self,
+        prefix_ids: &[u32],
+        adapter_name: Option<&str>,
+    ) -> Result<Arc<ultrabert::StatePrefixKv>> {
+        let key = prefix_kv_cache_key(prefix_ids, adapter_name);
+        if let Some(hit) = self.prefix_kv_cache.get(&key) {
+            return Ok(hit);
+        }
+        let kv = Arc::new(self.backbone.encode_state_prefix_kv(prefix_ids, adapter_name)?);
+        self.prefix_kv_cache.insert(key, kv.clone());
+        Ok(kv)
     }
 
     #[cfg(feature = "flash-attn")]
@@ -1577,14 +1633,32 @@ impl HerbEngine {
         suffix_passes: &[SequencePass],
         calibrate: bool,
     ) -> Result<Vec<Vec<f32>>> {
+        self.score_batch_with_prefix_kv_for_adapter(prefix_kv, suffix_passes, calibrate, None)
+    }
+
+    #[cfg(feature = "flash-attn")]
+    pub fn score_batch_with_prefix_kv_for_adapter(
+        &self,
+        prefix_kv: &ultrabert::StatePrefixKv,
+        suffix_passes: &[SequencePass],
+        calibrate: bool,
+        adapter_name: Option<&str>,
+    ) -> Result<Vec<Vec<f32>>> {
         if suffix_passes.is_empty() {
             return Ok(Vec::new());
+        }
+        let eff_adapter = adapter_name.or_else(|| suffix_passes[0].adapter.as_deref());
+        if suffix_passes
+            .iter()
+            .any(|p| p.adapter.as_deref().or(adapter_name) != eff_adapter)
+        {
+            bail!("Mixed adapters in score_batch_with_prefix_kv_for_adapter; group suffix passes by adapter first");
         }
         let packed_taps = self.backbone.forward_tapped_spans_with_prefix_kv(
             prefix_kv,
             suffix_passes,
             &self.head.selected_indices,
-            None,
+            eff_adapter,
         )?;
         let q_spans: Vec<(usize, usize)> = suffix_passes.iter().map(|p| p.q_span).collect();
         let o_spans: Vec<Vec<(usize, usize)>> =

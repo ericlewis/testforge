@@ -1333,6 +1333,8 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "capabilities": state.engine.capabilities,
         "cuda_graph": state.accel.cuda_graph,
         "native_fp8": state.accel.native_fp8,
+        "prefix_kv": state.accel.prefix_kv,
+        "prefix_kv_supported": state.engine.supports_prefix_kv(),
     }))
 }
 
@@ -1440,6 +1442,267 @@ async fn parse_json_or_multipart(
         }
     };
     Ok((headers, parsed, HashMap::new()))
+}
+
+struct PrefixKvBatchPlan {
+    prefix_ids: Vec<u32>,
+    adapter: Option<String>,
+    staged: Vec<(String, PreparedQuestionMeta, Vec<SequencePass>)>,
+    use_adaptive_orders: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_parsed_question_passes(
+    engine: &HerbEngine,
+    q: &ParsedQuestion,
+    raw_state_ids: &[u32],
+    orders: usize,
+    seq_limit: usize,
+    on_overflow: OverflowPolicy,
+    media_ctx: Option<Arc<MediaContext>>,
+    norm_q: &dyn Fn(&Value) -> Value,
+) -> Result<(PreparedQuestionMeta, Vec<SequencePass>), String> {
+    let tok_attn = engine.vision_fusion_tok_attn;
+    let prep = match q {
+        ParsedQuestion::Noul {
+            instructions,
+            criteria_true,
+            criteria_false,
+        } => {
+            let ci = instructions.as_ref().map(norm_q);
+            let ct = criteria_true.as_ref().map(norm_q);
+            let cf = criteria_false.as_ref().map(norm_q);
+            prepare_noul_passes_with_media(
+                &engine.tokenizer,
+                raw_state_ids,
+                ci.as_ref(),
+                ct.as_ref(),
+                cf.as_ref(),
+                seq_limit,
+                on_overflow,
+                media_ctx,
+                tok_attn,
+            )
+        }
+        ParsedQuestion::Choice {
+            instructions,
+            criteria,
+        } => {
+            let ci = instructions.as_ref().map(norm_q);
+            let cleaned_crit: IndexMap<String, Option<Value>> = criteria
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref().map(norm_q)))
+                .collect();
+            prepare_choice_passes_with_media(
+                &engine.tokenizer,
+                raw_state_ids,
+                ci.as_ref(),
+                &cleaned_crit,
+                orders,
+                seq_limit,
+                on_overflow,
+                media_ctx,
+                tok_attn,
+            )
+        }
+        ParsedQuestion::Score {
+            instructions,
+            criteria,
+        } => {
+            let ci = instructions.as_ref().map(norm_q);
+            let cleaned_crit: Vec<Value> = criteria.iter().map(norm_q).collect();
+            prepare_score_passes_with_media(
+                &engine.tokenizer,
+                raw_state_ids,
+                ci.as_ref(),
+                &cleaned_crit,
+                seq_limit,
+                on_overflow,
+                media_ctx,
+                tok_attn,
+            )
+        }
+        ParsedQuestion::Box { .. } | ParsedQuestion::Span { .. } => unreachable!(),
+    };
+    prep.map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_prepare_prefix_kv_batch(
+    engine: &HerbEngine,
+    prefix_kv_enabled: bool,
+    raw_state_ids: &[u32],
+    grouped: &IndexMap<(Vec<String>, Vec<String>), Vec<String>>,
+    has_extra_media: bool,
+    validated: &ValidatedSystemOne,
+    other_qids: &[String],
+    orders: usize,
+    seq_limit: usize,
+    on_overflow: OverflowPolicy,
+    orders_margin: f32,
+    orders_inline_max_tokens: usize,
+    norm_q: &dyn Fn(&Value) -> Value,
+) -> Result<Option<PrefixKvBatchPlan>, String> {
+    if !prefix_kv_enabled
+        || other_qids.is_empty()
+        || raw_state_ids.is_empty()
+        || has_extra_media
+        || seq_limit > engine.backbone.max_pos
+        || grouped.len() != 1
+    {
+        return Ok(None);
+    }
+    let Some(((eff_img_keys, eff_aud_keys), group_qids)) = grouped.iter().next() else {
+        return Ok(None);
+    };
+    if !eff_img_keys.is_empty() || !eff_aud_keys.is_empty() {
+        return Ok(None);
+    }
+
+    // Require one uniform effective adapter across all non-box questions so a single
+    // StatePrefixKv serves every pass safely.
+    let resolve_adapter = |qid: &str| -> Option<String> {
+        validated
+            .question_adapters
+            .get(qid)
+            .and_then(|a| a.as_ref())
+            .or(validated.adapter.as_ref())
+            .cloned()
+    };
+    let common_adapter = resolve_adapter(&group_qids[0]);
+    if group_qids[1..]
+        .iter()
+        .any(|qid| resolve_adapter(qid) != common_adapter)
+    {
+        return Ok(None);
+    }
+
+    let bos_id = engine.tokenizer.bos_id;
+    let bos_len = usize::from(bos_id.is_some());
+    let mut staged: Vec<(String, PreparedQuestionMeta, Vec<SequencePass>)> =
+        Vec::with_capacity(group_qids.len());
+    let mut max_suffix_len = 0usize;
+
+    for qid in group_qids {
+        let q = &validated.questions[qid];
+        let (meta, mut q_passes) = prepare_parsed_question_passes(
+            engine,
+            q,
+            &[],
+            orders,
+            seq_limit,
+            on_overflow,
+            None,
+            norm_q,
+        )?;
+        for p in &mut q_passes {
+            p.strip_bos_for_prefix_suffix(bos_id);
+            if common_adapter.is_some() {
+                p.adapter = common_adapter.clone();
+            }
+            max_suffix_len = max_suffix_len.max(p.unpadded_len);
+        }
+        staged.push((qid.clone(), meta, q_passes));
+    }
+
+    if bos_len + max_suffix_len > seq_limit {
+        return Err(format!(
+            "Question/options ({}) exceed max_seq_len={seq_limit}.",
+            bos_len + max_suffix_len
+        ));
+    }
+    let shared_room = seq_limit - bos_len - max_suffix_len;
+    if shared_room == 0 {
+        return Ok(None);
+    }
+
+    let n_state = raw_state_ids.len();
+    let truncated = n_state > shared_room;
+    let dropped_state_tokens = n_state.saturating_sub(shared_room);
+    if truncated && on_overflow == OverflowPolicy::Error {
+        return Err(format!(
+            "Input ({} tokens) exceeds max_seq_len={seq_limit} with on_overflow='error' (exceeds maximum context length).",
+            bos_len + n_state + max_suffix_len
+        ));
+    }
+
+    let state_cap = n_state.min(shared_room);
+    let mut prefix_ids = Vec::with_capacity(bos_len + state_cap);
+    if let Some(bos) = bos_id {
+        prefix_ids.push(bos);
+    }
+    prefix_ids.extend_from_slice(&raw_state_ids[..state_cap]);
+
+    let cache_enabled = engine.prefix_kv_cache_enabled();
+    let cache_hit = engine.has_cached_prefix_kv(&prefix_ids, common_adapter.as_deref());
+    let total_suffix_passes: usize = staged.iter().map(|(_, _, ps)| ps.len()).sum();
+    if !cache_hit && !cache_enabled && total_suffix_passes < 2 {
+        return Ok(None);
+    }
+
+    let prefix_len = prefix_ids.len();
+    let mut total_staged_tokens = 0usize;
+    for (_, meta, q_passes) in &mut staged {
+        let q_max_suffix = q_passes.iter().map(|p| p.unpadded_len).max().unwrap_or(0);
+        meta.apply_prefix_metrics(prefix_len, q_max_suffix, truncated, dropped_state_tokens);
+        for p in q_passes.iter() {
+            total_staged_tokens = total_staged_tokens.saturating_add(prefix_len + p.unpadded_len);
+        }
+    }
+
+    // Only defer Choice tail permutations when StatePrefixKv caching can serve pass-2;
+    // otherwise running all orders together shares the single prefix encode.
+    let use_adaptive_orders = (cache_enabled || cache_hit)
+        && should_defer_adaptive_orders(
+            orders,
+            orders_margin,
+            orders_inline_max_tokens,
+            total_staged_tokens,
+        );
+
+    Ok(Some(PrefixKvBatchPlan {
+        prefix_ids,
+        adapter: common_adapter,
+        staged,
+        use_adaptive_orders,
+    }))
+}
+
+async fn run_other_passes(
+    state: &AppState,
+    prefix_ctx: Option<(&[u32], Option<&str>)>,
+    passes: Vec<SequencePass>,
+    calibrate: bool,
+    timings: &mut RequestTimings,
+) -> Result<Vec<Vec<f32>>, Response> {
+    let t_inf = Instant::now();
+    let res = match prefix_ctx {
+        Some((prefix_ids, adapter)) => {
+            state
+                .batcher
+                .submit_with_prefix_timed(
+                    prefix_ids.to_vec(),
+                    adapter.map(str::to_owned),
+                    passes,
+                    calibrate,
+                )
+                .await
+        }
+        None => state.batcher.submit_many_timed(passes, calibrate).await,
+    };
+    let (logits, gpu_ms) = match res {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "detail": format!("Inference error: {e}") }),
+            ));
+        }
+    };
+    let wall_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
+    timings.infer_ms += gpu_ms;
+    timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
+    Ok(logits)
 }
 
 async fn handle_keyed_eval_parsed(
@@ -1696,129 +1959,104 @@ async fn handle_keyed_eval_parsed(
                 .push(qid.clone());
         }
 
-        let mut staged: Vec<(String, PreparedQuestionMeta, Vec<SequencePass>)> =
-            Vec::with_capacity(other_qids.len());
-        let mut total_staged_tokens: usize = 0;
-
-        for ((eff_img_keys, eff_aud_keys), group_qids) in grouped {
-            let mut group_imgs: Vec<Vec<u8>> = eff_img_keys
-                .iter()
-                .filter_map(|k| extracted.named_images.get(k).cloned())
-                .collect();
-            group_imgs.extend(extracted.extra_images.iter().cloned());
-
-            let mut group_auds: Vec<DecodedAudio> = eff_aud_keys
-                .iter()
-                .filter_map(|k| extracted.named_audios.get(k).cloned())
-                .collect();
-            group_auds.extend(extracted.extra_audios.iter().cloned());
-
-            let media_ctx = match preprocess_and_encode_media(
-                &state,
-                group_imgs,
-                group_auds,
-                high_res,
-                max_patches,
-                &mut timings,
-            )
-            .await
-            {
-                Ok(m) => m,
-                Err(resp) => return resp,
-            };
-
-            let tok_attn = state.engine.vision_fusion_tok_attn;
-            for qid in group_qids {
-                let q = &validated.questions[&qid];
-                let prep = match q {
-                    ParsedQuestion::Noul {
-                        instructions,
-                        criteria_true,
-                        criteria_false,
-                    } => {
-                        let ci = instructions.as_ref().map(&norm_q);
-                        let ct = criteria_true.as_ref().map(&norm_q);
-                        let cf = criteria_false.as_ref().map(&norm_q);
-                        prepare_noul_passes_with_media(
-                            &state.engine.tokenizer,
-                            &raw_state_ids,
-                            ci.as_ref(),
-                            ct.as_ref(),
-                            cf.as_ref(),
-                            seq_limit,
-                            state.on_overflow,
-                            media_ctx.clone(),
-                            tok_attn,
-                        )
-                    }
-                    ParsedQuestion::Choice {
-                        instructions,
-                        criteria,
-                    } => {
-                        let ci = instructions.as_ref().map(&norm_q);
-                        let cleaned_crit: IndexMap<String, Option<Value>> = criteria
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.as_ref().map(&norm_q)))
-                            .collect();
-                        prepare_choice_passes_with_media(
-                            &state.engine.tokenizer,
-                            &raw_state_ids,
-                            ci.as_ref(),
-                            &cleaned_crit,
-                            orders,
-                            seq_limit,
-                            state.on_overflow,
-                            media_ctx.clone(),
-                            tok_attn,
-                        )
-                    }
-                    ParsedQuestion::Score {
-                        instructions,
-                        criteria,
-                    } => {
-                        let ci = instructions.as_ref().map(&norm_q);
-                        let cleaned_crit: Vec<Value> = criteria.iter().map(&norm_q).collect();
-                        prepare_score_passes_with_media(
-                            &state.engine.tokenizer,
-                            &raw_state_ids,
-                            ci.as_ref(),
-                            &cleaned_crit,
-                            seq_limit,
-                            state.on_overflow,
-                            media_ctx.clone(),
-                            tok_attn,
-                        )
-                    }
-                    ParsedQuestion::Box { .. } | ParsedQuestion::Span { .. } => unreachable!(),
-                };
-                let (meta, mut q_passes) = match prep {
-                    Ok(p) => p,
-                    Err(e) => return bad_request(e.to_string()),
-                };
-                let eff_adapter = validated
-                    .question_adapters
-                    .get(&qid)
-                    .and_then(|a| a.as_ref())
-                    .or(validated.adapter.as_ref())
-                    .cloned();
-                if eff_adapter.is_some() {
-                    for p in &mut q_passes {
-                        p.adapter = eff_adapter.clone();
-                    }
-                }
-                for p in &q_passes {
-                    total_staged_tokens = total_staged_tokens.saturating_add(p.total_len());
-                }
-                staged.push((qid, meta, q_passes));
-            }
-        }
-
-        let adaptive_orders = should_defer_adaptive_orders(
+        let prefix_plan = match try_prepare_prefix_kv_batch(
+            &state.engine,
+            state.accel.prefix_kv && state.engine.supports_prefix_kv(),
+            &raw_state_ids,
+            &grouped,
+            !extracted.extra_images.is_empty() || !extracted.extra_audios.is_empty(),
+            &validated,
+            &other_qids,
             orders,
+            seq_limit,
+            state.on_overflow,
             state.orders_margin,
             state.orders_inline_max_tokens,
-            total_staged_tokens,
-        );
+            &norm_q,
+        ) {
+            Ok(plan) => plan,
+            Err(msg) => return bad_request(msg),
+        };
+
+        let (staged, adaptive_orders, prefix_ctx) = if let Some(plan) = prefix_plan {
+            (
+                plan.staged,
+                plan.use_adaptive_orders,
+                Some((plan.prefix_ids, plan.adapter)),
+            )
+        } else {
+            let mut staged: Vec<(String, PreparedQuestionMeta, Vec<SequencePass>)> =
+                Vec::with_capacity(other_qids.len());
+            let mut total_staged_tokens: usize = 0;
+
+            for ((eff_img_keys, eff_aud_keys), group_qids) in grouped {
+                let mut group_imgs: Vec<Vec<u8>> = eff_img_keys
+                    .iter()
+                    .filter_map(|k| extracted.named_images.get(k).cloned())
+                    .collect();
+                group_imgs.extend(extracted.extra_images.iter().cloned());
+
+                let mut group_auds: Vec<DecodedAudio> = eff_aud_keys
+                    .iter()
+                    .filter_map(|k| extracted.named_audios.get(k).cloned())
+                    .collect();
+                group_auds.extend(extracted.extra_audios.iter().cloned());
+
+                let media_ctx = match preprocess_and_encode_media(
+                    &state,
+                    group_imgs,
+                    group_auds,
+                    high_res,
+                    max_patches,
+                    &mut timings,
+                )
+                .await
+                {
+                    Ok(m) => m,
+                    Err(resp) => return resp,
+                };
+
+                for qid in group_qids {
+                    let q = &validated.questions[&qid];
+                    let (meta, mut q_passes) = match prepare_parsed_question_passes(
+                        &state.engine,
+                        q,
+                        &raw_state_ids,
+                        orders,
+                        seq_limit,
+                        state.on_overflow,
+                        media_ctx.clone(),
+                        &norm_q,
+                    ) {
+                        Ok(p) => p,
+                        Err(msg) => return bad_request(msg),
+                    };
+                    let eff_adapter = validated
+                        .question_adapters
+                        .get(&qid)
+                        .and_then(|a| a.as_ref())
+                        .or(validated.adapter.as_ref())
+                        .cloned();
+                    if eff_adapter.is_some() {
+                        for p in &mut q_passes {
+                            p.adapter = eff_adapter.clone();
+                        }
+                    }
+                    for p in &q_passes {
+                        total_staged_tokens = total_staged_tokens.saturating_add(p.total_len());
+                    }
+                    staged.push((qid, meta, q_passes));
+                }
+            }
+
+            let adaptive_orders = should_defer_adaptive_orders(
+                orders,
+                state.orders_margin,
+                state.orders_inline_max_tokens,
+                total_staged_tokens,
+            );
+            (staged, adaptive_orders, None)
+        };
         let mut all_passes: Vec<SequencePass> = Vec::new();
         let mut prepared: Vec<(String, PreparedQuestionMeta, usize, usize, Vec<SequencePass>)> =
             Vec::with_capacity(staged.len());
@@ -1838,20 +2076,16 @@ async fn handle_keyed_eval_parsed(
             prepared.push((qid, meta, start, all_passes.len(), deferred));
         }
 
-        let t_inf = Instant::now();
-        let (all_logits, gpu_ms) = match state.batcher.submit_many_timed(all_passes, calibrate).await
-        {
-            Ok(l) => l,
-            Err(e) => {
-                return json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    serde_json::json!({ "detail": format!("Inference error: {e}") }),
-                );
-            }
-        };
-        let wall_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
-        timings.infer_ms += gpu_ms;
-        timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
+        let prefix_ctx_ref = prefix_ctx
+            .as_ref()
+            .map(|(ids, ad)| (ids.as_slice(), ad.as_deref()));
+        let all_logits =
+            match run_other_passes(&state, prefix_ctx_ref, all_passes, calibrate, &mut timings)
+                .await
+            {
+                Ok(l) => l,
+                Err(resp) => return resp,
+            };
 
         let mut extra_passes: Vec<SequencePass> = Vec::new();
         let mut extra_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -1871,21 +2105,12 @@ async fn handle_keyed_eval_parsed(
         }
 
         let extra_logits = if !extra_passes.is_empty() {
-            let t_inf2 = Instant::now();
-            let (res, gpu_ms2) =
-                match state.batcher.submit_many_timed(extra_passes, calibrate).await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        return json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            serde_json::json!({ "detail": format!("Inference error: {e}") }),
-                        );
-                    }
-                };
-            let wall_ms2 = t_inf2.elapsed().as_secs_f64() * 1000.0;
-            timings.infer_ms += gpu_ms2;
-            timings.queue_ms += (wall_ms2 - gpu_ms2).max(0.0);
-            res
+            match run_other_passes(&state, prefix_ctx_ref, extra_passes, calibrate, &mut timings)
+                .await
+            {
+                Ok(l) => l,
+                Err(resp) => return resp,
+            }
         } else {
             Vec::new()
         };
@@ -5316,5 +5541,300 @@ mod tests {
             .parse()
             .unwrap();
         assert!(dropped > 0, "expected dropped_state_tokens > 0, got {dropped}");
+    }
+
+    #[tokio::test]
+    async fn test_health_exposes_prefix_kv_flag_default_false() {
+        let (_dir, base_state) = make_test_state(vec![]);
+        assert!(!base_state.accel.prefix_kv);
+        let app_off = build_router(base_state.clone());
+        let (st, health_off) = call_json(
+            &app_off,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health_off["prefix_kv"], false);
+        assert_eq!(health_off["prefix_kv_supported"], false);
+
+        let state_on = Arc::new(AppState {
+            engine: base_state.engine.clone(),
+            batcher: base_state.batcher.clone(),
+            default_orders: base_state.default_orders,
+            orders_margin: base_state.orders_margin,
+            orders_inline_max_tokens: base_state.orders_inline_max_tokens,
+            max_seq_len: base_state.max_seq_len,
+            standard_max_seq_len: base_state.standard_max_seq_len,
+            long_context_max_seq_len: base_state.long_context_max_seq_len,
+            on_overflow: base_state.on_overflow,
+            api_keys: base_state.api_keys.clone(),
+            device_label: base_state.device_label.clone(),
+            accel: crate::config::AccelConfig {
+                prefix_kv: true,
+                ..Default::default()
+            },
+        });
+        let app_on = build_router(state_on);
+        let (st2, health_on) = call_json(
+            &app_on,
+            Request::builder().uri("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(health_on["prefix_kv"], true);
+        assert_eq!(health_on["prefix_kv_supported"], false);
+    }
+
+    #[test]
+    fn test_try_prepare_prefix_kv_batch_planning_and_guards() {
+        let (_dir, state) = make_test_state(vec![]);
+        let req_json = serde_json::json!({
+            "model": "herb-150m",
+            "adapter": "ad_shared",
+            "state": {"msg": "tok3 tok4 tok5 tok6 tok7 tok8"},
+            "questions": {
+                "q1": { "type": "noul", "instructions": "Is it urgent?" },
+                "q2": {
+                    "type": "choice",
+                    "instructions": "Category?",
+                    "criteria": {"a": "alpha", "b": "beta"}
+                },
+                "q3": {
+                    "type": "score",
+                    "instructions": "Rate it",
+                    "criteria": ["low", "high"]
+                }
+            }
+        });
+        let validated = validate_systemone_request(&req_json, true).unwrap();
+        let other_qids = vec!["q1".to_string(), "q2".to_string(), "q3".to_string()];
+        let mut grouped = IndexMap::new();
+        grouped.insert((Vec::new(), Vec::new()), other_qids.clone());
+        let raw_state_ids = state
+            .engine
+            .tokenizer
+            .encode_state(&validated.state, true)
+            .unwrap();
+        let norm_id = |v: &Value| v.clone();
+
+        // Off flag / empty state / extra media / multimodal group -> Ok(None)
+        assert!(try_prepare_prefix_kv_batch(
+            &state.engine,
+            false,
+            &raw_state_ids,
+            &grouped,
+            false,
+            &validated,
+            &other_qids,
+            2,
+            128,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .is_none());
+
+        assert!(try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &[],
+            &grouped,
+            false,
+            &validated,
+            &other_qids,
+            2,
+            128,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .is_none());
+
+        assert!(try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &raw_state_ids,
+            &grouped,
+            true,
+            &validated,
+            &other_qids,
+            2,
+            128,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .is_none());
+
+        let mut img_grouped = IndexMap::new();
+        img_grouped.insert((vec!["img_0".to_string()], Vec::new()), other_qids.clone());
+        assert!(try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &raw_state_ids,
+            &img_grouped,
+            false,
+            &validated,
+            &other_qids,
+            2,
+            128,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .is_none());
+
+        // Mixed per-question adapters -> fallback Ok(None)
+        let mixed_json = serde_json::json!({
+            "model": "herb-150m",
+            "state": "tok3 tok4",
+            "questions": {
+                "q1": { "type": "noul", "instructions": "Q1?", "adapter": "ad_a" },
+                "q2": { "type": "noul", "instructions": "Q2?" }
+            }
+        });
+        let mixed_val = validate_systemone_request(&mixed_json, true).unwrap();
+        let mut mixed_grouped = IndexMap::new();
+        mixed_grouped.insert(
+            (Vec::new(), Vec::new()),
+            vec!["q1".to_string(), "q2".to_string()],
+        );
+        assert!(try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &raw_state_ids,
+            &mixed_grouped,
+            false,
+            &mixed_val,
+            &["q1".to_string(), "q2".to_string()],
+            1,
+            128,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .is_none());
+
+        // Valid homogeneous multi-question batch matches full sequence assembly
+        let plan = try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &raw_state_ids,
+            &grouped,
+            false,
+            &validated,
+            &other_qids,
+            2,
+            128,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .expect("expected active prefix KV plan");
+        assert_eq!(plan.adapter.as_deref(), Some("ad_shared"));
+        assert_eq!(
+            plan.prefix_ids.first().copied(),
+            state.engine.tokenizer.bos_id
+        );
+        let (full_q2_meta, full_q2_passes) = prepare_parsed_question_passes(
+            &state.engine,
+            &validated.questions["q2"],
+            &raw_state_ids,
+            2,
+            128,
+            OverflowPolicy::Truncate,
+            None,
+            &norm_id,
+        )
+        .unwrap();
+        let (_, plan_q2_meta, plan_q2_passes) = &plan.staged[1];
+        assert_eq!(plan_q2_meta.input_tokens(), full_q2_meta.input_tokens());
+        let mut combined = plan.prefix_ids.clone();
+        combined.extend_from_slice(&plan_q2_passes[0].input_ids);
+        assert_eq!(combined, full_q2_passes[0].input_ids);
+        assert_eq!(
+            plan_q2_passes[0].adapter.as_deref(),
+            Some("ad_shared")
+        );
+
+        // Shared truncation across longest suffix + OverflowPolicy::Error guard
+        let long_state_ids: Vec<u32> = (0..180).map(|i| 10 + (i % 40)).collect();
+        let trunc_plan = try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &long_state_ids,
+            &grouped,
+            false,
+            &validated,
+            &other_qids,
+            2,
+            64,
+            OverflowPolicy::Truncate,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .unwrap()
+        .expect("expected truncated prefix plan");
+        for (_qid, meta, passes) in &trunc_plan.staged {
+            assert!(meta.is_truncated());
+            assert!(meta.dropped_state_tokens() > 0);
+            for p in passes {
+                assert!(trunc_plan.prefix_ids.len() + p.unpadded_len <= 64);
+            }
+        }
+        let err = try_prepare_prefix_kv_batch(
+            &state.engine,
+            true,
+            &long_state_ids,
+            &grouped,
+            false,
+            &validated,
+            &other_qids,
+            2,
+            64,
+            OverflowPolicy::Error,
+            0.0,
+            512,
+            &norm_id,
+        )
+        .err()
+        .expect("expected OverflowPolicy::Error failure");
+        assert!(err.contains("on_overflow='error'"));
+    }
+
+    #[cfg(not(feature = "flash-attn"))]
+    #[tokio::test]
+    async fn test_batcher_submit_with_prefix_requires_flash_attn_on_cpu() {
+        let (_dir, state) = make_test_state(vec![]);
+        let suffix = crate::render::assemble_sequence(
+            &[],
+            &[10, 11],
+            &[vec![12], vec![13]],
+            0,
+            state.engine.tokenizer.bos_id,
+            state.engine.tokenizer.sep_id,
+            64,
+            OverflowPolicy::Truncate,
+        )
+        .unwrap();
+        let err = state
+            .batcher
+            .submit_with_prefix_timed(vec![1, 10, 11], None, vec![suffix], false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("flash-attn"));
     }
 }

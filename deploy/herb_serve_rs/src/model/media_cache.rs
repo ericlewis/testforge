@@ -11,6 +11,8 @@ use crate::media::{DecodedAudio, PreprocessedImage};
 use crate::render::MediaContext;
 
 const DEFAULT_CACHE_CAPACITY: usize = 32;
+#[cfg(feature = "flash-attn")]
+const DEFAULT_PREFIX_KV_CACHE_CAPACITY: usize = 4;
 
 /// Compact FIPS 180-4 SHA-256 streaming hasher (zero external crate dependencies).
 struct Sha256 {
@@ -207,26 +209,40 @@ pub fn media_job_key(
     h.finalize()
 }
 
-struct LruInner {
-    map: HashMap<[u8; 32], Arc<MediaContext>>,
+/// Deterministic SHA-256 content key covering `prefix_ids` and optional adapter name
+/// for bounding and indexing cached `1x` shared-state `StatePrefixKv` entries.
+pub fn prefix_kv_cache_key(prefix_ids: &[u32], adapter_name: Option<&str>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"herb-prefix-kv-v1");
+    h.update_usize(prefix_ids.len());
+    for &id in prefix_ids {
+        h.update(&id.to_le_bytes());
+    }
+    match adapter_name {
+        Some(name) => {
+            h.update(&[1u8]);
+            h.update_usize(name.len());
+            h.update(name.as_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.finalize()
+}
+
+struct LruInner<V> {
+    map: HashMap<[u8; 32], V>,
     order: VecDeque<[u8; 32]>,
 }
 
-/// Thread-safe bounded LRU cache mapping `media_job_key` -> `Arc<MediaContext>`.
-pub struct MediaContextCache {
+/// Thread-safe bounded LRU cache keyed by 256-bit content hashes.
+pub struct BoundedLruCache<V> {
     capacity: usize,
-    inner: Mutex<LruInner>,
+    inner: Mutex<LruInner<V>>,
 }
 
-impl MediaContextCache {
-    pub fn from_env() -> Self {
-        let cap = std::env::var("HERB_MEDIA_CACHE_ENTRIES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_CACHE_CAPACITY);
-        Self::new(cap)
-    }
-
+impl<V: Clone> BoundedLruCache<V> {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -241,7 +257,17 @@ impl MediaContextCache {
         self.capacity > 0
     }
 
-    pub fn get(&self, key: &[u8; 32]) -> Option<Arc<MediaContext>> {
+    pub fn contains(&self, key: &[u8; 32]) -> bool {
+        if self.capacity == 0 {
+            return false;
+        }
+        self.inner
+            .lock()
+            .map(|guard| guard.map.contains_key(key))
+            .unwrap_or(false)
+    }
+
+    pub fn get(&self, key: &[u8; 32]) -> Option<V> {
         if self.capacity == 0 {
             return None;
         }
@@ -254,7 +280,7 @@ impl MediaContextCache {
         Some(val)
     }
 
-    pub fn insert(&self, key: [u8; 32], value: Arc<MediaContext>) {
+    pub fn insert(&self, key: [u8; 32], value: V) {
         if self.capacity == 0 {
             return;
         }
@@ -277,6 +303,31 @@ impl MediaContextCache {
         guard.order.push_back(key);
         guard.map.insert(key, value);
     }
+}
+
+/// Thread-safe bounded LRU cache mapping `media_job_key` -> `Arc<MediaContext>`.
+pub type MediaContextCache = BoundedLruCache<Arc<MediaContext>>;
+
+impl MediaContextCache {
+    pub fn from_env() -> Self {
+        let cap = std::env::var("HERB_MEDIA_CACHE_ENTRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_CACHE_CAPACITY);
+        Self::new(cap)
+    }
+}
+
+#[cfg(feature = "flash-attn")]
+pub type PrefixKvCache = BoundedLruCache<Arc<crate::model::ultrabert::StatePrefixKv>>;
+
+#[cfg(feature = "flash-attn")]
+pub fn prefix_kv_cache_from_env() -> PrefixKvCache {
+    let cap = std::env::var("HERB_PREFIX_KV_CACHE_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_PREFIX_KV_CACHE_CAPACITY);
+    BoundedLruCache::new(cap)
 }
 
 #[cfg(test)]
@@ -373,5 +424,35 @@ mod tests {
         assert_ne!(k_base, raw_media_job_key(&[img1.clone()], &[aud1.clone()], 16, 512));
         assert_ne!(k_base, raw_media_job_key(&[img2], &[aud1], 16, 256));
         assert_ne!(k_base, raw_media_job_key(&[img1], &[aud2], 16, 256));
+    }
+
+    #[test]
+    fn prefix_kv_cache_key_distinguishes_tokens_and_adapter() {
+        let ids_a = [0u32, 11, 22, 33];
+        let ids_b = [0u32, 11, 22, 34];
+        let k_base = prefix_kv_cache_key(&ids_a, None);
+        assert_eq!(k_base, prefix_kv_cache_key(&ids_a, None));
+        assert_ne!(k_base, prefix_kv_cache_key(&ids_b, None));
+        assert_ne!(k_base, prefix_kv_cache_key(&ids_a, Some("router")));
+        assert_ne!(
+            prefix_kv_cache_key(&ids_a, Some("router")),
+            prefix_kv_cache_key(&ids_a, Some("guardrail_tool"))
+        );
+    }
+
+    #[test]
+    fn bounded_lru_contains_and_eviction() {
+        let cache = BoundedLruCache::new(2);
+        let k1 = [10u8; 32];
+        let k2 = [20u8; 32];
+        let k3 = [30u8; 32];
+        cache.insert(k1, 1usize);
+        cache.insert(k2, 2usize);
+        assert!(cache.contains(&k1));
+        assert_eq!(cache.get(&k1), Some(1));
+        cache.insert(k3, 3usize);
+        assert!(!cache.contains(&k2));
+        assert!(cache.contains(&k1));
+        assert!(cache.contains(&k3));
     }
 }
