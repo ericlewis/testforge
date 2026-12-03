@@ -46,7 +46,6 @@ from build_failure_family_pack_v1 import (  # noqa: E402
 )
 from eval_invariance_stress_v1 import _inject_uuid_and_neutral_distractor, _permute_state_keys  # noqa: E402
 from testforge.eval.eval_firewall import audit_training_rows, file_sha256  # noqa: E402
-from testforge.training.invariance_losses import group_rows_into_families  # noqa: E402
 
 SLOT_ALPHA = ("A", "B", "C", "D", "E")
 SLOT_NUM = ("1", "2", "3", "4", "5")
@@ -878,6 +877,8 @@ def build_her20_stepb_pack_and_eval(
     va_p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in new_val) + "\n", encoding="utf-8")
 
     # Verify loadable cleanly via invariance_losses
+    from testforge.training.invariance_losses import group_rows_into_families
+
     tr_fams = group_rows_into_families(new_train, allowed_splits=("train",))
     va_fams = group_rows_into_families(new_val, allowed_splits=("val",))
     assert len(tr_fams) == tr_stats["final_families"] == tr_stats["orig_families"]
