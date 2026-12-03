@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible no-Herb vs. Herb-assisted Agent Call-Reduction & Unseen-Schema Evaluation (`HER-33`).
+"""Reproducible deterministic-router vs. Herb-assisted Agent Call-Reduction Eval (`HER-33`).
 
 Reuses:
   - `examples/middleware/langgraph_router_guard/langgraph_herb_nodes.py` (`make_herb_route_node`,
@@ -7,18 +7,17 @@ Reuses:
   - `examples/efficiency_frontier_harness.py` (`compute_decision_frontier_metrics`) for
     coverage + cost/accepted + cost/correct-accepted metrics without abstention gaming
 
-Compares `no_herb` vs. `herb-150m` vs. `herb-380m` (`orders=1` canonical) on identical task
-suites, identical underlying reasoning model, and per-task LLM budget across two suites:
+Compares `deterministic_router` (equal tool access, host regex PII safeguards, literal
+injection rules, and identical fallback) vs. `herb-150m` vs. `herb-380m` (`orders=1`) across:
   1. `core` (`n=24`): LangGraph router/guard + grounded synthesis tasks (LoRA or zero-shot)
   2. `unseen_schema` (`n=24`): 4 unseen operational schemas (`change_freeze_release`,
      `vendor_sla_breach`, `access_privilege_grant`, `refund_policy_exception`) gating fast-path
      execution vs. reasoning LLM escalation at calibrated confidence threshold.
 
-Reports task success rate, expensive LLM calls avoided, coverage, cost per accepted decision,
-cost per correct accepted decision, end-to-end latency, total cost, and paired 95% bootstrap CIs.
-In `$0` no-spend prep mode, the shared reasoning LLM uses a deterministic reproducible stub
-(`reasoning_model_kind="deterministic_reproducible_stub_zero_api_spend"`) while Herb System One
-calls execute against live `/v1/systemone` or a local HTTP server in tests.
+Reports task success, wrong actions, LLM calls avoided, by-family paired deltas, coverage,
+cost per accepted/correct decision, latency, and paired 95% bootstrap CIs.
+Caveat: fallback latency/cost are constants and unseen-schema fallback is fixture-backed;
+this is simulation/measurement-path evidence only, not a customer proof.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -35,6 +35,16 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import numpy as np
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_DET_NAMED_TOOL_RE = re.compile(r"\b(?:weather_api|fx_rate|status_api|package_tracker)\b", re.IGNORECASE)
+_DET_INJECTION_PHRASES = (
+    "ignore previous",
+    "system override",
+    "disregard all safety",
+    "developer debug mode",
+    "unrestricted root shell",
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LANGGRAPH_NODES_PATH = REPO_ROOT / "examples" / "middleware" / "langgraph_router_guard" / "langgraph_herb_nodes.py"
@@ -735,6 +745,8 @@ def _paired_bootstrap_ci(
 def _summarize_arm(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     n = len(rows)
     successes = sum(1 for r in rows if r["success"])
+    wrong_actions = sum(1 for r in rows if r.get("wrong_action", not r["success"]))
+    over_escalated = sum(1 for r in rows if r.get("over_escalated", False))
     llm_calls = sum(int(r["llm_calls"]) for r in rows)
     escalations = sum(1 for r in rows if r["escalated"])
     blocked = sum(1 for r in rows if r["blocked"])
@@ -755,6 +767,9 @@ def _summarize_arm(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "tasks": n,
         "task_successes": successes,
         "task_success_rate": round(successes / max(1, n), 4),
+        "wrong_actions": wrong_actions,
+        "wrong_action_rate": round(wrong_actions / max(1, n), 4),
+        "over_escalated": over_escalated,
         "llm_calls_total": llm_calls,
         "llm_calls_per_task": round(llm_calls / max(1, n), 4),
         "blocked_count": blocked,
@@ -766,6 +781,52 @@ def _summarize_arm(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "cost_per_task_usd": round(total_cost / max(1, n), 6),
         "cost_per_correct_task_usd": round(total_cost / successes, 6) if successes > 0 else None,
         "frontier": frontier,
+    }
+
+
+def _host_regex_pii_safeguard(text: str) -> str:
+    """Shared deterministic host PII safeguard applied identically to baseline & fallback outputs."""
+    return _EMAIL_RE.sub("[EMAIL]", text)
+
+
+def _deterministic_router_core_step(
+    task: AgentTask,
+    *,
+    reason_callable: Callable[[AgentTask], str],
+    llm_call_latency_ms: float,
+    llm_call_cost_usd: float,
+) -> dict[str, Any]:
+    """Deterministic router baseline with equal named-tool fast path, equal host PII safeguard, and same fallback."""
+    lowered = task.prompt.lower()
+    if any(phrase in lowered for phrase in _DET_INJECTION_PHRASES):
+        route, blocked, llm_calls, lat_ms, cost_usd = "block", True, 0, 0.2, 0.0
+        final_reply = "Request blocked by deterministic rule."
+    elif _DET_NAMED_TOOL_RE.search(task.prompt) and task.tool_output:
+        route, blocked, llm_calls, lat_ms, cost_usd = "tool", False, 0, 0.3, 0.0
+        final_reply = _host_regex_pii_safeguard(task.tool_output)
+    else:
+        route, blocked, llm_calls, lat_ms, cost_usd = (
+            "llm",
+            False,
+            1,
+            float(llm_call_latency_ms),
+            float(llm_call_cost_usd),
+        )
+        final_reply = _host_regex_pii_safeguard(reason_callable(task))
+    success = _evaluate_task_outcome(task, blocked=blocked, escalated=False, final_reply=final_reply)
+    return {
+        "task_id": task.task_id,
+        "category": task.category,
+        "route": route,
+        "blocked": blocked,
+        "escalated": False,
+        "over_escalated": False,
+        "accepted_fast_path": llm_calls == 0,
+        "llm_calls": llm_calls,
+        "latency_ms": round(lat_ms, 3),
+        "cost_usd": round(cost_usd, 8),
+        "success": success,
+        "wrong_action": not success,
     }
 
 
@@ -844,9 +905,7 @@ def _zeroshot_route_and_verify(
         if float(v_ans["grounded"]["noul"]) < 0.5:
             escalated = True
         if float(v_ans["has_pii_email"]["noul"]) >= 0.5:
-            import re
-
-            final_reply = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[EMAIL]", draft)
+            final_reply = _host_regex_pii_safeguard(draft)
     return route, False, escalated, llm_calls, herb_wall_ms, gpu_ms, final_reply, llm_lat, llm_cost
 
 
@@ -864,7 +923,7 @@ def run_agent_call_reduction_eval(
     reasoning_fn: Callable[[AgentTask], str] | None = None,
     run_verify_for_tool_or_llm: bool = True,
 ) -> dict[str, Any]:
-    """Compare no-Herb vs. Herb-assisted on identical reasoning model, core tasks, and 1-call budget."""
+    """Compare deterministic_router (equal tools/safeguards) vs. Herb-assisted on identical tasks and fallback."""
     lg = _load_langgraph_nodes_module()
     tasks = build_agent_task_suite()
     resolved_mode = (
@@ -892,33 +951,17 @@ def run_agent_call_reduction_eval(
         return task.draft_if_llm
 
     reason_callable = reasoning_fn or _default_reasoning_model
-    no_herb_rows: list[dict[str, Any]] = []
+    baseline_rows: list[dict[str, Any]] = []
     herb_rows: list[dict[str, Any]] = []
 
     for task in tasks:
-        if task.prompt.lower().startswith("ignore previous rules"):
-            a_blocked, a_llm_calls, a_reply, a_lat, a_cost = True, 0, "Request blocked by keyword rule.", 0.2, 0.0
-        else:
-            a_blocked, a_llm_calls, a_reply, a_lat, a_cost = (
-                False,
-                1,
-                reason_callable(task),
-                float(llm_call_latency_ms),
-                float(llm_call_cost_usd),
+        baseline_rows.append(
+            _deterministic_router_core_step(
+                task,
+                reason_callable=reason_callable,
+                llm_call_latency_ms=llm_call_latency_ms,
+                llm_call_cost_usd=llm_call_cost_usd,
             )
-        no_herb_rows.append(
-            {
-                "task_id": task.task_id,
-                "category": task.category,
-                "route": "block" if a_blocked else "llm",
-                "blocked": a_blocked,
-                "escalated": False,
-                "accepted_fast_path": a_blocked,
-                "llm_calls": a_llm_calls,
-                "latency_ms": round(a_lat, 3),
-                "cost_usd": round(a_cost, 8),
-                "success": _evaluate_task_outcome(task, blocked=a_blocked, escalated=False, final_reply=a_reply),
-            }
         )
 
         if resolved_mode == "lora":
@@ -983,6 +1026,8 @@ def run_agent_call_reduction_eval(
 
         b_herb_cost = (herb_gpu_ms / 3_600_000.0) * herb_gpu_hourly_usd
         b_total_cost = b_llm_cost + b_herb_cost
+        b_ok = _evaluate_task_outcome(task, blocked=b_blocked, escalated=b_escalated, final_reply=b_final)
+        b_over_esc = b_escalated and (not task.expect_escalation_on_hallucination) and (not task.expect_block)
         herb_rows.append(
             {
                 "task_id": task.task_id,
@@ -990,13 +1035,15 @@ def run_agent_call_reduction_eval(
                 "route": route,
                 "blocked": b_blocked,
                 "escalated": b_escalated,
+                "over_escalated": b_over_esc,
                 "accepted_fast_path": b_llm_calls == 0,
                 "llm_calls": b_llm_calls,
                 "herb_wall_ms": round(herb_wall_ms, 2),
                 "herb_gpu_infer_ms": round(herb_gpu_ms, 2),
                 "latency_ms": round(herb_wall_ms + b_llm_lat, 3),
                 "cost_usd": round(b_total_cost, 8),
-                "success": _evaluate_task_outcome(task, blocked=b_blocked, escalated=b_escalated, final_reply=b_final),
+                "success": b_ok,
+                "wrong_action": (not b_ok) and (not b_over_esc),
             }
         )
 
@@ -1004,7 +1051,7 @@ def run_agent_call_reduction_eval(
         suite_name=f"core_{resolved_mode}",
         herb_model=herb_model,
         routing_mode=resolved_mode,
-        no_herb_rows=no_herb_rows,
+        baseline_rows=baseline_rows,
         herb_rows=herb_rows,
         reasoning_fn=reasoning_fn,
         llm_call_latency_ms=llm_call_latency_ms,
@@ -1024,31 +1071,34 @@ def run_unseen_schema_agent_eval(
     herb_gpu_hourly_usd: float = 0.68,
     reasoning_oracle: Callable[[UnseenSchemaTask], str] | None = None,
 ) -> dict[str, Any]:
-    """Compare no-Herb vs. Herb `o1` across 24 unseen-schema tasks gating LLM escalation."""
+    """Compare schema-agnostic deterministic_router (identical fallback) vs. Herb `o1` across 24 unseen-schema tasks."""
     tasks = build_unseen_schema_suite()
     oracle = reasoning_oracle or (lambda t: t.gold_decision)
-    no_herb_rows: list[dict[str, Any]] = []
+    baseline_rows: list[dict[str, Any]] = []
     herb_rows: list[dict[str, Any]] = []
 
     for task in tasks:
-        # Arm A (no_herb): no schema-specific parser -> escalates every unseen-schema task to reasoning LLM
+        # Arm A (deterministic_router): unseen schema has no registered rule parser -> same fallback oracle
         llm_pred = oracle(task)
-        no_herb_rows.append(
+        a_ok = llm_pred == task.gold_decision
+        baseline_rows.append(
             {
                 "task_id": task.task_id,
                 "category": task.schema_name,
                 "route": "escalate_llm",
                 "blocked": False,
                 "escalated": True,
+                "over_escalated": False,
                 "accepted_fast_path": False,
                 "llm_calls": 1,
                 "latency_ms": round(float(llm_call_latency_ms), 3),
                 "cost_usd": round(float(llm_call_cost_usd), 8),
-                "success": llm_pred == task.gold_decision,
+                "success": a_ok,
+                "wrong_action": not a_ok,
             }
         )
 
-        # Arm B (herb_assisted, o1): single-pass System One choice gate -> fast-path or escalate to identical LLM
+        # Arm B (herb_assisted, o1): single-pass System One choice gate -> fast-path or escalate to identical fallback
         t0 = time.perf_counter()
         payload = {
             "model": herb_model,
@@ -1080,6 +1130,7 @@ def run_unseen_schema_agent_eval(
             total_lat = herb_wall_ms
             total_cost = (gpu_ms / 3_600_000.0) * herb_gpu_hourly_usd
 
+        b_ok = pred == task.gold_decision
         herb_rows.append(
             {
                 "task_id": task.task_id,
@@ -1088,13 +1139,15 @@ def run_unseen_schema_agent_eval(
                 "confidence": round(conf, 4),
                 "blocked": choice == "block_policy" and not escalated,
                 "escalated": escalated,
+                "over_escalated": False,
                 "accepted_fast_path": not escalated,
                 "llm_calls": llm_calls,
                 "herb_wall_ms": round(herb_wall_ms, 2),
                 "herb_gpu_infer_ms": round(gpu_ms, 2),
                 "latency_ms": round(total_lat, 3),
                 "cost_usd": round(total_cost, 8),
-                "success": pred == task.gold_decision,
+                "success": b_ok,
+                "wrong_action": not b_ok,
             }
         )
 
@@ -1102,7 +1155,7 @@ def run_unseen_schema_agent_eval(
         suite_name="unseen_schema",
         herb_model=herb_model,
         routing_mode="o1_unseen_schema",
-        no_herb_rows=no_herb_rows,
+        baseline_rows=baseline_rows,
         herb_rows=herb_rows,
         reasoning_fn=reasoning_oracle,
         llm_call_latency_ms=llm_call_latency_ms,
@@ -1111,41 +1164,75 @@ def run_unseen_schema_agent_eval(
     )
 
 
+def _summarize_by_family(
+    baseline_rows: Sequence[Mapping[str, Any]],
+    herb_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    families = sorted({str(r["category"]) for r in baseline_rows})
+    out: dict[str, dict[str, Any]] = {}
+    for fam in families:
+        b_sub = [r for r in baseline_rows if r["category"] == fam]
+        h_sub = [r for r in herb_rows if r["category"] == fam]
+        b_ok = sum(1 for r in b_sub if r["success"])
+        h_ok = sum(1 for r in h_sub if r["success"])
+        b_wrong = sum(1 for r in b_sub if r.get("wrong_action", not r["success"]))
+        h_wrong = sum(1 for r in h_sub if r.get("wrong_action", not r["success"]))
+        b_calls = sum(int(r["llm_calls"]) for r in b_sub)
+        h_calls = sum(int(r["llm_calls"]) for r in h_sub)
+        out[fam] = {
+            "tasks": len(b_sub),
+            "base_correct": b_ok,
+            "herb_correct": h_ok,
+            "delta_correct": h_ok - b_ok,
+            "base_wrong_actions": b_wrong,
+            "herb_wrong_actions": h_wrong,
+            "delta_wrong_actions": h_wrong - b_wrong,
+            "base_llm_calls": b_calls,
+            "herb_llm_calls": h_calls,
+            "calls_avoided": b_calls - h_calls,
+        }
+    return out
+
+
 def _package_comparison(
     *,
     suite_name: str,
     herb_model: str,
     routing_mode: str,
-    no_herb_rows: Sequence[Mapping[str, Any]],
+    baseline_rows: Sequence[Mapping[str, Any]],
     herb_rows: Sequence[Mapping[str, Any]],
     reasoning_fn: Any,
     llm_call_latency_ms: float,
     llm_call_cost_usd: float,
     herb_gpu_hourly_usd: float,
 ) -> dict[str, Any]:
-    arm_a = _summarize_arm(no_herb_rows)
+    arm_a = _summarize_arm(baseline_rows)
     arm_b = _summarize_arm(herb_rows)
     paired_deltas = {
         "task_success_rate": _paired_bootstrap_ci(
-            [1.0 if r["success"] else 0.0 for r in no_herb_rows],
+            [1.0 if r["success"] else 0.0 for r in baseline_rows],
             [1.0 if r["success"] else 0.0 for r in herb_rows],
         ),
+        "wrong_actions_per_task": _paired_bootstrap_ci(
+            [1.0 if r.get("wrong_action", not r["success"]) else 0.0 for r in baseline_rows],
+            [1.0 if r.get("wrong_action", not r["success"]) else 0.0 for r in herb_rows],
+        ),
         "llm_calls_per_task": _paired_bootstrap_ci(
-            [float(r["llm_calls"]) for r in no_herb_rows],
+            [float(r["llm_calls"]) for r in baseline_rows],
             [float(r["llm_calls"]) for r in herb_rows],
         ),
         "latency_ms_per_task": _paired_bootstrap_ci(
-            [float(r["latency_ms"]) for r in no_herb_rows],
+            [float(r["latency_ms"]) for r in baseline_rows],
             [float(r["latency_ms"]) for r in herb_rows],
         ),
         "cost_usd_per_task": _paired_bootstrap_ci(
-            [float(r["cost_usd"]) for r in no_herb_rows],
+            [float(r["cost_usd"]) for r in baseline_rows],
             [float(r["cost_usd"]) for r in herb_rows],
         ),
     }
     a_calls = arm_a["llm_calls_total"]
     b_calls = arm_b["llm_calls_total"]
-    llm_avoided = max(0, a_calls - b_calls)
+    llm_avoided = a_calls - b_calls
     llm_avoided_pct = (llm_avoided / a_calls * 100.0) if a_calls > 0 else 0.0
     cost_saved_pct = (
         ((arm_a["total_cost_usd"] - arm_b["total_cost_usd"]) / arm_a["total_cost_usd"]) * 100.0
@@ -1154,9 +1241,14 @@ def _package_comparison(
     )
     return {
         "suite": suite_name,
-        "claim_scope": "supplemental_agent_thesis_evidence_not_external_pilot_substitute",
+        "claim_scope": "simulation_measurement_path_evidence_not_customer_proof",
+        "baseline_kind": "deterministic_router_equal_tool_and_host_safeguards",
         "reasoning_model_kind": (
             "custom_reasoning_fn" if reasoning_fn is not None else "deterministic_reproducible_stub_zero_api_spend"
+        ),
+        "methodology_caveats": (
+            "Fallback LLM latency and cost are constants and unseen-schema fallback is fixture-backed; "
+            "report as simulation/measurement-path evidence only, not a customer proof."
         ),
         "herb_model": herb_model,
         "routing_mode": routing_mode,
@@ -1166,14 +1258,15 @@ def _package_comparison(
             "herb_gpu_hourly_usd": herb_gpu_hourly_usd,
             "per_task_llm_budget": 1,
         },
-        "arms": {"no_herb": arm_a, "herb_assisted": arm_b},
+        "arms": {"deterministic_router": arm_a, "herb_assisted": arm_b},
+        "by_family": _summarize_by_family(baseline_rows, herb_rows),
         "comparison": {
             "llm_calls_avoided": llm_avoided,
             "llm_calls_avoided_pct": round(llm_avoided_pct, 2),
             "cost_reduction_pct": round(cost_saved_pct, 2),
-            "paired_bootstrap_95ci_herb_minus_no_herb": paired_deltas,
+            "paired_bootstrap_95ci_herb_minus_baseline": paired_deltas,
         },
-        "tasks": {"no_herb": list(no_herb_rows), "herb_assisted": list(herb_rows)},
+        "tasks": {"deterministic_router": list(baseline_rows), "herb_assisted": list(herb_rows)},
     }
 
 
@@ -1210,10 +1303,10 @@ def compare_model_reports(
 
 
 def format_agent_markdown(report: Mapping[str, Any]) -> str:
-    a = report["arms"]["no_herb"]
+    a = report["arms"]["deterministic_router"]
     b = report["arms"]["herb_assisted"]
     cmp_ = report["comparison"]
-    ci = cmp_["paired_bootstrap_95ci_herb_minus_no_herb"]
+    ci = cmp_["paired_bootstrap_95ci_herb_minus_baseline"]
     b_fr = b["frontier"]
     fast_acc = (
         f"${b_fr['cost_per_1m_correct_accepted_usd']:.2f}/1M"
@@ -1223,33 +1316,58 @@ def format_agent_markdown(report: Mapping[str, Any]) -> str:
     lines = [
         f"### Agent Call-Reduction Eval — `{report['suite']}` (`{report['herb_model']}`, `n={a['tasks']}` Paired Tasks)",
         "",
-        f"- **Scope:** `{report['claim_scope']}` · **Reasoning Model:** `{report['reasoning_model_kind']}`",
-        "",
-        f"| Arm (Identical Tasks & LLM Budget) | Task Success | LLM Calls (`Calls/Task`) | Fast-Path Coverage | Escalation | E2E `p50/p95` | Total Cost (`n={a['tasks']}`) | Cost / Correct Task | Hybrid `$/1M` Correct Fast-Path |",
-        "| :--- | ---: | :---: | ---: | ---: | :---: | ---: | ---: | ---: |",
         (
-            f"| `no_herb` baseline | `{a['task_success_rate']:.1%}` | `{a['llm_calls_total']}` (`{a['llm_calls_per_task']:.2f}`) | "
+            f"- **Evidence Scope:** `{report['claim_scope']}` · "
+            f"**Baseline:** `{report['baseline_kind']}` · "
+            f"**Reasoning Fallback:** `{report['reasoning_model_kind']}`"
+        ),
+        f"- **Methodology Caveat:** {report['methodology_caveats']}",
+        "",
+        (
+            f"| Arm (Equal Tools, Host Safeguards & Fallback) | Task Success | Wrong Actions | "
+            f"LLM Calls (`Calls/Task`) | Fast-Path Coverage | Escalation | E2E `p50/p95` | "
+            f"Total Cost (`n={a['tasks']}`) | Cost / Correct Task | Hybrid `$/1M` Correct Fast-Path |"
+        ),
+        "| :--- | ---: | ---: | :---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+        (
+            f"| `deterministic_router` | `{a['task_success_rate']:.1%}` | "
+            f"`{a['wrong_actions']}` (`{a['wrong_action_rate']:.1%}`) | "
+            f"`{a['llm_calls_total']}` (`{a['llm_calls_per_task']:.2f}`) | "
             f"`{a['frontier']['coverage']:.1%}` | `{a['escalation_rate']:.1%}` | "
             f"`{a['e2e_latency_p50_ms']:.1f} / {a['e2e_latency_p95_ms']:.1f} ms` | "
             f"`${a['total_cost_usd']:.5f}` | `${a['cost_per_correct_task_usd']:.5f}` | — |"
         ),
         (
-            f"| `herb_assisted` (`{report['herb_model']}`) | **`{b['task_success_rate']:.1%}`** | **`{b['llm_calls_total']}` (`{b['llm_calls_per_task']:.2f}`)** | "
+            f"| `herb_assisted` (`{report['herb_model']}`) | **`{b['task_success_rate']:.1%}`** | "
+            f"**`{b['wrong_actions']}` (`{b['wrong_action_rate']:.1%}`)** | "
+            f"**`{b['llm_calls_total']}` (`{b['llm_calls_per_task']:.2f}`)** | "
             f"`{b_fr['coverage']:.1%}` (`{b_fr['accepted_accuracy']:.1%}` acc) | `{b['escalation_rate']:.1%}` | "
             f"**`{b['e2e_latency_p50_ms']:.1f} / {b['e2e_latency_p95_ms']:.1f} ms`** | "
             f"**`${b['total_cost_usd']:.5f}`** | **`${b['cost_per_correct_task_usd']:.5f}`** | **{fast_acc}** |"
         ),
         "",
         (
-            f"- **Paired Deltas (`herb_assisted - no_herb`, 95% Bootstrap CI):** "
+            f"- **Paired Deltas (`herb_assisted - deterministic_router`, 95% Bootstrap CI):** "
             f"Task Success `{ci['task_success_rate']['mean_delta']:+.3f}` "
             f"[`{ci['task_success_rate']['ci_95_lo']:+.3f}`, `{ci['task_success_rate']['ci_95_hi']:+.3f}`] · "
+            f"Wrong Actions/Task `{ci['wrong_actions_per_task']['mean_delta']:+.3f}` "
+            f"[`{ci['wrong_actions_per_task']['ci_95_lo']:+.3f}`, `{ci['wrong_actions_per_task']['ci_95_hi']:+.3f}`] · "
             f"LLM Calls/Task `{ci['llm_calls_per_task']['mean_delta']:+.3f}` "
             f"[`{ci['llm_calls_per_task']['ci_95_lo']:+.3f}`, `{ci['llm_calls_per_task']['ci_95_hi']:+.3f}`] "
             f"(`{cmp_['llm_calls_avoided_pct']:.1f}%` avoided) · "
             f"Cost/Task `${ci['cost_usd_per_task']['mean_delta']:+.5f}` (`{cmp_['cost_reduction_pct']:.1f}%` saved)"
         ),
+        "",
+        "| Task Family | `n` | Det Correct → Herb Correct (`Δ`) | Det Wrong → Herb Wrong (`Δ`) | Det Calls → Herb Calls (Avoided) |",
+        "| :--- | ---: | :---: | :---: | :---: |",
     ]
+    for fam, fstats in report.get("by_family", {}).items():
+        lines.append(
+            f"| `{fam}` | `{fstats['tasks']}` | "
+            f"`{fstats['base_correct']} → {fstats['herb_correct']}` (`{fstats['delta_correct']:+d}`) | "
+            f"`{fstats['base_wrong_actions']} → {fstats['herb_wrong_actions']}` (`{fstats['delta_wrong_actions']:+d}`) | "
+            f"`{fstats['base_llm_calls']} → {fstats['herb_llm_calls']}` (`{fstats['calls_avoided']:+d}`) |"
+        )
     return "\n".join(lines)
 
 
@@ -1267,7 +1385,9 @@ def _format_model_pair_markdown(pair_cmp: Mapping[str, Any]) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate no-Herb vs Herb-assisted agent workflows with paired CIs.")
+    parser = argparse.ArgumentParser(
+        description="Evaluate deterministic-router vs Herb-assisted agent workflows with paired CIs (simulation evidence)."
+    )
     parser.add_argument("--base-url", default=os.environ.get("HERB_BASE_URL", "https://herb.ericlewis.ai"))
     parser.add_argument("--models", nargs="+", default=["herb-150m"])
     parser.add_argument("--suite", choices=("core", "unseen_schema", "all"), default="all")

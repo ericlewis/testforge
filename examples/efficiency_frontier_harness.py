@@ -350,6 +350,10 @@ def run_client_latency_frontier(
         "est_usd_per_1m_req_at_hourly_ref": round(cost_per_1m_req_server, 2),
         "est_usd_per_1m_dec_at_hourly_ref": round(cost_per_1m_dec_server, 2),
         "hourly_cost_usd_ref": hourly_cost_usd,
+        "methodology_notes": {
+            "cold_first_e2e_ms": "connection_setup_fresh_tcp_tls_not_autoscale_cold_start_or_realized_cost",
+            "server_throughput_and_est_usd": "modeled_reciprocal_median_infer_p50_idealized_ceiling_not_realized_cost",
+        },
     }
 
 
@@ -363,7 +367,9 @@ def format_frontier_markdown(
             [
                 "### Client E2E Latency & Host/Transport Overhead (`o1` Canonical vs. `o4`)",
                 "",
-                "| Model & Orders | Device | Cold E2E | Warm Keep-Alive E2E `p50/p95` | Fresh-TCP E2E `p50` | Server `total` `p50` | `infer` `p50/p95` | Transport Overhead `p50` | Server `dec/s` |",
+                "> **Measurement Note:** `Conn Setup E2E` measures fresh TCP+TLS connection setup (not container autoscale/cold start or realized infra cost); `Modeled Peak dec/s` uses `1000 / infer_p50_ms * questions` as a modeled throughput assumption.",
+                "",
+                "| Model & Orders | Device | Conn Setup E2E (Cold TCP/TLS) | Warm Keep-Alive E2E `p50/p95` | Fresh-TCP E2E `p50` | Server `total` `p50` | `infer` `p50/p95` | Transport Overhead `p50` | Modeled Peak `dec/s` |",
                 "| :--- | :--- | ---: | :---: | ---: | ---: | :---: | ---: | ---: |",
             ]
         )

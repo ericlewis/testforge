@@ -137,28 +137,31 @@ Computed from `~/bucket/eval_harness/workflow_replay_v1/` (`n=128` scenarios / `
 
 ### 7.5.2 Client E2E Wall-Time vs. Server `infer` & Host/Transport Overhead (`2026-12-02`, Live AWS L4)
 
+> **Measurement Note:** `Conn Setup E2E (Cold TCP/TLS)` measures fresh TCP+TLS connection setup from `testforge-hub` (not container autoscale/cold start or realized infra cost); `Modeled Peak dec/s` uses `1000 / infer_p50_ms * questions` as a modeled GPU-only throughput assumption rather than sustained realized serving capacity.
+
 Measured from `testforge-hub` to `https://herb.ericlewis.ai/v1/systemone` (`Cache-Control: no-store`, `3Q` typed repair workflow payload, `o1` single pass vs. `o4` client-averaged `4` option permutations):
 
-| Model & Mode | Cold First E2E | Warm Keep-Alive E2E `p50/p95` | Fresh-TCP E2E `p50` | Server `total` `p50` | GPU `infer` `p50/p95` | Transport Overhead `p50` | Server `dec/s` |
+| Model & Mode | Conn Setup E2E (Cold TCP/TLS) | Warm Keep-Alive E2E `p50/p95` | Fresh-TCP E2E `p50` | Server `total` `p50` | GPU `infer` `p50/p95` | Transport Overhead `p50` | Modeled Peak `dec/s` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`herb-150m` (`o1`, `3Q`)** | `85.2 ms` | `63.04 / 95.72 ms` | `92.7 ms` | `5.43 ms` | **`4.95 / 5.04 ms`** | `57.57 ms` | **`606.1`** |
 | `herb-150m` (`o4` client `4×`, `3Q`) | `462.7 ms` | `299.20 / 333.78 ms` (`4.75×`) | `428.3 ms` | `22.50 ms` | `19.94 / 20.29 ms` | `276.53 ms` | `150.4` |
 | **`herb-380m` (`o1`, `3Q`)** | `102.8 ms` | `41.10 / 139.66 ms` | `99.0 ms` | `10.39 ms` | **`9.44 / 9.48 ms`** | `30.36 ms` | **`317.8`** |
 | `herb-380m` (`o4` client `4×`, `3Q`) | `453.4 ms` | `159.66 / 187.13 ms` (`3.88×`) | `435.6 ms` | `42.04 ms` | `37.72 / 37.79 ms` | `117.91 ms` | `79.5` |
 
-### 7.5.3 Supplemental Agent Call-Reduction & Unseen-Schema Eval (`examples/agent_call_reduction_eval.py`)
+### 7.5.3 Supplemental Agent Call-Reduction & Unseen-Schema Simulation (`examples/agent_call_reduction_eval.py`)
 
-Evaluated `no_herb` vs. live `herb-150m` vs. live `herb-380m` (`orders=1`, `https://herb.ericlewis.ai/v1/systemone`) under an identical deterministic reasoning LLM stub (`$0.00` API spend, `$0.00373` / `1,200 ms` reference parameters, per-task budget `1`, strict over-escalation penalty) across two `n=24` suites:
+> **Simulation / Measurement-Path Caveat:** This benchmark compares `deterministic_router` (equal named-tool access, equal regex PII safeguards, literal injection phrases, and identical fallback) vs. live `herb-150m` vs. live `herb-380m` (`orders=1`, `https://herb.ericlewis.ai/v1/systemone`) under a deterministic reasoning LLM stub (`$0.00` API spend, constant `$0.00373` / `1,200 ms` fallback parameters, fixture-backed unseen-schema fallback, strict over-escalation penalty). It is **simulation / measurement-path evidence only — not a live customer proof**.
 
-| Suite (`n=24` Each) | Arm | Task Success | LLM Calls (`Calls/Task`) | Fast-Path Cov (`Acc`) | E2E `p50/p95` | Cost / Correct Task | Paired Δ vs `no_herb` (95% CI: Success / Calls) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`core`** (`router`+`guard`) | `no_herb` baseline | `54.2%` | `23` (`0.96`) | `4.2%` | `1200.0 / 1200.0 ms` | `$0.00660` | — |
-| **`core_lora`** | `herb-150m` (`router`+`span`) | **`87.5%`** | `9` (`0.38`, `60.9%` saved) | `62.5%` (`93.3%`) | `185.8 / 1437.0 ms` | `$0.00160` | `+0.333 [+0.124, +0.542]` / `-0.583 [-0.792, -0.375]` |
-| **`core_zeroshot`** | `herb-380m` (zero-LoRA `choice`+`noul`) | `83.3%` | **`3` (`0.12`, `87.0%` saved)** | `87.5%` (`85.7%`) | `144.1 / 1384.4 ms` | **`$0.00056`** | `+0.292 [+0.042, +0.542]` / `-0.833 [-0.958, -0.667]` |
-| **`unseen_schema`** (`4` new schemas) | `no_herb` baseline | `100.0%` | `24` (`1.00`) | `0.0%` | `1200.0 / 1200.0 ms` | `$0.00373` | — |
-| **`unseen_schema`** | `herb-150m` (`o1`, `conf>=0.75`) | **`100.0%`** | `15` (`0.62`, `37.5%` saved) | `37.5%` (`100.0%`) | `1320.2 / 1366.0 ms` | `$0.00233` | `+0.000 [+0.000, +0.000]` / `-0.375 [-0.583, -0.167]` |
-| **`unseen_schema`** | `herb-380m` (`o1`, `conf>=0.75`) | `95.8%` | **`7` (`0.29`, `70.8%` saved)** | `70.8%` (`94.1%`) | **`99.8 / 1315.6 ms`** | **`$0.00114`** | `-0.042 [-0.125, +0.000]` / `-0.708 [-0.875, -0.542]` |
+| Suite (`n=24` Each) | Arm (Equal Tools & Safeguards) | Task Success | Wrong Actions | LLM Calls (`Calls/Task`) | Fast-Path Cov (`Acc`) | E2E `p50/p95` | Cost / Correct Task | Paired Δ vs `deterministic_router` (95% CI: Success / Calls) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`core`** (`router`+`guard`) | `deterministic_router` baseline | `79.2%` | `5` (`20.8%`) | `11` (`0.46`) | `54.2%` | `0.3 / 1200.0 ms` | `$0.00216` | — |
+| **`core_lora`** | `herb-150m` (`router`+`span`) | **`87.5%`** | **`2` (`8.3%`)** | `9` (`0.38`, `18.2%` saved) | `62.5%` (`93.3%`) | `184.3 / 1425.6 ms` | `$0.00160` | `+0.083 [-0.125, +0.292]` / `-0.083 [-0.292, +0.125]` (`-0.125` wrong/task) |
+| **`core_zeroshot`** | `herb-380m` (zero-LoRA `choice`+`noul`) | `83.3%` | `4` (`16.7%`) | **`3` (`0.12`, `72.7%` saved)** | `87.5%` (`85.7%`) | `109.9 / 1382.0 ms` | **`$0.00056`** | `+0.042 [-0.208, +0.292]` / `-0.333 [-0.542, -0.167]` (`-0.042` wrong/task) |
+| **`unseen_schema`** (`4` new schemas) | `deterministic_router` baseline | `100.0%` | `0` (`0.0%`) | `24` (`1.00`) | `0.0%` | `1200.0 / 1200.0 ms` | `$0.00373` | — |
+| **`unseen_schema`** | `herb-150m` (`o1`, `conf>=0.75`) | **`100.0%`** | **`0` (`0.0%`)** | `15` (`0.62`, `37.5%` saved) | `37.5%` (`100.0%`) | `1289.4 / 1357.3 ms` | `$0.00233` | `+0.000 [+0.000, +0.000]` / `-0.375 [-0.583, -0.167]` (`+0.000` wrong/task) |
+| **`unseen_schema`** | `herb-380m` (`o1`, `conf>=0.75`) | `95.8%` | `1` (`4.2%`) | **`7` (`0.29`, `70.8%` saved)** | `70.8%` (`94.1%`) | **`102.2 / 1330.0 ms`** | **`$0.00114`** | `-0.042 [-0.125, +0.000]` / `-0.708 [-0.875, -0.542]` (`+0.042` wrong/task) |
 
+- **By-Family Breakdown (`core` & `unseen_schema`):** On `core`, `deterministic_router` ties `8/8` (`0` wrong, `0` calls) on `tool_direct` (`herb-150m` escalates `2/8` on LoRA confidence; `herb-380m` ties `8/8`), while both Herb models eliminate all `3` missed `jailbreak_block` injections (`5 -> 8` correct, `3 -> 0` wrong, `3 -> 0` calls); on `grounded_synthesis`, `herb-380m` zero-shot avoids `5` fallback calls (`8 -> 3`) at the trade-off of `+2` wrong actions (`2 -> 4`, vs `herb-150m` `2 -> 2`). On `unseen_schema`, `deterministic_router` triggers fallback on all `24/24` tasks (`0` wrong), while `herb-150m` saves `9` calls (`3` `access_privilege_grant`, `4` `change_freeze_release`, `0` `refund_policy_exception`, `2` `vendor_sla_breach`; `0` wrong) and `herb-380m` saves `17` calls (`4`, `4`, `4`, `5`; `1` wrong action on `vendor_sla_breach`).
 - **Head-to-Head (`herb-380m - herb-150m`, 95% paired bootstrap CI):** On `unseen_schema`, `herb-380m` increases fast-path coverage `+0.333` (`[+0.167, +0.500]`) and cuts LLM calls `-0.333` (`[-0.500, -0.167]`) at `-0.042` (`[-0.125, +0.000]`) task success; on `core`, `+0.250` (`[+0.083, +0.417]`) fast-path coverage and `-0.250` (`[-0.417, -0.083]`) LLM calls at `-0.042` (`[-0.208, +0.125]`) task success.
 
 For the no-cost pilot baseline & scoped `149`-family denominator rules (`repair_triage` + `invoice_matching`), see [EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md](EXTERNAL_WORKFLOW_PILOT_PROTOCOL.md) and [`examples/pilot_shadow_prep.py`](../examples/pilot_shadow_prep.py).

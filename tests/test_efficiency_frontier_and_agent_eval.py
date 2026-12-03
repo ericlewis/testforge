@@ -164,8 +164,12 @@ def test_decision_frontier_prevents_abstention_gaming_and_measures_o1_vs_o4(tmp_
         assert r_o1["input_tokens"] == 111
         assert r_o4["input_tokens"] == 444
         assert r_o4["infer_p50_ms"] > r_o1["infer_p50_ms"] * 3.5
+        assert "connection_setup_fresh_tcp_tls" in r_o1["methodology_notes"]["cold_first_e2e_ms"]
+        assert "modeled_reciprocal_median_infer_p50" in r_o1["methodology_notes"]["server_throughput_and_est_usd"]
         md = mod.format_frontier_markdown([r_o1, r_o4], [rep])
         assert "$/1M` Correct Accepted" in md
+        assert "Conn Setup E2E (Cold TCP/TLS)" in md
+        assert "Modeled Peak `dec/s`" in md
 
 
 def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() -> None:
@@ -179,28 +183,40 @@ def test_agent_call_reduction_eval_reuses_langgraph_and_computes_paired_cis() ->
     with _MockFrontierServer() as srv:
         report = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-150m")
         assert report["reasoning_model_kind"] == "deterministic_reproducible_stub_zero_api_spend"
-        arm_a = report["arms"]["no_herb"]
+        assert report["claim_scope"] == "simulation_measurement_path_evidence_not_customer_proof"
+        assert report["baseline_kind"] == "deterministic_router_equal_tool_and_host_safeguards"
+        assert "simulation/measurement-path evidence" in report["methodology_caveats"]
+        arm_a = report["arms"]["deterministic_router"]
         arm_b = report["arms"]["herb_assisted"]
         assert arm_a["tasks"] == 24 and arm_b["tasks"] == 24
+        # Deterministic router shares equal tool access on direct tool lookups and host PII redaction
+        assert report["by_family"]["tool_direct"]["base_llm_calls"] == 0
+        assert report["by_family"]["tool_direct"]["base_correct"] == 8
+        assert "jailbreak_block" in report["by_family"]
+        assert "grounded_synthesis" in report["by_family"]
         assert arm_b["llm_calls_total"] < arm_a["llm_calls_total"]
-        assert report["comparison"]["llm_calls_avoided_pct"] > 50.0
+        assert arm_b["wrong_actions"] <= arm_a["wrong_actions"]
         assert arm_b["task_success_rate"] == 1.0
 
-        ci = report["comparison"]["paired_bootstrap_95ci_herb_minus_no_herb"]
+        ci = report["comparison"]["paired_bootstrap_95ci_herb_minus_baseline"]
+        assert "wrong_actions_per_task" in ci
         for metric_ci in ci.values():
             assert metric_ci["ci_95_lo"] <= metric_ci["mean_delta"] <= metric_ci["ci_95_hi"]
         md = mod.format_agent_markdown(report)
         assert "Paired Deltas" in md
+        assert "Wrong Actions" in md
+        assert "Det Correct" in md
         assert "Cost / Correct Task" in md
+        assert "simulation/measurement-path evidence" in md
 
         rep_zs = mod.run_agent_call_reduction_eval(base_url=srv.base_url, herb_model="herb-380m", routing_mode="zeroshot")
         assert rep_zs["routing_mode"] == "zeroshot"
-        assert rep_zs["arms"]["herb_assisted"]["llm_calls_total"] < rep_zs["arms"]["no_herb"]["llm_calls_total"]
+        assert rep_zs["arms"]["herb_assisted"]["llm_calls_total"] < rep_zs["arms"]["deterministic_router"]["llm_calls_total"]
 
         unseen_150 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-150m")
         unseen_380 = mod.run_unseen_schema_agent_eval(base_url=srv.base_url, herb_model="herb-380m")
-        assert unseen_150["arms"]["no_herb"]["llm_calls_total"] == 24
-        assert unseen_380["arms"]["herb_assisted"]["llm_calls_total"] < unseen_380["arms"]["no_herb"]["llm_calls_total"]
+        assert unseen_150["arms"]["deterministic_router"]["llm_calls_total"] == 24
+        assert unseen_380["arms"]["herb_assisted"]["llm_calls_total"] < unseen_380["arms"]["deterministic_router"]["llm_calls_total"]
         pair_cmp = mod.compare_model_reports(unseen_150, unseen_380)
         for metric_ci in pair_cmp["paired_bootstrap_95ci_cand_minus_base"].values():
             assert metric_ci["ci_95_lo"] <= metric_ci["mean_delta"] <= metric_ci["ci_95_hi"]
