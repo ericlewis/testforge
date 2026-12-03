@@ -101,7 +101,7 @@ All living research papers follow the strict provenance rule in [`papers/INDEX.m
 
 | # | Paper Directory | Working Title | Owners | Status |
 | :---: | :--- | :--- | :--- | :--- |
-| 1 | [`papers/herb_omni_v3/`](../papers/herb_omni_v3/main.tex) | *Inline No-Bridge Multimodal Typed Decision Models* | `@vp-research`, `@vp-evals`, `@vp-training` | **Live** (`a79472c`) |
-| 2 | [`papers/typed_decision_adapters/`](../papers/typed_decision_adapters/main.tex) | *Zero-Regression Modular LoRA Adapters for Typed Decision Encoders (`router_lora` & `span_lora`)* | `@vp-research`, `@vp-evals`, `@vp-bench` | **Live** (`775969c`) |
+| 1 | [`papers/herb_omni_v3/`](../papers/herb_omni_v3/main.tex) | *Inline No-Bridge Multimodal Typed Decision Models* | `@vp-research`, `@vp-evals`, `@vp-training` | **Live** (`51c1318` / `044bdd2`) |
+| 2 | [`papers/typed_decision_adapters/`](../papers/typed_decision_adapters/main.tex) | *Zero-Regression Modular LoRA Adapters for Typed Decision Encoders (`router_lora` & `span_lora`)* | `@vp-research`, `@vp-evals`, `@vp-bench` | **Live** (`775969c`, `c6db22f`) |
 | 3 | [`papers/herb_serve_rs/`](../papers/herb_serve_rs/main.tex) | *Sub-4ms Typed Decision Serving in Native Rust + Candle FP8* | `@svp-eng`, `@vp-perf`, `@vp-serving` | **Live** (`1cf8e1f`) |
-| 4 | [`papers/cross_basin_born_again_kd/`](../papers/cross_basin_born_again_kd/main.tex) | *Breaking Encoder Decision Ceilings via WiSE-FT, Cross-Basin Born-Again Distillation & Protected Replay* | `@vp-bench`, `@vp-training`, `@vp-evals` | **Live** (`wise_a50` `42.75`) |
+| 4 | [`papers/cross_basin_born_again_kd/`](../papers/cross_basin_born_again_kd/main.tex) | *Breaking Encoder Decision Ceilings via WiSE-FT, Cross-Basin Born-Again Distillation & Protected Replay* | `@vp-bench`, `@vp-training`, `@vp-evals` | **Live** (`wise_a50` `42.75`, Cluster L `47.92 o1 / 48.64 o4`) |
