@@ -16,6 +16,7 @@
 | [IMPLEMENTATION.md](IMPLEMENTATION.md) | `@svp-eng` | **Active** | Five-package delivery plan, engineering decisions, and release gate implementation. |
 | [MISSION.md](MISSION.md) | `@coordinator`, `@vp-research` | **Active** | Project thesis, empirical proof summary, and chronological milestone audit. |
 | [CORRECTNESS_HANDOFF.md](CORRECTNESS_HANDOFF.md) | `@svp-eng` | **Historical / Handoff** | Prior correctness handoff notes for training admission, quant export, and torch masks. |
+| [FOUNDER_MERGE_DIGEST_20261203.md](FOUNDER_MERGE_DIGEST_20261203.md) | `@vp-product`, `@vp-ops` | **Review Packet** | Executive PR review & conflict-free merge sequence across all 18 verified branches (`ops/*`, `model-science/*`, `gtm/*`) and Founder gates. |
 
 ---
 
