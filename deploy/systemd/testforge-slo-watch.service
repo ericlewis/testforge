@@ -1,0 +1,20 @@
+[Unit]
+Description=TestForge Read-Only Live Fleet SLO & Stealth Health Watch
+Documentation=https://github.com/ericlewis/testforge/blob/main/scripts/check_live_fleet_slo.py
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Render __REPO_DIR__ and __PYTHON_BIN__ before installing to ~/.config/systemd/user/ (template only).
+WorkingDirectory=__REPO_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__PYTHON_BIN__ __REPO_DIR__/scripts/check_live_fleet_slo.py --no-store --format json --json-out %h/.local/share/testforge/fleet_slo_latest.json
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run TestForge Live Fleet SLO & Stealth Health Watch every 15 minutes
+Documentation=https://github.com/ericlewis/testforge/blob/main/scripts/check_live_fleet_slo.py
+
+[Timer]
+Unit=testforge-slo-watch.service
+OnBootSec=2m
+OnUnitActiveSec=15m
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
