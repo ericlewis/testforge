@@ -125,12 +125,12 @@ class TestMergeFounderWaves(unittest.TestCase):
     def test_parse_live_digest_table_and_wave_filtering(self) -> None:
         digest = REPO_ROOT / "docs/FOUNDER_MERGE_DIGEST_20261203.md"
         all_entries = mfw.parse_digest_table(digest, wave_filter="all")
-        self.assertEqual(len(all_entries), 35)
-        self.assertEqual(len({e.branch for e in all_entries}), 35)
-        self.assertEqual([e.order for e in all_entries], list(range(1, 36)))
+        self.assertEqual(len(all_entries), 36)
+        self.assertEqual(len({e.branch for e in all_entries}), 36)
+        self.assertEqual([e.order for e in all_entries], list(range(1, 37)))
 
         by_wave = {w: mfw.parse_digest_table(digest, wave_filter=w) for w in ("A", "B", "C", "D")}
-        self.assertEqual(sum(len(v) for v in by_wave.values()), 35)
+        self.assertEqual(sum(len(v) for v in by_wave.values()), 36)
         for wave_key, entries in by_wave.items():
             self.assertGreater(len(entries), 0)
             self.assertTrue(all(e.wave == wave_key for e in entries))
