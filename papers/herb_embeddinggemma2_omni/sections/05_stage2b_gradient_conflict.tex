@@ -1,0 +1,58 @@
+\section{Stage 2.0b: Five-Family Trunk Gradient Conflict Forensics}
+\label{sec:stage2b}
+
+To test whether Arm~3's box AUROC regression ($0.92639 \rightarrow 0.80278$) and vision OOD drop stem purely from scalar dilution or from active gradient interference inside shared parameters, Stage~\texttt{2.0b} computed per-batch gradient cosine similarities across $8$ real CUDA batches on Arm~2 (\texttt{full\_unified}) partitioned across three exact parameter slices (\texttt{stage2\_ab\_results.json}):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \texttt{vision\_tower\_167m} ($167{,}757{,}824$ params, $3\times 3$ over \texttt{box}, \texttt{vision\_qa}, \texttt{global\_infonce});
+  \item \texttt{lm\_trunk\_130m} ($130{,}099{,}200$ non-embed text trunk params, $5\times 5$ and $6\times 6$ over \texttt{box}, \texttt{vision\_qa}, \texttt{audio}, \texttt{text\_core}, \texttt{failure\_family}, \texttt{invariance\_text}, \texttt{global\_infonce});
+  \item \texttt{full\_backbone\_744m} ($744{,}371{,}488$ params, $5\times 5$ across the entire encoder).
+\end{itemize}
+Measured mean batch losses across those $8$ batches were \texttt{box} $= 3.3762$, \texttt{failure\_family} $= 2.1787$, \texttt{text\_core} $= 1.0773$, \texttt{vision\_qa} $= 0.7284$, \texttt{audio} $= 0.4287$, and \texttt{global\_infonce} $= 0.3960$.
+
+\subsection{Key Empirical Findings}
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Antagonism Centers on \texttt{global\_infonce} Inside \texttt{vision\_tower\_167m}:} Global symmetric InfoNCE pulls the $167.8$\,M vision tower directly against \emph{both} \texttt{vision\_qa} ($\cos = \mathbf{-0.1728}$, $\sigma=0.1832$, negative on $75.0\%$ [$6/8$] of batches) and \texttt{box} ($\cos = \mathbf{-0.0534}$, $\sigma=0.0664$, negative on $87.5\%$ [$7/8$] of batches). Across \texttt{full\_backbone\_744m}, \texttt{box vs global\_infonce} averages $\mathbf{-0.0423}$ ($\sigma=0.0576$) and is negative on \textbf{$100.0\%$ ($8/8$) of batches}, while \texttt{vision\_qa vs global\_infonce} averages $\mathbf{-0.1020}$ ($87.5\%$ [$7/8$] negative batches).
+  \item \textbf{Near-Zero Direct Conflict Between \texttt{box} and \texttt{vision\_qa}:} \texttt{SpatialBoxHeadV3} exhibits near-orthogonal / slightly cooperative gradients with \texttt{vision\_qa} across every partition: \textbf{$+0.0026$} inside \texttt{vision\_tower\_167m}, $+0.0054$ across \texttt{full\_backbone\_744m}, and $+0.0081$ inside \texttt{lm\_trunk\_130m}. Localization and visual QA do not interfere with one another.
+  \item \textbf{Mild \texttt{lm\_trunk\_130m} Trade-offs:} Inside the $130.1$\,M text trunk, \texttt{vision\_qa vs audio} exhibits mild negative alignment ($\cos = -0.0357$, $62.5\%$ [$5/8$] negative), followed by \texttt{vision\_qa vs global\_infonce} ($-0.0178$), \texttt{box vs text\_core} ($-0.0074$), and \texttt{box vs global\_infonce} ($-0.0060$, $75.0\%$ negative).
+\end{enumerate}
+
+This directly explains why Arm~3 (\texttt{full\_unified\_contrastive}) jumped $+20.8$\,pp in text invariance while regressing on \texttt{SEALED150} and \texttt{MME}: global embedding-space InfoNCE conflicts specifically with fine-grained visual patch preservation inside \texttt{gemma4\_vision}, suggesting decoupled or gradient-projected~\cite{yu2020pcgrad} visual-tower isolation in Stage~\texttt{2.1/2.2}.
+
+\begin{table}[t]
+\centering
+\caption{Stage~\texttt{2.0b} mean per-batch trunk gradient cosine matrices over $8$ CUDA batches on Arm~2 \texttt{full\_unified} (\texttt{stage2\_ab\_summary.md}).}
+\label{tab:stage2b_grad}
+\small
+\begin{tabular}{@{}lccc|ccccc@{}}
+\toprule
+ & \multicolumn{3}{c|}{\textbf{\texttt{vision\_tower\_167m} ($3\times 3$)}} & \multicolumn{5}{c}{\textbf{\texttt{full\_backbone\_744m} ($5\times 5$)}} \\
+\textbf{Task Family} & \texttt{box} & \texttt{vision\_qa} & \texttt{global\_nce} & \texttt{box} & \texttt{vision\_qa} & \texttt{audio} & \texttt{inv\_text} & \texttt{global\_nce} \\
+\midrule
+\textbf{\texttt{box}} & $+1.0000$ & \textbf{+0.0026} & \textbf{$-0.0534$} & $+1.0000$ & $+0.0054$ & $+0.0057$ & $-0.0024$ & \textbf{$-0.0423$}\textsuperscript{*} \\
+\textbf{\texttt{vision\_qa}} & $+0.0026$ & $+1.0000$ & \textbf{$-0.1728$} & $+0.0054$ & $+1.0000$ & $-0.0159$ & $+0.0019$ & \textbf{$-0.1020$} \\
+\textbf{\texttt{audio}} & --- & --- & --- & $+0.0057$ & $-0.0159$ & $+1.0000$ & $+0.0062$ & $-0.0047$ \\
+\textbf{\texttt{invariance\_text}} & --- & --- & --- & $-0.0024$ & $+0.0019$ & $+0.0062$ & $+1.0000$ & $+0.0025$ \\
+\textbf{\texttt{global\_infonce}} & $-0.0534$ & $-0.1728$ & $+1.0000$ & $-0.0423$ & $-0.1020$ & $-0.0047$ & $+0.0025$ & $+1.0000$ \\
+\bottomrule
+\multicolumn{9}{l}{\footnotesize $^*$\texttt{box vs global\_infonce} on \texttt{full\_backbone\_744m} is negative on $8/8$ ($100.0\%$) batches; \texttt{vision\_tower} $-0.0534$ is negative on $7/8$ ($87.5\%$).}
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Stage~\texttt{2.0b} $6\times 6$ gradient cosine matrix inside the $130{,}099{,}200$-param \texttt{lm\_trunk\_130m} ($8$ CUDA batches).}
+\label{tab:stage2b_lm6}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{\texttt{lm\_trunk\_130m\_6x6}} & \textbf{\texttt{box}} & \textbf{\texttt{vision\_qa}} & \textbf{\texttt{audio}} & \textbf{\texttt{text\_core}} & \textbf{\texttt{failure\_family}} & \textbf{\texttt{global\_infonce}} \\
+\midrule
+\textbf{\texttt{box}} & $+1.0000$ & $+0.0081$ & $+0.0081$ & $-0.0074$ & $+0.0032$ & $-0.0060$ \\
+\textbf{\texttt{vision\_qa}} & $+0.0081$ & $+1.0000$ & \textbf{$-0.0357$} & $+0.0040$ & $-0.0042$ & $-0.0178$ \\
+\textbf{\texttt{audio}} & $+0.0081$ & \textbf{$-0.0357$} & $+1.0000$ & $+0.0021$ & $+0.0102$ & $-0.0018$ \\
+\textbf{\texttt{text\_core}} & $-0.0074$ & $+0.0040$ & $+0.0021$ & $+1.0000$ & $-0.0014$ & $+0.0048$ \\
+\textbf{\texttt{failure\_family}} & $+0.0032$ & $-0.0042$ & $+0.0102$ & $-0.0014$ & $+1.0000$ & $+0.0051$ \\
+\textbf{\texttt{global\_infonce}} & $-0.0060$ & $-0.0178$ & $-0.0018$ & $+0.0048$ & $+0.0051$ & $+1.0000$ \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,53 @@
+\section{Stage 2.0a: Four-Way Root-Cause Separation of Box Degradation}
+\label{sec:stage2a}
+
+At first glance, Phase~1 raw \texttt{eval\_summary.json} suggested contradictory failure modes on \texttt{SEALED150}: Arm~2 (\texttt{full\_unified}) exhibited high geometry ($84.17\%$ \texttt{Acc@50}) yet abstained $100\%$ under $p=0.5$, whereas Arm~3 (\texttt{full\_unified\_contrastive}) dropped $-11.67$\,pp raw \texttt{Acc@50} ($84.17\% \rightarrow 72.50\%$) while accepting $30/30$ ($100.0\%$) absent scenes. Running deterministic Stage~\texttt{2.0a} forensics (\texttt{stage2\_ab\_results.json}, $806.14$\,s combined Stage~\texttt{2.0a/2.0b} CUDA audit) isolates four distinct, independently measured mechanisms:
+
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{True Discriminative Drift (\texttt{-12.36\,pp} AUROC Loss):} Threshold-free ranking between present ($n=120$) and absent ($n=30$) \texttt{conf\_logit} scores drops from \texttt{AUROC} $= \mathbf{0.92639}$ in Arm~2 (\texttt{easy} $0.94042$, \texttt{hard\_distractor} $0.94042$, \texttt{small\_scale} $0.89833$) to $\mathbf{0.80278}$ in Arm~3 (\texttt{easy} $0.83792$, \texttt{hard\_distractor} $0.82458$, \texttt{small\_scale} $0.74583$)---a real \textbf{$-12.36$\,pp} ($-0.12361$) loss in presence/absence separability.
+  \item \textbf{Global Positive Confidence-Logit Shift (\texttt{+2.08 / +3.12}):} Arm~2 confidence logits sit entirely below zero (Pos: $\mu = -0.3485 \pm 0.2581$, range $[-1.2500, -0.0403]$; Neg: $\mu = -1.6938 \pm 0.8083$, margin $\Delta\mu = 1.3453$). Contrastive + invariance training in Arm~3 shifts \emph{both} distributions sharply positive by \textbf{$+2.08$} logits on positives ($\mu = +1.7299 \pm 0.1893$) and \textbf{$+3.12$} logits on negatives ($\mu = +1.4307 \pm 0.2971$), compressing margin $\Delta\mu$ $4.5\times$ to $0.2992$ and pushing $100\%$ of absent negatives above $0.0$ ($\text{min neg} = +0.7031$).
+  \item \textbf{Microstep Box Weight Dilution (\texttt{16.67\% $\rightarrow$ 12.99\%}):} Auditing the exact Phase~1 loop (\texttt{train\_embeddinggemma2\_omni.py:866--944}, Table~\ref{tab:stage2a_sampling}) confirms identical box pair sampling ($1$ pair/step) and learning rate, but Arm~3 adds contrastive InfoNCE ($w=0.35$) and failure-family invariance ($w=0.50$), increasing per-step total loss weight $+28.33\%$ ($3.00 \rightarrow 3.85$) and non-box trunk weight $1.34\times$ ($83.33\% \rightarrow 87.01\%$). Effective box gradient share shrinks $-3.68$\,pp ($16.67\% \rightarrow 12.99\%$, $0.7792\times$).
+  \item \textbf{Disjoint-Dev Platt Scaling Calibration (\texttt{ECE 0.4617 $\rightarrow$ 0.0390}):} Fitting Platt scaling~\cite{platt1999probabilistic,guo2017calibration} $(a, b)$ strictly on a disjoint dev split cuts Arm~2 sealed \texttt{SEALED150} box \texttt{ECE} $11.8\times$ from $\mathbf{0.46166}$ to $\mathbf{0.03901}$ (Brier $0.28588 \rightarrow 0.05558$, $(a=3.652751, b=4.299969)$), and Arm~3 \texttt{ECE} from $0.06674 \rightarrow 0.03583$ (Brier $0.14845 \rightarrow 0.11772$, $(a=6.399302, b=-8.768006)$).
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{Stage~\texttt{2.0a} operating-point calibration sweep on \texttt{SEALED150} (\texttt{stage2\_ab\_summary.md}). Notice Arm~2's geometry is preserved inside its logits, whereas \texttt{tau\_dev\_0fp\_frozen} limits zero-leak deployable gated \texttt{Acc@50} to $56.67\%$ ($68/120$) at $1/30$ ($3.33\%$) absent FP.}
+\label{tab:stage2a_thresholds}
+\small
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{Arm} & \textbf{Operating Threshold Regime} & \textbf{Logit $\tau$ ($\sigma(\tau)$)} & \textbf{Absent FP} & \textbf{Gated \texttt{Acc@50}} & \textbf{Pos Abstain} & \textbf{Gated \texttt{PointAcc}} \\
+\midrule
+\multirow{6}{*}{Arm~2 (\texttt{full\_unified})}
+ & Uncalibrated ($p=0.5$) & $0.0000$ ($0.500$) & $0.00\%$ ($0/30$) & $0.00\%$ ($0/120$) & $100.0\%$ & $0.00\%$ \\
+ & Oracle \texttt{absent\_fp=0\%} & $-0.1210$ ($0.470$) & $0.00\%$ ($0/30$) & $16.67\%$ ($20/120$) & $82.50\%$ & $17.50\%$ \\
+ & Oracle \texttt{absent\_fp$\le$1/30} & $-0.2510$ ($0.438$) & $3.33\%$ ($1/30$) & $41.67\%$ ($50/120$) & $56.67\%$ & $42.50\%$ \\
+ & \textbf{Zero-Leak Dev \texttt{tau\_dev\_0fp\_frozen}} & \textbf{$-0.3437$ ($0.415$)} & \textbf{$3.33\%$ ($1/30$)} & \textbf{$56.67\%$ ($68/120$)} & \textbf{$35.83\%$} & \textbf{$59.17\%$} \\
+ & Oracle Youden-$J$ & $-0.7226$ ($0.327$) & $16.67\%$ ($5/30$) & $79.17\%$ ($95/120$) & $9.17\%$ & $82.50\%$ \\
+ & Zero-Leak \texttt{platt\_p05\_frozen} & $-1.1772$ ($0.236$) & $30.00\%$ ($9/30$) & $83.33\%$ ($100/120$) & $0.83\%$ & $88.33\%$ \\
+\midrule
+\multirow{5}{*}{Arm~3 (\texttt{contrastive})}
+ & Uncalibrated ($p=0.5$) & $0.0000$ ($0.500$) & $100.00\%$ ($30/30$) & $73.33\%$ ($88/120$) & $0.00\%$ & $83.33\%$ \\
+ & Oracle \texttt{absent\_fp=0\%} & $+1.9767$ ($0.878$) & $0.00\%$ ($0/30$) & $5.00\%$ ($6/120$) & $95.00\%$ & $5.00\%$ \\
+ & Zero-Leak \texttt{tau\_dev\_0fp\_frozen} & $+1.8673$ ($0.866$) & $3.33\%$ ($1/30$) & $19.17\%$ ($23/120$) & $78.33\%$ & $20.00\%$ \\
+ & Oracle Youden-$J$ & $+1.5235$ ($0.821$) & $40.00\%$ ($12/30$) & $70.83\%$ ($85/120$) & $10.00\%$ & $79.17\%$ \\
+ & Zero-Leak \texttt{platt\_p05\_frozen} & $+1.3702$ ($0.797$) & $60.00\%$ ($18/30$) & $72.50\%$ ($87/120$) & $4.17\%$ & $82.50\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Stage~\texttt{2.0a} loss-weight share audit (\texttt{arm2\_vs\_arm3\_sampling\_audit}, \texttt{train\_embeddinggemma2\_omni.py:866--944}).}
+\label{tab:stage2a_sampling}
+\small
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+\textbf{Arm} & \textbf{Microsteps} & \textbf{Items/Step} & $\sum w$ & \textbf{\texttt{text}} & \textbf{\texttt{vision\_qa}} & \textbf{\texttt{contrastive}} & \textbf{\texttt{audio}} & \textbf{\texttt{invariance}} & \textbf{\texttt{box} Share} \\
+\midrule
+Arm~2 (\texttt{full\_unified}) & $4$ & $\sim 11$ & $3.00$ & $33.33\%$ & $33.33\%$ & $0.00\%$ & $16.67\%$ & $0.00\%$ & \textbf{16.67\%} \\
+Arm~3 (\texttt{contrastive}) & $5$ & $\sim 19$ & $3.85$ & $25.97\%$ & $25.97\%$ & $9.09\%$ & $12.99\%$ & $12.99\%$ & \textbf{12.99\%} \\
+\bottomrule
+\end{tabular}
+\end{table}

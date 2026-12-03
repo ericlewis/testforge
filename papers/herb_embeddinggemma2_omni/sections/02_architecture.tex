@@ -1,0 +1,57 @@
+\section{Native Bridge-Free Multimodal Architecture}
+\label{sec:arch}
+
+\subsection{Backbone Decomposition \& Uniform Pre-Projection Hooks}
+Unlike bridge-based models or external late-splicing wrappers, \textbf{HerbEmbeddingGemma2} (\texttt{src/testforge/modeling/herb\_embeddinggemma2.py}, commit \texttt{0634155}) operates directly on Hugging Face's native \texttt{google/embeddinggemma-2}~\cite{embeddinggemma2_2026} multimodal bidirectional encoder. Across its $744{,}371{,}488$ backbone weights (audited directly in \texttt{stage2\_ab\_results.json}), computation partitions into three components:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Text Bidirectional Trunk (\texttt{130,099,200} non-embedding params):} $24$ transformer layers at hidden width $H_{\text{text}}=512$ using an alternating $5:1$ local sliding window ($512$ tokens) and global full-attention RoPE layer pattern supporting up to $262\text{K}$ sequence context.
+  \item \textbf{Vision Tower (\texttt{167,757,824} params):} $16$-layer \texttt{gemma4\_vision} encoder ($H_{\text{vis}}=768$) producing high-resolution patch maps pooled with \texttt{pooling\_kernel\_size}=3 into inline visual tokens wrapped natively inside \texttt{<boi>} (\texttt{255999}) and \texttt{<eoi>} (\texttt{258882}) tokens.
+  \item \textbf{Audio Tower, Embeddings \& Projection (\texttt{446,514,464} params):} $12$-layer \texttt{gemma4\_audio} encoder ($305$\,M), shared vocabulary embeddings, multimodal connectors, and the final $512 \rightarrow 768$ \texttt{embedding\_projection}.
+\end{itemize}
+
+Crucially, native \texttt{EmbeddingGemma2Model} terminates in an asymmetric $512 \rightarrow 768$ \texttt{embedding\_projection} trained for dense retrieval. Rather than pooling that distorted $768$-d output space for span-level typed reasoning, \texttt{forward\_backbone} installs forward hooks on \texttt{language\_model.layers[*]} to extract uniform $512$-d pre-projection representations with \texttt{output\_hidden\_states=False}. Adding \texttt{HybridSetAttentionHead} and \texttt{SpatialBoxHeadV3} ($4{,}212{,}275$ head parameters plus $1$ learnable \texttt{logit\_scale} scalar) yields exactly \texttt{748,583,764} total parameters (\texttt{eval\_summary.json}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.42cm and 0.55cm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, inner sep=4pt, minimum height=0.72cm},
+  enc/.style={box, fill=blue!8, draw=blue!50!black},
+  core/.style={box, fill=orange!10, draw=orange!60!black, minimum width=6.2cm},
+  hook/.style={box, fill=teal!10, draw=teal!50!black},
+  head/.style={box, fill=purple!8, draw=purple!50!black},
+  arr/.style={-{Stealth[length=4pt]}, semithick}
+]
+  \node[enc] (vis) {\texttt{gemma4\_vision} ($167.8$\,M)\\16L Pre-Pool Patches $[h_p w_p, 768]$\\$+3\times 3$ Native Pooling};
+  \node[enc, right=of vis] (txt) {Text / JSON State + Q / Options\\Native Prompt Format};
+  \node[enc, right=of txt] (aud) {\texttt{gemma4\_audio} ($305$\,M)\\12L Native Audio Spans};
+
+  \node[core, below=0.55cm of txt] (trunk) {Native 24L Bidirectional \texttt{EmbeddingGemma-2} Trunk ($130.1$\,M non-embed, $H=512$)\\$5:1$ Local Sliding ($512$) / Global ($262\text{K}$ RoPE) $\cdot$ \textbf{Zero Bridges, Zero Modality LoRA}};
+
+  \node[hook, below left=0.55cm and -2.2cm of trunk] (mix) {Pre-Projection Stride-2 Hooks\\Layers $\{1,3,\dots,23\}$ ($H=512$)};
+  \node[hook, below=0.55cm of trunk] (emb) {$512\!\rightarrow\!768$ Projection\\Mean-Pooled \texttt{768-d} Contrastive};
+  \node[hook, below right=0.55cm and -2.2cm of trunk] (vctx) {Layer-23 $[\texttt{boi+1}:\texttt{eoi}]$ ($h_g w_g \times 512$)\\+ Pre-Pool Encoder Patches $[h_p w_p, 768]$};
+
+  \node[head, below=0.45cm of mix] (sab) {\texttt{HybridSetAttentionHead}\\(width $384$, $6$ heads, \texttt{init\_scale=12})\\\texttt{noul} / \texttt{choice} / \texttt{score}};
+  \node[head, below=0.45cm of vctx] (boxh) {Bridge-Free \texttt{SpatialBoxHeadV3}\\($d_{\text{head}}=256$, optional exemplar refs)\\\texttt{box} + confidence logit};
+
+  \draw[arr] (vis.south) |- (trunk.west);
+  \draw[arr] (txt) -- (trunk);
+  \draw[arr] (aud.south) |- (trunk.east);
+  \draw[arr] (trunk.south) -- ++(0,-0.18) -| (mix.north);
+  \draw[arr] (trunk.south) -- (emb.north);
+  \draw[arr] (trunk.south) -- ++(0,-0.18) -| (vctx.north);
+  \draw[arr] (mix) -- (sab);
+  \draw[arr] (vctx) -- (boxh);
+  \draw[arr, dashed] (vis.south east) .. controls +(0.2,-1.3) and +(-1.8,0.8) .. (vctx.north west);
+\end{tikzpicture}
+\caption{Herb-EmbeddingGemma2 native bridge-free architecture (\texttt{herb\_embeddinggemma2.py}, \texttt{0634155}). Typed decisions hook stride-2 uniform $512$-d pre-projection text layers into \texttt{HybridSetAttentionHead}, contrastive losses supervise the post-projection $768$-d embedding head, and \texttt{SpatialBoxHeadV3} reads layer-$23$ inline image tokens alongside pre-pool \texttt{vision\_tower.encoder} patches.}
+\label{fig:eg2_arch}
+\end{figure}
+
+\subsection{Head Design \& Optimization Hygiene}
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Decision Head (\texttt{HybridSetAttentionHead}):} Pools question and option token spans extracted cleanly via character-offset alignment (\texttt{extract\_spans\_from\_offsets}) across the scalar-mixed hidden tensor (\texttt{scalar\_mix\_stride=2}, weights initialized at odd indices $\{1,3,\dots,23\}$) using role-specific span pooling (\texttt{width=384}, $6$ attention heads, FFN $768$, temperature scale $12.0$).
+  \item \textbf{Bridge-Free Localization Head (\texttt{SpatialBoxHeadV3}):} Reads contextualized layer-$23$ scene tokens strictly matching $h_g \times w_g$ inline count together with high-resolution pre-pool visual patches ($[h_p w_p, 768]$) and optional exemplar patches for cross-image grounding, returning bounding box coordinates and a presence confidence logit (\texttt{forward\_box}).
+  \item \textbf{Precision \& Parameter Partitioning:} Trainable full-backbone arms hold FP32 master weights under BF16 autocast with optional non-reentrant gradient checkpointing (\texttt{train\_embeddinggemma2\_omni.py}). Optimizer parameter groups (\texttt{build\_eg2\_param\_groups}) isolate head parameters (\texttt{lr\_head}=$5\times 10^{-4}$), language trunk (\texttt{lr\_trunk}=$1.5\times 10^{-5}$), and vision/audio towers (\texttt{lr\_towers}=$5\times 10^{-6}$ in Phase~1 CLI; $1.0\times 10^{-5}$ helper default) under a cosine WSD schedule ($6\%$ warmup, $0.10\times$ min LR, weight decay $0.01$ with \texttt{audit\_zero\_wd\_names == []}).
+\end{itemize}

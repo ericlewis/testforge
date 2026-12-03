@@ -1,0 +1,28 @@
+\section{Conclusion, Open Receipts \& Stage 2.1/2.2 Roadmap}
+\label{sec:conclusion}
+
+Herb-EmbeddingGemma2 (\texttt{0634155}) establishes both the promise and the exact multi-task failure boundaries of adapting an open-weights, bridge-free \texttt{744M} multimodal bidirectional encoder into a typed decision engine:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Bridge-Free Unfreezing Unlocks Capacity, Not Immediate Calibration:} Full-backbone training lifts audio $+39.17$\,pp to $+43.75$\,pp over frozen heads and turns blank-blind vision OOD lifts positive on \texttt{MME} ($+31.0$\,pp) and \texttt{ChartQA-Hard} ($+29.0$\,pp), yet raw \texttt{SEALED150} box geometry ($83.33\%/84.17\%$) hides negative logit bias ($\mu=-0.3485$), capping zero-leak dev-frozen gated \texttt{Acc@50} at \textbf{$68/120 = 56.67\%$ at $1/30 = 3.33\%$ absent FP} (dev-only, no promotion over live \texttt{herb-omni-v3}). Disjoint-dev Platt scaling cuts sealed confidence \texttt{ECE} $0.46166 \rightarrow 0.03901$.
+  \item \textbf{Why Joint Contrastive Mixing Broke Grounding:} Stage~\texttt{2.0a} and Stage~\texttt{2.0b} establish that Arm~3's box regression reflects \emph{both} sampling dilution ($16.67\% \rightarrow 12.99\%$ loss weight) and genuine negative gradient interference inside \texttt{vision\_tower\_167m} between \texttt{global\_infonce} and visual tasks (\texttt{vision\_qa} $-0.1728$, \texttt{box} $-0.0534$, negative on $8/8$ batches across the full backbone at $-0.0423$), whereas \texttt{box} and \texttt{vision\_qa} are conflict-free ($+0.0026$).
+  \item \textbf{Long-Context Readout Selection:} On frozen \texttt{full\_unified\_32k} ($N=240$, $2\text{K}\text{--}32\text{K}$), \texttt{all\_layer\_scalar\_mix} led on this frozen diagnostic ($79.17\%$ vs.\ $68.33\%$ \texttt{global\_layers\_only}, $0.30$\,pp CI overlap, $36/60$ vs.\ $34/60$ at $30.7\text{K}$), while unconditioned \texttt{[Q]+[state]+[Q]} prompt sandwiches suffer $-28.33$ to $-40.42$\,pp degradation.
+\end{itemize}
+
+\subsection{Tracked \texttt{[PENDING RECEIPT]} Experiments (No Extrapolation)}
+Per strict living-paper provenance rules, Table~\ref{tab:eg2_pending} records pending Stage~2 receipts that remain explicitly unpopulated until corresponding cluster runs write verified JSON summaries to \texttt{\textasciitilde/bucket/research/}:
+
+\begin{table}[h]
+\centering
+\caption{Pending Stage~2 diagnostics and remediation runs tracked for future revisions.}
+\label{tab:eg2_pending}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Stage / Arm} & \textbf{Targeted Hypothesis / Mechanism} & \textbf{Receipt Status} \\
+\midrule
+Stage~\texttt{2.0c} (\texttt{full\_unified}) & Baseline non-32K trunk comparison on $20$-pos $\times$ $\{2\text{K}\text{--}32\text{K}\}$ grid & \texttt{[PENDING RECEIPT]} \\
+Stage~\texttt{2.1/2.2} (\textbf{Arms 2A--2G}) & Decoupled \texttt{global\_infonce} vision-tower stop-grad, parity box weight, & \texttt{[PENDING RECEIPT]} \\
+ & joint Platt/calibration head training, and sandwich prompt pre-training & \\
+\bottomrule
+\end{tabular}
+\end{table}

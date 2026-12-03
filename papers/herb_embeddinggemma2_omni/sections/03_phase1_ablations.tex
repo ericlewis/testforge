@@ -1,0 +1,81 @@
+\section{Phase 1: Four-Arm Ablation Campaign}
+\label{sec:phase1}
+
+All four Phase~1 arms trained for $600$ optimizer steps from the identical \texttt{google/embeddinggemma-2} base checkpoint (\texttt{seed=20261202}) and data pools (\texttt{scripts/train\_embeddinggemma2\_omni.py}, receipts under \texttt{\textasciitilde/bucket/research/embeddinggemma2\_omni\_v1/}):
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Arm~1 (\texttt{head\_only}, \texttt{4,212,275} trainable, \texttt{412.05\,s}):} Frozen backbone + trainable \texttt{HybridSetAttentionHead} \& \texttt{SpatialBoxHeadV3}; shared text ($w=1.0$), vision QA ($w=1.0$), audio/AV ($w=0.5$), and box ($w=0.5$, $75\%$ real photo / $25\%$ procedural, $35\%$ absent rate) microsteps.
+  \item \textbf{Arm~2 (\texttt{full\_unified}, \texttt{748,583,763} trainable, \texttt{992.63\,s}):} Joint unfreezing of backbone, towers, and heads with \texttt{logit\_scale} frozen ($4$ microsteps, $\sum w = 3.00$).
+  \item \textbf{Arm~3 (\texttt{full\_unified\_contrastive}, \texttt{748,583,764} trainable, \texttt{1667.21\,s}):} Arm~2 plus symmetric visual InfoNCE + real/blank/swapped margin ($w=0.35$ inside vision microstep) and failure-family counterfactual invariance ($w=0.50$; $5$ microsteps, $\sum w = 3.85$).
+  \item \textbf{Arm~4 (\texttt{full\_unified\_32k}, \texttt{748,583,763} trainable, \texttt{2758.86\,s}):} Arm~2 plus a $16\text{K}\text{--}28\text{K}$ disjoint needle microstep ($w=0.75$).
+\end{enumerate}
+
+\subsection{Text Invariance, Audio \& Paired Vision OOD Results}
+Table~\ref{tab:phase1_multimodal} summarizes non-box decision performance directly from each arm's \texttt{eval\_summary.json}. Joint unfreezing (Arm~2 vs.\ Arm~1) raises audio accuracy $+39.17$\,pp ($40.00\% \rightarrow 79.17\%$, temporal order $36.67\% \rightarrow 100.0\%$), activates real-vs-blank visual sensitivity on \texttt{MME} ($+31.0$\,pp) and \texttt{ChartQA-Hard} ($+29.0$\,pp), and improves text \texttt{o1} accuracy ($28.80\% \rightarrow 36.40\%$) and \texttt{AURC} ($0.6402 \rightarrow 0.5080$). Adding contrastive and counterfactual invariance supervision (Arm~3) lifts text invariance \texttt{o1} accuracy another $+20.80$\,pp to $57.20\%$, reduces \texttt{AURC} $2.11\times$ to $0.2412$ ($67.50\%$ selective accuracy at $80\%$ coverage), cuts rename flip rate $4.25\times$ ($13.6\% \rightarrow 3.2\%$), and reaches $84.58\%$ audio accuracy ($+43.75$\,pp over silence). Nevertheless, \emph{all four Phase~1 arms receive \texttt{NO-GO} on the 8-check real-vs-blank vision gate} ($0/8$, $3/8$, $1/8$, $1/8$), with natural compositional reasoning (\texttt{MMStar} $-3.0$ to $+5.0$\,pp, \texttt{GQA-Verify} $+1.0$ to $+5.0$\,pp) still near chance lift. On \texttt{needle\_32k} ($4q$ at $\sim 27.87\text{K}$ tokens), Arm~4 hits $100\%$ at short control, start ($27{,}871$ tok), and end ($27{,}871$ tok) yet scores $0\%$ in the middle ($27{,}862$ tok), motivating Stage~\texttt{2.0c}.
+
+\begin{table}[t]
+\centering
+\caption{Phase~1 4-arm non-box evaluation summary (direct receipts: \texttt{embeddinggemma2\_omni\_v1/<arm>/eval\_summary.json}). All vision OOD verdicts remain \texttt{NO-GO}.}
+\label{tab:phase1_multimodal}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Metric} & \textbf{Arm~1} (\texttt{head\_only}) & \textbf{Arm~2} (\texttt{full\_unified}) & \textbf{Arm~3} (\texttt{contrastive}) & \textbf{Arm~4} (\texttt{32k}) \\
+\midrule
+Trainable Params / Time & $4.21$\,M / $412$\,s & $748.58$\,M / $993$\,s & $748.58$\,M / $1{,}667$\,s & $748.58$\,M / $2{,}759$\,s \\
+\midrule
+\multicolumn{5}{l}{\textit{Text Invariance Gate (\texttt{250} families / \texttt{2,250} rows)}} \\
+\quad \texttt{o1} Base Acc / \texttt{o4} Acc & $28.80\%$ / $34.80\%$ & $36.40\%$ / $36.00\%$ & \textbf{57.20\%} / \textbf{56.80\%} & $43.60\%$ / $43.60\%$ \\
+\quad Order / Rename Flip Rate & $38.0\%$ / $23.6\%$ & $40.8\%$ / $13.6\%$ & \textbf{31.2\%} / \textbf{3.2\%} & $41.2\%$ / $20.8\%$ \\
+\quad CF Target Acc / \texttt{AURC} (\texttt{o1}) & $52.0\%$ / $0.6402$ & \textbf{56.8\%} / $0.5080$ & $51.6\%$ / \textbf{0.2412} & $47.2\%$ / $0.5176$ \\
+\quad \texttt{ECE\_all} / \texttt{NLL\_all} & $0.0736$ / $1.3059$ & \textbf{0.0724} / $1.1136$ & $0.1682$ / $1.1630$ & $0.1158$ / $1.2253$ \\
+\midrule
+\multicolumn{5}{l}{\textit{Sealed Audio (\texttt{audio\_sealed}, $n=240$)}} \\
+\quad Real Acc / vs.\ Silence Lift & $40.00\%$ / $+0.00$\,pp & $79.17\%$ / $+39.17$\,pp & \textbf{84.58\%} / \textbf{+43.75\,pp} & $62.92\%$ / $+22.50$\,pp \\
+\quad Audio ECE / NLL & $0.0498$ / $0.9697$ & \textbf{0.0555} / \textbf{0.3261} & $0.0656$ / $0.3851$ & $0.1693$ / $0.8393$ \\
+\midrule
+\multicolumn{5}{l}{\textit{Real-vs-Blank Vision OOD (Real Acc / Lift over Blank)}} \\
+\quad \texttt{sanity\_noul} ($n=32$) & $56.25\%$ / $+6.25$\,pp & $71.88\%$ / $+21.88$\,pp & $59.38\%$ / $+9.38$\,pp & \textbf{81.25\%} / \textbf{+34.38\,pp} \\
+\quad \texttt{MME} ($n=100$) & $59.00\%$ / $+9.00$\,pp & \textbf{74.00\%} / \textbf{+31.00\,pp} & $62.00\%$ / $+14.00$\,pp & $60.00\%$ / $+11.00$\,pp \\
+\quad \texttt{ChartQA-Hard} ($n=100$) & $37.00\%$ / $+7.00$\,pp & $58.00\%$ / \textbf{+29.00\,pp} & \textbf{68.00\%} / $+25.00$\,pp & $56.00\%$ / $+24.00$\,pp \\
+\quad \texttt{GQA-Verify} ($n=100$) & $51.00\%$ / $+1.00$\,pp & $55.00\%$ / \textbf{+5.00\,pp} & \textbf{57.00\%} / $+3.00$\,pp & $56.00\%$ / $+2.00$\,pp \\
+\quad \texttt{MMStar} ($n=100$) & \textbf{31.00\%} / \textbf{+5.00\,pp} & $24.00\%$ / $-3.00$\,pp & $24.00\%$ / $+4.00$\,pp & $28.00\%$ / \textbf{+5.00\,pp} \\
+\quad Vision Gate Score & $0/8$ (\texttt{NO-GO}) & $3/8$ (\texttt{NO-GO}) & $1/8$ (\texttt{NO-GO}) & $1/8$ (\texttt{NO-GO}) \\
+\midrule
+\multicolumn{5}{l}{\textit{$32\text{K}$ Needle Smoke (\texttt{needle\_32k}, $4q$ at $\sim 27.9\text{K}$ tok: Short / Start / Mid / End)}} \\
+\quad Exact 4Q Acc & $25\% / 25\% / 25\% / 25\%$ & $75\% / 25\% / 25\% / 50\%$ & $75\% / 50\% / 25\% / 50\%$ & $100\% / 100\% / 0\% / 100\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Spatial Box Grounding: Geometry-Only vs.\ Gated Operating Points}
+\label{sec:box_guardrail}
+\begin{center}
+\fbox{\parbox{0.95\textwidth}{\small
+\textbf{Mandatory Operating-Point Separation:} Geometry-only \texttt{SEALED150} \texttt{Acc@50} ignores confidence thresholding and must \textbf{never} be reported as a deployable win over live \texttt{herb-omni-v3}. Every grounding claim must pair present recall (\texttt{gated Acc@50}) with absent false-positive rate (\texttt{absent\_fp\_rate}) at a frozen dev-calibrated operating threshold.}}
+\end{center}
+
+As shown in Table~\ref{tab:phase1_box}, Arm~2 (\texttt{full\_unified}) attains strong raw geometry across all $120$ present pairs ($84.17\%$ in Phase~1 \texttt{eval\_summary.json}; $83.33\%$ on deterministic Stage~\texttt{2.0a} re-scoring, $0.5981$/$0.5945$ raw \texttt{mIoU}). Yet under a realistic detection threshold:
+\begin{itemize}[leftmargin=*,nosep]
+  \item At uncalibrated $p=0.5$ ($\text{logit}=0.0$), Arm~2 rejects \emph{all} predictions ($0/120 = 0.00\%$ gated \texttt{Acc@50} at $0/30 = 0.00\%$ absent FP), while Arm~3 accepts \emph{all} absent scenes ($30/30 = 100.0\%$ absent FP)!
+  \item Under Stage~\texttt{2.0a}'s zero-leak dev-frozen operating point (\texttt{tau\_dev\_0fp\_frozen}, calibrated solely on disjoint dev data), Arm~2 delivers \textbf{$68/120 = 56.67\%$ gated \texttt{Acc@50} at $1/30 = 3.33\%$ absent FP} (\texttt{AUROC} $= 0.92639$, $35.83\%$ positive abstention), while Arm~3 collapses to $19.17\%$ gated \texttt{Acc@50} at $1/30$ absent FP. Status remains strictly \textbf{dev-only / no promotion}.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Phase~1 \texttt{SEALED150} box localization ($120$ present, $30$ absent): explicit separation between geometry-only scores (\texttt{eval\_summary.json}) and Stage~\texttt{2.0a} dev-frozen gated performance (\texttt{stage2\_ab\_results.json}).}
+\label{tab:phase1_box}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Model / Arm} & \textbf{Geometry \texttt{Acc@50}} & \textbf{Raw \texttt{PointAcc}} & \textbf{Raw \texttt{mIoU}} & \textbf{Raw $p=0.5$ Absent FP} & \textbf{Dev-Frozen Gated \texttt{Acc@50}} & \textbf{Status} \\
+\midrule
+Live \texttt{herb-omni-v3} (\texttt{044bdd2}) & --- & --- & --- & $0.00\%$ ($0/30$) & \textbf{70.00\%} @ \textbf{0.00\%} FP & Production \\
+\midrule
+Arm~1 (\texttt{head\_only}) & $60.83\%$ & $75.00\%$ & $0.4681$ & $0.00\%$ ($0/30$) & Not audited (Stage 2) & Dev-only \\
+Arm~2 (\texttt{full\_unified}) & $84.17\%$ ($83.33\%^\dagger$) & $89.17\%$ ($88.33\%^\dagger$) & $0.5981$ ($0.5945^\dagger$) & $0.00\%$ ($100\%$ abstain) & \textbf{56.67\%} ($68/120$) @ \textbf{3.33\%} ($1/30$) FP & Dev-only \\
+Arm~3 (\texttt{contrastive}) & $72.50\%$ ($73.33\%^\dagger$) & $84.17\%$ ($83.33\%^\dagger$) & $0.5440$ ($0.5406^\dagger$) & \textbf{100.00\%} ($30/30$) & $19.17\%$ ($23/120$) @ $3.33\%$ ($1/30$) FP & Dev-only \\
+Arm~4 (\texttt{full\_unified\_32k}) & $45.83\%$ & $58.33\%$ & $0.3534$ & $30.00\%$ ($9/30$) & Not audited (Stage 2) & Dev-only \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^\dagger$Stage~\texttt{2.0a} deterministic re-eval (\texttt{stage2\_ab\_summary.md}). Notice Arm~2's dev-frozen threshold uses \texttt{tau\_dev\_0fp\_frozen} (\texttt{p\_raw}=0.4149).}
+\end{tabular}
+\end{table}
