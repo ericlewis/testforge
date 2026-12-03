@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod audio_fusion;
 pub mod box_head;
+pub mod eg2_omni;
 pub mod eg2_text;
 pub mod head;
 pub mod media_cache;
@@ -368,6 +369,26 @@ pub struct HerbEngine {
     pub span_label_cache: SpanLabelProtoCache,
     pub device: Device,
     pub dtype: DType,
+}
+
+pub fn apply_type_calibrator(
+    logits: &mut [f32],
+    q_type_id: usize,
+    cal_a: &[f32; 3],
+    cal_b: &[f32; 3],
+) {
+    let a = cal_a[q_type_id];
+    let b = cal_b[q_type_id];
+    if a.abs() <= 1e-9 && b.abs() <= 1e-9 {
+        return;
+    }
+    let num_opts = logits.len().max(2) as f32;
+    let log_k_ratio = (num_opts / 2.0).ln();
+    let log_t = (a + b * log_k_ratio).clamp(-2.5, 2.5);
+    let temp = log_t.exp();
+    for x in logits.iter_mut() {
+        *x /= temp;
+    }
 }
 
 impl HerbEngine {
@@ -1247,18 +1268,7 @@ impl HerbEngine {
         } else {
             (&self.cal_a, &self.cal_b)
         };
-        let a = ca[q_type_id];
-        let b = cb[q_type_id];
-        if a.abs() <= 1e-9 && b.abs() <= 1e-9 {
-            return;
-        }
-        let num_opts = logits.len().max(2) as f32;
-        let log_k_ratio = (num_opts / 2.0).ln();
-        let log_t = (a + b * log_k_ratio).clamp(-2.5, 2.5);
-        let temp = log_t.exp();
-        for x in logits.iter_mut() {
-            *x /= temp;
-        }
+        apply_type_calibrator(logits, q_type_id, ca, cb);
     }
 
     pub fn score_batch(&self, passes: &[SequencePass], calibrate: bool) -> Result<Vec<Vec<f32>>> {

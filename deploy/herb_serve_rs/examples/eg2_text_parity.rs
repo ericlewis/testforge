@@ -7,7 +7,6 @@
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
 use herb_serve::config::Eg2BackboneConfig;
 use herb_serve::model::eg2_text::Eg2TextModel;
 use serde::Deserialize;
@@ -73,9 +72,7 @@ fn main() -> Result<()> {
     };
 
     let t0 = Instant::now();
-    // SAFETY: memory-mapping local read-only safetensors checkpoint for single-process inference.
-    let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights_path], dtype, &dev)? };
-    let model = Eg2TextModel::load(&bb_cfg.text_config, vb)?;
+    let model = Eg2TextModel::load_from_safetensors(&bb_cfg.text_config, &[weights_path], dtype, &dev)?;
     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();

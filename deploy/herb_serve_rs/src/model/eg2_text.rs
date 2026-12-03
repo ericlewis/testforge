@@ -18,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor, D};
 use candle_nn::{embedding, linear_no_bias, rotary_emb, Embedding, Linear, Module, VarBuilder};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::RwLock;
 
 use crate::config::Eg2TextConfig;
@@ -694,6 +695,17 @@ pub struct Eg2TextOutput {
     pub pooled_embedding: Tensor,
 }
 
+/// Resolve `language_model` prefix automatically whether caller passes trunk or multimodal `VarBuilder`.
+fn resolve_eg2_root(base: VarBuilder<'_>) -> VarBuilder<'_> {
+    if base.contains_tensor("embed_tokens.weight") {
+        base
+    } else if base.contains_tensor("language_model.embed_tokens.weight") {
+        base.pp("language_model")
+    } else {
+        base
+    }
+}
+
 /// Complete heterogeneous 24-layer `EmbeddingGemma2TextModel` backbone in Candle.
 pub struct Eg2TextModel {
     pub config: Eg2TextConfig,
@@ -711,14 +723,39 @@ pub struct Eg2TextModel {
 impl Eg2TextModel {
     /// Load `EmbeddingGemma2TextModel` weights from `vb` (either already scoped to `language_model`
     /// or the root multimodal `backbone/model.safetensors` `VarBuilder`).
+    ///
+    /// Keeps `language_model.norm` and `language_model.embedding_projection` (`~0.78 MiB`) in `F32`
+    /// even when the 24-layer trunk is loaded in `BF16` (`HER-16` M2/M3 finding).
     pub fn load(cfg: &Eg2TextConfig, vb: VarBuilder) -> Result<Self> {
-        let root_vb = if vb.contains_tensor("embed_tokens.weight") {
-            vb
-        } else if vb.contains_tensor("language_model.embed_tokens.weight") {
-            vb.pp("language_model")
+        Self::load_with_f32_head_proj(cfg, vb, None)
+    }
+
+    /// Load from safetensors file paths, mmaps trunk in `dtype` while loading the tiny
+    /// `language_model.norm` + `embedding_projection` directly in lossless `DType::F32`.
+    pub fn load_from_safetensors(
+        cfg: &Eg2TextConfig,
+        paths: &[PathBuf],
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        // SAFETY: read-only memory mapping of local safetensors weights for inference.
+        let trunk_vb = unsafe { VarBuilder::from_mmaped_safetensors(paths, dtype, device)? };
+        let f32_vb = if dtype == DType::F32 {
+            None
         } else {
-            vb
+            // SAFETY: second read-only mmap view strictly used to read F32 norm + embedding_projection.
+            Some(unsafe { VarBuilder::from_mmaped_safetensors(paths, DType::F32, device)? })
         };
+        Self::load_with_f32_head_proj(cfg, trunk_vb, f32_vb)
+    }
+
+    pub fn load_with_f32_head_proj(
+        cfg: &Eg2TextConfig,
+        vb: VarBuilder,
+        f32_vb: Option<VarBuilder>,
+    ) -> Result<Self> {
+        let root_vb = resolve_eg2_root(vb);
+        let proj_vb = f32_vb.map(resolve_eg2_root).unwrap_or_else(|| root_vb.clone());
         let dtype = root_vb.dtype();
         let device = root_vb.device().clone();
 
@@ -738,14 +775,24 @@ impl Eg2TextModel {
             layers.push(Eg2EncoderLayer::load(cfg, i, root_vb.pp(format!("layers.{i}")))?);
         }
 
-        let norm = Eg2RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, false, root_vb.pp("norm"))
+        let norm_raw = Eg2RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, false, proj_vb.pp("norm"))
             .context("loading language_model.norm")?;
-        let embedding_projection = linear_no_bias(
-            cfg.hidden_size,
-            cfg.embedding_dim,
-            root_vb.pp("embedding_projection"),
-        )
-        .context("loading language_model.embedding_projection")?;
+        let norm = if norm_raw.weight.dtype() == DType::F32 {
+            norm_raw
+        } else {
+            Eg2RmsNorm::from_tensor(
+                norm_raw.weight.to_dtype(DType::F32)?.contiguous()?,
+                norm_raw.eps,
+                norm_raw.unit_offset,
+            )
+        };
+        let proj_w = proj_vb
+            .pp("embedding_projection")
+            .get((cfg.embedding_dim, cfg.hidden_size), "weight")
+            .context("loading language_model.embedding_projection")?
+            .to_dtype(DType::F32)?
+            .contiguous()?;
+        let embedding_projection = Linear::new(proj_w, None);
 
         Ok(Self {
             config: cfg.clone(),
@@ -892,7 +939,12 @@ impl Eg2TextModel {
         }
 
         let last_layer_hidden_states = hidden_states;
-        let post_norm = self.norm.forward(&last_layer_hidden_states)?;
+        let last_f32 = if last_layer_hidden_states.dtype() == DType::F32 {
+            last_layer_hidden_states.clone()
+        } else {
+            last_layer_hidden_states.to_dtype(DType::F32)?
+        };
+        let post_norm = self.norm.forward(&last_f32)?;
         let embedding_hs = self.embedding_projection.forward(&post_norm)?;
         let pooled_embedding = Self::pool_embedding_768(&embedding_hs, attention_mask)?;
 
