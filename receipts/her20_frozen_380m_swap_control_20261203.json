@@ -60,6 +60,8 @@
       },
       "verified": true
     },
+    "control2_control_type": "slot_content_remap",
+    "control2_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
     "control2_slices": {
       "her20_disjoint_choice": {
         "n_families": 50,
@@ -69,6 +71,41 @@
         "n_families": 150,
         "n_queries": 600
       }
+    }
+  },
+  "summary": {
+    "verdict": "REJECT_SHARED_FLAT_AND_TREE_FROZEN_WEIGHT_SWITCHES",
+    "rejected_frozen_weight_switches": [
+      "shared_flat",
+      "tree"
+    ],
+    "control1_all_four_correct_by_mode": {
+      "sequential": {
+        "all_four_correct_count": 64,
+        "n_quadruples": 64,
+        "all_four_correct_rate": 1.0
+      },
+      "shared_flat": {
+        "all_four_correct_count": 46,
+        "n_quadruples": 64,
+        "all_four_correct_rate": 0.71875
+      },
+      "tree": {
+        "all_four_correct_count": 5,
+        "n_quadruples": 64,
+        "all_four_correct_rate": 0.078125
+      }
+    },
+    "rejection_rationale": "Both shared_flat and tree degrade question-grounding accuracy as frozen-weight switches relative to sequential; no further expansion is needed for rejected layouts.",
+    "causal_isolation_note": "The failure cause is not isolated between position encoding and attention masking: each tested layout alters position assignment and attention visibility together relative to sequentially trained weights.",
+    "control2_framing": {
+      "control_type": "slot_content_remap",
+      "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs"
+    },
+    "eval_policy": {
+      "retain_control1_question_swap_as_eval_gate": true,
+      "further_expansion_for_rejected_layouts": false,
+      "production_unchanged": true
     }
   },
   "results_by_mode": {
@@ -275,36 +312,38 @@
           "infer_p95_ms": 10.02
         }
       },
-      "control2_option_order_permutation": {
+      "control2_slot_content_remap": {
         "her20_disjoint_choice": {
+          "control_type": "slot_content_remap",
+          "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
           "n_families": 50,
           "n_queries": 200,
           "acc_o1_base": 0.7,
-          "acc_all_perms": 0.7,
+          "acc_all_views": 0.7,
           "acc_o4_avg": 0.72,
-          "all_four_perms_correct_rate": 0.44,
-          "order_flip_count": 26,
-          "order_flip_rate": 0.52,
-          "order_max_tv_mean": 0.298105,
-          "order_max_tv_p95": 0.511083,
+          "all_four_views_correct_rate": 0.44,
+          "slot_remap_flip_count": 26,
+          "slot_remap_flip_rate": 0.52,
+          "slot_remap_max_tv_mean": 0.298105,
+          "slot_remap_max_tv_p95": 0.511083,
           "by_area": {
             "evidence_grounding": {
               "n_families": 40,
               "n_queries": 160,
               "acc_o1_base": 0.625,
-              "acc_all_perms": 0.625,
-              "all_four_perms_correct_rate": 0.3,
-              "order_flip_count": 26,
-              "order_flip_rate": 0.65
+              "acc_all_views": 0.625,
+              "all_four_views_correct_rate": 0.3,
+              "slot_remap_flip_count": 26,
+              "slot_remap_flip_rate": 0.65
             },
             "routing": {
               "n_families": 10,
               "n_queries": 40,
               "acc_o1_base": 1.0,
-              "acc_all_perms": 1.0,
-              "all_four_perms_correct_rate": 1.0,
-              "order_flip_count": 0,
-              "order_flip_rate": 0.0
+              "acc_all_views": 1.0,
+              "all_four_views_correct_rate": 1.0,
+              "slot_remap_flip_count": 0,
+              "slot_remap_flip_rate": 0.0
             }
           },
           "timing": {
@@ -316,43 +355,45 @@
           }
         },
         "sealed_gate_choice": {
+          "control_type": "slot_content_remap",
+          "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
           "n_families": 150,
           "n_queries": 600,
           "acc_o1_base": 0.76,
-          "acc_all_perms": 0.756667,
+          "acc_all_views": 0.756667,
           "acc_o4_avg": 0.76,
-          "all_four_perms_correct_rate": 0.753333,
-          "order_flip_count": 6,
-          "order_flip_rate": 0.04,
-          "order_max_tv_mean": 0.083857,
-          "order_max_tv_p95": 0.27839,
+          "all_four_views_correct_rate": 0.753333,
+          "slot_remap_flip_count": 6,
+          "slot_remap_flip_rate": 0.04,
+          "slot_remap_max_tv_mean": 0.083857,
+          "slot_remap_max_tv_p95": 0.27839,
           "by_area": {
             "ambiguous_abstention": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.8,
-              "acc_all_perms": 0.8,
-              "all_four_perms_correct_rate": 0.8,
-              "order_flip_count": 5,
-              "order_flip_rate": 0.1
+              "acc_all_views": 0.8,
+              "all_four_views_correct_rate": 0.8,
+              "slot_remap_flip_count": 5,
+              "slot_remap_flip_rate": 0.1
             },
             "evidence_grounding": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.48,
-              "acc_all_perms": 0.48,
-              "all_four_perms_correct_rate": 0.48,
-              "order_flip_count": 0,
-              "order_flip_rate": 0.0
+              "acc_all_views": 0.48,
+              "all_four_views_correct_rate": 0.48,
+              "slot_remap_flip_count": 0,
+              "slot_remap_flip_rate": 0.0
             },
             "routing": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 1.0,
-              "acc_all_perms": 0.99,
-              "all_four_perms_correct_rate": 0.98,
-              "order_flip_count": 1,
-              "order_flip_rate": 0.02
+              "acc_all_views": 0.99,
+              "all_four_views_correct_rate": 0.98,
+              "slot_remap_flip_count": 1,
+              "slot_remap_flip_rate": 0.02
             }
           },
           "timing": {
@@ -568,36 +609,38 @@
           "infer_p95_ms": 9.818
         }
       },
-      "control2_option_order_permutation": {
+      "control2_slot_content_remap": {
         "her20_disjoint_choice": {
+          "control_type": "slot_content_remap",
+          "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
           "n_families": 50,
           "n_queries": 200,
           "acc_o1_base": 0.48,
-          "acc_all_perms": 0.455,
+          "acc_all_views": 0.455,
           "acc_o4_avg": 0.54,
-          "all_four_perms_correct_rate": 0.34,
-          "order_flip_count": 13,
-          "order_flip_rate": 0.26,
-          "order_max_tv_mean": 0.02819,
-          "order_max_tv_p95": 0.056683,
+          "all_four_views_correct_rate": 0.34,
+          "slot_remap_flip_count": 13,
+          "slot_remap_flip_rate": 0.26,
+          "slot_remap_max_tv_mean": 0.02819,
+          "slot_remap_max_tv_p95": 0.056683,
           "by_area": {
             "evidence_grounding": {
               "n_families": 40,
               "n_queries": 160,
               "acc_o1_base": 0.475,
-              "acc_all_perms": 0.44375,
-              "all_four_perms_correct_rate": 0.3,
-              "order_flip_count": 13,
-              "order_flip_rate": 0.325
+              "acc_all_views": 0.44375,
+              "all_four_views_correct_rate": 0.3,
+              "slot_remap_flip_count": 13,
+              "slot_remap_flip_rate": 0.325
             },
             "routing": {
               "n_families": 10,
               "n_queries": 40,
               "acc_o1_base": 0.5,
-              "acc_all_perms": 0.5,
-              "all_four_perms_correct_rate": 0.5,
-              "order_flip_count": 0,
-              "order_flip_rate": 0.0
+              "acc_all_views": 0.5,
+              "all_four_views_correct_rate": 0.5,
+              "slot_remap_flip_count": 0,
+              "slot_remap_flip_rate": 0.0
             }
           },
           "timing": {
@@ -609,43 +652,45 @@
           }
         },
         "sealed_gate_choice": {
+          "control_type": "slot_content_remap",
+          "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
           "n_families": 150,
           "n_queries": 600,
           "acc_o1_base": 0.533333,
-          "acc_all_perms": 0.545,
+          "acc_all_views": 0.545,
           "acc_o4_avg": 0.526667,
-          "all_four_perms_correct_rate": 0.426667,
-          "order_flip_count": 48,
-          "order_flip_rate": 0.32,
-          "order_max_tv_mean": 0.019725,
-          "order_max_tv_p95": 0.026907,
+          "all_four_views_correct_rate": 0.426667,
+          "slot_remap_flip_count": 48,
+          "slot_remap_flip_rate": 0.32,
+          "slot_remap_max_tv_mean": 0.019725,
+          "slot_remap_max_tv_p95": 0.026907,
           "by_area": {
             "ambiguous_abstention": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.3,
-              "acc_all_perms": 0.29,
-              "all_four_perms_correct_rate": 0.26,
-              "order_flip_count": 7,
-              "order_flip_rate": 0.14
+              "acc_all_views": 0.29,
+              "all_four_views_correct_rate": 0.26,
+              "slot_remap_flip_count": 7,
+              "slot_remap_flip_rate": 0.14
             },
             "evidence_grounding": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.5,
-              "acc_all_perms": 0.54,
-              "all_four_perms_correct_rate": 0.24,
-              "order_flip_count": 37,
-              "order_flip_rate": 0.74
+              "acc_all_views": 0.54,
+              "all_four_views_correct_rate": 0.24,
+              "slot_remap_flip_count": 37,
+              "slot_remap_flip_rate": 0.74
             },
             "routing": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.8,
-              "acc_all_perms": 0.805,
-              "all_four_perms_correct_rate": 0.78,
-              "order_flip_count": 4,
-              "order_flip_rate": 0.08
+              "acc_all_views": 0.805,
+              "all_four_views_correct_rate": 0.78,
+              "slot_remap_flip_count": 4,
+              "slot_remap_flip_rate": 0.08
             }
           },
           "timing": {
@@ -861,36 +906,38 @@
           "infer_p95_ms": 10.058
         }
       },
-      "control2_option_order_permutation": {
+      "control2_slot_content_remap": {
         "her20_disjoint_choice": {
+          "control_type": "slot_content_remap",
+          "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
           "n_families": 50,
           "n_queries": 200,
           "acc_o1_base": 0.36,
-          "acc_all_perms": 0.38,
+          "acc_all_views": 0.38,
           "acc_o4_avg": 0.36,
-          "all_four_perms_correct_rate": 0.32,
-          "order_flip_count": 20,
-          "order_flip_rate": 0.4,
-          "order_max_tv_mean": 0.107862,
-          "order_max_tv_p95": 0.225992,
+          "all_four_views_correct_rate": 0.32,
+          "slot_remap_flip_count": 20,
+          "slot_remap_flip_rate": 0.4,
+          "slot_remap_max_tv_mean": 0.107862,
+          "slot_remap_max_tv_p95": 0.225992,
           "by_area": {
             "evidence_grounding": {
               "n_families": 40,
               "n_queries": 160,
               "acc_o1_base": 0.2,
-              "acc_all_perms": 0.225,
-              "all_four_perms_correct_rate": 0.15,
-              "order_flip_count": 20,
-              "order_flip_rate": 0.5
+              "acc_all_views": 0.225,
+              "all_four_views_correct_rate": 0.15,
+              "slot_remap_flip_count": 20,
+              "slot_remap_flip_rate": 0.5
             },
             "routing": {
               "n_families": 10,
               "n_queries": 40,
               "acc_o1_base": 1.0,
-              "acc_all_perms": 1.0,
-              "all_four_perms_correct_rate": 1.0,
-              "order_flip_count": 0,
-              "order_flip_rate": 0.0
+              "acc_all_views": 1.0,
+              "all_four_views_correct_rate": 1.0,
+              "slot_remap_flip_count": 0,
+              "slot_remap_flip_rate": 0.0
             }
           },
           "timing": {
@@ -902,43 +949,45 @@
           }
         },
         "sealed_gate_choice": {
+          "control_type": "slot_content_remap",
+          "control_label": "Slot/Content Remap Control via public ask_many(orders=1) \u2014 not pure packer-order invariance with fixed semantic option IDs",
           "n_families": 150,
           "n_queries": 600,
           "acc_o1_base": 0.826667,
-          "acc_all_perms": 0.818333,
+          "acc_all_views": 0.818333,
           "acc_o4_avg": 0.82,
-          "all_four_perms_correct_rate": 0.8,
-          "order_flip_count": 4,
-          "order_flip_rate": 0.026667,
-          "order_max_tv_mean": 0.040833,
-          "order_max_tv_p95": 0.080509,
+          "all_four_views_correct_rate": 0.8,
+          "slot_remap_flip_count": 4,
+          "slot_remap_flip_rate": 0.026667,
+          "slot_remap_max_tv_mean": 0.040833,
+          "slot_remap_max_tv_p95": 0.080509,
           "by_area": {
             "ambiguous_abstention": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.78,
-              "acc_all_perms": 0.765,
-              "all_four_perms_correct_rate": 0.72,
-              "order_flip_count": 3,
-              "order_flip_rate": 0.06
+              "acc_all_views": 0.765,
+              "all_four_views_correct_rate": 0.72,
+              "slot_remap_flip_count": 3,
+              "slot_remap_flip_rate": 0.06
             },
             "evidence_grounding": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 0.7,
-              "acc_all_perms": 0.69,
-              "all_four_perms_correct_rate": 0.68,
-              "order_flip_count": 1,
-              "order_flip_rate": 0.02
+              "acc_all_views": 0.69,
+              "all_four_views_correct_rate": 0.68,
+              "slot_remap_flip_count": 1,
+              "slot_remap_flip_rate": 0.02
             },
             "routing": {
               "n_families": 50,
               "n_queries": 200,
               "acc_o1_base": 1.0,
-              "acc_all_perms": 1.0,
-              "all_four_perms_correct_rate": 1.0,
-              "order_flip_count": 0,
-              "order_flip_rate": 0.0
+              "acc_all_views": 1.0,
+              "all_four_views_correct_rate": 1.0,
+              "slot_remap_flip_count": 0,
+              "slot_remap_flip_rate": 0.0
             }
           },
           "timing": {

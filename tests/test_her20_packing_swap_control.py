@@ -139,28 +139,30 @@ def test_signed_matched_id_delta_math_oracle_prior_asymmetric_and_inverted() -> 
     assert res_inv["question_swap"]["frac_positive"] == pytest.approx(0.0)
 
 
-def test_control2_separation_and_order_flip_scoring() -> None:
+def test_control2_separation_and_slot_remap_scoring() -> None:
     quads = sc.build_question_grounding_swap_quadruples(n=16, seed=20261203)
-    c2 = sc.build_her20_order_permutation_control(include_sealed_gate_choice=False)
+    c2 = sc.build_her20_slot_content_remap_control(include_sealed_gate_choice=False)
     her20_rows = c2["her20_disjoint_choice"]
-    assert len(her20_rows) == 50 * 4  # 40 evidence_grounding + 10 routing choice families x 4 orders
+    assert len(her20_rows) == 50 * 4  # 40 evidence_grounding + 10 routing choice families x 4 slot remaps
 
     c1_ids = {ev["eval_id"] for q in quads for ev in q["evaluations"]}
     c2_ids = {r["id"] for r in her20_rows}
     assert c1_ids.isdisjoint(c2_ids)
 
-    # Slot-biased predictor (always picks slot "A") flips semantic choice across every cyclic shuffle!
+    # Slot-biased predictor (always picks slot "A") flips semantic choice across every cyclic remap
     slot_biased_preds = {}
     for r in her20_rows:
         chosen_cid = r["slot_to_choice_id"]["A"]
         slot_biased_preds[r["id"]] = {
             cid: (0.85 if cid == chosen_cid else 0.05) for cid in set(r["slot_to_choice_id"].values())
         }
-    scored_biased = sc.score_order_permutation_control(her20_rows, slot_biased_preds)
+    scored_biased = sc.score_slot_content_remap_control(her20_rows, slot_biased_preds)
+    assert scored_biased["control_type"] == "slot_content_remap"
+    assert "not pure packer-order invariance with fixed semantic option IDs" in scored_biased["control_label"]
     assert scored_biased["n_families"] == 50
     assert scored_biased["n_queries"] == 200
-    assert scored_biased["order_flip_rate"] == pytest.approx(1.0)
-    assert scored_biased["all_four_perms_correct_rate"] == pytest.approx(0.0)
+    assert scored_biased["slot_remap_flip_rate"] == pytest.approx(1.0)
+    assert scored_biased["all_four_views_correct_rate"] == pytest.approx(0.0)
 
 
 def test_run_frozen_comparison_on_mock_model_switches_modes_cleanly() -> None:
@@ -238,28 +240,57 @@ def test_run_frozen_comparison_on_mock_model_switches_modes_cleanly() -> None:
     assert by_mode["tree"]["control1_question_grounding_swap"]["all_four_correct_rate"] == pytest.approx(0.0)
     assert by_mode["tree"]["control1_question_grounding_swap"]["state_swap"]["mean"] == pytest.approx(0.0)
 
+    assert report["config"]["control2_control_type"] == "slot_content_remap"
+    assert "not pure packer-order invariance with fixed semantic option IDs" in report["config"]["control2_label"]
+    assert report["summary"]["rejected_frozen_weight_switches"] == ["shared_flat", "tree"]
+    assert report["summary"]["eval_policy"]["retain_control1_question_swap_as_eval_gate"] is True
+    assert report["summary"]["eval_policy"]["production_unchanged"] is True
+
     md = sc.format_swap_control_markdown(report)
-    assert "Control 1" in md and "Control 2" in md
+    assert "Control 1" in md and "slot_content_remap" in md
+    assert "option-order permutation" not in md.lower()
     assert "`sequential`" in md and "`shared_flat`" in md and "`tree`" in md
 
 
 def test_committed_swap_control_receipt_integrity() -> None:
     receipt_path = REPO_ROOT / "receipts" / "her20_frozen_380m_swap_control_20261203.json"
     assert receipt_path.is_file()
-    data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    raw_text = receipt_path.read_text(encoding="utf-8")
+    assert "option-order permutation" not in raw_text.lower()
+    assert "control2_option_order_permutation" not in raw_text
+
+    data = json.loads(raw_text)
     assert data["schema_version"] == "her20_frozen_380m_swap_control_v1"
     assert data["config"]["control1_n_quadruples"] == 64
     assert data["config"]["control1_invariants"]["verified"] is True
+    assert data["config"]["control2_control_type"] == "slot_content_remap"
+    assert data["config"]["control2_label"] == sc.CONTROL2_LABEL
+
+    summary = data["summary"]
+    assert summary["verdict"] == "REJECT_SHARED_FLAT_AND_TREE_FROZEN_WEIGHT_SWITCHES"
+    assert summary["rejected_frozen_weight_switches"] == ["shared_flat", "tree"]
+    assert summary["control1_all_four_correct_by_mode"]["sequential"]["all_four_correct_count"] == 64
+    assert summary["control1_all_four_correct_by_mode"]["shared_flat"]["all_four_correct_count"] == 46
+    assert summary["control1_all_four_correct_by_mode"]["tree"]["all_four_correct_count"] == 5
+    assert "not isolated" in summary["causal_isolation_note"].lower()
+    assert summary["eval_policy"]["retain_control1_question_swap_as_eval_gate"] is True
+    assert summary["eval_policy"]["further_expansion_for_rejected_layouts"] is False
+    assert summary["eval_policy"]["production_unchanged"] is True
+
     assert list(data["results_by_mode"].keys()) == ["sequential", "shared_flat", "tree"]
     ckpt = data["checkpoint"]
     assert ckpt["sha256"]["model.safetensors"].startswith("9c02978ecdc88578")
     for mode in sc.MODES:
         mblk = data["results_by_mode"][mode]
+        assert "control2_slot_content_remap" in mblk
         c1 = mblk["control1_question_grounding_swap"]
         assert c1["n_quadruples"] == 64
         assert c1["n_queries"] == 256
         assert c1["state_swap"]["count"] == 128
         assert c1["question_swap"]["count"] == 128
-        c2 = mblk["control2_option_order_permutation"]
+        c2 = mblk["control2_slot_content_remap"]
+        for sblk in c2.values():
+            assert sblk["control_type"] == "slot_content_remap"
+            assert sblk["control_label"] == sc.CONTROL2_LABEL
         assert c2["her20_disjoint_choice"]["n_families"] == 50
         assert c2["her20_disjoint_choice"]["n_queries"] == 200
