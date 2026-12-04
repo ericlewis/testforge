@@ -34,6 +34,7 @@ import dataclasses
 import gzip
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -66,6 +67,11 @@ from testforge.eval.eval_firewall import (  # noqa: E402
     file_sha256,
     normalize_text_for_hash,
     text_fingerprint,
+)
+
+_LOGGER = logging.getLogger("generate_qwen4_kd_pack")
+_SUPPORTED_RECORD_EXTENSIONS: frozenset[str] = frozenset(
+    {".parquet", ".json", ".jsonl", ".ndjson", ".jsonl.gz", ".ndjson.gz"}
 )
 
 OPTION_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -281,34 +287,49 @@ def validate_input_source_path(path: str | Path, *, split: str | None = None) ->
 
 def _iter_records_any(path: Path) -> Iterable[dict[str, Any]]:
     name = path.name.lower()
+    if not any(name.endswith(ext) for ext in _SUPPORTED_RECORD_EXTENSIONS):
+        raise ValueError(
+            f"Unsupported record file extension for {path!s}; "
+            f"expected one of {sorted(_SUPPORTED_RECORD_EXTENSIONS)}"
+        )
     if name.endswith(".parquet"):
         pf = pq.ParquetFile(path)
         for batch in pf.iter_batches(batch_size=4096):
             for row in batch.to_pylist():
-                yield row
+                if not isinstance(row, Mapping):
+                    raise ValueError(f"Non-mapping Parquet row in {path!s}: {type(row).__name__}")
+                yield dict(row)
         return
     if name.endswith(".json"):
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, list):
-            for item in data:
-                if isinstance(item, Mapping):
-                    yield dict(item)
+            for idx, item in enumerate(data):
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"Non-object JSON record at index {idx} in {path!s}")
+                yield dict(item)
         elif isinstance(data, Mapping):
-            rows = data.get("rows") or data.get("items") or data.get("cases")
-            if isinstance(rows, list):
-                for item in rows:
-                    if isinstance(item, Mapping):
-                        yield dict(item)
+            container_key = next((k for k in ("rows", "items", "cases") if k in data), None)
+            if container_key is not None:
+                rows = data[container_key]
+                if not isinstance(rows, list):
+                    raise ValueError(f"Expected list for {container_key!r} in {path!s}")
+                for idx, item in enumerate(rows):
+                    if not isinstance(item, Mapping):
+                        raise ValueError(f"Non-object JSON record in {container_key!r}[{idx}] in {path!s}")
+                    yield dict(item)
             else:
                 yield dict(data)
+        else:
+            raise ValueError(f"Unsupported top-level JSON structure ({type(data).__name__}) in {path!s}")
         return
     opener = gzip.open if name.endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8") as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, 1):
             if line.strip():
                 obj = json.loads(line)
-                if isinstance(obj, Mapping):
-                    yield dict(obj)
+                if not isinstance(obj, Mapping):
+                    raise ValueError(f"Non-object JSONL record at line {lineno} in {path!s}")
+                yield dict(obj)
 
 
 @dataclasses.dataclass
@@ -323,8 +344,20 @@ class BlockedEvalRegistry:
     case_ids: set[str] = dataclasses.field(default_factory=set)
     image_hashes: set[str] = dataclasses.field(default_factory=set)
     source_counts: dict[str, int] = dataclasses.field(default_factory=dict)
+    source_stats: dict[str, dict[str, int]] = dataclasses.field(default_factory=dict)
 
-    def _add_ids_from_row(self, row: Mapping[str, Any]) -> None:
+    def _collect_row_identities(
+        self,
+        row: Mapping[str, Any],
+    ) -> tuple[set[str], set[str], set[str], set[str], set[str], set[str], set[str]]:
+        row_case_ids: set[str] = set()
+        row_id_hashes: set[str] = set()
+        row_family_id_hashes: set[str] = set()
+        row_state_hashes: set[str] = set()
+        row_sq_hashes: set[str] = set()
+        row_text_fps: set[str] = set()
+        row_image_hashes: set[str] = set()
+
         ev = row.get("_evaluation")
         cands: list[Any] = [
             row.get(k)
@@ -347,43 +380,41 @@ class BlockedEvalRegistry:
                 continue
             s = str(raw_id).strip()
             if s:
-                self.case_ids.add(s)
-                self.id_hashes.add(_id_sha256(s))
+                row_case_ids.add(s)
+                row_id_hashes.add(_id_sha256(s))
 
         fam = row.get("family_id")
         if fam is not None and str(fam).strip():
             f_str = str(fam).strip()
-            self.case_ids.add(f_str)
-            self.id_hashes.add(_id_sha256(f_str))
-            self.family_id_hashes.add(_id_sha256(f_str))
+            row_case_ids.add(f_str)
+            row_id_hashes.add(_id_sha256(f_str))
+            row_family_id_hashes.add(_id_sha256(f_str))
 
-    def _add_row(self, row: Mapping[str, Any]) -> None:
-        self._add_ids_from_row(row)
         fw_hashes, fw_ids = extract_eval_firewall_fingerprints(row)
-        self.text_fps.update(fw_hashes)
+        row_text_fps.update(fw_hashes)
         for cid in fw_ids:
-            self.case_ids.add(cid)
-            self.id_hashes.add(_id_sha256(cid))
+            row_case_ids.add(cid)
+            row_id_hashes.add(_id_sha256(cid))
 
         state = row.get("state")
         parsed_state = _maybe_json(state)
         if state is not None and _canonical_json_str(state) not in ("", "{}", "[]", "null"):
             st_canon = _canonical_json_str(state)
             if len(st_canon) >= 16:
-                self.state_hashes.add(_canonical_norm_sha256(state))
+                row_state_hashes.add(_canonical_norm_sha256(state))
             for variant in (state, parsed_state, st_canon):
                 fp = text_fingerprint(variant)
                 if fp:
-                    self.text_fps.add(fp)
+                    row_text_fps.add(fp)
 
         for qk in ("question", "instructions", "prompt"):
             qv = row.get(qk)
             if qv is not None:
-                self.sq_hashes.add(_sq_sha256(state, qv))
+                row_sq_hashes.add(_sq_sha256(state, qv))
                 for variant in (qv, _canonical_json_str(qv)):
                     fp = text_fingerprint(variant)
                     if fp:
-                        self.text_fps.add(fp)
+                        row_text_fps.add(fp)
 
         qs = _maybe_json(row.get("questions"))
         if isinstance(qs, Mapping):
@@ -396,7 +427,7 @@ class BlockedEvalRegistry:
                         q_raw = qspec.get("question")
                     if q_raw is None:
                         q_raw = str(qid)
-                    self.sq_hashes.add(_sq_sha256(state, q_raw))
+                    row_sq_hashes.add(_sq_sha256(state, q_raw))
                     for st_v, q_v in (
                         (parsed_state, _maybe_json(q_raw)),
                         (_canonical_json_str(state), _canonical_json_str(q_raw)),
@@ -404,25 +435,95 @@ class BlockedEvalRegistry:
                         combined = f"{normalize_text_for_hash(st_v)} || {normalize_text_for_hash(q_v)}"
                         fp = text_fingerprint(combined)
                         if fp:
-                            self.text_fps.add(fp)
+                            row_text_fps.add(fp)
 
         img_b = row.get("image_bytes")
         if isinstance(img_b, (bytes, bytearray)) and img_b:
-            self.image_hashes.add(bytes_sha256(bytes(img_b)))
+            row_image_hashes.add(bytes_sha256(bytes(img_b)))
         for ik in ("image_sha256", "image_raw_sha256"):
             iv = row.get(ik)
             if isinstance(iv, str) and len(iv.strip()) >= 16:
-                self.image_hashes.add(iv.strip().lower())
+                row_image_hashes.add(iv.strip().lower())
+
+        return (
+            row_case_ids,
+            row_id_hashes,
+            row_family_id_hashes,
+            row_state_hashes,
+            row_sq_hashes,
+            row_text_fps,
+            row_image_hashes,
+        )
+
+    def _add_row(self, row: Mapping[str, Any]) -> None:
+        cids, idhs, famhs, sths, sqhs, tfps, imghs = self._collect_row_identities(row)
+        self.case_ids.update(cids)
+        self.id_hashes.update(idhs)
+        self.family_id_hashes.update(famhs)
+        self.state_hashes.update(sths)
+        self.sq_hashes.update(sqhs)
+        self.text_fps.update(tfps)
+        self.image_hashes.update(imghs)
 
     def add_manifest(self, label: str, path: Path) -> int:
         p = Path(path).expanduser()
         if not p.is_file():
             raise FileNotFoundError(f"Blocked manifest {label!r} not found: {p}")
+        src_id_hashes: set[str] = set()
+        src_text_fps: set[str] = set()
+        src_state_hashes: set[str] = set()
+        src_sq_hashes: set[str] = set()
+        src_image_hashes: set[str] = set()
         n = 0
         for row in _iter_records_any(p):
             n += 1
-            self._add_row(row)
+            cids, idhs, famhs, sths, sqhs, tfps, imghs = self._collect_row_identities(row)
+            src_id_hashes.update(idhs)
+            src_text_fps.update(tfps)
+            src_state_hashes.update(sths)
+            src_sq_hashes.update(sqhs)
+            src_image_hashes.update(imghs)
+            self.case_ids.update(cids)
+            self.id_hashes.update(idhs)
+            self.family_id_hashes.update(famhs)
+            self.state_hashes.update(sths)
+            self.sq_hashes.update(sqhs)
+            self.text_fps.update(tfps)
+            self.image_hashes.update(imghs)
+
+        stats = {
+            "rows": n,
+            "id_hashes_added": len(src_id_hashes),
+            "text_fps_added": len(src_text_fps),
+            "state_hashes_added": len(src_state_hashes),
+            "sq_hashes_added": len(src_sq_hashes),
+            "image_hashes_added": len(src_image_hashes),
+        }
+        stats["total_identities_added"] = (
+            stats["id_hashes_added"]
+            + stats["text_fps_added"]
+            + stats["state_hashes_added"]
+            + stats["sq_hashes_added"]
+            + stats["image_hashes_added"]
+        )
+        if n <= 0 or stats["total_identities_added"] <= 0:
+            raise ValueError(
+                f"Blocked manifest {label!r} ({p}) contributed 0 identities "
+                f"(stats={stats}); failing closed."
+            )
         self.source_counts[label] = n
+        self.source_stats[label] = stats
+        _LOGGER.info(
+            "Firewall registry loaded source=%s rows=%d id_hashes=%d text_fps=%d state_hashes=%d sq_hashes=%d image_hashes=%d total=%d",
+            label,
+            stats["rows"],
+            stats["id_hashes_added"],
+            stats["text_fps_added"],
+            stats["state_hashes_added"],
+            stats["sq_hashes_added"],
+            stats["image_hashes_added"],
+            stats["total_identities_added"],
+        )
         return n
 
     def add_eval_firewall_index(self, path: Path) -> dict[str, int]:
@@ -430,18 +531,48 @@ class BlockedEvalRegistry:
         if not p.is_file():
             raise FileNotFoundError(f"Eval firewall index not found: {p}")
         idx = EvalFirewallIndex.load(p)
-        self.text_fps.update(idx.text_hashes)
+        src_id_hashes = {_id_sha256(cid) for cid in idx.case_ids if str(cid).strip()}
+        src_text_fps = {str(h) for h in idx.text_hashes if str(h).strip()}
+        src_image_hashes = {str(h).lower() for h in idx.image_hashes if str(h).strip()}
+
+        self.text_fps.update(src_text_fps)
         self.case_ids.update(idx.case_ids)
-        for cid in idx.case_ids:
-            self.id_hashes.add(_id_sha256(cid))
-        self.image_hashes.update(h.lower() for h in idx.image_hashes)
-        counts = {
-            "text_hashes": len(idx.text_hashes),
-            "case_ids": len(idx.case_ids),
-            "image_hashes": len(idx.image_hashes),
+        self.id_hashes.update(src_id_hashes)
+        self.image_hashes.update(src_image_hashes)
+
+        label = f"eval_firewall:{p.name}"
+        stats = {
+            "rows": len(idx.text_hashes) + len(idx.case_ids),
+            "id_hashes_added": len(src_id_hashes),
+            "text_fps_added": len(src_text_fps),
+            "state_hashes_added": 0,
+            "sq_hashes_added": 0,
+            "image_hashes_added": len(src_image_hashes),
         }
-        self.source_counts[f"eval_firewall:{p.name}"] = len(idx.text_hashes) + len(idx.case_ids)
-        return counts
+        stats["total_identities_added"] = (
+            stats["id_hashes_added"] + stats["text_fps_added"] + stats["image_hashes_added"]
+        )
+        if stats["total_identities_added"] <= 0:
+            raise ValueError(
+                f"Eval firewall index {label!r} ({p}) contributed 0 identities "
+                f"(stats={stats}); failing closed."
+            )
+        self.source_counts[label] = stats["rows"]
+        self.source_stats[label] = stats
+        _LOGGER.info(
+            "Firewall registry loaded source=%s rows=%d id_hashes=%d text_fps=%d image_hashes=%d total=%d",
+            label,
+            stats["rows"],
+            stats["id_hashes_added"],
+            stats["text_fps_added"],
+            stats["image_hashes_added"],
+            stats["total_identities_added"],
+        )
+        return {
+            "text_hashes": len(src_text_fps),
+            "case_ids": len(idx.case_ids),
+            "image_hashes": len(src_image_hashes),
+        }
 
 
 def resolve_default_registry_paths(
@@ -470,6 +601,7 @@ def build_blocked_registry(
     sealed_gate_path: Path | None = None,
     blocked_manifests: Sequence[Path] = (),
     eval_firewall_path: Path | None = None,
+    expected_sources: Sequence[str] = (),
     allow_unprotected_no_firewall: bool = False,
 ) -> BlockedEvalRegistry:
     """Load all fail-closed blocked eval sets before processing any training row."""
@@ -483,12 +615,31 @@ def build_blocked_registry(
     for mp in blocked_manifests:
         p = Path(mp)
         reg.add_manifest(f"blocked:{p.name}", p)
-    if not reg.source_counts and not allow_unprotected_no_firewall:
+    if not reg.source_stats and not allow_unprotected_no_firewall:
         raise ValueError(
             "Fail-closed firewall requires at least one exclusion registry "
             "(--eval-firewall, --fixed1k, --sealed-gate, or --blocked-manifest). "
             "Pass --allow-unprotected-no-firewall only for isolated unprotected runs."
         )
+    for label, st in reg.source_stats.items():
+        if int(st.get("total_identities_added") or 0) <= 0:
+            raise ValueError(f"Registry source {label!r} contributed 0 identities; failing closed.")
+    for exp in expected_sources:
+        exp_key = str(exp).strip()
+        if not exp_key:
+            continue
+        matched = [
+            k
+            for k in reg.source_stats
+            if k == exp_key or k == f"blocked:{exp_key}" or k == f"eval_firewall:{exp_key}"
+        ]
+        if not matched:
+            raise ValueError(
+                f"Expected firewall registry source {exp_key!r} was not loaded "
+                f"(loaded={sorted(reg.source_stats.keys())})"
+            )
+        if all(int(reg.source_stats[m].get("total_identities_added") or 0) <= 0 for m in matched):
+            raise ValueError(f"Expected firewall registry source {exp_key!r} contributed 0 identities")
     return reg
 
 
@@ -1227,8 +1378,38 @@ def write_parquet_atomic(
     return file_sha256(out_path)
 
 
+def _fsync_dir_best_effort(dir_path: Path) -> None:
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+    """Crash-safe atomic replacement (`tmp` -> `flush` + `os.fsync` -> `os.replace` -> dir fsync)."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.repair.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target_path)
+        _fsync_dir_best_effort(target_path.parent)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _load_checkpoint(ckpt_path: Path) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    """Load checkpoint JSONL, repair unterminated trailing writes, and skip `http_error:*` in completed set."""
+    """Load checkpoint JSONL, atomically repair unterminated trailing writes, and skip `http_error:*`."""
     done: dict[str, dict[str, Any]] = {}
     if not ckpt_path.is_file():
         return done, set()
@@ -1245,11 +1426,13 @@ def _load_checkpoint(ckpt_path: Path) -> tuple[dict[str, dict[str, Any]], set[st
                 tail_obj = json.loads(tail.decode("utf-8"))
                 if not isinstance(tail_obj, Mapping):
                     raise ValueError("Trailing checkpoint line is not a JSON object")
-                raw_bytes = raw_bytes + b"\n"
-                ckpt_path.write_bytes(raw_bytes)
+                repaired_bytes = raw_bytes + b"\n"
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                raw_bytes = raw_bytes[: last_nl + 1] if last_nl >= 0 else b""
-                ckpt_path.write_bytes(raw_bytes)
+                repaired_bytes = raw_bytes[: last_nl + 1] if last_nl >= 0 else b""
+        else:
+            repaired_bytes = raw_bytes[: last_nl + 1] if last_nl >= 0 else b""
+        _atomic_write_bytes(ckpt_path, repaired_bytes)
+        raw_bytes = repaired_bytes
 
     for line in raw_bytes.decode("utf-8").splitlines():
         if not line.strip():
@@ -1307,7 +1490,9 @@ def collect_firewall_cleared_tasks(
             holdout_idx = compute_seed9115_holdout_indices(total_rows, holdout_n=seed9115_holdout_n, seed=9115)
 
         file_candidates: list[CandidateTask] = []
+        file_raw_rows = 0
         for idx, raw_row in enumerate(_iter_records_any(p)):
+            file_raw_rows += 1
             tasks = normalize_source_row(
                 raw_row,
                 global_row_idx=idx,
@@ -1340,6 +1525,9 @@ def collect_firewall_cleared_tasks(
                 fw_stats["firewall_cleared"] += 1
                 file_candidates.append(task)
 
+        if file_raw_rows == 0:
+            raise ValueError(f"Input task file {p!s} contains 0 rows; failing closed.")
+
         if max_per_input > 0 and len(file_candidates) > max_per_input:
             random.Random(seed).shuffle(file_candidates)
             file_candidates = file_candidates[:max_per_input]
@@ -1348,6 +1536,11 @@ def collect_firewall_cleared_tasks(
     if max_tasks > 0 and len(cleared) > max_tasks:
         random.Random(seed).shuffle(cleared)
         cleared = cleared[:max_tasks]
+    if not cleared:
+        raise ValueError(
+            f"No firewall-cleared tasks found across {len(input_paths)} input(s) "
+            f"(stats={dict(fw_stats)}); failing closed before teacher calls."
+        )
     return cleared, dict(fw_stats)
 
 
@@ -1370,9 +1563,12 @@ def run_kd_factory(
     workers: int = 1,
     firewall_stats: Mapping[str, int] | None = None,
     registry_counts: Mapping[str, int] | None = None,
+    registry_stats: Mapping[str, Mapping[str, int]] | None = None,
     post_fn: PostChatFn = post_chat_completion,
 ) -> dict[str, Any]:
     """Execute resume-safe KD label generation over firewall-cleared tasks."""
+    if not tasks:
+        raise ValueError("Refusing to run KD factory with 0 cleared tasks; failing closed.")
     out_parquet = Path(out_parquet).expanduser()
     ckpt_path = Path(checkpoint_jsonl).expanduser() if checkpoint_jsonl else out_parquet.with_suffix(".ckpt.jsonl")
     man_path = Path(manifest_json).expanduser() if manifest_json else out_parquet.with_suffix(".manifest.json")
@@ -1581,6 +1777,7 @@ def run_kd_factory(
         "min_valid_mass": min_valid_mass,
         "firewall": {
             "registry_counts": dict(registry_counts or {}),
+            "registry_stats": {k: dict(v) for k, v in (registry_stats or {}).items()},
             "filter_stats": dict(firewall_stats or {}),
         },
         "generation_stats": dict(gen_stats),
@@ -1653,6 +1850,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--blocked-manifest", action="append", default=[], type=Path, help="Additional blocked eval manifest(s) (repeatable).")
     ap.add_argument("--eval-firewall", type=Path, default=None, help="Path to eval_firewall_v1.json.")
     ap.add_argument(
+        "--expected-firewall-source",
+        action="append",
+        default=[],
+        help="Expected firewall registry label that MUST load >0 identities (repeatable).",
+    )
+    ap.add_argument(
         "--allow-unprotected-no-firewall",
         action="store_true",
         help="Explicit opt-out allowing execution with zero blocked eval registries (isolated testing only).",
@@ -1674,6 +1877,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if not logging.getLogger().handlers and not _LOGGER.handlers:
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    _LOGGER.setLevel(logging.INFO)
     args = parse_args(argv)
     if "herb-380m" in args.target_models.lower():
         raise ValueError("herb-380m is delisted; target_models must target herb-150m and/or eg2-omni-vqa only.")
@@ -1695,6 +1901,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sealed_gate_path=sealed_gate_path,
         blocked_manifests=args.blocked_manifest,
         eval_firewall_path=eval_firewall_path,
+        expected_sources=args.expected_firewall_source,
         allow_unprotected_no_firewall=args.allow_unprotected_no_firewall,
     )
 
@@ -1746,6 +1953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         workers=args.workers,
         firewall_stats=fw_stats,
         registry_counts=registry.source_counts,
+        registry_stats=registry.source_stats,
     )
     print(json.dumps(manifest, indent=2))
     return 0
