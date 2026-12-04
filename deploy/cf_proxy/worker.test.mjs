@@ -479,9 +479,10 @@ test("HERB_380M_ENDPOINT_URL: optional herb-380m routing, /v1/models gating, /he
     installMockCaches();
     const rBound = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), ENV_380M, CTX);
     const namesBound = (await rBound.json()).models.map((m) => m.name);
-    assert.ok(namesBound.includes("herb-380m"));
-    assert.ok(namesBound.includes("herb-380m-latest"));
-    assert.ok(namesBound.includes("ericlewis/herb-380m"));
+    // herb-380m is delisted from /v1/models even if HERB_380M_ENDPOINT_URL is still bound in staging
+    assert.ok(!namesBound.includes("herb-380m"));
+    assert.ok(!namesBound.includes("herb-380m-latest"));
+    assert.ok(!namesBound.includes("ericlewis/herb-380m"));
     assert.equal(seen[1].url, "https://primary.example/v1/models");
 
     // 5. GET /health?model=herb-380m and X-Herb-Model: ericlewis/herb-380m route to herb380m.example
@@ -824,11 +825,11 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
     reason: "multimodal_payload",
   });
 
-  // 2. herb-hybrid & herb-auto route pure-text -> herb-380m (fallback herb-150m) and multimodal -> herb-omni-next
+  // 2. herb-hybrid & herb-auto route pure-text directly -> herb-150m (even when HERB_380M_ENDPOINT_URL is bound) and multimodal -> herb-omni-next
   for (const alias of ["herb-hybrid", "herb-auto"]) {
     assert.deepEqual(resolveRoute(alias, ENV_FULL, { multimodal: false }), {
-      base: "https://herb380m.example",
-      target: "herb-380m",
+      base: "https://primary.example",
+      target: "herb-150m",
       reason: "pure_text_payload",
     });
     assert.deepEqual(resolveRoute(alias, ENV_FULL, { multimodal: true }), {
@@ -837,7 +838,7 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
       reason: "multimodal_payload",
     });
 
-    // Fallback when HERB_380M_ENDPOINT_URL is unbound -> UPSTREAM_URL (herb-150m)
+    // When HERB_380M_ENDPOINT_URL is unbound -> UPSTREAM_URL (herb-150m)
     const no380Env = { ...ENV_FULL, HERB_380M_ENDPOINT_URL: undefined };
     assert.deepEqual(resolveRoute(alias, no380Env, { multimodal: false }), {
       base: "https://primary.example",
@@ -929,10 +930,12 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
   assert.equal(rewrittenUpstreamModel("herb-omni-v4-latest", { target: "herb-omni-next" }), "herb-omni-next");
   assert.equal(rewrittenUpstreamModel("ericlewis/herb-omni-next", { target: "herb-omni-next" }), "herb-omni-next");
   assert.equal(rewrittenUpstreamModel("ericlewis/herb-omni-v4", { target: "herb-omni-next" }), "herb-omni-next");
-  assert.equal(rewrittenUpstreamModel("herb-hybrid", { target: "herb-380m" }), "herb-380m");
+  assert.equal(rewrittenUpstreamModel("herb-hybrid", { target: "herb-150m" }), "herb-150m");
   assert.equal(rewrittenUpstreamModel("herb-auto", { target: "herb-omni-next" }), "herb-omni-next");
   assert.equal(rewrittenUpstreamModel("herb-hybrid-fast", { target: "herb-150m" }), "herb-150m");
-  assert.equal(rewrittenUpstreamModel("herb-hybrid", { target: "herb-150m" }), "herb-150m");
+  assert.equal(rewrittenUpstreamModel("herb-380m", { target: "herb-150m" }), "herb-150m");
+  assert.equal(rewrittenUpstreamModel("herb-380m-latest", { target: "herb-150m" }), "herb-150m");
+  assert.equal(rewrittenUpstreamModel("ericlewis/herb-380m", { target: "herb-150m" }), "herb-150m");
   assert.equal(rewrittenUpstreamModel("jev-latest", { target: "herb-150m" }), "herb-150m");
   assert.equal(rewrittenUpstreamModel("herb-150m", { target: "herb-150m" }), null);
 
@@ -983,7 +986,7 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
   try {
     installMockCaches();
 
-    // (a) herb-hybrid pure-text -> herb-380m (MISS then HIT preserving X-Herb-Routed-Target & X-Herb-Route-Reason)
+    // (a) herb-hybrid pure-text -> herb-150m (MISS then HIT preserving X-Herb-Routed-Target & X-Herb-Route-Reason)
     const textBody = JSON.stringify({
       model: "herb-hybrid",
       state: "pure text query",
@@ -999,14 +1002,14 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
       CTX,
     );
     assert.equal(rTextMiss.headers.get("X-Herb-Cache"), "MISS");
-    assert.equal(rTextMiss.headers.get("X-Herb-Upstream"), "herb-380m");
-    assert.equal(rTextMiss.headers.get("X-Herb-Routed-Target"), "herb-380m");
+    assert.equal(rTextMiss.headers.get("X-Herb-Upstream"), "herb-150m");
+    assert.equal(rTextMiss.headers.get("X-Herb-Routed-Target"), "herb-150m");
     assert.equal(rTextMiss.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
     const exposed = rTextMiss.headers.get("Access-Control-Expose-Headers") || "";
     assert.match(exposed, /\bX-Herb-Routed-Target\b/);
     assert.match(exposed, /\bX-Herb-Route-Reason\b/);
-    assert.equal(seen.at(-1).url, "https://herb380m.example/v1/systemone");
-    assert.equal(seen.at(-1).bodyJson.model, "herb-380m");
+    assert.equal(seen.at(-1).url, "https://primary.example/v1/systemone");
+    assert.equal(seen.at(-1).bodyJson.model, "herb-150m");
 
     const rTextHit = await worker.fetch(
       new Request("https://herb.ericlewis.ai/v1/systemone", {
@@ -1018,7 +1021,7 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
       CTX,
     );
     assert.equal(rTextHit.headers.get("X-Herb-Cache"), "HIT");
-    assert.equal(rTextHit.headers.get("X-Herb-Routed-Target"), "herb-380m");
+    assert.equal(rTextHit.headers.get("X-Herb-Routed-Target"), "herb-150m");
     assert.equal(rTextHit.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
 
     // (b) herb-hybrid-fast pure-text -> herb-150m (cache key isolated from herb-hybrid)
@@ -1194,7 +1197,7 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
 
     // 1. Direct /v1/decide & /v1/systemone with X-Herb-Model: herb-hybrid MUST inspect JSON body even without Danger-Zone headers
     for (const path of ["/v1/decide", "/v1/systemone"]) {
-      // Pure text with X-Herb-Model: herb-hybrid & omitted body model -> herb-380m (strict origin accepts X-Herb-Model: herb-380m)
+      // Pure text with X-Herb-Model: herb-hybrid & omitted body model -> herb-150m (strict origin accepts X-Herb-Model: herb-150m)
       const rTxtHdr = await worker.fetch(
         new Request(`https://herb.ericlewis.ai${path}`, {
           method: "POST",
@@ -1209,10 +1212,10 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
         CTX,
       );
       assert.equal(rTxtHdr.status, 200);
-      assert.equal(rTxtHdr.headers.get("X-Herb-Routed-Target"), "herb-380m");
+      assert.equal(rTxtHdr.headers.get("X-Herb-Routed-Target"), "herb-150m");
       assert.equal(rTxtHdr.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
-      assert.equal(seen.at(-1).origin, "https://herb380m.example");
-      assert.equal(seen.at(-1).headerModel, "herb-380m");
+      assert.equal(seen.at(-1).origin, "https://primary.example");
+      assert.equal(seen.at(-1).headerModel, "herb-150m");
 
       // Multimodal image / audio / box WITHOUT Danger-Zone headers + X-Herb-Model: herb-hybrid -> herb-omni-next
       for (const [label, payload] of [
@@ -1547,9 +1550,9 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
       );
       assert.equal(rHybridBody.status, 200, `herb-hybrid body parity ${label}`);
       assert.equal(rHybridBody.headers.get("X-Herb-Cache"), expectedCache);
-      assert.equal(seen.at(-1).origin, "https://herb380m.example");
-      assert.equal(seen.at(-1).bodyModel, "herb-380m");
-      assert.equal(seen.at(-1).headerModel, "herb-380m");
+      assert.equal(seen.at(-1).origin, "https://primary.example");
+      assert.equal(seen.at(-1).bodyModel, "herb-150m");
+      assert.equal(seen.at(-1).headerModel, "herb-150m");
     }
 
     // 8. Positive canonical validation: unknown X-Herb-Model rejected cleanly, and unbound endpoints never stream canonically
@@ -1575,7 +1578,7 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
     // Unbound dedicated endpoint canonical IDs (e.g., herb-380m / herb-omni-next without bound URLs) must NOT stream canonically
     const envNoDedicated = { ...ENV };
     for (const [modelName, expectedStatus] of [
-      ["herb-380m", 413],
+      ["herb-380m", 415],
       ["herb-omni-next", 415],
     ]) {
       const { stream, tracker } = makeTrackedStream(30, 1024 * 1024);
@@ -1632,6 +1635,219 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
       assert.match(errBody.detail, /Unable to read/i);
     }
     assert.equal(seen.length, countBeforeInvalid);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("herb-380m delisting: /v1/models omission, soft alias to herb-150m with X-Herb-Deprecated, and HERB_380M_DELIST_MODE=410", async () => {
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const headers = new Headers(init?.headers);
+    let bodyJson = null;
+    if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
+      try {
+        bodyJson = JSON.parse(new TextDecoder().decode(init.body));
+      } catch {
+        bodyJson = null;
+      }
+    }
+    seen.push({ url: String(url), headerModel: headers.get("x-herb-model"), bodyJson });
+    if (String(url).endsWith("/v1/models")) {
+      return new Response(
+        JSON.stringify({
+          models: [
+            { name: "herb-150m", description: "primary", release_date: "2026-12-01" },
+            { name: "herb-380m", description: "stale upstream entry", release_date: "2026-12-01" },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (String(url).includes("/health")) {
+      return new Response(JSON.stringify({ status: "ok", model: "herb-150m" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (bodyJson?.model && bodyJson.model !== "herb-150m") {
+      return new Response(JSON.stringify({ detail: `Unknown model ${bodyJson.model}` }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (headers.get("x-herb-model") && headers.get("x-herb-model") !== "herb-150m") {
+      return new Response(JSON.stringify({ detail: `Unknown header ${headers.get("x-herb-model")}` }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({ model: "herb-150m", answers: { q: { type: "noul", noul: 0.91 } }, usage: { input_tokens: 10 } }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  try {
+    // 1. /v1/models omits herb-380m, herb-380m-latest, and ericlewis/herb-380m (even if upstream or env mentions it)
+    for (const testEnv of [
+      ENV,
+      { ...ENV, HERB_380M_ENDPOINT_URL: "https://herb380m.example/" },
+      { ...ENV, HERB_380M_DELIST_MODE: "410" },
+    ]) {
+      installMockCaches();
+      const rModels = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), testEnv, CTX);
+      assert.equal(rModels.status, 200);
+      const names = (await rModels.json()).models.map((m) => m.name);
+      assert.ok(names.includes("herb-150m"));
+      assert.ok(!names.includes("herb-380m"));
+      assert.ok(!names.includes("herb-380m-latest"));
+      assert.ok(!names.includes("ericlewis/herb-380m"));
+    }
+
+    // 2. Soft deprecation (HERB_380M_DELIST_MODE unset or "alias_150m") with HERB_380M_ENDPOINT_URL unset:
+    //    routes to herb-150m, rewrites forwarded model/header to herb-150m, emits X-Herb-Deprecated & X-Herb-Model-Resolved on MISS & HIT
+    for (const delistEnv of [ENV, { ...ENV, HERB_380M_DELIST_MODE: "alias_150m" }]) {
+      for (const alias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+        installMockCaches();
+        const reqBody = JSON.stringify({
+          model: alias,
+          state: `soft delist ${alias}`,
+          questions: { q: { type: "noul" } },
+        });
+        const rMiss = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Herb-Model": alias },
+            body: reqBody,
+          }),
+          delistEnv,
+          CTX,
+        );
+        assert.equal(rMiss.status, 200);
+        assert.equal(rMiss.headers.get("X-Herb-Cache"), "MISS");
+        assert.equal(rMiss.headers.get("X-Herb-Upstream"), "herb-150m");
+        assert.equal(rMiss.headers.get("X-Herb-Routed-Target"), "herb-150m");
+        assert.equal(rMiss.headers.get("X-Herb-Deprecated"), "herb-380m");
+        assert.equal(rMiss.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+        const exposed = rMiss.headers.get("Access-Control-Expose-Headers") || "";
+        assert.match(exposed, /\bX-Herb-Deprecated\b/);
+        assert.match(exposed, /\bX-Herb-Model-Resolved\b/);
+        assert.equal(seen.at(-1).url, "https://primary.example/v1/systemone");
+        assert.equal(seen.at(-1).bodyJson.model, "herb-150m");
+        assert.equal(seen.at(-1).headerModel, "herb-150m");
+
+        const rHit = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Herb-Model": alias },
+            body: reqBody,
+          }),
+          delistEnv,
+          CTX,
+        );
+        assert.equal(rHit.status, 200);
+        assert.equal(rHit.headers.get("X-Herb-Cache"), "HIT");
+        assert.equal(rHit.headers.get("X-Herb-Deprecated"), "herb-380m");
+        assert.equal(rHit.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+      }
+
+      // Direct POST /v1/decide & GET /health also soft-alias with deprecation headers
+      const rDecide = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/v1/decide", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "herb-380m", state: "s", questions: { q: { type: "noul" } } }),
+        }),
+        delistEnv,
+        CTX,
+      );
+      assert.equal(rDecide.status, 200);
+      assert.equal(rDecide.headers.get("X-Herb-Routed-Target"), "herb-150m");
+      assert.equal(rDecide.headers.get("X-Herb-Deprecated"), "herb-380m");
+      assert.equal(rDecide.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+      assert.equal(seen.at(-1).bodyJson.model, "herb-150m");
+
+      const rHealth = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/health?model=herb-380m"),
+        delistEnv,
+        CTX,
+      );
+      assert.equal(rHealth.status, 200);
+      assert.equal(rHealth.headers.get("X-Herb-Upstream"), "herb-150m");
+      assert.equal(rHealth.headers.get("X-Herb-Deprecated"), "herb-380m");
+      assert.equal(rHealth.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+    }
+
+    // 3. Explicit HERB_380M_ENDPOINT_URL (when HERB_380M_DELIST_MODE != "410") preserves backward compat without deprecation header,
+    //    while herb-hybrid / herb-auto pure-text still route directly to herb-150m
+    const stagingEnv = { ...ENV, HERB_380M_ENDPOINT_URL: "https://herb380m.example/" };
+    const rStagingHybrid = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        body: JSON.stringify({ model: "herb-auto", state: "s", questions: { q: { type: "noul" } } }),
+      }),
+      stagingEnv,
+      CTX,
+    );
+    assert.equal(rStagingHybrid.status, 200);
+    assert.equal(rStagingHybrid.headers.get("X-Herb-Routed-Target"), "herb-150m");
+    assert.equal(rStagingHybrid.headers.get("X-Herb-Deprecated"), null);
+
+    // 4. Strict delist mode (HERB_380M_DELIST_MODE="410") fails closed with HTTP 410 Gone JSON + CORS (zero upstream calls)
+    for (const strictEnv of [
+      { ...ENV, HERB_380M_DELIST_MODE: "410" },
+      { ...ENV, HERB_380M_ENDPOINT_URL: "https://herb380m.example/", HERB_380M_DELIST_MODE: "410" },
+    ]) {
+      const seenBefore410 = seen.length;
+      for (const alias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+        const fd410 = new FormData();
+        fd410.append("request", JSON.stringify({ model: alias, state: "mp", questions: { q: { type: "noul" } } }));
+        fd410.append("img", new Blob(["png"], { type: "image/png" }), "img.png");
+
+        for (const req of [
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: alias, state: "s", questions: { q: { type: "noul" } } }),
+          }),
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            body: fd410,
+          }),
+          new Request("https://herb.ericlewis.ai/v1/decide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: alias, state: "s", questions: { q: { type: "noul" } } }),
+          }),
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Encoding": "gzip",
+              "X-Herb-Model": alias,
+            },
+            body: new Uint8Array([0x1f, 0x8b]),
+          }),
+          new Request(`https://herb.ericlewis.ai/health?model=${encodeURIComponent(alias)}`),
+          new Request("https://herb.ericlewis.ai/health", { headers: { "X-Herb-Model": alias } }),
+        ]) {
+          const r410 = await worker.fetch(req, strictEnv, CTX);
+          assert.equal(r410.status, 410, `expected 410 for ${alias} ${req.url}`);
+          assert.equal(r410.headers.get("Content-Type"), "application/json");
+          assert.equal(r410.headers.get("Access-Control-Allow-Origin"), "*");
+          assert.equal(r410.headers.get("X-Herb-Cache"), "BYPASS");
+          assert.equal(r410.headers.get("X-Herb-Deprecated"), "herb-380m");
+          const body410 = await r410.json();
+          assert.match(body410.detail, /delisted/i);
+          assert.match(body410.detail, /herb-150m/);
+          assert.match(body410.detail, /herb-hybrid/);
+        }
+      }
+      assert.equal(seen.length, seenBefore410, "HERB_380M_DELIST_MODE=410 must never call upstream");
+    }
   } finally {
     globalThis.fetch = origFetch;
   }

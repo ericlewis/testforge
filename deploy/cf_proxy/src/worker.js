@@ -16,7 +16,7 @@ const CORS_ALLOW_HEADERS = [
   "X-Scale-Up-Timeout",
 ].join(", ");
 const CORS_EXPOSE_HEADERS =
-  "X-Herb-Cache, X-Herb-Upstream, X-Herb-Routed-Target, X-Herb-Route-Reason, X-Herb-Upstream-Ms, X-Herb-Cache-Key, X-Herb-Truncated, X-Herb-Max-Seq-Len, X-Herb-Dropped-State-Tokens, Server-Timing";
+  "X-Herb-Cache, X-Herb-Upstream, X-Herb-Routed-Target, X-Herb-Route-Reason, X-Herb-Deprecated, X-Herb-Model-Resolved, X-Herb-Upstream-Ms, X-Herb-Cache-Key, X-Herb-Truncated, X-Herb-Max-Seq-Len, X-Herb-Dropped-State-Tokens, Server-Timing";
 const FORWARDED_HEADER_NAMES = [
   "content-type",
   "content-encoding",
@@ -154,11 +154,33 @@ export function rewrittenUpstreamModel(rawModel, selected) {
     (DROPIN_ALIAS_NAMES.has(norm) ||
       HYBRID_MODEL_NAMES.has(norm) ||
       HYBRID_FAST_MODEL_NAMES.has(norm) ||
-      OMNI_NEXT_MODEL_NAMES.has(norm))
+      OMNI_NEXT_MODEL_NAMES.has(norm) ||
+      HERB_380M_MODEL_NAMES.has(norm))
   ) {
     return "herb-150m";
   }
   return null;
+}
+
+function getHerb380mDelistMode(env) {
+  const raw =
+    typeof env?.HERB_380M_DELIST_MODE === "string" ? env.HERB_380M_DELIST_MODE.trim().toLowerCase() : "";
+  return raw === "410" ? "410" : "alias_150m";
+}
+
+function isHerb380mModel(modelName) {
+  const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
+  return HERB_380M_MODEL_NAMES.has(norm);
+}
+
+function buildHerb380mDeprecation(requestedModel, selected) {
+  if (!isHerb380mModel(requestedModel) || selected.target === "herb-380m") {
+    return null;
+  }
+  return {
+    deprecatedModel: "herb-380m",
+    resolvedModel: selected.target,
+  };
 }
 
 function cleanBaseUrl(raw) {
@@ -240,16 +262,30 @@ function hasExplicitCanonicalHeaderModel(headerModel, env, multimodal) {
   return { ok: true, unknown: false, selected };
 }
 
-function proxyErrorResponse(status, detail) {
+function proxyErrorResponse(status, detail, extraHeaders = null) {
   const headers = new Headers({
     "Content-Type": "application/json",
     "X-Herb-Cache": "BYPASS",
   });
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      headers.set(key, value);
+    }
+  }
   applyCorsHeaders(headers);
   return new Response(JSON.stringify({ detail }), {
     status,
     headers,
   });
+}
+
+function herb380mDelistedResponse(requestedModel) {
+  const label = typeof requestedModel === "string" && requestedModel.trim() ? requestedModel.trim() : "herb-380m";
+  return proxyErrorResponse(
+    410,
+    `Model "${label}" has been delisted and is no longer served. Use "herb-150m" for low-latency text or "herb-hybrid" for automatic text/multimodal routing.`,
+    { "X-Herb-Deprecated": "herb-380m" }
+  );
 }
 
 function unsupportedStreamedAliasResponse(detail) {
@@ -452,9 +488,6 @@ export function resolveRoute(modelName, env, opts = {}) {
     if (opts.multimodal) {
       return resolveHybridMultimodalTarget(env);
     }
-    if (herb380mBase) {
-      return { base: herb380mBase, target: "herb-380m", reason: "pure_text_payload" };
-    }
     return { base: primaryBase, target: "herb-150m", reason: "pure_text_payload" };
   }
   if (HYBRID_FAST_MODEL_NAMES.has(norm)) {
@@ -476,7 +509,7 @@ export function resolveRoute(modelName, env, opts = {}) {
   if (opts.multimodal && omniBase) {
     return { base: omniBase, target: "herb-omni", reason: "multimodal_payload" };
   }
-  if (HERB_380M_MODEL_NAMES.has(norm) && herb380mBase) {
+  if (HERB_380M_MODEL_NAMES.has(norm) && herb380mBase && getHerb380mDelistMode(env) !== "410") {
     return { base: herb380mBase, target: "herb-380m", reason: "explicit_model" };
   }
   return { base: primaryBase, target: "herb-150m", reason: "explicit_model" };
@@ -502,7 +535,6 @@ export function buildStaticModelEntries(env) {
   const omniNextBase = cleanBaseUrl(env.HERB_OMNI_NEXT_ENDPOINT_URL);
   const omniV3Base = cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL);
   const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
-  const herb380mBase = cleanBaseUrl(env.HERB_380M_ENDPOINT_URL);
   const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
   const hasMultimodal = Boolean(omniNextBase || omniV3Base || omniBase);
 
@@ -535,11 +567,11 @@ export function buildStaticModelEntries(env) {
       }
     );
   }
-  if (hasMultimodal && (primaryBase || herb380mBase)) {
+  if (hasMultimodal && primaryBase) {
     entries.push(
       {
         name: "herb-hybrid",
-        description: "Hybrid auto-router: pure-text to herb-380m (fallback herb-150m), multimodal to herb-omni-next (fallback herb-omni-v3 / herb-omni).",
+        description: "Hybrid auto-router: pure-text to herb-150m, multimodal to herb-omni-next (fallback herb-omni-v3 / herb-omni).",
         release_date: "2026-12-04",
       },
       {
@@ -572,25 +604,6 @@ export function buildStaticModelEntries(env) {
         name: "ericlewis/herb-omni-v3",
         description: "Alias for herb-omni-v3.",
         release_date: "2026-12-02",
-      }
-    );
-  }
-  if (herb380mBase) {
-    entries.push(
-      {
-        name: "herb-380m",
-        description: "herb-380m frontier text decision model (UltraBERT-380M; noul, choice, score).",
-        release_date: "2026-12-01",
-      },
-      {
-        name: "herb-380m-latest",
-        description: "Alias for herb-380m.",
-        release_date: "2026-12-01",
-      },
-      {
-        name: "ericlewis/herb-380m",
-        description: "Alias for herb-380m.",
-        release_date: "2026-12-01",
       }
     );
   }
@@ -636,7 +649,11 @@ export function buildStaticModelEntries(env) {
 }
 
 function mergeModelsList(baseModels, env) {
-  const list = Array.isArray(baseModels) ? baseModels.map((m) => ({ ...m })) : [];
+  const list = Array.isArray(baseModels)
+    ? baseModels
+        .filter((m) => !isHerb380mModel(m?.name))
+        .map((m) => ({ ...m }))
+    : [];
   const seen = new Set(list.map((m) => m && m.name).filter(Boolean));
   for (const entry of buildStaticModelEntries(env)) {
     if (!seen.has(entry.name)) {
@@ -705,10 +722,19 @@ function applyCorsHeaders(headers) {
  * @param {string} upstreamTarget
  * @param {string} routeReason
  */
-function applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason = "explicit_model") {
+function applyRoutingAndCorsHeaders(
+  headers,
+  upstreamTarget,
+  routeReason = "explicit_model",
+  deprecation = null
+) {
   headers.set("X-Herb-Upstream", upstreamTarget);
   headers.set("X-Herb-Routed-Target", upstreamTarget);
   headers.set("X-Herb-Route-Reason", routeReason);
+  if (deprecation) {
+    headers.set("X-Herb-Deprecated", deprecation.deprecatedModel);
+    headers.set("X-Herb-Model-Resolved", deprecation.resolvedModel);
+  }
   applyCorsHeaders(headers);
 }
 
@@ -787,7 +813,8 @@ async function fetchUpstream(
   path,
   upstreamTarget,
   startMs,
-  routeReason = "explicit_model"
+  routeReason = "explicit_model",
+  deprecation = null
 ) {
   const upStart = Date.now();
   try {
@@ -814,7 +841,7 @@ async function fetchUpstream(
     const headers = new Headers({
       "Content-Type": "application/json",
     });
-    applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
+    applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason, deprecation);
     return {
       ok: false,
       response: new Response(
@@ -836,6 +863,7 @@ async function handleCachedRequest({
   upstreamBase,
   upstreamTarget,
   routeReason = "explicit_model",
+  deprecation = null,
   overrideModelHeader = null,
   cacheReq,
   cacheKeyShort,
@@ -855,7 +883,7 @@ async function handleCachedRequest({
       if (cacheKeyShort) {
         headers.set("X-Herb-Cache-Key", cacheKeyShort);
       }
-      applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
+      applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason, deprecation);
       const totalMs = Date.now() - startMs;
       logRequest({
         method: request.method,
@@ -883,7 +911,8 @@ async function handleCachedRequest({
     url.pathname,
     upstreamTarget,
     startMs,
-    routeReason
+    routeReason,
+    deprecation
   );
   if (!up.ok) {
     return up.response;
@@ -915,7 +944,7 @@ async function handleCachedRequest({
   if (cacheKeyShort) {
     headers.set("X-Herb-Cache-Key", cacheKeyShort);
   }
-  applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
+  applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason, deprecation);
 
   logRequest({
     method: request.method,
@@ -945,6 +974,7 @@ async function passthrough({
   upstreamBase,
   upstreamTarget,
   routeReason = "explicit_model",
+  deprecation = null,
   overrideModelHeader = null,
   body,
   cacheLabel,
@@ -963,7 +993,8 @@ async function passthrough({
     url.pathname,
     upstreamTarget,
     startMs,
-    routeReason
+    routeReason,
+    deprecation
   );
   if (!up.ok) {
     return up.response;
@@ -976,7 +1007,7 @@ async function passthrough({
   if (forceNoStore) {
     headers.set("Cache-Control", "no-store");
   }
-  applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
+  applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason, deprecation);
 
   logRequest({
     method: request.method,
@@ -1190,13 +1221,18 @@ export default {
     }
 
     const url = new URL(request.url);
-    const cacheVersion = env.CACHE_VERSION || "v1";
+    const cacheVersion = env.CACHE_VERSION || "v2";
+    const delistMode = getHerb380mDelistMode(env);
     const { noStore, bypassRead } = parseCacheDirectives(request.headers);
     const headerModel = request.headers.get("x-herb-model");
 
     if (request.method === "GET" && url.pathname === "/health") {
       const healthModel = url.searchParams.get("model") || headerModel;
+      if (isHerb380mModel(healthModel) && delistMode === "410") {
+        return herb380mDelistedResponse(healthModel);
+      }
       const selected = resolveRoute(healthModel, env);
+      const deprecation = buildHerb380mDeprecation(healthModel, selected);
       return passthrough({
         request,
         env,
@@ -1204,6 +1240,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        deprecation,
         body: undefined,
         cacheLabel: "BYPASS",
         forceNoStore: true,
@@ -1236,6 +1273,9 @@ export default {
         (DIRECT_POST_PATHS.has(url.pathname) && reqContentType.includes("application/json")));
 
     if (isInferencePost) {
+      if (isHerb380mModel(headerModel) && delistMode === "410") {
+        return herb380mDelistedResponse(headerModel);
+      }
       const initialHeaderCheck = hasExplicitCanonicalHeaderModel(
         headerModel,
         env,
@@ -1337,7 +1377,11 @@ export default {
       }
 
       const modelHint = selectModelHint(parsed, headerModel);
+      if (isHerb380mModel(modelHint) && delistMode === "410") {
+        return herb380mDelistedResponse(modelHint);
+      }
       const selected = resolveRoute(modelHint, env, { multimodal: isMultimodal });
+      const deprecation = buildHerb380mDeprecation(modelHint, selected);
       const overrideModelHeader = rewrittenUpstreamModel(headerModel, selected);
 
       const rewrittenModel = rewrittenUpstreamModel(parsed?.model, selected);
@@ -1353,6 +1397,7 @@ export default {
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
           routeReason: selected.reason,
+          deprecation,
           overrideModelHeader,
           body: forwardBytes,
           cacheLabel: "PASS",
@@ -1385,6 +1430,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        deprecation,
         overrideModelHeader,
         cacheReq,
         cacheKeyShort: hash.slice(0, 16),
@@ -1471,7 +1517,11 @@ export default {
       }
 
       const modelHint = selectModelHint(parsedReq, headerModel);
+      if (isHerb380mModel(modelHint) && delistMode === "410") {
+        return herb380mDelistedResponse(modelHint);
+      }
       const selected = resolveRoute(modelHint, env, { multimodal: true });
+      const deprecation = buildHerb380mDeprecation(modelHint, selected);
       const overrideModelHeader = rewrittenUpstreamModel(headerModel, selected);
       let forwardBody = buf;
       const rewrittenModel = rewrittenUpstreamModel(parsedReq?.model, selected);
@@ -1492,6 +1542,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        deprecation,
         overrideModelHeader,
         body: forwardBody,
         cacheLabel: "PASS",
@@ -1570,8 +1621,12 @@ export default {
       }
 
       const modelHint = selectModelHint(parsed, headerModel);
+      if (isHerb380mModel(modelHint) && delistMode === "410") {
+        return herb380mDelistedResponse(modelHint);
+      }
       const isMultimodal = headerMultimodal || hasMultimodalPayload(parsed);
       const selected = resolveRoute(modelHint, env, { multimodal: isMultimodal });
+      const deprecation = buildHerb380mDeprecation(modelHint, selected);
       const overrideModelHeader = rewrittenUpstreamModel(headerModel, selected);
       const rewrittenModel = rewrittenUpstreamModel(parsed?.model, selected);
       const forwardBody =
@@ -1585,6 +1640,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        deprecation,
         overrideModelHeader,
         body: forwardBody,
         cacheLabel: "PASS",

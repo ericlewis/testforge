@@ -20,9 +20,12 @@ export default {
   vars: {
     UPSTREAM_URL: "https://6b0c764581550df2d53e491b.endpoints.huggingface.cloud",
     OMNI_UPSTREAM_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
-    HERB_380M_ENDPOINT_URL: "https://6b0f67b377a347334142cc2f.endpoints.huggingface.cloud",
+    // herb-380m delisted 2026-12-04: leave HERB_380M_ENDPOINT_URL empty for soft-alias to herb-150m
+    // (or set HERB_380M_DELIST_MODE: "410" to fail closed with HTTP 410 Gone).
+    HERB_380M_ENDPOINT_URL: "",
+    HERB_380M_DELIST_MODE: "alias_150m",
     HERB_OMNI_V3_ENDPOINT_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
-    CACHE_VERSION: "herb-multi-d045139-33590c4-ec64f90-a598544-b016597",
+    CACHE_VERSION: "herb-multi-d045139-33590c4-ec64f90-b016597-delist380m",
     CACHE_TTL_SECONDS: "86400",
   },
 };
