@@ -1218,6 +1218,29 @@ def render_replay_markdown(receipt: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_criteria_mapping(model_name: str, location: str, crit: Any) -> dict[str, str]:
+    """Validate explicit opposing `criteria` strictly as non-empty `str` labels without coercion."""
+    if not isinstance(crit, Mapping):
+        raise ValueError(f"{model_name} ({location}): missing explicit opposing criteria")
+    if "true" not in crit or "false" not in crit:
+        raise ValueError(f"{model_name} ({location}): criteria missing required 'true'/'false' keys")
+    validated: dict[str, str] = {}
+    for k, v in crit.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{model_name} ({location}): criteria key must be a non-empty str, got {k!r}")
+        if not isinstance(v, str):
+            raise ValueError(
+                f"{model_name} ({location}): criteria[{k!r}] must be a str without coercion, got {type(v).__name__}"
+            )
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError(f"{model_name} ({location}): empty explicit criteria[{k!r}] label")
+        validated[k] = stripped
+    if validated["true"] == validated["false"]:
+        raise ValueError(f"{model_name} ({location}): criteria 'true' and 'false' must be opposing")
+    return validated
+
+
 def _validate_question_criteria_record(model_name: str, location: str, q_obj: Any) -> str:
     """Validate that a suite/record question object carries explicit non-empty opposing `criteria`."""
     if not isinstance(q_obj, Mapping):
@@ -1228,17 +1251,7 @@ def _validate_question_criteria_record(model_name: str, location: str, q_obj: An
         raise ValueError(f"{model_name} ({location}): missing non-empty question id")
     if not isinstance(inst, str) or not inst.strip():
         raise ValueError(f"{model_name} ({location}:{qid}): missing non-empty instructions")
-    crit = q_obj.get("criteria")
-    if not isinstance(crit, Mapping):
-        raise ValueError(f"{model_name} ({location}:{qid}): missing explicit opposing criteria")
-    if "true" not in crit or "false" not in crit:
-        raise ValueError(f"{model_name} ({location}:{qid}): criteria missing required 'true'/'false' keys")
-    t_val = crit["true"].strip() if isinstance(crit["true"], str) else ""
-    f_val = crit["false"].strip() if isinstance(crit["false"], str) else ""
-    if not t_val or not f_val:
-        raise ValueError(f"{model_name} ({location}:{qid}): empty explicit criteria label")
-    if t_val == f_val:
-        raise ValueError(f"{model_name} ({location}:{qid}): criteria 'true' and 'false' must be opposing")
+    _validate_criteria_mapping(model_name, f"{location}:{qid}", q_obj.get("criteria"))
     return qid
 
 
@@ -1334,16 +1347,7 @@ def _validate_explicit_criteria_receipt(
             if row.get("has_explicit_criteria") is False or row.get("explicit_criteria") is False:
                 raise ValueError(f"{model_name}: heldout_examples[{idx}] marked missing explicit criteria")
             if "criteria" in row:
-                crit = row["criteria"]
-                if (
-                    not isinstance(crit, Mapping)
-                    or "true" not in crit
-                    or "false" not in crit
-                    or not str(crit["true"]).strip()
-                    or not str(crit["false"]).strip()
-                    or str(crit["true"]).strip() == str(crit["false"]).strip()
-                ):
-                    raise ValueError(f"{model_name}: heldout_examples[{idx}] has invalid or missing criteria")
+                _validate_criteria_mapping(model_name, f"heldout_examples[{idx}]", row["criteria"])
 
     split = receipt.get("pinned_split")
     if not isinstance(split, Mapping):

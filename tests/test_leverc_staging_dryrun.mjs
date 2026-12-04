@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 
 import {
   assertValidAudioAnswerPayload,
+  buildApprovedStagingOrigins,
+  createGuardedStagingFetch,
   isDisallowedStagingHost,
   validateStagingConfig,
 } from "../scripts/leverc_staging_dryrun.mjs";
@@ -329,6 +331,92 @@ test("leverc_staging_dryrun validates audio answer payloads and rejects malforme
   } finally {
     await primary.close();
     await badAudioOmni.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("leverc_staging_dryrun enforces request-time allowlist and redirect='error' against 301/302 redirects", async () => {
+  const trapRequests = [];
+  const trapServer = http.createServer((req, res) => {
+    trapRequests.push({ method: req.method, path: req.url });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", trap: true }));
+  });
+  await new Promise((r) => trapServer.listen(0, "127.0.0.1", r));
+  const trapUrl = `http://127.0.0.1:${trapServer.address().port}`;
+
+  const redirectServers = [];
+  const makeRedirectServer = async (statusCode, locationBase) => {
+    const srv = http.createServer((req, res) => {
+      res.writeHead(statusCode, { Location: `${locationBase}${req.url || "/"}` });
+      res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    redirectServers.push(srv);
+    return `http://127.0.0.1:${srv.address().port}`;
+  };
+
+  const primary = await makeMockUpstream("herb-150m");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "leverc-redirect-test-"));
+  const jsonOut = path.join(tmpDir, "should_not_exist.json");
+  const scriptPath = path.resolve("scripts", "leverc_staging_dryrun.mjs");
+
+  try {
+    const redir301Url = await makeRedirectServer(301, trapUrl);
+    const redir302Url = await makeRedirectServer(302, "http://bunny.tail6b82b4.ts.net:8090");
+
+    // 1. Direct request-time guard check: unapproved origin / port rejected before baseFetch runs
+    let baseCalled = 0;
+    const allowed = buildApprovedStagingOrigins({ primaryUrl: primary.url, omniUrl: redir301Url });
+    const spyFetch = createGuardedStagingFetch(async (...args) => {
+      baseCalled += 1;
+      return fetch(...args);
+    }, allowed);
+
+    await assert.rejects(
+      spyFetch(`${trapUrl}/health`),
+      /Refusing outbound staging fetch to unapproved origin/i,
+    );
+    await assert.rejects(
+      spyFetch("http://bunny.tail6b82b4.ts.net:8090/health"),
+      /Refusing outbound staging fetch to reserved\/protected or production host/i,
+    );
+    assert.equal(baseCalled, 0);
+
+    // 2. Direct fetch with redirect='error' rejects both 301 (to local trap) and 302 (to reserved host)
+    const allowed302 = buildApprovedStagingOrigins({ primaryUrl: primary.url, omniUrl: redir302Url });
+    const spyFetch302 = createGuardedStagingFetch(fetch, allowed302);
+    await assert.rejects(spyFetch(`${redir301Url}/health`), (err) => err instanceof TypeError);
+    await assert.rejects(spyFetch302(`${redir302Url}/health`), (err) => err instanceof TypeError);
+    assert.equal(trapRequests.length, 0);
+
+    // 3. End-to-end CLI fails non-zero on HTTP 301/302 upstream redirect with zero trap hits or receipt writes
+    for (const badRedirectOmni of [redir301Url, redir302Url]) {
+      await assert.rejects(
+        execFileAsync(process.execPath, [
+          scriptPath,
+          "--primary-url",
+          primary.url,
+          "--omni-url",
+          badRedirectOmni,
+          "--warmup",
+          "1",
+          "--iterations",
+          "1",
+          "--json-out",
+          jsonOut,
+        ]),
+        (err) => err.code !== 0,
+      );
+    }
+    assert.equal(trapRequests.length, 0);
+    assert.equal(fs.existsSync(jsonOut), false);
+  } finally {
+    await primary.close();
+    await new Promise((r) => trapServer.close(r));
+    for (const s of redirectServers) {
+      await new Promise((r) => s.close(r));
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
