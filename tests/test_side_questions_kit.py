@@ -309,5 +309,89 @@ class TestSideQuestionsDevReplayHelpers(unittest.TestCase):
             replay_mod.load_when2call_disjoint_dev_split(Path("/tmp/sealed_eval.parquet"))
 
 
+class TestHer61PolarityAnd1DControlHelpers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockSideQuestionsHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        host, port = cls.server.server_address
+        cls.base_url = f"http://{host}:{port}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self) -> None:
+        _MockSideQuestionsHandler.recorded_requests.clear()
+        _MockSideQuestionsHandler.recorded_headers.clear()
+
+    def test_minimal_pairs_are_single_field_edits_across_two_strata(self) -> None:
+        import audit_her61_polarity_and_1d_control as ctrl_mod
+
+        pairs = ctrl_mod.build_single_tool_minimal_pairs()
+        self.assertGreaterEqual(len(pairs), 16)
+        self.assertEqual(len(pairs), 20)
+        strata = {p["stratum"] for p in pairs}
+        self.assertEqual(strata, {"clean_minimal_json", "when2call_shaped"})
+        for p in pairs:
+            self.assertEqual(p["present_state"]["tools"], p["missing_state"]["tools"])
+            self.assertNotEqual(p["present_state"]["question"], p["missing_state"]["question"])
+            self.assertEqual(len(p["present_state"]["tools"]), 1)
+
+    def test_exact_mcnemar_and_pearson_matrix(self) -> None:
+        import audit_her61_polarity_and_1d_control as ctrl_mod
+
+        # Reproduce fixed=18, introduced=8 over N=480 -> two-sided exact p ~ 0.0755188
+        labels = [True] * 26 + [True] * 454
+        ref = [0.1] * 18 + [0.9] * 8 + [0.9] * 454
+        cmp_ = [0.9] * 18 + [0.1] * 8 + [0.9] * 454
+        res = ctrl_mod.exact_mcnemar_test(ref, cmp_, labels)
+        self.assertEqual(res["fixed"], 18)
+        self.assertEqual(res["introduced"], 8)
+        self.assertEqual(res["net_gain"], 10)
+        self.assertAlmostEqual(res["exact_two_sided_p"], 0.0755188, places=6)
+
+        no_disc = ctrl_mod.exact_mcnemar_test([0.9, 0.1], [0.8, 0.2], [True, False])
+        self.assertEqual(no_disc["exact_two_sided_p"], 1.0)
+
+        rows = [
+            {"main": 0.9, "sq_1": 0.9, "sq_2": 0.8, "sq_3": 0.1, "sq_4": 0.1},
+            {"main": 0.1, "sq_1": 0.2, "sq_2": 0.2, "sq_3": 0.7, "sq_4": 0.6},
+            {"main": 0.7, "sq_1": 0.8, "sq_2": 0.6, "sq_3": 0.6, "sq_4": 0.3},
+        ]
+        corr = ctrl_mod.compute_pearson_matrix(rows, ["main", "sq_1", "sq_2", "sq_3", "sq_4"])
+        self.assertEqual(corr["sq2_and_sq3_both_ge_05_count"], 1)
+        self.assertAlmostEqual(corr["pearson_matrix"]["main"]["main"], 1.0, places=6)
+
+    def test_wire_audit_and_minimal_pair_modes_preserve_keys_and_criteria(self) -> None:
+        import audit_her61_polarity_and_1d_control as ctrl_mod
+
+        pairs = ctrl_mod.build_single_tool_minimal_pairs()[:2]
+        wire = ctrl_mod.run_wire_mapping_audit(
+            base_url=self.base_url,
+            model="herb-150m",
+            sample_state=pairs[0]["present_state"],
+        )
+        self.assertTrue(wire["request_keys_match_runner_order"])
+        self.assertTrue(wire["response_keys_match_request_keys"])
+        self.assertFalse(wire["default_criteria_keys_present"]["sq_2"])
+        self.assertFalse(wire["default_criteria_keys_present"]["sq_3"])
+        self.assertTrue(wire["explicit_criteria_keys_present"]["sq_2"])
+        self.assertTrue(wire["explicit_criteria_keys_present"]["sq_3"])
+
+        pol = ctrl_mod.run_minimal_pair_polarity_control(
+            base_url=self.base_url,
+            model="herb-150m",
+            pairs=pairs,
+        )
+        self.assertEqual(
+            set(pol.keys()),
+            {"separate_default", "bundled_default", "separate_explicit", "bundled_explicit"},
+        )
+        self.assertEqual(pol["separate_default"]["overall"]["n_pairs"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
