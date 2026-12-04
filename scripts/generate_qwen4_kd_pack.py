@@ -58,11 +58,13 @@ if str(_SRC_ROOT) not in sys.path:
 from testforge.core.types import KIND_TO_TYPE_ID  # noqa: E402
 from testforge.eval.eval_firewall import (  # noqa: E402
     EvalFirewallIndex,
+    _extract_row_fingerprints as extract_eval_firewall_fingerprints,
     bytes_sha256,
     check_natural_phrasing,
     check_source_path_and_split,
     classify_license_tier,
     file_sha256,
+    normalize_text_for_hash,
     text_fingerprint,
 )
 
@@ -203,6 +205,43 @@ def _id_sha256(val: str) -> str:
     return hashlib.sha256(val.strip().encode("utf-8")).hexdigest()
 
 
+def compute_generation_config_fingerprint(
+    *,
+    mode: str,
+    model_name: str,
+    min_valid_mass: float = 0.95,
+    cot_max_tokens: int = 384,
+    cot_min_options: int = 8,
+    cot_label_smoothing: float = 0.0,
+    cot_for_vision: bool = False,
+) -> str:
+    """Return a deterministic fingerprint of teacher model & generation settings."""
+    payload = {
+        "mode": str(mode),
+        "model_name": str(model_name),
+        "min_valid_mass": round(float(min_valid_mass), 6),
+        "cot_max_tokens": int(cot_max_tokens),
+        "cot_min_options": int(cot_min_options),
+        "cot_label_smoothing": round(float(cot_label_smoothing), 6),
+        "cot_for_vision": bool(cot_for_vision),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def build_task_record_uid(
+    source_file: str | Path,
+    global_row_idx: int,
+    qid: str,
+    config_fingerprint: str = "",
+) -> str:
+    """Build collision-free `record_uid` from resolved path digest, row index, qid, and config."""
+    resolved = str(Path(source_file).expanduser().resolve())
+    src_digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
+    base = f"{src_digest}:{int(global_row_idx)}:{qid}"
+    return f"{base}:{config_fingerprint}" if config_fingerprint else base
+
+
 def _detect_mime(raw: bytes) -> str:
     if raw[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
@@ -320,22 +359,31 @@ class BlockedEvalRegistry:
 
     def _add_row(self, row: Mapping[str, Any]) -> None:
         self._add_ids_from_row(row)
+        fw_hashes, fw_ids = extract_eval_firewall_fingerprints(row)
+        self.text_fps.update(fw_hashes)
+        for cid in fw_ids:
+            self.case_ids.add(cid)
+            self.id_hashes.add(_id_sha256(cid))
+
         state = row.get("state")
+        parsed_state = _maybe_json(state)
         if state is not None and _canonical_json_str(state) not in ("", "{}", "[]", "null"):
             st_canon = _canonical_json_str(state)
             if len(st_canon) >= 16:
                 self.state_hashes.add(_canonical_norm_sha256(state))
-            fp = text_fingerprint(_canonical_json_str(state))
-            if fp:
-                self.text_fps.add(fp)
+            for variant in (state, parsed_state, st_canon):
+                fp = text_fingerprint(variant)
+                if fp:
+                    self.text_fps.add(fp)
 
         for qk in ("question", "instructions", "prompt"):
             qv = row.get(qk)
             if qv is not None:
                 self.sq_hashes.add(_sq_sha256(state, qv))
-                fp = text_fingerprint(_canonical_json_str(qv))
-                if fp:
-                    self.text_fps.add(fp)
+                for variant in (qv, _canonical_json_str(qv)):
+                    fp = text_fingerprint(variant)
+                    if fp:
+                        self.text_fps.add(fp)
 
         qs = _maybe_json(row.get("questions"))
         if isinstance(qs, Mapping):
@@ -349,11 +397,14 @@ class BlockedEvalRegistry:
                     if q_raw is None:
                         q_raw = str(qid)
                     self.sq_hashes.add(_sq_sha256(state, q_raw))
-                    fp = text_fingerprint(
-                        f"{_canonical_json_str(state).lower()} || {_canonical_json_str(q_raw).lower()}"
-                    )
-                    if fp:
-                        self.text_fps.add(fp)
+                    for st_v, q_v in (
+                        (parsed_state, _maybe_json(q_raw)),
+                        (_canonical_json_str(state), _canonical_json_str(q_raw)),
+                    ):
+                        combined = f"{normalize_text_for_hash(st_v)} || {normalize_text_for_hash(q_v)}"
+                        fp = text_fingerprint(combined)
+                        if fp:
+                            self.text_fps.add(fp)
 
         img_b = row.get("image_bytes")
         if isinstance(img_b, (bytes, bytearray)) and img_b:
@@ -393,12 +444,33 @@ class BlockedEvalRegistry:
         return counts
 
 
+def resolve_default_registry_paths(
+    bucket_root: Path | None = None,
+) -> dict[str, Any]:
+    """Locate default fleet exclusion registries (`eval_firewall_v1.json`, `fixed-1k`, `sealed_gate`)."""
+    root_env = os.environ.get("TESTFORGE_BUCKET_ROOT", "").strip()
+    root = Path(bucket_root or (root_env if root_env else "~/bucket")).expanduser()
+    eval_fw = root / "eval_harness" / "eval_firewall_v1.json"
+    fixed1k = root / "eval_harness" / "eval" / "fixed-1k.jsonl.gz"
+    if not fixed1k.is_file():
+        alt_fixed1k = Path("/home/ericlewis/herb_work/eval/fixed-1k.jsonl.gz")
+        if alt_fixed1k.is_file():
+            fixed1k = alt_fixed1k
+    sealed_gate = root / "eval_harness" / "eval_invariance_gate_v1" / "sealed_gate.jsonl"
+    return {
+        "eval_firewall_path": eval_fw if eval_fw.is_file() else None,
+        "fixed1k_path": fixed1k if fixed1k.is_file() else None,
+        "sealed_gate_path": sealed_gate if sealed_gate.is_file() else None,
+    }
+
+
 def build_blocked_registry(
     *,
     fixed1k_path: Path | None = None,
     sealed_gate_path: Path | None = None,
     blocked_manifests: Sequence[Path] = (),
     eval_firewall_path: Path | None = None,
+    allow_unprotected_no_firewall: bool = False,
 ) -> BlockedEvalRegistry:
     """Load all fail-closed blocked eval sets before processing any training row."""
     reg = BlockedEvalRegistry()
@@ -411,6 +483,12 @@ def build_blocked_registry(
     for mp in blocked_manifests:
         p = Path(mp)
         reg.add_manifest(f"blocked:{p.name}", p)
+    if not reg.source_counts and not allow_unprotected_no_firewall:
+        raise ValueError(
+            "Fail-closed firewall requires at least one exclusion registry "
+            "(--eval-firewall, --fixed1k, --sealed-gate, or --blocked-manifest). "
+            "Pass --allow-unprotected-no-firewall only for isolated unprotected runs."
+        )
     return reg
 
 
@@ -560,6 +638,7 @@ def normalize_source_row(
     global_row_idx: int,
     source_file: str,
     default_split: str = "train",
+    config_fingerprint: str = "",
 ) -> list[CandidateTask]:
     """Normalize a Tern/stage_decision_v1 OR flat VQA row into `CandidateTask` items."""
     row_id = str(row.get("id") or row.get("uid") or row.get("example_id") or row.get("case_id") or f"row_{global_row_idx}")
@@ -613,7 +692,12 @@ def normalize_source_row(
                 raw_instr = str(qid)
             tasks.append(
                 CandidateTask(
-                    record_uid=f"{Path(source_file).name}:{global_row_idx}:{qid}",
+                    record_uid=build_task_record_uid(
+                        source_file,
+                        global_row_idx,
+                        str(qid),
+                        config_fingerprint=config_fingerprint,
+                    ),
                     row_id=row_id,
                     family_id=family_id,
                     source_family=source_family,
@@ -663,7 +747,12 @@ def normalize_source_row(
     gold_probs, gold_label = gold_res
     tasks.append(
         CandidateTask(
-            record_uid=f"{Path(source_file).name}:{global_row_idx}:q0",
+            record_uid=build_task_record_uid(
+                source_file,
+                global_row_idx,
+                "q0",
+                config_fingerprint=config_fingerprint,
+            ),
             row_id=row_id,
             family_id=family_id,
             source_family=source_family,
@@ -737,6 +826,8 @@ def check_candidate_firewall(
     if task.family_id and _id_sha256(task.family_id) in registry.family_id_hashes:
         return False, "blocked_family_id_match"
 
+    parsed_state = _maybe_json(task.state)
+    parsed_instr = _maybe_json(task.instructions)
     st_canon = _canonical_json_str(task.state)
     if len(st_canon) >= 16 and _canonical_norm_sha256(task.state) in registry.state_hashes:
         return False, "blocked_canonical_state_match"
@@ -744,7 +835,25 @@ def check_candidate_firewall(
     if _sq_sha256(task.state, task.instructions) in registry.sq_hashes:
         return False, "blocked_canonical_sq_match"
 
-    for txt in (st_canon, q_str, f"{st_canon.lower()} || {q_str.lower()}"):
+    # Match eval_firewall.py's exact extractor (default sorted JSON) AND compact JSON serialization
+    fw_row_probe = {
+        "state": parsed_state,
+        "question": q_str if not isinstance(parsed_instr, Mapping) else None,
+        "questions": {task.qid: {"instructions": parsed_instr}},
+    }
+    fw_hashes, _ = extract_eval_firewall_fingerprints(fw_row_probe)
+    for fp in fw_hashes:
+        if fp in registry.text_fps:
+            return False, "blocked_eval_firewall_text_fp"
+
+    for txt in (
+        parsed_state,
+        st_canon,
+        parsed_instr,
+        q_str,
+        f"{normalize_text_for_hash(parsed_state)} || {normalize_text_for_hash(parsed_instr)}",
+        f"{st_canon.lower()} || {q_str.lower()}",
+    ):
         fp = text_fingerprint(txt)
         if fp and fp in registry.text_fps:
             return False, "blocked_eval_firewall_text_fp"
@@ -1087,33 +1196,77 @@ def _canonical_row_dict(task: CandidateTask, kd_res: Mapping[str, Any], kd_mode:
     }
 
 
-def write_parquet_atomic(rows: Sequence[Mapping[str, Any]], out_path: Path) -> str:
-    """Write KD rows atomically (`tmp` -> `os.replace`) and return SHA-256 hex digest."""
+def write_parquet_atomic(
+    rows: Iterable[Mapping[str, Any]],
+    out_path: Path,
+    *,
+    batch_size: int = 512,
+) -> str:
+    """Stream KD rows into Parquet atomically (`tmp` -> `os.replace`) and return SHA-256 hex digest."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}")
-    cols: dict[str, list[Any]] = {field.name: [] for field in QWEN4_KD_PARQUET_SCHEMA}
-    for r in rows:
-        for field in QWEN4_KD_PARQUET_SCHEMA:
-            cols[field.name].append(r.get(field.name))
-    table = pa.table(cols, schema=QWEN4_KD_PARQUET_SCHEMA)
-    pq.write_table(table, tmp_path, compression="zstd")
-    os.replace(tmp_path, out_path)
+    bs = max(1, int(batch_size))
+    wrote_any = False
+    try:
+        with pq.ParquetWriter(tmp_path, QWEN4_KD_PARQUET_SCHEMA, compression="zstd") as writer:
+            buf: list[Mapping[str, Any]] = []
+            for r in rows:
+                buf.append(r)
+                if len(buf) >= bs:
+                    cols = {field.name: [row.get(field.name) for row in buf] for field in QWEN4_KD_PARQUET_SCHEMA}
+                    writer.write_table(pa.table(cols, schema=QWEN4_KD_PARQUET_SCHEMA))
+                    wrote_any = True
+                    buf.clear()
+            if buf or not wrote_any:
+                cols = {field.name: [row.get(field.name) for row in buf] for field in QWEN4_KD_PARQUET_SCHEMA}
+                writer.write_table(pa.table(cols, schema=QWEN4_KD_PARQUET_SCHEMA))
+        os.replace(tmp_path, out_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
     return file_sha256(out_path)
 
 
-def _load_checkpoint(ckpt_path: Path) -> dict[str, dict[str, Any]]:
+def _load_checkpoint(ckpt_path: Path) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Load checkpoint JSONL, repair unterminated trailing writes, and skip `http_error:*` in completed set."""
     done: dict[str, dict[str, Any]] = {}
     if not ckpt_path.is_file():
-        return done
-    with ckpt_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            uid = str(obj.get("record_uid") or "")
-            if uid:
-                done[uid] = obj
-    return done
+        return done, set()
+
+    raw_bytes = ckpt_path.read_bytes()
+    if not raw_bytes:
+        return done, set()
+
+    if not raw_bytes.endswith(b"\n"):
+        last_nl = raw_bytes.rfind(b"\n")
+        tail = raw_bytes[last_nl + 1 :]
+        if tail.strip():
+            try:
+                tail_obj = json.loads(tail.decode("utf-8"))
+                if not isinstance(tail_obj, Mapping):
+                    raise ValueError("Trailing checkpoint line is not a JSON object")
+                raw_bytes = raw_bytes + b"\n"
+                ckpt_path.write_bytes(raw_bytes)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                raw_bytes = raw_bytes[: last_nl + 1] if last_nl >= 0 else b""
+                ckpt_path.write_bytes(raw_bytes)
+
+    for line in raw_bytes.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        if not isinstance(obj, Mapping):
+            raise ValueError("Checkpoint line must be a JSON object")
+        uid = str(obj.get("record_uid") or "")
+        if uid:
+            done[uid] = dict(obj)
+
+    completed_uids = {
+        uid
+        for uid, rec in done.items()
+        if not str(rec.get("reason") or "").startswith("http_error:")
+    }
+    return done, completed_uids
 
 
 def _count_rows_in_file(path: Path) -> int:
@@ -1135,6 +1288,7 @@ def collect_firewall_cleared_tasks(
     min_options: int = 0,
     source_filter_keywords: Sequence[str] = (),
     seed: int = 20261204,
+    config_fingerprint: str = "",
 ) -> tuple[list[CandidateTask], dict[str, int]]:
     """Stream inputs, enforce fail-closed firewall BEFORE any teacher call, and return cleared tasks."""
     cleared: list[CandidateTask] = []
@@ -1154,7 +1308,12 @@ def collect_firewall_cleared_tasks(
 
         file_candidates: list[CandidateTask] = []
         for idx, raw_row in enumerate(_iter_records_any(p)):
-            tasks = normalize_source_row(raw_row, global_row_idx=idx, source_file=str(p))
+            tasks = normalize_source_row(
+                raw_row,
+                global_row_idx=idx,
+                source_file=str(p),
+                config_fingerprint=config_fingerprint,
+            )
             for task in tasks:
                 fw_stats["scanned_subquestions"] += 1
                 if only_kinds and task.kind not in only_kinds:
@@ -1219,14 +1378,32 @@ def run_kd_factory(
     man_path = Path(manifest_json).expanduser() if manifest_json else out_parquet.with_suffix(".manifest.json")
     sha_path = out_parquet.with_suffix(out_parquet.suffix + ".sha256")
 
-    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    ckpt_map = _load_checkpoint(ckpt_path)
-    resumed_count = sum(1 for t in tasks if t.record_uid in ckpt_map)
+    cfg_fp = compute_generation_config_fingerprint(
+        mode=mode,
+        model_name=model_name,
+        min_valid_mass=min_valid_mass,
+        cot_max_tokens=cot_max_tokens,
+        cot_min_options=cot_min_options,
+        cot_label_smoothing=cot_label_smoothing,
+        cot_for_vision=cot_for_vision,
+    )
 
-    pending_tasks = [t for t in tasks if t.record_uid not in ckpt_map]
+    def _effective_uid(task: CandidateTask) -> str:
+        return task.record_uid if task.record_uid.endswith(f":{cfg_fp}") else f"{task.record_uid}:{cfg_fp}"
+
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    ckpt_map, completed_uids = _load_checkpoint(ckpt_path)
+    resumed_count = sum(1 for t in tasks if _effective_uid(t) in completed_uids)
+
+    pending_tasks = [t for t in tasks if _effective_uid(t) not in completed_uids]
     gen_stats: dict[str, int] = collections.Counter()
     gen_stats["total_cleared_tasks"] = len(tasks)
     gen_stats["resumed_from_checkpoint"] = resumed_count
+    gen_stats["retried_http_errors"] = sum(
+        1
+        for t in tasks
+        if _effective_uid(t) in ckpt_map and _effective_uid(t) not in completed_uids
+    )
 
     wall_latencies_ms: list[float] = []
     prompt_toks_total = 0
@@ -1238,6 +1415,7 @@ def run_kd_factory(
     ckpt_lock = threading.Lock()
 
     def _process_one(task: CandidateTask) -> tuple[CandidateTask, dict[str, Any]]:
+        eff_uid = _effective_uid(task)
         kd_mode = resolve_kd_mode(
             task,
             requested_mode=mode,
@@ -1261,7 +1439,7 @@ def run_kd_factory(
             wall_ms, resp = post_fn(base_url, payload)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             return task, {
-                "record_uid": task.record_uid,
+                "record_uid": eff_uid,
                 "status": "rejected",
                 "reason": f"http_error:{type(exc).__name__}",
                 "kd_mode": kd_mode,
@@ -1284,7 +1462,7 @@ def run_kd_factory(
         g_s = float(tm.get("predicted_per_second") or 0.0)
 
         entry: dict[str, Any] = {
-            "record_uid": task.record_uid,
+            "record_uid": eff_uid,
             "status": "accepted" if res["ok"] else "rejected",
             "reason": str(res.get("reason") or "ok"),
             "kd_mode": kd_mode,
@@ -1308,56 +1486,46 @@ def run_kd_factory(
             entry["valid_mass"] = res["valid_mass"]
         return task, entry
 
-    def _build_accepted_rows() -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
+    def _iter_accepted_rows() -> Iterable[dict[str, Any]]:
         for t in tasks:
-            rec = ckpt_map.get(t.record_uid)
+            rec = ckpt_map.get(_effective_uid(t))
             if rec and rec.get("status") == "accepted":
-                rows.append(_canonical_row_dict(t, rec, str(rec["kd_mode"]), target_models))
-        return rows
+                yield _canonical_row_dict(t, rec, str(rec["kd_mode"]), target_models)
+
+    def _record_entry(task: CandidateTask, entry: dict[str, Any], ckpt_fh: Any, idx: int) -> None:
+        eff_uid = _effective_uid(task)
+        ckpt_map[eff_uid] = entry
+        ckpt_fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        ckpt_fh.flush()
+        if flush_every > 0 and (idx % flush_every == 0):
+            os.fsync(ckpt_fh.fileno())
+        gen_stats["newly_processed"] += 1
+        if entry.get("wall_ms"):
+            wall_latencies_ms.append(float(entry["wall_ms"]))
+        nonlocal prompt_toks_total, gen_toks_total
+        prompt_toks_total += int(entry.get("prompt_tokens") or 0)
+        gen_toks_total += int(entry.get("gen_tokens") or 0)
+        if entry.get("prompt_tok_s"):
+            prompt_rates.append(float(entry["prompt_tok_s"]))
+        if entry.get("gen_tok_s"):
+            gen_rates.append(float(entry["gen_tok_s"]))
 
     with ckpt_path.open("a", encoding="utf-8") as ckpt_fh:
         if int(workers) <= 1:
             iterator: Iterable[tuple[CandidateTask, dict[str, Any]]] = (_process_one(t) for t in pending_tasks)
             for idx, (task, entry) in enumerate(iterator, 1):
-                ckpt_map[task.record_uid] = entry
-                ckpt_fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                ckpt_fh.flush()
-                gen_stats["newly_processed"] += 1
-                if entry.get("wall_ms"):
-                    wall_latencies_ms.append(float(entry["wall_ms"]))
-                prompt_toks_total += int(entry.get("prompt_tokens") or 0)
-                gen_toks_total += int(entry.get("gen_tokens") or 0)
-                if entry.get("prompt_tok_s"):
-                    prompt_rates.append(float(entry["prompt_tok_s"]))
-                if entry.get("gen_tok_s"):
-                    gen_rates.append(float(entry["gen_tok_s"]))
-                if flush_every > 0 and (idx % flush_every == 0):
-                    write_parquet_atomic(_build_accepted_rows(), out_parquet)
+                _record_entry(task, entry, ckpt_fh, idx)
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=int(workers)) as ex:
                 futs = [ex.submit(_process_one, t) for t in pending_tasks]
                 for idx, fut in enumerate(concurrent.futures.as_completed(futs), 1):
                     task, entry = fut.result()
                     with ckpt_lock:
-                        ckpt_map[task.record_uid] = entry
-                        ckpt_fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                        ckpt_fh.flush()
-                        gen_stats["newly_processed"] += 1
-                        if entry.get("wall_ms"):
-                            wall_latencies_ms.append(float(entry["wall_ms"]))
-                        prompt_toks_total += int(entry.get("prompt_tokens") or 0)
-                        gen_toks_total += int(entry.get("gen_tokens") or 0)
-                        if entry.get("prompt_tok_s"):
-                            prompt_rates.append(float(entry["prompt_tok_s"]))
-                        if entry.get("gen_tok_s"):
-                            gen_rates.append(float(entry["gen_tok_s"]))
-                        if flush_every > 0 and (idx % flush_every == 0):
-                            write_parquet_atomic(_build_accepted_rows(), out_parquet)
+                        _record_entry(task, entry, ckpt_fh, idx)
 
     elapsed_s = max(1e-6, time.perf_counter() - t_start)
-    final_rows = _build_accepted_rows()
-    out_sha256 = write_parquet_atomic(final_rows, out_parquet)
+    # Materialize Parquet ONCE in a single streaming pass (eliminates O(N^2) rewriting)
+    out_sha256 = write_parquet_atomic(_iter_accepted_rows(), out_parquet)
     sha_path.write_text(f"{out_sha256}  {out_parquet.name}\n", encoding="utf-8")
 
     # Aggregate quality & rejection breakdown across all tasks in run
@@ -1366,7 +1534,7 @@ def run_kd_factory(
     by_mode: dict[str, dict[str, Any]] = collections.defaultdict(lambda: {"accepted": 0, "agrees": 0, "masses": []})
     by_type: dict[str, dict[str, Any]] = collections.defaultdict(lambda: {"accepted": 0, "agrees": 0})
     for t in tasks:
-        rec = ckpt_map.get(t.record_uid)
+        rec = ckpt_map.get(_effective_uid(t))
         if not rec:
             continue
         if rec.get("status") == "accepted":
@@ -1386,7 +1554,17 @@ def run_kd_factory(
             gen_stats[f"rejected_{reason_key}"] += 1
 
     rows_per_sec = len(pending_tasks) / elapsed_s if pending_tasks else 0.0
-    accepted_rows_per_sec = sum(1 for t in pending_tasks if (ckpt_map.get(t.record_uid) or {}).get("status") == "accepted") / elapsed_s if pending_tasks else 0.0
+    accepted_rows_per_sec = (
+        sum(
+            1
+            for t in pending_tasks
+            if (ckpt_map.get(_effective_uid(t)) or {}).get("status") == "accepted"
+        )
+        / elapsed_s
+        if pending_tasks
+        else 0.0
+    )
+    accepted_row_count = gen_stats["accepted"]
     total_toks = prompt_toks_total + gen_toks_total
     tok_per_sec = total_toks / elapsed_s if total_toks > 0 else 0.0
     eta_50k_hours = (50_000.0 / rows_per_sec / 3600.0) if rows_per_sec > 0 else 0.0
@@ -1442,7 +1620,7 @@ def run_kd_factory(
         },
         "output_parquet": {
             "path": str(out_parquet),
-            "row_count": len(final_rows),
+            "row_count": accepted_row_count,
             "size_bytes": out_parquet.stat().st_size if out_parquet.is_file() else 0,
             "sha256": out_sha256,
             "sha256_file": str(sha_path),
@@ -1474,6 +1652,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--sealed-gate", type=Path, default=None, help="Path to sealed_gate.jsonl for firewall exclusion.")
     ap.add_argument("--blocked-manifest", action="append", default=[], type=Path, help="Additional blocked eval manifest(s) (repeatable).")
     ap.add_argument("--eval-firewall", type=Path, default=None, help="Path to eval_firewall_v1.json.")
+    ap.add_argument(
+        "--allow-unprotected-no-firewall",
+        action="store_true",
+        help="Explicit opt-out allowing execution with zero blocked eval registries (isolated testing only).",
+    )
     ap.add_argument("--exclude-seed9115", action=argparse.BooleanOptionalAction, default=None, help="Force/disable seed=9115 300-row holdout (default: auto for stage3/allow380).")
     ap.add_argument("--required-license-tier", choices=("commercial_clean", "research_kd"), default=None)
     ap.add_argument("--max-tasks", type=int, default=0)
@@ -1495,19 +1678,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "herb-380m" in args.target_models.lower():
         raise ValueError("herb-380m is delisted; target_models must target herb-150m and/or eg2-omni-vqa only.")
 
+    explicit_reg = any(
+        (args.fixed1k is not None, args.sealed_gate is not None, bool(args.blocked_manifest), args.eval_firewall is not None)
+    )
+    fixed1k_path = args.fixed1k
+    sealed_gate_path = args.sealed_gate
+    eval_firewall_path = args.eval_firewall
+    if not explicit_reg and not args.allow_unprotected_no_firewall:
+        defaults = resolve_default_registry_paths()
+        fixed1k_path = defaults["fixed1k_path"]
+        sealed_gate_path = defaults["sealed_gate_path"]
+        eval_firewall_path = defaults["eval_firewall_path"]
+
+    registry = build_blocked_registry(
+        fixed1k_path=fixed1k_path,
+        sealed_gate_path=sealed_gate_path,
+        blocked_manifests=args.blocked_manifest,
+        eval_firewall_path=eval_firewall_path,
+        allow_unprotected_no_firewall=args.allow_unprotected_no_firewall,
+    )
+
     if not args.skip_health_check:
         health = _http_get_json(f"{args.base_url.rstrip('/')}/health")
         if health.get("status") != "ok":
             raise RuntimeError(f"Unexpected teacher server health from {args.base_url}: {health}")
 
-    registry = build_blocked_registry(
-        fixed1k_path=args.fixed1k,
-        sealed_gate_path=args.sealed_gate,
-        blocked_manifests=args.blocked_manifest,
-        eval_firewall_path=args.eval_firewall,
-    )
     only_kinds = frozenset(k.strip().lower() for k in args.only_kinds.split(",") if k.strip())
     src_kws = [k.strip() for k in args.source_keywords.split(",") if k.strip()]
+    cfg_fp = compute_generation_config_fingerprint(
+        mode=args.mode,
+        model_name=args.model,
+        min_valid_mass=args.min_valid_mass,
+        cot_max_tokens=args.cot_max_tokens,
+        cot_min_options=args.cot_min_options,
+        cot_label_smoothing=args.cot_label_smoothing,
+        cot_for_vision=args.cot_for_vision,
+    )
 
     tasks, fw_stats = collect_firewall_cleared_tasks(
         args.inputs,
@@ -1520,6 +1726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_options=args.min_options,
         source_filter_keywords=src_kws,
         seed=args.seed,
+        config_fingerprint=cfg_fp,
     )
     manifest = run_kd_factory(
         tasks=tasks,

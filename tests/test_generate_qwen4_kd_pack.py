@@ -428,11 +428,13 @@ def test_mixed_text_vqa_score_roundtrip_and_resume(tmp_path: Path) -> None:
         out_pq = tmp_path / "qwen4_kd_out.parquet"
 
         # Pre-seed checkpoint for txt_choice_4 to verify resume skips it (0 redundant calls)
+        cfg_fp = qkd.compute_generation_config_fingerprint(mode="auto", model_name="qwen4")
+        seeded_uid = qkd.build_task_record_uid(text_pq, 0, "q0", config_fingerprint=cfg_fp)
         ckpt_path = out_pq.with_suffix(".ckpt.jsonl")
         ckpt_path.write_text(
             json.dumps(
                 {
-                    "record_uid": "text_train.parquet:0:q0",
+                    "record_uid": seeded_uid,
                     "status": "accepted",
                     "reason": "ok",
                     "kd_mode": "1tok_logprob",
@@ -460,6 +462,7 @@ def test_mixed_text_vqa_score_roundtrip_and_resume(tmp_path: Path) -> None:
                 "auto",
                 "--flush-every",
                 "2",
+                "--allow-unprotected-no-firewall",
             ]
         )
         assert rc == 0
@@ -504,3 +507,268 @@ def test_mixed_text_vqa_score_roundtrip_and_resume(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_same_basename_multifile_record_uid_and_config_isolation(tmp_path: Path) -> None:
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    # Same basename ("train.parquet"), same row index 0, same qid ("q0") across Tern and flat formats
+    pq_a = dir_a / "train.parquet"
+    pq_b = dir_b / "train.parquet"
+    _write_parquet(
+        pq_a,
+        [
+            {
+                "id": "row_shared_0",
+                "source_family": "clean_a",
+                "state": "Context A for same-basename isolation.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Is A valid?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            }
+        ],
+    )
+    _write_parquet(
+        pq_b,
+        [
+            {
+                "uid": "row_shared_0",
+                "source": "clean_b",
+                "question_type": "noul",
+                "state": "Context B for flat-row isolation.",
+                "question": "Is B valid?",
+                "options_json": json.dumps({"false": "No", "true": "Yes"}),
+                "gold_key": "true",
+            }
+        ],
+    )
+
+    reg = qkd.build_blocked_registry(allow_unprotected_no_firewall=True)
+    tasks, _ = qkd.collect_firewall_cleared_tasks([pq_a, pq_b], registry=reg)
+    assert len(tasks) == 2
+    assert tasks[0].record_uid != tasks[1].record_uid
+
+    calls: list[dict[str, Any]] = []
+
+    def _post_fn(_url: str, payload: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        calls.append(payload)
+        if payload["max_tokens"] > 1:
+            return 5.0, _cot_response("Reason.\nFINAL: A", final_token="A", top_logprobs=[{"token": " A", "logprob": -0.01}])
+        return 2.0, _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.5}], content="A")
+
+    out_pq = tmp_path / "iso.parquet"
+    ckpt = tmp_path / "iso.ckpt.jsonl"
+    man1 = qkd.run_kd_factory(
+        tasks=tasks,
+        out_parquet=out_pq,
+        checkpoint_jsonl=ckpt,
+        mode="1tok_logprob",
+        model_name="qwen4-v1",
+        post_fn=_post_fn,
+    )
+    assert man1["generation_stats"]["accepted"] == 2
+    assert len(calls) == 2
+
+    # Same config resumes cleanly with 0 new teacher calls
+    man_same = qkd.run_kd_factory(
+        tasks=tasks,
+        out_parquet=out_pq,
+        checkpoint_jsonl=ckpt,
+        mode="1tok_logprob",
+        model_name="qwen4-v1",
+        post_fn=_post_fn,
+    )
+    assert man_same["generation_stats"]["resumed_from_checkpoint"] == 2
+    assert len(calls) == 2
+
+    # Changed mode or model invalidates config fingerprint and re-generates (no stale reuse)
+    man_cot = qkd.run_kd_factory(
+        tasks=tasks,
+        out_parquet=out_pq,
+        checkpoint_jsonl=ckpt,
+        mode="brief_cot",
+        model_name="qwen4-v1",
+        post_fn=_post_fn,
+    )
+    assert man_cot["generation_stats"]["resumed_from_checkpoint"] == 0
+    assert man_cot["generation_stats"]["newly_processed"] == 2
+    assert len(calls) == 4
+
+
+def test_eval_firewall_default_json_dict_state_match(tmp_path: Path) -> None:
+    from testforge.eval.eval_firewall import build_firewall_index
+
+    # Build EvalFirewallIndex from a structured dict state (uses default json.dumps with spaces)
+    sealed_dir = tmp_path / "eval_harness" / "span_eval_sealed_v1"
+    sealed_dir.mkdir(parents=True)
+    sealed_dict = {"z_key": "confidential state payload alpha", "a_key": 7, "nested": {"k": "v"}}
+    (sealed_dir / "manifest_sealed_v1.jsonl").write_text(
+        json.dumps({"case_id": "sealed_dict_001", "state": sealed_dict}) + "\n",
+        encoding="utf-8",
+    )
+    fw_idx = build_firewall_index(tmp_path)
+    fw_path = tmp_path / "eval_firewall_v1.json"
+    fw_idx.save(fw_path)
+
+    # Candidate training parquet stores the same dict as compact JSON with reordered keys & fresh ID
+    in_pq = tmp_path / "train.parquet"
+    compact_reordered = json.dumps({"nested": {"k": "v"}, "a_key": 7, "z_key": "confidential state payload alpha"}, separators=(",", ":"))
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": "fresh_unlisted_id_1",
+                "source": "clean_train",
+                "state": compact_reordered,
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Totally different question?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            },
+            {
+                "id": "fresh_clean_id_2",
+                "source": "clean_train",
+                "state": json.dumps({"clean": "unseen training context payload"}, separators=(",", ":")),
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Is clean item valid?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            },
+        ],
+    )
+
+    reg = qkd.build_blocked_registry(eval_firewall_path=fw_path)
+    tasks, fw_stats = qkd.collect_firewall_cleared_tasks([in_pq], registry=reg)
+    assert len(tasks) == 1
+    assert tasks[0].row_id == "fresh_clean_id_2"
+    assert fw_stats.get("blocked_blocked_eval_firewall_text_fp", 0) == 1
+
+
+def test_fail_closed_empty_registry_without_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TESTFORGE_BUCKET_ROOT", str(tmp_path / "empty_bucket"))
+    in_pq = tmp_path / "train.parquet"
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": "c0",
+                "state": "Simple clean state text.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Valid?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            }
+        ],
+    )
+    out_pq = tmp_path / "out.parquet"
+
+    with pytest.raises(ValueError, match="Fail-closed firewall requires"):
+        qkd.build_blocked_registry()
+
+    with pytest.raises(ValueError, match="Fail-closed firewall requires"):
+        qkd.main(["--input", str(in_pq), "--out-parquet", str(out_pq), "--skip-health-check"])
+
+
+def test_interrupted_jsonl_repair_corrupt_fail_and_http_error_retry(tmp_path: Path) -> None:
+    import urllib.error
+
+    # 1. Torn trailing fragment (unterminated) is repaired & newline restored
+    ckpt_repair = tmp_path / "repair.ckpt.jsonl"
+    valid_line = json.dumps({"record_uid": "u0", "status": "accepted", "reason": "ok"})
+    ckpt_repair.write_bytes((valid_line + "\n" + '{"record_uid":"torn_u1","sta').encode("utf-8"))
+    entries, completed = qkd._load_checkpoint(ckpt_repair)
+    assert list(entries.keys()) == ["u0"]
+    assert completed == {"u0"}
+    assert ckpt_repair.read_bytes().endswith(b"\n")
+
+    # 2. Valid trailing JSON line missing '\n' is preserved and '\n' restored
+    ckpt_no_nl = tmp_path / "no_nl.ckpt.jsonl"
+    ckpt_no_nl.write_bytes(valid_line.encode("utf-8"))
+    entries2, completed2 = qkd._load_checkpoint(ckpt_no_nl)
+    assert completed2 == {"u0"}
+    assert ckpt_no_nl.read_bytes().endswith(b"\n")
+
+    # 3. Corrupted newline-terminated record MUST still fail loudly
+    ckpt_corrupt = tmp_path / "corrupt.ckpt.jsonl"
+    ckpt_corrupt.write_bytes(b'{"broken": \n')
+    with pytest.raises(json.JSONDecodeError):
+        qkd._load_checkpoint(ckpt_corrupt)
+
+    # 4. http_error:* is NOT in completed skip set so resume retries transient teacher failures
+    in_pq = tmp_path / "retry.parquet"
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": "r0",
+                "state": "Row zero context text.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Q0?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            },
+            {
+                "id": "r1",
+                "state": "Row one context text.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Q1?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            },
+        ],
+    )
+    reg = qkd.build_blocked_registry(allow_unprotected_no_firewall=True)
+    tasks, _ = qkd.collect_firewall_cleared_tasks([in_pq], registry=reg)
+
+    call_count = 0
+
+    def _flaky_post(_url: str, payload: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        nonlocal call_count
+        call_count += 1
+        if "Q1?" in str(payload["messages"]) and call_count == 2:
+            raise urllib.error.URLError("transient 503")
+        return 2.0, _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.6}], content="A")
+
+    out_pq = tmp_path / "retry_out.parquet"
+    ckpt_retry = tmp_path / "retry_out.ckpt.jsonl"
+    man1 = qkd.run_kd_factory(tasks=tasks, out_parquet=out_pq, checkpoint_jsonl=ckpt_retry, post_fn=_flaky_post)
+    assert man1["generation_stats"]["accepted"] == 1
+    assert man1["generation_stats"]["rejected_http_error"] == 1
+    assert pq.read_table(out_pq).num_rows == 1
+
+    # Resume: r0 skipped, r1 retried and accepted!
+    man2 = qkd.run_kd_factory(tasks=tasks, out_parquet=out_pq, checkpoint_jsonl=ckpt_retry, post_fn=_flaky_post)
+    assert call_count == 3  # 2 on run1 + only 1 retry on run2
+    assert man2["generation_stats"]["resumed_from_checkpoint"] == 1
+    assert man2["generation_stats"]["retried_http_errors"] == 1
+    assert man2["generation_stats"]["accepted"] == 2
+    assert pq.read_table(out_pq).num_rows == 2
+
+
+def test_single_pass_non_quadratic_parquet_materialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    in_pq = tmp_path / "many.parquet"
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": f"m_{i}",
+                "state": f"Training context number {i} for streaming parquet write.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": f"Question {i}?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            }
+            for i in range(10)
+        ],
+    )
+    reg = qkd.build_blocked_registry(allow_unprotected_no_firewall=True)
+    tasks, _ = qkd.collect_firewall_cleared_tasks([in_pq], registry=reg)
+
+    write_calls = 0
+    orig_write = qkd.write_parquet_atomic
+
+    def _counting_write(rows, out_path, **kwargs):
+        nonlocal write_calls
+        write_calls += 1
+        return orig_write(rows, out_path, **kwargs)
+
+    monkeypatch.setattr(qkd, "write_parquet_atomic", _counting_write)
+
+    def _ok_post(_url: str, _payload: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        return 1.0, _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.6}], content="A")
+
+    out_pq = tmp_path / "streamed.parquet"
+    man = qkd.run_kd_factory(tasks=tasks, out_parquet=out_pq, flush_every=1, post_fn=_ok_post)
+    assert man["generation_stats"]["accepted"] == 10
+    assert write_calls == 1
+    assert pq.read_table(out_pq).num_rows == 10
