@@ -1078,7 +1078,8 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
     assert.equal(seen.at(-1).url, "https://omninext.example/v1/systemone");
     assert.equal(seen.at(-1).formReq.model, "herb-omni-next");
 
-    // (e) Compressed zstd with TypeSafe-Danger-Zone-Audio + X-Herb-Model: herb-hybrid -> herb-omni-next
+    // (e) Compressed zstd with TypeSafe-Danger-Zone-Audio + X-Herb-Model: herb-hybrid fails closed (415) without calling origin
+    const countBeforeZstd = seen.length;
     const rZstd = await worker.fetch(
       new Request("https://herb.ericlewis.ai/v1/systemone", {
         method: "POST",
@@ -1093,9 +1094,257 @@ test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybri
       ENV_FULL,
       CTX,
     );
-    assert.equal(rZstd.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
-    assert.equal(rZstd.headers.get("X-Herb-Route-Reason"), "multimodal_payload");
-    assert.equal(seen.at(-1).url, "https://omninext.example/v1/systemone");
+    assert.equal(rZstd.status, 415);
+    assert.equal(seen.length, countBeforeZstd);
+    const zstdErr = await rZstd.json();
+    assert.match(zstdErr.detail, /canonical model ID/i);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipart X-Herb-Model, gzip & oversized streams", async () => {
+  const ENV_FULL = {
+    ...ENV,
+    HERB_380M_ENDPOINT_URL: "https://herb380m.example/",
+    HERB_OMNI_V3_ENDPOINT_URL: "https://omniv3.example/",
+    HERB_OMNI_NEXT_ENDPOINT_URL: "https://omninext.example/",
+  };
+
+  const ACCEPTED_CANONICAL_BY_ORIGIN = new Map([
+    ["https://primary.example", new Set(["herb-150m"])],
+    ["https://herb380m.example", new Set(["herb-380m"])],
+    ["https://omni.example", new Set(["herb-omni", "herb-omni-340m"])],
+    ["https://omniv3.example", new Set(["herb-omni-v3"])],
+    ["https://omninext.example", new Set(["herb-omni-next"])],
+  ]);
+
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const parsedUrl = new URL(String(url));
+    const origin = parsedUrl.origin;
+    const allowed = ACCEPTED_CANONICAL_BY_ORIGIN.get(origin) || new Set();
+    const headers = new Headers(init?.headers);
+    const headerModel = headers.get("x-herb-model");
+
+    let bodyModel = null;
+    let bodyJson = null;
+    let formReq = null;
+    if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
+      try {
+        bodyJson = JSON.parse(new TextDecoder().decode(init.body));
+        if (typeof bodyJson?.model === "string") {
+          bodyModel = bodyJson.model;
+        }
+      } catch {
+        bodyJson = null;
+      }
+    } else if (init?.body instanceof FormData) {
+      const rp = init.body.get("request");
+      formReq = typeof rp === "string" ? JSON.parse(rp) : null;
+      if (typeof formReq?.model === "string") {
+        bodyModel = formReq.model;
+      }
+    }
+
+    seen.push({ url: String(url), origin, path: parsedUrl.pathname, bodyModel, headerModel, bodyJson, formReq });
+
+    if (bodyModel !== null && !allowed.has(bodyModel)) {
+      return new Response(JSON.stringify({ detail: `Unknown model: ${bodyModel}` }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (headerModel !== null && !allowed.has(headerModel)) {
+      return new Response(JSON.stringify({ detail: `Unknown header model: ${headerModel}` }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    return new Response(JSON.stringify({ ok: true, answers: { q: { type: "noul", noul: 0.9 } } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    installMockCaches();
+
+    // 1. Direct /v1/decide & /v1/systemone with X-Herb-Model: herb-hybrid MUST inspect JSON body even without Danger-Zone headers
+    for (const path of ["/v1/decide", "/v1/systemone"]) {
+      // Pure text with X-Herb-Model: herb-hybrid & omitted body model -> herb-380m (strict origin accepts X-Herb-Model: herb-380m)
+      const rTxtHdr = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Herb-Model": "herb-hybrid",
+            "Cache-Control": "no-store",
+          },
+          body: JSON.stringify({ state: "plain text", questions: { q: { type: "noul" } } }),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rTxtHdr.status, 200);
+      assert.equal(rTxtHdr.headers.get("X-Herb-Routed-Target"), "herb-380m");
+      assert.equal(rTxtHdr.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
+      assert.equal(seen.at(-1).origin, "https://herb380m.example");
+      assert.equal(seen.at(-1).headerModel, "herb-380m");
+
+      // Multimodal image / audio / box WITHOUT Danger-Zone headers + X-Herb-Model: herb-hybrid -> herb-omni-next
+      for (const [label, payload] of [
+        ["image-assets", { state: "<img1>", assets: { img1: { type: "image", format: "png", data_base64: "AA" } }, questions: { q: { type: "noul" } } }],
+        ["audio", { state: "clip", audio: "AA==", questions: { q: { type: "noul" } } }],
+        ["box", { state: "find it", questions: { b: { type: "box", instructions: "box" } } }],
+      ]) {
+        const rMmHdr = await worker.fetch(
+          new Request(`https://herb.ericlewis.ai${path}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Herb-Model": "herb-hybrid",
+              "Cache-Control": "no-store",
+            },
+            body: JSON.stringify(payload),
+          }),
+          ENV_FULL,
+          CTX,
+        );
+        assert.equal(rMmHdr.status, 200, `${path} ${label} should succeed`);
+        assert.equal(rMmHdr.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
+        assert.equal(rMmHdr.headers.get("X-Herb-Route-Reason"), "multimodal_payload");
+        assert.equal(seen.at(-1).origin, "https://omninext.example");
+        assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+      }
+
+      // Same with body model: "herb-auto" & X-Herb-Model: "herb-auto", plus "herb-hybrid-fast"
+      const rDirectBox = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Herb-Model": "herb-auto",
+            "Cache-Control": "no-store",
+          },
+          body: JSON.stringify({ model: "herb-auto", state: "locate", questions: { b: { type: "box", instructions: "cat" } } }),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rDirectBox.status, 200);
+      assert.equal(seen.at(-1).origin, "https://omninext.example");
+      assert.equal(seen.at(-1).bodyModel, "herb-omni-next");
+      assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+
+      const rDirectFast = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Herb-Model": "herb-hybrid-fast",
+            "Cache-Control": "no-store",
+          },
+          body: JSON.stringify({ model: "herb-hybrid-fast", state: "fast pure text", questions: { q: { type: "noul" } } }),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rDirectFast.status, 200);
+      assert.equal(seen.at(-1).origin, "https://primary.example");
+      assert.equal(seen.at(-1).bodyModel, "herb-150m");
+      assert.equal(seen.at(-1).headerModel, "herb-150m");
+    }
+
+    // 2. Multipart /v1/systemone WITH and WITHOUT X-Herb-Model rewrites request part + header cleanly for strict origin
+    for (const withHeader of [false, true]) {
+      for (const alias of ["herb-hybrid", "herb-auto", "herb-hybrid-fast", "herb-omni-v4"]) {
+        const fd = new FormData();
+        fd.append("request", JSON.stringify({ model: alias, state: "mp strict", questions: { q: { type: "noul" } } }));
+        fd.append("clip", new Blob(["wav"], { type: "audio/wav" }), "clip.wav");
+        const headers = withHeader ? { "X-Herb-Model": alias } : {};
+        const rMp = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers,
+            body: fd,
+          }),
+          ENV_FULL,
+          CTX,
+        );
+        assert.equal(rMp.status, 200, `multipart alias=${alias} withHeader=${withHeader}`);
+        assert.equal(rMp.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
+        assert.equal(seen.at(-1).origin, "https://omninext.example");
+        assert.equal(seen.at(-1).bodyModel, "herb-omni-next");
+        if (withHeader) {
+          assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+        }
+      }
+    }
+
+    // Header X-Herb-Model: herb-hybrid + multipart request part carrying model: "herb-latest"
+    const fdDropin = new FormData();
+    fdDropin.append("request", JSON.stringify({ model: "herb-latest", state: "mp dropin", questions: { q: { type: "noul" } } }));
+    fdDropin.append("img", new Blob(["png"], { type: "image/png" }), "img.png");
+    const rMpDropin = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "X-Herb-Model": "herb-hybrid" },
+        body: fdDropin,
+      }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rMpDropin.status, 200);
+    assert.equal(seen.at(-1).bodyModel, "herb-omni-next");
+    assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+
+    // 3. Compressed (Content-Encoding: gzip/br/deflate) and oversized streamed paths MUST fail closed (415) without calling origin
+    const countBeforeFailClosed = seen.length;
+    for (const [path, headers] of [
+      ["/v1/systemone", { "Content-Type": "application/json", "Content-Encoding": "gzip", "X-Herb-Model": "herb-hybrid" }],
+      ["/v1/systemone", { "Content-Type": "application/json", "Content-Encoding": "br", "X-Herb-Model": "herb-auto" }],
+      ["/v1/systemone", { "Content-Type": "application/json", "Content-Encoding": "deflate", "X-Herb-Model": "herb-omni-v4" }],
+      ["/v1/decide", { "Content-Type": "application/json", "Content-Encoding": "gzip", "X-Herb-Model": "herb-hybrid-fast" }],
+      ["/v1/systemone", { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": "herb-hybrid" }],
+      ["/v1/decide", { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": "herb-hybrid" }],
+      ["/v1/systemone", { "Content-Type": "multipart/form-data; boundary=x", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": "herb-hybrid" }],
+    ]) {
+      const rErr = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, {
+          method: "POST",
+          headers,
+          body: new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rErr.status, 415, `${path} ${JSON.stringify(headers)} should fail closed 415`);
+      assert.equal(rErr.headers.get("Access-Control-Allow-Origin"), "*");
+      const errBody = await rErr.json();
+      assert.match(errBody.detail, /uncompressed JSON|canonical model ID/i);
+    }
+    assert.equal(seen.length, countBeforeFailClosed);
+
+    // Canonical model ID over gzip streams cleanly to strict origin
+    const rCanonGzip = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "gzip",
+          "X-Herb-Model": "herb-omni-next",
+        },
+        body: new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+      }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rCanonGzip.status, 200);
+    assert.equal(seen.at(-1).origin, "https://omninext.example");
+    assert.equal(seen.at(-1).headerModel, "herb-omni-next");
   } finally {
     globalThis.fetch = origFetch;
   }

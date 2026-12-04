@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 ALLOWED_REMOTE_HOSTS: tuple[str, ...] = (
     "banana",
@@ -54,6 +56,18 @@ def _strip_host_decorators(host: str) -> str:
     return text.strip()
 
 
+def _sanitize_host_for_error(host: str) -> str:
+    """Return a safe hostname token for diagnostics without echoing URI schemes or userinfo."""
+    text = host.strip()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    text = text.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0]
+    text = text.split(":", 1)[0]
+    return text or "<empty>"
+
+
 def is_forbidden_host(host: str) -> bool:
     """Return True if host touches hands-off nodes (`bolt*`, `breeze*`)."""
     raw = host.strip().lower()
@@ -61,25 +75,52 @@ def is_forbidden_host(host: str) -> bool:
     return any(tok in raw or tok in norm for tok in FORBIDDEN_HOST_TOKENS)
 
 
+def resolve_local_hub_endpoint(environ: Mapping[str, str] | None = None) -> str:
+    """Return pinned `unix://<runtime>/rex/server.sock` endpoint for local `hub`."""
+    env_map = os.environ if environ is None else environ
+    runtime_dir = env_map.get("XDG_RUNTIME_DIR", "").strip()
+    if not runtime_dir:
+        runtime_dir = f"/run/user/{os.getuid()}"
+    socket_path = Path(runtime_dir) / "rex" / "server.sock"
+    endpoint = f"unix://{socket_path}"
+    if is_forbidden_host(endpoint):
+        raise ValueError(
+            f"Refusing forbidden runtime Rex endpoint directory: {_sanitize_host_for_error(runtime_dir)!r}"
+        )
+    return endpoint
+
+
+def build_subprocess_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return child env with `REX_SERVER` scrubbed so inherited overrides cannot hijack targets."""
+    env_map = os.environ if environ is None else environ
+    return {k: v for k, v in env_map.items() if k != "REX_SERVER"}
+
+
 def resolve_server_target(host: str) -> str | None:
-    """Validate host against blocklist/allowlist; return `-S` target or None for local hub."""
+    """Validate host against blocklist/allowlist; return `-S` label or None for local hub."""
     if not host or not host.strip():
         raise ValueError("Host cannot be empty")
+    safe_host = _sanitize_host_for_error(host)
     if is_forbidden_host(host):
-        raise ValueError(f"Refusing to touch forbidden hands-off host: {host!r}")
+        raise ValueError(f"Refusing to touch forbidden hands-off host: {safe_host!r}")
     norm = _strip_host_decorators(host)
     if norm in LOCAL_HUB_ALIASES:
         return None
     if norm in ALLOWED_REMOTE_HOSTS:
         return norm
     allowed = ", ".join(("hub", *ALLOWED_REMOTE_HOSTS))
-    raise ValueError(f"Unsupported Rex fleet host {host!r}; expected one of: {allowed}")
+    raise ValueError(f"Unsupported Rex fleet host {safe_host!r}; expected one of: {allowed}")
 
 
 def validate_env_spec(spec: str) -> str:
-    """Validate `--env` NAME or NAME=VALUE, unconditionally refusing secret-like keys."""
-    raw = spec.strip()
-    key = raw.split("=", 1)[0].strip()
+    """Validate `--env` NAME or NAME=VALUE, preserving VALUE whitespace verbatim."""
+    if "=" in spec:
+        key_raw, sep, val = spec.partition("=")
+        key = key_raw.strip()
+    else:
+        key = spec.strip()
+        sep = ""
+        val = ""
     if not key or not _ENV_KEY_RE.match(key):
         raise ValueError(f"Invalid --env identifier: {key!r}")
     if _SECRET_ENV_KEY_RE.search(key):
@@ -87,15 +128,13 @@ def validate_env_spec(spec: str) -> str:
             f"Refusing secret-like --env variable {key!r} "
             "(Rex persists --env with the terminal block; source secrets inside the shell instead)"
         )
-    return raw
+    return f"{key}{sep}{val}"
 
 
 def _rex_prefix(host: str) -> list[str]:
     server = resolve_server_target(host)
-    cmd = ["rex"]
-    if server is not None:
-        cmd.extend(["-S", server])
-    return cmd
+    endpoint = resolve_local_hub_endpoint() if server is None else server
+    return ["rex", "-S", endpoint]
 
 
 def build_status_argvs(host: str = "hub") -> list[list[str]]:
@@ -114,11 +153,16 @@ def build_hosts_argv(
     targets: Sequence[str] = (),
     json_output: bool = False,
 ) -> list[str]:
-    """Build `rex hosts` argv list (`list` or `check`) with blocklist check on targets."""
+    """Build `rex hosts` argv list (`list` or `check`); fail closed on empty `hosts check`."""
     if action not in ("list", "check"):
         raise ValueError(f"Unsupported hosts action: {action!r}")
     if targets and action != "check":
         raise ValueError("Host targets are only supported with `hosts check`")
+    if action == "check" and not targets:
+        raise ValueError(
+            "`hosts check` requires explicit allowed host target(s) "
+            "(refusing targetless probe of all Rex hosts)"
+        )
     argv = ["rex", "hosts", action]
     if json_output:
         argv.append("--json")
@@ -235,18 +279,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--host", default="hub", help="Target host (default: hub).")
     p_status.add_argument("--dry-run", action="store_true", help="Print exact rex argv lists without running.")
 
-    p_hosts = sub.add_parser("hosts", help="Run `rex hosts list` or `rex hosts check`.")
-    p_hosts.add_argument(
-        "action",
-        nargs="?",
-        default="list",
-        choices=("list", "check"),
-        help="Hosts action (default: list).",
-    )
+    p_hosts = sub.add_parser("hosts", help="Run `rex hosts list` or `rex hosts check <host>...`.")
     p_hosts.add_argument("--check", action="store_true", help="Alias for `hosts check`.")
     p_hosts.add_argument("--json", action="store_true", help="Output hosts as JSON.")
     p_hosts.add_argument("--dry-run", action="store_true", help="Print exact rex argv list without running.")
-    p_hosts.add_argument("targets", nargs="*", help="Optional Spark labels to check.")
+    p_hosts.add_argument(
+        "items",
+        nargs="*",
+        help="Sub-action (`list` or `check`) followed by explicit Spark target(s) for `check`.",
+    )
 
     p_run = sub.add_parser("run", help="Launch a guarded command in a Rex pane.")
     p_run.add_argument("--host", default="hub", help="Target host (hub or Spark name).")
@@ -306,16 +347,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.dry_run:
                 print(json.dumps(cmd_list))
                 return 0
+            child_env = build_subprocess_env()
             rc = 0
             for cmd in cmd_list:
-                res = subprocess.run(cmd, check=False)
+                res = subprocess.run(cmd, env=child_env, check=False)
                 if res.returncode != 0 and rc == 0:
                     rc = res.returncode
             return rc
 
         if args.subcommand == "hosts":
-            action = "check" if args.check else args.action
-            cmd = build_hosts_argv(action, targets=args.targets, json_output=args.json)
+            items = list(args.items)
+            if args.check:
+                action = "check"
+                targets = items[1:] if items and items[0] == "check" else items
+            elif items and items[0] in ("list", "check"):
+                action = items[0]
+                targets = items[1:]
+            elif items:
+                raise ValueError(
+                    f"Unsupported `hosts` action {items[0]!r}; expected `list` or `check <host>...`"
+                )
+            else:
+                action = "list"
+                targets = []
+            cmd = build_hosts_argv(action, targets=targets, json_output=args.json)
         elif args.subcommand == "run":
             cmd = build_run_argv(
                 args.command,
@@ -358,7 +413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(cmd))
         return 0
 
-    return subprocess.run(cmd, check=False).returncode
+    return subprocess.run(cmd, env=build_subprocess_env(), check=False).returncode
 
 
 if __name__ == "__main__":

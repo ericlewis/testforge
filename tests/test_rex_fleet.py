@@ -32,6 +32,7 @@ import rex_fleet  # noqa: E402
         "ssh://codex-bolt",
         "ssh://breeze",
         "ssh://user@bolt-1:22",
+        "ssh://user:password@bolt",
         "bolt.tail6b82b4.ts.net",
         "breeze.tail6b82b4.ts.net",
     ],
@@ -48,6 +49,24 @@ def test_forbidden_hosts_unconditionally_rejected(bad_host: str) -> None:
         rex_fleet.build_status_argvs(host=bad_host)
     with pytest.raises(ValueError, match="forbidden"):
         rex_fleet.build_hosts_argv("check", targets=[bad_host])
+
+
+def test_diagnostics_omit_raw_uri_and_userinfo() -> None:
+    with pytest.raises(ValueError) as exc_bolt:
+        rex_fleet.resolve_server_target("ssh://user:password@bolt")
+    msg_bolt = str(exc_bolt.value)
+    assert "'bolt'" in msg_bolt
+    assert "user" not in msg_bolt
+    assert "password" not in msg_bolt
+    assert "ssh://" not in msg_bolt
+
+    with pytest.raises(ValueError) as exc_unknown:
+        rex_fleet.resolve_server_target("ssh://user:password@unknown")
+    msg_unknown = str(exc_unknown.value)
+    assert "'unknown'" in msg_unknown
+    assert "user" not in msg_unknown
+    assert "password" not in msg_unknown
+    assert "ssh://" not in msg_unknown
 
 
 def test_unknown_host_rejected() -> None:
@@ -84,13 +103,21 @@ def test_secret_env_variables_unconditionally_rejected_without_leaking_values(
         "CUDA_VISIBLE_DEVICES=0",
         "HF_XET_HIGH_PERFORMANCE=1",
         "RUSTFLAGS=-C target-feature=+fp16",
+        "PS1=build> ",
+        "PADDED=  leading and trailing  ",
+        "EMPTY=",
         "OMP_NUM_THREADS",
     ],
 )
-def test_harmless_env_variables_allowed(safe_spec: str) -> None:
+def test_harmless_env_variables_allowed_and_preserve_whitespace(
+    monkeypatch: pytest.MonkeyPatch, safe_spec: str
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/rex-rt-safe")
     argv = rex_fleet.build_run_argv(["pytest", "-q"], env=[safe_spec])
     assert argv == [
         "rex",
+        "-S",
+        "unix:///tmp/rex-rt-safe/rex/server.sock",
         "run",
         "--focus=false",
         "--env",
@@ -101,8 +128,13 @@ def test_harmless_env_variables_allowed(safe_spec: str) -> None:
     ]
 
 
-def test_run_argv_construction_local_hub_vs_remote_spark_and_flags() -> None:
-    # Local hub defaults to `--focus=false` without `-S`.
+def test_run_argv_construction_local_hub_vs_remote_spark_and_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/rex-rt-1000")
+    local_sock = "unix:///tmp/rex-rt-1000/rex/server.sock"
+
+    # Local hub pins explicit `-S unix://.../rex/server.sock` and defaults to `--focus=false`.
     local_argv = rex_fleet.build_run_argv(
         ["--", ".venv/bin/python", "-m", "pytest", "-q"],
         host="hub",
@@ -111,10 +143,12 @@ def test_run_argv_construction_local_hub_vs_remote_spark_and_flags() -> None:
         cwd="/dev/shm",
         keep_open=True,
         wait=True,
-        env=["CUDA_VISIBLE_DEVICES=0"],
+        env=["CUDA_VISIBLE_DEVICES=0", "PS1=build> "],
     )
     assert local_argv == [
         "rex",
+        "-S",
+        local_sock,
         "run",
         "-s",
         "testforge",
@@ -127,6 +161,8 @@ def test_run_argv_construction_local_hub_vs_remote_spark_and_flags() -> None:
         "--focus=false",
         "--env",
         "CUDA_VISIBLE_DEVICES=0",
+        "--env",
+        "PS1=build> ",
         "--",
         ".venv/bin/python",
         "-m",
@@ -169,10 +205,13 @@ def test_run_argv_construction_local_hub_vs_remote_spark_and_flags() -> None:
     assert "--focus=false" not in focused
 
 
-def test_status_hosts_capture_wait_argv_builders() -> None:
+def test_status_hosts_capture_wait_argv_builders(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/rex-rt-builders")
+    local_sock = "unix:///tmp/rex-rt-builders/rex/server.sock"
+
     assert rex_fleet.build_status_argvs() == [
-        ["rex", "server", "status"],
-        ["rex", "ls"],
+        ["rex", "-S", local_sock, "server", "status"],
+        ["rex", "-S", local_sock, "ls"],
         ["rex", "hosts", "list"],
     ]
     assert rex_fleet.build_status_argvs(host="bunny") == [
@@ -181,6 +220,8 @@ def test_status_hosts_capture_wait_argv_builders() -> None:
         ["rex", "hosts", "list"],
     ]
     assert rex_fleet.build_hosts_argv() == ["rex", "hosts", "list"]
+    with pytest.raises(ValueError, match="requires explicit"):
+        rex_fleet.build_hosts_argv("check")
     assert rex_fleet.build_hosts_argv("check", targets=["banana", "blossom"], json_output=True) == [
         "rex",
         "hosts",
@@ -188,6 +229,15 @@ def test_status_hosts_capture_wait_argv_builders() -> None:
         "--json",
         "banana",
         "blossom",
+    ]
+    assert rex_fleet.build_capture_argv(block="b42", host="hub", trim=True) == [
+        "rex",
+        "-S",
+        local_sock,
+        "capture",
+        "--block",
+        "b42",
+        "--trim",
     ]
     assert rex_fleet.build_capture_argv(block="b42", host="blossom", trim=True) == [
         "rex",
@@ -210,9 +260,71 @@ def test_status_hosts_capture_wait_argv_builders() -> None:
     ]
 
 
+def test_stubbed_transport_pins_hub_socket_scrubs_rex_server_and_refuses_bad_requests(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("REX_SERVER", "ssh://bolt-1")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/rex-rt-stub")
+    expected_sock = "unix:///tmp/rex-rt-stub/rex/server.sock"
+
+    recorded: list[tuple[list[str], dict[str, str]]] = []
+
+    class _FakeCompleted:
+        def __init__(self, returncode: int = 0) -> None:
+            self.returncode = returncode
+
+    def _fake_run(cmd, **kwargs):
+        recorded.append((list(cmd), dict(kwargs.get("env") or {})))
+        return _FakeCompleted(0)
+
+    monkeypatch.setattr(rex_fleet.subprocess, "run", _fake_run)
+
+    # All rejected inputs must fail closed with ZERO transport/subprocess calls and no secret/userinfo leak.
+    rejected_cases = [
+        (["run", "--host", "bolt", "--", "echo", "hi"], "forbidden", ()),
+        (["run", "--host", "breeze", "--", "echo", "hi"], "forbidden", ()),
+        (["run", "--host", "ssh://user:pw_secret@bolt", "--", "echo", "hi"], "forbidden", ("pw_secret", "user", "ssh://")),
+        (["run", "--host", "ssh://user:pw_secret@unknown", "--", "echo", "hi"], "Unsupported Rex fleet host", ("pw_secret", "user", "ssh://")),
+        (["hosts", "check"], "requires explicit", ()),
+        (["hosts", "--check"], "requires explicit", ()),
+        (["run", "--host", "hub", "--env", "HF_TOKEN=tok_hidden", "--", "echo", "hi"], "Refusing secret-like", ("tok_hidden",)),
+    ]
+    for cli_args, err_substr, forbidden_leaks in rejected_cases:
+        rc = rex_fleet.main(cli_args)
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert err_substr in err
+        for leak in forbidden_leaks:
+            assert leak not in err
+    assert recorded == []
+
+    # Valid hub commands pin `-S unix:///.../rex/server.sock` and scrub `REX_SERVER` from child env.
+    assert rex_fleet.main(["status", "--host", "hub"]) == 0
+    assert rex_fleet.main(["run", "--host", "hub", "--session", "testforge", "--label", "build", "--env", "PS1=build> ", "--", "echo", "ok"]) == 0
+    assert rex_fleet.main(["capture", "--block", "b99", "--host", "hub", "--trim"]) == 0
+    assert rex_fleet.main(["wait", "--target", "b99", "--host", "hub"]) == 0
+    assert rex_fleet.main(["run", "--host", "banana", "--", "nvidia-smi"]) == 0
+    assert rex_fleet.main(["hosts", "--check", "banana"]) == 0
+
+    expected_argvs = [
+        ["rex", "-S", expected_sock, "server", "status"],
+        ["rex", "-S", expected_sock, "ls"],
+        ["rex", "hosts", "list"],
+        ["rex", "-S", expected_sock, "run", "-s", "testforge", "--label", "build", "--focus=false", "--env", "PS1=build> ", "--", "echo", "ok"],
+        ["rex", "-S", expected_sock, "capture", "--block", "b99", "--trim"],
+        ["rex", "-S", expected_sock, "wait", "b99"],
+        ["rex", "-S", "banana", "run", "--focus=false", "--", "nvidia-smi"],
+        ["rex", "hosts", "check", "banana"],
+    ]
+    assert [argv for argv, _ in recorded] == expected_argvs
+    for _, child_env in recorded:
+        assert "REX_SERVER" not in child_env
+
+
 def test_main_dry_run_never_invokes_subprocess(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp/rex-rt-dry")
     called = False
 
     def _boom(*args, **kwargs):
@@ -237,6 +349,8 @@ def test_main_dry_run_never_invokes_subprocess(
             "--wait",
             "--env",
             "PYTHONPATH=src",
+            "--env",
+            "PS1=build> ",
             "--dry-run",
             "--",
             "cargo",
@@ -263,6 +377,8 @@ def test_main_dry_run_never_invokes_subprocess(
         "--focus=false",
         "--env",
         "PYTHONPATH=src",
+        "--env",
+        "PS1=build> ",
         "--",
         "cargo",
         "test",
@@ -272,17 +388,42 @@ def test_main_dry_run_never_invokes_subprocess(
     assert rex_fleet.main(["status", "--dry-run"]) == 0
     status_argvs = json.loads(capsys.readouterr().out)
     assert status_argvs == [
-        ["rex", "server", "status"],
-        ["rex", "ls"],
+        ["rex", "-S", "unix:///tmp/rex-rt-dry/rex/server.sock", "server", "status"],
+        ["rex", "-S", "unix:///tmp/rex-rt-dry/rex/server.sock", "ls"],
         ["rex", "hosts", "list"],
     ]
 
+    assert rex_fleet.main(["hosts", "--check", "banana", "--dry-run"]) == 0
+    hosts_flag_argv = json.loads(capsys.readouterr().out)
+    assert rex_fleet.main(["hosts", "check", "banana", "--dry-run"]) == 0
+    hosts_pos_argv = json.loads(capsys.readouterr().out)
+    assert hosts_flag_argv == hosts_pos_argv == ["rex", "hosts", "check", "banana"]
+
+    assert rex_fleet.main(["hosts", "--check"]) == 2
+    assert "requires explicit" in capsys.readouterr().err
     assert rex_fleet.main(["run", "--host", "codex-bolt", "--", "echo", "nope"]) == 2
     assert "forbidden" in capsys.readouterr().err
     assert called is False
 
 
 def test_cli_entrypoint_dry_run_and_validation_errors() -> None:
+    cli_hosts_flag = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "--check", "banana", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(cli_hosts_flag.stdout) == ["rex", "hosts", "check", "banana"]
+
+    cli_hosts_empty = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_hosts_empty.returncode == 2
+    assert "requires explicit" in cli_hosts_empty.stderr
+
     cli_ok = subprocess.run(
         [
             sys.executable,
@@ -292,6 +433,8 @@ def test_cli_entrypoint_dry_run_and_validation_errors() -> None:
             "banana",
             "--label",
             "smoke",
+            "--env",
+            "PS1=build> ",
             "--dry-run",
             "--",
             "echo",
@@ -301,16 +444,29 @@ def test_cli_entrypoint_dry_run_and_validation_errors() -> None:
         text=True,
         check=True,
     )
-    assert json.loads(cli_ok.stdout)[:4] == ["rex", "-S", "banana", "run"]
+    parsed_cli = json.loads(cli_ok.stdout)
+    assert parsed_cli[:4] == ["rex", "-S", "banana", "run"]
+    assert "PS1=build> " in parsed_cli
 
     cli_bolt = subprocess.run(
-        [sys.executable, str(REX_FLEET_SCRIPT), "run", "--host", "ssh://bolt-1", "--", "echo", "nope"],
+        [
+            sys.executable,
+            str(REX_FLEET_SCRIPT),
+            "run",
+            "--host",
+            "ssh://user:password@bolt",
+            "--",
+            "echo",
+            "nope",
+        ],
         capture_output=True,
         text=True,
         check=False,
     )
     assert cli_bolt.returncode == 2
     assert "forbidden" in cli_bolt.stderr
+    assert "password" not in cli_bolt.stderr
+    assert "ssh://" not in cli_bolt.stderr
 
     cli_secret = subprocess.run(
         [
