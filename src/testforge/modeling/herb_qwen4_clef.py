@@ -214,8 +214,9 @@ class HerbQwen4Clef(nn.Module):
         ).float()
 
     def train(self, mode: bool = True) -> "HerbQwen4Clef":
-        """Toggle Clef head train/eval while keeping the frozen backbone strictly in eval mode."""
-        super().train(mode)
+        """Toggle Clef head train/eval without ever switching the frozen backbone into train mode."""
+        self.training = bool(mode)
+        self.head.train(mode)
         self.backbone.eval()
         return self
 

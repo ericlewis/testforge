@@ -116,6 +116,12 @@ class _ToyQwen4ForConditionalGeneration(nn.Module):
         self.model = _ToyQwen4Model(self.config, vocab_size=vocab_size)
         self.lm_head = nn.Linear(self.config.text_config.hidden_size, vocab_size, bias=False)
         self.lm_head_calls = 0
+        self.train_true_calls = 0
+
+    def train(self, mode: bool = True):
+        if mode:
+            self.train_true_calls += 1
+        return super().train(mode)
 
     def forward(self, input_ids: torch.LongTensor, attention_mask: torch.Tensor | None = None, **_kw: Any):
         self.lm_head_calls += 1
@@ -221,8 +227,10 @@ def test_qwen4_clef_hooks_bypass_lm_head_and_train_head_only(tmp_path: Path) -> 
         assert not t.requires_grad
 
     # Forward + head-only backward on 1+9q batch: ZERO lm_head calls & ZERO backbone grads
+    train_calls_before = bb.train_true_calls
     clef.train()
     assert not bb.training
+    assert bb.train_true_calls == train_calls_before
     out = clef(
         model_inputs=batch["model_inputs"],
         question_spans=batch["question_spans"],
