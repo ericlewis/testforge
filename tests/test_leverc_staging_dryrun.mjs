@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
@@ -12,17 +13,21 @@ import {
   buildApprovedStagingOrigins,
   createGuardedStagingFetch,
   isDisallowedStagingHost,
+  main,
   validateStagingConfig,
 } from "../scripts/leverc_staging_dryrun.mjs";
 
 const execFileAsync = promisify(execFile);
 
-function makeMockUpstream(expectedModel, extraHealth = {}, answersFactory = null) {
+function makeMockUpstream(expectedModel, extraHealth = {}, answersFactory = null, onRequest = null) {
   const seen = [];
   const allRequests = [];
   const server = http.createServer(async (req, res) => {
     const url = req.url || "/";
     allRequests.push({ method: req.method, path: url });
+    if (onRequest && (await onRequest(req, res, url))) {
+      return;
+    }
     if (req.method === "GET" && url.startsWith("/health")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok", backend: "mock", model: expectedModel, ...extraHealth }));
@@ -417,6 +422,190 @@ test("leverc_staging_dryrun enforces request-time allowlist and redirect='error'
     for (const s of redirectServers) {
       await new Promise((r) => s.close(r));
     }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("main() executes Worker upstream fetches through guarded allowlist + redirect='error' after passing preflights", async () => {
+  const originalFetch = globalThis.fetch;
+  const trapRequests = [];
+  const trapServer = http.createServer((req, res) => {
+    trapRequests.push({ method: req.method, path: req.url });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", trap: true }));
+  });
+  await new Promise((r) => trapServer.listen(0, "127.0.0.1", r));
+  const trapUrl = `http://127.0.0.1:${trapServer.address().port}`;
+
+  const primary = await makeMockUpstream("herb-150m");
+  const omniWithRedirectTrapRoute = await makeMockUpstream("herb-omni", {}, null, async (req, res, url) => {
+    if (url.startsWith("/redirect-trap")) {
+      res.writeHead(302, { Location: `${trapUrl}/redirected-from-omni` });
+      res.end();
+      return true;
+    }
+    return false;
+  });
+  // Real worker.js route test: /health and /v1/models preflights pass (200), then POST /v1/systemone redirects -> trapUrl
+  const omniRouteRedirect = await makeMockUpstream("herb-omni", {}, null, async (req, res, url) => {
+    if (req.method === "POST" && url.startsWith("/v1/systemone")) {
+      res.writeHead(302, { Location: `${trapUrl}/v1/systemone` });
+      res.end();
+      return true;
+    }
+    return false;
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "leverc-worker-guard-test-"));
+  const jsonOutPositive = path.join(tmpDir, "positive_guarded.json");
+  const jsonOutRedirectFail = path.join(tmpDir, "redirect_fail_should_not_exist.json");
+  const probeWorkerPath = path.join(tmpDir, "guarded_probe_worker.mjs");
+  const realWorkerUrl = pathToFileURL(path.resolve("deploy", "cf_proxy", "src", "worker.js")).href;
+
+  fs.writeFileSync(
+    probeWorkerPath,
+    `
+import realWorker from ${JSON.stringify(realWorkerUrl)};
+let audited = false;
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (!audited && url.pathname === "/v1/systemone") {
+      audited = true;
+      if (globalThis.fetch.name !== "guardedStagingFetch") {
+        throw new Error(\`Expected globalThis.fetch to be guardedStagingFetch, got \${globalThis.fetch.name}\`);
+      }
+      let blockedUnapproved = false;
+      try {
+        await fetch(${JSON.stringify(`${trapUrl}/worker-smuggled`)});
+      } catch (err) {
+        blockedUnapproved = /Refusing outbound staging fetch to unapproved origin/i.test(String(err));
+      }
+      let blockedReserved = false;
+      try {
+        await fetch("http://bunny.tail6b82b4.ts.net:8090/health");
+      } catch (err) {
+        blockedReserved = /Refusing outbound staging fetch to reserved\\/protected or production host/i.test(String(err));
+      }
+      let blockedRedirect = false;
+      try {
+        await fetch(\`\${env.OMNI_UPSTREAM_URL}/redirect-trap\`);
+      } catch (err) {
+        blockedRedirect = err instanceof TypeError;
+      }
+      if (!blockedUnapproved || !blockedReserved || !blockedRedirect) {
+        throw new Error(\`Worker guard probe failed: \${JSON.stringify({ blockedUnapproved, blockedReserved, blockedRedirect })}\`);
+      }
+    }
+    return realWorker.fetch(request, env, ctx);
+  },
+};
+`,
+    "utf8",
+  );
+
+  try {
+    // 1. Positive Worker route run: preflights + full Worker routing succeed while internal unapproved/redirect fetches fail closed
+    await main([
+      "--worker-path",
+      probeWorkerPath,
+      "--primary-url",
+      primary.url,
+      "--omni-url",
+      omniWithRedirectTrapRoute.url,
+      "--warmup",
+      "1",
+      "--iterations",
+      "1",
+      "--json-out",
+      jsonOutPositive,
+    ]);
+    assert.equal(globalThis.fetch, originalFetch);
+    assert.equal(trapRequests.length, 0);
+    assert.ok(fs.existsSync(jsonOutPositive));
+    const report = JSON.parse(fs.readFileSync(jsonOutPositive, "utf8"));
+    assert.equal(report.checks.length, 5);
+    assert.ok(report.checks.every((c) => c.ok === true));
+
+    // 2. Real worker.js route run: preflights succeed (200), then Worker's upstream POST /v1/systemone 302 redirect is blocked
+    await assert.rejects(
+      main([
+        "--primary-url",
+        primary.url,
+        "--omni-url",
+        omniRouteRedirect.url,
+        "--warmup",
+        "1",
+        "--iterations",
+        "1",
+        "--json-out",
+        jsonOutRedirectFail,
+      ]),
+      (err) => err instanceof assert.AssertionError || /failed/i.test(String(err)),
+    );
+    assert.equal(globalThis.fetch, originalFetch);
+    assert.equal(trapRequests.length, 0);
+    assert.equal(fs.existsSync(jsonOutRedirectFail), false);
+    assert.ok(omniRouteRedirect.allRequests.some((r) => r.method === "GET" && r.path === "/health"));
+    assert.ok(omniRouteRedirect.allRequests.some((r) => r.method === "POST" && r.path === "/v1/systemone"));
+  } finally {
+    globalThis.fetch = originalFetch;
+    await primary.close();
+    await omniWithRedirectTrapRoute.close();
+    await omniRouteRedirect.close();
+    await new Promise((r) => trapServer.close(r));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("main() restores globalThis.fetch when initialization throws during Worker import or proxy startup", async () => {
+  const originalFetch = globalThis.fetch;
+  const hadCaches = Object.prototype.hasOwnProperty.call(globalThis, "caches");
+  const originalCaches = globalThis.caches;
+  const primary = await makeMockUpstream("herb-150m");
+  const omni = await makeMockUpstream("herb-omni");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "leverc-init-fail-test-"));
+  const throwingWorkerPath = path.join(tmpDir, "throwing_worker.mjs");
+  const missingFetchWorkerPath = path.join(tmpDir, "missing_fetch_worker.mjs");
+  fs.writeFileSync(throwingWorkerPath, 'throw new Error("simulated worker import failure");\n', "utf8");
+  fs.writeFileSync(missingFetchWorkerPath, "export default {};\n", "utf8");
+
+  try {
+    // 1. Worker ESM import throws after globalThis.fetch was wrapped
+    await assert.rejects(
+      main(["--worker-path", throwingWorkerPath, "--primary-url", primary.url, "--omni-url", omni.url]),
+      /simulated worker import failure/,
+    );
+    assert.equal(globalThis.fetch, originalFetch);
+
+    // 2. Worker module missing default.fetch throws after import
+    await assert.rejects(
+      main(["--worker-path", missingFetchWorkerPath, "--primary-url", primary.url, "--omni-url", omni.url]),
+      /missing default\.fetch/,
+    );
+    assert.equal(globalThis.fetch, originalFetch);
+
+    // 3. Proxy startup throws after globalThis.fetch was wrapped and Worker imported
+    let observedFetchNameDuringStartup = "";
+    await assert.rejects(
+      main(["--primary-url", primary.url, "--omni-url", omni.url], {
+        startProxy: async () => {
+          observedFetchNameDuringStartup = globalThis.fetch.name;
+          throw new Error("simulated proxy startup failure");
+        },
+      }),
+      /simulated proxy startup failure/,
+    );
+    assert.equal(observedFetchNameDuringStartup, "guardedStagingFetch");
+    assert.equal(globalThis.fetch, originalFetch);
+    assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "caches"), hadCaches);
+    if (hadCaches) {
+      assert.equal(globalThis.caches, originalCaches);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    await primary.close();
+    await omni.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
