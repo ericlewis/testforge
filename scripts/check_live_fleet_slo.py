@@ -2,7 +2,7 @@
 """Read-only live fleet SLO, CORS/truncation header, and stealth health monitor (`fleet_slo_report_v1`).
 
 Probes:
-1. `https://herb.ericlewis.ai` (`herb-150m`, `herb-380m`, `herb-omni-v3` with `no_store=True` /
+1. `https://herb.ericlewis.ai` (`herb-150m`, `herb-omni-v3` with `no_store=True` /
    `Cache-Control: no-store`): HTTP 200, `Server-Timing` `infer;dur`, `X-Herb-Truncated`,
    `X-Herb-Max-Seq-Len`, CORS exposed headers, and zero `output_tokens`.
 2. `https://drive.ericlewis.ai`: landing + Decision Lab page HTTP 200 & live `/decision-lab/api/evaluate`.
@@ -45,11 +45,10 @@ except ImportError:  # pragma: no cover - standalone fallback
 DEFAULT_HERB_URL = "https://herb.ericlewis.ai"
 DEFAULT_DRIVE_URL = "https://drive.ericlewis.ai"
 DEFAULT_LINEAR_AGENTS_URL = "https://linear-agents.ericlewis.ai"
-DEFAULT_HERB_MODELS: tuple[str, ...] = ("herb-150m", "herb-380m", "herb-omni-v3")
+DEFAULT_HERB_MODELS: tuple[str, ...] = ("herb-150m", "herb-omni-v3")
 
 DEFAULT_MODEL_INFER_SLO_MS: dict[str, float] = {
     "herb-150m": 25.0,
-    "herb-380m": 25.0,
     "herb-omni-v3": 35.0,
 }
 
@@ -160,16 +159,17 @@ def _has_cors_expose_headers(headers: Mapping[str, str]) -> tuple[bool, list[str
 
 
 def _timed_http(
-    http_fn: HttpFn,
+    http_fn: HttpFn | None,
     method: str,
     url: str,
     headers: dict[str, str],
     body: bytes | None,
     timeout: float,
 ) -> tuple[int | None, dict[str, str], bytes, float, str | None]:
+    fn = default_http if http_fn is None else http_fn
     t0 = time.perf_counter()
     try:
-        code, hdrs, raw = http_fn(method, url, headers, body, timeout)
+        code, hdrs, raw = fn(method, url, headers, body, timeout)
         wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return code, {k.lower(): v for k, v in hdrs.items()}, raw, wall_ms, None
     except Exception as exc:
@@ -184,7 +184,7 @@ def check_herb_model(
     no_store: bool = True,
     max_infer_ms: float | None = None,
     min_max_seq_len: int = 32768,
-    http_fn: HttpFn = default_http,
+    http_fn: HttpFn | None = None,
     timeout: float = 15.0,
 ) -> list[ProbeCheck]:
     """Check `/health?model=...` and `POST /v1/systemone` (`no_store`) SLOs + truncation/CORS headers."""
@@ -358,7 +358,7 @@ def check_herb_model(
 def check_herb_cors_preflight(
     base_url: str,
     *,
-    http_fn: HttpFn = default_http,
+    http_fn: HttpFn | None = None,
     timeout: float = 15.0,
 ) -> ProbeCheck:
     """Verify CORS OPTIONS preflight exposes/allows Herb headers cleanly."""
@@ -402,7 +402,7 @@ def check_drive_site(
     base_url: str,
     *,
     no_store: bool = True,
-    http_fn: HttpFn = default_http,
+    http_fn: HttpFn | None = None,
     timeout: float = 15.0,
 ) -> list[ProbeCheck]:
     """Read-only checks against `https://drive.ericlewis.ai` pages and `/decision-lab/api/evaluate`."""
@@ -496,7 +496,7 @@ def check_drive_site(
 def check_linear_agents_stealth(
     base_url: str,
     *,
-    http_fn: HttpFn = default_http,
+    http_fn: HttpFn | None = None,
     timeout: float = 10.0,
 ) -> list[ProbeCheck]:
     """Verify public `/health` returns strictly `{\"ok\": true}` and `/hub/health` fails closed."""
@@ -587,11 +587,12 @@ def run_fleet_slo_check(
     no_store: bool = True,
     infer_slo_overrides: Mapping[str, float] | None = None,
     min_max_seq_len: int = 32768,
-    http_fn: HttpFn = default_http,
+    http_fn: HttpFn | None = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Execute read-only live fleet SLO & stealth health checks across all public edge surfaces."""
-    checks: list[ProbeCheck] = [check_herb_cors_preflight(herb_url, http_fn=http_fn, timeout=timeout)]
+    fn = default_http if http_fn is None else http_fn
+    checks: list[ProbeCheck] = [check_herb_cors_preflight(herb_url, http_fn=fn, timeout=timeout)]
     for m in models:
         max_ms = (infer_slo_overrides or {}).get(m)
         checks.extend(
@@ -601,12 +602,12 @@ def run_fleet_slo_check(
                 no_store=no_store,
                 max_infer_ms=max_ms,
                 min_max_seq_len=min_max_seq_len,
-                http_fn=http_fn,
+                http_fn=fn,
                 timeout=timeout,
             )
         )
-    checks.extend(check_drive_site(drive_url, no_store=no_store, http_fn=http_fn, timeout=timeout))
-    checks.extend(check_linear_agents_stealth(linear_agents_url, http_fn=http_fn, timeout=timeout))
+    checks.extend(check_drive_site(drive_url, no_store=no_store, http_fn=fn, timeout=timeout))
+    checks.extend(check_linear_agents_stealth(linear_agents_url, http_fn=fn, timeout=timeout))
 
     passed_count = sum(1 for c in checks if c.passed)
     failed_count = len(checks) - passed_count
@@ -677,7 +678,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-store", dest="no_store", action="store_true", default=True, help="Send Cache-Control: no-store (default: enabled)")
     p.add_argument("--allow-cache", dest="no_store", action="store_false", help="Allow edge cache HITs")
     p.add_argument("--max-infer-ms-150m", type=float, default=DEFAULT_MODEL_INFER_SLO_MS["herb-150m"])
-    p.add_argument("--max-infer-ms-380m", type=float, default=DEFAULT_MODEL_INFER_SLO_MS["herb-380m"])
+    p.add_argument("--max-infer-ms-380m", type=float, default=25.0)
     p.add_argument("--max-infer-ms-omni-v3", type=float, default=DEFAULT_MODEL_INFER_SLO_MS["herb-omni-v3"])
     p.add_argument("--min-max-seq-len", type=int, default=32768)
     p.add_argument("--timeout", type=float, default=15.0)

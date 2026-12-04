@@ -21,6 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
 import scripts.check_live_fleet_slo as slo  # noqa: E402
 from scripts.check_live_fleet_slo import (  # noqa: E402
     check_drive_site,
+    check_herb_cors_preflight,
     check_herb_model,
     check_linear_agents_stealth,
     main as slo_main,
@@ -148,14 +149,25 @@ class MockFleetRouter:
 
 
 class FleetSloMonitorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        for target in ("urllib.request.urlopen", "urllib.request.OpenerDirector.open"):
+            patcher = mock.patch(
+                target,
+                side_effect=AssertionError("live network call forbidden in unit test"),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_full_fleet_slo_pass_sends_no_store_and_writes_json_markdown(self) -> None:
         mock_http = MockFleetRouter()
         report = run_fleet_slo_check(no_store=True, http_fn=mock_http)
 
         self.assertEqual(report["schema_version"], "fleet_slo_report_v1")
         self.assertTrue(report["ok"])
-        self.assertEqual(report["summary"]["total"], 12)
-        self.assertEqual(report["summary"]["passed"], 12)
+        self.assertEqual(report["targets"]["models"], ["herb-150m", "herb-omni-v3"])
+        self.assertEqual(report["summary"]["total"], 10)
+        self.assertEqual(report["summary"]["passed"], 10)
         self.assertEqual(report["summary"]["failed"], 0)
 
         # Verify Cache-Control: no-store was enforced on /v1/systemone POSTs.
@@ -163,24 +175,43 @@ class FleetSloMonitorTests(unittest.TestCase):
             hdrs for method, url, hdrs in mock_http.recorded_requests
             if method == "POST" and url.endswith("/v1/systemone")
         ]
-        self.assertEqual(len(systemone_reqs), 3)
+        self.assertEqual(len(systemone_reqs), 2)
         for hdrs in systemone_reqs:
             self.assertEqual(hdrs.get("cache-control"), "no-store")
 
         md = render_markdown(report)
-        self.assertIn("Verdict:** **`PASS`** (`12/12` passed", md)
+        self.assertIn("Verdict:** **`PASS`** (`10/10` passed", md)
         self.assertIn("32768 / false", md)
-        self.assertIn("herb-380m", md)
+        self.assertIn("herb-150m", md)
         self.assertIn("herb-omni-v3", md)
+        self.assertNotIn("herb-380m", md)
 
         with tempfile.TemporaryDirectory() as td:
             json_out = Path(td) / "slo.json"
             md_out = Path(td) / "slo.md"
+            before_cli = len(mock_http.recorded_requests)
             with mock.patch.object(slo, "default_http", mock_http):
                 rc = slo_main(["--format", "both", "--json-out", str(json_out), "--md-out", str(md_out)])
             self.assertEqual(rc, 0)
-            self.assertTrue(json.loads(json_out.read_text(encoding="utf-8"))["ok"])
+            self.assertEqual(len(mock_http.recorded_requests) - before_cli, 10)
+            parsed_cli = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertTrue(parsed_cli["ok"])
+            self.assertEqual(parsed_cli["summary"]["total"], 10)
             self.assertIn("fleet_slo_report_v1", md_out.read_text(encoding="utf-8"))
+
+    def test_patch_default_http_intercepts_all_helpers_without_network(self) -> None:
+        mock_http = MockFleetRouter()
+        with mock.patch.object(slo, "default_http", mock_http):
+            cors = check_herb_cors_preflight(slo.DEFAULT_HERB_URL)
+            herb = check_herb_model(slo.DEFAULT_HERB_URL, "herb-150m")
+            drive = check_drive_site(slo.DEFAULT_DRIVE_URL)
+            lin = check_linear_agents_stealth(slo.DEFAULT_LINEAR_AGENTS_URL)
+            full = run_fleet_slo_check()
+        self.assertTrue(cors.passed)
+        self.assertTrue(all(c.passed for c in herb + drive + lin))
+        self.assertTrue(full["ok"])
+        self.assertEqual(full["summary"]["total"], 10)
+        self.assertEqual(len(mock_http.recorded_requests), 18)
 
     def test_detects_slo_breach_output_tokens_truncation_and_missing_cors(self) -> None:
         mock_http = MockFleetRouter()
@@ -250,7 +281,7 @@ class FleetSloMonitorTests(unittest.TestCase):
     def test_allow_cache_allows_edge_hit(self) -> None:
         mock_http = MockFleetRouter()
         mock_http.cache_header = "HIT"
-        checks = check_herb_model("https://herb.ericlewis.ai", "herb-380m", no_store=False, http_fn=mock_http)
+        checks = check_herb_model("https://herb.ericlewis.ai", "herb-150m", no_store=False, http_fn=mock_http)
         self.assertTrue(checks[1].passed)
         req_hdrs = [h for m, u, h in mock_http.recorded_requests if m == "POST" and u.endswith("/v1/systemone")][0]
         self.assertNotIn("cache-control", req_hdrs)
