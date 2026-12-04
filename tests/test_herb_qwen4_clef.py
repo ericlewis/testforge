@@ -1359,3 +1359,199 @@ def test_qwen4_real_transformers_dynamic_cache_shared_prefix_fork() -> None:
         for va, vb in zip(la, lb)
     )
     assert max_diff <= 1e-4, f"Real Qwen4Moe DynamicCache parity diff {max_diff} > 1e-4"
+
+
+def test_qwen4_zero_prefix_and_singleton_padding_and_notimpl_clone_fallback() -> None:
+    torch.manual_seed(77)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+
+    # 1. Zero-common-prefix tokenizer (different first token on empty state) & singleton padding (leading/trailing 0s)
+    class _ZeroPrefixAndPadProcessor:
+        def __init__(self, emit_singleton_padding: bool) -> None:
+            self.emit_singleton_padding = emit_singleton_padding
+            self.tokenizer = _MockTiktokenTokenizer()
+            self._call_n = 0
+
+        def apply_chat_template(
+            self, convs: list[list[dict[str, Any]]], tokenize: bool = True, return_dict: bool = True, padding: bool = True, **_kw: Any
+        ) -> dict[str, torch.Tensor]:
+            texts = ["".join(p["text"] for p in msgs[-1]["content"] if isinstance(p, dict) and p.get("type") == "text") for msgs in convs]
+            if not self.emit_singleton_padding:
+                # Strip BOS=1 and inject a per-call distinct prefix token so l_common == 0 when state is empty
+                seqs = []
+                for t in texts:
+                    self._call_n += 1
+                    seqs.append([100 + self._call_n] + [16 + (ord(ch) % 128) for ch in t] + [2])
+                mx = max(len(s) for s in seqs)
+                padded = [s + [0] * (mx - len(s)) for s in seqs]
+                mask = [[1] * len(s) + [0] * (mx - len(s)) for s in seqs]
+                return {"input_ids": torch.tensor(padded, dtype=torch.long), "attention_mask": torch.tensor(mask, dtype=torch.long)}
+            enc = self.tokenizer(texts, padding=padding, return_tensors="pt")
+            # Append trailing pad token even for batch=1 so attention_mask is not all ones
+            ids = torch.cat([enc["input_ids"], torch.zeros((enc["input_ids"].shape[0], 1), dtype=torch.long)], dim=1)
+            mask = torch.cat([enc["attention_mask"], torch.zeros((enc["attention_mask"].shape[0], 1), dtype=torch.long)], dim=1)
+            return {"input_ids": ids, "attention_mask": mask}
+
+    row_empty_state = {
+        "state": "",
+        "questions": [
+            {"qid": "q0", "question": "First choice?", "options": {"a": "Yes", "b": "No"}, "kind": "choice"},
+            {"qid": "q1", "question": "Second choice?", "options": {"a": "Left", "b": "Right"}, "kind": "choice"},
+        ],
+    }
+
+    for emit_pad in (False, True):
+        proc_edge = _ZeroPrefixAndPadProcessor(emit_singleton_padding=emit_pad)
+        prep = prepare_qwen4_shared_prefix_row(proc_edge, row_empty_state)
+        assert prep["l_common"] == 0
+        assert len(prep["suffix_inputs_list"]) == 2
+        assert len(prep["independent_batches"]) == 2
+
+        res_fork = clef.forward_shared_prefix_fork(
+            prefix_inputs=prep["prefix_inputs"],
+            suffix_inputs_list=prep["suffix_inputs_list"],
+            question_spans=prep["question_spans"],
+            option_spans=prep["option_spans"],
+            q_types=prep["q_types"],
+            fallback_to_independent=True,
+            independent_batches=prep["independent_batches"],
+        )
+        assert res_fork["cache_fallback"] is True
+        assert res_fork["cache_fallback_reason"] == "zero_common_prefix"
+        res_ind = clef.forward_independent(prep["independent_batches"])
+        assert torch.allclose(res_fork["logits"], res_ind["logits"], atol=1e-6)
+
+        # Also test passing suffix_inputs_list directly without independent_batches
+        res_fork_no_ind = clef.forward_shared_prefix_fork(
+            prefix_inputs=prep["prefix_inputs"],
+            suffix_inputs_list=prep["suffix_inputs_list"],
+            question_spans=prep["question_spans"],
+            option_spans=prep["option_spans"],
+            q_types=prep["q_types"],
+            fallback_to_independent=True,
+            independent_batches=None,
+        )
+        assert res_fork_no_ind["cache_fallback"] is True
+        assert torch.allclose(res_fork_no_ind["logits"], res_ind["logits"], atol=1e-6)
+
+    # 2. Cache `.clone()` raising NotImplementedError / RuntimeError converts cleanly to CacheCloneError & falls back
+    class _NotImplCloneCache(_MutableHybridCache):
+        def clone(self):
+            raise NotImplementedError("cache clone unsupported on this cache type")
+
+    with pytest.raises(CacheCloneError, match="clone\\(\\) failed"):
+        clone_qwen4_cache(_NotImplCloneCache(list(cfg_bb.text_config.layer_types)))
+
+    class _NotImplCacheTrunk(nn.Module):
+        def __init__(self, inner: _HybridCausalQwen4Model) -> None:
+            super().__init__()
+            self.language_model = inner.language_model
+
+        def forward(self, input_ids: torch.LongTensor, attention_mask: torch.Tensor | None = None, **_kw: Any):
+            res = self.language_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=True)
+            c = res["cache"]
+            wrapped = _NotImplCloneCache(list(cfg_bb.text_config.layer_types))
+            wrapped.layers = c.layers
+            return {"last_hidden_state": res["last_hidden_state"], "cache": wrapped}
+
+    bb_ni = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    bb_ni.load_state_dict(bb.state_dict())
+    bb_ni.model = _NotImplCacheTrunk(bb_ni.model)
+    clef_ni = HerbQwen4Clef(bb_ni, clef.config).eval()
+    clef_ni.head.load_state_dict(clef.head.state_dict())
+
+    proc = _MockQwen4Processor()
+    row_shared = {
+        "state": "Shared prefix state for NotImplementedError clone fallback.",
+        "questions": row_empty_state["questions"],
+    }
+    prep_ni = prepare_qwen4_shared_prefix_row(proc, row_shared)
+    assert prep_ni["l_common"] > 0
+
+    with pytest.raises(CacheCloneError, match="clone\\(\\) failed"):
+        clef_ni.forward_shared_prefix_fork(
+            prefix_inputs=prep_ni["prefix_inputs"],
+            suffix_inputs_list=prep_ni["suffix_inputs_list"],
+            question_spans=prep_ni["question_spans"],
+            option_spans=prep_ni["option_spans"],
+            q_types=prep_ni["q_types"],
+            fallback_to_independent=False,
+            independent_batches=prep_ni["independent_batches"],
+        )
+
+    res_ni_fb = clef_ni.forward_shared_prefix_fork(
+        prefix_inputs=prep_ni["prefix_inputs"],
+        suffix_inputs_list=prep_ni["suffix_inputs_list"],
+        question_spans=prep_ni["question_spans"],
+        option_spans=prep_ni["option_spans"],
+        q_types=prep_ni["q_types"],
+        fallback_to_independent=True,
+        independent_batches=prep_ni["independent_batches"],
+    )
+    assert res_ni_fb["cache_fallback"] is True
+    assert "clone() failed" in res_ni_fb["cache_fallback_reason"]
+    ind_ref = clef_ni.forward_independent(prep_ni["independent_batches"])
+    assert torch.allclose(res_ni_fb["logits"], ind_ref["logits"], atol=1e-6)
+
+
+def test_qwen4_compare_mode_reordered_expected_vs_questions_qid_mapping(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import eval_qwen4_clef_fixed1k as ev_mod
+
+    torch.manual_seed(88)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    # `questions` order is [q0, q1, q2], while `expected` order is intentionally reversed/rotated [q2, q0, q1]
+    row = {
+        "_evaluation": {"run_id": "reordered_row_1", "dataset": "BFCL", "catalog_id": 33},
+        "state": "Tool context state.",
+        "questions": {
+            "q0": {"type": "choice", "instructions": "Q0?", "criteria": {"a": "A", "b": "B"}},
+            "q1": {"type": "choice", "instructions": "Q1?", "criteria": {"c": "C", "d": "D"}},
+            "q2": {"type": "choice", "instructions": "Q2?", "criteria": {"e": "E", "f": "F"}},
+        },
+        "expected": {"q2": "e", "q0": "a", "q1": "c"},
+    }
+
+    orig_predict = ev_mod.predict_qwen4_clef_rows_detailed
+    perturbs = [0.001, 0.002, 0.003]  # in questions order: q0->0.001, q1->0.002, q2->0.003
+
+    def _patched_predict(model, processor, packed_rows, **kwargs):
+        out = orig_predict(model, processor, packed_rows, **kwargs)
+        if kwargs.get("eval_packing_mode") == "shared_prefix_fork":
+            new_logits = []
+            for row_qs in out["logits"]:
+                new_logits.append(
+                    [[v + perturbs[qi] for v in q_ls] for qi, q_ls in enumerate(row_qs)]
+                )
+            out["logits"] = new_logits
+        return out
+
+    monkeypatch.setattr(ev_mod, "predict_qwen4_clef_rows_detailed", _patched_predict)
+    cmp_rep = run_qwen4_clef_packing_comparison(
+        clef,
+        proc,
+        [row],
+        device=torch.device("cpu"),
+        max_seq_len=2048,
+        batch_size=1,
+        out_dir=tmp_path / "cmp_reordered",
+    )
+    fields = cmp_rep["per_row_deltas"][0]["fields"]
+    by_qid = {f["qid"]: f for f in fields}
+    assert [f["qid"] for f in fields] == ["q2", "q0", "q1"]
+    assert by_qid["q0"]["max_abs_logit_diff_ind_vs_fork"] == pytest.approx(0.001, abs=1e-5)
+    assert by_qid["q1"]["max_abs_logit_diff_ind_vs_fork"] == pytest.approx(0.002, abs=1e-5)
+    assert by_qid["q2"]["max_abs_logit_diff_ind_vs_fork"] == pytest.approx(0.003, abs=1e-5)
