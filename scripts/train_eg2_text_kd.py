@@ -325,7 +325,7 @@ def parsed_example_to_eg2_item(
     if hard_cap > 0 and st_len > hard_cap:
         return None
 
-    return {
+    item: dict[str, Any] = {
         "state": state,
         "question": str(dq.prompt),
         "kind": str(dq.kind),
@@ -335,6 +335,9 @@ def parsed_example_to_eg2_item(
         "source": str(ex.get("source", "unknown")),
         "approx_chars": st_len + len(str(dq.prompt)) + sum(len(v) for v in options.values()),
     }
+    if ex.get("row_id"):
+        item["id"] = str(ex["row_id"])
+    return item
 
 
 def _align_map_to_opt_keys(m: Mapping[str, float], kind: str, opt_keys: Sequence[str]) -> list[float]:
@@ -570,6 +573,9 @@ def load_english_text_kd_corpus(
                             continue
                         if require_kd and item.get("teacher_map") is None:
                             continue
+                        raw_src_id = raw.get("id") or raw.get("example_id") or (raw.get("_evaluation") or {}).get("run_id")
+                        if raw_src_id is not None and str(raw_src_id).strip():
+                            item["source_id"] = str(raw_src_id)
                         item["pack_tag"] = tag
                         items.append(item)
                         source_counts[tag] = source_counts.get(tag, 0) + 1
@@ -635,6 +641,9 @@ def load_english_text_kd_corpus(
                             continue
                         if require_kd and item.get("teacher_map") is None:
                             continue
+                        raw_src_id = raw.get("id") or raw.get("example_id") or (raw.get("_evaluation") or {}).get("run_id")
+                        if raw_src_id is not None and str(raw_src_id).strip():
+                            item["source_id"] = str(raw_src_id)
                         item["pack_tag"] = tag
                         items.append(item)
                         source_counts[tag] = source_counts.get(tag, 0) + 1

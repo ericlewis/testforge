@@ -66,9 +66,29 @@ def _norm_fp_text(text: Any) -> str:
     return " ".join(str(text or "").strip().lower().split())
 
 
-def _sq_sha256(state: Any, question: str) -> str:
+def _canonical_question_text(qspec: Mapping[str, Any], *, fallback_qid: str = "") -> str:
+    """Canonicalize instructions identically to `parse_tern_parquet_row` (sorted compact JSON for dicts)."""
+    raw_instr = qspec.get("instructions")
+    if raw_instr is None:
+        raw_instr = qspec.get("prompt")
+    if raw_instr is None:
+        raw_instr = qspec.get("question")
+    if isinstance(raw_instr, Mapping):
+        text = json.dumps(raw_instr, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        text = str(raw_instr or "").strip()
+    if not text and fallback_qid:
+        return str(fallback_qid)
+    return text
+
+
+def _sq_sha256(state: Any, question: Any) -> str:
     s_n = _norm_fp_text(_serialize_state_text(state))
-    q_n = _norm_fp_text(question)
+    if isinstance(question, Mapping):
+        q_raw = json.dumps(question, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        q_raw = str(question or "")
+    q_n = _norm_fp_text(q_raw)
     return hashlib.sha256(f"{s_n}\n{q_n}".encode("utf-8")).hexdigest()
 
 
@@ -78,6 +98,18 @@ def _iter_jsonl_any(path: Path) -> Iterable[dict[str, Any]]:
         for raw in fh:
             if raw.strip():
                 yield json.loads(raw)
+
+
+def _add_row_id_hashes(row: Mapping[str, Any], id_hashes: set[str]) -> None:
+    ev = row.get("_evaluation")
+    cands: list[Any] = [row.get(k) for k in ("id", "source_id", "row_id", "case_id", "item_id", "run_id")]
+    if isinstance(ev, Mapping):
+        cands.append(ev.get("run_id"))
+    for raw_id in cands:
+        if raw_id is not None:
+            s = str(raw_id).strip()
+            if s:
+                id_hashes.add(hashlib.sha256(s.encode("utf-8")).hexdigest())
 
 
 def collect_qwen4_blocked_sq_hashes(
@@ -90,20 +122,19 @@ def collect_qwen4_blocked_sq_hashes(
     id_hashes: set[str] = set()
     counts: dict[str, int] = {}
 
-    if fixed1k_path is not None and fixed1k_path.expanduser().is_file():
-        fp = fixed1k_path.expanduser()
+    if fixed1k_path is not None:
+        fp = Path(fixed1k_path).expanduser()
+        if not fp.is_file():
+            raise FileNotFoundError(f"Blocked fixed-1k path not found: {fp}")
         n_rows = 0
         for row in _iter_jsonl_any(fp):
             n_rows += 1
-            ev = row.get("_evaluation") or {}
-            rid = ev.get("run_id") or row.get("id")
-            if rid is not None:
-                id_hashes.add(hashlib.sha256(str(rid).encode("utf-8")).hexdigest())
+            _add_row_id_hashes(row, id_hashes)
             qs = row.get("questions") or {}
             if isinstance(qs, Mapping):
-                for qspec in qs.values():
+                for qid, qspec in qs.items():
                     if isinstance(qspec, Mapping):
-                        q_txt = str(qspec.get("instructions") or qspec.get("question") or "")
+                        q_txt = _canonical_question_text(qspec, fallback_qid=str(qid))
                         sq_hashes.add(_sq_sha256(row.get("state"), q_txt))
         counts["fixed1k_rows"] = n_rows
 
@@ -114,16 +145,15 @@ def collect_qwen4_blocked_sq_hashes(
         n_m = 0
         for row in _iter_jsonl_any(mp):
             n_m += 1
-            for key in ("id", "case_id", "item_id", "run_id"):
-                if row.get(key) is not None:
-                    id_hashes.add(hashlib.sha256(str(row[key]).encode("utf-8")).hexdigest())
-            if "question" in row or "instructions" in row:
-                q_txt = str(row.get("question") or row.get("instructions") or "")
+            _add_row_id_hashes(row, id_hashes)
+            if any(k in row for k in ("question", "instructions", "prompt")):
+                q_txt = _canonical_question_text(row)
                 sq_hashes.add(_sq_sha256(row.get("state"), q_txt))
             if isinstance(row.get("questions"), Mapping):
-                for qspec in row["questions"].values():
+                for qid, qspec in row["questions"].items():
                     if isinstance(qspec, Mapping):
-                        sq_hashes.add(_sq_sha256(row.get("state"), str(qspec.get("instructions") or qspec.get("question") or "")))
+                        q_txt = _canonical_question_text(qspec, fallback_qid=str(qid))
+                        sq_hashes.add(_sq_sha256(row.get("state"), q_txt))
         counts[mp.name] = n_m
 
     return sq_hashes, id_hashes, counts
@@ -141,13 +171,26 @@ def filter_items_against_eval_firewall(
     kept: list[dict[str, Any]] = []
     dropped = 0
     for it in items:
-        item_id = it.get("id")
-        if item_id is not None:
-            ih = hashlib.sha256(str(item_id).encode("utf-8")).hexdigest()
-            if ih in id_hashes:
-                dropped += 1
+        id_hit = False
+        for k in ("id", "source_id", "row_id", "case_id", "item_id", "run_id"):
+            val = it.get(k)
+            if val is None:
                 continue
-        sqh = _sq_sha256(it.get("state"), str(it.get("question") or ""))
+            s = str(val).strip()
+            if not s:
+                continue
+            if hashlib.sha256(s.encode("utf-8")).hexdigest() in id_hashes:
+                id_hit = True
+                break
+            if ":" in s:
+                base_s = s.rsplit(":", 1)[0]
+                if base_s and hashlib.sha256(base_s.encode("utf-8")).hexdigest() in id_hashes:
+                    id_hit = True
+                    break
+        if id_hit:
+            dropped += 1
+            continue
+        sqh = _sq_sha256(it.get("state"), it.get("question"))
         if sqh in sq_hashes:
             dropped += 1
             continue
@@ -423,6 +466,11 @@ def main(argv: list[str] | None = None) -> int:
     rng = random.Random(int(args.seed))
     torch.manual_seed(int(args.seed))
 
+    sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
+        fixed1k_path=args.fixed1k,
+        blocked_manifests=args.blocked_manifest,
+    )
+
     from transformers import AutoConfig, AutoProcessor, Qwen4MoeForConditionalGeneration
 
     bb_cfg = AutoConfig.from_pretrained(args.model_id, trust_remote_code=False)
@@ -468,10 +516,6 @@ def main(argv: list[str] | None = None) -> int:
         require_kd=not bool(args.allow_non_kd),
         longctx_repeat=int(args.longctx_repeat),
         high_k_repeat=int(args.high_k_repeat),
-    )
-    sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
-        fixed1k_path=args.fixed1k,
-        blocked_manifests=args.blocked_manifest,
     )
     items, fw_dropped = filter_items_against_eval_firewall(items, sq_hashes=sq_hashes, id_hashes=id_hashes)
     if not items:

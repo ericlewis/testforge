@@ -34,9 +34,7 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
 
 from bench_qwen4_35b_a3b_spark import (  # noqa: E402
     OPTION_ALPHABET,
-    build_question_prompt,
     format_state_text,
-    question_option_mapping,
     score_dataset_slice,
 )
 from build_realworld_multimodal_v2 import load_realworld_v2_as_ood_items  # noqa: E402
@@ -112,14 +110,29 @@ def compute_subquestion_calibration_metrics(
                 qtypes_all.append(KIND_TO_TYPE_ID["noul"])
             elif kind == "score":
                 levels = list(payload["criteria"])
-                k_keys = [str(i) for i in range(len(levels))]
-                if isinstance(pmap, Mapping) and all(str(v) in pmap for v in levels):
+                key_order = list(score_remap) if score_remap is not None else [str(i) for i in range(len(levels))]
+                if isinstance(pmap, Mapping) and all(k in pmap for k in key_order):
+                    vec = [max(0.0, float(pmap[k])) for k in key_order]
+                elif isinstance(pmap, Mapping) and all(str(v) in pmap for v in levels):
                     vec = [max(0.0, float(pmap[str(v)])) for v in levels]
                 else:
+                    k_keys = [str(i) for i in range(len(levels))]
                     vec = [max(0.0, float(pmap.get(k, 0.0))) for k in k_keys]
                 tot = sum(vec)
                 vec = [v / tot for v in vec] if tot > 1e-12 else [1.0 / len(levels)] * len(levels)
-                g_idx = levels.index(gold) if gold in levels else (int(gold) if str(gold).isdigit() and int(gold) < len(levels) else 0)
+                gold_str = str(gold)
+                if score_remap is not None and gold_str in score_remap:
+                    g_idx = score_remap.index(gold_str)
+                elif gold in levels:
+                    g_idx = levels.index(gold)
+                else:
+                    str_levels = [str(v) for v in levels]
+                    if gold_str in str_levels:
+                        g_idx = str_levels.index(gold_str)
+                    elif gold_str.isdigit() and 0 <= int(gold_str) < len(levels):
+                        g_idx = int(gold_str)
+                    else:
+                        continue
                 t_vec = [1.0 if i == g_idx else 0.0 for i in range(len(levels))]
                 probs_all.append(vec)
                 targets_all.append(t_vec)
@@ -257,14 +270,112 @@ def _score_with_decision_index_if_available(
     return out_summary
 
 
-def _letter_candidate_token_ids(tokenizer: Any, letter: str) -> list[int]:
-    """Return single-token IDs representing option letter (`'A'` and `' A'`)."""
-    tids: list[int] = []
-    for variant in (letter, f" {letter}"):
-        ids = tokenizer.encode(variant, add_special_tokens=False) if hasattr(tokenizer, "encode") else []
-        if len(ids) == 1:
-            tids.append(int(ids[0]))
-    return list(dict.fromkeys(tids))
+def format_option_codes(n: int) -> list[str]:
+    """Return deterministic prefix-free option codes (`A..Z` for `n<=26`, fixed-width base-26 above)."""
+    if n <= len(OPTION_ALPHABET):
+        return [OPTION_ALPHABET[i] for i in range(max(0, int(n)))]
+    base = len(OPTION_ALPHABET)
+    width = 2
+    while (base**width) < n:
+        width += 1
+    codes: list[str] = []
+    for idx in range(n):
+        rem = idx
+        chars: list[str] = []
+        for _ in range(width):
+            chars.append(OPTION_ALPHABET[rem % base])
+            rem //= base
+        codes.append("".join(reversed(chars)))
+    return codes
+
+
+def build_zero_shot_option_mapping(
+    question_spec: Mapping[str, Any],
+) -> tuple[list[tuple[str, Any, str]], str, list[str] | None]:
+    """Map arbitrary `noul`, `score`, or `choice` (including >26 options) onto option codes."""
+    raw_kind = str(question_spec.get("type", question_spec.get("kind", "choice")) or "choice").strip().lower()
+    if raw_kind == "verify":
+        raw_kind = "noul"
+
+    if raw_kind == "noul":
+        payload, _ = format_systemone_question(question_spec)
+        crit = payload.get("criteria") if isinstance(payload.get("criteria"), Mapping) else {}
+        t_desc = str(crit.get("true", "True — supported / condition holds"))
+        f_desc = str(crit.get("false", "False — unsupported / condition does not hold"))
+        return [("A", True, f"TRUE: {t_desc}"), ("B", False, f"FALSE: {f_desc}")], "noul", None
+
+    if raw_kind == "score":
+        payload, score_remap = format_systemone_question(question_spec)
+        levels = list(payload["criteria"])
+        codes = format_option_codes(len(levels))
+        items: list[tuple[str, Any, str]] = []
+        for idx, desc_val in enumerate(levels):
+            canon = score_remap[idx] if score_remap is not None else str(idx)
+            desc = str(desc_val if desc_val is not None else canon)
+            items.append((codes[idx], canon, desc))
+        return items, "score", score_remap
+
+    raw_opts = question_spec.get("criteria")
+    if raw_opts is None:
+        raw_opts = question_spec.get("options")
+    if isinstance(raw_opts, Mapping):
+        pairs = [(str(k), str(raw_opts[k] if raw_opts[k] is not None else k)) for k in raw_opts.keys()]
+    elif isinstance(raw_opts, (list, tuple)):
+        pairs = [(str(k), str(k)) for k in raw_opts]
+    else:
+        raise ValueError(f"choice question missing dict/list criteria/options: {question_spec!r}")
+    if len(pairs) < 2:
+        raise ValueError(f"choice question requires >= 2 options, got {len(pairs)}")
+    codes = format_option_codes(len(pairs))
+    items = [(codes[idx], canon, desc) for idx, (canon, desc) in enumerate(pairs)]
+    return items, "choice", None
+
+
+def build_zero_shot_question_prompt(
+    state_text: str,
+    question_spec: Mapping[str, Any],
+    option_items: Sequence[tuple[str, Any, str]],
+) -> list[dict[str, str]]:
+    """Build zero-shot chat messages supporting both single-letter and multi-char option codes."""
+    codes = [code for code, _, _ in option_items]
+    if len(codes) <= 26 and all(len(c) == 1 for c in codes):
+        code_hint = f"single capital option letter from [{', '.join(codes)}]"
+    else:
+        code_hint = f"exact option code ({codes[0]} .. {codes[-1]}) matching one of the choices"
+    sys_msg = (
+        f"You are a precise decision evaluator. Reply with ONLY the {code_hint} "
+        "with no punctuation or explanation."
+    )
+    raw_instr = question_spec.get("instructions")
+    if raw_instr is None:
+        raw_instr = question_spec.get("prompt")
+    if raw_instr is None:
+        raw_instr = question_spec.get("question")
+    if isinstance(raw_instr, Mapping):
+        q_inst = json.dumps(raw_instr, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        q_inst = str(raw_instr or "").strip()
+    opts_block = "\n".join(f"{code}) {desc}" for code, _, desc in option_items)
+    suffix = f"Question:\n{q_inst}\n\nOptions:\n{opts_block}\n\nAnswer:"
+    user_text = f"Context:\n{state_text}\n\n{suffix}" if state_text else suffix
+    return [
+        {"role": "system", "content": sys_msg},
+        {"role": "user", "content": user_text},
+    ]
+
+
+def _code_candidate_token_seqs(tokenizer: Any, code: str) -> list[tuple[int, ...]]:
+    """Return distinct candidate token-ID tuples representing option `code` (`code` and `' ' + code`)."""
+    seqs: list[tuple[int, ...]] = []
+    if not hasattr(tokenizer, "encode"):
+        return seqs
+    for variant in (code, f" {code}"):
+        ids = [int(t) for t in tokenizer.encode(variant, add_special_tokens=False)]
+        if ids:
+            tup = tuple(ids)
+            if tup not in seqs:
+                seqs.append(tup)
+    return seqs
 
 
 @torch.inference_mode()
@@ -276,11 +387,12 @@ def score_zero_shot_1tok_logprob_batch(
     device: torch.device,
     batch_size: int = 8,
 ) -> tuple[list[dict[str, Any]], list[float]]:
-    """Score zero-shot Qwen4 1-tok option logprobs in pure BF16 prefill (`logits_to_keep=1`)."""
+    """Score zero-shot Qwen4 option code logprobs (`1-tok` fast path + multi-token prefix extensions)."""
     tokenizer = getattr(processor, "tokenizer", processor)
     orig_side = getattr(tokenizer, "padding_side", "right")
     if hasattr(tokenizer, "padding_side"):
         tokenizer.padding_side = "left"
+    pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
 
     results: list[dict[str, Any]] = []
     lat_ms: list[float] = []
@@ -291,8 +403,7 @@ def score_zero_shot_1tok_logprob_batch(
             convs: list[list[dict[str, Any]]] = []
             opt_sets: list[list[tuple[str, Any, str]]] = []
             for it in chunk:
-                msgs = list(it["messages"])
-                convs.append(msgs)
+                convs.append(list(it["messages"]))
                 opt_sets.append(list(it["option_items"]))
 
             if hasattr(processor, "apply_chat_template"):
@@ -322,31 +433,85 @@ def score_zero_shot_1tok_logprob_batch(
                 out = backbone(**dev_in, logits_to_keep=1, use_cache=False, return_dict=True)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            per_item_ms = dt_ms / float(max(1, len(chunk)))
+            prefill_dt_ms = (time.perf_counter() - t0) * 1000.0
 
-            last_logits = out.logits[:, -1, :].float().cpu()
-            log_probs = torch.log_softmax(last_logits, dim=-1)
+            first_lps = torch.log_softmax(out.logits[:, -1, :].float().cpu(), dim=-1)
+
+            # Precompute candidate token tuples & any multi-token strict prefixes needing continuation.
+            cand_seqs_by_item: list[list[tuple[str, list[tuple[int, ...]]]]] = []
+            needed_prefixes: list[tuple[int, tuple[int, ...]]] = []
+            seen_pref: set[tuple[int, tuple[int, ...]]] = set()
+            has_multimodal_tensors = "pixel_values" in batch_in
             for bi, opt_items in enumerate(opt_sets):
+                per_opt: list[tuple[str, list[tuple[int, ...]]]] = []
+                for code, _canon, _desc in opt_items:
+                    seqs = _code_candidate_token_seqs(tokenizer, code)
+                    per_opt.append((code, seqs))
+                    if not has_multimodal_tensors:
+                        for seq in seqs:
+                            for m in range(1, len(seq)):
+                                key_p = (bi, seq[:m])
+                                if key_p not in seen_pref:
+                                    seen_pref.add(key_p)
+                                    needed_prefixes.append(key_p)
+                cand_seqs_by_item.append(per_opt)
+
+            cont_lps: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
+            cont_dt_ms = 0.0
+            if needed_prefixes:
+                raw_ids = batch_in["input_ids"]
+                raw_mask = batch_in["attention_mask"]
+                prompt_toks = [
+                    [int(t) for t, m in zip(raw_ids[bi].tolist(), raw_mask[bi].tolist()) if int(m) == 1]
+                    for bi in range(len(chunk))
+                ]
+                ext_bs = max(4, bs)
+                for c_start in range(0, len(needed_prefixes), ext_bs):
+                    sub_prefs = needed_prefixes[c_start : c_start + ext_bs]
+                    seqs_ext = [prompt_toks[bi] + list(pref) for bi, pref in sub_prefs]
+                    max_l = max(len(s) for s in seqs_ext)
+                    ext_ids = torch.tensor([[pad_id] * (max_l - len(s)) + s for s in seqs_ext], dtype=torch.long, device=device)
+                    ext_mask = torch.tensor([[0] * (max_l - len(s)) + [1] * len(s) for s in seqs_ext], dtype=torch.long, device=device)
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    tc0 = time.perf_counter()
+                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                        c_out = backbone(input_ids=ext_ids, attention_mask=ext_mask, logits_to_keep=1, use_cache=False, return_dict=True)
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    cont_dt_ms += (time.perf_counter() - tc0) * 1000.0
+                    c_lp = torch.log_softmax(c_out.logits[:, -1, :].float().cpu(), dim=-1)
+                    for row_i, key_p in enumerate(sub_prefs):
+                        cont_lps[key_p] = c_lp[row_i]
+
+            per_item_ms = (prefill_dt_ms + cont_dt_ms) / float(max(1, len(chunk)))
+            for bi, (opt_items, per_opt) in enumerate(zip(opt_sets, cand_seqs_by_item)):
                 lat_ms.append(per_item_ms)
-                lp_by_letter: dict[str, float] = {}
+                lp_by_code: dict[str, float] = {}
                 raw_mass = 0.0
-                for letter, _canon, _desc in opt_items:
-                    cands = _letter_candidate_token_ids(tokenizer, letter)
-                    if cands:
-                        vals = [float(log_probs[bi, tid].item()) for tid in cands]
-                        m = max(vals)
-                        lp = m + math.log(sum(math.exp(v - m) for v in vals))
-                        raw_mass += sum(math.exp(v) for v in vals)
+                for (code, _canon, _desc), (_code2, seqs) in zip(opt_items, per_opt):
+                    if seqs:
+                        seq_vals: list[float] = []
+                        for seq in seqs:
+                            lp_seq = float(first_lps[bi, seq[0]].item())
+                            for m in range(1, len(seq)):
+                                pref_row = cont_lps.get((bi, seq[:m]))
+                                if pref_row is None:
+                                    break
+                                lp_seq += float(pref_row[seq[m]].item())
+                            seq_vals.append(lp_seq)
+                        m_val = max(seq_vals)
+                        lp = m_val + math.log(sum(math.exp(v - m_val) for v in seq_vals))
+                        raw_mass += sum(math.exp(v) for v in seq_vals)
                     else:
                         lp = -30.0
-                    lp_by_letter[letter] = lp
-                m_all = max(lp_by_letter.values())
-                lse = m_all + math.log(sum(math.exp(v - m_all) for v in lp_by_letter.values()))
-                probs_l = {l: math.exp(v - lse) for l, v in lp_by_letter.items()}
-                best_l = max(probs_l, key=lambda l: probs_l[l])
-                canon_probs = {canon: probs_l[l] for l, canon, _ in opt_items}
-                best_canon = next(canon for l, canon, _ in opt_items if l == best_l)
+                    lp_by_code[code] = lp
+                m_all = max(lp_by_code.values())
+                lse = m_all + math.log(sum(math.exp(v - m_all) for v in lp_by_code.values()))
+                probs_l = {code: math.exp(v - lse) for code, v in lp_by_code.items()}
+                best_code = max(probs_l, key=lambda c: probs_l[c])
+                canon_probs = {canon: probs_l[code] for code, canon, _ in opt_items}
+                best_canon = next(canon for code, canon, _ in opt_items if code == best_code)
                 results.append(
                     {
                         "best_canonical": best_canon,
@@ -378,9 +543,18 @@ def _run_before_fixed1k_and_rwv2(
         rid = str(row["_evaluation"]["run_id"])
         state_txt = format_state_text(row.get("state"))
         for key, qspec in row["questions"].items():
-            opt_items, qtype = question_option_mapping(qspec)
-            msgs = build_question_prompt(state_txt, qspec, opt_items, cot_mode=False)
-            flat_specs.append({"rid": rid, "key": key, "qtype": qtype, "option_items": opt_items, "messages": msgs})
+            opt_items, qtype, score_remap = build_zero_shot_option_mapping(qspec)
+            msgs = build_zero_shot_question_prompt(state_txt, qspec, opt_items)
+            flat_specs.append(
+                {
+                    "rid": rid,
+                    "key": key,
+                    "qtype": qtype,
+                    "score_remap": score_remap,
+                    "option_items": opt_items,
+                    "messages": msgs,
+                }
+            )
 
     scored_lp, lat_ms = score_zero_shot_1tok_logprob_batch(
         backbone, processor, flat_specs, device=device, batch_size=batch_size
@@ -396,6 +570,20 @@ def _run_before_fixed1k_and_rwv2(
                 "value": bool(p_t >= 0.5),
                 "noul": p_t,
                 "probabilities": {"true": p_t, "false": 1.0 - p_t},
+            }
+        elif spec["qtype"] == "score":
+            pmap = {str(k): float(v) for k, v in res["probs_by_canonical"].items()}
+            best_k = str(res["best_canonical"])
+            keys_list = list(pmap.keys())
+            try:
+                exp_v = sum(float(k) * float(pmap[k]) for k in keys_list)
+            except ValueError:
+                exp_v = sum(float(i) * float(pmap[k]) for i, k in enumerate(keys_list))
+            preds[spec["rid"]][spec["key"]] = {
+                "type": "score",
+                "score": best_k,
+                "expected": float(exp_v),
+                "probabilities": pmap,
             }
         else:
             pmap = {str(k): float(v) for k, v in res["probs_by_canonical"].items()}
@@ -791,7 +979,7 @@ def measure_b200_clef_latency(
     if include_before_baseline:
         item_1q = {
             "option_items": [("A", "a", "Primary"), ("B", "b", "Secondary"), ("C", "c", "Hold"), ("D", "d", "Escalate")],
-            "messages": build_question_prompt(state_ctx, {"instructions": "Which routing lane handles event 0?", "criteria": {"a": "Primary", "b": "Secondary", "c": "Hold", "d": "Escalate"}}, [("A", "a", "Primary"), ("B", "b", "Secondary"), ("C", "c", "Hold"), ("D", "d", "Escalate")], cot_mode=False),
+            "messages": build_zero_shot_question_prompt(state_ctx, {"instructions": "Which routing lane handles event 0?", "criteria": {"a": "Primary", "b": "Secondary", "c": "Hold", "d": "Escalate"}}, [("A", "a", "Primary"), ("B", "b", "Secondary"), ("C", "c", "Hold"), ("D", "d", "Escalate")]),
         }
         # Warmup
         score_zero_shot_1tok_logprob_batch(model.backbone, processor, [item_1q] * 2, device=device, batch_size=1)
