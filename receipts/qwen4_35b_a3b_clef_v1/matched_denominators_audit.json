@@ -1,0 +1,28 @@
+{
+  "fixed1k": {
+    "expected_rows": 1000,
+    "expected_row_ids_sha256": "078c086435fdc17cc2e6dfcbb4bc9c0cd12f82577b2c8660a5c82b1906ea9a02",
+    "before_rows": 1000,
+    "before_ok_rows": 1000,
+    "before_exact_id_match": true,
+    "after_final_rows": 1000,
+    "after_final_ok_rows": 1000,
+    "after_final_exact_id_match": true,
+    "after_step1000_rows": 1000,
+    "after_step1000_exact_id_match": true,
+    "total_subquestions": 7739,
+    "subquestions_missing_in_expected_routerbench_etc": 0,
+    "subquestions_gold_not_in_criteria_acos_list": 1120,
+    "subquestion_calibration_eligible": 6619
+  },
+  "rwv2": {
+    "n_items": 160,
+    "item_ids_sha256": "0465d163098e3c01f0e8e18b3aebf7ed2d6b5cea4e21ec6a57a4ff03637b55d2",
+    "benchmarks": {
+      "chartqa_val": 40,
+      "mme_tail": 40,
+      "mmstar_tail": 40,
+      "textvqa_val": 40
+    }
+  }
+}
