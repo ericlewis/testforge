@@ -122,7 +122,8 @@ jobs:
             tests/test_enterprise_router_middleware.py \
             tests/test_herb_compression_recipe.py \
             tests/test_side_questions_kit.py \
-            tests/test_her20_packing_swap_control.py; do
+            tests/test_her20_packing_swap_control.py \
+            tests/test_rex_fleet.py; do
             if [ -f "$test_file" ]; then
               pytest -q "$test_file"
             fi
