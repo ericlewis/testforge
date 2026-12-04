@@ -39,3 +39,12 @@
 
 ## 5. Secrets Hygiene
 - Credentials live outside the repo in `~/.config/testforge/secrets.env`, `~/.cache/huggingface/token`, `~/.config/vastai/vast_api_key`, and `~/.ssh/id_ed25519` (`chmod 600`). Never print, log, or commit secrets or tokens.
+
+## 6. Rex Terminal & Live Mission Control
+- **Installed Fleet:** Superlogical **Rex `1.0.1`** + `~/.agents/skills/rex/SKILL.md` (`rex __internal skill --feature-session-naming=false`) are active on `testforge-hub` (`testforge-hub-rex.tail6b82b4.ts.net`) and all 6 non-reserved DGX Sparks (`banana`, `bliss`, `blossom`, `bubbles`, `bunny`, `buttercup`).
+- **Default Execution Pattern:** Use `.venv/bin/python scripts/rex_fleet.py run --session testforge --label <task> --keep-open -- <cmd>` (or the `rex` CLI directly) for long-running evals, builds, benchmarks, and Vast.ai log tails so runs stream live in Mission Control (`rex wait` / `rex capture --trim`) on Eric's iPhone/Mac.
+- **Hard Rex Rails:**
+  - Background agent panes default to `--focus=false` (`scripts/rex_fleet.py` enforces this by default); never hijack active window focus unprompted.
+  - **NEVER** pass tokens or secrets via `--env` (`TOKEN`, `KEY`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL` — Rex persists `--env` with the terminal block, enforced in code by `scripts/rex_fleet.py`) or print secrets into pane output.
+  - **NEVER** add, inspect, or touch **`bolt` / `bolt-1` / `codex-bolt`**, **`breeze`**, or Eric's live dev endpoint on **`codex-bunny:8090`**.
+  - **NEVER** stop or restart running Rex servers unless Eric explicitly asks.

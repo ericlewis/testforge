@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Guarded Superlogical Rex fleet CLI wrapper (`status`, `hosts`, `run`, `capture`, `wait`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Sequence
+
+ALLOWED_REMOTE_HOSTS: tuple[str, ...] = (
+    "banana",
+    "bliss",
+    "blossom",
+    "bubbles",
+    "bunny",
+    "buttercup",
+)
+
+LOCAL_HUB_ALIASES: frozenset[str] = frozenset(
+    {
+        "hub",
+        "local",
+        "localhost",
+        "testforge-hub",
+        "testforge-hub-rex",
+    }
+)
+
+FORBIDDEN_HOST_TOKENS: tuple[str, ...] = ("bolt", "breeze")
+
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|KEY|SECRET|PASS|AUTH|CREDENTIAL)",
+    re.IGNORECASE,
+)
+
+
+def _strip_host_decorators(host: str) -> str:
+    """Lowercase and strip URI scheme, credentials, port, tailnet suffix, and codex- prefix."""
+    text = host.strip().lower()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    if "@" in text:
+        text = text.rsplit("@", 1)[1]
+    text = text.split("/", 1)[0]
+    text = text.split(":", 1)[0]
+    if text.endswith(".tail6b82b4.ts.net"):
+        text = text[: -len(".tail6b82b4.ts.net")]
+    if text.startswith("codex-"):
+        text = text[len("codex-") :]
+    return text.strip()
+
+
+def is_forbidden_host(host: str) -> bool:
+    """Return True if host touches hands-off nodes (`bolt*`, `breeze*`)."""
+    raw = host.strip().lower()
+    norm = _strip_host_decorators(host)
+    return any(tok in raw or tok in norm for tok in FORBIDDEN_HOST_TOKENS)
+
+
+def resolve_server_target(host: str) -> str | None:
+    """Validate host against blocklist/allowlist; return `-S` target or None for local hub."""
+    if not host or not host.strip():
+        raise ValueError("Host cannot be empty")
+    if is_forbidden_host(host):
+        raise ValueError(f"Refusing to touch forbidden hands-off host: {host!r}")
+    norm = _strip_host_decorators(host)
+    if norm in LOCAL_HUB_ALIASES:
+        return None
+    if norm in ALLOWED_REMOTE_HOSTS:
+        return norm
+    allowed = ", ".join(("hub", *ALLOWED_REMOTE_HOSTS))
+    raise ValueError(f"Unsupported Rex fleet host {host!r}; expected one of: {allowed}")
+
+
+def validate_env_spec(spec: str) -> str:
+    """Validate `--env` NAME or NAME=VALUE, unconditionally refusing secret-like keys."""
+    raw = spec.strip()
+    key = raw.split("=", 1)[0].strip()
+    if not key or not _ENV_KEY_RE.match(key):
+        raise ValueError(f"Invalid --env identifier: {key!r}")
+    if _SECRET_ENV_KEY_RE.search(key):
+        raise ValueError(
+            f"Refusing secret-like --env variable {key!r} "
+            "(Rex persists --env with the terminal block; source secrets inside the shell instead)"
+        )
+    return raw
+
+
+def _rex_prefix(host: str) -> list[str]:
+    server = resolve_server_target(host)
+    cmd = ["rex"]
+    if server is not None:
+        cmd.extend(["-S", server])
+    return cmd
+
+
+def build_status_argvs(host: str = "hub") -> list[list[str]]:
+    """Build `rex` argv lists for `status` (`server status`, `ls`, `hosts list`)."""
+    prefix = _rex_prefix(host)
+    return [
+        [*prefix, "server", "status"],
+        [*prefix, "ls"],
+        ["rex", "hosts", "list"],
+    ]
+
+
+def build_hosts_argv(
+    action: str = "list",
+    *,
+    targets: Sequence[str] = (),
+    json_output: bool = False,
+) -> list[str]:
+    """Build `rex hosts` argv list (`list` or `check`) with blocklist check on targets."""
+    if action not in ("list", "check"):
+        raise ValueError(f"Unsupported hosts action: {action!r}")
+    if targets and action != "check":
+        raise ValueError("Host targets are only supported with `hosts check`")
+    argv = ["rex", "hosts", action]
+    if json_output:
+        argv.append("--json")
+    for target in targets:
+        server = resolve_server_target(target)
+        if server is None:
+            raise ValueError("`hosts check` targets remote Spark labels, not local `hub`")
+        argv.append(server)
+    return argv
+
+
+def build_run_argv(
+    command: Sequence[str],
+    *,
+    host: str = "hub",
+    session: str | None = None,
+    label: str | None = None,
+    cwd: str | None = None,
+    wait: bool = False,
+    keep_open: bool = False,
+    focus: bool = False,
+    env: Sequence[str] = (),
+    json_output: bool = False,
+) -> list[str]:
+    """Build guarded `rex run` argv list (`--focus=false` default, blocklist + secret guard)."""
+    cmd = list(command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise ValueError("Missing command after '--' for `rex run`")
+
+    validated_envs = [validate_env_spec(item) for item in env]
+    argv = [*_rex_prefix(host), "run"]
+    if session:
+        argv.extend(["-s", session])
+    if label:
+        argv.extend(["--label", label])
+    if cwd:
+        argv.extend(["--cwd", cwd])
+    if wait:
+        argv.append("--wait")
+    if keep_open:
+        argv.append("--keep-open")
+    argv.append("--focus" if focus else "--focus=false")
+    if json_output:
+        argv.append("--json")
+    for env_spec in validated_envs:
+        argv.extend(["--env", env_spec])
+    argv.append("--")
+    argv.extend(cmd)
+    return argv
+
+
+def build_capture_argv(
+    *,
+    block: str,
+    host: str = "hub",
+    session: str | None = None,
+    window: str | None = None,
+    fmt: str | None = None,
+    trim: bool = False,
+    unwrap: bool = False,
+) -> list[str]:
+    """Build guarded `rex capture` argv list."""
+    if not block or not block.strip():
+        raise ValueError("--block cannot be empty")
+    argv = [*_rex_prefix(host), "capture", "--block", block.strip()]
+    if session:
+        argv.extend(["-s", session])
+    if window:
+        argv.extend(["-w", window])
+    if fmt:
+        if fmt not in ("text", "html", "vt"):
+            raise ValueError(f"Unsupported capture format: {fmt!r}")
+        argv.extend(["--format", fmt])
+    if trim:
+        argv.append("--trim")
+    if unwrap:
+        argv.append("--unwrap")
+    return argv
+
+
+def build_wait_argv(
+    *,
+    target: str,
+    host: str = "hub",
+    session: str | None = None,
+    window: str | None = None,
+    for_duration: str | None = None,
+    json_output: bool = False,
+) -> list[str]:
+    """Build guarded `rex wait` argv list."""
+    if not target or not target.strip():
+        raise ValueError("--target cannot be empty")
+    argv = [*_rex_prefix(host), "wait", target.strip()]
+    if session:
+        argv.extend(["-s", session])
+    if window:
+        argv.extend(["-w", window])
+    if for_duration:
+        argv.extend(["--for", for_duration])
+    if json_output:
+        argv.append("--json")
+    return argv
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Guarded Superlogical Rex fleet wrapper (hub + 6 non-reserved DGX Sparks)."
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_status = sub.add_parser("status", help="Show `rex server status`, `rex ls`, and `rex hosts list`.")
+    p_status.add_argument("--host", default="hub", help="Target host (default: hub).")
+    p_status.add_argument("--dry-run", action="store_true", help="Print exact rex argv lists without running.")
+
+    p_hosts = sub.add_parser("hosts", help="Run `rex hosts list` or `rex hosts check`.")
+    p_hosts.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=("list", "check"),
+        help="Hosts action (default: list).",
+    )
+    p_hosts.add_argument("--check", action="store_true", help="Alias for `hosts check`.")
+    p_hosts.add_argument("--json", action="store_true", help="Output hosts as JSON.")
+    p_hosts.add_argument("--dry-run", action="store_true", help="Print exact rex argv list without running.")
+    p_hosts.add_argument("targets", nargs="*", help="Optional Spark labels to check.")
+
+    p_run = sub.add_parser("run", help="Launch a guarded command in a Rex pane.")
+    p_run.add_argument("--host", default="hub", help="Target host (hub or Spark name).")
+    p_run.add_argument("-s", "--session", default=None, help="Target Rex session label or ID.")
+    p_run.add_argument("--label", default=None, help="Block label for the new Rex pane.")
+    p_run.add_argument("-c", "--cwd", default=None, help="Working directory inside the Rex pane.")
+    p_run.add_argument("--wait", action="store_true", help="Wait for child command exit status.")
+    p_run.add_argument("--keep-open", action="store_true", help="Keep pane open after command exits.")
+    p_run.add_argument(
+        "--focus",
+        action="store_true",
+        help="Focus the new pane (default is --focus=false so background work never steals focus).",
+    )
+    p_run.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="Non-secret NAME or NAME=VALUE to pass via `rex --env` (secrets rejected).",
+    )
+    p_run.add_argument("--json", action="store_true", help="Request JSON creation output from rex.")
+    p_run.add_argument("--dry-run", action="store_true", help="Print exact rex argv list without running.")
+    p_run.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Command to execute inside Rex (pass after `--`).",
+    )
+
+    p_cap = sub.add_parser("capture", help="Capture terminal output from a Rex block.")
+    p_cap.add_argument("-b", "--block", required=True, help="Block ID or label.")
+    p_cap.add_argument("--host", default="hub", help="Target host (default: hub).")
+    p_cap.add_argument("-s", "--session", default=None, help="Target Rex session.")
+    p_cap.add_argument("-w", "--window", default=None, help="Target Rex window.")
+    p_cap.add_argument("--format", dest="fmt", choices=("text", "html", "vt"), default=None)
+    p_cap.add_argument("--trim", action="store_true", help="Trim trailing blank lines.")
+    p_cap.add_argument("--unwrap", action="store_true", help="Join soft-wrapped lines.")
+    p_cap.add_argument("--dry-run", action="store_true", help="Print exact rex argv list without running.")
+
+    p_wait = sub.add_parser("wait", help="Wait for a Rex block, window, or session to finish.")
+    p_wait.add_argument("-t", "--target", required=True, help="Block, window, or session ID/label.")
+    p_wait.add_argument("--host", default="hub", help="Target host (default: hub).")
+    p_wait.add_argument("-s", "--session", default=None, help="Target Rex session.")
+    p_wait.add_argument("-w", "--window", default=None, help="Target Rex window.")
+    p_wait.add_argument("--for", dest="for_duration", default=None, help="Max duration (e.g. 10m).")
+    p_wait.add_argument("--json", action="store_true", help="Output termination payload as JSON.")
+    p_wait.add_argument("--dry-run", action="store_true", help="Print exact rex argv list without running.")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        if args.subcommand == "status":
+            cmd_list = build_status_argvs(args.host)
+            if args.dry_run:
+                print(json.dumps(cmd_list))
+                return 0
+            rc = 0
+            for cmd in cmd_list:
+                res = subprocess.run(cmd, check=False)
+                if res.returncode != 0 and rc == 0:
+                    rc = res.returncode
+            return rc
+
+        if args.subcommand == "hosts":
+            action = "check" if args.check else args.action
+            cmd = build_hosts_argv(action, targets=args.targets, json_output=args.json)
+        elif args.subcommand == "run":
+            cmd = build_run_argv(
+                args.command,
+                host=args.host,
+                session=args.session,
+                label=args.label,
+                cwd=args.cwd,
+                wait=args.wait,
+                keep_open=args.keep_open,
+                focus=args.focus,
+                env=args.env,
+                json_output=args.json,
+            )
+        elif args.subcommand == "capture":
+            cmd = build_capture_argv(
+                block=args.block,
+                host=args.host,
+                session=args.session,
+                window=args.window,
+                fmt=args.fmt,
+                trim=args.trim,
+                unwrap=args.unwrap,
+            )
+        elif args.subcommand == "wait":
+            cmd = build_wait_argv(
+                target=args.target,
+                host=args.host,
+                session=args.session,
+                window=args.window,
+                for_duration=args.for_duration,
+                json_output=args.json,
+            )
+        else:  # pragma: no cover
+            raise ValueError(f"Unknown subcommand: {args.subcommand}")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        print(json.dumps(cmd))
+        return 0
+
+    return subprocess.run(cmd, check=False).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
