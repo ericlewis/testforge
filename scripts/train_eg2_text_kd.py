@@ -184,29 +184,83 @@ def configure_leverA_architecture(
         ).to(device=dev, dtype=torch.float32)
 
         copied_norm_indices: list[int] = []
+        copied_tensors: list[str] = []
+        remapped_tensors: list[str] = []
+        reset_tensors: list[str] = []
+        old_params = dict(old_head.named_parameters())
+        new_params = dict(new_head.named_parameters())
         with torch.no_grad():
-            if hasattr(old_head, "span_pool") and hasattr(new_head, "span_pool"):
-                for q_attr in ("q_query", "o_query"):
-                    if hasattr(old_head.span_pool, q_attr) and hasattr(new_head.span_pool, q_attr):
-                        src_t = getattr(old_head.span_pool, q_attr)
-                        dst_t = getattr(new_head.span_pool, q_attr)
-                        if src_t.shape == dst_t.shape:
-                            dst_t.copy_(src_t.to(device=dev, dtype=torch.float32))
-            for attr in ("log_scale", "card_slope", "lin_gate", "rank_gate"):
-                if hasattr(old_head, attr) and hasattr(new_head, attr):
-                    src_t = getattr(old_head, attr)
-                    dst_t = getattr(new_head, attr)
-                    if src_t.shape == dst_t.shape:
-                        dst_t.copy_(src_t.to(device=dev, dtype=torch.float32))
+            for name, dst_p in new_params.items():
+                if name.startswith("scalar_mix."):
+                    continue
+                src_p = old_params.get(name)
+                if src_p is not None and src_p.shape == dst_p.shape:
+                    dst_p.copy_(src_p.to(device=dev, dtype=torch.float32))
+                    copied_tensors.append(name)
+                else:
+                    reset_tensors.append(name)
+
             old_mix = getattr(old_head, "scalar_mix", None)
             new_mix = getattr(new_head, "scalar_mix", None)
             if old_mix is not None and new_mix is not None:
-                old_idx_map = {int(lidx): i for i, lidx in enumerate(old_mix.selected_indices)}
-                for new_i, lidx in enumerate(new_mix.selected_indices):
-                    if int(lidx) in old_idx_map:
-                        old_n = old_mix.norms[old_idx_map[int(lidx)]]
-                        new_mix.norms[new_i].load_state_dict(old_n.state_dict())
-                        copied_norm_indices.append(int(lidx))
+                old_selected = [int(x) for x in old_mix.selected_indices]
+                new_selected = [int(x) for x in new_mix.selected_indices]
+                old_idx_map = {lidx: i for i, lidx in enumerate(old_selected)}
+                exact_mix_layout = old_selected == new_selected and bool(old_mix.per_type) == bool(new_mix.per_type)
+
+                for new_i, lidx in enumerate(new_selected):
+                    norm_key = f"scalar_mix.norms.{new_i}.weight"
+                    if lidx in old_idx_map:
+                        old_i = old_idx_map[lidx]
+                        old_n = old_mix.norms[old_i]
+                        new_n = new_mix.norms[new_i]
+                        if old_n.weight.shape == new_n.weight.shape:
+                            new_n.weight.copy_(old_n.weight.to(device=dev, dtype=torch.float32))
+                            copied_norm_indices.append(lidx)
+                            if old_selected == new_selected:
+                                copied_tensors.append(norm_key)
+                            else:
+                                remapped_tensors.append(norm_key)
+                        else:
+                            reset_tensors.append(norm_key)
+                    else:
+                        reset_tensors.append(norm_key)
+
+                matched_pairs = [
+                    (new_i, old_idx_map[lidx])
+                    for new_i, lidx in enumerate(new_selected)
+                    if lidx in old_idx_map
+                ]
+                if not matched_pairs:
+                    reset_tensors.append("scalar_mix.layer_logits")
+                elif exact_mix_layout and old_mix.layer_logits.shape == new_mix.layer_logits.shape:
+                    new_mix.layer_logits.copy_(old_mix.layer_logits.to(device=dev, dtype=torch.float32))
+                    copied_tensors.append("scalar_mix.layer_logits")
+                else:
+                    old_logits = old_mix.layer_logits.to(device=dev, dtype=torch.float32)
+                    if (not old_mix.per_type) and (not new_mix.per_type):
+                        for new_i, old_i in matched_pairs:
+                            new_mix.layer_logits[new_i].copy_(old_logits[old_i])
+                    elif old_mix.per_type and new_mix.per_type:
+                        for new_i, old_i in matched_pairs:
+                            new_mix.layer_logits[:, new_i].copy_(old_logits[:, old_i])
+                    elif (not old_mix.per_type) and new_mix.per_type:
+                        for new_i, old_i in matched_pairs:
+                            new_mix.layer_logits[:, new_i].copy_(old_logits[old_i])
+                    else:
+                        for new_i, old_i in matched_pairs:
+                            new_mix.layer_logits[new_i].copy_(old_logits[:, old_i].mean())
+                    remapped_tensors.append("scalar_mix.layer_logits")
+
+                if bool(old_mix.per_type) == bool(new_mix.per_type) and old_mix.gamma.shape == new_mix.gamma.shape:
+                    new_mix.gamma.copy_(old_mix.gamma.to(device=dev, dtype=torch.float32))
+                    copied_tensors.append("scalar_mix.gamma")
+                else:
+                    reset_tensors.append("scalar_mix.gamma")
+            else:
+                for name in new_params:
+                    if name.startswith("scalar_mix."):
+                        reset_tensors.append(name)
 
         model.head = new_head
         model.config.head_width = t_width
@@ -221,6 +275,14 @@ def configure_leverA_architecture(
         info["scalar_mix_stride"] = t_stride
         info["per_type_scalar_mix"] = t_per_type
         info["copied_scalar_mix_norm_layers"] = copied_norm_indices
+        info["head_tensor_transfer"] = {
+            "copied": copied_tensors,
+            "remapped": remapped_tensors,
+            "reset": reset_tensors,
+        }
+        info["copied_tensors"] = copied_tensors
+        info["remapped_tensors"] = remapped_tensors
+        info["reset_tensors"] = reset_tensors
         info["old_head_params"] = sum(p.numel() for p in old_head.parameters())
         info["new_head_params"] = sum(p.numel() for p in new_head.parameters())
 

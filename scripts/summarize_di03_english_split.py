@@ -50,26 +50,33 @@ def _iter_jsonl_gz(path: Path) -> Iterable[dict[str, Any]]:
 
 
 def _extract_scores_total(scores_obj: dict[str, Any]) -> int | None:
-    if scores_obj.get("total") is not None:
-        return int(scores_obj["total"])
+    raw_total = scores_obj.get("total")
+    if raw_total is not None and not isinstance(raw_total, bool):
+        return int(raw_total)
     suite_meta = scores_obj.get("suite")
     if isinstance(suite_meta, dict):
         for key in ("scoreable", "requests", "total"):
-            if suite_meta.get(key) is not None:
-                return int(suite_meta[key])
+            val = suite_meta.get(key)
+            if val is not None and not isinstance(val, bool):
+                return int(val)
     return None
 
 
 def _is_incomplete_scores(scores_obj: dict[str, Any]) -> bool:
     if bool(scores_obj.get("screen")):
         return True
-    if scores_obj.get("complete") is False:
+    if scores_obj.get("complete") is not True:
         return True
     completed = scores_obj.get("completed")
     total = _extract_scores_total(scores_obj)
-    if completed is not None and total is not None and int(completed) < int(total):
+    if isinstance(completed, bool) or completed is None or total is None:
         return True
-    return False
+    try:
+        completed_n = int(completed)
+        total_n = int(total)
+    except (TypeError, ValueError):
+        return True
+    return total_n <= 0 or completed_n != total_n
 
 
 def build_english_breakout_report(

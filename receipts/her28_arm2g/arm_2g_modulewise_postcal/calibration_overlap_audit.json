@@ -1,9 +1,9 @@
 {
-  "schema_version": "eg2_calibration_overlap_audit_v1",
+  "schema_version": "eg2_calibration_overlap_audit_v2",
   "audit_mode": "CPU_ONLY_ZERO_GPU_ZERO_HOLDOUT_SCORING",
   "audited_target": "receipts/her28_arm2g/arm_2g_modulewise_postcal/calibration_report.json",
   "prior_postcal_classification": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
-  "audit_verdict": "ZERO_OVERLAP_OBSERVED_ON_TEXT_INPUTS_RECALIBRATION_REQUIRED_BEFORE_FREEZE",
+  "audit_verdict": "TEXT_COMPARABLE_OVERLAP_ZERO_MULTIMODAL_COMPARABLE_COVERAGE_0PCT_REQUIRES_PANEL_COMPARABLE_IDENTITIES",
   "recovered_prior_cal_inputs": {
     "status": "ALL_RECOVERED_EXACT_MATCH",
     "provenance_note": "Recovered exact eval_cal/*.parquet suite matching calibration_report.json counts exact to the single item (fit_n=2,445 from v11_ood_cal.parquet; ood_pooled_raw.n_rows=24,890 across 6 OOD text val splits; --allow-hf-mm was NOT enabled). Total audited items=27,335 across 125 text sources.",
@@ -244,7 +244,24 @@
             "id_overlap": 0
           }
         }
-      }
+      },
+      "comparable_identity_key": [
+        "state",
+        "question",
+        "family_id",
+        "view_type",
+        "view_id"
+      ],
+      "comparable_coverage_pct": 100.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 2250,
+        "text_sq_distinct_count": 1050,
+        "text_sq_distinct_pct": 46.67,
+        "panel_comparable_unique_count": 2250,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 100.0
+      },
+      "comparable_identity_note": "Pure text panel: all 2,250 view rows carry rendered (state, question) across 1,050 unique (state, question) prompts and 250 families, giving 100.0% text-comparable identity coverage against text-only eval_cal inputs."
     },
     "cert_v2_real_box": {
       "panel_group": "cert_suite_v2",
@@ -338,7 +355,23 @@
           }
         }
       },
-      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only).",
+      "comparable_identity_key": [
+        "exemplar_raw_sha256",
+        "scene_raw_sha256",
+        "description",
+        "instructions"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 480,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.21,
+        "panel_comparable_unique_count": 480,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0
+      },
+      "comparable_identity_note": "Multimodal vision grounding panel: all 480 rows share template placeholder text (1/480 = 0.21% text uniqueness), while paired image digests + description/instructions uniquely identify 480/480 (100.0%) native cases. Prior text-only eval_cal has 0 image hashes (0.0% multimodal comparable coverage); multimodal recalibration/confirmation requires paired asset-hash + prompt identities."
     },
     "cert_v2_multi_image_box": {
       "panel_group": "cert_suite_v2",
@@ -423,7 +456,23 @@
           }
         }
       },
-      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only).",
+      "comparable_identity_key": [
+        "exemplar_sha256",
+        "scene_sha256",
+        "instructions",
+        "category"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 400,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.25,
+        "panel_comparable_unique_count": 400,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0
+      },
+      "comparable_identity_note": "Multimodal multi-image box panel: verified 400/400 (100.0%) unique paired PNG SHA-256 + category + instructions identities on cached images, vs 1/400 (0.25%) text placeholder uniqueness and 0.0% asset-hash comparability against text-only eval_cal. Multimodal recalibration/confirmation requires panel-comparable asset-hash identities."
     },
     "cert_v2_realworld_mm": {
       "panel_group": "cert_suite_v2",
@@ -511,7 +560,24 @@
             "id_overlap": 0
           }
         }
-      }
+      },
+      "comparable_identity_key": [
+        "image_rgb_sha256",
+        "image_raw_sha256",
+        "question",
+        "benchmark",
+        "subtask"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 160,
+        "text_sq_distinct_count": 158,
+        "text_sq_distinct_pct": 98.75,
+        "panel_comparable_unique_count": 160,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0
+      },
+      "comparable_identity_note": "Multimodal VQA panel: image hashes + question/benchmark/subtask uniquely cover 160/160 (100.0%) cases (text-only state+question collapses 2 pairs to 158/160 and ignores image pixels). Prior text-only eval_cal has 0 image hashes (0.0% asset-comparable coverage); multimodal recalibration/confirmation requires paired image-hash + prompt identities."
     },
     "cert_v2_needle_32k": {
       "panel_group": "cert_suite_v2",
@@ -608,7 +674,28 @@
         "eval_eg2_needle_32k_overlap_vs_27335_cal_items": 0,
         "manifest_filler_and_id_overlap_vs_27335_cal_items": 0,
         "schema_note": "needle_32k_cert_v2_manifest.jsonl uses generator-specification fields (case_seed, family_id, filler_template, gold_carrier, prefix_tag) without rendered state/question keys, so calibrate_eg2.collect_blocked_fingerprints extracts 0 canonical (state, question) fingerprints from it directly while panel-native case fingerprints cover all 240 cases and runtime eval_eg2_needle_32k covers all 16 (4 placements x 4 questions) prompts."
-      }
+      },
+      "comparable_identity_key": [
+        "id",
+        "case_seed",
+        "family_id",
+        "filler_template",
+        "gold_carrier",
+        "prefix_tag",
+        "pos_idx"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 240,
+        "text_sq_distinct_count": 0,
+        "text_sq_distinct_pct": 0.0,
+        "panel_comparable_unique_count": 240,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0,
+        "runtime_rendered_prompts_distinct_count": 16,
+        "runtime_rendered_prompts_coverage_pct": 6.67
+      },
+      "comparable_identity_note": "Generator-spec long-context panel: all 240 rows carry unique generated needle case IDs/seeds (240/240 = 100.0%), but 0% of raw manifest rows expose rendered (state, question) text for generic text fingerprinting (eval_eg2_needle_32k renders 16 distinct 4x4 placement/question prompts = 6.67%). Overlapping calibration checks on needle_32k require matching generated case IDs/seeds and rendered prompt templates, not treating native row count as text overlap proof."
     },
     "cert_v2_confirm_real_box": {
       "panel_group": "cert_suite_v2_confirm",
@@ -702,7 +789,23 @@
           }
         }
       },
-      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only).",
+      "comparable_identity_key": [
+        "exemplar_raw_sha256",
+        "scene_raw_sha256",
+        "description",
+        "instructions"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 480,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.21,
+        "panel_comparable_unique_count": 480,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0
+      },
+      "comparable_identity_note": "Multimodal confirmation box panel: paired raw asset hashes + description/instructions uniquely identify 480/480 (100.0%) cases vs 1/480 (0.21%) template text uniqueness and 0.0% asset-comparable coverage against text-only eval_cal. Confirmation requires panel-comparable multimodal identities."
     },
     "cert_v2_confirm_multi_image_box": {
       "panel_group": "cert_suite_v2_confirm",
@@ -787,7 +890,23 @@
           }
         }
       },
-      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only).",
+      "comparable_identity_key": [
+        "exemplar_path",
+        "scene_path",
+        "category",
+        "instructions"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 400,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.25,
+        "panel_comparable_unique_count": 400,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0
+      },
+      "comparable_identity_note": "Multimodal confirmation multi-image panel: (exemplar_path, scene_path, category, instructions) uniquely identify 400/400 (100.0%) rows vs 1/400 (0.25%) template text uniqueness and 0.0% asset-comparable coverage against text-only eval_cal. Confirmation requires panel-comparable asset identities."
     },
     "cert_v2_confirm_realworld_mm": {
       "panel_group": "cert_suite_v2_confirm",
@@ -875,7 +994,24 @@
             "id_overlap": 0
           }
         }
-      }
+      },
+      "comparable_identity_key": [
+        "image_rgb_sha256",
+        "image_raw_sha256",
+        "question",
+        "benchmark",
+        "subtask"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 160,
+        "text_sq_distinct_count": 158,
+        "text_sq_distinct_pct": 98.75,
+        "panel_comparable_unique_count": 160,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 0.0
+      },
+      "comparable_identity_note": "Multimodal confirmation VQA panel: image hashes + question uniquely identify 160/160 (100.0%) cases (vs 158/160 image-blind text pairs and 0.0% asset comparability in text-only eval_cal). Multimodal confirmation requires paired asset-hash + prompt identities."
     },
     "cert_v2_confirm_needle_32k": {
       "panel_group": "cert_suite_v2_confirm",
@@ -961,7 +1097,23 @@
             "id_overlap": 0
           }
         }
-      }
+      },
+      "comparable_identity_key": [
+        "id",
+        "state",
+        "question",
+        "pos_idx"
+      ],
+      "comparable_coverage_pct": 100.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 240,
+        "text_sq_distinct_count": 240,
+        "text_sq_distinct_pct": 100.0,
+        "panel_comparable_unique_count": 240,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "against_prior_text_cal_asset_comparable_pct": 100.0
+      },
+      "comparable_identity_note": "Rendered long-context confirmation panel: 240/240 (100.0%) rows have unique rendered (state, question) and case id keys, providing 100.0% text-comparable coverage against text eval_cal."
     },
     "audio_decision_sealed_v1": {
       "panel_group": "audio_sealed",
@@ -1046,7 +1198,26 @@
             "id_overlap": 0
           }
         }
-      }
+      },
+      "comparable_identity_key": [
+        "audio_sha256",
+        "image_sha256",
+        "question",
+        "family",
+        "id"
+      ],
+      "comparable_coverage_pct": 0.0,
+      "comparable_coverage_breakdown": {
+        "n_rows": 240,
+        "text_sq_distinct_count": 9,
+        "text_sq_distinct_pct": 3.75,
+        "panel_comparable_unique_count": 178,
+        "panel_native_comparable_coverage_pct": 74.17,
+        "against_prior_text_cal_asset_comparable_pct": 0.0,
+        "panel_native_path_keyed_count": 240,
+        "panel_native_path_keyed_coverage_pct": 100.0
+      },
+      "comparable_identity_note": "Audio/AV sealed panel: 240 rows span only 9 unique text-only question prompts (3.75%), 178/240 (74.17%) distinct (audio_sha256, image_sha256, question, family) content tuples (62 synthetic tone/AV pairs reuse identical waveform/marker assets with distinct file paths and ids), and 240/240 (100.0%) path-keyed instances. Prior text-only eval_cal has 0 audio/image asset hashes (0.0% asset-comparable coverage); audio/AV recalibration/confirmation requires panel-comparable audio+image hash and prompt identities."
     }
   },
   "overall_intersection_counts": {
@@ -1060,8 +1231,179 @@
   },
   "scientific_caveats_requiring_screen_classification": [
     "Prior arm_2g_modulewise_postcal calibration run only passed eval_invariance_gate_v1/sealed_gate.jsonl via --blocked-manifest; cert_suite_v2 and cert_suite_v2_confirm were NOT passed to calibrate_eg2.py at runtime and were only audited retroactively here on CPU.",
-    "Prior calibrate_eg2.collect_blocked_fingerprints silently skipped missing/non-file/0-fingerprint manifests (hardened in this PR to fail closed), and generator-spec manifests such as cert_suite_v2/needle_32k_cert_v2_manifest.jsonl carry 0 canonical (state, question) keys.",
-    "Prior fit (2,445 items) and OOD validation (24,890 items) inputs were strictly text-only (--allow-hf-mm disabled), leaving audio and vision modalities uncalibrated/out-of-distribution and driving the observed audio_sealed calibration regression (ece 0.05213 -> 0.17158, nll 0.30468 -> 0.40517).",
-    "All prior arm_2g_modulewise_postcal post-calibration metrics remain SCREEN results pending disjoint recalibration (and raw vs modality-specific calibration selection on disjoint dev data prior to freezing)."
-  ]
+    "Raw native row counts (480/400/240) do NOT prove disjointness: prior eval_cal inputs were strictly text-only (0 image/audio hashes and 0 needle case_seeds), yielding 0.0% comparable asset/seed identity coverage across all 7 multimodal panels and 0.0% manifest-level text coverage on cert_v2_needle_32k.",
+    "Multimodal recalibration and confirmation MUST enforce panel-comparable identities: paired image hashes + prompt/description/category for real_box / multi_image_box / realworld_mm, audio+image asset hashes + question/family for audio_sealed, and generated needle case IDs/seeds + rendered prompts for needle_32k.",
+    "Prior fit (2,445 text items) and OOD validation (24,890 text items) inputs left audio and vision modalities uncalibrated/out-of-distribution and drove the observed audio_sealed calibration regression (ece 0.05213 -> 0.17158, nll 0.30468 -> 0.40517).",
+    "All prior arm_2g_modulewise_postcal post-calibration metrics remain SCREEN results pending disjoint recalibration and confirmation with panel-comparable identity deduplication."
+  ],
+  "comparable_identity_audit_summary": {
+    "policy_statement": "Raw native panel row counts MUST NOT be treated as cross-input overlap proof. Multimodal recalibration and confirmation require panel-comparable identities (asset/paired hashes + prompt/family for vision/audio panels; generated needle case IDs/seeds + rendered prompts for needle_32k).",
+    "prior_cal_inputs_modality_coverage": [
+      "text"
+    ],
+    "prior_cal_inputs_missing_identity_classes": [
+      "image_sha256_pairs",
+      "audio_sha256",
+      "needle_case_seeds_and_rendered_32k_states"
+    ],
+    "panels": {
+      "sealed_gate": {
+        "panel_group": "sealed_gate",
+        "n_rows": 2250,
+        "comparable_identity_key": [
+          "state",
+          "question",
+          "family_id",
+          "view_type",
+          "view_id"
+        ],
+        "panel_comparable_unique_count": 2250,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 1050,
+        "text_sq_distinct_pct": 46.67,
+        "comparable_coverage_pct": 100.0
+      },
+      "cert_v2_real_box": {
+        "panel_group": "cert_suite_v2",
+        "n_rows": 480,
+        "comparable_identity_key": [
+          "exemplar_raw_sha256",
+          "scene_raw_sha256",
+          "description",
+          "instructions"
+        ],
+        "panel_comparable_unique_count": 480,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.21,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_multi_image_box": {
+        "panel_group": "cert_suite_v2",
+        "n_rows": 400,
+        "comparable_identity_key": [
+          "exemplar_sha256",
+          "scene_sha256",
+          "instructions",
+          "category"
+        ],
+        "panel_comparable_unique_count": 400,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.25,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_realworld_mm": {
+        "panel_group": "cert_suite_v2",
+        "n_rows": 160,
+        "comparable_identity_key": [
+          "image_rgb_sha256",
+          "image_raw_sha256",
+          "question",
+          "benchmark",
+          "subtask"
+        ],
+        "panel_comparable_unique_count": 160,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 158,
+        "text_sq_distinct_pct": 98.75,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_needle_32k": {
+        "panel_group": "cert_suite_v2",
+        "n_rows": 240,
+        "comparable_identity_key": [
+          "id",
+          "case_seed",
+          "family_id",
+          "filler_template",
+          "gold_carrier",
+          "prefix_tag",
+          "pos_idx"
+        ],
+        "panel_comparable_unique_count": 240,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 0,
+        "text_sq_distinct_pct": 0.0,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_confirm_real_box": {
+        "panel_group": "cert_suite_v2_confirm",
+        "n_rows": 480,
+        "comparable_identity_key": [
+          "exemplar_raw_sha256",
+          "scene_raw_sha256",
+          "description",
+          "instructions"
+        ],
+        "panel_comparable_unique_count": 480,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.21,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_confirm_multi_image_box": {
+        "panel_group": "cert_suite_v2_confirm",
+        "n_rows": 400,
+        "comparable_identity_key": [
+          "exemplar_path",
+          "scene_path",
+          "category",
+          "instructions"
+        ],
+        "panel_comparable_unique_count": 400,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 1,
+        "text_sq_distinct_pct": 0.25,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_confirm_realworld_mm": {
+        "panel_group": "cert_suite_v2_confirm",
+        "n_rows": 160,
+        "comparable_identity_key": [
+          "image_rgb_sha256",
+          "image_raw_sha256",
+          "question",
+          "benchmark",
+          "subtask"
+        ],
+        "panel_comparable_unique_count": 160,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 158,
+        "text_sq_distinct_pct": 98.75,
+        "comparable_coverage_pct": 0.0
+      },
+      "cert_v2_confirm_needle_32k": {
+        "panel_group": "cert_suite_v2_confirm",
+        "n_rows": 240,
+        "comparable_identity_key": [
+          "id",
+          "state",
+          "question",
+          "pos_idx"
+        ],
+        "panel_comparable_unique_count": 240,
+        "panel_native_comparable_coverage_pct": 100.0,
+        "text_sq_distinct_count": 240,
+        "text_sq_distinct_pct": 100.0,
+        "comparable_coverage_pct": 100.0
+      },
+      "audio_decision_sealed_v1": {
+        "panel_group": "audio_sealed",
+        "n_rows": 240,
+        "comparable_identity_key": [
+          "audio_sha256",
+          "image_sha256",
+          "question",
+          "family",
+          "id"
+        ],
+        "panel_comparable_unique_count": 178,
+        "panel_native_comparable_coverage_pct": 74.17,
+        "text_sq_distinct_count": 9,
+        "text_sq_distinct_pct": 3.75,
+        "comparable_coverage_pct": 0.0
+      }
+    }
+  }
 }

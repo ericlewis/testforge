@@ -303,22 +303,39 @@ def _assert_disjoint_output_dir(out: Path, inputs: Sequence[tuple[str, Path]]) -
             )
 
 
-def _finalize_staged_dir(stage_dir: Path, out: Path) -> None:
-    """Atomically replace ``out`` with ``stage_dir``, preserving ``out`` on swap failure."""
-    backup_dir: Path | None = None
+def _validate_output_destination(out: Path) -> None:
+    """Reject non-directory targets or concrete directories before any staging/moves occur."""
+    if (out.exists() or out.is_symlink()) and not out.is_dir():
+        raise ValueError(f"Output destination exists and is not a directory: {out}")
+    if out.exists() and not out.is_symlink():
+        raise ValueError(
+            "Output destination exists as a concrete directory; remove it or pass a fresh "
+            f"path/symlink pointer for atomic versioned publishing: {out}"
+        )
+
+
+def _finalize_staged_dir(stage_dir: Path, out: Path) -> Path:
+    """Publish ``stage_dir`` into an immutable sibling dir and atomically swap symlink ``out``."""
+    import os
+    import time
+    import uuid
+
+    _validate_output_destination(out)
+    stamp = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    versioned_dir = out.parent / f".{out.name}.v.{stamp}"
+    tmp_link = out.parent / f".{out.name}.ptr.{stamp}"
+    os.chmod(stage_dir, 0o755)
+    stage_dir.rename(versioned_dir)
     try:
-        if out.exists() or out.is_symlink():
-            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.backup.", dir=str(out.parent)))
-            backup_dir.rmdir()
-            out.rename(backup_dir)
-        stage_dir.rename(out)
+        os.symlink(versioned_dir.name, tmp_link)
+        os.replace(tmp_link, out)
     except Exception:
-        if backup_dir is not None and backup_dir.exists() and not (out.exists() or out.is_symlink()):
-            backup_dir.rename(out)
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink(missing_ok=True)
+        if versioned_dir.exists():
+            shutil.rmtree(versioned_dir, ignore_errors=True)
         raise
-    else:
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir)
+    return versioned_dir
 
 
 def _effective_policy_alpha(policy: str, *, mode_norm: str, alpha_mm_lm: float, alpha_mm_policy: float) -> float | None:
@@ -387,12 +404,18 @@ def build_modulewise_soup(
     check_uris = eff_text_uris + [eff_mm_uri] + ([eff_base_uri] if eff_base_uri is not None else [])
     _validate_durable_uris(check_uris, require_durable=require_durable_uris)
 
-    out = Path(out_dir).expanduser().resolve()
+    import os
+
+    raw_abs = Path(os.path.abspath(Path(out_dir).expanduser()))
+    out = (raw_abs.parent.resolve() / raw_abs.name) if raw_abs.name else raw_abs.resolve()
     input_checks: list[tuple[str, Path]] = [(f"text_ckpt[{idx}]", d) for idx, d in enumerate(t_dirs)]
     input_checks.append(("mm_ckpt", m_dir))
     if b_dir is not None:
         input_checks.append(("base_ckpt", b_dir))
     _assert_disjoint_output_dir(out, input_checks)
+    if out.is_symlink():
+        _assert_disjoint_output_dir(out.resolve(), input_checks)
+    _validate_output_destination(out)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging.", dir=str(out.parent)))
