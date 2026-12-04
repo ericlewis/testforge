@@ -958,6 +958,39 @@ class HiveStatusServerTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2.0)
 
+    def test_finops_collect_bucket_storage_list_file_timeout_and_blocking_io(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            manifest = Path(td) / "MANIFEST.json"
+            manifest.write_text("[]", encoding="utf-8")
+
+            def _slow_parse(_path: Path) -> list[object]:
+                time.sleep(1.5)
+                return []
+
+            t0 = time.monotonic()
+            with mock.patch("scripts.finops_cost_tracker.parse_bucket_objects_from_file", side_effect=_slow_parse):
+                res_timeout = finops.collect_bucket_storage(
+                    storage_source="list-file",
+                    bucket_list_file=manifest,
+                    fuse_timeout_s=0.1,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.6)
+            self.assertEqual(res_timeout["status"], "unavailable")
+            self.assertIn("Timed out", res_timeout.get("error") or "")
+
+            with mock.patch(
+                "scripts.finops_cost_tracker.parse_bucket_objects_from_file",
+                side_effect=BlockingIOError(11, "Resource temporarily unavailable"),
+            ):
+                res_err = finops.collect_bucket_storage(
+                    storage_source="list-file",
+                    bucket_list_file=manifest,
+                    fuse_timeout_s=0.5,
+                )
+            self.assertEqual(res_err["status"], "unavailable")
+            self.assertIn("BlockingIOError", res_err.get("error") or "")
+
 
 if __name__ == "__main__":
     unittest.main()

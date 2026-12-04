@@ -1677,6 +1677,7 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_interval_s=args.heartbeat_interval,
         slo_receipt_path=args.slo_receipt_path.strip() or None,
     )
+    server.finops_cache._spawn_refresh()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

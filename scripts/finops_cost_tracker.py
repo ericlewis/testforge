@@ -1489,6 +1489,31 @@ def attribute_bucket_storage(
     return out_dict
 
 
+def _read_bucket_objects_file_bounded(
+    bucket_list_file: Path,
+    *,
+    timeout_s: float,
+) -> tuple[str, list[BucketObject], str | None]:
+    """Read and parse a bucket manifest file on a daemon thread with a hard join timeout."""
+    result: dict[str, Any] = {"objs": None, "err": None}
+
+    def _worker() -> None:
+        try:
+            result["objs"] = parse_bucket_objects_from_file(bucket_list_file)
+        except Exception as exc:  # pragma: no cover - defensive across FUSE/JSON errors
+            result["err"] = f"{type(exc).__name__}: {exc}"
+
+    t = threading.Thread(target=_worker, name="finops-manifest-read", daemon=True)
+    t.start()
+    limit = max(0.1, float(timeout_s))
+    t.join(timeout=limit)
+    if t.is_alive():
+        return "unavailable", [], f"Timed out reading bucket list file after {limit:.1f}s"
+    if result["err"] is not None:
+        return "unavailable", [], str(result["err"])
+    return "observed", list(result["objs"] or []), None
+
+
 def collect_bucket_storage(
     *,
     campaigns_spec: Sequence[Mapping[str, Any]] = (),
@@ -1524,7 +1549,19 @@ def collect_bucket_storage(
         )
 
     if bucket_list_file is not None or storage_source in ("list-file", "manifest"):
-        if bucket_list_file is None or not bucket_list_file.is_file():
+        try:
+            list_exists = bucket_list_file is not None and bucket_list_file.is_file()
+        except OSError as exc:
+            return attribute_bucket_storage(
+                [],
+                campaigns_spec=campaigns_spec,
+                storage_rate_per_gib_month_usd=storage_rate_per_gib_month_usd,
+                hf_bucket=hf_bucket,
+                source="list_file",
+                status="unavailable",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+        if not list_exists or bucket_list_file is None:
             return attribute_bucket_storage(
                 [],
                 campaigns_spec=campaigns_spec,
@@ -1534,14 +1571,15 @@ def collect_bucket_storage(
                 status="unavailable",
                 error=f"bucket list file not found: {bucket_list_file}",
             )
-        objs = parse_bucket_objects_from_file(bucket_list_file)
+        st, objs, err = _read_bucket_objects_file_bounded(bucket_list_file, timeout_s=fuse_timeout_s)
         return attribute_bucket_storage(
             objs,
             campaigns_spec=campaigns_spec,
             storage_rate_per_gib_month_usd=storage_rate_per_gib_month_usd,
             hf_bucket=hf_bucket,
             source="list_file",
-            status="observed",
+            status=st,
+            error=err,
         )
 
     if storage_source == "hf-cli":
@@ -1556,7 +1594,21 @@ def collect_bucket_storage(
             error=err,
         )
 
-    if bucket_dir is not None and bucket_dir.is_dir():
+    bucket_dir_ok = False
+    if bucket_dir is not None:
+        try:
+            bucket_dir_ok = bucket_dir.is_dir()
+        except OSError as exc:
+            return attribute_bucket_storage(
+                [],
+                campaigns_spec=campaigns_spec,
+                storage_rate_per_gib_month_usd=storage_rate_per_gib_month_usd,
+                hf_bucket=hf_bucket,
+                source="fuse_dir",
+                status="unavailable",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+    if bucket_dir is not None and bucket_dir_ok:
         st, objs, err = _walk_fuse_dir_bounded(bucket_dir, timeout_s=fuse_timeout_s)
         return attribute_bucket_storage(
             objs,
@@ -1607,9 +1659,16 @@ def build_finops_report(
         observed_gcp_dph=observed_gcp_dph,
     )
 
-    campaigns = list(ledger_spec) if ledger_spec is not None else (
-        build_default_campaigns_from_bucket(bucket_dir) if bucket_dir is not None and bucket_dir.is_dir() else []
-    )
+    if ledger_spec is not None:
+        campaigns = list(ledger_spec)
+    else:
+        bucket_dir_ok = False
+        if bucket_dir is not None:
+            try:
+                bucket_dir_ok = bucket_dir.is_dir()
+            except OSError:
+                bucket_dir_ok = False
+        campaigns = build_default_campaigns_from_bucket(bucket_dir) if bucket_dir is not None and bucket_dir_ok else []
     bucket_storage = collect_bucket_storage(
         campaigns_spec=campaigns,
         storage_source=storage_source,
