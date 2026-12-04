@@ -771,39 +771,39 @@ class HerbQwen4Clef(nn.Module):
 
         q_vecs_list: list[torch.Tensor] = []
         o_vecs_list: list[torch.Tensor] = []
-        with torch.autocast(device_type=head_dev.type, enabled=False):
-            for qi in range(q_count):
-                if qi == 0:
-                    branch_cache = first_branch_cache
-                else:
-                    try:
-                        branch_cache = clone_qwen4_cache(prefix_cache)
-                    except CacheCloneError as exc:
-                        if fallback_to_independent:
-                            return _run_independent_fallback(str(exc))
-                        raise
-                suf_in = dict(suffix_inputs_list[qi])
-                suf_ids = suf_in["input_ids"]
-                suf_len = int(suf_ids.shape[1])
-                suf_mask = suf_in.get("attention_mask")
-                if suf_mask is None:
-                    suf_mask = torch.ones((1, suf_len), dtype=pref_mask.dtype, device=suf_ids.device)
-                full_mask = torch.cat([pref_mask.to(device=suf_ids.device), suf_mask.to(device=suf_ids.device)], dim=1)
-                pos_ids = (
-                    torch.arange(l_prefix, l_prefix + suf_len, dtype=torch.long, device=suf_ids.device).unsqueeze(0)
-                    + int(rope_delta)
-                )
-                suf_call = {
-                    **suf_in,
-                    "attention_mask": full_mask,
-                    "position_ids": pos_ids,
-                }
-                suf_taps, _, _ = self.forward_backbone_qsa_cached(suf_call, use_cache=True, cache=branch_cache)
-                taps_dev = [t.to(device=head_dev) for t in suf_taps]
-                row_qt = qt[qi : qi + 1] if self.head.per_type_scalar_mix else None
+        for qi in range(q_count):
+            if qi == 0:
+                branch_cache = first_branch_cache
+            else:
+                try:
+                    branch_cache = clone_qwen4_cache(prefix_cache)
+                except CacheCloneError as exc:
+                    if fallback_to_independent:
+                        return _run_independent_fallback(str(exc))
+                    raise
+            suf_in = dict(suffix_inputs_list[qi])
+            suf_ids = suf_in["input_ids"]
+            suf_len = int(suf_ids.shape[1])
+            suf_mask = suf_in.get("attention_mask")
+            if suf_mask is None:
+                suf_mask = torch.ones((1, suf_len), dtype=pref_mask.dtype, device=suf_ids.device)
+            full_mask = torch.cat([pref_mask.to(device=suf_ids.device), suf_mask.to(device=suf_ids.device)], dim=1)
+            pos_ids = (
+                torch.arange(l_prefix, l_prefix + suf_len, dtype=torch.long, device=suf_ids.device).unsqueeze(0)
+                + int(rope_delta)
+            )
+            suf_call = {
+                **suf_in,
+                "attention_mask": full_mask,
+                "position_ids": pos_ids,
+            }
+            suf_taps, _, _ = self.forward_backbone_qsa_cached(suf_call, use_cache=True, cache=branch_cache)
+            taps_dev = [t.to(device=head_dev) for t in suf_taps]
+            row_qt = qt[qi : qi + 1] if self.head.per_type_scalar_mix else None
+            with torch.autocast(device_type=head_dev.type, enabled=False):
                 qv, ov = self._pool_question_from_row_taps(taps_dev, question_spans[qi], option_spans[qi], row_qt)
-                q_vecs_list.append(qv)
-                o_vecs_list.append(ov)
+            q_vecs_list.append(qv)
+            o_vecs_list.append(ov)
 
         res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
         res["prefix_tokens"] = l_prefix
