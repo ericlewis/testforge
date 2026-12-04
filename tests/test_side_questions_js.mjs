@@ -5,6 +5,8 @@ import {
   HerbSideQuestionsRunner,
   Noul,
   SideQuestionCombiner,
+  coerceSideQuestion,
+  hasExplicitCriteria,
 } from "../deploy/enterprise_kit/sdk/herb_side_questions.mjs";
 import { SystemOneClient } from "../deploy/enterprise_kit/sdk/herb_systemone.mjs";
 
@@ -96,4 +98,55 @@ test("HerbSideQuestionsRunner & Noul pack {main, sq_1..sq_4} once and link optio
   assert.equal(res.prediction, true);
   assert.ok(res.probability > 0.85);
   assert.equal(res.evidenceSpans.main.target, "review");
+});
+
+test("hasExplicitCriteria and SideQuestion missing-criteria warning guardrail", () => {
+  assert.equal(hasExplicitCriteria(null), false);
+  assert.equal(hasExplicitCriteria({ true: "Yes" }), false);
+  assert.equal(hasExplicitCriteria({ true: "  ", false: "No" }), false);
+  assert.equal(
+    hasExplicitCriteria({
+      true: "All parameters are provided.",
+      false: "A parameter is missing.",
+    }),
+    true,
+  );
+
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => {
+    warnings.push(args.join(" "));
+  };
+  try {
+    const sqWarn = coerceSideQuestion("Missing parameter?", "sq_1");
+    assert.equal(sqWarn.criteria, undefined);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /without explicit opposing criteria/);
+
+    const runner = new HerbSideQuestionsRunner(
+      {
+        id: "main",
+        instructions: "Should call tool?",
+        criteria: { true: "Call tool.", false: "Do not call tool." },
+      },
+      [
+        {
+          id: "sq_1",
+          instructions: "Params complete?",
+          criteria: { true: "Params complete.", false: "Params incomplete." },
+        },
+      ],
+      { baseUrl: "https://herb.example.internal" },
+    );
+    assert.deepEqual(runner.questionsWithoutExplicitCriteria, []);
+    assert.equal(warnings.length, 1);
+
+    const runnerMissing = new HerbSideQuestionsRunner("Should call tool?", ["Params complete?"], {
+      baseUrl: "https://herb.example.internal",
+    });
+    assert.deepEqual(runnerMissing.questionsWithoutExplicitCriteria, ["main", "sq_1"]);
+    assert.equal(warnings.length, 3);
+  } finally {
+    console.warn = origWarn;
+  }
 });

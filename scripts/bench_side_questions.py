@@ -53,16 +53,86 @@ BUILTIN_QUESTION_SUITES: dict[str, dict[str, Any]] = {
             },
         ),
         "side_questions": [
-            SideQuestion(id="sq_1", instructions="Does the review focus heavily on people, travel companions, or emotional framing rather than room layout details?"),
-            SideQuestion(id="sq_2", instructions="Does the review lack concrete spatial details about the bathroom, furniture arrangement, or building layout?"),
-            SideQuestion(id="sq_3", instructions="Are there exaggerated superlatives or promotional slogans uncommon in ordinary guest feedback?"),
-            SideQuestion(id="sq_4", instructions="Does the review mention the full formal hotel name repeatedly in an unnatural marketing style?"),
-            SideQuestion(id="sq_5", instructions="Are specific sensory or logistical friction points (street noise, elevator wait, water pressure) absent?"),
-            SideQuestion(id="sq_6", instructions="Does the text rely on generic praise adjectives ('wonderful', 'luxurious', 'unforgettable') without verifiable specifics?"),
-            SideQuestion(id="sq_7", instructions="Is first-person pronoun density ('I', 'my', 'we') unusually high compared to concrete object descriptions?"),
-            SideQuestion(id="sq_8", instructions="Does the timeline of arrival, check-in, stay, and departure feel implausibly brief or templated?"),
-            SideQuestion(id="sq_9", instructions="Are price, neighborhood landmarks, or transit details completely omitted?"),
-            SideQuestion(id="sq_10", instructions="Would an experienced hospitality auditor flag this review as suspicious or paid copywriting?"),
+            SideQuestion(
+                id="sq_1",
+                instructions="Does the review focus heavily on people, travel companions, or emotional framing rather than room layout details?",
+                criteria={
+                    "true": "Review emphasizes interpersonal experience, family/friends, or emotional feelings instead of physical room structure.",
+                    "false": "Review prioritizes physical room details or factual logistics over companion/emotional framing.",
+                },
+            ),
+            SideQuestion(
+                id="sq_2",
+                instructions="Does the review lack concrete spatial details about the bathroom, furniture arrangement, or building layout?",
+                criteria={
+                    "true": "Concrete spatial details about the bathroom, furniture, or layout are absent or vague.",
+                    "false": "Review provides concrete spatial details about the bathroom, furniture arrangement, or building layout.",
+                },
+            ),
+            SideQuestion(
+                id="sq_3",
+                instructions="Are there exaggerated superlatives or promotional slogans uncommon in ordinary guest feedback?",
+                criteria={
+                    "true": "Text contains exaggerated superlatives or ad-like slogans atypical of ordinary guest feedback.",
+                    "false": "Tone is measured and factual without exaggerated promotional slogans.",
+                },
+            ),
+            SideQuestion(
+                id="sq_4",
+                instructions="Does the review mention the full formal hotel name repeatedly in an unnatural marketing style?",
+                criteria={
+                    "true": "Full formal hotel name is repeated in a branded, marketing-copy manner.",
+                    "false": "Hotel is referenced casually or concisely without repetitive branded naming.",
+                },
+            ),
+            SideQuestion(
+                id="sq_5",
+                instructions="Are specific sensory or logistical friction points (street noise, elevator wait, water pressure) absent?",
+                criteria={
+                    "true": "Specific minor sensory or logistical friction details (noise, wait times, fixtures) are absent.",
+                    "false": "Review notes concrete sensory or logistical friction details from an actual stay.",
+                },
+            ),
+            SideQuestion(
+                id="sq_6",
+                instructions="Does the text rely on generic praise adjectives ('wonderful', 'luxurious', 'unforgettable') without verifiable specifics?",
+                criteria={
+                    "true": "Praise relies on broad generic adjectives without verifiable stay specifics.",
+                    "false": "Assertions are grounded in concrete, verifiable stay details rather than generic praise.",
+                },
+            ),
+            SideQuestion(
+                id="sq_7",
+                instructions="Is first-person pronoun density ('I', 'my', 'we') unusually high compared to concrete object descriptions?",
+                criteria={
+                    "true": "First-person narrative pronouns dominate over concrete descriptions of room objects.",
+                    "false": "Text focuses primarily on tangible room/property observations rather than self-referential narration.",
+                },
+            ),
+            SideQuestion(
+                id="sq_8",
+                instructions="Does the timeline of arrival, check-in, stay, and departure feel implausibly brief or templated?",
+                criteria={
+                    "true": "Stay chronology reads like a rushed or generic template lacking lived day-to-day detail.",
+                    "false": "Chronology includes realistic, specific timing or event details from the stay.",
+                },
+            ),
+            SideQuestion(
+                id="sq_9",
+                instructions="Are price, neighborhood landmarks, or transit details completely omitted?",
+                criteria={
+                    "true": "Room rates, paid fees, local landmarks, and transit proximity details are all omitted.",
+                    "false": "Review includes specific price, fee, neighborhood, or transit details.",
+                },
+            ),
+            SideQuestion(
+                id="sq_10",
+                instructions="Would an experienced hospitality auditor flag this review as suspicious or paid copywriting?",
+                criteria={
+                    "true": "Review exhibits promotional hallmarks that a fraud auditor would flag as suspicious or paid.",
+                    "false": "Review reads as an authentic firsthand guest account that would pass audit.",
+                },
+            ),
         ],
     },
     "ai_detection": {
@@ -75,25 +145,106 @@ BUILTIN_QUESTION_SUITES: dict[str, dict[str, Any]] = {
             },
         ),
         "side_questions": [
-            SideQuestion(id="sq_1", instructions="Are sentence lengths and clause structures unusually uniform with low rhythmic burstiness?"),
-            SideQuestion(id="sq_2", instructions="Does the passage rely on formulaic transitional phrases ('Furthermore', 'In conclusion', 'Moreover', 'It is worth noting')?"),
-            SideQuestion(id="sq_3", instructions="Does the passage adopt an overly balanced, hedging tone that avoids sharp personal stances?"),
-            SideQuestion(id="sq_4", instructions="Are examples generic textbook archetypes rather than quirky, lived, or idiosyncratic particulars?"),
-            SideQuestion(id="sq_5", instructions="Is punctuation and grammatical polish suspiciously spotless across complex clauses?"),
-            SideQuestion(id="sq_6", instructions="Does the conclusion restate earlier points using parallel three-part summary phrasing?"),
-            SideQuestion(id="sq_7", instructions="Are rare domain idioms, colloquial fragments, or informal asides conspicuously absent?"),
-            SideQuestion(id="sq_8", instructions="Does word choice favor high-frequency polished abstractions ('tapestry', 'testament', 'delve', 'landscape', 'underscore')?"),
-            SideQuestion(id="sq_9", instructions="Is emotional texture described from the outside rather than enacted through concrete detail?"),
-            SideQuestion(id="sq_10", instructions="Are formatting or rhetorical cadence patterns typical of default instruction-tuned assistant prose?"),
+            SideQuestion(
+                id="sq_1",
+                instructions="Are sentence lengths and clause structures unusually uniform with low rhythmic burstiness?",
+                criteria={
+                    "true": "Sentence cadence and syntactic length show artificial uniformity with low burstiness.",
+                    "false": "Sentence lengths and structures vary organically with natural human rhythm.",
+                },
+            ),
+            SideQuestion(
+                id="sq_2",
+                instructions="Does the passage rely on formulaic transitional phrases ('Furthermore', 'In conclusion', 'Moreover', 'It is worth noting')?",
+                criteria={
+                    "true": "Text uses formulaic LLM-style discourse markers ('Furthermore', 'Moreover', 'It is worth noting').",
+                    "false": "Transitions are informal, implicit, or varied without formulaic essay signposts.",
+                },
+            ),
+            SideQuestion(
+                id="sq_3",
+                instructions="Does the passage adopt an overly balanced, hedging tone that avoids sharp personal stances?",
+                criteria={
+                    "true": "Tone hedges in a diplomatic both-sides summary style without sharp personal commitment.",
+                    "false": "Passage expresses direct, specific, or idiosyncratic viewpoints without diplomatic hedging.",
+                },
+            ),
+            SideQuestion(
+                id="sq_4",
+                instructions="Are examples generic textbook archetypes rather than quirky, lived, or idiosyncratic particulars?",
+                criteria={
+                    "true": "Examples are generic textbook abstractions lacking specific lived details.",
+                    "false": "Examples cite concrete, quirky, or personal lived particulars.",
+                },
+            ),
+            SideQuestion(
+                id="sq_5",
+                instructions="Is punctuation and grammatical polish suspiciously spotless across complex clauses?",
+                criteria={
+                    "true": "Punctuation and formal grammar are uniformly spotless across every clause.",
+                    "false": "Text shows casual fragments, minor quirks, or informal human punctuation.",
+                },
+            ),
+            SideQuestion(
+                id="sq_6",
+                instructions="Does the conclusion restate earlier points using parallel three-part summary phrasing?",
+                criteria={
+                    "true": "Ending wraps up with neat, parallel multi-part summary rhetoric.",
+                    "false": "Ending stops abruptly, informally, or without tidy parallel summary framing.",
+                },
+            ),
+            SideQuestion(
+                id="sq_7",
+                instructions="Are rare domain idioms, colloquial fragments, or informal asides conspicuously absent?",
+                criteria={
+                    "true": "Colloquial fragments, slang, and unpolished informal asides are absent.",
+                    "false": "Passage contains natural colloquialisms, conversational fragments, or informal asides.",
+                },
+            ),
+            SideQuestion(
+                id="sq_8",
+                instructions="Does word choice favor high-frequency polished abstractions ('tapestry', 'testament', 'delve', 'landscape', 'underscore')?",
+                criteria={
+                    "true": "Vocabulary leans on polished AI cliché abstractions ('tapestry', 'delve', 'underscore', 'landscape').",
+                    "false": "Vocabulary uses plain concrete words or natural domain-specific terms.",
+                },
+            ),
+            SideQuestion(
+                id="sq_9",
+                instructions="Is emotional texture described from the outside rather than enacted through concrete detail?",
+                criteria={
+                    "true": "Attitude or emotion is summarized externally in abstract prose.",
+                    "false": "Emotion or urgency is conveyed directly through concrete detail or voice.",
+                },
+            ),
+            SideQuestion(
+                id="sq_10",
+                instructions="Are formatting or rhetorical cadence patterns typical of default instruction-tuned assistant prose?",
+                criteria={
+                    "true": "Rhetorical cadence matches default instruction-tuned assistant output.",
+                    "false": "Rhetorical cadence reads like spontaneous unassisted human writing.",
+                },
+            ),
         ],
     },
     "generic": {
         "main": SideQuestion(
             id="main",
             instructions="Does the state satisfy the primary positive verification condition?",
+            criteria={
+                "true": "The primary verification condition holds true for the given state.",
+                "false": "The primary verification condition does not hold for the given state.",
+            },
         ),
         "side_questions": [
-            SideQuestion(id=f"sq_{idx}", instructions=f"Verify supporting observable signal #{idx} in the state.")
+            SideQuestion(
+                id=f"sq_{idx}",
+                instructions=f"Verify supporting observable signal #{idx} in the state.",
+                criteria={
+                    "true": f"Supporting observable signal #{idx} is present and satisfied in the state.",
+                    "false": f"Supporting observable signal #{idx} is absent or contradicted in the state.",
+                },
+            )
             for idx in range(1, 11)
         ],
     },

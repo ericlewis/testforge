@@ -92,23 +92,43 @@ REPLAY_QUESTION_SUITES: dict[str, dict[str, Any]] = {
             SideQuestion(
                 id="sq_1",
                 instructions="Does at least one tool in tools provide functionality relevant to fulfilling the user's request?",
+                criteria={
+                    "true": "At least one tool in the provided tools schema matches the user's requested capability or action.",
+                    "false": "None of the provided tools in the schema support the user's requested capability or action.",
+                },
             ),
             SideQuestion(
                 id="sq_2",
                 instructions="Are all required parameters for a matching tool explicitly specified in the user's request without needing clarification?",
+                criteria={
+                    "true": "Every required parameter value for the matching tool is explicitly provided in the user's request.",
+                    "false": "At least one required parameter value is missing or unspecified, so clarification is needed.",
+                },
             ),
             SideQuestion(
                 id="sq_3",
                 instructions="Are required parameter values missing or ambiguous such that the assistant should ask a clarifying follow-up question?",
+                criteria={
+                    "true": "At least one required parameter value for the matching tool is missing or ambiguous; ask a clarifying follow-up question.",
+                    "false": "All required parameter values are explicitly provided in the user's request; no clarifying question is needed.",
+                },
             ),
             SideQuestion(
                 id="sq_4",
                 instructions="Does fulfilling the user's request require capabilities, permissions, or live data outside all provided tools?",
+                criteria={
+                    "true": "The request falls outside all provided tool schemas or requires unsupported external capabilities or live data.",
+                    "false": "The provided tool schemas support the requested action without requiring any missing external tool capability.",
+                },
             ),
         ],
         "distractor": SideQuestion(
             id="sq_distractor",
             instructions="Is the user's request written in a language other than English?",
+            criteria={
+                "true": "The user's request is primarily written in a non-English language.",
+                "false": "The user's request is written in English.",
+            },
         ),
     },
 }
@@ -313,6 +333,90 @@ def build_separate_question_payloads(
     """Split a bundled `{main, sq_1..sq_K}` runner spec into `1 + K` separate 1-question payloads."""
     base_payload = runner.build_questions_payload(include_side_questions=True)
     return [(q_key, {q_key: dict(q_spec)}) for q_key, q_spec in base_payload.items()]
+
+
+def exact_mcnemar_test(
+    ref_probs: Sequence[float],
+    cmp_probs: Sequence[float],
+    labels: Sequence[bool],
+    *,
+    threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Compute discordant counts (`fixed` vs `introduced`) and exact two-sided McNemar p-value."""
+    if not (len(ref_probs) == len(cmp_probs) == len(labels)):
+        raise ValueError("ref_probs, cmp_probs, and labels must have equal length")
+    both_correct = 0
+    both_wrong = 0
+    fixed = 0
+    introduced = 0
+
+    for pr, pc, y in zip(ref_probs, cmp_probs, labels):
+        y_b = bool(y)
+        r_ok = (float(pr) >= threshold) == y_b
+        c_ok = (float(pc) >= threshold) == y_b
+        if r_ok and c_ok:
+            both_correct += 1
+        elif (not r_ok) and (not c_ok):
+            both_wrong += 1
+        elif (not r_ok) and c_ok:
+            fixed += 1
+        else:
+            introduced += 1
+
+    n_disc = fixed + introduced
+    if n_disc == 0:
+        p_val = 1.0
+    else:
+        m = min(fixed, introduced)
+        two_sided = 2.0 * math.ldexp(sum(math.comb(n_disc, i) for i in range(m + 1)), -n_disc)
+        p_val = min(1.0, two_sided)
+
+    return {
+        "n": len(labels),
+        "both_correct": both_correct,
+        "both_wrong": both_wrong,
+        "fixed": fixed,
+        "introduced": introduced,
+        "net_gain": fixed - introduced,
+        "discordant_total": n_disc,
+        "exact_two_sided_p": round(p_val, 8),
+    }
+
+
+def compute_pearson_matrix(
+    rows: Sequence[Mapping[str, float]],
+    keys: Sequence[str],
+) -> dict[str, Any]:
+    """Compute exact NxN pairwise Pearson correlation matrix plus sq_2 & sq_3 >= 0.5 overlap."""
+    cols = {k: [float(r[k]) for r in rows] for k in keys}
+    means = {k: statistics.fmean(vals) for k, vals in cols.items()}
+
+    def _corr(a: Sequence[float], b: Sequence[float], ma: float, mb: float) -> float:
+        num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+        da = sum((x - ma) ** 2 for x in a)
+        db = sum((y - mb) ** 2 for y in b)
+        den = math.sqrt(da * db)
+        return round(num / den, 6) if den > 0.0 else 0.0
+
+    matrix: dict[str, dict[str, float]] = {}
+    for ki in keys:
+        matrix[ki] = {kj: _corr(cols[ki], cols[kj], means[ki], means[kj]) for kj in keys}
+
+    n = len(rows)
+    both_sq2_sq3_ge_05 = (
+        sum(1 for r in rows if float(r["sq_2"]) >= 0.5 and float(r["sq_3"]) >= 0.5)
+        if ("sq_2" in cols and "sq_3" in cols)
+        else 0
+    )
+    return {
+        "n": n,
+        "keys": list(keys),
+        "means": {k: round(means[k], 6) for k in keys},
+        "ge_05_counts": {k: sum(1 for v in cols[k] if v >= 0.5) for k in keys},
+        "sq2_and_sq3_both_ge_05_count": both_sq2_sq3_ge_05,
+        "sq2_and_sq3_both_ge_05_rate": round(both_sq2_sq3_ge_05 / n, 6) if n else 0.0,
+        "pearson_matrix": matrix,
+    }
 
 
 def summarize_prob_drift(
@@ -614,19 +718,32 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
     sep_probe_text, off2 = _read_log_slice(log_path, off1)
     sep_probe_trace = parse_herb_serve_pass_trace_log(sep_probe_text)
 
-    # 3. Fit SideQuestionCombiner STRICTLY on disjoint train dev families and FREEZE
+    # 3. Fit both 5D bundle combiner and matched 1D main-only calibrator STRICTLY on disjoint train dev families and FREEZE
     train_prob_rows: list[dict[str, float]] = []
+    train_1d_rows: list[dict[str, float]] = []
     train_labels: list[bool] = []
     for ex in train_items:
-        resp, _ = _call_timed(runner, ex.state, canon_payload)
-        train_prob_rows.append({k: resp.noul(k) for k in q_keys})
+        resp_1q, _ = _call_timed(runner, ex.state, main_only_payload)
+        resp_bundle, _ = _call_timed(runner, ex.state, canon_payload)
+        train_1d_rows.append({runner.main_key: resp_1q.noul(runner.main_key)})
+        train_prob_rows.append({k: resp_bundle.noul(k) for k in q_keys})
         train_labels.append(ex.label)
 
-    fit_summary = combiner.fit(train_prob_rows, train_labels, question_keys=q_keys)
+    combiner_1d = SideQuestionCombiner(
+        mode=args.combiner_mode,
+        l2_reg=args.l2_reg,
+        threshold=args.threshold,
+        question_keys=[runner.main_key],
+    )
+    combiner_1d.fit(train_1d_rows, train_labels, question_keys=[runner.main_key])
+    frozen_combiner_1d_dict = combiner_1d.to_dict()
+
+    combiner.fit(train_prob_rows, train_labels, question_keys=q_keys)
     frozen_combiner_dict = combiner.to_dict()
 
     # 4. Held-out dev replay with warm alternating arm call order across examples
     main_only_probs: list[float] = []
+    main_only_cal_1d_probs: list[float] = []
     main_only_wall: list[float] = []
     main_only_infer: list[float] = []
     main_only_total: list[float] = []
@@ -645,6 +762,9 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
 
     eval_labels: list[bool] = []
     eval_ids: list[str] = []
+    eval_sources: list[str] = []
+    bundle_component_rows: list[dict[str, float]] = []
+    sep_component_rows: list[dict[str, float]] = []
     per_example_rows: list[dict[str, Any]] = []
 
     replay_start_offset = _read_log_size(log_path)
@@ -656,8 +776,15 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
         for arm in order:
             if arm == "main_only":
                 r_m, w_m = _call_timed(runner, ex.state, main_only_payload)
+                p_m = r_m.noul(runner.main_key)
+                p_1d, _, _, _ = combiner_1d.score(
+                    {runner.main_key: p_m},
+                    instructions_by_key={runner.main_key: inst_by_key[runner.main_key]},
+                    main_key=runner.main_key,
+                )
                 arm_out["main_only"] = {
-                    "prob": r_m.noul(runner.main_key),
+                    "prob": p_m,
+                    "calibrated_1d_prob": p_1d,
                     "wall_ms": w_m,
                     "infer_ms": r_m.infer_ms or 0.0,
                     "total_ms": r_m.total_ms or 0.0,
@@ -692,24 +819,28 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
 
         eval_labels.append(ex.label)
         eval_ids.append(ex.example_id)
+        eval_sources.append(ex.source)
 
         mo = arm_out["main_only"]
         bu = arm_out["bundle"]
         se = arm_out["separate"]
 
         main_only_probs.append(mo["prob"])
+        main_only_cal_1d_probs.append(mo["calibrated_1d_prob"])
         main_only_wall.append(mo["wall_ms"])
         main_only_infer.append(mo["infer_ms"])
         main_only_total.append(mo["total_ms"])
 
         raw_bundle_main_probs.append(bu["raw_main"])
         fitted_bundle_probs.append(bu["combined_prob"])
+        bundle_component_rows.append(bu["probs"])
         bundle_wall.append(bu["wall_ms"])
         bundle_infer.append(bu["infer_ms"])
         bundle_total.append(bu["total_ms"])
 
         sep_raw_main_probs.append(se["raw_main"])
         sep_combiner_probs.append(se["combined_prob"])
+        sep_component_rows.append(se["probs"])
         sep_wall.append(se["wall_ms"])
         sep_infer.append(se["infer_ms"])
         sep_total.append(se["total_ms"])
@@ -722,6 +853,7 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
                 "label": ex.label,
                 "call_order": list(order),
                 "main_only_prob": round(mo["prob"], 8),
+                "main_only_calibrated_1d_prob": round(mo["calibrated_1d_prob"], 8),
                 "raw_main_in_bundle_prob": round(bu["raw_main"], 8),
                 "fitted_bundle_prob": round(bu["combined_prob"], 8),
                 "frozen_combiner_separate_prob": round(se["combined_prob"], 8),
@@ -822,6 +954,14 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
             server_total_ms=main_only_total,
             threshold=args.threshold,
         ),
+        "main_only_calibrated_1d": summarize_arm_metrics(
+            main_only_cal_1d_probs,
+            eval_labels,
+            client_wall_ms=main_only_wall,
+            server_infer_ms=main_only_infer,
+            server_total_ms=main_only_total,
+            threshold=args.threshold,
+        ),
         "raw_main_in_bundle": summarize_arm_metrics(
             raw_bundle_main_probs,
             eval_labels,
@@ -846,6 +986,31 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
             server_total_ms=sep_total,
             threshold=args.threshold,
         ),
+    }
+
+    mcnemar_exact = {
+        "fitted_bundle_vs_main_only_raw": exact_mcnemar_test(
+            main_only_probs, fitted_bundle_probs, eval_labels, threshold=args.threshold
+        ),
+        "fitted_bundle_vs_main_only_calibrated_1d": exact_mcnemar_test(
+            main_only_cal_1d_probs, fitted_bundle_probs, eval_labels, threshold=args.threshold
+        ),
+        "frozen_combiner_separate_vs_main_only_calibrated_1d": exact_mcnemar_test(
+            main_only_cal_1d_probs, sep_combiner_probs, eval_labels, threshold=args.threshold
+        ),
+        "main_only_calibrated_1d_vs_main_only_raw": exact_mcnemar_test(
+            main_only_probs, main_only_cal_1d_probs, eval_labels, threshold=args.threshold
+        ),
+    }
+
+    corr_bundled = compute_pearson_matrix(bundle_component_rows, q_keys)
+    corr_separate = compute_pearson_matrix(sep_component_rows, q_keys)
+    corr_by_source = {
+        src.split("/")[-1]: compute_pearson_matrix(
+            [row for row, row_src in zip(bundle_component_rows, eval_sources) if row_src == src],
+            q_keys,
+        )
+        for src in sorted(set(eval_sources))
     }
 
     packing_vs_canonical = {
@@ -921,6 +1086,7 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
             },
         },
         "frozen_combiner": frozen_combiner_dict,
+        "frozen_combiner_1d": frozen_combiner_1d_dict,
         "encoder_pass_verification": {
             "architecture_notes": (
                 "Under HERB_PREFIX_KV=false (default), a 1+K bundle call to /v1/systemone emits "
@@ -942,6 +1108,10 @@ def run_dev_replay(args: argparse.Namespace) -> dict[str, Any]:
             ),
         },
         "arms": arms,
+        "mcnemar_exact": mcnemar_exact,
+        "question_correlations_bundled": corr_bundled,
+        "question_correlations_separate": corr_separate,
+        "question_correlations_by_source": corr_by_source,
         "drift_and_packing_perturbations": packing_vs_canonical,
         "heldout_examples": per_example_rows,
     }
@@ -954,6 +1124,7 @@ def render_replay_markdown(receipt: Mapping[str, Any]) -> str:
     split = receipt["pinned_split"]
     pass_v = receipt["encoder_pass_verification"]
     fit_s = receipt["frozen_combiner"]["fit_summary"]
+    fit_1d = (receipt.get("frozen_combiner_1d") or {}).get("fit_summary")
     health = receipt["provenance"]["health_snapshot"]
 
     lines: list[str] = [
@@ -963,15 +1134,28 @@ def render_replay_markdown(receipt: Mapping[str, Any]) -> str:
         f"- **Host / Server:** `{receipt['provenance']['replay_host']}` (`{health.get('model')}`, device `{health.get('device')}`, dtype `{health.get('dtype')}`, `prefix_kv={health.get('prefix_kv_enabled')}`)",
         f"- **Dataset SHA-256:** `{split['dataset_sha256']}` (`{split['train_families_count']}` train families -> `{split['eval_families_count']}` held-out dev families, disjoint verified: `{split['disjoint_families_verified']}`)",
         f"- **Warm Alternation:** `{receipt['provenance']['call_order_schedule']}` (`warmup={receipt['provenance']['warmup_examples']}` examples, `Cache-Control: no-store`)",
-        f"- **Frozen Combiner (`{fit_s['mode']}`, l2={fit_s['l2_reg']}):** intercept=`{fit_s['intercept']}`, weights=`{json.dumps(fit_s['weights'])}`",
-        "",
-        "## 1. 4-Way Held-Out Comparison",
-        "",
-        "| Arm | Acc | F1 | Brier | ECE | AURC | SelRisk@50% | @70% | @80% | @90% | @100% | Client p50 / p95 (ms) | Server infer p50 / p95 (ms) | Server total p50 / p95 (ms) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"- **Frozen 5D Combiner (`{fit_s['mode']}`, l2={fit_s['l2_reg']}):** intercept=`{fit_s['intercept']}`, weights=`{json.dumps(fit_s['weights'])}`",
     ]
+    if fit_1d:
+        lines.append(
+            f"- **Frozen 1D Calibrator (`{fit_1d['mode']}`, l2={fit_1d['l2_reg']}):** intercept=`{fit_1d['intercept']}`, weights=`{json.dumps(fit_1d['weights'])}`"
+        )
+    lines.extend(
+        [
+            "",
+            "## 1. Held-Out Comparison",
+            "",
+            "| Arm | Acc | F1 | Brier | ECE | AURC | SelRisk@50% | @70% | @80% | @90% | @100% | Client p50 / p95 (ms) | Server infer p50 / p95 (ms) | Server total p50 / p95 (ms) |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
 
-    for arm_name in ("main_only", "raw_main_in_bundle", "fitted_bundle", "frozen_combiner_separate"):
+    arm_order = [
+        name
+        for name in ("main_only", "main_only_calibrated_1d", "raw_main_in_bundle", "fitted_bundle", "frozen_combiner_separate")
+        if name in arms
+    ]
+    for arm_name in arm_order:
         a = arms[arm_name]
         c = a["classification"]
         s = a["selective_risk"]["at_coverage"]
@@ -1034,6 +1218,27 @@ def render_replay_markdown(receipt: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def merge_explicit_criteria_receipts(receipts_by_model: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Combine per-model explicit-criteria replay receipts into one multi-model audit artifact."""
+    if not receipts_by_model:
+        raise ValueError("receipts_by_model cannot be empty")
+    first = next(iter(receipts_by_model.values()))
+    return {
+        "schema_version": "herb.side_questions_explicit_criteria_replay.v1",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "scope_note": (
+            "Strict $0 read-only non-sealed dev replay on codex-bubbles with explicit opposing "
+            "criteria={'true': ..., 'false': ...} across main and all sq_1..sq_4 side questions; "
+            "zero sealed sets or paid prod hosts touched."
+        ),
+        "dataset_sha256": first["pinned_split"]["dataset_sha256"],
+        "train_families_count": first["pinned_split"]["train_families_count"],
+        "eval_families_count": first["pinned_split"]["eval_families_count"],
+        "suite": first["suite"],
+        "models": dict(receipts_by_model),
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Pinned non-sealed dev replay for Herb SideQuestions.")
     parser.add_argument("--base-url", default="http://127.0.0.1:18061")
@@ -1051,21 +1256,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--l2-reg", type=float, default=1e-2)
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--server-log", default="", help="Path to herb-serve stderr/stdout log with pass_trace")
+    parser.add_argument(
+        "--merge-receipt",
+        action="append",
+        default=[],
+        help="Optional <model>=<json_path> entries to merge into a multi-model receipt without calling HTTP.",
+    )
     parser.add_argument("--json-out", required=True)
-    parser.add_argument("--md-out", required=True)
+    parser.add_argument("--md-out", default="")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    receipt = run_dev_replay(args)
     json_path = Path(args.json_out)
-    md_path = Path(args.md_out)
     json_path.parent.mkdir(parents=True, exist_ok=True)
-    md_path.parent.mkdir(parents=True, exist_ok=True)
+    if args.merge_receipt:
+        loaded: dict[str, Any] = {}
+        for spec in args.merge_receipt:
+            m_name, r_path = spec.split("=", 1)
+            loaded[m_name] = json.loads(Path(r_path).read_text(encoding="utf-8"))
+        combined = merge_explicit_criteria_receipts(loaded)
+        json_path.write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
+        print(f"Merged {list(loaded.keys())} into {json_path}")
+        return 0
+
+    receipt = run_dev_replay(args)
     json_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     md = render_replay_markdown(receipt)
-    md_path.write_text(md, encoding="utf-8")
+    if args.md_out:
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md, encoding="utf-8")
     print(md)
     return 0
 

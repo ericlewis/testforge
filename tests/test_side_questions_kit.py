@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -391,6 +392,61 @@ class TestHer61PolarityAnd1DControlHelpers(unittest.TestCase):
             {"separate_default", "bundled_default", "separate_explicit", "bundled_explicit"},
         )
         self.assertEqual(pol["separate_default"]["overall"]["n_pairs"], 2)
+
+
+class TestExplicitCriteriaGuardrailAndSuites(unittest.TestCase):
+    def test_missing_criteria_warns_without_breaking_wire_payload(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sq_missing = hsq.SideQuestion(id="sq_warn", instructions="Are params missing?")
+        self.assertFalse(sq_missing.has_explicit_criteria)
+        self.assertTrue(
+            any("without explicit opposing criteria" in str(w.message) for w in caught)
+        )
+        self.assertNotIn("criteria", sq_missing.to_question_dict())
+
+        with warnings.catch_warnings(record=True) as caught_ok:
+            warnings.simplefilter("always")
+            sq_ok = hsq.SideQuestion(
+                id="sq_ok",
+                instructions="Are params missing?",
+                criteria={
+                    "true": "At least one required parameter is missing.",
+                    "false": "All required parameters are present.",
+                },
+            )
+        self.assertTrue(sq_ok.has_explicit_criteria)
+        self.assertEqual(caught_ok, [])
+        self.assertEqual(
+            set(sq_ok.to_question_dict()["criteria"].keys()),
+            {"true", "false"},
+        )
+
+    def test_builtin_and_replay_suites_define_explicit_opposing_criteria(self) -> None:
+        for suite_name, suite in bench_mod.BUILTIN_QUESTION_SUITES.items():
+            main_q = suite["main"]
+            side_qs = suite["side_questions"]
+            runner = hsq.HerbSideQuestionsRunner(
+                main_question=main_q,
+                side_questions=side_qs,
+                base_url="http://127.0.0.1:9",
+            )
+            self.assertEqual(
+                runner.questions_without_explicit_criteria,
+                (),
+                f"Builtin suite {suite_name!r} missing criteria",
+            )
+            for q in runner.all_questions():
+                self.assertTrue(q.has_explicit_criteria, f"{suite_name}:{q.id}")
+
+        for suite_name, suite in replay_mod.REPLAY_QUESTION_SUITES.items():
+            all_qs = [suite["main"], *suite["side_questions"], suite["distractor"]]
+            for q in all_qs:
+                self.assertTrue(q.has_explicit_criteria, f"{suite_name}:{q.id}")
+                self.assertNotEqual(
+                    q.criteria["true"].strip(),
+                    q.criteria["false"].strip(),
+                )
 
 
 if __name__ == "__main__":
