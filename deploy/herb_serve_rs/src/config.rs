@@ -675,6 +675,13 @@ impl ModelCatalog {
         if caps.vision && caps.audio {
             accepted_names.insert("herb-omni".to_string());
             accepted_names.insert("herb-omni-v3".to_string());
+            accepted_names.insert("herb-omni-v3-latest".to_string());
+            accepted_names.insert("ericlewis/herb-omni-v3".to_string());
+            accepted_names.insert("herb-omni-next".to_string());
+            accepted_names.insert("herb-omni-v4".to_string());
+            accepted_names.insert("herb-omni-v4-latest".to_string());
+            accepted_names.insert("ericlewis/herb-omni-next".to_string());
+            accepted_names.insert("ericlewis/herb-omni-v4".to_string());
             accepted_names.insert("herb-380m".to_string());
         }
 
@@ -1600,11 +1607,25 @@ mod tests {
             false,
         );
         assert_eq!(catalog.model_name, "herb-omni");
-        for alias in ["herb-omni", "herb-omni-v3", "herb-380m", "herb-150m", "herb-latest"] {
+        for alias in [
+            "herb-omni",
+            "herb-omni-v3",
+            "herb-omni-v3-latest",
+            "ericlewis/herb-omni-v3",
+            "herb-omni-next",
+            "herb-omni-v4",
+            "herb-omni-v4-latest",
+            "ericlewis/herb-omni-next",
+            "ericlewis/herb-omni-v4",
+            "herb-380m",
+            "herb-150m",
+            "herb-latest",
+        ] {
             assert!(catalog.is_accepted(alias), "expected omni alias {alias} to be accepted");
         }
         assert!(!catalog.is_accepted("nonexistent-model"));
         assert!(!catalog.entries.iter().any(|e| e.name == "herb-380m"));
+        assert!(!catalog.entries.iter().any(|e| e.name == "herb-omni-next"));
         Ok(())
     }
 }

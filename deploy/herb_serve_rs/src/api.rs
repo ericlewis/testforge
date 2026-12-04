@@ -6873,7 +6873,14 @@ mod tests {
         assert_eq!(health["prefix_kv_supported"], false);
 
         // 2. Default unified-omni fleet aliases must ALL return 200 without --model-aliases
-        for alias in ["herb-omni", "herb-omni-v3", "herb-380m", "herb-150m"] {
+        for alias in [
+            "herb-omni",
+            "herb-omni-v3",
+            "herb-omni-next",
+            "herb-omni-v4",
+            "herb-380m",
+            "herb-150m",
+        ] {
             let alias_req = serde_json::json!({
                 "model": alias,
                 "state": "State tok0 tok1",

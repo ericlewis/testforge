@@ -1,6 +1,6 @@
 # Herb-380M Day-Zero Launch Guide & Promotion Checklist
 
-> **Status:** **LIVE IN PRODUCTION (`2026-12-02`)** — Public [`ericlewis/herb-380m`](https://huggingface.co/ericlewis/herb-380m) (`5f703cf8` weights, `a5985448` model card) + always-on AWS L4 `herb-380m-rs` + `https://herb.ericlewis.ai` (`herb-380m` / `herb-380m-latest`).  
+> **Status:** **DELISTING / SUPERSEDED (`2026-12-04`)** — See [HERB_380M_DELISTING_RUNBOOK.md](HERB_380M_DELISTING_RUNBOOK.md) for the active edge soft-alias / `410` cutover, `herb-380m-rs` teardown (`~$584/mo`), and `ericlewis/herb-380m` disposition. *(Historical `2026-12-02` launch receipts preserved below.)*  
 > **Owner:** `@vp-docs` (Division 3 — Docs & DevEx, coordinated with `@svp-devex`, `@vp-serving`, `@vp-evals`, and `@vp-devrel`).  
 > **Primary Architecture Spec:** [HERB_380M_SPEC.md](HERB_380M_SPEC.md) · **Wire Contract:** [openapi_systemone.yaml](openapi_systemone.yaml) (`POST /v1/systemone`, `usage: {"input_tokens": N}` only — zero generated output tokens).
 
