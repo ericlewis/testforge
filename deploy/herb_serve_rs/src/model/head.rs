@@ -171,19 +171,43 @@ impl LayerScalarMix {
                 }
             }
         }
-        let n_sel = packed.layer_taps.len();
-        if n_sel == 0 {
+        let t_qo = packed.total_qo_tokens;
+        if t_qo == 0 {
+            if let Some(first) = packed.layer_taps.first() {
+                return Ok(first.clone());
+            }
+            if let Some(ref stacked_bf16) = packed.stacked_bf16_taps {
+                return Ok(Tensor::zeros(
+                    (0, stacked_bf16.dim(2)?),
+                    DType::F32,
+                    stacked_bf16.device(),
+                )?);
+            }
             bail!("LayerScalarMix received zero taps");
         }
-        if packed.total_qo_tokens == 0 {
-            return Ok(packed.layer_taps[0].clone());
+
+        let stacked_slices: Vec<Tensor>;
+        let taps: &[Tensor] = if !packed.layer_taps.is_empty() {
+            &packed.layer_taps
+        } else if let Some(ref stacked_bf16) = packed.stacked_bf16_taps {
+            let n = stacked_bf16.dim(0)?;
+            stacked_slices = (0..n)
+                .map(|i| stacked_bf16.i(i)?.narrow(0, 0, t_qo))
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            &stacked_slices
+        } else {
+            &[]
+        };
+        let n_sel = taps.len();
+        if n_sel == 0 {
+            bail!("LayerScalarMix received zero taps");
         }
 
         if let Some(row_idx) = uniform_row {
             let w = &self.weights[row_idx];
             let g = self.gamma[row_idx];
             let mut acc: Option<Tensor> = None;
-            for (i, tap) in packed.layer_taps.iter().enumerate() {
+            for (i, tap) in taps.iter().enumerate() {
                 let normed = rms_norm_fp32(tap, &self.norms[i], 1e-6)?;
                 let scaled = (normed * ((w[i] * g) as f64))?;
                 acc = Some(match acc {
@@ -195,20 +219,22 @@ impl LayerScalarMix {
         }
 
         // Mixed q_types across the batch: upload [n_sel, total_qo_tokens] per-token weights once.
-        let t_qo = packed.total_qo_tokens;
-        let dev = packed.layer_taps[0].device();
-        let mut wg_all = Vec::with_capacity(n_sel * t_qo);
+        let dev = taps[0].device();
+        let mut wg_all = vec![0.0_f32; n_sel * t_qo];
         for i in 0..n_sel {
-            for (b, &(_, _, w_len)) in packed.item_windows.iter().enumerate() {
+            let row_slice = &mut wg_all[i * t_qo..(i + 1) * t_qo];
+            for (b, &(off, _, w_len)) in packed.item_windows.iter().enumerate() {
                 let row_idx = q_types[b];
                 let val = self.weights[row_idx][i] * self.gamma[row_idx];
-                wg_all.resize(wg_all.len() + w_len, val);
+                if off + w_len <= t_qo {
+                    row_slice[off..off + w_len].fill(val);
+                }
             }
         }
         let wg_t = Tensor::from_vec(wg_all, (n_sel, t_qo), dev)?;
 
         let mut acc: Option<Tensor> = None;
-        for (i, tap) in packed.layer_taps.iter().enumerate() {
+        for (i, tap) in taps.iter().enumerate() {
             let normed = rms_norm_fp32(tap, &self.norms[i], 1e-6)?;
             let wi = wg_t.i(i)?.unsqueeze(1)?;
             let scaled = normed.broadcast_mul(&wi)?;
@@ -1249,6 +1275,76 @@ mod tests {
         let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
         assert!((load_scalar_or_len1(&vb, "rg_scalar")? - 0.25).abs() < 1e-6);
         assert!((load_scalar_or_len1(&vb, "rg_len1")? - 0.25).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn per_type_scalar_mix_stacked_taps_mixed_q_types_matches_itemwise() -> Result<()> {
+        let dev = Device::Cpu;
+        let h = 8usize;
+        let n_sel = 4usize;
+        let jhc = JointHeadConfig {
+            kind: "hybrid_sab".into(),
+            hidden_size: h,
+            num_layers: 24,
+            width: 16,
+            sab_heads: 2,
+            sab_ffn: 32,
+            scalar_mix_stride: 6,
+            use_scalar_mix: true,
+            per_type_scalar_mix: true,
+            scalar_mix_layer_indices: None,
+        };
+        assert_eq!(jhc.selected_indices(), vec![5, 11, 17, 23]);
+
+        let mut tensors = std::collections::HashMap::new();
+        for i in 0..n_sel {
+            let n_vals: Vec<f32> = (0..h).map(|d| 0.8 + 0.05 * (i + d) as f32).collect();
+            tensors.insert(format!("norms.{i}.weight"), Tensor::from_vec(n_vals, h, &dev)?);
+        }
+        // Distinct weights and gammas per q_type (0=choice, 1=score, 2=noul)
+        tensors.insert(
+            "layer_logits".into(),
+            Tensor::from_vec(
+                vec![
+                    2.0_f32, 0.0, -1.0, -2.0, // choice -> heavy layer 0
+                    -2.0, -1.0, 0.0, 2.0, // score -> heavy layer 3
+                    0.5, 0.5, 0.5, 0.5, // noul -> uniform
+                ],
+                (3, n_sel),
+                &dev,
+            )?,
+        );
+        tensors.insert("gamma".into(), Tensor::from_vec(vec![0.7_f32, 1.4, 1.0], 3, &dev)?);
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &dev);
+        let mix = LayerScalarMix::load(&jhc, n_sel, vb)?;
+
+        // Packed stacked_bf16_taps layout with tail padding (total_qo_tokens=5, cap=8) & empty layer_taps
+        let mut stacked_rows = Vec::new();
+        let mut per_item_taps = vec![Vec::new(), Vec::new()];
+        for l in 0..n_sel {
+            let row: Vec<f32> = (0..8 * h)
+                .map(|k| (((l * 31 + k) as f32) * 0.13).sin())
+                .collect();
+            let t = Tensor::from_vec(row, (8, h), &dev)?.to_dtype(DType::BF16)?;
+            per_item_taps[0].push(t.narrow(0, 0, 2)?);
+            per_item_taps[1].push(t.narrow(0, 2, 3)?);
+            stacked_rows.push(t);
+        }
+        let stacked = Tensor::stack(&stacked_rows, 0)?;
+        let packed = PackedTappedSpans {
+            layer_taps: Vec::new(),
+            stacked_bf16_taps: Some(stacked),
+            item_windows: vec![(0, 0, 2), (2, 0, 3)],
+            total_qo_tokens: 5,
+        };
+
+        let mixed = mix.mix_packed(&packed, &[0, 1])?;
+        let ref0 = mix.mix_item(&per_item_taps[0], 0)?;
+        let ref1 = mix.mix_item(&per_item_taps[1], 1)?;
+        let ref_cat = Tensor::cat(&[&ref0, &ref1], 0)?;
+        let diff: f32 = (&mixed - &ref_cat)?.abs()?.max_all()?.to_scalar()?;
+        assert!(diff < 1e-5, "per-type stacked mix diff={diff}");
         Ok(())
     }
 }

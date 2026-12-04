@@ -16,7 +16,7 @@ const CORS_ALLOW_HEADERS = [
   "X-Scale-Up-Timeout",
 ].join(", ");
 const CORS_EXPOSE_HEADERS =
-  "X-Herb-Cache, X-Herb-Upstream, X-Herb-Upstream-Ms, X-Herb-Cache-Key, X-Herb-Truncated, X-Herb-Max-Seq-Len, X-Herb-Dropped-State-Tokens, Server-Timing";
+  "X-Herb-Cache, X-Herb-Upstream, X-Herb-Routed-Target, X-Herb-Route-Reason, X-Herb-Upstream-Ms, X-Herb-Cache-Key, X-Herb-Truncated, X-Herb-Max-Seq-Len, X-Herb-Dropped-State-Tokens, Server-Timing";
 const FORWARDED_HEADER_NAMES = [
   "content-type",
   "content-encoding",
@@ -29,6 +29,15 @@ const FORWARDED_HEADER_NAMES = [
   "x-scale-up-timeout",
 ];
 
+const OMNI_NEXT_MODEL_NAMES = new Set([
+  "herb-omni-next",
+  "herb-omni-v4",
+  "herb-omni-v4-latest",
+  "ericlewis/herb-omni-next",
+  "ericlewis/herb-omni-v4",
+]);
+const HYBRID_MODEL_NAMES = new Set(["herb-hybrid", "herb-auto"]);
+const HYBRID_FAST_MODEL_NAMES = new Set(["herb-hybrid-fast"]);
 const OMNI_MODEL_NAMES = new Set([
   "herb-omni",
   "herb-omni-340m",
@@ -116,17 +125,21 @@ export function hasMultimodalHeaders(headers) {
 }
 
 /**
- * Computes the upstream model name if a drop-in alias (`jev-latest`) or auto-routed multimodal
- * request (`herb-latest` -> `herb-omni`) requires model-name normalization for strict validation.
+ * Computes the upstream model name if a drop-in alias (`jev-latest`), hybrid auto-router alias
+ * (`herb-hybrid` / `herb-auto` / `herb-hybrid-fast`), omni-next alias, or auto-routed multimodal
+ * request requires model-name normalization for strict validation.
  * Returns `null` when the existing `model` string can be forwarded unchanged.
  * @param {unknown} rawModel
  * @param {{ target: string }} selected
  * @returns {string | null}
  */
-function rewrittenUpstreamModel(rawModel, selected) {
+export function rewrittenUpstreamModel(rawModel, selected) {
   if (typeof rawModel !== "string") return null;
   const norm = rawModel.trim().toLowerCase();
   if (!norm) return null;
+  if (selected.target === "herb-omni-next") {
+    return norm === "herb-omni-next" ? null : "herb-omni-next";
+  }
   if (selected.target === "herb-omni-v3") {
     return norm === "herb-omni-v3" ? null : "herb-omni-v3";
   }
@@ -136,7 +149,13 @@ function rewrittenUpstreamModel(rawModel, selected) {
   if (selected.target === "herb-380m") {
     return norm === "herb-380m" ? null : "herb-380m";
   }
-  if (selected.target === "herb-150m" && DROPIN_ALIAS_NAMES.has(norm)) {
+  if (
+    selected.target === "herb-150m" &&
+    (DROPIN_ALIAS_NAMES.has(norm) ||
+      HYBRID_MODEL_NAMES.has(norm) ||
+      HYBRID_FAST_MODEL_NAMES.has(norm) ||
+      OMNI_NEXT_MODEL_NAMES.has(norm))
+  ) {
     return "herb-150m";
   }
   return null;
@@ -146,46 +165,156 @@ function cleanBaseUrl(raw) {
   return typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "";
 }
 
+function resolveHybridMultimodalTarget(env) {
+  const omniNextBase = cleanBaseUrl(env.HERB_OMNI_NEXT_ENDPOINT_URL);
+  if (omniNextBase) {
+    return { base: omniNextBase, target: "herb-omni-next", reason: "multimodal_payload" };
+  }
+  const omniV3Base = cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL);
+  if (omniV3Base) {
+    return { base: omniV3Base, target: "herb-omni-v3", reason: "multimodal_payload" };
+  }
+  const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
+  if (omniBase) {
+    return { base: omniBase, target: "herb-omni", reason: "multimodal_payload" };
+  }
+  return { base: cleanBaseUrl(env.UPSTREAM_URL), target: "herb-150m", reason: "multimodal_payload" };
+}
+
 /**
- * Selects the upstream HF Dedicated Endpoint base URL and label for a model name.
- * Routes explicit `herb-omni-v3` aliases to `HERB_OMNI_V3_ENDPOINT_URL` when bound.
- * Auto-routes multimodal payloads (`assets`/`images`/`audio`/`box`) to `OMNI_UPSTREAM_URL`
- * even when the caller specifies `herb-latest`, `herb-150m`, `herb-380m`, or `jev-latest`.
- * Routes `herb-380m` aliases to `HERB_380M_ENDPOINT_URL` only when bound.
+ * Selects the upstream HF Dedicated Endpoint base URL, target label, and route reason.
  * @param {string | null | undefined} modelName
  * @param {Record<string, string | undefined>} env
  * @param {{ multimodal?: boolean }} [opts]
- * @returns {{ base: string, target: string }}
+ * @returns {{ base: string, target: string, reason: "multimodal_payload" | "pure_text_payload" | "explicit_model" }}
  */
-export function resolveUpstream(modelName, env, opts = {}) {
+export function resolveRoute(modelName, env, opts = {}) {
   const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
+  const omniNextBase = cleanBaseUrl(env.HERB_OMNI_NEXT_ENDPOINT_URL);
   const omniV3Base = cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL);
   const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
   const vlBase = cleanBaseUrl(env.VL_UPSTREAM_URL);
   const herb380mBase = cleanBaseUrl(env.HERB_380M_ENDPOINT_URL);
   const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
 
+  if (OMNI_NEXT_MODEL_NAMES.has(norm)) {
+    if (omniNextBase) {
+      return { base: omniNextBase, target: "herb-omni-next", reason: "explicit_model" };
+    }
+    if (opts.multimodal) {
+      return resolveHybridMultimodalTarget(env);
+    }
+    return { base: primaryBase, target: "herb-150m", reason: "explicit_model" };
+  }
+  if (HYBRID_MODEL_NAMES.has(norm)) {
+    if (opts.multimodal) {
+      return resolveHybridMultimodalTarget(env);
+    }
+    if (herb380mBase) {
+      return { base: herb380mBase, target: "herb-380m", reason: "pure_text_payload" };
+    }
+    return { base: primaryBase, target: "herb-150m", reason: "pure_text_payload" };
+  }
+  if (HYBRID_FAST_MODEL_NAMES.has(norm)) {
+    if (opts.multimodal) {
+      return resolveHybridMultimodalTarget(env);
+    }
+    return { base: primaryBase, target: "herb-150m", reason: "pure_text_payload" };
+  }
+
   if (OMNI_V3_MODEL_NAMES.has(norm) && omniV3Base) {
-    return { base: omniV3Base, target: "herb-omni-v3" };
+    return { base: omniV3Base, target: "herb-omni-v3", reason: "explicit_model" };
   }
   if (OMNI_MODEL_NAMES.has(norm) && omniBase) {
-    return { base: omniBase, target: "herb-omni" };
+    return { base: omniBase, target: "herb-omni", reason: "explicit_model" };
   }
   if (VL_MODEL_NAMES.has(norm) && vlBase) {
-    return { base: vlBase, target: "herb-240m-vl" };
+    return { base: vlBase, target: "herb-240m-vl", reason: "explicit_model" };
   }
   if (opts.multimodal && omniBase) {
-    return { base: omniBase, target: "herb-omni" };
+    return { base: omniBase, target: "herb-omni", reason: "multimodal_payload" };
   }
   if (HERB_380M_MODEL_NAMES.has(norm) && herb380mBase) {
-    return { base: herb380mBase, target: "herb-380m" };
+    return { base: herb380mBase, target: "herb-380m", reason: "explicit_model" };
   }
-  return { base: primaryBase, target: "herb-150m" };
+  return { base: primaryBase, target: "herb-150m", reason: "explicit_model" };
 }
 
-function buildStaticModelEntries(env) {
+/**
+ * Selects the upstream HF Dedicated Endpoint base URL and label for a model name.
+ * Routes explicit `herb-omni-next` / `herb-omni-v4` / `herb-omni-v3` aliases to their bound endpoints,
+ * handles opt-in `herb-hybrid` / `herb-auto` / `herb-hybrid-fast` hybrid auto-routing,
+ * and preserves backward-compatible routing for all existing aliases.
+ * @param {string | null | undefined} modelName
+ * @param {Record<string, string | undefined>} env
+ * @param {{ multimodal?: boolean }} [opts]
+ * @returns {{ base: string, target: string }}
+ */
+export function resolveUpstream(modelName, env, opts = {}) {
+  const { base, target } = resolveRoute(modelName, env, opts);
+  return { base, target };
+}
+
+export function buildStaticModelEntries(env) {
   const entries = [];
-  if (cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL)) {
+  const omniNextBase = cleanBaseUrl(env.HERB_OMNI_NEXT_ENDPOINT_URL);
+  const omniV3Base = cleanBaseUrl(env.HERB_OMNI_V3_ENDPOINT_URL);
+  const omniBase = cleanBaseUrl(env.OMNI_UPSTREAM_URL);
+  const herb380mBase = cleanBaseUrl(env.HERB_380M_ENDPOINT_URL);
+  const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
+  const hasMultimodal = Boolean(omniNextBase || omniV3Base || omniBase);
+
+  if (omniNextBase) {
+    entries.push(
+      {
+        name: "herb-omni-next",
+        description: "herb-omni-next unified decision model (text, vision, audio, box, span; noul, choice, score, box, span).",
+        release_date: "2026-12-04",
+      },
+      {
+        name: "herb-omni-v4",
+        description: "Alias for herb-omni-next.",
+        release_date: "2026-12-04",
+      },
+      {
+        name: "herb-omni-v4-latest",
+        description: "Alias for herb-omni-next.",
+        release_date: "2026-12-04",
+      },
+      {
+        name: "ericlewis/herb-omni-next",
+        description: "Alias for herb-omni-next.",
+        release_date: "2026-12-04",
+      },
+      {
+        name: "ericlewis/herb-omni-v4",
+        description: "Alias for herb-omni-next.",
+        release_date: "2026-12-04",
+      }
+    );
+  }
+  if (hasMultimodal && (primaryBase || herb380mBase)) {
+    entries.push(
+      {
+        name: "herb-hybrid",
+        description: "Hybrid auto-router: pure-text to herb-380m (fallback herb-150m), multimodal to herb-omni-next (fallback herb-omni-v3 / herb-omni).",
+        release_date: "2026-12-04",
+      },
+      {
+        name: "herb-auto",
+        description: "Alias for herb-hybrid.",
+        release_date: "2026-12-04",
+      }
+    );
+  }
+  if (hasMultimodal && primaryBase) {
+    entries.push({
+      name: "herb-hybrid-fast",
+      description: "Fast hybrid auto-router: pure-text to herb-150m, multimodal to herb-omni-next (fallback herb-omni-v3 / herb-omni).",
+      release_date: "2026-12-04",
+    });
+  }
+  if (omniV3Base) {
     entries.push(
       {
         name: "herb-omni-v3",
@@ -204,7 +333,7 @@ function buildStaticModelEntries(env) {
       }
     );
   }
-  if (cleanBaseUrl(env.HERB_380M_ENDPOINT_URL)) {
+  if (herb380mBase) {
     entries.push(
       {
         name: "herb-380m",
@@ -223,7 +352,7 @@ function buildStaticModelEntries(env) {
       }
     );
   }
-  if (cleanBaseUrl(env.OMNI_UPSTREAM_URL)) {
+  if (omniBase) {
     entries.push(
       {
         name: "herb-omni-340m",
@@ -329,6 +458,19 @@ function applyCorsHeaders(headers) {
 }
 
 /**
+ * Sets routing metadata headers alongside CORS headers on proxy responses.
+ * @param {Headers} headers
+ * @param {string} upstreamTarget
+ * @param {string} routeReason
+ */
+function applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason = "explicit_model") {
+  headers.set("X-Herb-Upstream", upstreamTarget);
+  headers.set("X-Herb-Routed-Target", upstreamTarget);
+  headers.set("X-Herb-Route-Reason", routeReason);
+  applyCorsHeaders(headers);
+}
+
+/**
  * Builds filtered headers forwarded to the upstream inference endpoint.
  * @param {Headers} reqHeaders
  * @param {Record<string, string | undefined>} env
@@ -391,7 +533,15 @@ function logRequest(fields) {
  * @param {number} startMs
  * @returns {Promise<{ ok: true, response: Response, upstreamMs: number } | { ok: false, response: Response }>}
  */
-async function fetchUpstream(targetUrl, init, method, path, upstreamTarget, startMs) {
+async function fetchUpstream(
+  targetUrl,
+  init,
+  method,
+  path,
+  upstreamTarget,
+  startMs,
+  routeReason = "explicit_model"
+) {
   const upStart = Date.now();
   try {
     const response = await fetch(targetUrl, init);
@@ -405,15 +555,15 @@ async function fetchUpstream(targetUrl, init, method, path, upstreamTarget, star
         method,
         path,
         upstream: upstreamTarget,
+        route_reason: routeReason,
         error: err instanceof Error ? err.message : String(err),
         total_ms: totalMs,
       })
     );
     const headers = new Headers({
       "Content-Type": "application/json",
-      "X-Herb-Upstream": upstreamTarget,
     });
-    applyCorsHeaders(headers);
+    applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
     return {
       ok: false,
       response: new Response(
@@ -434,6 +584,7 @@ async function handleCachedRequest({
   url,
   upstreamBase,
   upstreamTarget,
+  routeReason = "explicit_model",
   cacheReq,
   cacheKeyShort,
   ttlSeconds,
@@ -449,16 +600,16 @@ async function handleCachedRequest({
     if (cached) {
       const headers = new Headers(cached.headers);
       headers.set("X-Herb-Cache", "HIT");
-      headers.set("X-Herb-Upstream", upstreamTarget);
       if (cacheKeyShort) {
         headers.set("X-Herb-Cache-Key", cacheKeyShort);
       }
-      applyCorsHeaders(headers);
+      applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
       const totalMs = Date.now() - startMs;
       logRequest({
         method: request.method,
         path: url.pathname,
         upstream: upstreamTarget,
+        route_reason: routeReason,
         cache: "HIT",
         status: cached.status,
         total_ms: totalMs,
@@ -479,7 +630,8 @@ async function handleCachedRequest({
     request.method,
     url.pathname,
     upstreamTarget,
-    startMs
+    startMs,
+    routeReason
   );
   if (!up.ok) {
     return up.response;
@@ -507,17 +659,17 @@ async function handleCachedRequest({
   const cacheStatus = bypassRead ? "BYPASS" : upstreamResp.status === 200 ? "MISS" : "SKIP";
   const headers = new Headers(upstreamResp.headers);
   headers.set("X-Herb-Cache", cacheStatus);
-  headers.set("X-Herb-Upstream", upstreamTarget);
   headers.set("X-Herb-Upstream-Ms", String(up.upstreamMs));
   if (cacheKeyShort) {
     headers.set("X-Herb-Cache-Key", cacheKeyShort);
   }
-  applyCorsHeaders(headers);
+  applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
 
   logRequest({
     method: request.method,
     path: url.pathname,
     upstream: upstreamTarget,
+    route_reason: routeReason,
     cache: cacheStatus,
     status: upstreamResp.status,
     upstream_ms: up.upstreamMs,
@@ -540,6 +692,7 @@ async function passthrough({
   url,
   upstreamBase,
   upstreamTarget,
+  routeReason = "explicit_model",
   body,
   cacheLabel,
   forceNoStore,
@@ -556,7 +709,8 @@ async function passthrough({
     request.method,
     url.pathname,
     upstreamTarget,
-    startMs
+    startMs,
+    routeReason
   );
   if (!up.ok) {
     return up.response;
@@ -565,17 +719,17 @@ async function passthrough({
   const upstreamResp = up.response;
   const headers = new Headers(upstreamResp.headers);
   headers.set("X-Herb-Cache", cacheLabel);
-  headers.set("X-Herb-Upstream", upstreamTarget);
   headers.set("X-Herb-Upstream-Ms", String(up.upstreamMs));
   if (forceNoStore) {
     headers.set("Cache-Control", "no-store");
   }
-  applyCorsHeaders(headers);
+  applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason);
 
   logRequest({
     method: request.method,
     path: url.pathname,
     upstream: upstreamTarget,
+    route_reason: routeReason,
     cache: cacheLabel,
     status: upstreamResp.status,
     upstream_ms: up.upstreamMs,
@@ -599,8 +753,7 @@ async function handleModelsRequest({ request, env, ctx, url, cacheVersion, bypas
     if (cached) {
       const headers = new Headers(cached.headers);
       headers.set("X-Herb-Cache", "HIT");
-      headers.set("X-Herb-Upstream", "herb-150m");
-      applyCorsHeaders(headers);
+      applyRoutingAndCorsHeaders(headers, "herb-150m", "explicit_model");
       logRequest({
         method: request.method,
         path: url.pathname,
@@ -613,7 +766,7 @@ async function handleModelsRequest({ request, env, ctx, url, cacheVersion, bypas
     }
   }
 
-  const primary = resolveUpstream(null, env);
+  const primary = resolveRoute(null, env);
   const targetUrl = `${primary.base}${url.pathname}${url.search}`;
   const up = await fetchUpstream(
     targetUrl,
@@ -680,10 +833,9 @@ async function handleModelsRequest({ request, env, ctx, url, cacheVersion, bypas
   const headers = new Headers({
     "Content-Type": "application/json",
     "X-Herb-Cache": cacheStatus,
-    "X-Herb-Upstream": primary.target,
     "X-Herb-Upstream-Ms": String(upstreamMs),
   });
-  applyCorsHeaders(headers);
+  applyRoutingAndCorsHeaders(headers, primary.target, primary.reason);
 
   logRequest({
     method: request.method,
@@ -738,13 +890,14 @@ export default {
 
     if (request.method === "GET" && url.pathname === "/health") {
       const healthModel = url.searchParams.get("model") || headerModel;
-      const selected = resolveUpstream(healthModel, env);
+      const selected = resolveRoute(healthModel, env);
       return passthrough({
         request,
         env,
         url,
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
+        routeReason: selected.reason,
         body: undefined,
         cacheLabel: "BYPASS",
         forceNoStore: true,
@@ -778,7 +931,7 @@ export default {
         reqContentEncoding ||
         (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
       ) {
-        const selected = resolveUpstream(headerModel, env, {
+        const selected = resolveRoute(headerModel, env, {
           multimodal: hasMultimodalHeaders(request.headers),
         });
         return passthrough({
@@ -787,6 +940,7 @@ export default {
           url,
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
+          routeReason: selected.reason,
           body: request.body,
           cacheLabel: "PASS",
           forceNoStore: false,
@@ -814,7 +968,7 @@ export default {
           ? headerModel.trim()
           : bodyModel || headerModel;
       const isMultimodal = validJson && hasMultimodalPayload(parsed);
-      const selected = resolveUpstream(modelHint, env, { multimodal: isMultimodal });
+      const selected = resolveRoute(modelHint, env, { multimodal: isMultimodal });
 
       if (!validJson) {
         return passthrough({
@@ -823,6 +977,7 @@ export default {
           url,
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
+          routeReason: selected.reason,
           body: bodyBytes,
           cacheLabel: "SKIP",
           forceNoStore: false,
@@ -842,6 +997,7 @@ export default {
           url,
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
+          routeReason: selected.reason,
           body: forwardBytes,
           cacheLabel: "PASS",
           forceNoStore: false,
@@ -872,6 +1028,7 @@ export default {
         url,
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
+        routeReason: selected.reason,
         cacheReq,
         cacheKeyShort: hash.slice(0, 16),
         ttlSeconds,
@@ -892,13 +1049,14 @@ export default {
         reqContentEncoding ||
         (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
       ) {
-        const selected = resolveUpstream(headerModel, env, { multimodal: true });
+        const selected = resolveRoute(headerModel, env, { multimodal: true });
         return passthrough({
           request,
           env,
           url,
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
+          routeReason: selected.reason,
           body: request.body,
           cacheLabel: "PASS",
           forceNoStore: false,
@@ -927,7 +1085,7 @@ export default {
         parsedForm = null;
       }
 
-      const selected = resolveUpstream(modelHint, env, { multimodal: true });
+      const selected = resolveRoute(modelHint, env, { multimodal: true });
       let forwardBody = buf;
       const rewrittenModel = rewrittenUpstreamModel(parsedReq?.model, selected);
       if (rewrittenModel && parsedForm && parsedReq) {
@@ -946,6 +1104,7 @@ export default {
         url,
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
+        routeReason: selected.reason,
         body: forwardBody,
         cacheLabel: "PASS",
         forceNoStore: false,
@@ -963,7 +1122,7 @@ export default {
         reqContentEncoding ||
         (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
       ) {
-        const selected = resolveUpstream(headerModel, env, {
+        const selected = resolveRoute(headerModel, env, {
           multimodal: hasMultimodalHeaders(request.headers),
         });
         return passthrough({
@@ -972,6 +1131,7 @@ export default {
           url,
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
+          routeReason: selected.reason,
           body: request.body,
           cacheLabel: "PASS",
           forceNoStore: false,
@@ -992,7 +1152,7 @@ export default {
         parsed = null;
       }
       const isMultimodal = hasMultimodalPayload(parsed);
-      const selected = resolveUpstream(modelHint, env, { multimodal: isMultimodal });
+      const selected = resolveRoute(modelHint, env, { multimodal: isMultimodal });
       const rewrittenModel = rewrittenUpstreamModel(parsed?.model, selected);
       const forwardBody =
         rewrittenModel && parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -1004,6 +1164,7 @@ export default {
         url,
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
+        routeReason: selected.reason,
         body: forwardBody,
         cacheLabel: "PASS",
         forceNoStore: false,
@@ -1013,7 +1174,7 @@ export default {
 
     // Non-inference routes (Next.js playground pages, static assets, and /api/* handlers)
     // always target the primary playground origin; /api/* forwards X-Herb-Model to serverJevTransport.
-    const selected = resolveUpstream(null, env);
+    const selected = resolveRoute(null, env);
     const forwardBody =
       request.method === "GET" || request.method === "HEAD" ? undefined : request.body;
     return passthrough({
@@ -1022,6 +1183,7 @@ export default {
       url,
       upstreamBase: selected.base,
       upstreamTarget: selected.target,
+      routeReason: selected.reason,
       body: forwardBody,
       cacheLabel: "PASS",
       forceNoStore: false,

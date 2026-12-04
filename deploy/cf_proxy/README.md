@@ -4,17 +4,23 @@ Edge proxy and deterministic response cache in front of the Hugging Face Dedicat
 
 ## Behavior
 - **Model-based upstream routing:**
+  - `herb-omni-next`, `herb-omni-v4`, `herb-omni-v4-latest`, `ericlewis/herb-omni-next`, `ericlewis/herb-omni-v4` → `HERB_OMNI_NEXT_ENDPOINT_URL` (optional; when unbound, multimodal falls back `HERB_OMNI_V3_ENDPOINT_URL` → `OMNI_UPSTREAM_URL`)
+  - `herb-omni-v3`, `herb-omni-v3-latest`, `ericlewis/herb-omni-v3` → `HERB_OMNI_V3_ENDPOINT_URL` (optional)
   - `herb-omni-340m`, `herb-omni`, `ericlewis/herb-omni`, `herb-omni-latest` → `OMNI_UPSTREAM_URL` (`herb-omni` on L4)
   - `herb-240m-vl`, `ericlewis/herb-240m-vl`, `herb-vl-latest` → `VL_UPSTREAM_URL` (optional; omitted when retired)
+  - `herb-380m`, `herb-380m-latest`, `ericlewis/herb-380m` → `HERB_380M_ENDPOINT_URL` (optional)
   - `herb-150m`, `ericlewis/herb-150m`, `herb-latest`, `jev-latest` (or default) → `UPSTREAM_URL` (`herb-150m-rs` on L4)
+  - **Opt-in Hybrid Auto-Routing (`herb-hybrid`, `herb-auto`, `herb-hybrid-fast`):**
+    - `herb-hybrid` / `herb-auto`: routes multimodal payloads (`assets`, `images`/`image`, `audio`/`audios`, `type: "box"` questions, or multimodal Danger-Zone headers / multipart uploads) to `HERB_OMNI_NEXT_ENDPOINT_URL` (fallback `HERB_OMNI_V3_ENDPOINT_URL` → `OMNI_UPSTREAM_URL`), and pure-text payloads to `HERB_380M_ENDPOINT_URL` (fallback `UPSTREAM_URL` `herb-150m`).
+    - `herb-hybrid-fast`: routes multimodal payloads to `HERB_OMNI_NEXT_ENDPOINT_URL` (fallback `HERB_OMNI_V3_ENDPOINT_URL` → `OMNI_UPSTREAM_URL`), and pure-text payloads to `UPSTREAM_URL` (`herb-150m`).
   - **Multimodal auto-routing:** Any `/v1/systemone` (JSON or `multipart/form-data`) or direct POST carrying `assets`, `images`/`image`, `audio`/`audios`, or a `type: "box"` question automatically routes to `OMNI_UPSTREAM_URL` (`herb-omni`) even when the caller specifies `herb-latest` or `jev-latest` (rewriting forwarded `model` seamlessly while preserving canonical cache keys).
   - Buffered `Uint8Array`/`ArrayBuffer` POST bodies include an explicit `Content-Length` header to avoid chunked framing and Linux 40ms `TCP_DELACK_MIN` stalls.
-  - Responses include `X-Herb-Upstream: herb-150m | herb-omni | herb-240m-vl`.
+  - Responses include `X-Herb-Upstream`, `X-Herb-Routed-Target`, and `X-Herb-Route-Reason` (`multimodal_payload | pure_text_payload | explicit_model`).
 - **`POST /v1/systemone` (`application/json`, `<= 512 KiB`):** Canonicalizes JSON object keys recursively, hashes `(CACHE_VERSION, upstream, path, query, TypeSafe-Danger-Zone-* headers, canonical_body)` with SHA-256, and caches `200 application/json` responses in Cloudflare's edge `caches.default` under a synthetic `GET` key (`X-Herb-Cache: HIT | MISS | BYPASS | SKIP`). Larger JSON payloads, `Content-Encoding: zstd` payloads, and `multipart/form-data` uploads bypass edge cache (`X-Herb-Cache: PASS`) while still routing by `model` (or `X-Herb-Model`).
 - **`GET /v1/models`:** Returns aggregated `herb-150m` and `herb-omni-340m` (plus optional `herb-240m-vl` if `VL_UPSTREAM_URL` is configured) entries without waking scaled-to-zero multimodal replicas, cached per PoP for 300s (`CACHE_VERSION`-scoped).
 - **`GET /health`:** Never cached (`Cache-Control: no-store`, `X-Herb-Cache: BYPASS`). Supports `?model=herb-omni` / `?model=herb-omni-340m` (or `X-Herb-Model` header).
 - **All other routes** (`/`, `/v1/decide`, `/v1/choose`, `/v1/verify`, `/v1/score`, `/v1/ask_many`, `/v1/decide_batch`): Routed by JSON `model` or `X-Herb-Model` header and streamed to upstream (`X-Herb-Cache: PASS`).
-- **CORS:** Full preflight (`OPTIONS -> 204`, including `Content-Encoding` and `TypeSafe-Danger-Zone-Audio`) and permissive `Access-Control-Allow-Origin: *` headers on every response, exposing `X-Herb-Cache`, `X-Herb-Upstream`, `X-Herb-Upstream-Ms`, `X-Herb-Cache-Key`, and `Server-Timing`.
+- **CORS:** Full preflight (`OPTIONS -> 204`, including `Content-Encoding` and `TypeSafe-Danger-Zone-Audio`) and permissive `Access-Control-Allow-Origin: *` headers on every response, exposing `X-Herb-Cache`, `X-Herb-Upstream`, `X-Herb-Routed-Target`, `X-Herb-Route-Reason`, `X-Herb-Upstream-Ms`, `X-Herb-Cache-Key`, and `Server-Timing`.
 - **Optional protected origin auth:** If an `HF_TOKEN` Worker secret is configured, the proxy injects `Authorization: Bearer <HF_TOKEN>` on upstream requests.
 - **Origin-adjacent placement & API-friendly security:** `herb-proxy` uses targeted placement (`region: "aws:us-east-1"`) to sit adjacent to the `aws/us-east-1` HF endpoint and concentrate edge cache hits in one PoP, and Browser Integrity Check is disabled via a Configuration Rule scoped to `herb.ericlewis.ai`.
 

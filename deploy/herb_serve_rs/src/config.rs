@@ -767,6 +767,8 @@ pub struct Eg2Config {
     pub use_scalar_mix: bool,
     #[serde(default)]
     pub per_type_scalar_mix: bool,
+    #[serde(default)]
+    pub scalar_mix_layer_indices: Option<Vec<usize>>,
     #[serde(default = "default_eg2_init_scale")]
     pub init_scale: f64,
     #[serde(default = "default_eg2_box_head_dim")]
@@ -823,7 +825,7 @@ impl Eg2Config {
             scalar_mix_stride: self.scalar_mix_stride,
             use_scalar_mix: self.use_scalar_mix,
             per_type_scalar_mix: self.per_type_scalar_mix,
-            scalar_mix_layer_indices: None,
+            scalar_mix_layer_indices: self.scalar_mix_layer_indices.clone(),
         }
     }
 }
