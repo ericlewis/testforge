@@ -1329,25 +1329,33 @@ def run_qwen4_clef_packing_comparison(
         )
 
         row_max_logit_diff = 0.0
-        q_logit_diffs: list[float] = []
+        q_logit_diff_by_qid: dict[str, float] = {}
         if include_shared_prefix_fork:
+            r_meta = meta_rows[row_i]
             ind_qs = raw_by_mode["independent"]["logits"][row_i]
             fork_qs = raw_by_mode["shared_prefix_fork"]["logits"][row_i]
             ind_ps = raw_by_mode["independent"]["probs"][row_i]
             fork_ps = raw_by_mode["shared_prefix_fork"]["probs"][row_i]
-            for l_ind, l_fork, p_ind, p_fork in zip(ind_qs, fork_qs, ind_ps, fork_ps):
+            for (qid, _kind, _remap), l_ind, l_fork, p_ind, p_fork in zip(
+                r_meta, ind_qs, fork_qs, ind_ps, fork_ps
+            ):
                 q_ldiff = max((abs(a - b) for a, b in zip(l_ind, l_fork)), default=0.0)
                 q_pdiff = max((abs(p_ind[k] - p_fork[k]) for k in p_ind), default=0.0)
-                q_logit_diffs.append(q_ldiff)
+                q_logit_diff_by_qid[str(qid)] = q_ldiff
                 all_logit_diffs.append(q_ldiff)
                 all_prob_diffs.append(q_pdiff)
                 bucket_logit_diffs[bucket].append(q_ldiff)
                 row_max_logit_diff = max(row_max_logit_diff, q_ldiff)
 
+        det_i_by_qid = {str(f["qid"]): f for f in det_i["fields"]}
+        det_f_by_qid = {str(f["qid"]): f for f in det_f["fields"]} if det_f is not None else {}
+
         field_entries: list[dict[str, Any]] = []
-        for fi, (fp, f_ind) in enumerate(zip(det_p["fields"], det_i["fields"])):
+        for fp in det_p["fields"]:
+            qid_str = str(fp["qid"])
+            f_ind = det_i_by_qid.get(qid_str, fp)
             fe: dict[str, Any] = {
-                "qid": fp["qid"],
+                "qid": qid_str,
                 "gold": fp["gold"],
                 "pred_packed": fp["pred"],
                 "pred_independent": f_ind["pred"],
@@ -1356,12 +1364,12 @@ def run_qwen4_clef_packing_comparison(
                 "hit_delta_ind_minus_packed": int(f_ind["hit"]) - int(fp["hit"]),
             }
             if det_f is not None:
-                ff = det_f["fields"][fi]
+                ff = det_f_by_qid[qid_str]
                 fe["pred_shared_prefix_fork"] = ff["pred"]
                 fe["hit_shared_prefix_fork"] = ff["hit"]
                 fe["hit_delta_fork_minus_packed"] = int(ff["hit"]) - int(fp["hit"])
-                if fi < len(q_logit_diffs):
-                    fe["max_abs_logit_diff_ind_vs_fork"] = round(q_logit_diffs[fi], 8)
+                if qid_str in q_logit_diff_by_qid:
+                    fe["max_abs_logit_diff_ind_vs_fork"] = round(q_logit_diff_by_qid[qid_str], 8)
             field_entries.append(fe)
 
         row_rec: dict[str, Any] = {

@@ -291,7 +291,12 @@ def clone_qwen4_cache(cache: Any) -> Any:
 
     clone_fn = getattr(cache, "clone", None)
     if callable(clone_fn):
-        cloned = clone_fn()
+        try:
+            cloned = clone_fn()
+        except CacheCloneError:
+            raise
+        except Exception as exc:
+            raise CacheCloneError(f"Cache {type(cache).__name__}.clone() failed: {exc}") from exc
         verify_cache_clone_isolation(cache, cloned)
         return cloned
 
@@ -670,9 +675,9 @@ class HerbQwen4Clef(nn.Module):
         independent_batches: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Prefill `[STATE]` once with `use_cache=True`, then fork each question off a verified cache clone."""
-        q_count = len(suffix_inputs_list)
-        if len(question_spans) != q_count or len(option_spans) != q_count:
-            raise ValueError("Mismatch between suffix_inputs_list, question_spans, and option_spans lengths")
+        q_count = len(question_spans)
+        if len(option_spans) != q_count:
+            raise ValueError("Mismatch between question_spans and option_spans lengths")
 
         head_dev = next(self.head.parameters()).device
         qt = q_types.to(device=head_dev, dtype=torch.long).view(-1)
@@ -686,6 +691,14 @@ class HerbQwen4Clef(nn.Module):
 
         pref_ids = prefix_inputs.get("input_ids")
         l_prefix = int(pref_ids.shape[1]) if pref_ids is not None else 0
+        if l_prefix > 0 and len(suffix_inputs_list) != q_count:
+            raise ValueError("Mismatch between suffix_inputs_list, question_spans, and option_spans lengths")
+        if l_prefix == 0 and independent_batches is None and len(suffix_inputs_list) != q_count:
+            raise ValueError(
+                "Zero shared prefix requires either independent_batches or suffix_inputs_list matching question_spans"
+            )
+        if independent_batches is not None and len(independent_batches) != q_count:
+            raise ValueError("Mismatch between independent_batches and question_spans lengths")
 
         def _run_independent_fallback(reason: str) -> dict[str, Any]:
             if independent_batches is not None:
@@ -734,6 +747,8 @@ class HerbQwen4Clef(nn.Module):
 
         if l_prefix == 0 or q_count == 1:
             if l_prefix == 0:
+                if not fallback_to_independent and independent_batches is None and len(suffix_inputs_list) == 0:
+                    raise CacheCloneError("Zero shared prefix tokens; cannot fork without independent inputs.")
                 return _run_independent_fallback("zero_common_prefix")
             # M == 1: evaluate full [prefix + suffix] in a single uncached pass for exact parity.
             res_1q = _run_independent_fallback("")
@@ -758,7 +773,15 @@ class HerbQwen4Clef(nn.Module):
         o_vecs_list: list[torch.Tensor] = []
         with torch.autocast(device_type=head_dev.type, enabled=False):
             for qi in range(q_count):
-                branch_cache = first_branch_cache if qi == 0 else clone_qwen4_cache(prefix_cache)
+                if qi == 0:
+                    branch_cache = first_branch_cache
+                else:
+                    try:
+                        branch_cache = clone_qwen4_cache(prefix_cache)
+                    except CacheCloneError as exc:
+                        if fallback_to_independent:
+                            return _run_independent_fallback(str(exc))
+                        raise
                 suf_in = dict(suffix_inputs_list[qi])
                 suf_ids = suf_in["input_ids"]
                 suf_len = int(suf_ids.shape[1])
@@ -1274,6 +1297,19 @@ def prepare_qwen4_shared_prefix_row(
     opt_keys = [b["opt_keys"][0] for b in ind_batches]
     q_meta = [b["question_meta"][0] for b in ind_batches]
 
+    def _zero_prefix_payload() -> dict[str, Any]:
+        return {
+            "l_common": 0,
+            "prefix_inputs": {},
+            "suffix_inputs_list": [dict(b["model_inputs"]) for b in ind_batches],
+            "question_spans": q_spans_abs,
+            "option_spans": o_spans_abs,
+            "q_types": q_types,
+            "opt_keys": opt_keys,
+            "question_meta": q_meta,
+            "independent_batches": ind_batches,
+        }
+
     ids_seqs: list[list[int]] = []
     mm_seqs: list[list[int] | None] = []
     for b in ind_batches:
@@ -1282,18 +1318,7 @@ def prepare_qwen4_shared_prefix_row(
         attn_t = mi.get("attention_mask")
         if attn_t is not None and not bool(torch.all(attn_t[0] == 1).item()):
             # Fallback safely if a tokenizer emits leading/non-contiguous padding for batch=1
-            l_common = 0
-            return {
-                "l_common": 0,
-                "prefix_inputs": {},
-                "suffix_inputs_list": [],
-                "question_spans": q_spans_abs,
-                "option_spans": o_spans_abs,
-                "q_types": q_types,
-                "opt_keys": opt_keys,
-                "question_meta": q_meta,
-                "independent_batches": ind_batches,
-            }
+            return _zero_prefix_payload()
         ids_seqs.append(ids_t.detach().cpu().tolist())
         mm_t = mi.get("mm_token_type_ids")
         mm_seqs.append(mm_t[0].detach().cpu().tolist() if mm_t is not None else None)
@@ -1321,17 +1346,7 @@ def prepare_qwen4_shared_prefix_row(
         l_common = 0
 
     if l_common <= 0:
-        return {
-            "l_common": 0,
-            "prefix_inputs": {},
-            "suffix_inputs_list": [],
-            "question_spans": q_spans_abs,
-            "option_spans": o_spans_abs,
-            "q_types": q_types,
-            "opt_keys": opt_keys,
-            "question_meta": q_meta,
-            "independent_batches": ind_batches,
-        }
+        return _zero_prefix_payload()
 
     mi0 = ind_batches[0]["model_inputs"]
     prefix_inputs: dict[str, Any] = {
