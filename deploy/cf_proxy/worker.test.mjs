@@ -1575,10 +1575,9 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
       assert.match(errJson.detail, /Unknown X-Herb-Model/i);
     }
 
-    // Unbound dedicated endpoint canonical IDs (e.g., herb-380m / herb-omni-next without bound URLs) must NOT stream canonically
+    // Unbound dedicated endpoint canonical ID (herb-omni-next without bound URL) must NOT stream canonically
     const envNoDedicated = { ...ENV };
     for (const [modelName, expectedStatus] of [
-      ["herb-380m", 415],
       ["herb-omni-next", 415],
     ]) {
       const { stream, tracker } = makeTrackedStream(30, 1024 * 1024);
@@ -1847,6 +1846,180 @@ test("herb-380m delisting: /v1/models omission, soft alias to herb-150m with X-H
         }
       }
       assert.equal(seen.length, seenBefore410, "HERB_380M_DELIST_MODE=410 must never call upstream");
+    }
+
+    // 5. Regression (a): HERB_380M_DELIST_MODE="410" must inspect multipart & /v1/decide bodies BEFORE
+    //    taking headerCanon.ok fast path (so X-Herb-Model: herb-150m/herb-omni + body model: "herb-380m" returns 410),
+    //    and fail closed on uninspectable bodies when any herb-380m hint is present.
+    const strict410Env = { ...ENV, HERB_380M_DELIST_MODE: "410" };
+    const seenBeforeBypass410 = seen.length;
+    for (const hdrModel of ["herb-150m", "herb-omni"]) {
+      for (const bodyAlias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+        const fdBypass = new FormData();
+        fdBypass.append(
+          "request",
+          JSON.stringify({ model: bodyAlias, state: "mp", questions: { q: { type: "noul" } } }),
+        );
+        fdBypass.append("img", new Blob(["png"], { type: "image/png" }), "img.png");
+        const rMp410 = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: { "X-Herb-Model": hdrModel },
+            body: fdBypass,
+          }),
+          strict410Env,
+          CTX,
+        );
+        assert.equal(rMp410.status, 410, `multipart ${hdrModel}+${bodyAlias} must return 410`);
+        assert.equal(rMp410.headers.get("Access-Control-Allow-Origin"), "*");
+        assert.equal(rMp410.headers.get("X-Herb-Deprecated"), "herb-380m");
+
+        const rDecide410 = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/decide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Herb-Model": hdrModel },
+            body: JSON.stringify({ model: bodyAlias, state: "s", questions: { q: { type: "noul" } } }),
+          }),
+          strict410Env,
+          CTX,
+        );
+        assert.equal(rDecide410.status, 410, `/v1/decide ${hdrModel}+${bodyAlias} must return 410`);
+        assert.equal(rDecide410.headers.get("Access-Control-Allow-Origin"), "*");
+        assert.equal(rDecide410.headers.get("X-Herb-Deprecated"), "herb-380m");
+
+        const rSys410 = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Herb-Model": hdrModel },
+            body: JSON.stringify({ model: bodyAlias, state: "s", questions: { q: { type: "noul" } } }),
+          }),
+          strict410Env,
+          CTX,
+        );
+        assert.equal(rSys410.status, 410, `/v1/systemone ${hdrModel}+${bodyAlias} must return 410`);
+      }
+    }
+
+    // Uninspectable bodies under strict 410 mode fail closed (410 when query/header hint present, 415/413 on unreadable/oversized with canonical header)
+    const rQueryHintZstd = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone?model=herb-380m", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "zstd",
+          "X-Herb-Model": "herb-150m",
+        },
+        body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+      }),
+      strict410Env,
+      CTX,
+    );
+    assert.equal(rQueryHintZstd.status, 410);
+
+    const rBadJson410 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Herb-Model": "herb-150m" },
+        body: '{"model":"herb-380m"',
+      }),
+      strict410Env,
+      CTX,
+    );
+    assert.equal(rBadJson410.status, 415);
+    assert.equal(seen.length, seenBeforeBypass410, "strict 410 bypass/fail-closed checks must never call upstream");
+
+    // Non-380m multipart / /v1/decide with X-Herb-Model: herb-150m still succeeds under strict 410 mode
+    const rOkDecide410 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/decide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Herb-Model": "herb-150m" },
+        body: JSON.stringify({ model: "herb-150m", state: "s", questions: { q: { type: "noul" } } }),
+      }),
+      strict410Env,
+      CTX,
+    );
+    assert.equal(rOkDecide410.status, 200);
+
+    // 6. Regression (b): compressed (zstd/gzip) and >20 MiB streamed requests carrying X-Herb-Model: herb-380m
+    //    in soft-alias mode (unset or alias_150m) cleanly route to herb-150m with rewritten header + X-Herb-Deprecated
+    for (const softEnv of [ENV, { ...ENV, HERB_380M_DELIST_MODE: "alias_150m" }]) {
+      for (const alias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+        for (const [path, encoding] of [
+          ["/v1/systemone", "zstd"],
+          ["/v1/decide", "gzip"],
+        ]) {
+          const rCompressed = await worker.fetch(
+            new Request(`https://herb.ericlewis.ai${path}`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Encoding": encoding,
+                "X-Herb-Model": alias,
+              },
+              body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+            }),
+            softEnv,
+            CTX,
+          );
+          assert.equal(rCompressed.status, 200, `${path} ${encoding} ${alias} should soft-alias cleanly`);
+          assert.equal(rCompressed.headers.get("X-Herb-Upstream"), "herb-150m");
+          assert.equal(rCompressed.headers.get("X-Herb-Routed-Target"), "herb-150m");
+          assert.equal(rCompressed.headers.get("X-Herb-Deprecated"), "herb-380m");
+          assert.equal(rCompressed.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+          assert.equal(seen.at(-1).url, `https://primary.example${path}`);
+          assert.equal(seen.at(-1).headerModel, "herb-150m");
+        }
+
+        // >20 MiB Content-Length and >20 MiB chunked ReadableStream with X-Herb-Model: herb-380m*
+        const rOversizedLen = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Content-Length": String(21 * 1024 * 1024),
+              "X-Herb-Model": alias,
+            },
+            body: new Uint8Array([0x7b, 0x7d]),
+          }),
+          softEnv,
+          CTX,
+        );
+        assert.equal(rOversizedLen.status, 200, `>20 MiB Content-Length ${alias} should soft-alias cleanly`);
+        assert.equal(rOversizedLen.headers.get("X-Herb-Routed-Target"), "herb-150m");
+        assert.equal(rOversizedLen.headers.get("X-Herb-Deprecated"), "herb-380m");
+        assert.equal(rOversizedLen.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+        assert.equal(seen.at(-1).headerModel, "herb-150m");
+      }
+
+      // Unknown-length 25 MiB ReadableStream across /v1/systemone and /v1/decide
+      for (const path of ["/v1/systemone", "/v1/decide"]) {
+        let chunks = 0;
+        const bigStream = new ReadableStream({
+          pull(controller) {
+            if (chunks >= 25) {
+              controller.close();
+              return;
+            }
+            chunks += 1;
+            controller.enqueue(new Uint8Array(1024 * 1024));
+          },
+        });
+        const rStreamSoft = await worker.fetch(
+          new Request(`https://herb.ericlewis.ai${path}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Herb-Model": "herb-380m" },
+            body: bigStream,
+            duplex: "half",
+          }),
+          softEnv,
+          CTX,
+        );
+        assert.equal(rStreamSoft.status, 200, `25 MiB stream ${path} X-Herb-Model: herb-380m should succeed`);
+        assert.equal(rStreamSoft.headers.get("X-Herb-Routed-Target"), "herb-150m");
+        assert.equal(rStreamSoft.headers.get("X-Herb-Deprecated"), "herb-380m");
+        assert.equal(rStreamSoft.headers.get("X-Herb-Model-Resolved"), "herb-150m");
+        assert.equal(seen.at(-1).headerModel, "herb-150m");
+      }
     }
   } finally {
     globalThis.fetch = origFetch;
