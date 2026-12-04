@@ -1131,6 +1131,8 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
     let bodyModel = null;
     let bodyJson = null;
     let formReq = null;
+    let hasStreamBody = false;
+    let streamBytes = 0;
     if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
       try {
         bodyJson = JSON.parse(new TextDecoder().decode(init.body));
@@ -1146,9 +1148,27 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
       if (typeof formReq?.model === "string") {
         bodyModel = formReq.model;
       }
+    } else if (typeof ReadableStream !== "undefined" && init?.body instanceof ReadableStream) {
+      hasStreamBody = true;
+      const reader = init.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        streamBytes += value.byteLength;
+      }
     }
 
-    seen.push({ url: String(url), origin, path: parsedUrl.pathname, bodyModel, headerModel, bodyJson, formReq });
+    seen.push({
+      url: String(url),
+      origin,
+      path: parsedUrl.pathname,
+      bodyModel,
+      headerModel,
+      bodyJson,
+      formReq,
+      hasStreamBody,
+      streamBytes,
+    });
 
     if (bodyModel !== null && !allowed.has(bodyModel)) {
       return new Response(JSON.stringify({ detail: `Unknown model: ${bodyModel}` }), {
@@ -1345,6 +1365,138 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
     assert.equal(rCanonGzip.status, 200);
     assert.equal(seen.at(-1).origin, "https://omninext.example");
     assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+
+    // 4. (a) Bounded length-unknown 30 MiB chunked ReadableStream aborts early before 30 MiB & fails closed
+    const makeTrackedStream = (totalChunks = 30, chunkSize = 1024 * 1024) => {
+      const tracker = { chunksPulled: 0, bytesPulled: 0, canceled: false };
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (tracker.chunksPulled >= totalChunks) {
+            controller.close();
+            return;
+          }
+          tracker.chunksPulled += 1;
+          tracker.bytesPulled += chunkSize;
+          controller.enqueue(new Uint8Array(chunkSize));
+        },
+        cancel() {
+          tracker.canceled = true;
+        },
+      });
+      return { stream, tracker };
+    };
+
+    const countBeforeBounded = seen.length;
+    for (const [path, contentType, extraHeaders, expectedStatus] of [
+      ["/v1/systemone", "application/json", {}, 413],
+      ["/v1/decide", "application/json", {}, 413],
+      ["/v1/systemone", "multipart/form-data; boundary=x", {}, 413],
+      ["/v1/systemone", "application/json", { "X-Herb-Model": "herb-hybrid" }, 415],
+      ["/v1/decide", "application/json", { "X-Herb-Model": "herb-omni-v4" }, 415],
+      ["/v1/systemone", "multipart/form-data; boundary=x", { "X-Herb-Model": "herb-hybrid" }, 415],
+    ]) {
+      const { stream, tracker } = makeTrackedStream(30, 1024 * 1024);
+      const req = new Request(`https://herb.ericlewis.ai${path}`, {
+        method: "POST",
+        headers: { "Content-Type": contentType, ...extraHeaders },
+        body: stream,
+        duplex: "half",
+      });
+      req.arrayBuffer = () => {
+        throw new Error("request.arrayBuffer() MUST NOT be called on bounded streamed reads");
+      };
+      const rStreamErr = await worker.fetch(req, ENV_FULL, CTX);
+      assert.equal(rStreamErr.status, expectedStatus, `${path} ${JSON.stringify(extraHeaders)}`);
+      assert.equal(rStreamErr.headers.get("Access-Control-Allow-Origin"), "*");
+      assert.equal(tracker.canceled, true, "stream must cancel immediately on budget exceed");
+      assert.ok(
+        tracker.bytesPulled <= 21 * 1024 * 1024,
+        `expected early abort <= 21 MiB, got ${tracker.bytesPulled}`,
+      );
+      const bodyErr = await rStreamErr.json();
+      assert.ok(typeof bodyErr.detail === "string" && bodyErr.detail.length > 0);
+    }
+
+    // Oversized Content-Length (>20 MiB) without X-Herb-Model + unreadable JSON/multipart fail closed
+    for (const [path, headers, body, expectedStatus] of [
+      ["/v1/systemone", { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024) }, new Uint8Array([0x7b]), 413],
+      ["/v1/decide", { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024) }, new Uint8Array([0x7b]), 413],
+      ["/v1/systemone", { "Content-Type": "multipart/form-data; boundary=x", "Content-Length": String(21 * 1024 * 1024) }, new Uint8Array([0x2d]), 413],
+      ["/v1/systemone", { "Content-Type": "application/json" }, "{bad json", 415],
+      ["/v1/decide", { "Content-Type": "application/json", "X-Herb-Model": "herb-hybrid" }, "{bad json", 415],
+      ["/v1/systemone", { "Content-Type": "application/json", "X-Herb-Model": "herb-omni-v4" }, "[1,2,3]", 415],
+      ["/v1/systemone", { "Content-Type": "multipart/form-data; boundary=bad" }, "--bad--", 415],
+      ["/v1/systemone", { "Content-Type": "multipart/form-data; boundary=bad", "X-Herb-Model": "herb-hybrid" }, "--bad--", 415],
+    ]) {
+      const rFail = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, { method: "POST", headers, body }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rFail.status, expectedStatus, `${path} ${JSON.stringify(headers)}`);
+      assert.equal(rFail.headers.get("Access-Control-Allow-Origin"), "*");
+    }
+    assert.equal(seen.length, countBeforeBounded);
+
+    // 5. (b) TypeSafe-Danger-Zone-Audio / Images on valid JSON are NEVER discarded on /v1/decide & /v1/systemone
+    for (const path of ["/v1/decide", "/v1/systemone"]) {
+      for (const [dzHeader, alias] of [
+        [{ "TypeSafe-Danger-Zone-Audio": "true" }, "herb-hybrid"],
+        [{ "TypeSafe-Danger-Zone-Images": "true" }, "herb-hybrid-fast"],
+      ]) {
+        const rDz = await worker.fetch(
+          new Request(`https://herb.ericlewis.ai${path}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Herb-Model": alias,
+              ...dzHeader,
+            },
+            body: JSON.stringify({
+              model: alias,
+              state: `text state with danger-zone header on ${path}`,
+              questions: { q: { type: "noul" } },
+            }),
+          }),
+          ENV_FULL,
+          CTX,
+        );
+        assert.equal(rDz.status, 200, `${path} ${alias} ${JSON.stringify(dzHeader)}`);
+        assert.equal(rDz.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
+        assert.equal(rDz.headers.get("X-Herb-Route-Reason"), "multimodal_payload");
+        assert.equal(seen.at(-1).origin, "https://omninext.example");
+        assert.equal(seen.at(-1).bodyModel, "herb-omni-next");
+        assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+      }
+    }
+
+    // 6. (c) Canonical streaming is preserved across 30 MiB length-unknown ReadableStream when explicit canonical X-Herb-Model is set
+    for (const [path, contentType] of [
+      ["/v1/systemone", "application/json"],
+      ["/v1/decide", "application/json"],
+      ["/v1/systemone", "multipart/form-data; boundary=x"],
+    ]) {
+      const { stream, tracker } = makeTrackedStream(30, 1024 * 1024);
+      const rCanonStream = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": contentType,
+            "X-Herb-Model": "herb-omni-next",
+          },
+          body: stream,
+          duplex: "half",
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rCanonStream.status, 200, `canonical stream ${path} ${contentType}`);
+      assert.equal(tracker.canceled, false);
+      assert.equal(seen.at(-1).origin, "https://omninext.example");
+      assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+      assert.equal(seen.at(-1).hasStreamBody, true);
+      assert.equal(seen.at(-1).streamBytes, 30 * 1024 * 1024);
+    }
   } finally {
     globalThis.fetch = origFetch;
   }
