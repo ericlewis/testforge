@@ -1980,16 +1980,27 @@ fn try_prepare_prefix_kv_batch(
     }))
 }
 
+#[derive(Default)]
+struct PassTraceStats {
+    passes_submitted: usize,
+    encoder_batch_calls: usize,
+    batch_ids: Vec<u64>,
+    prefix_kv: bool,
+}
+
 async fn run_other_passes(
     state: &AppState,
     prefix_ctx: Option<(&[u32], Option<&str>)>,
     passes: Vec<SequencePass>,
     calibrate: bool,
     timings: &mut RequestTimings,
+    pass_trace: &mut PassTraceStats,
 ) -> Result<Vec<Vec<f32>>, Response> {
+    let passes_count = passes.len();
     let t_inf = Instant::now();
     let res = match prefix_ctx {
         Some((prefix_ids, adapter)) => {
+            pass_trace.prefix_kv = true;
             state
                 .batcher
                 .submit_with_prefix_timed(
@@ -1999,10 +2010,11 @@ async fn run_other_passes(
                     calibrate,
                 )
                 .await
+                .map(|(logits, gpu_ms)| (logits, gpu_ms, Vec::new()))
         }
-        None => state.batcher.submit_many_timed(passes, calibrate).await,
+        None => state.batcher.submit_many_traced(passes, calibrate).await,
     };
-    let (logits, gpu_ms) = match res {
+    let (logits, gpu_ms, batch_ids) = match res {
         Ok(l) => l,
         Err(e) => {
             return Err(json_error(
@@ -2014,6 +2026,13 @@ async fn run_other_passes(
     let wall_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
     timings.infer_ms += gpu_ms;
     timings.queue_ms += (wall_ms - gpu_ms).max(0.0);
+    pass_trace.passes_submitted += passes_count;
+    for batch_id in batch_ids {
+        if !pass_trace.batch_ids.contains(&batch_id) {
+            pass_trace.batch_ids.push(batch_id);
+            pass_trace.encoder_batch_calls += 1;
+        }
+    }
     Ok(logits)
 }
 
@@ -2248,6 +2267,7 @@ async fn handle_keyed_eval_parsed(
     };
 
     // 1. Non-box questions grouped by effective (img_keys, aud_keys) so media encodes ONCE per group
+    let mut pass_trace = PassTraceStats::default();
     if !other_qids.is_empty() {
         let mut grouped: IndexMap<(Vec<String>, Vec<String>), Vec<String>> = IndexMap::new();
         for qid in &other_qids {
@@ -2400,13 +2420,19 @@ async fn handle_keyed_eval_parsed(
         let prefix_ctx_ref = prefix_ctx
             .as_ref()
             .map(|(ids, ad)| (ids.as_slice(), ad.as_deref()));
-        let all_logits =
-            match run_other_passes(&state, prefix_ctx_ref, all_passes, calibrate, &mut timings)
-                .await
-            {
-                Ok(l) => l,
-                Err(resp) => return resp,
-            };
+        let all_logits = match run_other_passes(
+            &state,
+            prefix_ctx_ref,
+            all_passes,
+            calibrate,
+            &mut timings,
+            &mut pass_trace,
+        )
+        .await
+        {
+            Ok(l) => l,
+            Err(resp) => return resp,
+        };
 
         let mut extra_passes: Vec<SequencePass> = Vec::new();
         let mut extra_ranges: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -2426,8 +2452,15 @@ async fn handle_keyed_eval_parsed(
         }
 
         let extra_logits = if !extra_passes.is_empty() {
-            match run_other_passes(&state, prefix_ctx_ref, extra_passes, calibrate, &mut timings)
-                .await
+            match run_other_passes(
+                &state,
+                prefix_ctx_ref,
+                extra_passes,
+                calibrate,
+                &mut timings,
+                &mut pass_trace,
+            )
+            .await
             {
                 Ok(l) => l,
                 Err(resp) => return resp,
@@ -2643,6 +2676,7 @@ async fn handle_keyed_eval_parsed(
         }
     }
 
+    let num_answers = answers_map.len();
     let mut resp = Json(serde_json::json!({
         "model": state.engine.catalog.model_name,
         "answers": Value::Object(answers_map),
@@ -2665,6 +2699,22 @@ async fn handle_keyed_eval_parsed(
             hv,
         );
     }
+    tracing::debug!(
+        target: "herb_serve::pass_trace",
+        endpoint = if strict { "/v1/systemone" } else { "/v1/predict" },
+        model = %state.engine.catalog.model_name,
+        questions = num_answers,
+        passes_submitted = pass_trace.passes_submitted,
+        encoder_batch_calls = pass_trace.encoder_batch_calls,
+        batch_ids = ?pass_trace.batch_ids,
+        prefix_kv = pass_trace.prefix_kv,
+        input_tokens = total_input_tokens,
+        parse_ms = timings.parse_ms,
+        queue_ms = timings.queue_ms,
+        infer_ms = timings.infer_ms,
+        total_ms = req_start.elapsed().as_secs_f64() * 1000.0,
+        "keyed_eval_completed"
+    );
     attach_server_timing(resp, req_start, &timings)
 }
 
