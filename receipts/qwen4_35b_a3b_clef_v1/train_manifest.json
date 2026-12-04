@@ -1,0 +1,51 @@
+{
+  "schema_version": "qwen4_clef_train_manifest_v1",
+  "model_id": "/workspace/Qwen4-35B-A3B",
+  "steps_target": 3500,
+  "steps_completed": 3423,
+  "stopped_early": true,
+  "elapsed_sec": 3601.05,
+  "param_counts": {
+    "backbone_total": 55964637040,
+    "backbone_trainable": 0,
+    "head_trainable": 8188843
+  },
+  "firewall": {
+    "blocked_counts": {
+      "fixed1k_rows": 1000,
+      "sealed_gate.jsonl": 2250,
+      "eval_sealed.jsonl": 502
+    },
+    "filtered_overlap_count": 0
+  },
+  "source_counts": {
+    "stage1_v19": 19617,
+    "stage2_v20": 19749,
+    "stage3_v26_know_arts": 6637,
+    "stage3_v38_pyexec": 6666,
+    "stage3_v39_arts_math": 6666,
+    "stage3_v41_causal": 6666,
+    "stage3_v42_tools_arts": 6666,
+    "stage3_v43_esci_anli_wino": 6625,
+    "stage3_v45_real_causal_math": 6666,
+    "v55_allow380_500k": 19940,
+    "v54_allow380_460k": 19947,
+    "v21_longctx": 15460,
+    "h380v2_kd": 18438,
+    "replay_longctx": 9831
+  },
+  "checkpoint_sha256": {
+    "ckpt_step_2000": {
+      "herb_qwen4_clef_config.json": "06b725c4f23ec704b13c9f05b17208f3925a30574043871b5a07c87b10d22f84",
+      "herb_qwen4_clef_head.safetensors": "4b5bb1e878d9100f75daaff60f42e172afc73eb281114f4dfbc6a3e0b2f380b8"
+    },
+    "ckpt_step_3000": {
+      "herb_qwen4_clef_config.json": "ea877b9b30549966d3d6bd31aeaa6088b3be9bcc5f363b7a2c8b21e5fe0d3ad4",
+      "herb_qwen4_clef_head.safetensors": "67092bd3351640aeaa2850d9213353854dad43908003a39d9ab1904b035c89c8"
+    },
+    "final": {
+      "herb_qwen4_clef_config.json": "5be8510f7d33bcddf4f929e04a1d8a9b7f431bcd9bf4105215f1527eef24f726",
+      "herb_qwen4_clef_head.safetensors": "82c4546ab3c2172f3821a01a75423ad594fce2d6609ac003ed446fb70064dba1"
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "blocked_manifests_audit": {
+    "fixed-1k.jsonl.gz": {
+      "sha256": "387109a29e695a5dc7ac1169dd4acc739712f5cdb0ee4c8775e7e1b35e9a45f5",
+      "total_rows": 1000,
+      "identity_fields_present": [
+        "_evaluation.run_id",
+        "id"
+      ],
+      "unique_nonempty_recognized_ids": 2000,
+      "rows_with_no_recognized_identity": 0,
+      "extra_unrecognized_unique_ids": 0
+    },
+    "sealed_gate.jsonl": {
+      "sha256": "4d49fc98987bd3502ef29145c445568a806a3ea2793db45d9068f6f95c85f20c",
+      "total_rows": 2250,
+      "identity_fields_present": [
+        "family_id",
+        "id"
+      ],
+      "unique_nonempty_recognized_ids": 2250,
+      "rows_with_no_recognized_identity": 0,
+      "extra_unrecognized_unique_ids": 250
+    },
+    "entity_other_v1/eval_sealed.jsonl": {
+      "sha256": "5d2a4b463659d5719c1c80df766709f7f1473804b8a7c934ef4cda844086f69b",
+      "total_rows": 502,
+      "identity_fields_present": [
+        "family_id",
+        "id"
+      ],
+      "unique_nonempty_recognized_ids": 502,
+      "rows_with_no_recognized_identity": 0,
+      "extra_unrecognized_unique_ids": 82
+    }
+  },
+  "retained_corpus_count": 208631,
+  "firewall_dropped_count": 0,
+  "offline_omitted_field_overlap_hits": 0,
+  "rwv2_tokenizer_audit": {
+    "n_items": 160,
+    "multi_token_code_rows": 0,
+    "shared_first_token_prefix_rows": 0,
+    "affected_rows_total": 0,
+    "provisional_required": false
+  },
+  "fixed1k_tokenizer_audit": {
+    "n_subquestions": 7739,
+    "gt26_option_questions": 86,
+    "multi_token_code_questions": 77,
+    "shared_first_token_prefix_questions": 76
+  }
+}
