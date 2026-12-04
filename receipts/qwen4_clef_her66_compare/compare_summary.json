@@ -1,0 +1,1304 @@
+{
+  "schema_version": "qwen4_clef_her66_compare_receipt_v1",
+  "code_commit": "46539e39f88549063e7cbbdfc83f0c74ff197ec9",
+  "checkpoint_final_head_sha256": "82c4546ab3c2172f3821a01a75423ad594fce2d6609ac003ed446fb70064dba1",
+  "fixed1k_sha256": "387109a29e695a5dc7ac1169dd4acc739712f5cdb0ee4c8775e7e1b35e9a45f5",
+  "compute_provenance": {
+    "provider": "Vast.ai",
+    "instance_id": 64148452,
+    "label": "qwen4-clef-her66-cmp",
+    "gpu": "1x NVIDIA B200 (183359 MiB VRAM)",
+    "start_utc": "2026-12-04T22:40:07Z",
+    "destroyed_utc": "2026-12-04T23:28:36Z",
+    "target_wall_limit_min": 35.0,
+    "duration_s_pre_destroy": 2899.5,
+    "duration_min_pre_destroy": 48.33,
+    "wall_overrun_vs_35min_target_min": 13.33,
+    "dph_total_usd": 6.86701388888889,
+    "estimated_cost_usd_pre_destroy": 5.5308,
+    "budget_cap_usd": 6.0,
+    "under_budget_cap": true,
+    "post_destroy_provider_state": "destroyed (vastai show instance: instances=null)",
+    "post_destroy_active_spend": "$0.00/hr (0 instances)",
+    "post_destroy_user_balance": 0,
+    "post_destroy_settled_credit_usd": 39.6252614359546,
+    "mid_destroy_credit_usd": 39.85307146595369,
+    "pre_launch_credit_recorded": false,
+    "hf_bucket_artifacts_uri": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/qwen4_clef_her66_compare/"
+  },
+  "latency_reporting_policy": "Amortized batched latencies (bs=4 or bs=8, which divide batch wall time by sub_batch_size) must NOT be compared directly against unbatched bs=1 serial shared_prefix_fork latencies as equivalent single-request latency. Unmeasured 0-row paths (fallback_independent) report null rather than 0.0 ms placeholders. Use the matched bs=1 runs (smoke12_bs1, smoke12_fla, smoke12_warm) for apples-to-apples single-request latency comparison.",
+  "fixed1k_full_1000_comparison": {
+    "before_generative": {
+      "decision_index": 34.26,
+      "raw_index": 38.93,
+      "breadth_skill": 32.16,
+      "macro_row_score": 0.5938,
+      "micro_field_accuracy": 0.7013,
+      "subquestion_calibration": {
+        "n_subquestions": 6619,
+        "accuracy": 0.82943,
+        "brier": 0.2707,
+        "ece": 0.11283,
+        "soft_nll": 0.65935,
+        "mean_conf": 0.94216
+      }
+    },
+    "final_packed_pr27": {
+      "decision_index": 29.19,
+      "raw_index": 35.8,
+      "breadth_skill": 27.16,
+      "macro_row_score": 0.541,
+      "micro_field_accuracy": 0.5242,
+      "subquestion_calibration": {
+        "n_subquestions": 6619,
+        "accuracy": 0.62064,
+        "brier": 0.48738,
+        "ece": 0.11803,
+        "soft_nll": 0.77935,
+        "mean_conf": 0.73841
+      }
+    },
+    "final_independent_b200": {
+      "batch_size": 4,
+      "kernel_backend": "fla_0.6.1",
+      "latency_unit": "ms/row (sum over M questions of batch-amortized ms/question, bs<=4)",
+      "decision_index": 30.76,
+      "raw_index": 36.56,
+      "breadth_skill": 28.59,
+      "macro_row_score": 0.6106,
+      "micro_field_accuracy": 0.7695,
+      "subquestion_calibration": {
+        "n_subquestions": 6619,
+        "accuracy": 0.91011,
+        "brier": 0.12995,
+        "ece": 0.01759,
+        "soft_nll": 0.27582,
+        "mean_conf": 0.90521
+      },
+      "row_lat_ms_p50_amortized_bs4": 58.53,
+      "row_lat_ms_p95_amortized_bs4": 1773.03,
+      "wall_s": 727
+    },
+    "ckpt_step_1000_status": {
+      "packed_pr27_decision_index": 28.37,
+      "independent_and_compare_b200": "not_run_teardown_at_23_28_00Z_deadline"
+    }
+  },
+  "per_dataset_deltas": {
+    "ACOS": {
+      "n_rows": 78,
+      "n_fields": 4590,
+      "before_score": 0.0128,
+      "packed_score": 0.0,
+      "independent_score": 0.7308,
+      "ind_minus_packed_score": 0.7308,
+      "ind_minus_before_score": 0.718,
+      "packed_field_accuracy": 0.6115,
+      "independent_field_accuracy": 0.9941
+    },
+    "ANLI": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.8421,
+      "packed_score": 0.8421,
+      "independent_score": 0.8421,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.8421,
+      "independent_field_accuracy": 0.8421
+    },
+    "API-Bank": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.8947,
+      "packed_score": 0.9474,
+      "independent_score": 0.9474,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0527,
+      "packed_field_accuracy": 0.9474,
+      "independent_field_accuracy": 0.9474
+    },
+    "ARC-Challenge": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 1.0,
+      "packed_score": 0.9444,
+      "independent_score": 0.9444,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.0556,
+      "packed_field_accuracy": 0.9444,
+      "independent_field_accuracy": 0.9444
+    },
+    "ARC-Easy": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.9444,
+      "packed_score": 0.8889,
+      "independent_score": 0.8889,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.0555,
+      "packed_field_accuracy": 0.8889,
+      "independent_field_accuracy": 0.8889
+    },
+    "Amazon ESCI": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.4444,
+      "packed_score": 0.6111,
+      "independent_score": 0.6111,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.1667,
+      "packed_field_accuracy": 0.6111,
+      "independent_field_accuracy": 0.6111
+    },
+    "BANKING77": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.6842,
+      "packed_score": 0.6316,
+      "independent_score": 0.5263,
+      "ind_minus_packed_score": -0.1053,
+      "ind_minus_before_score": -0.1579,
+      "packed_field_accuracy": 0.6316,
+      "independent_field_accuracy": 0.5263
+    },
+    "BBH fixed-option tasks": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.6111,
+      "packed_score": 0.6111,
+      "independent_score": 0.6111,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.6111,
+      "independent_field_accuracy": 0.6111
+    },
+    "BFCL": {
+      "n_rows": 19,
+      "n_fields": 56,
+      "before_score": 1.0,
+      "packed_score": 0.6316,
+      "independent_score": 1.0,
+      "ind_minus_packed_score": 0.3684,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.8571,
+      "independent_field_accuracy": 1.0
+    },
+    "BPoMP": {
+      "n_rows": 142,
+      "n_fields": 142,
+      "before_score": 0.8662,
+      "packed_score": 0.7887,
+      "independent_score": 0.7606,
+      "ind_minus_packed_score": -0.0281,
+      "ind_minus_before_score": -0.1056,
+      "packed_field_accuracy": 0.7887,
+      "independent_field_accuracy": 0.7606
+    },
+    "BRIGHT": {
+      "n_rows": 18,
+      "n_fields": 576,
+      "before_score": 0.0382,
+      "packed_score": 0.0312,
+      "independent_score": 0.0208,
+      "ind_minus_packed_score": -0.0104,
+      "ind_minus_before_score": -0.0174,
+      "packed_field_accuracy": 0.0312,
+      "independent_field_accuracy": 0.0208
+    },
+    "CLINC150+OOS": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.9474,
+      "packed_score": 0.8947,
+      "independent_score": 0.8421,
+      "ind_minus_packed_score": -0.0526,
+      "ind_minus_before_score": -0.1053,
+      "packed_field_accuracy": 0.8947,
+      "independent_field_accuracy": 0.8421
+    },
+    "CLadder": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.3333,
+      "packed_score": 0.3333,
+      "independent_score": 0.3333,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.3333,
+      "independent_field_accuracy": 0.3333
+    },
+    "CRUXEval": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.3889,
+      "packed_score": 0.5,
+      "independent_score": 0.4444,
+      "ind_minus_packed_score": -0.0556,
+      "ind_minus_before_score": 0.0555,
+      "packed_field_accuracy": 0.5,
+      "independent_field_accuracy": 0.4444
+    },
+    "ChessBench": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.1111,
+      "packed_score": 0.0556,
+      "independent_score": 0.1111,
+      "ind_minus_packed_score": 0.0555,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.0556,
+      "independent_field_accuracy": 0.1111
+    },
+    "ContractNLI": {
+      "n_rows": 19,
+      "n_fields": 323,
+      "before_score": 0.7461,
+      "packed_score": 0.4272,
+      "independent_score": 0.7307,
+      "ind_minus_packed_score": 0.3035,
+      "ind_minus_before_score": -0.0154,
+      "packed_field_accuracy": 0.4272,
+      "independent_field_accuracy": 0.7307
+    },
+    "FinEntity": {
+      "n_rows": 18,
+      "n_fields": 38,
+      "before_score": 0.7778,
+      "packed_score": 0.5093,
+      "independent_score": 0.5509,
+      "ind_minus_packed_score": 0.0416,
+      "ind_minus_before_score": -0.2269,
+      "packed_field_accuracy": 0.5526,
+      "independent_field_accuracy": 0.6053
+    },
+    "GPQA Diamond": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.6667,
+      "packed_score": 0.5,
+      "independent_score": 0.5556,
+      "ind_minus_packed_score": 0.0556,
+      "ind_minus_before_score": -0.1111,
+      "packed_field_accuracy": 0.5,
+      "independent_field_accuracy": 0.5556
+    },
+    "GSM8K": {
+      "n_rows": 36,
+      "n_fields": 36,
+      "before_score": 0.5,
+      "packed_score": 0.6667,
+      "independent_score": 0.7222,
+      "ind_minus_packed_score": 0.0555,
+      "ind_minus_before_score": 0.2222,
+      "packed_field_accuracy": 0.6667,
+      "independent_field_accuracy": 0.7222
+    },
+    "HLE": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.1111,
+      "packed_score": 0.0556,
+      "independent_score": 0.0556,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.0555,
+      "packed_field_accuracy": 0.0556,
+      "independent_field_accuracy": 0.0556
+    },
+    "Habermas Machine": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.5556,
+      "packed_score": 0.2778,
+      "independent_score": 0.2778,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.2778,
+      "packed_field_accuracy": 0.2778,
+      "independent_field_accuracy": 0.2778
+    },
+    "HellaSwag": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.9444,
+      "packed_score": 1.0,
+      "independent_score": 1.0,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0556,
+      "packed_field_accuracy": 1.0,
+      "independent_field_accuracy": 1.0
+    },
+    "HoVer claim verification": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.6667,
+      "packed_score": 0.6111,
+      "independent_score": 0.6111,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.0556,
+      "packed_field_accuracy": 0.6111,
+      "independent_field_accuracy": 0.6111
+    },
+    "Home appliance simulator": {
+      "n_rows": 19,
+      "n_fields": 344,
+      "before_score": 0.2105,
+      "packed_score": 0.4211,
+      "independent_score": 0.3158,
+      "ind_minus_packed_score": -0.1053,
+      "ind_minus_before_score": 0.1053,
+      "packed_field_accuracy": 0.9535,
+      "independent_field_accuracy": 0.939
+    },
+    "Humicroedit": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.7368,
+      "packed_score": 0.3158,
+      "independent_score": 0.3158,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.421,
+      "packed_field_accuracy": 0.3158,
+      "independent_field_accuracy": 0.3158
+    },
+    "MMLU": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.8889,
+      "packed_score": 0.9444,
+      "independent_score": 0.9444,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0555,
+      "packed_field_accuracy": 0.9444,
+      "independent_field_accuracy": 0.9444
+    },
+    "MMLU-Pro": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.5556,
+      "packed_score": 0.6667,
+      "independent_score": 0.6667,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.1111,
+      "packed_field_accuracy": 0.6667,
+      "independent_field_accuracy": 0.6667
+    },
+    "MuSR": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.7778,
+      "packed_score": 0.4444,
+      "independent_score": 0.4444,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.3334,
+      "packed_field_accuracy": 0.4444,
+      "independent_field_accuracy": 0.4444
+    },
+    "NLI4CT": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.7222,
+      "packed_score": 0.7778,
+      "independent_score": 0.7778,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0556,
+      "packed_field_accuracy": 0.7778,
+      "independent_field_accuracy": 0.7778
+    },
+    "New Yorker caption matching": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.5,
+      "packed_score": 0.5556,
+      "independent_score": 0.5556,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0556,
+      "packed_field_accuracy": 0.5556,
+      "independent_field_accuracy": 0.5556
+    },
+    "POP909-CL": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.2105,
+      "packed_score": 0.1053,
+      "independent_score": 0.1053,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.1052,
+      "packed_field_accuracy": 0.1053,
+      "independent_field_accuracy": 0.1053
+    },
+    "PhishNChips phishing decisions": {
+      "n_rows": 18,
+      "n_fields": 162,
+      "before_score": 0.4074,
+      "packed_score": 0.3765,
+      "independent_score": 0.3889,
+      "ind_minus_packed_score": 0.0124,
+      "ind_minus_before_score": -0.0185,
+      "packed_field_accuracy": 0.3765,
+      "independent_field_accuracy": 0.3889
+    },
+    "RAGTruth response-level hallucination": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.9444,
+      "packed_score": 0.8889,
+      "independent_score": 0.9444,
+      "ind_minus_packed_score": 0.0555,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.8889,
+      "independent_field_accuracy": 0.9444
+    },
+    "RouterBench": {
+      "n_rows": 38,
+      "n_fields": 76,
+      "before_score": 0.6711,
+      "packed_score": 0.6711,
+      "independent_score": 0.6579,
+      "ind_minus_packed_score": -0.0132,
+      "ind_minus_before_score": -0.0132,
+      "packed_field_accuracy": 0.0921,
+      "independent_field_accuracy": 0.0658
+    },
+    "SATA-Bench": {
+      "n_rows": 18,
+      "n_fields": 180,
+      "before_score": 0.2778,
+      "packed_score": 0.1111,
+      "independent_score": 0.1667,
+      "ind_minus_packed_score": 0.0556,
+      "ind_minus_before_score": -0.1111,
+      "packed_field_accuracy": 0.6556,
+      "independent_field_accuracy": 0.8111
+    },
+    "SGD/SGD-X": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.5789,
+      "packed_score": 0.3158,
+      "independent_score": 0.3158,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.2631,
+      "packed_field_accuracy": 0.3158,
+      "independent_field_accuracy": 0.3158
+    },
+    "SimpleBench": {
+      "n_rows": 10,
+      "n_fields": 10,
+      "before_score": 0.2,
+      "packed_score": 0.2,
+      "independent_score": 0.2,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.2,
+      "independent_field_accuracy": 0.2
+    },
+    "ToolRet": {
+      "n_rows": 19,
+      "n_fields": 608,
+      "before_score": 0.0395,
+      "packed_score": 0.0263,
+      "independent_score": 0.0329,
+      "ind_minus_packed_score": 0.0066,
+      "ind_minus_before_score": -0.0066,
+      "packed_field_accuracy": 0.0263,
+      "independent_field_accuracy": 0.0329
+    },
+    "VAST": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.6111,
+      "packed_score": 0.4444,
+      "independent_score": 0.4444,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": -0.1667,
+      "packed_field_accuracy": 0.4444,
+      "independent_field_accuracy": 0.4444
+    },
+    "When2Call MCQ": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 0.7222,
+      "packed_score": 0.7222,
+      "independent_score": 0.7222,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.0,
+      "packed_field_accuracy": 0.7222,
+      "independent_field_accuracy": 0.7222
+    },
+    "WinoGrande": {
+      "n_rows": 18,
+      "n_fields": 18,
+      "before_score": 1.0,
+      "packed_score": 0.7222,
+      "independent_score": 0.7778,
+      "ind_minus_packed_score": 0.0556,
+      "ind_minus_before_score": -0.2222,
+      "packed_field_accuracy": 0.7222,
+      "independent_field_accuracy": 0.7778
+    },
+    "cfcolor": {
+      "n_rows": 19,
+      "n_fields": 19,
+      "before_score": 0.6316,
+      "packed_score": 0.7368,
+      "independent_score": 0.7368,
+      "ind_minus_packed_score": 0.0,
+      "ind_minus_before_score": 0.1052,
+      "packed_field_accuracy": 0.7368,
+      "independent_field_accuracy": 0.7368
+    },
+    "iSarcasmEval": {
+      "n_rows": 18,
+      "n_fields": 68,
+      "before_score": 0.6296,
+      "packed_score": 0.7407,
+      "independent_score": 0.8796,
+      "ind_minus_packed_score": 0.1389,
+      "ind_minus_before_score": 0.25,
+      "packed_field_accuracy": 0.5882,
+      "independent_field_accuracy": 0.8088
+    }
+  },
+  "smoke12_compare_controls": {
+    "smoke12.json": {
+      "batch_size": 8,
+      "kernel_backend": "pytorch_reference",
+      "summary_by_mode": {
+        "packed": {
+          "macro_row_score": 0.7085,
+          "micro_field_accuracy": 0.425,
+          "batch_size": 8,
+          "unit": "ms/row (amortized bs<=8)",
+          "row_lat_ms_p50": 197.19,
+          "row_lat_ms_p95": 1182.32,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "independent": {
+          "macro_row_score": 0.8238,
+          "micro_field_accuracy": 0.525,
+          "batch_size": 8,
+          "unit": "ms/row (amortized bs<=8)",
+          "row_lat_ms_p50": 188.45,
+          "row_lat_ms_p95": 31281.32,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "shared_prefix_fork": {
+          "macro_row_score": 0.8189,
+          "micro_field_accuracy": 0.5125,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 629.05,
+          "row_lat_ms_p95": 5836.67,
+          "actual_forked_rows": 6,
+          "single_q_rows": 6,
+          "cache_fallback_rows": 0
+        }
+      },
+      "fork_vs_fallback_breakout": {
+        "fork_only": {
+          "n_rows": 6,
+          "n_fields": 74,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.7503,
+              "micro_field_accuracy": 0.4054
+            },
+            "independent": {
+              "macro_row_score": 0.8143,
+              "micro_field_accuracy": 0.5
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8045,
+              "micro_field_accuracy": 0.4865
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 74,
+            "max_abs_logit_diff": 0.89529443,
+            "mean_abs_logit_diff": 0.24713086,
+            "max_abs_prob_diff": 0.3337681,
+            "all_close_1e4": false
+          }
+        },
+        "fallback_only": {
+          "n_rows": 0,
+          "n_fields": 0,
+          "by_mode": {},
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 0,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "single_q_only": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.6667,
+              "micro_field_accuracy": 0.6667
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 1.11194158,
+            "mean_abs_logit_diff": 0.73443548,
+            "max_abs_prob_diff": 0.13464713,
+            "all_close_1e4": false
+          }
+        },
+        "fallback_or_single_q": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.6667,
+              "micro_field_accuracy": 0.6667
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 1.11194158,
+            "mean_abs_logit_diff": 0.73443548,
+            "max_abs_prob_diff": 0.13464713,
+            "all_close_1e4": false
+          }
+        }
+      },
+      "per_path_latency_ms": {
+        "packed": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 8,
+          "unit": "ms/row (batch-amortized: batch_dt_ms / len(sub_batch), split if B*T>24576)",
+          "p50_ms": 197.19,
+          "p95_ms": 1182.32
+        },
+        "independent": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 8,
+          "unit": "ms/row (sum over M questions of batch-amortized ms/question)",
+          "p50_ms": 188.45,
+          "p95_ms": 31281.32
+        },
+        "fork_serial_suffix_actual": {
+          "n_rows": 6,
+          "n_questions": 74,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1: 1x prefix prefill + M serial suffix branches)",
+          "p50_ms": 1264.34,
+          "p95_ms": 5836.67
+        },
+        "single_q": {
+          "n_rows": 6,
+          "n_questions": 6,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1 single-question pass)",
+          "p50_ms": 219.36,
+          "p95_ms": 824.01
+        },
+        "fallback_independent": {
+          "n_rows": 0,
+          "n_questions": 0,
+          "batch_size": 1,
+          "unit": "ms/row (unmeasured: 0 rows triggered cache fallback)",
+          "p50_ms": null,
+          "p95_ms": null,
+          "status": "unmeasured_zero_rows_excluded_from_summary"
+        },
+        "latency_note": "shared_prefix_fork executes M suffix branches serially after 1x [STATE] prefill and never inherits packed Clef ~132 ms single-pass latency."
+      },
+      "parity_independent_vs_shared_prefix_fork": {
+        "compared": true,
+        "n_questions_compared": 80,
+        "max_abs_logit_diff": 1.11194158,
+        "mean_abs_logit_diff": 0.2836787,
+        "max_abs_prob_diff": 0.3337681,
+        "by_bucket_max_abs_logit_diff": {
+          "1q_long": 1.11194158,
+          "1q_short": 1.02043867,
+          "multi_q": 0.89529443
+        },
+        "all_close_1e4": false
+      }
+    },
+    "smoke12_bs1.json": {
+      "batch_size": 1,
+      "kernel_backend": "pytorch_reference",
+      "summary_by_mode": {
+        "packed": {
+          "macro_row_score": 0.7085,
+          "micro_field_accuracy": 0.425,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 313.82,
+          "row_lat_ms_p95": 1150.65,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "independent": {
+          "macro_row_score": 0.8238,
+          "micro_field_accuracy": 0.525,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 586.57,
+          "row_lat_ms_p95": 29589.7,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "shared_prefix_fork": {
+          "macro_row_score": 0.8189,
+          "micro_field_accuracy": 0.5125,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 625.94,
+          "row_lat_ms_p95": 5439.43,
+          "actual_forked_rows": 6,
+          "single_q_rows": 6,
+          "cache_fallback_rows": 0
+        }
+      },
+      "fork_vs_fallback_breakout": {
+        "fork_only": {
+          "n_rows": 6,
+          "n_fields": 74,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.5836,
+              "micro_field_accuracy": 0.3919
+            },
+            "independent": {
+              "macro_row_score": 0.8143,
+              "micro_field_accuracy": 0.5
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8045,
+              "micro_field_accuracy": 0.4865
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 74,
+            "max_abs_logit_diff": 1.47848749,
+            "mean_abs_logit_diff": 0.26255838,
+            "max_abs_prob_diff": 0.33239774,
+            "all_close_1e4": false
+          }
+        },
+        "fallback_only": {
+          "n_rows": 0,
+          "n_fields": 0,
+          "by_mode": {},
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 0,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "single_q_only": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "fallback_or_single_q": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        }
+      },
+      "per_path_latency_ms": {
+        "packed": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 1,
+          "unit": "ms/row (batch-amortized: batch_dt_ms / len(sub_batch), split if B*T>24576)",
+          "p50_ms": 313.82,
+          "p95_ms": 1150.65
+        },
+        "independent": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 1,
+          "unit": "ms/row (sum over M questions of batch-amortized ms/question)",
+          "p50_ms": 586.57,
+          "p95_ms": 29589.7
+        },
+        "fork_serial_suffix_actual": {
+          "n_rows": 6,
+          "n_questions": 74,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1: 1x prefix prefill + M serial suffix branches)",
+          "p50_ms": 669.33,
+          "p95_ms": 5439.43
+        },
+        "single_q": {
+          "n_rows": 6,
+          "n_questions": 6,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1 single-question pass)",
+          "p50_ms": 176.29,
+          "p95_ms": 794.94
+        },
+        "fallback_independent": {
+          "n_rows": 0,
+          "n_questions": 0,
+          "batch_size": 1,
+          "unit": "ms/row (unmeasured: 0 rows triggered cache fallback)",
+          "p50_ms": null,
+          "p95_ms": null,
+          "status": "unmeasured_zero_rows_excluded_from_summary"
+        },
+        "latency_note": "shared_prefix_fork executes M suffix branches serially after 1x [STATE] prefill and never inherits packed Clef ~132 ms single-pass latency."
+      },
+      "parity_independent_vs_shared_prefix_fork": {
+        "compared": true,
+        "n_questions_compared": 80,
+        "max_abs_logit_diff": 1.47848749,
+        "mean_abs_logit_diff": 0.2428665,
+        "max_abs_prob_diff": 0.33239774,
+        "by_bucket_max_abs_logit_diff": {
+          "1q_long": 0.0,
+          "1q_short": 0.0,
+          "multi_q": 1.47848749
+        },
+        "all_close_1e4": false
+      }
+    },
+    "smoke12_fla.json": {
+      "batch_size": 1,
+      "kernel_backend": "fla_0.6.1_cold_jit",
+      "summary_by_mode": {
+        "packed": {
+          "macro_row_score": 0.7895,
+          "micro_field_accuracy": 0.4375,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 189.45,
+          "row_lat_ms_p95": 83488.01,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "independent": {
+          "macro_row_score": 0.7405,
+          "micro_field_accuracy": 0.5125,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 302.19,
+          "row_lat_ms_p95": 4546.85,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "shared_prefix_fork": {
+          "macro_row_score": 0.8189,
+          "micro_field_accuracy": 0.5125,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 367.5,
+          "row_lat_ms_p95": 85998.38,
+          "actual_forked_rows": 6,
+          "single_q_rows": 6,
+          "cache_fallback_rows": 0
+        }
+      },
+      "fork_vs_fallback_breakout": {
+        "fork_only": {
+          "n_rows": 6,
+          "n_fields": 74,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.7457,
+              "micro_field_accuracy": 0.4054
+            },
+            "independent": {
+              "macro_row_score": 0.6477,
+              "micro_field_accuracy": 0.4865
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8045,
+              "micro_field_accuracy": 0.4865
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 74,
+            "max_abs_logit_diff": 1.07121611,
+            "mean_abs_logit_diff": 0.25088629,
+            "max_abs_prob_diff": 0.19529115,
+            "all_close_1e4": false
+          }
+        },
+        "fallback_only": {
+          "n_rows": 0,
+          "n_fields": 0,
+          "by_mode": {},
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 0,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "single_q_only": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "fallback_or_single_q": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        }
+      },
+      "per_path_latency_ms": {
+        "packed": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 1,
+          "unit": "ms/row (batch-amortized: batch_dt_ms / len(sub_batch), split if B*T>24576)",
+          "p50_ms": 189.45,
+          "p95_ms": 83488.01
+        },
+        "independent": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 1,
+          "unit": "ms/row (sum over M questions of batch-amortized ms/question)",
+          "p50_ms": 302.19,
+          "p95_ms": 4546.85
+        },
+        "fork_serial_suffix_actual": {
+          "n_rows": 6,
+          "n_questions": 74,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1: 1x prefix prefill + M serial suffix branches)",
+          "p50_ms": 2401.99,
+          "p95_ms": 85998.38
+        },
+        "single_q": {
+          "n_rows": 6,
+          "n_questions": 6,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1 single-question pass)",
+          "p50_ms": 110.54,
+          "p95_ms": 367.5
+        },
+        "fallback_independent": {
+          "n_rows": 0,
+          "n_questions": 0,
+          "batch_size": 1,
+          "unit": "ms/row (unmeasured: 0 rows triggered cache fallback)",
+          "p50_ms": null,
+          "p95_ms": null,
+          "status": "unmeasured_zero_rows_excluded_from_summary"
+        },
+        "latency_note": "shared_prefix_fork executes M suffix branches serially after 1x [STATE] prefill and never inherits packed Clef ~132 ms single-pass latency."
+      },
+      "parity_independent_vs_shared_prefix_fork": {
+        "compared": true,
+        "n_questions_compared": 80,
+        "max_abs_logit_diff": 1.07121611,
+        "mean_abs_logit_diff": 0.23206982,
+        "max_abs_prob_diff": 0.19529115,
+        "by_bucket_max_abs_logit_diff": {
+          "1q_long": 0.0,
+          "1q_short": 0.0,
+          "multi_q": 1.07121611
+        },
+        "all_close_1e4": false
+      }
+    },
+    "smoke12_warm.json": {
+      "batch_size": 1,
+      "kernel_backend": "fla_0.6.1_warm_cache",
+      "summary_by_mode": {
+        "packed": {
+          "macro_row_score": 0.7895,
+          "micro_field_accuracy": 0.4375,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 173.36,
+          "row_lat_ms_p95": 1452.18,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "independent": {
+          "macro_row_score": 0.7405,
+          "micro_field_accuracy": 0.5125,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 302.34,
+          "row_lat_ms_p95": 4551.74,
+          "actual_forked_rows": 0,
+          "single_q_rows": 0,
+          "cache_fallback_rows": 0
+        },
+        "shared_prefix_fork": {
+          "macro_row_score": 0.8189,
+          "micro_field_accuracy": 0.5125,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1)",
+          "row_lat_ms_p50": 367.1,
+          "row_lat_ms_p95": 34737.79,
+          "actual_forked_rows": 6,
+          "single_q_rows": 6,
+          "cache_fallback_rows": 0
+        }
+      },
+      "fork_vs_fallback_breakout": {
+        "fork_only": {
+          "n_rows": 6,
+          "n_fields": 74,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.7457,
+              "micro_field_accuracy": 0.4054
+            },
+            "independent": {
+              "macro_row_score": 0.6477,
+              "micro_field_accuracy": 0.4865
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8045,
+              "micro_field_accuracy": 0.4865
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 74,
+            "max_abs_logit_diff": 1.07121611,
+            "mean_abs_logit_diff": 0.25088629,
+            "max_abs_prob_diff": 0.19529115,
+            "all_close_1e4": false
+          }
+        },
+        "fallback_only": {
+          "n_rows": 0,
+          "n_fields": 0,
+          "by_mode": {},
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 0,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "single_q_only": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        },
+        "fallback_or_single_q": {
+          "n_rows": 6,
+          "n_fields": 6,
+          "by_mode": {
+            "packed": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "independent": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            },
+            "shared_prefix_fork": {
+              "macro_row_score": 0.8333,
+              "micro_field_accuracy": 0.8333
+            }
+          },
+          "parity_independent_vs_shared_prefix_fork": {
+            "n_questions_compared": 6,
+            "max_abs_logit_diff": 0.0,
+            "mean_abs_logit_diff": 0.0,
+            "max_abs_prob_diff": 0.0,
+            "all_close_1e4": true
+          }
+        }
+      },
+      "per_path_latency_ms": {
+        "packed": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 1,
+          "unit": "ms/row (batch-amortized: batch_dt_ms / len(sub_batch), split if B*T>24576)",
+          "p50_ms": 173.36,
+          "p95_ms": 1452.18
+        },
+        "independent": {
+          "n_rows": 12,
+          "n_questions": 80,
+          "batch_size": 1,
+          "unit": "ms/row (sum over M questions of batch-amortized ms/question)",
+          "p50_ms": 302.34,
+          "p95_ms": 4551.74
+        },
+        "fork_serial_suffix_actual": {
+          "n_rows": 6,
+          "n_questions": 74,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1: 1x prefix prefill + M serial suffix branches)",
+          "p50_ms": 543.9,
+          "p95_ms": 34737.79
+        },
+        "single_q": {
+          "n_rows": 6,
+          "n_questions": 6,
+          "batch_size": 1,
+          "unit": "ms/row (unbatched bs=1 single-question pass)",
+          "p50_ms": 107.76,
+          "p95_ms": 367.1
+        },
+        "fallback_independent": {
+          "n_rows": 0,
+          "n_questions": 0,
+          "batch_size": 1,
+          "unit": "ms/row (unmeasured: 0 rows triggered cache fallback)",
+          "p50_ms": null,
+          "p95_ms": null,
+          "status": "unmeasured_zero_rows_excluded_from_summary"
+        },
+        "latency_note": "shared_prefix_fork executes M suffix branches serially after 1x [STATE] prefill and never inherits packed Clef ~132 ms single-pass latency."
+      },
+      "parity_independent_vs_shared_prefix_fork": {
+        "compared": true,
+        "n_questions_compared": 80,
+        "max_abs_logit_diff": 1.07121611,
+        "mean_abs_logit_diff": 0.23206982,
+        "max_abs_prob_diff": 0.19529115,
+        "by_bucket_max_abs_logit_diff": {
+          "1q_long": 0.0,
+          "1q_short": 0.0,
+          "multi_q": 1.07121611
+        },
+        "all_close_1e4": false
+      }
+    }
+  }
+}

@@ -1,0 +1,554 @@
+{
+  "schema_version": "qwen4_clef_before_after_scorecard_v1",
+  "model_id": "/workspace/models/Qwen4-35B-A3B",
+  "n_fixed1k_rows": 1000,
+  "n_rwv2_items": 0,
+  "eval_packing_mode": "independent",
+  "panel_scope": "incomplete_screen_not_official_di",
+  "clef_ckpt": "/dev/shm/ckpts/final",
+  "clef_config": {
+    "backbone_model_id": "/workspace/Qwen4-35B-A3B",
+    "model_type": "qwen4_moe",
+    "text_hidden_size": 2048,
+    "vision_hidden_size": 1152,
+    "num_hidden_layers": 40,
+    "qsa_layer_indices": [
+      3,
+      7,
+      11,
+      15,
+      19,
+      23,
+      27,
+      31,
+      35,
+      39
+    ],
+    "hc_count": 4,
+    "head_width": 768,
+    "sab_heads": 8,
+    "sab_ffn": 1536,
+    "per_type_scalar_mix": true,
+    "init_scale": 12.0,
+    "max_seq_len": 8192,
+    "cal_a": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cal_b": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "meta": {
+      "step": 3423,
+      "stopped_early": true
+    }
+  },
+  "after": {
+    "mode": "after_clef_head",
+    "eval_packing_mode": "independent",
+    "actual_forked_rows": 0,
+    "single_q_rows": 0,
+    "cache_fallback_rows": 0,
+    "path_latency_summary_ms": {
+      "independent": {
+        "n_rows": 1000,
+        "n_questions": 7739,
+        "p50_ms": 58.53,
+        "p95_ms": 1773.03
+      }
+    },
+    "fixed1k": {
+      "macro_row_score": 0.6106,
+      "micro_field_accuracy": 0.7695,
+      "headline_slices": {
+        "HomeAppliance": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.3158,
+          "field_accuracy": 0.939,
+          "n_fields": 344,
+          "case_exact_accuracy": 0.3158
+        },
+        "When2Call": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 18
+        },
+        "MMLU-Pro": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6667,
+          "field_accuracy": 0.6667,
+          "n_fields": 18
+        },
+        "GSM8K": {
+          "n_rows": 36,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 36,
+          "tracks": {
+            "GSM8K-10": 0.6667,
+            "GSM8K-4": 0.7778
+          }
+        },
+        "BFCL": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 56,
+          "case_exact_accuracy": 1.0
+        },
+        "RouterBench": {
+          "n_rows": 38,
+          "metric": "router_quality",
+          "score": 0.6579,
+          "field_accuracy": 0.0658,
+          "n_fields": 76,
+          "router_quality": 0.6579,
+          "router_cost_aware_utility": 0.4915
+        }
+      },
+      "per_dataset": {
+        "ACOS": {
+          "n_rows": 78,
+          "metric": "case_exact_accuracy",
+          "score": 0.7308,
+          "field_accuracy": 0.9941,
+          "n_fields": 4590
+        },
+        "ANLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8421,
+          "field_accuracy": 0.8421,
+          "n_fields": 19
+        },
+        "API-Bank": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.9474,
+          "field_accuracy": 0.9474,
+          "n_fields": 19
+        },
+        "ARC-Challenge": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "ARC-Easy": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "Amazon ESCI": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "BANKING77": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5263,
+          "field_accuracy": 0.5263,
+          "n_fields": 19
+        },
+        "BBH fixed-option tasks": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "BFCL": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 56,
+          "case_exact_accuracy": 1.0
+        },
+        "BPoMP": {
+          "n_rows": 142,
+          "metric": "accuracy",
+          "score": 0.7606,
+          "field_accuracy": 0.7606,
+          "n_fields": 142
+        },
+        "BRIGHT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0208,
+          "field_accuracy": 0.0208,
+          "n_fields": 576
+        },
+        "CLINC150+OOS": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8421,
+          "field_accuracy": 0.8421,
+          "n_fields": 19
+        },
+        "CLadder": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3333,
+          "field_accuracy": 0.3333,
+          "n_fields": 18
+        },
+        "CRUXEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "ChessBench": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.1111,
+          "field_accuracy": 0.1111,
+          "n_fields": 18
+        },
+        "ContractNLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7307,
+          "field_accuracy": 0.7307,
+          "n_fields": 323
+        },
+        "FinEntity": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5509,
+          "field_accuracy": 0.6053,
+          "n_fields": 38
+        },
+        "GPQA Diamond": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "GSM8K": {
+          "n_rows": 36,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 36,
+          "tracks": {
+            "GSM8K-10": 0.6667,
+            "GSM8K-4": 0.7778
+          }
+        },
+        "HLE": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0556,
+          "field_accuracy": 0.0556,
+          "n_fields": 18
+        },
+        "Habermas Machine": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.2778,
+          "field_accuracy": 0.2778,
+          "n_fields": 18
+        },
+        "HellaSwag": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 18
+        },
+        "HoVer claim verification": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "Home appliance simulator": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.3158,
+          "field_accuracy": 0.939,
+          "n_fields": 344,
+          "case_exact_accuracy": 0.3158
+        },
+        "Humicroedit": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.3158,
+          "field_accuracy": 0.3158,
+          "n_fields": 19
+        },
+        "MMLU": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "MMLU-Pro": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6667,
+          "field_accuracy": 0.6667,
+          "n_fields": 18
+        },
+        "MuSR": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "NLI4CT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "New Yorker caption matching": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "POP909-CL": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.1053,
+          "field_accuracy": 0.1053,
+          "n_fields": 19
+        },
+        "PhishNChips phishing decisions": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3889,
+          "field_accuracy": 0.3889,
+          "n_fields": 162
+        },
+        "RAGTruth response-level hallucination": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "RouterBench": {
+          "n_rows": 38,
+          "metric": "router_quality",
+          "score": 0.6579,
+          "field_accuracy": 0.0658,
+          "n_fields": 76,
+          "router_quality": 0.6579,
+          "router_cost_aware_utility": 0.4915
+        },
+        "SATA-Bench": {
+          "n_rows": 18,
+          "metric": "case_exact_accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.8111,
+          "n_fields": 180
+        },
+        "SGD/SGD-X": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.3158,
+          "field_accuracy": 0.3158,
+          "n_fields": 19
+        },
+        "SimpleBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.2,
+          "field_accuracy": 0.2,
+          "n_fields": 10
+        },
+        "ToolRet": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.0329,
+          "field_accuracy": 0.0329,
+          "n_fields": 608
+        },
+        "VAST": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "When2Call MCQ": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 18
+        },
+        "WinoGrande": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "cfcolor": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7368,
+          "field_accuracy": 0.7368,
+          "n_fields": 19
+        },
+        "iSarcasmEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8796,
+          "field_accuracy": 0.8088,
+          "n_fields": 68
+        }
+      },
+      "subquestion_calibration": {
+        "n_subquestions": 6619,
+        "accuracy": 0.91011,
+        "brier": 0.12995,
+        "ece": 0.01759,
+        "soft_nll": 0.27582,
+        "mean_conf": 0.90521
+      },
+      "decision_index_screen": {
+        "available": true,
+        "screen": true,
+        "complete": false,
+        "completed": 1000,
+        "total": 109759,
+        "panel_scope": "incomplete_screen_not_official_di",
+        "decision_index": 30.76,
+        "raw_index": 36.56,
+        "breadth_skill": 28.59,
+        "areas": [
+          {
+            "id": "knowledge",
+            "label": "Knowledge & Reasoning",
+            "raw": 0.262,
+            "skill": 0.1844,
+            "coverage": 0.5667,
+            "n": 11,
+            "benchmarks": [
+              25,
+              30,
+              31,
+              32,
+              33,
+              43,
+              44,
+              45,
+              57,
+              58,
+              28
+            ]
+          },
+          {
+            "id": "language",
+            "label": "Language Understanding",
+            "raw": 0.5004,
+            "skill": 0.4331,
+            "coverage": 0.6809,
+            "n": 9,
+            "benchmarks": [
+              11,
+              12,
+              29,
+              38,
+              39,
+              40,
+              41,
+              42,
+              59
+            ]
+          },
+          {
+            "id": "retrieval",
+            "label": "Retrieval & Classification",
+            "raw": 0.4278,
+            "skill": 0.3503,
+            "coverage": 0.6667,
+            "n": 6,
+            "benchmarks": [
+              4,
+              5,
+              36,
+              37,
+              56,
+              61
+            ]
+          },
+          {
+            "id": "tools",
+            "label": "Tools & Automation",
+            "raw": 0.4028,
+            "skill": 0.3854,
+            "coverage": 0.5926,
+            "n": 5,
+            "benchmarks": [
+              1,
+              2,
+              3,
+              9,
+              62
+            ]
+          },
+          {
+            "id": "arts",
+            "label": "Arts & Human Taste",
+            "raw": 0.0926,
+            "skill": 0.0741,
+            "coverage": 0.1667,
+            "n": 6,
+            "benchmarks": [
+              20,
+              21,
+              22,
+              23,
+              50,
+              64
+            ]
+          }
+        ],
+        "counts": {},
+        "scores_json": "/dev/shm/out/final_independent/after_fixed1k/scores.json",
+        "english_breakout": {
+          "panel_scope": "incomplete_screen_not_official_di",
+          "english": {
+            "n_rows": 136914,
+            "n_benchmarks": 42,
+            "mean_raw_pct": 57.3,
+            "weighted_skill_pct": 46.33
+          },
+          "non_english_n": 3264
+        }
+      },
+      "row_lat_ms_p50": 58.53,
+      "row_lat_ms_p95": 1773.03
+    },
+    "realworld_multimodal_v2": {}
+  }
+}
