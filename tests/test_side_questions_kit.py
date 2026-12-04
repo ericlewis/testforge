@@ -646,6 +646,21 @@ class TestMergeExplicitCriteriaReceiptsHardening(unittest.TestCase):
         extra_records_missing = self._make_valid_receipt("herb-380m")
         extra_records_missing["records"] = [{"id": "sq_1", "instructions": "Relevant tool?"}]
 
+        non_str_int = self._make_valid_receipt("herb-380m")
+        non_str_int["suite"]["side_questions"][0]["criteria"]["true"] = 123
+
+        non_str_bool = self._make_valid_receipt("herb-380m")
+        non_str_bool["suite"]["main_question"]["criteria"]["false"] = True
+
+        non_str_none = self._make_valid_receipt("herb-380m")
+        non_str_none["suite"]["side_questions"][0]["criteria"]["false"] = None
+
+        non_str_list = self._make_valid_receipt("herb-380m")
+        non_str_list["heldout_examples"][0]["criteria"] = {"true": ["yes"], "false": "no"}
+
+        whitespace_label = self._make_valid_receipt("herb-380m")
+        whitespace_label["suite"]["side_questions"][0]["criteria"]["true"] = "   \t\n  "
+
         cases = (
             ("missing_main", missing_main),
             ("empty_sq", empty_sq),
@@ -653,6 +668,11 @@ class TestMergeExplicitCriteriaReceiptsHardening(unittest.TestCase):
             ("non_opposing", non_opposing),
             ("heldout_record_criteria_none", record_missing_criteria),
             ("records_list_missing_criteria", extra_records_missing),
+            ("non_str_int", non_str_int),
+            ("non_str_bool", non_str_bool),
+            ("non_str_none", non_str_none),
+            ("non_str_list", non_str_list),
+            ("whitespace_label", whitespace_label),
         )
         for case_name, bad in cases:
             with self.subTest(case=case_name):

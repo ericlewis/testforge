@@ -87,6 +87,43 @@ export function validateStagingConfig(opts) {
   };
 }
 
+export function buildApprovedStagingOrigins(opts, extraUrls = []) {
+  const urls = [opts.primaryUrl, opts.omniUrl, opts.omniNextUrl, opts.herb380mUrl, ...extraUrls].filter(Boolean);
+  return new Set(urls.map((u) => new URL(u).origin));
+}
+
+export function createGuardedStagingFetch(baseFetch, approvedOrigins) {
+  const allowed = new Set(approvedOrigins);
+  return async function guardedStagingFetch(input, init = {}) {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input?.url;
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl || ""));
+    } catch (err) {
+      throw new Error(`Refusing outbound staging fetch with invalid URL (${rawUrl}): ${err.message}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Refusing outbound staging fetch with unsupported protocol: ${parsed.protocol}`);
+    }
+    if (isDisallowedStagingHost(parsed.hostname)) {
+      throw new Error(
+        `Refusing outbound staging fetch to reserved/protected or production host: ${parsed.hostname} (${parsed.origin})`,
+      );
+    }
+    if (!allowed.has(parsed.origin)) {
+      throw new Error(
+        `Refusing outbound staging fetch to unapproved origin ${parsed.origin} (allowed: ${Array.from(allowed).join(", ")})`,
+      );
+    }
+    const nextInit = { ...init, redirect: "error" };
+    if (typeof Request !== "undefined" && input instanceof Request) {
+      const guardedReq = new Request(input, { redirect: "error" });
+      return baseFetch(guardedReq, nextInit);
+    }
+    return baseFetch(input, nextInit);
+  };
+}
+
 export function assertValidAudioAnswerPayload(jsonBody, questionKey, label) {
   assert.ok(
     jsonBody && typeof jsonBody === "object" && !Array.isArray(jsonBody),
@@ -297,9 +334,9 @@ async function startLocalProxyServer(worker, getEnv) {
   };
 }
 
-async function httpRequest(baseUrl, pathStr, init = {}) {
+async function httpRequest(baseUrl, pathStr, init = {}, fetchImpl = globalThis.fetch) {
   const t0 = performance.now();
-  const resp = await fetch(`${baseUrl}${pathStr}`, init);
+  const resp = await fetchImpl(`${baseUrl}${pathStr}`, { ...init, redirect: "error" });
   const text = await resp.text();
   const wallMs = performance.now() - t0;
   let json = null;
@@ -313,6 +350,11 @@ async function httpRequest(baseUrl, pathStr, init = {}) {
 
 export async function main(argv = process.argv.slice(2)) {
   const opts = validateStagingConfig(parseArgs(argv));
+  const originalFetch = globalThis.fetch;
+  const approvedUpstreamOrigins = buildApprovedStagingOrigins(opts);
+  const guardedUpstreamFetch = createGuardedStagingFetch(originalFetch, approvedUpstreamOrigins);
+  globalThis.fetch = guardedUpstreamFetch;
+
   const workerMod = await import(opts.workerPath);
   const worker = workerMod.default;
 
@@ -328,6 +370,9 @@ export async function main(argv = process.argv.slice(2)) {
   const expectedOmniTarget = "herb-omni";
 
   const proxy = await startLocalProxyServer(worker, () => currentEnv);
+  const approvedClientOrigins = buildApprovedStagingOrigins(opts, [proxy.baseUrl]);
+  const clientFetch = createGuardedStagingFetch(originalFetch, approvedClientOrigins);
+  const req = (baseUrl, pathStr, init = {}) => httpRequest(baseUrl, pathStr, init, clientFetch);
   const checks = [];
   const latencyBench = {};
 
@@ -338,10 +383,10 @@ export async function main(argv = process.argv.slice(2)) {
 
   try {
     // 1. Direct upstream /health verification & proxy /health + /v1/models
-    const primHealth = await httpRequest(currentEnv.UPSTREAM_URL, "/health");
-    const omniHealth = await httpRequest(currentEnv.OMNI_UPSTREAM_URL, "/health");
-    const proxyHealth = await httpRequest(proxy.baseUrl, "/health");
-    const proxyModels = await httpRequest(proxy.baseUrl, "/v1/models");
+    const primHealth = await req(currentEnv.UPSTREAM_URL, "/health");
+    const omniHealth = await req(currentEnv.OMNI_UPSTREAM_URL, "/health");
+    const proxyHealth = await req(proxy.baseUrl, "/health");
+    const proxyModels = await req(proxy.baseUrl, "/v1/models");
     const modelNames = (proxyModels.json?.models || []).map((m) => m.name);
 
     recordCheck("upstreams_and_proxy_health", primHealth.status === 200 && omniHealth.status === 200 && proxyHealth.status === 200, {
@@ -358,7 +403,7 @@ export async function main(argv = process.argv.slice(2)) {
     const pureTextChecks = [];
     for (const alias of ["herb-hybrid", "herb-auto", "herb-hybrid-fast"]) {
       const targetForAlias = alias === "herb-hybrid-fast" ? "herb-150m" : expectedTextTarget;
-      const r1 = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+      const r1 = await req(proxy.baseUrl, "/v1/systemone", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -372,7 +417,7 @@ export async function main(argv = process.argv.slice(2)) {
         }),
       });
       await proxy.flushCacheTasks();
-      const r2 = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+      const r2 = await req(proxy.baseUrl, "/v1/systemone", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -404,7 +449,7 @@ export async function main(argv = process.argv.slice(2)) {
     }
 
     // Strict-origin header normalization on /v1/decide (X-Herb-Model: herb-hybrid, omitted body model)
-    const rDirect = await httpRequest(proxy.baseUrl, "/v1/decide", {
+    const rDirect = await req(proxy.baseUrl, "/v1/decide", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Herb-Model": "herb-hybrid" },
       body: JSON.stringify({
@@ -428,7 +473,7 @@ export async function main(argv = process.argv.slice(2)) {
     const pngB64 = makeSolidPng(64, 64, [220, 40, 40]).toString("base64");
     const wavB64 = makeSineWav(440, 16000, 0.25).toString("base64");
 
-    const rImg = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+    const rImg = await req(proxy.baseUrl, "/v1/systemone", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -446,7 +491,7 @@ export async function main(argv = process.argv.slice(2)) {
     assert.equal(rImg.headers.get("x-herb-route-reason"), "multimodal_payload");
     assert.equal(rImg.json?.answers?.loc?.type, "box");
 
-    const rAudio = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+    const rAudio = await req(proxy.baseUrl, "/v1/systemone", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -477,7 +522,7 @@ export async function main(argv = process.argv.slice(2)) {
       }),
     );
     fd.append("frame", new Blob([makeSolidPng(48, 48, [40, 200, 40])], { type: "image/png" }), "frame.png");
-    const rMp = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+    const rMp = await req(proxy.baseUrl, "/v1/systemone", {
       method: "POST",
       headers: { "X-Herb-Model": "herb-hybrid" },
       body: fd,
@@ -487,7 +532,7 @@ export async function main(argv = process.argv.slice(2)) {
     assert.equal(rMp.headers.get("x-herb-route-reason"), "multimodal_payload");
     assert.equal(rMp.json?.answers?.box_mp?.type, "box");
 
-    const rDzAudio = await httpRequest(proxy.baseUrl, "/v1/decide", {
+    const rDzAudio = await req(proxy.baseUrl, "/v1/decide", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -533,7 +578,7 @@ export async function main(argv = process.argv.slice(2)) {
     const bigPad = "parity ".repeat(90_000); // ~630 KB
     assert.ok(Buffer.byteLength(bigPad) > 512 * 1024);
 
-    const rBigText = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+    const rBigText = await req(proxy.baseUrl, "/v1/systemone", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Herb-Model": "herb-hybrid" },
       body: JSON.stringify({
@@ -547,7 +592,7 @@ export async function main(argv = process.argv.slice(2)) {
     assert.equal(rBigText.headers.get("x-herb-routed-target"), expectedTextTarget);
     assert.equal(rBigText.headers.get("x-herb-route-reason"), "pure_text_payload");
 
-    const rBigOmni = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+    const rBigOmni = await req(proxy.baseUrl, "/v1/systemone", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Herb-Model": "herb-omni" },
       body: JSON.stringify({
@@ -578,12 +623,12 @@ export async function main(argv = process.argv.slice(2)) {
     });
 
     // 5. Fail-closed boundary checks (unknown X-Herb-Model -> 400, compressed hybrid -> 415)
-    const rUnknown = await httpRequest(proxy.baseUrl, "/v1/decide", {
+    const rUnknown = await req(proxy.baseUrl, "/v1/decide", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Herb-Model": "not-a-model" },
       body: JSON.stringify({ state: "x", questions: { q: { type: "noul", instructions: "x?" } } }),
     });
-    const rGzipHybrid = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+    const rGzipHybrid = await req(proxy.baseUrl, "/v1/systemone", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -604,7 +649,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (opts.omniNextUrl) {
       const savedEnv = currentEnv;
       currentEnv = { ...savedEnv, HERB_OMNI_NEXT_ENDPOINT_URL: opts.omniNextUrl.replace(/\/+$/, "") };
-      const rNext = await httpRequest(proxy.baseUrl, "/v1/systemone", {
+      const rNext = await req(proxy.baseUrl, "/v1/systemone", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -754,7 +799,7 @@ export async function main(argv = process.argv.slice(2)) {
     for (const [name, buildReq] of workloads) {
       for (let w = 0; w < opts.warmup; w++) {
         const spec = buildReq();
-        const r = await httpRequest(proxy.baseUrl, spec.url, spec.init);
+        const r = await req(proxy.baseUrl, spec.url, spec.init);
         assert.equal(r.status, 200, `warmup ${name} failed: ${r.status} ${r.text}`);
         assert.equal(r.headers.get("x-herb-routed-target"), spec.expectedTarget);
         if (name === "audio_hybrid") {
@@ -767,7 +812,7 @@ export async function main(argv = process.argv.slice(2)) {
       let routedTarget = "";
       for (let i = 0; i < opts.iterations; i++) {
         const spec = buildReq();
-        const r = await httpRequest(proxy.baseUrl, spec.url, spec.init);
+        const r = await req(proxy.baseUrl, spec.url, spec.init);
         assert.equal(r.status, 200, `bench ${name} iter ${i} failed: ${r.status} ${r.text}`);
         routedTarget = r.headers.get("x-herb-routed-target") || "";
         assert.equal(routedTarget, spec.expectedTarget);
@@ -845,6 +890,7 @@ export async function main(argv = process.argv.slice(2)) {
 
     console.log(jsonText);
   } finally {
+    globalThis.fetch = originalFetch;
     await proxy.close();
   }
 }

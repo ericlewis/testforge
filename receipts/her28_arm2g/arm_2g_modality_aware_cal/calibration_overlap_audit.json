@@ -4,7 +4,20 @@
   "pre_filter_collision_count": 0,
   "pre_filter_collisions": [],
   "post_filter_total_overlap": 0,
-  "verdict": "FULL_ZERO_OVERLAP_PANEL_COMPARABLE",
+  "verdict": "PARTIAL_COVERAGE_ZERO_OBSERVED_OVERLAP_CONFIRMATION_CLOSED",
+  "coverage_limitations": {
+    "confirmation_gate_status": "CLOSED",
+    "partial_identity_coverage_notes": {
+      "cert_v2_confirm_real_box": "Metadata manifest lacks decoded RGB hashes (image_rgb_sha256=0; n_rows=480, image_raw_sha256=960, coco_ids=640).",
+      "cert_v2_confirm_multi_image_box": "Metadata manifest lacks image identities (image_raw_sha256=0, image_rgb_sha256=0, coco_ids=0; n_rows=400).",
+      "cert_v2_needle_32k": "Generator-spec manifest lacks materialized text hashes (canonical_sq=0; n_rows=240)."
+    },
+    "confirmation_unblock_prerequisites": [
+      "active shared identity coverage across confirmation manifests (including decoded RGB and multi-image hashes plus materialized needle text hashes)",
+      "source-image-group disjoint fit/OOD splits",
+      "per-row audio/AV serving parity"
+    ]
+  },
   "pool_identity_coverage": {
     "text_fit:v11_ood_cal": {
       "n_input": 2445,
