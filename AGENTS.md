@@ -48,3 +48,5 @@
   - **NEVER** pass tokens or secrets via `--env` (`TOKEN`, `KEY`, `SECRET`, `PASS`, `AUTH`, `CREDENTIAL` — Rex persists `--env` with the terminal block, enforced in code by `scripts/rex_fleet.py`) or print secrets into pane output.
   - **NEVER** add, inspect, or touch **`bolt` / `bolt-1` / `codex-bolt`**, **`breeze`**, or Eric's live dev endpoint on **`codex-bunny:8090`**.
   - **NEVER** stop or restart running Rex servers unless Eric explicitly asks.
+  - **Rollout Gate:** Fleet-wide unattended agent expansion remains **gated** on deploying a dedicated scoped worker identity + enforceable allowed-host transport policy (modeled offline in `scripts/rex_worker_policy_canary.py`), not `scripts/rex_fleet.py` wrapper checks alone.
+  - Do not enable unattended fleet-wide worker keys/ACLs until that dry canary is reviewed and explicitly approved by Eric.

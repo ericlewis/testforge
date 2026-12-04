@@ -123,7 +123,8 @@ jobs:
             tests/test_herb_compression_recipe.py \
             tests/test_side_questions_kit.py \
             tests/test_her20_packing_swap_control.py \
-            tests/test_rex_fleet.py; do
+            tests/test_rex_fleet.py \
+            tests/test_rex_worker_policy_canary.py; do
             if [ -f "$test_file" ]; then
               pytest -q "$test_file"
             fi
