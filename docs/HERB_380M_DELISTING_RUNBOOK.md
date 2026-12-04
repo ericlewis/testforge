@@ -1,72 +1,85 @@
 # Herb-380M Delisting & Infrastructure Teardown Runbook
 
-> **Status:** **Code Ready / Awaiting Founder Sign-Off for Live Production Cutover (`2026-12-04`)**  
-> **Scope:** Complete zero-breakage delisting of `herb-380m` (`herb-380m`, `herb-380m-latest`, `ericlewis/herb-380m`), edge proxy cutover to `herb-150m` (`UPSTREAM_URL`), HF Dedicated Endpoint teardown (`herb-380m-rs`), and HF Hub repo disposition (`ericlewis/herb-380m`).  
+> **Status:** **Code Ready / Awaiting Independent Founder Sign-Off Across 4 Gates (`2026-12-04`)**  
+> **Scope:** Clean delisting of retired explicit `herb-380m` IDs (`herb-380m`, `herb-380m-latest`, `ericlewis/herb-380m`), edge proxy cutover (`herb-auto` / `herb-hybrid` -> `herb-150m`), reversible pause + post-soak deletion of `herb-380m-rs`, and HF Hub disposition (`ericlewis/herb-380m`).  
 > **Owners:** `@vp-serving`, `@vp-ops`, `@vp-docs` · **Prior Launch Doc:** [HERB_380M_LAUNCH_GUIDE.md](HERB_380M_LAUNCH_GUIDE.md)
 
 ---
 
-## 1. Summary of Repo Changes (Merged via PR)
+## 1. Recommended Cutover Behavior & Architecture Separation
 
-1. **Cloudflare Edge Proxy ([`deploy/cf_proxy/src/worker.js`](../deploy/cf_proxy/src/worker.js), [`deploy/cf_proxy/cloudflare.config.ts`](../deploy/cf_proxy/cloudflare.config.ts)):**
-   - **Public Catalog Delisting:** `GET /v1/models` omits `herb-380m`, `herb-380m-latest`, and `ericlewis/herb-380m` (including filtering stale upstream entries).
-   - **Hybrid Pure-Text Routing:** `herb-hybrid` and `herb-auto` pure-text payloads now route directly to `herb-150m` (`UPSTREAM_URL`) rather than preferring `HERB_380M_ENDPOINT_URL`.
-   - **Legacy Caller Handling (`herb-380m`, `herb-380m-latest`, `ericlewis/herb-380m`):**
-     - **Default / Soft Deprecation (`HERB_380M_DELIST_MODE` unset or `"alias_150m"`):** When `HERB_380M_ENDPOINT_URL` is unset/empty, requests softly route to `herb-150m` (`UPSTREAM_URL`), rewrite forwarded `model` / `X-Herb-Model` to `"herb-150m"`, and emit response headers `X-Herb-Deprecated: herb-380m` and `X-Herb-Model-Resolved: herb-150m` (exposed in `Access-Control-Expose-Headers`).
-     - **Strict Delist Mode (`HERB_380M_DELIST_MODE="410"`):** Fails closed with HTTP `410 Gone` JSON + CORS explaining `herb-380m` is delisted and suggesting `herb-150m` / `herb-hybrid` (zero upstream calls).
-     - **Staging Compatibility:** If `HERB_380M_ENDPOINT_URL` is explicitly bound and `HERB_380M_DELIST_MODE != "410"`, explicit `herb-380m` requests continue routing to that staging endpoint without breaking existing test harnesses.
-   - **Cache Bust:** `CACHE_VERSION` bumped to `herb-multi-d045139-33590c4-ec64f90-b016597-delist380m` and `HERB_380M_ENDPOINT_URL` cleared (`""`) in `deploy/cf_proxy/cloudflare.config.ts`.
-2. **Rust Serving Origin Alias ([`deploy/herb_serve_rs/src/config.rs`](../deploy/herb_serve_rs/src/config.rs)):**
-   - Registered `herb-omni-next`, `herb-omni-v4`, `herb-omni-v4-latest`, `ericlewis/herb-omni-next`, and `ericlewis/herb-omni-v4` in `ModelCatalog` accepted aliases for multimodal omni origins so `HERB_OMNI_NEXT_ENDPOINT_URL` works cleanly on strict Rust origins.
+- **Recommended Cutover Mode (`HERB_380M_DELIST_MODE="410"` — Strict `410 Gone`):**
+  - Explicit requests targeting retired `herb-380m` IDs (`herb-380m`, `herb-380m-latest`, `ericlewis/herb-380m` via JSON body, multipart `request`, `X-Herb-Model`, or `?model=`) fail closed at the Cloudflare edge with **HTTP `410 Gone`** JSON + CORS explaining that `herb-380m` is delisted and suggesting `herb-150m` / `herb-hybrid` (**zero upstream calls**).
+  - Uninspectable or ambiguous payloads under strict `410` mode (for example compressed `herb-auto`/`herb-hybrid`, unreadable JSON/multipart, or `>20 MiB` uninspectable streams) also fail closed at the edge with **zero upstream calls**.
+  - **Clean Separation from `herb-auto` / `herb-hybrid`:** `herb-auto` and `herb-hybrid` remain active auto-router aliases and route pure-text traffic directly to `herb-150m` (`UPSTREAM_URL`), rewriting both `model` and `X-Herb-Model` to canonical `"herb-150m"`. Keeping explicit retired IDs strict `410` avoids silently serving a different model (`150M`) behind an explicit `380M` request.
+  - *(Note: `HERB_380M_DELIST_MODE="alias_150m"` remains implemented in [`deploy/cf_proxy/src/worker.js`](../deploy/cf_proxy/src/worker.js) only if a temporary soft-alias transition window with `X-Herb-Deprecated: herb-380m` / `X-Herb-Model-Resolved: herb-150m` is explicitly requested.)*
+- **Catalog & Rust Origin Updates:**
+  - `GET /v1/models` omits `herb-380m`, `herb-380m-latest`, and `ericlewis/herb-380m`.
+  - [`deploy/herb_serve_rs/src/config.rs`](../deploy/herb_serve_rs/src/config.rs) registers `herb-omni-next` / `herb-omni-v4` aliases in `ModelCatalog` for unified multimodal origins.
 
 ---
 
-## 2. Live Production Actions Awaiting Founder Sign-Off
+## 2. Four Independent Founder-Approval Gates
 
 > [!IMPORTANT]
-> **Strict Guardrail:** Zero live Cloudflare deploys, zero Hugging Face Endpoint pauses/deletions, and zero Hugging Face Hub mutations have been run. Execute the steps below **in order** only after explicit Founder approval.
+> **Strict Guardrail:** Zero live Hugging Face Endpoint pauses/deletions, zero live Cloudflare Worker deploys, and zero Hugging Face Hub repo mutations have been executed. Each gate below requires **independent Founder sign-off** before execution.
 
-### Action 1 — Deploy Updated `deploy/cf_proxy` Worker (`herb-proxy`)
+### Gate 1 — Reversible Pause / Scale-to-Zero & Rollback Verification (`herb-380m-rs`)
 
-Roll out the updated Worker first in **soft-alias mode** so existing external callers using `"model": "herb-380m"` continue getting HTTP `200` responses via `herb-150m` with deprecation headers before tearing down the `herb-380m-rs` GPU endpoint.
+Pause or scale `herb-380m-rs` to zero **before** any irreversible deletion so the GPU spend stops immediately while preserving full 1-command rollback.
 
-1. **Confirm config in `deploy/cf_proxy/cloudflare.config.ts`:**
-   - `HERB_380M_ENDPOINT_URL: ""`
-   - `HERB_380M_DELIST_MODE: "alias_150m"`
-   - `CACHE_VERSION: "herb-multi-d045139-33590c4-ec64f90-b016597-delist380m"`
-2. **Run local unit checks before deploying:**
-   ```bash
-   node --test deploy/cf_proxy/worker.test.mjs tests/test_leverc_staging_dryrun.mjs
-   ```
-3. **Deploy `herb-proxy` (Founder / `@vp-ops` execution):**
-   ```bash
-   cd deploy/cf_proxy && cf deploy
-   ```
-4. **Verify live edge behavior (`https://herb.ericlewis.ai`):**
-   - `GET /v1/models` does **not** list `herb-380m`, `herb-380m-latest`, or `ericlewis/herb-380m`.
-   - `POST /v1/systemone` with `"model": "herb-hybrid"` (pure text) returns `X-Herb-Routed-Target: herb-150m`.
-   - `POST /v1/systemone` with `"model": "herb-380m"` returns HTTP `200`, `X-Herb-Routed-Target: herb-150m`, `X-Herb-Deprecated: herb-380m`, and `X-Herb-Model-Resolved: herb-150m`.
-5. **Optional Phase 2 (`HERB_380M_DELIST_MODE="410"`):**
-   - After monitoring `X-Herb-Deprecated` usage and confirming external migration, optionally flip `HERB_380M_DELIST_MODE` to `"410"` and redeploy `herb-proxy` to fail closed with HTTP `410 Gone` JSON + CORS.
+- **Target Endpoint:** `herb-380m-rs` (`namespace: ericlewis`, `aws/us-east-1`, `nvidia-l4 x1`, `minReplica=1`, `https://6b0f67b377a347334142cc2f.endpoints.huggingface.cloud`).
+- **Immediate Savings:** **`~$0.80/hr` (`~$584/mo`)** while paused/scaled to zero.
+- **Execute (Gate 1 Sign-Off):**
+  ```bash
+  # Pause endpoint (reversible; preserves endpoint config, container image, and URL)
+  hf endpoints pause herb-380m-rs --namespace ericlewis
+  ```
+- **Rollback & Verification Procedure (if needed):**
+  ```bash
+  # Resume endpoint and verify readiness
+  hf endpoints resume herb-380m-rs --namespace ericlewis
+  curl -fsS https://6b0f67b377a347334142cc2f.endpoints.huggingface.cloud/health
+  ```
+- **Gate 1 Exit Check:** Confirm `herb-380m-rs` status is `paused` (or `scaledToZero`), GPU billing stopped, and rollback command verified.
 
-### Action 2 — Pause / Delete Live HF Inference Endpoint `herb-380m-rs`
+### Gate 2 — Cloudflare Worker Edge Deploy (`deploy/cf_proxy`)
 
-Once Action 1 is live and verified (ensuring `herb-proxy` no longer sends traffic to `https://6b0f67b377a347334142cc2f.endpoints.huggingface.cloud`):
+Deploy the updated `herb-proxy` Worker so `/v1/models` drops `herb-380m*`, `herb-auto` / `herb-hybrid` pure-text traffic routes cleanly to `herb-150m`, and explicit retired `herb-380m` IDs return **HTTP `410 Gone`** (recommended clean cutover).
 
-- **Target Endpoint:** `herb-380m-rs` (`namespace: ericlewis`, `aws/us-east-1`, `nvidia-l4 x1`, `minReplica=1`).
-- **Expected Cost Savings:** **`~$0.80/hr` (`~$584/mo`)** immediately upon pause or deletion.
-- **Recommended Sequence:**
-  1. **Pause first** (`minReplica=0` / pause via HF Inference Endpoints UI or `hf endpoints pause herb-380m-rs --namespace ericlewis`) for a brief bake window to verify zero missed callers.
-  2. **Delete permanently** (`hf endpoints delete herb-380m-rs --namespace ericlewis`) after bake confirmation.
+- **Target Vars for Strict `410` Cutover (recommended):**
+  - `HERB_380M_ENDPOINT_URL: ""`
+  - `HERB_380M_DELIST_MODE: "410"` *(recommended clean cutover; or `"alias_150m"` only if soft-aliasing is explicitly chosen)*
+  - `CACHE_VERSION: "herb-multi-d045139-33590c4-ec64f90-b016597-delist380m"`
+- **Pre-Deploy Local Gate & Deploy (Gate 2 Sign-Off):**
+  ```bash
+  node --test deploy/cf_proxy/worker.test.mjs tests/test_leverc_staging_dryrun.mjs
+  cd deploy/cf_proxy && cf deploy
+  ```
+- **Post-Deploy Live Verification (`https://herb.ericlewis.ai`):**
+  1. `GET /v1/models` does **not** include `herb-380m`, `herb-380m-latest`, or `ericlewis/herb-380m`.
+  2. `POST /v1/systemone` with `"model": "herb-hybrid"` (pure text) returns `200` and `X-Herb-Routed-Target: herb-150m`.
+  3. `POST /v1/systemone` with `"model": "herb-380m"` returns **HTTP `410`** JSON + CORS (`X-Herb-Deprecated: herb-380m`) suggesting `herb-150m` / `herb-hybrid`.
+- **Gate 2 Rollback:** Re-deploy prior Worker version or set `HERB_380M_DELIST_MODE="alias_150m"` (or re-bind `HERB_380M_ENDPOINT_URL` after Gate 1 resume).
 
-### Action 3 — Privatize or Archive HF Hub Repo `ericlewis/herb-380m` (Founder Decision)
+### Gate 3 — Permanent Origin Deletion (`herb-380m-rs`, Post-Soak)
 
-Choose one of the following two dispositions for [`https://huggingface.co/ericlewis/herb-380m`](https://huggingface.co/ericlewis/herb-380m):
+Execute **only after** a soak window confirms Gate 1 (paused `herb-380m-rs`) and Gate 2 (`herb-proxy` strict `410` cutover) are healthy with zero unexpected regressions.
+
+- **Execute (Gate 3 Sign-Off):**
+  ```bash
+  hf endpoints delete herb-380m-rs --namespace ericlewis
+  ```
+- **Note:** Irreversible endpoint deletion; if `herb-380m` ever needed to be re-served later, re-provision via `.venv/bin/python deploy/hf_endpoint/deploy.py --preset herb-380m-rs --dry-run`.
+
+### Gate 4 — Hugging Face Hub Visibility / Archival (`ericlewis/herb-380m`)
+
+Independent Founder decision for [`https://huggingface.co/ericlewis/herb-380m`](https://huggingface.co/ericlewis/herb-380m):
 
 | Option | Action | Trade-Off |
 | :--- | :--- | :--- |
-| **Option A — Set Private (Cleanest Delisting)** | Toggle `ericlewis/herb-380m` visibility to **Private** in HF Hub settings (or `HfApi().update_repo_visibility("ericlewis/herb-380m", private=True)`). | Immediately removes `herb-380m` from public HF search, downloads, and model listings while preserving all internal weights and revision history. |
-| **Option B — Keep Public Archived with Deprecation Card** | Keep `ericlewis/herb-380m` public read-only, prepend a `DEPRECATED / ARCHIVED` banner to its HF `README.md`, and link to `ericlewis/herb-150m` and `herb-hybrid`. | Preserves external links and pinned revision reproducibility (`5f703cf8` / `a5985448`) while clearly signaling deprecation to visitors. |
+| **Option A — Set Private (Cleanest Delisting)** | Toggle `ericlewis/herb-380m` visibility to **Private** in HF Hub settings (or `HfApi().update_repo_visibility("ericlewis/herb-380m", private=True)`). | Immediately removes `herb-380m` from public HF search, downloads, and model listings while preserving weights and revision history internally. |
+| **Option B — Keep Public Archived with Deprecation Card** | Keep `ericlewis/herb-380m` public read-only, prepend a `DEPRECATED / ARCHIVED` banner to its HF `README.md`, and point users to `ericlewis/herb-150m` and `herb-hybrid`. | Preserves external links and pinned revision reproducibility (`5f703cf8` / `a5985448`) while clearly communicating delisting. |
 
 ---
 

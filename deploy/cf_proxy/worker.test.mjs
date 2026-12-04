@@ -2025,3 +2025,334 @@ test("herb-380m delisting: /v1/models omission, soft alias to herb-150m with X-H
     globalThis.fetch = origFetch;
   }
 });
+
+test("HER-64 hermetic Strict-150M mock origin: strict 410 delist, separate herb-auto/herb-hybrid rewrite, and fail-closed uninspectable bounds", async () => {
+  const upstreamCalls = [];
+  const origFetch = globalThis.fetch;
+
+  // Strict-150M mock origin: inspects BOTH body (JSON / multipart) AND X-Herb-Model header;
+  // rejects anything other than canonical "herb-150m" with HTTP 400/422.
+  globalThis.fetch = async (url, init) => {
+    const parsedUrl = new URL(String(url));
+    const headers = new Headers(init?.headers);
+    const headerModel = headers.get("x-herb-model");
+    const contentEncoding = (headers.get("content-encoding") || "").toLowerCase();
+
+    let bodyModel = null;
+    let bodyKind = "none";
+    if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
+      if (contentEncoding) {
+        bodyKind = `compressed:${contentEncoding}`;
+      } else {
+        bodyKind = "json";
+        const parsed = JSON.parse(new TextDecoder().decode(init.body));
+        if (typeof parsed?.model === "string") {
+          bodyModel = parsed.model;
+        }
+      }
+    } else if (init?.body instanceof FormData) {
+      bodyKind = "multipart";
+      const reqPart = init.body.get("request");
+      const reqText = typeof reqPart === "string" ? reqPart : await reqPart.text();
+      const parsed = JSON.parse(reqText);
+      if (typeof parsed?.model === "string") {
+        bodyModel = parsed.model;
+      }
+    } else if (typeof ReadableStream !== "undefined" && init?.body instanceof ReadableStream) {
+      bodyKind = "stream";
+      const reader = init.body.getReader();
+      while (true) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+    }
+
+    upstreamCalls.push({
+      path: parsedUrl.pathname,
+      bodyKind,
+      bodyModel,
+      headerModel,
+    });
+
+    if (headerModel !== null && headerModel !== "herb-150m") {
+      return new Response(JSON.stringify({ detail: `Strict-150M rejected header model "${headerModel}"` }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (bodyModel !== null && bodyModel !== "herb-150m") {
+      return new Response(JSON.stringify({ detail: `Strict-150M rejected body model "${bodyModel}"` }), {
+        status: 422,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    if (parsedUrl.pathname === "/health") {
+      return new Response(JSON.stringify({ status: "ok", model: "herb-150m" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        model: "herb-150m",
+        answers: { q: { type: "noul", noul: 0.93 } },
+        usage: { input_tokens: 12 },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  const STRICT_150M_ENV = {
+    UPSTREAM_URL: "https://strict-150m.example",
+    CACHE_VERSION: "strict-150m-410-v1",
+    CACHE_TTL_SECONDS: "60",
+    HERB_380M_DELIST_MODE: "410",
+  };
+
+  const makeOversizedStream = (chunksCount = 25) => {
+    let n = 0;
+    return new ReadableStream({
+      pull(controller) {
+        if (n >= chunksCount) {
+          controller.close();
+          return;
+        }
+        n += 1;
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+  };
+
+  try {
+    installMockCaches();
+
+    // 1. Explicit retired herb-380m IDs return 410 Gone JSON + CORS with 0 upstream calls across ALL request shapes
+    for (const alias of ["herb-380m", "herb-380m-latest", "ericlewis/herb-380m"]) {
+      for (const hdr of [undefined, alias, "herb-150m"]) {
+        // /v1/systemone JSON
+        const jsonHdrs = { "Content-Type": "application/json", ...(hdr ? { "X-Herb-Model": hdr } : {}) };
+        const rSys = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: jsonHdrs,
+            body: JSON.stringify({ model: alias, state: "s", questions: { q: { type: "noul" } } }),
+          }),
+          STRICT_150M_ENV,
+          CTX,
+        );
+        assert.equal(rSys.status, 410, `/v1/systemone JSON ${alias} hdr=${hdr}`);
+        assert.equal(rSys.headers.get("Access-Control-Allow-Origin"), "*");
+        assert.match((await rSys.json()).detail, /delisted/i);
+
+        // /v1/systemone multipart/form-data
+        const fd = new FormData();
+        fd.append("request", JSON.stringify({ model: alias, state: "mp", questions: { q: { type: "noul" } } }));
+        fd.append("img", new Blob(["png"], { type: "image/png" }), "img.png");
+        const rMp = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            ...(hdr ? { headers: { "X-Herb-Model": hdr } } : {}),
+            body: fd,
+          }),
+          STRICT_150M_ENV,
+          CTX,
+        );
+        assert.equal(rMp.status, 410, `/v1/systemone multipart ${alias} hdr=${hdr}`);
+        assert.equal(rMp.headers.get("Access-Control-Allow-Origin"), "*");
+
+        // /v1/decide JSON
+        const rDec = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/decide", {
+            method: "POST",
+            headers: jsonHdrs,
+            body: JSON.stringify({ model: alias, state: "s", questions: { q: { type: "noul" } } }),
+          }),
+          STRICT_150M_ENV,
+          CTX,
+        );
+        assert.equal(rDec.status, 410, `/v1/decide JSON ${alias} hdr=${hdr}`);
+        assert.equal(rDec.headers.get("Access-Control-Allow-Origin"), "*");
+      }
+
+      // Compressed zstd/gzip + >20 MiB Content-Length + 25 MiB chunked streams with retired alias or ?model= hint
+      for (const [url, headers, body] of [
+        [
+          "https://herb.ericlewis.ai/v1/systemone",
+          { "Content-Type": "application/json", "Content-Encoding": "zstd", "X-Herb-Model": alias },
+          new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+        ],
+        [
+          "https://herb.ericlewis.ai/v1/decide",
+          { "Content-Type": "application/json", "Content-Encoding": "gzip", "X-Herb-Model": alias },
+          new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+        ],
+        [
+          `https://herb.ericlewis.ai/v1/systemone?model=${encodeURIComponent(alias)}`,
+          { "Content-Type": "application/json", "Content-Encoding": "zstd", "X-Herb-Model": "herb-150m" },
+          new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+        ],
+        [
+          "https://herb.ericlewis.ai/v1/systemone",
+          { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": alias },
+          new Uint8Array([0x7b, 0x7d]),
+        ],
+        [
+          `https://herb.ericlewis.ai/v1/decide?model=${encodeURIComponent(alias)}`,
+          { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": "herb-150m" },
+          new Uint8Array([0x7b, 0x7d]),
+        ],
+        [
+          "https://herb.ericlewis.ai/v1/systemone",
+          { "Content-Type": "application/json", "X-Herb-Model": alias },
+          makeOversizedStream(25),
+        ],
+      ]) {
+        const init = {
+          method: "POST",
+          headers,
+          body,
+          ...(body instanceof ReadableStream ? { duplex: "half" } : {}),
+        };
+        const r410 = await worker.fetch(new Request(url, init), STRICT_150M_ENV, CTX);
+        assert.equal(r410.status, 410, `expected 410 for ${url} ${JSON.stringify(headers)}`);
+        assert.equal(r410.headers.get("Access-Control-Allow-Origin"), "*");
+      }
+    }
+    assert.equal(upstreamCalls.length, 0, "strict 410 explicit herb-380m requests must make 0 upstream calls");
+
+    // 2. Uninspectable / ambiguous requests under strict 410 mode fail closed with 0 upstream calls
+    for (const [url, headers, body] of [
+      // Compressed hybrid/auto aliases cannot inspect payload
+      [
+        "https://herb.ericlewis.ai/v1/systemone",
+        { "Content-Type": "application/json", "Content-Encoding": "zstd", "X-Herb-Model": "herb-auto" },
+        new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+      ],
+      [
+        "https://herb.ericlewis.ai/v1/decide",
+        { "Content-Type": "application/json", "Content-Encoding": "gzip", "X-Herb-Model": "herb-hybrid" },
+        new Uint8Array([0x1f, 0x8b, 0x08, 0x00]),
+      ],
+      // Unreadable JSON/multipart even when X-Herb-Model: herb-150m is set
+      [
+        "https://herb.ericlewis.ai/v1/systemone",
+        { "Content-Type": "application/json", "X-Herb-Model": "herb-150m" },
+        '{"model":"herb-380m"',
+      ],
+      [
+        "https://herb.ericlewis.ai/v1/decide",
+        { "Content-Type": "application/json", "X-Herb-Model": "herb-150m" },
+        '{"model":"herb-380m"',
+      ],
+      [
+        "https://herb.ericlewis.ai/v1/systemone",
+        { "Content-Type": "multipart/form-data; boundary=bad", "X-Herb-Model": "herb-150m" },
+        "--bad--",
+      ],
+      // >20 MiB Content-Length without canonical header or with hybrid alias
+      [
+        "https://herb.ericlewis.ai/v1/systemone",
+        { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024) },
+        new Uint8Array([0x7b]),
+      ],
+      [
+        "https://herb.ericlewis.ai/v1/decide",
+        { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": "herb-auto" },
+        new Uint8Array([0x7b]),
+      ],
+      // >20 MiB chunked ReadableStream under strict 410 mode (even with X-Herb-Model: herb-150m) cannot be inspected
+      [
+        "https://herb.ericlewis.ai/v1/systemone",
+        { "Content-Type": "application/json", "X-Herb-Model": "herb-150m" },
+        makeOversizedStream(25),
+      ],
+      [
+        "https://herb.ericlewis.ai/v1/systemone",
+        { "Content-Type": "multipart/form-data; boundary=x", "X-Herb-Model": "herb-150m" },
+        makeOversizedStream(25),
+      ],
+      [
+        "https://herb.ericlewis.ai/v1/decide",
+        { "Content-Type": "application/json", "X-Herb-Model": "herb-150m" },
+        makeOversizedStream(25),
+      ],
+    ]) {
+      const init = {
+        method: "POST",
+        headers,
+        body,
+        ...(body instanceof ReadableStream ? { duplex: "half" } : {}),
+      };
+      const rFailClosed = await worker.fetch(new Request(url, init), STRICT_150M_ENV, CTX);
+      assert.ok(
+        rFailClosed.status === 413 || rFailClosed.status === 415,
+        `expected 413/415 fail-closed for ${url} ${JSON.stringify(headers)}, got ${rFailClosed.status}`,
+      );
+      assert.equal(rFailClosed.headers.get("Access-Control-Allow-Origin"), "*");
+    }
+    assert.equal(upstreamCalls.length, 0, "uninspectable/ambiguous requests under 410 must make 0 upstream calls");
+
+    // 3. Separate herb-auto / herb-hybrid routing cleanly rewrites & forwards ONLY "herb-150m" to strict-150M origin
+    for (const hybridAlias of ["herb-auto", "herb-hybrid"]) {
+      for (const withHeader of [false, true]) {
+        const hdrs = {
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          ...(withHeader ? { "X-Herb-Model": hybridAlias } : {}),
+        };
+
+        const rSysOk = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/systemone", {
+            method: "POST",
+            headers: hdrs,
+            body: JSON.stringify({ model: hybridAlias, state: "clean text", questions: { q: { type: "noul" } } }),
+          }),
+          STRICT_150M_ENV,
+          CTX,
+        );
+        assert.equal(rSysOk.status, 200, `/v1/systemone ${hybridAlias} withHeader=${withHeader}`);
+        assert.equal(rSysOk.headers.get("X-Herb-Routed-Target"), "herb-150m");
+        assert.equal(rSysOk.headers.get("X-Herb-Deprecated"), null);
+        assert.equal(upstreamCalls.at(-1).bodyModel, "herb-150m");
+        assert.equal(upstreamCalls.at(-1).headerModel, withHeader ? "herb-150m" : null);
+
+        const rDecOk = await worker.fetch(
+          new Request("https://herb.ericlewis.ai/v1/decide", {
+            method: "POST",
+            headers: hdrs,
+            body: JSON.stringify({ model: hybridAlias, state: "clean decide", questions: { q: { type: "noul" } } }),
+          }),
+          STRICT_150M_ENV,
+          CTX,
+        );
+        assert.equal(rDecOk.status, 200, `/v1/decide ${hybridAlias} withHeader=${withHeader}`);
+        assert.equal(rDecOk.headers.get("X-Herb-Routed-Target"), "herb-150m");
+        assert.equal(rDecOk.headers.get("X-Herb-Deprecated"), null);
+        assert.equal(upstreamCalls.at(-1).bodyModel, "herb-150m");
+        assert.equal(upstreamCalls.at(-1).headerModel, withHeader ? "herb-150m" : null);
+      }
+
+      // Multipart inspectable request with herb-auto/herb-hybrid when only 150M origin is bound
+      const fdHybrid = new FormData();
+      fdHybrid.append("request", JSON.stringify({ model: hybridAlias, state: "mp", questions: { q: { type: "noul" } } }));
+      fdHybrid.append("img", new Blob(["png"], { type: "image/png" }), "img.png");
+      const rMpOk = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/v1/systemone", {
+          method: "POST",
+          headers: { "X-Herb-Model": hybridAlias },
+          body: fdHybrid,
+        }),
+        STRICT_150M_ENV,
+        CTX,
+      );
+      assert.equal(rMpOk.status, 200);
+      assert.equal(rMpOk.headers.get("X-Herb-Routed-Target"), "herb-150m");
+      assert.equal(upstreamCalls.at(-1).bodyModel, "herb-150m");
+      assert.equal(upstreamCalls.at(-1).headerModel, "herb-150m");
+    }
+    assert.equal(upstreamCalls.length, 10);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
