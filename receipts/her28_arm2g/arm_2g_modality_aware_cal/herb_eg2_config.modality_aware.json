@@ -1,0 +1,65 @@
+{
+  "model_type": "herb_embeddinggemma2",
+  "backbone_name_or_path": "/dev/shm/models/embeddinggemma-2",
+  "text_hidden_size": 512,
+  "embedding_dim": 768,
+  "num_hidden_layers": 24,
+  "vision_hidden_size": 768,
+  "pooling_kernel_size": 3,
+  "head_width": 384,
+  "sab_heads": 6,
+  "sab_ffn": 768,
+  "scalar_mix_stride": 2,
+  "use_scalar_mix": true,
+  "per_type_scalar_mix": false,
+  "init_scale": 12.0,
+  "box_head_dim": 256,
+  "has_box_head": true,
+  "has_span_head": false,
+  "span_proj_dim": 192,
+  "span_max_tokens": 64,
+  "cal_a": [
+    0.5045461237483618,
+    0.39394321976806385,
+    1.3460725348410185
+  ],
+  "cal_b": [
+    -0.02890716448004231,
+    0.0,
+    0.0
+  ],
+  "meta": {
+    "arm": "stage2_1_pcgrad_contrastive",
+    "step": 600
+  },
+  "vision_cal_a": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "vision_cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "audio_cal_a": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "audio_cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "omni_cal_a": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "omni_cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ]
+}

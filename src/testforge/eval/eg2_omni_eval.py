@@ -38,7 +38,8 @@ from testforge.eval.vision_ood_gate import (
 )
 from testforge.modeling.herb_embeddinggemma2 import (
     HerbEmbeddingGemma2,
-    apply_eg2_type_calibrator,
+    apply_eg2_modality_type_calibrator,
+    infer_eg2_item_modality,
     move_model_inputs,
     ordered_option_pairs,
     prepare_eg2_box_input,
@@ -91,12 +92,12 @@ def predict_eg2_probs(
         if apply_calibration:
             cfg = getattr(model, "config", None)
             if cfg is not None:
-                logits = apply_eg2_type_calibrator(
+                logits = apply_eg2_modality_type_calibrator(
                     logits,
                     batch["q_types"],
                     opt_mask,
-                    getattr(cfg, "cal_a", (0.0, 0.0, 0.0)),
-                    getattr(cfg, "cal_b", (0.0, 0.0, 0.0)),
+                    cfg,
+                    [infer_eg2_item_modality(it) for it in chunk],
                 )
         for bi, keys in enumerate(batch["opt_keys"]):
             k = len(keys)

@@ -348,6 +348,12 @@ pub struct Eg2OmniRuntime {
     pub selected_indices: Vec<usize>,
     pub cal_a: [f32; 3],
     pub cal_b: [f32; 3],
+    pub vision_cal_a: Option<[f32; 3]>,
+    pub vision_cal_b: Option<[f32; 3]>,
+    pub audio_cal_a: Option<[f32; 3]>,
+    pub audio_cal_b: Option<[f32; 3]>,
+    pub omni_cal_a: Option<[f32; 3]>,
+    pub omni_cal_b: Option<[f32; 3]>,
     pub boi_token: String,
     pub eoi_token: String,
     pub boa_token: String,
@@ -488,6 +494,12 @@ impl Eg2OmniRuntime {
 
         let cal_a = vec_to_cal3(&eg2_config.cal_a);
         let cal_b = vec_to_cal3(&eg2_config.cal_b);
+        let vision_cal_a = eg2_config.vision_cal_a.as_deref().map(vec_to_cal3);
+        let vision_cal_b = eg2_config.vision_cal_b.as_deref().map(vec_to_cal3);
+        let audio_cal_a = eg2_config.audio_cal_a.as_deref().map(vec_to_cal3);
+        let audio_cal_b = eg2_config.audio_cal_b.as_deref().map(vec_to_cal3);
+        let omni_cal_a = eg2_config.omni_cal_a.as_deref().map(vec_to_cal3);
+        let omni_cal_b = eg2_config.omni_cal_b.as_deref().map(vec_to_cal3);
 
         Ok(Self {
             eg2_config,
@@ -507,6 +519,12 @@ impl Eg2OmniRuntime {
             selected_indices,
             cal_a,
             cal_b,
+            vision_cal_a,
+            vision_cal_b,
+            audio_cal_a,
+            audio_cal_b,
+            omni_cal_a,
+            omni_cal_b,
             boi_token_id,
             eoi_token_id,
             image_token_id,
@@ -531,6 +549,32 @@ impl Eg2OmniRuntime {
 
     pub fn num_layers(&self) -> usize {
         self.text_model.layers.len()
+    }
+
+    pub fn resolve_modality_calibrator(&self, use_vision: bool, use_audio: bool) -> ([f32; 3], [f32; 3]) {
+        let pair = |ma: Option<[f32; 3]>, mb: Option<[f32; 3]>| -> ([f32; 3], [f32; 3]) {
+            if let Some(a) = ma {
+                (a, mb.unwrap_or([0.0; 3]))
+            } else if let Some(b) = mb {
+                (self.cal_a, b)
+            } else {
+                (self.cal_a, self.cal_b)
+            }
+        };
+        if use_vision && use_audio {
+            pair(self.omni_cal_a, self.omni_cal_b)
+        } else if use_audio {
+            pair(self.audio_cal_a, self.audio_cal_b)
+        } else if use_vision {
+            pair(self.vision_cal_a, self.vision_cal_b)
+        } else {
+            (self.cal_a, self.cal_b)
+        }
+    }
+
+    fn apply_pass_calibrator(&self, logits: &mut [f32], q_type_id: usize, pass: &SequencePass) {
+        let (ca, cb) = self.resolve_modality_calibrator(pass.use_vision(), pass.use_audio());
+        apply_type_calibrator(logits, q_type_id, &ca, &cb);
     }
 
     pub fn max_pos(&self) -> usize {
@@ -1078,7 +1122,7 @@ impl Eg2OmniRuntime {
                     .score_packed_batch(&packed, &q_spans, &o_spans_list, &q_types)?;
             if calibrate {
                 for (i, logits) in raw_logits.iter_mut().enumerate() {
-                    apply_type_calibrator(logits, q_types[i], &self.cal_a, &self.cal_b);
+                    self.apply_pass_calibrator(logits, q_types[i], &passes[i]);
                 }
             }
             return Ok(raw_logits);
@@ -1168,7 +1212,7 @@ impl Eg2OmniRuntime {
                 .score_tapped_batch(&item_taps, &q_spans, &o_spans_list, &q_types)?;
         if calibrate {
             for (i, logits) in raw_logits.iter_mut().enumerate() {
-                apply_type_calibrator(logits, q_types[i], &self.cal_a, &self.cal_b);
+                self.apply_pass_calibrator(logits, q_types[i], &passes[i]);
             }
         }
         Ok(raw_logits)
@@ -2420,6 +2464,52 @@ mod tests {
                 assert!(b.is_finite() && (a - b).abs() < 0.05, "F32={a} vs BF16={b}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn modality_aware_calibrator_honors_explicit_unscaled_override() -> Result<()> {
+        let tmp = tempdir()?;
+        let dir = tmp.path();
+        write_synthetic_eg2_full_bundle_custom(
+            dir,
+            false,
+            false,
+            SyntheticEg2TextShape {
+                num_layers: 2,
+                head_width: 32,
+                sab_heads: 2,
+                sab_ffn: 64,
+                scalar_mix_stride: 1,
+                per_type_scalar_mix: false,
+                sliding_window: 512,
+                full_from_layer: None,
+                post_norm_scale: 0.15,
+            },
+        )?;
+        let cfg_path = dir.join("herb_eg2_config.json");
+        let mut cfg_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+        cfg_val["cal_a"] = serde_json::json!([0.5, 0.4, 1.3]);
+        cfg_val["cal_b"] = serde_json::json!([-0.02, 0.0, 0.0]);
+        cfg_val["audio_cal_a"] = serde_json::json!([0.0, 0.0, 0.0]);
+        cfg_val["audio_cal_b"] = serde_json::json!([0.0, 0.0, 0.0]);
+        cfg_val["omni_cal_a"] = serde_json::json!([0.25, 0.0, 0.1]);
+        cfg_val["omni_cal_b"] = serde_json::json!([0.0, 0.0, 0.0]);
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_val)?)?;
+
+        let bundle = crate::config::ModelFiles::resolve(&dir.to_string_lossy())?
+            .eg2_bundle
+            .expect("eg2 bundle");
+        let rt = Eg2OmniRuntime::load_from_bundle(&bundle, &dir.join("tokenizer.json"), DType::F32, &Device::Cpu)?;
+
+        // Text uses cal_a/b
+        assert_eq!(rt.resolve_modality_calibrator(false, false), ([0.5, 0.4, 1.3], [-0.02, 0.0, 0.0]));
+        // Vision omitted -> falls back to cal_a/b
+        assert_eq!(rt.resolve_modality_calibrator(true, false), ([0.5, 0.4, 1.3], [-0.02, 0.0, 0.0]));
+        // Audio explicitly [0,0,0] -> stays strictly unscaled ([0,0,0]) rather than falling back to cal_a
+        assert_eq!(rt.resolve_modality_calibrator(false, true), ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+        // Omni explicitly [0.25, 0.0, 0.1]
+        assert_eq!(rt.resolve_modality_calibrator(true, true), ([0.25, 0.0, 0.1], [0.0, 0.0, 0.0]));
         Ok(())
     }
 }

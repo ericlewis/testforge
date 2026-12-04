@@ -91,6 +91,12 @@ class HerbEmbeddingGemma2Config:
     span_max_tokens: int = 64
     cal_a: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     cal_b: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    vision_cal_a: list[float] | None = None
+    vision_cal_b: list[float] | None = None
+    audio_cal_a: list[float] | None = None
+    audio_cal_b: list[float] | None = None
+    omni_cal_a: list[float] | None = None
+    omni_cal_b: list[float] | None = None
 
     @classmethod
     def from_backbone_config(cls, hf_cfg: Any, **overrides: Any) -> "HerbEmbeddingGemma2Config":
@@ -112,7 +118,18 @@ class HerbEmbeddingGemma2Config:
         return cls(**{k: v for k, v in data.items() if k in valid})
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        for opt_k in (
+            "vision_cal_a",
+            "vision_cal_b",
+            "audio_cal_a",
+            "audio_cal_b",
+            "omni_cal_a",
+            "omni_cal_b",
+        ):
+            if data.get(opt_k) is None:
+                data.pop(opt_k, None)
+        return data
 
 
 def ordered_option_pairs(
@@ -1233,6 +1250,90 @@ def merge_eg2_task_lora(
     return target_model
 
 
+def _norm_cal3(vec: Sequence[float] | None, fallback: Sequence[float] = (0.0, 0.0, 0.0)) -> list[float]:
+    src = list(fallback) if vec is None else [float(x) for x in vec]
+    while len(src) < 3:
+        src.append(0.0)
+    return src[:3]
+
+
+def infer_eg2_item_modality(item: Mapping[str, Any]) -> str:
+    """Return canonical decision item modality (`text`, `vision`, `audio`, or `omni_av`)."""
+    raw_imgs = item.get("images", item.get("image"))
+    if raw_imgs is None:
+        has_img = False
+    elif isinstance(raw_imgs, (list, tuple)):
+        has_img = len(raw_imgs) > 0
+    else:
+        has_img = True
+    has_aud = item.get("audio") is not None
+    if has_img and has_aud:
+        return "omni_av"
+    if has_aud:
+        return "audio"
+    if has_img:
+        return "vision"
+    return "text"
+
+
+def resolve_eg2_modality_calibrator(config: Any, modality: str) -> tuple[list[float], list[float]]:
+    """Resolve `(cal_a, cal_b)` for `modality`, honoring explicit `[0.0, 0.0, 0.0]` overrides.
+
+    When a modality-specific field (`vision_cal_a`, `audio_cal_a`, `omni_cal_a`) is explicitly
+    present (not `None`, including `[0.0, 0.0, 0.0]` to keep that modality unscaled), it takes
+    precedence over the text default `(cal_a, cal_b)`. Legacy configs with `None` fall back to
+    `(cal_a, cal_b)`.
+    """
+    if isinstance(config, Mapping):
+        get_fn = config.get
+    else:
+        get_fn = lambda k, d=None: getattr(config, k, d) if config is not None else d
+
+    text_a = _norm_cal3(get_fn("cal_a", None))
+    text_b = _norm_cal3(get_fn("cal_b", None))
+    mod = str(modality or "text").strip().lower()
+    field_map = {
+        "vision": ("vision_cal_a", "vision_cal_b"),
+        "audio": ("audio_cal_a", "audio_cal_b"),
+        "omni_av": ("omni_cal_a", "omni_cal_b"),
+    }
+    if mod in field_map:
+        ak, bk = field_map[mod]
+        mod_a = get_fn(ak, None)
+        mod_b = get_fn(bk, None)
+        if mod_a is not None:
+            return _norm_cal3(mod_a), _norm_cal3(mod_b)
+        if mod_b is not None:
+            return text_a, _norm_cal3(mod_b)
+    return text_a, text_b
+
+
+def _apply_per_row_calibrator(
+    logits: torch.Tensor,
+    q_types: torch.Tensor,
+    opt_mask: torch.Tensor,
+    a_rows: Sequence[Sequence[float]],
+    b_rows: Sequence[Sequence[float]],
+) -> torch.Tensor:
+    if logits.numel() == 0:
+        return logits
+    if not any(abs(float(x)) > 1e-9 for vec in (*a_rows, *b_rows) for x in vec[:3]):
+        return logits
+
+    a_tbl = logits.new_tensor([_norm_cal3(v) for v in a_rows], dtype=torch.float32)
+    b_tbl = logits.new_tensor([_norm_cal3(v) for v in b_rows], dtype=torch.float32)
+    row_idx = torch.arange(int(logits.shape[0]), device=logits.device, dtype=torch.long)
+    qt = q_types.to(device=logits.device, dtype=torch.long).clamp(0, 2)
+    a = a_tbl[row_idx, qt]
+    b = b_tbl[row_idx, qt]
+    k_counts = opt_mask.to(dtype=torch.float32).sum(dim=-1).clamp(min=2.0)
+    log_t = (a + b * torch.log(k_counts / 2.0)).clamp(-2.5, 2.5)
+    temps = torch.exp(log_t).unsqueeze(-1)
+    active = (a.abs() > 1e-9) | (b.abs() > 1e-9)
+    scaled = logits.float() / torch.where(active.unsqueeze(-1), temps, torch.ones_like(temps))
+    return scaled.to(dtype=logits.dtype)
+
+
 def apply_eg2_type_calibrator(
     logits: torch.Tensor,
     q_types: torch.Tensor,
@@ -1243,26 +1344,35 @@ def apply_eg2_type_calibrator(
     """Apply 6-parameter log-cardinality temperature scaling matching Rust `apply_type_calibrator`."""
     if logits.numel() == 0:
         return logits
-    a_list = [float(x) for x in (cal_a or (0.0, 0.0, 0.0))]
-    b_list = [float(x) for x in (cal_b or (0.0, 0.0, 0.0))]
-    while len(a_list) < 3:
-        a_list.append(0.0)
-    while len(b_list) < 3:
-        b_list.append(0.0)
-    if not any(abs(x) > 1e-9 for x in (*a_list[:3], *b_list[:3])):
+    a_list = _norm_cal3(cal_a)
+    b_list = _norm_cal3(cal_b)
+    if not any(abs(x) > 1e-9 for x in (*a_list, *b_list)):
         return logits
+    bsz = int(logits.shape[0])
+    return _apply_per_row_calibrator(logits, q_types, opt_mask, [a_list] * bsz, [b_list] * bsz)
 
-    a_tbl = logits.new_tensor(a_list[:3], dtype=torch.float32)
-    b_tbl = logits.new_tensor(b_list[:3], dtype=torch.float32)
-    qt = q_types.to(device=logits.device, dtype=torch.long).clamp(0, 2)
-    a = a_tbl[qt]
-    b = b_tbl[qt]
-    k_counts = opt_mask.to(dtype=torch.float32).sum(dim=-1).clamp(min=2.0)
-    log_t = (a + b * torch.log(k_counts / 2.0)).clamp(-2.5, 2.5)
-    temps = torch.exp(log_t).unsqueeze(-1)
-    active = (a.abs() > 1e-9) | (b.abs() > 1e-9)
-    scaled = logits.float() / torch.where(active.unsqueeze(-1), temps, torch.ones_like(temps))
-    return scaled.to(dtype=logits.dtype)
+
+def apply_eg2_modality_type_calibrator(
+    logits: torch.Tensor,
+    q_types: torch.Tensor,
+    opt_mask: torch.Tensor,
+    config: Any,
+    modalities: Sequence[str] | None = None,
+) -> torch.Tensor:
+    """Apply modality-aware 6-parameter log-cardinality temperature scaling per batch row."""
+    if logits.numel() == 0 or config is None:
+        return logits
+    bsz = int(logits.shape[0])
+    row_mods = list(modalities) if modalities is not None else ["text"] * bsz
+    if len(row_mods) != bsz:
+        raise ValueError(f"Expected {bsz} modality labels matching logits batch size, got {len(row_mods)}")
+    a_rows: list[list[float]] = []
+    b_rows: list[list[float]] = []
+    for mod in row_mods:
+        ca, cb = resolve_eg2_modality_calibrator(config, mod)
+        a_rows.append(ca)
+        b_rows.append(cb)
+    return _apply_per_row_calibrator(logits, q_types, opt_mask, a_rows, b_rows)
 
 
 __all__ = [
@@ -1274,7 +1384,10 @@ __all__ = [
     "EG2_LORA_TARGET_PRESETS",
     "HerbEmbeddingGemma2",
     "HerbEmbeddingGemma2Config",
+    "apply_eg2_modality_type_calibrator",
     "apply_eg2_type_calibrator",
+    "infer_eg2_item_modality",
+    "resolve_eg2_modality_calibrator",
     "attach_eg2_task_lora",
     "box_iou_and_giou",
     "build_eg2_param_groups",

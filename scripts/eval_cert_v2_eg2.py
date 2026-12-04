@@ -37,6 +37,8 @@ from testforge.eval.multi_image_box_bench import (  # noqa: E402
 from testforge.eval.vision_ood_gate import VisionOODItem, make_blank_control_image  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
     DEFAULT_EG2_MODEL_ID,
+    apply_eg2_modality_type_calibrator,
+    infer_eg2_item_modality,
     load_eg2_checkpoint,
     move_model_inputs,
     prepare_eg2_box_input,
@@ -178,10 +180,12 @@ def _predict_eg2_probs_batch(
     *,
     device: torch.device,
     batch_size: int = 8,
+    apply_calibration: bool = True,
 ) -> list[dict[str, float]]:
     model.eval()
     results: list[dict[str, float]] = []
     bs = max(1, int(batch_size))
+    cfg = getattr(model, "config", None)
     for start in range(0, len(rows), bs):
         chunk = rows[start : start + bs]
         batch = prepare_eg2_decision_batch(processor, chunk)
@@ -196,6 +200,14 @@ def _predict_eg2_probs_batch(
             )
         logits = out["logits"].detach().float().cpu()
         opt_mask = out["opt_mask"].detach().cpu()
+        if apply_calibration and cfg is not None:
+            logits = apply_eg2_modality_type_calibrator(
+                logits,
+                batch["q_types"],
+                opt_mask,
+                cfg,
+                [infer_eg2_item_modality(it) for it in chunk],
+            )
         for bi, keys in enumerate(batch["opt_keys"]):
             k = len(keys)
             valid = logits[bi, :k].masked_fill(~opt_mask[bi, :k], -1e4)

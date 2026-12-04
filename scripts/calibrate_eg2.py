@@ -419,6 +419,7 @@ def fit_and_gate_eg2_calibrator(
     l2_reg: float = 1e-4,
     nll_tol: float = 1e-4,
     brier_tol: float = 1e-4,
+    non_sharpening_types: Sequence[int] = (1,),
 ) -> tuple[LogCardinalityTemperatureCalibrator, dict[str, Any]]:
     """Fit 6-param `(cal_a, cal_b)` with `score` non-sharpening (`cal_a[1] >= 0`) & OOD non-regression gate."""
     raw_cal = LogCardinalityTemperatureCalibrator([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
@@ -430,13 +431,18 @@ def fit_and_gate_eg2_calibrator(
         sample_weights=fit_weights,
         brier_weight=brier_weight,
         l2_reg=l2_reg,
-        non_sharpening_types=(1,),
+        non_sharpening_types=tuple(non_sharpening_types),
     )
 
-    if float(cand_cal.a[1]) < -1e-9 or float(cand_cal.b[1]) < -1e-9:
+    if 1 in non_sharpening_types and (float(cand_cal.a[1]) < -1e-9 or float(cand_cal.b[1]) < -1e-9):
         raise AssertionError(
             f"Score non-sharpening violation: cal_a[1]={cand_cal.a[1]}, cal_b[1]={cand_cal.b[1]}"
         )
+    for t_chk in non_sharpening_types:
+        if float(cand_cal.a[int(t_chk)]) < -1e-9:
+            raise AssertionError(
+                f"Non-sharpening violation on type {t_chk}: cal_a[{t_chk}]={cand_cal.a[int(t_chk)]}"
+            )
 
     pooled_z: list[Sequence[float]] = []
     pooled_y: list[Sequence[float]] = []
@@ -528,7 +534,7 @@ def fit_and_gate_eg2_calibrator(
         final_cal = guarded_cal
         verdict = "PASSED_FULL"
 
-    report = {
+    args_out_report = {
         "verdict": verdict,
         "gate_passed": gate_passed,
         "reverted_primitives": reverted_types,
@@ -545,7 +551,94 @@ def fit_and_gate_eg2_calibrator(
         "ood_pooled_final": evaluate_calibrator_on_records(pooled_z, pooled_y, pooled_t, final_cal)["overall"],
         "ood_splits": per_split_report,
     }
-    return final_cal, report
+    return final_cal, args_out_report
+
+
+def fit_modality_aware_eg2_calibrators(
+    *,
+    fit_by_modality: Mapping[str, tuple[Sequence[Sequence[float]], Sequence[Sequence[float]], Sequence[int], Sequence[float] | None]],
+    ood_splits_by_modality: Mapping[str, Mapping[str, tuple[Sequence[Sequence[float]], Sequence[Sequence[float]], Sequence[int]]]],
+    brier_weight: float = 0.25,
+    l2_reg: float = 1e-4,
+    non_sharpening_modalities: Sequence[str] = ("audio", "omni_av"),
+    keep_unscaled_modalities: Sequence[str] = (),
+) -> tuple[dict[str, list[float]], dict[str, Any]]:
+    """Fit and OOD-gate independent `(cal_a, cal_b)` per modality without cross-domain bleed.
+
+    Each modality (`text`, `vision`, `audio`, `omni_av`) is fitted solely on its own disjoint
+    fit pool and gated solely on its own disjoint OOD validation splits. Any modality that is
+    explicitly unscaled or rejected by its own OOD gate emits `[0.0, 0.0, 0.0]` explicitly (never
+    falling back to text `cal_a`/`cal_b`).
+    """
+    field_map = {
+        "text": ("cal_a", "cal_b"),
+        "vision": ("vision_cal_a", "vision_cal_b"),
+        "audio": ("audio_cal_a", "audio_cal_b"),
+        "omni_av": ("omni_cal_a", "omni_cal_b"),
+    }
+    keep_raw_set = {str(m).strip().lower() for m in keep_unscaled_modalities}
+    non_sharp_set = {str(m).strip().lower() for m in non_sharpening_modalities}
+
+    config_patch: dict[str, list[float]] = {}
+    modality_reports: dict[str, Any] = {}
+    for mod in ("text", "vision", "audio", "omni_av"):
+        ak, bk = field_map[mod]
+        fit_tuple = fit_by_modality.get(mod)
+        ood_map = ood_splits_by_modality.get(mod) or {}
+        if mod in keep_raw_set:
+            config_patch[ak] = [0.0, 0.0, 0.0]
+            config_patch[bk] = [0.0, 0.0, 0.0]
+            raw_cal = LogCardinalityTemperatureCalibrator([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+            pooled_z = [z for zs, _, _ in ood_map.values() for z in zs]
+            pooled_y = [y for _, ys, _ in ood_map.values() for y in ys]
+            pooled_t = [t for _, _, ts in ood_map.values() for t in ts]
+            modality_reports[mod] = {
+                "verdict": "EXPLICIT_UNSCALED",
+                "gate_passed": True,
+                "config_keys": [ak, bk],
+                "params": {"cal_a": [0.0, 0.0, 0.0], "cal_b": [0.0, 0.0, 0.0]},
+                "ood_pooled_raw": evaluate_calibrator_on_records(pooled_z, pooled_y, pooled_t, raw_cal)["overall"]
+                if pooled_z
+                else {"n_rows": 0.0},
+            }
+            continue
+        if fit_tuple is None or not fit_tuple[0] or not ood_map:
+            config_patch[ak] = [0.0, 0.0, 0.0]
+            config_patch[bk] = [0.0, 0.0, 0.0]
+            modality_reports[mod] = {
+                "verdict": "NO_DATA_EXPLICIT_UNSCALED",
+                "gate_passed": False,
+                "config_keys": [ak, bk],
+                "params": {"cal_a": [0.0, 0.0, 0.0], "cal_b": [0.0, 0.0, 0.0]},
+            }
+            continue
+        fz, fy, ft, fw = fit_tuple
+        ns_types: tuple[int, ...] = (0, 1, 2) if mod in non_sharp_set else (1,)
+        cal, rep = fit_and_gate_eg2_calibrator(
+            fit_logits=fz,
+            fit_targets=fy,
+            fit_qtypes=ft,
+            fit_weights=fw,
+            ood_splits=ood_map,
+            brier_weight=brier_weight,
+            l2_reg=l2_reg,
+            non_sharpening_types=ns_types,
+        )
+        if rep["gate_passed"]:
+            config_patch[ak] = [float(x) for x in cal.a.tolist()]
+            config_patch[bk] = [float(x) for x in cal.b.tolist()]
+        else:
+            config_patch[ak] = [0.0, 0.0, 0.0]
+            config_patch[bk] = [0.0, 0.0, 0.0]
+        modality_reports[mod] = {**rep, "config_keys": [ak, bk]}
+
+    text_ok = bool(modality_reports.get("text", {}).get("gate_passed"))
+    return config_patch, {
+        "schema_version": "eg2_modality_aware_calibration_v1",
+        "gate_passed": text_ok,
+        "config_patch": config_patch,
+        "modalities": modality_reports,
+    }
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -557,6 +650,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--extra-fit-parquet", type=Path, action="append", default=[])
     p.add_argument("--blocked-manifest", type=Path, action="append", default=[])
     p.add_argument("--allow-hf-mm", action="store_true", help="Also fit/OOD-test disjoint Vision, Audio & Omni AV splits.")
+    p.add_argument(
+        "--modality-aware",
+        action="store_true",
+        help="Fit & OOD-gate independent (cal_a/b, vision_cal_a/b, audio_cal_a/b, omni_cal_a/b) per modality.",
+    )
+    p.add_argument("--keep-audio-unscaled", action="store_true", help="With --modality-aware, set audio_cal_a/b=[0,0,0].")
     p.add_argument("--mm-pope-n", type=int, default=400)
     p.add_argument("--mm-aokvqa-n", type=int, default=400)
     p.add_argument("--mm-ai2d-n", type=int, default=300)
@@ -640,15 +739,54 @@ def main(argv: list[str] | None = None) -> int:
         if zs:
             ood_records[sname] = (zs, ys, ts)
 
-    final_cal, report = fit_and_gate_eg2_calibrator(
-        fit_logits=fit_z,
-        fit_targets=fit_y,
-        fit_qtypes=fit_t,
-        fit_weights=fit_w,
-        ood_splits=ood_records,
-        brier_weight=args.brier_weight,
-        l2_reg=args.l2_reg,
-    )
+    if args.modality_aware:
+        mod_map = {"text": "text", "vision": "vision", "audio": "audio", "omni": "omni_av", "omni_av": "omni_av"}
+        fit_by_mod: dict[str, tuple[list[list[float]], list[list[float]], list[int], list[float]]] = {}
+        for mod_key in ("text", "vision", "audio", "omni_av"):
+            idxs = [i for i, it in enumerate(fit_kept) if mod_map.get(str(it.get("domain", "text")), "text") == mod_key]
+            if idxs:
+                m_items = [fit_kept[i] for i in idxs]
+                fit_by_mod[mod_key] = (
+                    [fit_z[i] for i in idxs],
+                    [fit_y[i] for i in idxs],
+                    [fit_t[i] for i in idxs],
+                    _compute_group_balanced_weights(m_items),
+                )
+        ood_by_mod: dict[str, dict[str, tuple[Sequence[Sequence[float]], Sequence[Sequence[float]], Sequence[int]]]] = {
+            "text": {},
+            "vision": {},
+            "audio": {},
+            "omni_av": {},
+        }
+        for sname, rec in ood_records.items():
+            if sname == "vision_disjoint_ood":
+                ood_by_mod["vision"][sname] = rec
+            elif sname == "audio_disjoint_ood":
+                ood_by_mod["audio"][sname] = rec
+            elif sname == "omni_av_disjoint_ood":
+                ood_by_mod["omni_av"][sname] = rec
+            else:
+                ood_by_mod["text"][sname] = rec
+        config_patch, report = fit_modality_aware_eg2_calibrators(
+            fit_by_modality=fit_by_mod,
+            ood_splits_by_modality=ood_by_mod,
+            brier_weight=args.brier_weight,
+            l2_reg=args.l2_reg,
+            keep_unscaled_modalities=("audio",) if args.keep_audio_unscaled else (),
+        )
+        report["final_params"] = config_patch
+    else:
+        final_cal, report = fit_and_gate_eg2_calibrator(
+            fit_logits=fit_z,
+            fit_targets=fit_y,
+            fit_qtypes=fit_t,
+            fit_weights=fit_w,
+            ood_splits=ood_records,
+            brier_weight=args.brier_weight,
+            l2_reg=args.l2_reg,
+        )
+        config_patch = final_cal.to_dict()
+
     report["ckpt_dir"] = str(ckpt_dir)
     report["blocked_manifests"] = [str(Path(mp).expanduser()) for mp in args.blocked_manifest]
     report["blocked_fingerprint_count"] = len(blocked)
@@ -663,13 +801,13 @@ def main(argv: list[str] | None = None) -> int:
         if cfg_path.is_file() and not bak_path.exists():
             shutil.copy2(cfg_path, bak_path)
         cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cfg_data.update(final_cal.to_dict())
+        cfg_data.update(config_patch)
         cfg_path.write_text(json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8")
         report["config_written"] = True
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"verdict": report["verdict"], "final_params": report["final_params"], "config_written": report["config_written"]}))
+    print(json.dumps({"verdict": report.get("verdict", "MODALITY_AWARE"), "final_params": report["final_params"], "config_written": report["config_written"]}))
     return 0
 
 
