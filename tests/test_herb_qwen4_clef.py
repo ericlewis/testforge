@@ -18,19 +18,29 @@ for _p in (str(_ROOT / "src"), str(_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 from eval_qwen4_clef_fixed1k import (  # noqa: E402
+    build_arg_parser as build_eval_arg_parser,
     build_zero_shot_option_mapping,
     build_zero_shot_question_prompt,
+    classify_fixed1k_row_buckets,
     compute_subquestion_calibration_metrics,
+    predict_qwen4_clef_rows,
+    predict_qwen4_clef_rows_detailed,
+    run_qwen4_clef_packing_comparison,
     score_zero_shot_1tok_logprob_batch,
 )
 from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
+    CacheCloneError,
     DEFAULT_QWEN4_QSA_LAYERS,
     HerbQwen4Clef,
     HerbQwen4ClefConfig,
     build_qwen4_clef_param_groups,
+    clone_qwen4_cache,
     load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
+    prepare_qwen4_shared_prefix_row,
     save_qwen4_clef_checkpoint,
+    split_row_into_independent_questions,
+    verify_cache_clone_isolation,
 )
 from testforge.training.losses import audit_zero_wd_names, typed_proper_scoring_loss  # noqa: E402
 from train_eg2_text_kd import load_english_text_kd_corpus  # noqa: E402
@@ -615,3 +625,737 @@ def test_qwen4_overflow_truncate_split_and_singleton_skip(tmp_path: Path) -> Non
     )
     assert parsed.init_clef_ckpt == tmp_path
     assert parsed.start_step == 1000
+
+
+# ---------------------------------------------------------------------------
+# Realistic 40-layer Hybrid Linear (DeltaNet) + Full Attention Qwen4 Mock
+# ---------------------------------------------------------------------------
+
+
+class _MutableHybridLayerCache:
+    """Mutable per-layer cache simulating both `LinearAttentionLayer` (in-place copy_) & `DynamicCompressedLayer`."""
+
+    def __init__(self, layer_type: str) -> None:
+        self.layer_type = layer_type
+        self.conv_states: dict[int, torch.Tensor] = {}
+        self.recurrent_states: dict[int, torch.Tensor] = {}
+        self.keys: torch.Tensor | None = None
+        self.values: torch.Tensor | None = None
+        self.seq_len: int = 0
+
+
+class _MutableHybridCache:
+    """Mutable 40-layer Qwen4 hybrid cache where linear states update in-place via `.copy_()`."""
+
+    def __init__(self, layer_types: list[str]) -> None:
+        self.layers = [_MutableHybridLayerCache(lt) for lt in layer_types]
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return int(self.layers[layer_idx].seq_len)
+
+
+def _apply_rope_2d(x: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    """Deterministic RoPE rotation `[B, L, D]` indexed by `position_ids` (`[B, L]`)."""
+    half = x.shape[-1] // 2
+    freqs = torch.arange(half, device=x.device, dtype=torch.float32) * 0.1 + 0.05
+    angles = position_ids.float().unsqueeze(-1) * freqs.view(1, 1, half)
+    cos = torch.cos(angles).to(dtype=x.dtype)
+    sin = torch.sin(angles).to(dtype=x.dtype)
+    x1, x2 = x[..., :half], x[..., half : 2 * half]
+    rot = torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+    if rot.shape[-1] < x.shape[-1]:
+        rot = torch.cat([rot, x[..., 2 * half :]], dim=-1)
+    return rot
+
+
+class _HybridLinearDeltaNetLayer(nn.Module):
+    """Causal conv1d + gated recurrent state layer mutating `cache.layers[i]` in-place."""
+
+    def __init__(self, hidden_size: int, hc_count: int, layer_idx: int) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.hc_count = hc_count
+        self.layer_idx = layer_idx
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.k_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.v_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.g_proj = nn.Linear(hidden_size, 1, bias=True)
+        self.out_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(
+        self,
+        h_hc: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor,
+        cache: _MutableHybridCache | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = h_hc.shape
+        x = h_hc.unflatten(-1, (self.hc_count, self.hidden_size)).mean(dim=-2)
+        valid = attention_mask[:, -seq_len:].unsqueeze(-1).to(dtype=x.dtype)
+        x = x * valid
+
+        # Causal width-2 conv mixing with mutable conv_state
+        lc = cache.layers[self.layer_idx] if cache is not None else None
+        if lc is not None and 0 in lc.conv_states:
+            prev_conv = lc.conv_states[0]
+            x_cat = torch.cat([prev_conv, x], dim=1)
+            x_conv = 0.7 * x_cat[:, 1:] + 0.3 * x_cat[:, :-1]
+            # Mutate in-place to prove prefix cache isolation
+            lc.conv_states[0].copy_(x[:, -1:, :].detach())
+        else:
+            prev_zero = torch.zeros((bsz, 1, self.hidden_size), device=x.device, dtype=x.dtype)
+            x_cat = torch.cat([prev_zero, x], dim=1)
+            x_conv = 0.7 * x_cat[:, 1:] + 0.3 * x_cat[:, :-1]
+            if lc is not None:
+                lc.conv_states[0] = x[:, -1:, :].detach().clone()
+
+        q = self.q_proj(x_conv)
+        k = self.k_proj(x_conv) / (self.hidden_size ** 0.5)
+        v = self.v_proj(x_conv)
+        decay = torch.sigmoid(self.g_proj(x_conv)) * 0.9
+
+        if lc is not None and 0 in lc.recurrent_states:
+            rec = lc.recurrent_states[0].clone()
+        else:
+            rec = torch.zeros((bsz, self.hidden_size, self.hidden_size), device=x.device, dtype=x.dtype)
+
+        outs: list[torch.Tensor] = []
+        for t in range(seq_len):
+            m_t = valid[:, t : t + 1, :]  # [B, 1, 1]
+            d_t = decay[:, t : t + 1, :]  # [B, 1, 1]
+            upd = torch.bmm(k[:, t : t + 1, :].transpose(1, 2), v[:, t : t + 1, :])
+            rec = torch.where(m_t.bool(), rec * d_t + upd, rec)
+            o_t = torch.bmm(q[:, t : t + 1, :], rec)
+            outs.append(o_t)
+
+        if lc is not None:
+            if 0 in lc.recurrent_states:
+                lc.recurrent_states[0].copy_(rec.detach())
+            else:
+                lc.recurrent_states[0] = rec.detach().clone()
+            lc.seq_len += seq_len
+
+        delta_out = self.out_proj(torch.cat(outs, dim=1)) * valid
+        return h_hc + delta_out.repeat(1, 1, self.hc_count) * 0.1
+
+
+class _HybridFullAttentionQSALayer(nn.Module):
+    """Causal RoPE full-attention QSA layer updating mutable `cache.layers[i]` KV tensors."""
+
+    def __init__(self, hidden_size: int, hc_count: int, layer_idx: int) -> None:
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.hc_count = hc_count
+        self.layer_idx = layer_idx
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.k_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.v_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+
+    def forward(
+        self,
+        h_hc: torch.Tensor,
+        *,
+        position_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        cache: _MutableHybridCache | None = None,
+    ) -> torch.Tensor:
+        bsz, q_len, _ = h_hc.shape
+        x = h_hc.unflatten(-1, (self.hc_count, self.hidden_size)).mean(dim=-2)
+
+        q = _apply_rope_2d(self.q_proj(x), position_ids)
+        k_cur = _apply_rope_2d(self.k_proj(x), position_ids)
+        v_cur = self.v_proj(x)
+
+        if cache is not None:
+            lc = cache.layers[self.layer_idx]
+            if lc.keys is not None and lc.values is not None:
+                k_all = torch.cat([lc.keys, k_cur.detach()], dim=1)
+                v_all = torch.cat([lc.values, v_cur.detach()], dim=1)
+            else:
+                k_all = k_cur.detach().clone()
+                v_all = v_cur.detach().clone()
+            lc.keys = k_all
+            lc.values = v_all
+            lc.seq_len = int(k_all.shape[1])
+            past_len = int(k_all.shape[1]) - q_len
+        else:
+            k_all = k_cur
+            v_all = v_cur
+            past_len = 0
+
+        kv_len = int(k_all.shape[1])
+        scores = torch.matmul(q, k_all.transpose(-1, -2)) / (self.hidden_size ** 0.5)
+
+        q_pos = torch.arange(past_len, past_len + q_len, device=x.device).unsqueeze(1)
+        k_pos = torch.arange(kv_len, device=x.device).unsqueeze(0)
+        causal_ok = (k_pos <= q_pos).unsqueeze(0)  # [1, q_len, kv_len]
+        if attention_mask.shape[1] >= kv_len:
+            key_ok = attention_mask[:, -kv_len:].bool().unsqueeze(1)
+        else:
+            key_ok = torch.ones((bsz, 1, kv_len), dtype=torch.bool, device=x.device)
+        scores = scores.masked_fill(~(causal_ok & key_ok), -1e9)
+        attn = torch.softmax(scores, dim=-1)
+        ctx = torch.matmul(attn, v_all)
+        out = self.o_proj(ctx)
+        return h_hc + out.repeat(1, 1, self.hc_count) * 0.1
+
+
+class _HybridCausalQwen4LanguageModel(nn.Module):
+    def __init__(self, cfg: _ToyQwen4Config, vocab_size: int = 256) -> None:
+        super().__init__()
+        tcfg = cfg.text_config
+        self.cfg = tcfg
+        self.hc_count = tcfg.hc_count
+        self.embed_tokens = nn.Embedding(vocab_size, tcfg.hidden_size)
+        self.layers = nn.ModuleList(
+            [
+                _HybridFullAttentionQSALayer(tcfg.hidden_size, tcfg.hc_count, i)
+                if lt == "full_attention"
+                else _HybridLinearDeltaNetLayer(tcfg.hidden_size, tcfg.hc_count, i)
+                for i, lt in enumerate(tcfg.layer_types)
+            ]
+        )
+        self.hyper_connection_mixer = nn.Linear(tcfg.hidden_size * tcfg.hc_count, tcfg.hidden_size, bias=False)
+        self.call_log: list[dict[str, Any]] = []
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: _MutableHybridCache | None = None,
+        cache: _MutableHybridCache | None = None,
+        use_cache: bool = False,
+        **_kw: Any,
+    ) -> dict[str, Any]:
+        active_cache = cache if cache is not None else past_key_values
+        if use_cache and active_cache is None:
+            active_cache = _MutableHybridCache(list(self.cfg.layer_types))
+
+        bsz, seq_len = input_ids.shape
+        if attention_mask is None:
+            attention_mask = torch.ones((bsz, seq_len), dtype=torch.long, device=input_ids.device)
+        past_len = active_cache.get_seq_length(0) if active_cache is not None else 0
+        if position_ids is None:
+            position_ids = (
+                torch.arange(past_len, past_len + seq_len, dtype=torch.long, device=input_ids.device)
+                .unsqueeze(0)
+                .expand(bsz, -1)
+            )
+        elif position_ids.ndim == 3:
+            position_ids = position_ids[0]
+
+        self.call_log.append(
+            {
+                "seq_len": int(seq_len),
+                "has_cache": past_len > 0,
+                "past_len": int(past_len),
+                "pos_start": int(position_ids[0, 0].item()),
+                "pos_end": int(position_ids[0, -1].item()),
+            }
+        )
+
+        h = self.embed_tokens(input_ids).repeat(1, 1, self.hc_count)
+        for layer in self.layers:
+            if isinstance(layer, _HybridFullAttentionQSALayer):
+                h = layer(h, position_ids=position_ids, attention_mask=attention_mask, cache=active_cache)
+            else:
+                h = layer(h, attention_mask=attention_mask, cache=active_cache)
+        out = self.hyper_connection_mixer(h)
+        return {"last_hidden_state": out, "cache": active_cache if use_cache else None}
+
+
+class _HybridCausalQwen4Model(nn.Module):
+    def __init__(self, cfg: _ToyQwen4Config, vocab_size: int = 256) -> None:
+        super().__init__()
+        self.language_model = _HybridCausalQwen4LanguageModel(cfg, vocab_size=vocab_size)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Any = None,
+        use_cache: bool = False,
+        **_kw: Any,
+    ) -> dict[str, Any]:
+        return self.language_model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            **_kw,
+        )
+
+
+class _HybridCausalQwen4ForConditionalGeneration(nn.Module):
+    def __init__(self, cfg: _ToyQwen4Config | None = None, vocab_size: int = 256) -> None:
+        super().__init__()
+        self.config = cfg or _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+        self.model = _HybridCausalQwen4Model(self.config, vocab_size=vocab_size)
+        self.lm_head = nn.Linear(self.config.text_config.hidden_size, vocab_size, bias=False)
+        self.lm_head_calls = 0
+
+    def forward(self, input_ids: torch.LongTensor, attention_mask: torch.Tensor | None = None, **_kw: Any):
+        self.lm_head_calls += 1
+        out = self.model(input_ids=input_ids, attention_mask=attention_mask, **_kw)
+        logits = self.lm_head(out["last_hidden_state"])
+
+        class _Resp:
+            def __init__(self, l: torch.Tensor) -> None:
+                self.logits = l
+
+        return _Resp(logits)
+
+
+def test_qwen4_clef_packed_bleed_vs_independent_vs_shared_prefix_fork() -> None:
+    torch.manual_seed(42)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    state_text = "Shared contract telemetry: clause_1=active; clause_2=restricted; zone=west-4."
+    row_a = {
+        "state": state_text,
+        "questions": [
+            {"qid": "q0", "question": "Authorize clause 1 transfer?", "options": {"a": "Approve transfer", "b": "Deny transfer"}, "kind": "choice"},
+            {"qid": "q1", "question": "Is zone west-4 restricted?", "options": {"false": "No", "true": "Yes"}, "kind": "noul"},
+            {"qid": "q2", "question": "Risk tier for zone?", "options": {"0": "Low", "1": "Med", "2": "High"}, "kind": "score"},
+            {"qid": "q3", "question": "Primary fallback route?", "options": {"a": "Alpha", "b": "Beta", "c": "Gamma"}, "kind": "choice"},
+        ],
+    }
+    # Flip ONLY Question 0's text/options to prove causal bleed in packed vs 0.000000 in independent/fork.
+    row_b = {
+        "state": state_text,
+        "questions": [
+            {"qid": "q0", "question": "COMPLETELY ALTERED QUESTION ZERO WITH EXTRA TOKENS AND DIFFERENT TEXT!", "options": {"a": "Override everything", "b": "Abort immediately"}, "kind": "choice"},
+            *row_a["questions"][1:],
+        ],
+    }
+
+    # 1. Packed shows causal cross-question sensitivity on Q1..Q3 when Q0 flips
+    det_packed_a = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_a], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="packed"
+    )
+    det_packed_b = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_b], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="packed"
+    )
+    packed_q1_3_diff = max(
+        abs(va - vb)
+        for la, lb in zip(det_packed_a["logits"][0][1:], det_packed_b["logits"][0][1:])
+        for va, vb in zip(la, lb)
+    )
+    assert packed_q1_3_diff > 1e-3, f"Expected causal cross-Q bleed in packed mode, got {packed_q1_3_diff}"
+
+    # 2. Independent gives exact 0.000000 cross-question bleed on Q1..Q3 (batch_size=1) and <=1e-5 when batched
+    det_ind_a = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_a], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="independent"
+    )
+    det_ind_b = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_b], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="independent"
+    )
+    ind_q1_3_diff = max(
+        abs(va - vb)
+        for la, lb in zip(det_ind_a["logits"][0][1:], det_ind_b["logits"][0][1:])
+        for va, vb in zip(la, lb)
+    )
+    assert ind_q1_3_diff == 0.0
+    det_ind_batched = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_a], device=torch.device("cpu"), batch_size=2, apply_calibration=False, eval_packing_mode="independent"
+    )
+    ind_batched_diff = max(
+        abs(va - vb)
+        for la, lb in zip(det_ind_a["logits"][0], det_ind_batched["logits"][0])
+        for va, vb in zip(la, lb)
+    )
+    assert ind_batched_diff <= 1e-5
+
+    # 3. Shared-prefix fork: prefill [STATE] ONCE, fork M=4 branches with exact position_ids, match independent atol <= 1e-4
+    bb.model.language_model.call_log.clear()
+    prep = prepare_qwen4_shared_prefix_row(proc, row_a)
+    state_len = int(prep["l_common"])
+    assert state_len > len("Context:\n")
+
+    # Spy on prefix_cache directly during shared_prefix_fork to verify zero post-branch mutation
+    orig_cached_fn = clef.forward_backbone_qsa_cached
+    captured_prefix_snapshots: list[tuple[Any, list[tuple[Any, Any, Any, Any, int]]]] = []
+
+    def _spy_cached(model_inputs, *, use_cache: bool = True, cache: Any = None):
+        taps, out_cache, rd = orig_cached_fn(model_inputs, use_cache=use_cache, cache=cache)
+        if cache is None and out_cache is not None:
+            snap = [
+                (
+                    lc.conv_states[0].clone() if 0 in lc.conv_states else None,
+                    lc.recurrent_states[0].clone() if 0 in lc.recurrent_states else None,
+                    lc.keys.clone() if lc.keys is not None else None,
+                    lc.values.clone() if lc.values is not None else None,
+                    int(lc.seq_len),
+                )
+                for lc in out_cache.layers
+            ]
+            captured_prefix_snapshots.append((out_cache, snap))
+        return taps, out_cache, rd
+
+    clef.forward_backbone_qsa_cached = _spy_cached  # type: ignore[method-assign]
+    try:
+        det_fork_a = predict_qwen4_clef_rows_detailed(
+            clef, proc, [row_a], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="shared_prefix_fork"
+        )
+    finally:
+        clef.forward_backbone_qsa_cached = orig_cached_fn  # type: ignore[method-assign]
+
+    assert len(captured_prefix_snapshots) == 1
+    prefix_cache_obj, prefix_snap = captured_prefix_snapshots[0]
+    for lc, (cs0, rs0, ks, vs, slen) in zip(prefix_cache_obj.layers, prefix_snap):
+        assert int(lc.seq_len) == slen
+        if cs0 is not None:
+            assert torch.equal(lc.conv_states[0], cs0)
+        if rs0 is not None:
+            assert torch.equal(lc.recurrent_states[0], rs0)
+        if ks is not None:
+            assert torch.equal(lc.keys, ks)
+        if vs is not None:
+            assert torch.equal(lc.values, vs)
+    assert det_fork_a["cache_fallback_rows"] == 0
+    calls = list(bb.model.language_model.call_log)
+    prefix_calls = [c for c in calls if not c["has_cache"]]
+    branch_calls = [c for c in calls if c["has_cache"]]
+    assert len(prefix_calls) == 1
+    assert prefix_calls[0]["seq_len"] == state_len
+    assert prefix_calls[0]["pos_start"] == 0
+    assert prefix_calls[0]["pos_end"] == state_len - 1
+    assert len(branch_calls) == 4
+    for c in branch_calls:
+        assert c["past_len"] == state_len
+        assert c["pos_start"] == state_len
+        assert c["pos_end"] == state_len + c["seq_len"] - 1
+
+    # Mathematically identical logits to `independent` (atol <= 1e-4)
+    max_ind_fork_diff = max(
+        abs(va - vb)
+        for la, lb in zip(det_ind_a["logits"][0], det_fork_a["logits"][0])
+        for va, vb in zip(la, lb)
+    )
+    assert max_ind_fork_diff <= 1e-4, f"Expected independent vs shared_prefix_fork <= 1e-4, got {max_ind_fork_diff}"
+
+    # Also verify 0.000000 cross-Q bleed in shared_prefix_fork when Q0 flips
+    det_fork_b = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_b], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="shared_prefix_fork"
+    )
+    fork_q1_3_diff = max(
+        abs(va - vb)
+        for la, lb in zip(det_fork_a["logits"][0][1:], det_fork_b["logits"][0][1:])
+        for va, vb in zip(la, lb)
+    )
+    assert fork_q1_3_diff == 0.0
+    assert bb.lm_head_calls == 0
+
+
+def test_qwen4_cache_clone_safety_invariants_and_fallback() -> None:
+    torch.manual_seed(11)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    # 1. Mutable cache clone isolation: mutating cloned tensor storage never touches original
+    orig_cache = _MutableHybridCache(list(cfg_bb.text_config.layer_types))
+    orig_cache.layers[0].conv_states[0] = torch.ones((1, 1, 24))
+    orig_cache.layers[0].recurrent_states[0] = torch.ones((1, 24, 24)) * 2.0
+    orig_cache.layers[3].keys = torch.ones((1, 5, 24)) * 3.0
+    orig_cache.layers[3].values = torch.ones((1, 5, 24)) * 4.0
+    cloned_cache = clone_qwen4_cache(orig_cache)
+    n_verified = verify_cache_clone_isolation(orig_cache, cloned_cache)
+    assert n_verified >= 4
+    cloned_cache.layers[0].conv_states[0].zero_()
+    cloned_cache.layers[0].recurrent_states[0].add_(99.0)
+    assert torch.all(orig_cache.layers[0].conv_states[0] == 1.0)
+    assert torch.all(orig_cache.layers[0].recurrent_states[0] == 2.0)
+
+    # 2. Broken / aliasing / opaque cache objects fail closed with CacheCloneError
+    class _BrokenSelfClone:
+        def __init__(self) -> None:
+            self.tensor = torch.ones((1, 4))
+
+        def clone(self):
+            return self
+
+    with pytest.raises(CacheCloneError, match="same object identity"):
+        clone_qwen4_cache(_BrokenSelfClone())
+
+    class _BrokenShallowClone:
+        def __init__(self, t: torch.Tensor) -> None:
+            self.tensor = t
+
+        def clone(self):
+            return _BrokenShallowClone(self.tensor)
+
+    with pytest.raises(CacheCloneError, match="shares .* tensor storage"):
+        clone_qwen4_cache(_BrokenShallowClone(torch.ones((1, 4))))
+
+    class _OpaqueNoTensors:
+        pass
+
+    with pytest.raises(CacheCloneError, match="zero non-empty tensors"):
+        clone_qwen4_cache(_OpaqueNoTensors())
+
+    # 3. Backbone returning un-clonable/None cache raises when fallback=False and falls back cleanly when True
+    class _NoCacheTrunk(nn.Module):
+        def __init__(self, inner: _HybridCausalQwen4Model) -> None:
+            super().__init__()
+            self.language_model = inner.language_model
+
+        def forward(self, input_ids: torch.LongTensor, attention_mask: torch.Tensor | None = None, **_kw: Any):
+            res = self.language_model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            return {"last_hidden_state": res["last_hidden_state"], "cache": None}
+
+    bb_nocache = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    bb_nocache.load_state_dict(bb.state_dict())
+    bb_nocache.model = _NoCacheTrunk(bb_nocache.model)
+    clef_nc = HerbQwen4Clef(bb_nocache, clef.config).eval()
+    clef_nc.head.load_state_dict(clef.head.state_dict())
+
+    row = {
+        "state": "Prefix context for fallback verification.",
+        "questions": [
+            {"qid": "q0", "question": "First choice?", "options": {"a": "Yes", "b": "No"}, "kind": "choice"},
+            {"qid": "q1", "question": "Second choice?", "options": {"a": "Left", "b": "Right"}, "kind": "choice"},
+        ],
+    }
+    prep = prepare_qwen4_shared_prefix_row(proc, row)
+    with pytest.raises(CacheCloneError):
+        clef_nc.forward_shared_prefix_fork(
+            prefix_inputs=prep["prefix_inputs"],
+            suffix_inputs_list=prep["suffix_inputs_list"],
+            question_spans=prep["question_spans"],
+            option_spans=prep["option_spans"],
+            q_types=prep["q_types"],
+            fallback_to_independent=False,
+            independent_batches=prep["independent_batches"],
+        )
+
+    fb_res = clef_nc.forward_shared_prefix_fork(
+        prefix_inputs=prep["prefix_inputs"],
+        suffix_inputs_list=prep["suffix_inputs_list"],
+        question_spans=prep["question_spans"],
+        option_spans=prep["option_spans"],
+        q_types=prep["q_types"],
+        fallback_to_independent=True,
+        independent_batches=prep["independent_batches"],
+    )
+    assert fb_res["cache_fallback"] is True
+    ind_ref = clef_nc.forward_independent(prep["independent_batches"])
+    assert torch.allclose(fb_res["logits"], ind_ref["logits"], atol=1e-6)
+
+
+def test_qwen4_eval_packing_modes_and_compare_breakout_controls(tmp_path: Path) -> None:
+    torch.manual_seed(19)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    # Verify CLI arg parser accepts all 4 packing modes
+    for mode in ("packed", "independent", "shared_prefix_fork", "compare"):
+        parsed = build_eval_arg_parser().parse_args(
+            [
+                "--fixed1k", str(tmp_path / "f1k.jsonl.gz"),
+                "--out-dir", str(tmp_path / "out"),
+                "--out-json", str(tmp_path / "out.json"),
+                "--eval-packing-mode", mode,
+            ]
+        )
+        assert parsed.eval_packing_mode == mode
+
+    # Build mixed panel matching fixed-1k structure: multi_q (ACOS, ContractNLI, BFCL) + matched 1q_short / 1q_long controls
+    fixed1k_rows: list[dict[str, Any]] = [
+        {
+            "_evaluation": {"run_id": "acos_1", "dataset": "ACOS", "catalog_id": 101},
+            "state": "Review: Laptop fan is noisy during compile but battery life is outstanding.",
+            "questions": {
+                f"q{i}": {
+                    "type": "choice",
+                    "instructions": f"Aspect sentiment {i}?",
+                    "criteria": {"neg": "Negative", "neu": "Neutral", "pos": "Positive"},
+                }
+                for i in range(6)
+            },
+            "expected": {f"q{i}": "pos" for i in range(6)},
+        },
+        {
+            "_evaluation": {"run_id": "cnli_1", "dataset": "ContractNLI", "catalog_id": 102},
+            "state": "NDA Clause: Receiving Party shall not disclose Confidential Information to third parties.",
+            "questions": {
+                f"q{i}": {
+                    "type": "choice",
+                    "instructions": f"Does NDA prohibit disclosure scenario {i}?",
+                    "criteria": {"entail": "Entailment", "contra": "Contradiction", "neutral": "Not mentioned"},
+                }
+                for i in range(4)
+            },
+            "expected": {f"q{i}": "entail" for i in range(4)},
+        },
+        {
+            "_evaluation": {"run_id": "bfcl_1", "dataset": "BFCL", "catalog_id": 33},
+            "state": "Tool call request: get_weather(city='Boston', unit='celsius')",
+            "questions": {
+                "q0": {"type": "choice", "instructions": "Select function?", "criteria": {"get_weather": "get_weather", "get_time": "get_time"}},
+                "q1": {"type": "noul", "instructions": "Is unit celsius valid?"},
+                "q2": {"type": "choice", "instructions": "Select city arg?", "criteria": {"Boston": "Boston", "Seattle": "Seattle"}},
+            },
+            "expected": {"q0": "get_weather", "q1": True, "q2": "Boston"},
+        },
+        # Short 1q controls
+        {
+            "_evaluation": {"run_id": "short_mmlu", "dataset": "MMLU-Pro", "catalog_id": 103},
+            "state": "Brief note.",
+            "questions": {"q0": {"type": "choice", "instructions": "Pick A?", "criteria": {"a": "Alpha", "b": "Beta"}}},
+            "expected": {"q0": "a"},
+        },
+        {
+            "_evaluation": {"run_id": "short_gsm", "dataset": "GSM8K", "catalog_id": 104},
+            "state": "2 + 2 = 4.",
+            "questions": {"q0": {"type": "choice", "instructions": "Sum?", "criteria": {"4": "Four", "5": "Five"}}},
+            "expected": {"q0": "4"},
+        },
+        # Long 1q controls
+        {
+            "_evaluation": {"run_id": "long_mmlu", "dataset": "MMLU-Pro", "catalog_id": 103},
+            "state": " ".join([f"Long telemetry context segment {i} nominal." for i in range(12)]),
+            "questions": {"q0": {"type": "choice", "instructions": "Status?", "criteria": {"ok": "Nominal", "err": "Fault"}}},
+            "expected": {"q0": "ok"},
+        },
+        {
+            "_evaluation": {"run_id": "long_hover", "dataset": "HoVer claim verification", "catalog_id": 105},
+            "state": " ".join([f"Evidence paragraph sentence {i} supports verification." for i in range(15)]),
+            "questions": {"q0": {"type": "noul", "instructions": "Claim supported?"}},
+            "expected": {"q0": True},
+        },
+    ]
+
+    buckets = classify_fixed1k_row_buckets(fixed1k_rows)
+    assert len(buckets["buckets"]["multi_q"]) == 3
+    assert len(buckets["buckets"]["1q_short"]) == 2
+    assert len(buckets["buckets"]["1q_long"]) == 2
+
+    cmp_rep = run_qwen4_clef_packing_comparison(
+        clef,
+        proc,
+        fixed1k_rows,
+        device=torch.device("cpu"),
+        max_seq_len=4096,
+        batch_size=2,
+        out_dir=tmp_path / "cmp_out",
+    )
+    assert cmp_rep["modes_evaluated"] == ["packed", "independent", "shared_prefix_fork"]
+    sb = cmp_rep["slice_breakout"]
+    assert sb["multi_q"]["n_rows"] == 3 and sb["multi_q"]["n_fields"] == 13
+    assert sb["1q_short"]["n_rows"] == 2 and sb["1q_short"]["n_fields"] == 2
+    assert sb["1q_long"]["n_rows"] == 2 and sb["1q_long"]["n_fields"] == 2
+    assert set(sb["multi_q"]["per_dataset"].keys()) == {"ACOS", "BFCL", "ContractNLI"}
+
+    # 1q controls match identically across packed / independent / shared_prefix_fork
+    for b1q in ("1q_short", "1q_long"):
+        assert sb[b1q]["deltas"]["independent_minus_packed"]["macro_row_score_delta"] == 0.0
+        assert sb[b1q]["deltas"]["shared_prefix_fork_minus_independent"]["macro_row_score_delta"] == 0.0
+
+    # Parity check between independent and shared_prefix_fork across ALL rows & slices
+    parity = cmp_rep["parity_independent_vs_shared_prefix_fork"]
+    assert parity["n_questions_compared"] == 17
+    assert parity["max_abs_logit_diff"] <= 1e-4
+    assert parity["all_close_1e4"] is True
+    assert len(cmp_rep["per_row_deltas"]) == len(fixed1k_rows)
+
+    # Verify predict_qwen4_clef_rows wrapper passes eval_packing_mode cleanly
+    probs_ind, lat_ind = predict_qwen4_clef_rows(
+        clef, proc, [{"state": r["state"], "questions": [{"qid": k, "question": v["instructions"], "options": v.get("criteria") or {"false": "No", "true": "Yes"}, "kind": v["type"]} for k, v in r["questions"].items()]} for r in fixed1k_rows],
+        device=torch.device("cpu"), batch_size=2, eval_packing_mode="independent",
+    )
+    probs_fork, _ = predict_qwen4_clef_rows(
+        clef, proc, [{"state": r["state"], "questions": [{"qid": k, "question": v["instructions"], "options": v.get("criteria") or {"false": "No", "true": "Yes"}, "kind": v["type"]} for k, v in r["questions"].items()]} for r in fixed1k_rows],
+        device=torch.device("cpu"), batch_size=2, eval_packing_mode="shared_prefix_fork",
+    )
+    assert len(probs_ind) == len(probs_fork) == len(fixed1k_rows)
+    assert len(lat_ind) == len(fixed1k_rows)
+
+
+def test_qwen4_real_transformers_dynamic_cache_shared_prefix_fork() -> None:
+    """Verify real `transformers==5.26.0` `Qwen4MoeForConditionalGeneration` (`DynamicCache` + `LinearAttentionLayer` + `DynamicCompressedLayer` + `PLE`)."""
+    qwen4_cfg_mod = pytest.importorskip("transformers.models.qwen4_moe.configuration_qwen4_moe")
+    qwen4_mod = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+
+    tcfg = qwen4_cfg_mod.Qwen4MoeTextConfig(
+        vocab_size=256,
+        hidden_size=32,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        hc_count=4,
+        hc_lowrank=8,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        ple_layer_ids=[1, 2, 3],
+        ple_embed_dim=32,
+        heads_per_ngram=2,
+        ngram_size=3,
+        ngram_vocab_size_base=64,
+        make_ngram_vocab_size_divisible_by=16,
+        eos_token_id=2,
+        pad_token_id=0,
+    )
+    bb_cfg = qwen4_cfg_mod.Qwen4MoeConfig(
+        text_config=tcfg.to_dict(),
+        vision_config={"depth": 1, "hidden_size": 16, "intermediate_size": 32, "num_heads": 2, "out_hidden_size": 32},
+    )
+    torch.manual_seed(101)
+    bb = qwen4_mod.Qwen4MoeForConditionalGeneration(bb_cfg).eval()
+    clef_cfg = HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48)
+    clef = HerbQwen4Clef(bb, clef_cfg).eval()
+    proc = _MockQwen4Processor()
+
+    row = {
+        "state": "Real Qwen4Moe DynamicCache shared state context with non-aligned token count.",
+        "questions": [
+            {"qid": "q0", "question": "Check branch zero?", "options": {"a": "Option A", "b": "Option B"}, "kind": "choice"},
+            {"qid": "q1", "question": "Check branch one?", "options": {"a": "Yes", "b": "No", "c": "Maybe"}, "kind": "choice"},
+            {"qid": "q2", "question": "Verify boolean condition?", "options": {"false": "False", "true": "True"}, "kind": "noul"},
+        ],
+    }
+    res_ind = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="independent"
+    )
+    res_fork = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row], device=torch.device("cpu"), batch_size=1, apply_calibration=False, eval_packing_mode="shared_prefix_fork"
+    )
+    assert res_fork["cache_fallback_rows"] == 0
+    max_diff = max(
+        abs(va - vb)
+        for la, lb in zip(res_ind["logits"][0], res_fork["logits"][0])
+        for va, vb in zip(la, lb)
+    )
+    assert max_diff <= 1e-4, f"Real Qwen4Moe DynamicCache parity diff {max_diff} > 1e-4"

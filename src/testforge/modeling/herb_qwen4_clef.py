@@ -17,11 +17,11 @@ generation and zero ``lm_head`` computation:
 
 from __future__ import annotations
 
+import collections
 import inspect
 import json
 import math
 import re
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -174,6 +174,227 @@ def _filter_forward_kwargs(module: nn.Module, raw_kwargs: Mapping[str, Any]) -> 
     return clean
 
 
+class CacheCloneError(RuntimeError):
+    """Raised when a backbone cache/past_key_values snapshot cannot be cloned or verified isolated."""
+
+
+_IMMUTABLE_CACHE_ATOMS = (type(None), bool, int, float, str, bytes, torch.dtype, torch.device, type)
+
+
+def _tensor_storage_ptr(t: torch.Tensor) -> int:
+    try:
+        return int(t.untyped_storage().data_ptr())
+    except Exception:
+        return int(t.storage().data_ptr())
+
+
+def _iter_slots(obj: Any) -> list[str]:
+    slots: list[str] = []
+    for cls in type(obj).__mro__:
+        raw = cls.__dict__.get("__slots__", ())
+        if isinstance(raw, str):
+            slots.append(raw)
+        elif raw:
+            slots.extend(str(s) for s in raw if s not in ("__dict__", "__weakref__"))
+    return slots
+
+
+def _collect_cache_state(root: Any) -> tuple[list[tuple[int, tuple[int, ...]]], set[int]]:
+    """Collect non-empty tensor storage pointers and mutable container object IDs recursively."""
+    nonempty_ptrs: list[tuple[int, tuple[int, ...]]] = []
+    mutable_ids: set[int] = set()
+    visited: set[int] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, _IMMUTABLE_CACHE_ATOMS):
+            return
+        if isinstance(obj, torch.Tensor):
+            if obj.numel() > 0:
+                nonempty_ptrs.append((_tensor_storage_ptr(obj), tuple(int(d) for d in obj.shape)))
+            return
+        oid = id(obj)
+        if oid in visited:
+            return
+        visited.add(oid)
+        if isinstance(obj, tuple):
+            for item in obj:
+                _walk(item)
+            return
+        if isinstance(obj, list):
+            mutable_ids.add(oid)
+            for item in obj:
+                _walk(item)
+            return
+        if isinstance(obj, dict):
+            mutable_ids.add(oid)
+            for k, v in obj.items():
+                _walk(k)
+                _walk(v)
+            return
+        if isinstance(obj, set):
+            mutable_ids.add(oid)
+            for item in obj:
+                _walk(item)
+            return
+        if isinstance(obj, nn.Module) or callable(obj):
+            raise CacheCloneError(f"Unsupported non-data object inside cache: {type(obj).__name__}")
+        has_state = hasattr(obj, "__dict__") or bool(_iter_slots(obj))
+        if not has_state:
+            raise CacheCloneError(f"Opaque non-inspectable cache object type: {type(obj).__name__}")
+        mutable_ids.add(oid)
+        if hasattr(obj, "__dict__"):
+            for v in obj.__dict__.values():
+                _walk(v)
+        for sname in _iter_slots(obj):
+            if hasattr(obj, sname):
+                _walk(getattr(obj, sname))
+
+    _walk(root)
+    return nonempty_ptrs, mutable_ids
+
+
+def verify_cache_clone_isolation(original: Any, cloned: Any) -> int:
+    """Verify `cloned` shares zero non-empty tensor storage or mutable containers with `original`."""
+    if original is None or cloned is None:
+        raise CacheCloneError("Cache object is None; cannot verify cache isolation.")
+    if cloned is original and not isinstance(original, tuple):
+        raise CacheCloneError(f"Cache clone returned same object identity ({type(original).__name__}).")
+
+    orig_ptrs, orig_mut = _collect_cache_state(original)
+    clone_ptrs, clone_mut = _collect_cache_state(cloned)
+
+    if not orig_ptrs:
+        raise CacheCloneError(
+            f"Cache object {type(original).__name__} exposed zero non-empty tensors; cannot verify isolation."
+        )
+    if len(orig_ptrs) != len(clone_ptrs):
+        raise CacheCloneError(
+            f"Cloned cache tensor count mismatch ({len(clone_ptrs)} != {len(orig_ptrs)}) for {type(original).__name__}."
+        )
+    shared_ptrs = {ptr for ptr, _ in orig_ptrs} & {ptr for ptr, _ in clone_ptrs}
+    if shared_ptrs:
+        raise CacheCloneError(
+            f"Cloned cache {type(original).__name__} shares {len(shared_ptrs)} tensor storage buffer(s) with prefix cache."
+        )
+    shared_mut = orig_mut & clone_mut
+    if shared_mut:
+        raise CacheCloneError(
+            f"Cloned cache {type(original).__name__} shares {len(shared_mut)} mutable container(s) with prefix cache."
+        )
+    return len(clone_ptrs)
+
+
+def clone_qwen4_cache(cache: Any) -> Any:
+    """Deep-clone a Qwen4 KV + GatedDeltaNet/PLE/QSA cache and strictly verify storage isolation."""
+    if cache is None:
+        raise CacheCloneError("Cannot clone None cache.")
+
+    clone_fn = getattr(cache, "clone", None)
+    if callable(clone_fn):
+        cloned = clone_fn()
+        verify_cache_clone_isolation(cache, cloned)
+        return cloned
+
+    memo: dict[int, Any] = {}
+
+    def _clone(obj: Any) -> Any:
+        if isinstance(obj, _IMMUTABLE_CACHE_ATOMS):
+            return obj
+        if isinstance(obj, torch.Tensor):
+            return obj.detach().clone()
+        oid = id(obj)
+        if oid in memo:
+            return memo[oid]
+        if isinstance(obj, tuple):
+            vals = [_clone(x) for x in obj]
+            if hasattr(obj, "_fields"):
+                res = type(obj)(*vals)
+            else:
+                res = tuple(vals)
+            memo[oid] = res
+            return res
+        if isinstance(obj, list):
+            res_l: list[Any] = []
+            memo[oid] = res_l
+            res_l.extend(_clone(x) for x in obj)
+            return res_l
+        if isinstance(obj, collections.defaultdict):
+            res_dd = collections.defaultdict(obj.default_factory)
+            memo[oid] = res_dd
+            for k, v in obj.items():
+                res_dd[_clone(k)] = _clone(v)
+            return res_dd
+        if isinstance(obj, dict):
+            res_d: dict[Any, Any] = {}
+            memo[oid] = res_d
+            for k, v in obj.items():
+                res_d[_clone(k)] = _clone(v)
+            return res_d
+        if isinstance(obj, set):
+            res_s = {_clone(x) for x in obj}
+            memo[oid] = res_s
+            return res_s
+        if isinstance(obj, nn.Module) or callable(obj):
+            raise CacheCloneError(f"Cannot clone non-data object inside cache: {type(obj).__name__}")
+
+        cls = type(obj)
+        slots = _iter_slots(obj)
+        if not hasattr(obj, "__dict__") and not slots:
+            raise CacheCloneError(f"Cannot clone opaque cache object of type {cls.__name__}")
+        try:
+            new_obj = cls.__new__(cls)
+        except Exception as exc:
+            raise CacheCloneError(f"Failed to allocate cloned {cls.__name__}: {exc}") from exc
+        memo[oid] = new_obj
+        if hasattr(obj, "__dict__"):
+            for k, v in obj.__dict__.items():
+                setattr(new_obj, k, _clone(v))
+        for sname in slots:
+            if hasattr(obj, sname):
+                setattr(new_obj, sname, _clone(getattr(obj, sname)))
+        return new_obj
+
+    cloned = _clone(cache)
+    verify_cache_clone_isolation(cache, cloned)
+    return cloned
+
+
+def _bind_cache_kwarg(trunk: nn.Module, fwd_kwargs: dict[str, Any], cache_obj: Any) -> dict[str, Any]:
+    """Bind `cache_obj` to `cache` (`transformers>=5.26`) or `past_key_values` cleanly."""
+    out = dict(fwd_kwargs)
+    if cache_obj is None:
+        return out
+    try:
+        params = inspect.signature(trunk.forward).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "cache" in params:
+        out.pop("past_key_values", None)
+        out["cache"] = cache_obj
+    elif "past_key_values" in params:
+        out.pop("cache", None)
+        out["past_key_values"] = cache_obj
+    else:
+        out["past_key_values"] = cache_obj
+    return out
+
+
+def _extract_cache_from_output(out: Any) -> Any:
+    """Extract cache/past_key_values from HuggingFace `ModelOutput`, mapping, or custom object."""
+    cache = getattr(out, "cache", None)
+    if cache is not None:
+        return cache
+    cache = getattr(out, "past_key_values", None)
+    if cache is not None:
+        return cache
+    if isinstance(out, Mapping):
+        if out.get("cache") is not None:
+            return out.get("cache")
+        if out.get("past_key_values") is not None:
+            return out.get("past_key_values")
+    return None
+
+
 class HerbQwen4Clef(nn.Module):
     """Frozen Qwen4-35B-A3B QSA-tapped backbone paired with FP32 ``HybridSetAttentionHead``."""
 
@@ -234,8 +455,14 @@ class HerbQwen4Clef(nn.Module):
             "head_trainable": int(head_trainable),
         }
 
-    def forward_backbone_qsa(self, model_inputs: Mapping[str, Any]) -> list[torch.Tensor]:
-        """Run ``Qwen4MoeModel`` under ``torch.no_grad()``, hooking strictly the QSA layers."""
+    def forward_backbone_qsa_cached(
+        self,
+        model_inputs: Mapping[str, Any],
+        *,
+        use_cache: bool = True,
+        cache: Any = None,
+    ) -> tuple[list[torch.Tensor], Any, int]:
+        """Run ``Qwen4MoeModel`` under ``torch.no_grad()``, hooking QSA layers and optionally capturing cache."""
         trunk = resolve_qwen4_model_trunk(self.backbone)
         layers = resolve_qwen4_text_layers(self.backbone)
         qsa_indices = list(self.config.qsa_layer_indices)
@@ -253,20 +480,20 @@ class HerbQwen4Clef(nn.Module):
 
             return _hook
 
-        fwd_kwargs = _filter_forward_kwargs(
-            trunk,
-            {
-                **model_inputs,
-                "output_hidden_states": False,
-                "use_cache": False,
-                "return_dict": True,
-            },
-        )
+        raw_kwargs: dict[str, Any] = {
+            **model_inputs,
+            "output_hidden_states": False,
+            "use_cache": bool(use_cache),
+            "return_dict": True,
+        }
+        if cache is not None:
+            raw_kwargs = _bind_cache_kwarg(trunk, raw_kwargs, cache)
+        fwd_kwargs = _filter_forward_kwargs(trunk, raw_kwargs)
         try:
             for idx in qsa_indices:
                 handles.append(layers[idx].register_forward_hook(_make_hook(idx)))
             with torch.no_grad():
-                trunk(**fwd_kwargs)
+                out = trunk(**fwd_kwargs)
         finally:
             for h in handles:
                 h.remove()
@@ -274,7 +501,79 @@ class HerbQwen4Clef(nn.Module):
         missing = [idx for idx in qsa_indices if idx not in captured]
         if missing:
             raise RuntimeError(f"QSA forward hooks did not capture expected layers: {missing}")
-        return [captured[idx] for idx in qsa_indices]
+
+        out_cache = _extract_cache_from_output(out) if use_cache else None
+        has_mm = any(
+            model_inputs.get(k) is not None
+            for k in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw")
+        )
+        raw_rd = getattr(trunk, "rope_deltas", None) if (has_mm and cache is None) else None
+        rope_delta = int(raw_rd.reshape(-1)[0].item()) if raw_rd is not None else 0
+        return [captured[idx] for idx in qsa_indices], out_cache, rope_delta
+
+    def forward_backbone_qsa(self, model_inputs: Mapping[str, Any]) -> list[torch.Tensor]:
+        """Run ``Qwen4MoeModel`` under ``torch.no_grad()``, hooking strictly the QSA layers."""
+        taps, _, _ = self.forward_backbone_qsa_cached(model_inputs, use_cache=False, cache=None)
+        return taps
+
+    def _pool_question_from_row_taps(
+        self,
+        row_taps: Sequence[torch.Tensor],
+        q_span: tuple[int, int],
+        o_spans: Sequence[tuple[int, int]],
+        q_type_row: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Mix 10-layer QSA taps in FP32 and pool one question + its options."""
+        scalar_mix = self.head.scalar_mix
+        assert scalar_mix is not None
+        seq_h = scalar_mix(list(row_taps), q_types=q_type_row)[0].float()
+        q_vec = self.head.span_pool.pool_spans(seq_h, [q_span], role="question")[0]
+        o_list = list(o_spans)
+        if o_list:
+            o_vecs = self.head.span_pool.pool_spans(seq_h, o_list, role="option")
+        else:
+            o_vecs = seq_h.new_zeros((0, int(self.config.text_hidden_size)), dtype=torch.float32)
+        return q_vec, o_vecs
+
+    def _score_pooled_questions(
+        self,
+        q_vecs_list: Sequence[torch.Tensor],
+        o_vecs_list: Sequence[torch.Tensor],
+        q_types: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Assemble padded `[Q, max_k, H]` option tensors and score with `self.head.score_pooled`."""
+        head_dev = next(self.head.parameters()).device
+        q_count = len(q_vecs_list)
+        h_dim = int(self.config.text_hidden_size)
+        max_k = max((int(ov.shape[0]) for ov in o_vecs_list), default=1)
+        qt = q_types.to(device=head_dev, dtype=torch.long).view(-1)
+        if int(qt.shape[0]) != q_count:
+            raise ValueError(f"q_types length {int(qt.shape[0])} != q_count={q_count}")
+
+        if q_count == 0:
+            empty_logits = torch.zeros((0, max_k), dtype=torch.float32, device=head_dev)
+            empty_mask = torch.zeros((0, max_k), dtype=torch.bool, device=head_dev)
+            empty_n = torch.zeros((0,), dtype=torch.long, device=head_dev)
+            return {"logits": empty_logits, "opt_mask": empty_mask, "q_types": qt, "q_num_opts": empty_n}
+
+        q_vecs = torch.stack([qv.to(device=head_dev, dtype=torch.float32) for qv in q_vecs_list], dim=0)
+        o_vecs = q_vecs.new_zeros((q_count, max_k, h_dim), dtype=torch.float32)
+        opt_mask = torch.zeros((q_count, max_k), dtype=torch.bool, device=head_dev)
+        q_num_opts = torch.zeros((q_count,), dtype=torch.long, device=head_dev)
+        for qi, ov in enumerate(o_vecs_list):
+            k_i = int(ov.shape[0])
+            q_num_opts[qi] = k_i
+            if k_i > 0:
+                o_vecs[qi, :k_i] = ov.to(device=head_dev, dtype=torch.float32)
+                opt_mask[qi, :k_i] = True
+
+        logits = self.head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
+        return {
+            "logits": logits,
+            "opt_mask": opt_mask,
+            "q_types": qt,
+            "q_num_opts": q_num_opts,
+        }
 
     def forward_decisions(
         self,
@@ -304,16 +603,11 @@ class HerbQwen4Clef(nn.Module):
         if int(qt.shape[0]) != q_count:
             raise ValueError(f"q_types length {int(qt.shape[0])} != q_count={q_count}")
 
-        h_dim = int(self.config.text_hidden_size)
-        max_k = max((len(os_) for os_ in option_spans), default=1)
-        q_vecs = taps[0].new_zeros((q_count, h_dim), dtype=torch.float32)
-        o_vecs = taps[0].new_zeros((q_count, max_k, h_dim), dtype=torch.float32)
-        opt_mask = torch.zeros((q_count, max_k), dtype=torch.bool, device=head_dev)
-        q_num_opts = torch.zeros((q_count,), dtype=torch.long, device=head_dev)
-
-        mixed_cache: dict[tuple[int, int], torch.Tensor] = {}
         scalar_mix = self.head.scalar_mix
         assert scalar_mix is not None
+        mixed_cache: dict[tuple[int, int], torch.Tensor] = {}
+        q_vecs_list: list[torch.Tensor] = []
+        o_vecs_list: list[torch.Tensor] = []
         with torch.autocast(device_type=head_dev.type, enabled=False):
             for qi in range(q_count):
                 ri = r_indices[qi]
@@ -324,21 +618,175 @@ class HerbQwen4Clef(nn.Module):
                     row_qt = qt[qi : qi + 1] if self.head.per_type_scalar_mix else None
                     mixed_cache[cache_key] = scalar_mix(row_taps, q_types=row_qt)[0].float()
                 seq_h = mixed_cache[cache_key]
-                q_vecs[qi] = self.head.span_pool.pool_spans(seq_h, [question_spans[qi]], role="question")[0]
+                q_vecs_list.append(self.head.span_pool.pool_spans(seq_h, [question_spans[qi]], role="question")[0])
                 o_s = list(option_spans[qi])
-                k_i = len(o_s)
-                q_num_opts[qi] = k_i
-                if k_i > 0:
-                    o_vecs[qi, :k_i] = self.head.span_pool.pool_spans(seq_h, o_s, role="option")
-                    opt_mask[qi, :k_i] = True
+                if o_s:
+                    o_vecs_list.append(self.head.span_pool.pool_spans(seq_h, o_s, role="option"))
+                else:
+                    o_vecs_list.append(seq_h.new_zeros((0, int(self.config.text_hidden_size)), dtype=torch.float32))
+        return self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
 
-        logits = self.head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
-        return {
-            "logits": logits,
-            "opt_mask": opt_mask,
-            "q_types": qt,
-            "q_num_opts": q_num_opts,
-        }
+    def forward_independent(
+        self,
+        batches: Sequence[Mapping[str, Any]],
+    ) -> dict[str, torch.Tensor]:
+        """Evaluate each prepared 1q batch cleanly in isolation (`0` cross-question causal attention)."""
+        head_dev = next(self.head.parameters()).device
+        if not batches:
+            return self._score_pooled_questions([], [], torch.zeros((0,), dtype=torch.long, device=head_dev))
+
+        q_vecs_list: list[torch.Tensor] = []
+        o_vecs_list: list[torch.Tensor] = []
+        qt_chunks: list[torch.Tensor] = []
+        for b in batches:
+            qsa_taps = self.forward_backbone_qsa(b["model_inputs"])
+            taps = [t.to(device=head_dev) for t in qsa_taps]
+            q_spans = b["question_spans"]
+            o_spans = b["option_spans"]
+            b_qt = b["q_types"].to(device=head_dev, dtype=torch.long).view(-1)
+            r_indices = b.get("row_indices")
+            if r_indices is None:
+                r_indices = list(range(len(q_spans)))
+            qt_chunks.append(b_qt)
+            with torch.autocast(device_type=head_dev.type, enabled=False):
+                for qi, ri in enumerate(r_indices):
+                    row_taps = [t[ri : ri + 1] for t in taps]
+                    row_qt = b_qt[qi : qi + 1] if self.head.per_type_scalar_mix else None
+                    qv, ov = self._pool_question_from_row_taps(row_taps, q_spans[qi], o_spans[qi], row_qt)
+                    q_vecs_list.append(qv)
+                    o_vecs_list.append(ov)
+        qt_all = torch.cat(qt_chunks, dim=0) if qt_chunks else torch.zeros((0,), dtype=torch.long, device=head_dev)
+        return self._score_pooled_questions(q_vecs_list, o_vecs_list, qt_all)
+
+    def forward_shared_prefix_fork(
+        self,
+        *,
+        prefix_inputs: Mapping[str, Any],
+        suffix_inputs_list: Sequence[Mapping[str, Any]],
+        question_spans: Sequence[tuple[int, int]],
+        option_spans: Sequence[Sequence[tuple[int, int]]],
+        q_types: torch.Tensor,
+        fallback_to_independent: bool = False,
+        independent_batches: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Prefill `[STATE]` once with `use_cache=True`, then fork each question off a verified cache clone."""
+        q_count = len(suffix_inputs_list)
+        if len(question_spans) != q_count or len(option_spans) != q_count:
+            raise ValueError("Mismatch between suffix_inputs_list, question_spans, and option_spans lengths")
+
+        head_dev = next(self.head.parameters()).device
+        qt = q_types.to(device=head_dev, dtype=torch.long).view(-1)
+        if int(qt.shape[0]) != q_count:
+            raise ValueError(f"q_types length {int(qt.shape[0])} != q_count={q_count}")
+
+        if q_count == 0:
+            res = self._score_pooled_questions([], [], qt)
+            res.update({"prefix_tokens": 0, "cache_fallback": False, "cache_fallback_reason": ""})
+            return res
+
+        pref_ids = prefix_inputs.get("input_ids")
+        l_prefix = int(pref_ids.shape[1]) if pref_ids is not None else 0
+
+        def _run_independent_fallback(reason: str) -> dict[str, Any]:
+            if independent_batches is not None:
+                res_fb = self.forward_independent(independent_batches)
+            else:
+                built: list[dict[str, Any]] = []
+                for qi in range(q_count):
+                    suf_in = dict(suffix_inputs_list[qi])
+                    if l_prefix > 0 and pref_ids is not None:
+                        s_ids = suf_in["input_ids"]
+                        p_mask = prefix_inputs.get("attention_mask")
+                        if p_mask is None:
+                            p_mask = torch.ones_like(pref_ids)
+                        s_mask = suf_in.get("attention_mask")
+                        if s_mask is None:
+                            s_mask = torch.ones_like(s_ids)
+                        merged_in = dict(prefix_inputs)
+                        merged_in["input_ids"] = torch.cat([pref_ids, s_ids], dim=1)
+                        merged_in["attention_mask"] = torch.cat([p_mask.to(s_mask.device), s_mask], dim=1)
+                        if "mm_token_type_ids" in merged_in and merged_in["mm_token_type_ids"] is not None:
+                            p_mm = merged_in["mm_token_type_ids"]
+                            s_mm = suf_in.get("mm_token_type_ids")
+                            if s_mm is None:
+                                s_mm = torch.zeros_like(s_ids, dtype=p_mm.dtype)
+                            merged_in["mm_token_type_ids"] = torch.cat([p_mm, s_mm.to(p_mm.device)], dim=1)
+                        qs_abs = (question_spans[qi][0] + l_prefix, question_spans[qi][1] + l_prefix)
+                        os_abs = [(os_[0] + l_prefix, os_[1] + l_prefix) for os_ in option_spans[qi]]
+                    else:
+                        merged_in = suf_in
+                        qs_abs = question_spans[qi]
+                        os_abs = list(option_spans[qi])
+                    built.append(
+                        {
+                            "model_inputs": merged_in,
+                            "question_spans": [qs_abs],
+                            "option_spans": [os_abs],
+                            "q_types": qt[qi : qi + 1],
+                            "row_indices": [0],
+                        }
+                    )
+                res_fb = self.forward_independent(built)
+            res_fb["prefix_tokens"] = 0
+            res_fb["cache_fallback"] = True
+            res_fb["cache_fallback_reason"] = reason
+            return res_fb
+
+        if l_prefix == 0 or q_count == 1:
+            if l_prefix == 0:
+                return _run_independent_fallback("zero_common_prefix")
+            # M == 1: evaluate full [prefix + suffix] in a single uncached pass for exact parity.
+            res_1q = _run_independent_fallback("")
+            res_1q["cache_fallback"] = False
+            res_1q["prefix_tokens"] = l_prefix
+            return res_1q
+
+        # M >= 2: run `[STATE]` prefix ONCE with `use_cache=True`, verify & clone cache per branch.
+        _, prefix_cache, rope_delta = self.forward_backbone_qsa_cached(prefix_inputs, use_cache=True, cache=None)
+        try:
+            first_branch_cache = clone_qwen4_cache(prefix_cache)
+        except CacheCloneError as exc:
+            if fallback_to_independent:
+                return _run_independent_fallback(str(exc))
+            raise
+
+        pref_mask = prefix_inputs.get("attention_mask")
+        if pref_mask is None:
+            pref_mask = torch.ones((1, l_prefix), dtype=torch.long, device=pref_ids.device)
+
+        q_vecs_list: list[torch.Tensor] = []
+        o_vecs_list: list[torch.Tensor] = []
+        with torch.autocast(device_type=head_dev.type, enabled=False):
+            for qi in range(q_count):
+                branch_cache = first_branch_cache if qi == 0 else clone_qwen4_cache(prefix_cache)
+                suf_in = dict(suffix_inputs_list[qi])
+                suf_ids = suf_in["input_ids"]
+                suf_len = int(suf_ids.shape[1])
+                suf_mask = suf_in.get("attention_mask")
+                if suf_mask is None:
+                    suf_mask = torch.ones((1, suf_len), dtype=pref_mask.dtype, device=suf_ids.device)
+                full_mask = torch.cat([pref_mask.to(device=suf_ids.device), suf_mask.to(device=suf_ids.device)], dim=1)
+                pos_ids = (
+                    torch.arange(l_prefix, l_prefix + suf_len, dtype=torch.long, device=suf_ids.device).unsqueeze(0)
+                    + int(rope_delta)
+                )
+                suf_call = {
+                    **suf_in,
+                    "attention_mask": full_mask,
+                    "position_ids": pos_ids,
+                }
+                suf_taps, _, _ = self.forward_backbone_qsa_cached(suf_call, use_cache=True, cache=branch_cache)
+                taps_dev = [t.to(device=head_dev) for t in suf_taps]
+                row_qt = qt[qi : qi + 1] if self.head.per_type_scalar_mix else None
+                qv, ov = self._pool_question_from_row_taps(taps_dev, question_spans[qi], option_spans[qi], row_qt)
+                q_vecs_list.append(qv)
+                o_vecs_list.append(ov)
+
+        res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
+        res["prefix_tokens"] = l_prefix
+        res["cache_fallback"] = False
+        res["cache_fallback_reason"] = ""
+        return res
 
     def forward(
         self,
@@ -755,7 +1203,182 @@ def prepare_qwen4_decision_batch(
     }
 
 
+def split_row_into_independent_questions(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Expand a 1q or multi-question row into `M` isolated 1-question rows sharing only `[STATE]`/`images`."""
+    raw_qs = row.get("questions")
+    if raw_qs is None:
+        q_entries: list[dict[str, Any]] = [
+            {
+                "qid": row.get("qid", "q0"),
+                "question": row.get("question", ""),
+                "options": row.get("options", {}),
+                "kind": row.get("kind", "choice"),
+                "preserve_option_order": bool(row.get("preserve_option_order", False)),
+            }
+        ]
+    elif isinstance(raw_qs, Mapping):
+        q_entries = [{"qid": str(k), **dict(v)} for k, v in raw_qs.items()]
+    else:
+        q_entries = [dict(q) for q in raw_qs]
+
+    out: list[dict[str, Any]] = []
+    for q_spec in q_entries:
+        item: dict[str, Any] = {"state": row.get("state"), "questions": [q_spec]}
+        if "images" in row:
+            item["images"] = row["images"]
+        out.append(item)
+    return out
+
+
+def prepare_qwen4_shared_prefix_row(
+    processor: Any,
+    row: Mapping[str, Any],
+    *,
+    max_state_chars: int = 0,
+    max_seq_len: int | None = None,
+    on_overflow: str = "error",
+) -> dict[str, Any]:
+    """Prepare a multi-question row as a single `[STATE]` prefix + `M` disjoint question suffixes.
+
+    Each question `i` is tokenized and span-aligned identically to `independent` (`1q`) evaluation,
+    and `l_common` is the exact longest common token prefix strictly preceding every question/option
+    span so `shared_prefix_fork` produces logits mathematically identical to `independent`.
+    """
+    ind_rows = split_row_into_independent_questions(row)
+    ind_batches = [
+        prepare_qwen4_decision_batch(
+            processor,
+            [ind_r],
+            max_state_chars=max_state_chars,
+            max_seq_len=max_seq_len,
+            on_overflow=on_overflow,
+        )
+        for ind_r in ind_rows
+    ]
+    if not ind_batches:
+        return {
+            "l_common": 0,
+            "prefix_inputs": {},
+            "suffix_inputs_list": [],
+            "question_spans": [],
+            "option_spans": [],
+            "q_types": torch.zeros((0,), dtype=torch.long),
+            "opt_keys": [],
+            "question_meta": [],
+            "independent_batches": [],
+        }
+
+    q_spans_abs = [b["question_spans"][0] for b in ind_batches]
+    o_spans_abs = [list(b["option_spans"][0]) for b in ind_batches]
+    q_types = torch.cat([b["q_types"] for b in ind_batches], dim=0)
+    opt_keys = [b["opt_keys"][0] for b in ind_batches]
+    q_meta = [b["question_meta"][0] for b in ind_batches]
+
+    ids_seqs: list[list[int]] = []
+    mm_seqs: list[list[int] | None] = []
+    for b in ind_batches:
+        mi = b["model_inputs"]
+        ids_t = mi["input_ids"][0]
+        attn_t = mi.get("attention_mask")
+        if attn_t is not None and not bool(torch.all(attn_t[0] == 1).item()):
+            # Fallback safely if a tokenizer emits leading/non-contiguous padding for batch=1
+            l_common = 0
+            return {
+                "l_common": 0,
+                "prefix_inputs": {},
+                "suffix_inputs_list": [],
+                "question_spans": q_spans_abs,
+                "option_spans": o_spans_abs,
+                "q_types": q_types,
+                "opt_keys": opt_keys,
+                "question_meta": q_meta,
+                "independent_batches": ind_batches,
+            }
+        ids_seqs.append(ids_t.detach().cpu().tolist())
+        mm_t = mi.get("mm_token_type_ids")
+        mm_seqs.append(mm_t[0].detach().cpu().tolist() if mm_t is not None else None)
+
+    min_span_start = min(
+        [int(qs[0]) for qs in q_spans_abs]
+        + [int(os_[0]) for olist in o_spans_abs for os_ in olist]
+    )
+    min_seq_len = min(len(s) for s in ids_seqs)
+    upper = max(0, min(min_seq_len - 1, min_span_start))
+
+    l_common = 0
+    while l_common < upper:
+        tok0 = ids_seqs[0][l_common]
+        if any(seq[l_common] != tok0 for seq in ids_seqs[1:]):
+            break
+        if mm_seqs[0] is not None:
+            mm0 = mm_seqs[0][l_common]
+            if any(mseq is None or mseq[l_common] != mm0 for mseq in mm_seqs[1:]):
+                break
+        l_common += 1
+
+    # Ensure no multimodal vision tokens lie inside any suffix [l_common:].
+    if l_common > 0 and any(mseq is not None and any(v > 0 for v in mseq[l_common:]) for mseq in mm_seqs):
+        l_common = 0
+
+    if l_common <= 0:
+        return {
+            "l_common": 0,
+            "prefix_inputs": {},
+            "suffix_inputs_list": [],
+            "question_spans": q_spans_abs,
+            "option_spans": o_spans_abs,
+            "q_types": q_types,
+            "opt_keys": opt_keys,
+            "question_meta": q_meta,
+            "independent_batches": ind_batches,
+        }
+
+    mi0 = ind_batches[0]["model_inputs"]
+    prefix_inputs: dict[str, Any] = {
+        "input_ids": mi0["input_ids"][:, :l_common].contiguous(),
+    }
+    if mi0.get("attention_mask") is not None:
+        prefix_inputs["attention_mask"] = mi0["attention_mask"][:, :l_common].contiguous()
+    else:
+        prefix_inputs["attention_mask"] = torch.ones_like(prefix_inputs["input_ids"])
+    if mi0.get("mm_token_type_ids") is not None:
+        prefix_inputs["mm_token_type_ids"] = mi0["mm_token_type_ids"][:, :l_common].contiguous()
+    for mm_key in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"):
+        if mi0.get(mm_key) is not None:
+            prefix_inputs[mm_key] = mi0[mm_key]
+
+    suffix_inputs_list: list[dict[str, Any]] = []
+    for b in ind_batches:
+        mi = b["model_inputs"]
+        suf: dict[str, Any] = {
+            "input_ids": mi["input_ids"][:, l_common:].contiguous(),
+        }
+        if mi.get("attention_mask") is not None:
+            suf["attention_mask"] = mi["attention_mask"][:, l_common:].contiguous()
+        else:
+            suf["attention_mask"] = torch.ones_like(suf["input_ids"])
+        if mi.get("mm_token_type_ids") is not None:
+            suf["mm_token_type_ids"] = mi["mm_token_type_ids"][:, l_common:].contiguous()
+        suffix_inputs_list.append(suf)
+
+    suf_q_spans = [(qs[0] - l_common, qs[1] - l_common) for qs in q_spans_abs]
+    suf_o_spans = [[(os_[0] - l_common, os_[1] - l_common) for os_ in olist] for olist in o_spans_abs]
+
+    return {
+        "l_common": l_common,
+        "prefix_inputs": prefix_inputs,
+        "suffix_inputs_list": suffix_inputs_list,
+        "question_spans": suf_q_spans,
+        "option_spans": suf_o_spans,
+        "q_types": q_types,
+        "opt_keys": opt_keys,
+        "question_meta": q_meta,
+        "independent_batches": ind_batches,
+    }
+
+
 __all__ = [
+    "CacheCloneError",
     "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_QWEN4_QSA_LAYERS",
     "HerbQwen4Clef",
@@ -763,9 +1386,13 @@ __all__ = [
     "QWEN4_CLEF_CONFIG_FILENAME",
     "QWEN4_CLEF_HEAD_FILENAME",
     "build_qwen4_clef_param_groups",
+    "clone_qwen4_cache",
     "load_qwen4_clef_checkpoint",
     "prepare_qwen4_decision_batch",
+    "prepare_qwen4_shared_prefix_row",
     "resolve_qwen4_model_trunk",
     "resolve_qwen4_text_layers",
     "save_qwen4_clef_checkpoint",
+    "split_row_into_independent_questions",
+    "verify_cache_clone_isolation",
 ]
