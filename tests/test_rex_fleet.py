@@ -546,3 +546,60 @@ def test_cli_entrypoint_dry_run_and_validation_errors() -> None:
     assert cli_secret.returncode == 2
     assert "Refusing secret-like" in cli_secret.stderr
     assert "hf_do_not_leak" not in cli_secret.stderr
+
+
+def test_cli_redacts_whole_value_spaces_and_quotes_on_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    # Direct diagnostic scrubber handles spaces, outer quotes, and quoted URI credentials.
+    for raw_diag, forbidden_substrings in [
+        ("unrecognized arguments: TOKEN=alpha beta", ("alpha", "beta")),
+        ('unrecognized arguments: TOKEN="alpha beta"', ("alpha", "beta")),
+        ("invalid choice: 'secret=foo bar' (choose from 'status', 'hosts')", ("foo", "bar")),
+        ("unrecognized arguments: 'ssh://user:my secret@bolt'", ("user", "my", "secret", "ssh://")),
+        ('unrecognized arguments: "--bogus=ssh://user:pass word@bolt"', ("user", "pass", "word", "ssh://")),
+    ]:
+        scrubbed = rex_fleet._scrub_diagnostic_secrets(raw_diag)
+        assert "<redacted>" in scrubbed
+        for needle in forbidden_substrings:
+            assert needle not in scrubbed, f"leaked {needle!r} in {scrubbed!r}"
+
+    # Parser & action error paths via main() and subprocess CLI never leak trailing words or quotes.
+    for bad_argv, leaked_tokens, expect_marker in [
+        (["status", "--bogus", "TOKEN=alpha beta"], ("alpha", "beta"), True),
+        (["status", "--bogus", "TOKEN=alpha", "beta"], ("alpha", "beta"), True),
+        (["status", "--bogus", 'TOKEN="alpha beta"'], ("alpha", "beta"), True),
+        (["hosts", "--bogus=TOKEN=alpha beta"], ("alpha", "beta"), True),
+        (["hosts", '--bogus=TOKEN="alpha beta"'], ("alpha", "beta"), True),
+        (["hosts", "--bogus", "TOKEN=alpha beta"], ("alpha", "beta"), False),
+        (["secret=foo bar"], ("foo", "bar"), True),
+        (["hosts", "secret=foo bar"], ("foo", "bar"), True),
+        (["status", "--bogus", "ssh://user:my secret@bolt"], ("user", "my", "secret", "ssh://"), True),
+        (["hosts", '--bogus="ssh://user:pass word@bolt"'], ("user", "pass", "word", "ssh://"), True),
+        (['ssh://user:pass "word"@bolt'], ("user", "pass", "word", "ssh://"), True),
+    ]:
+        try:
+            rc = rex_fleet.main(bad_argv)
+        except SystemExit as exc:
+            rc = exc.code
+        assert rc == 2
+        captured = capsys.readouterr()
+        if expect_marker:
+            assert "<redacted>" in captured.err
+        for needle in leaked_tokens:
+            assert needle not in captured.err, f"argv={bad_argv!r} leaked {needle!r}: {captured.err!r}"
+
+    for bad_argv, leaked_tokens in [
+        (["status", "--bogus", 'TOKEN="alpha beta"'], ("alpha", "beta")),
+        (["hosts", '--bogus=TOKEN="alpha beta"'], ("alpha", "beta")),
+        (["secret=foo bar"], ("foo", "bar")),
+        (["status", "--bogus", "ssh://user:my secret@bolt"], ("user", "my", "secret", "ssh://")),
+    ]:
+        proc = subprocess.run(
+            [sys.executable, str(REX_FLEET_SCRIPT), *bad_argv],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 2
+        assert "<redacted>" in proc.stderr
+        for needle in leaked_tokens:
+            assert needle not in proc.stderr, f"subprocess {bad_argv!r} leaked {needle!r}: {proc.stderr!r}"

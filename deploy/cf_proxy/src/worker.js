@@ -190,16 +190,54 @@ function requiresStreamedAliasFailClosed(headerModel, selected) {
   return isHybridModelAlias(headerModel) || Boolean(rewrittenUpstreamModel(headerModel, selected));
 }
 
+const CANONICAL_PRIMARY_MODEL_NAMES = new Set([
+  "herb-150m",
+  "ericlewis/herb-150m",
+  "herb-150m-latest",
+  "herb-latest",
+]);
+const CANONICAL_ENDPOINT_RULES = [
+  { names: CANONICAL_PRIMARY_MODEL_NAMES, target: "herb-150m", envKey: "UPSTREAM_URL" },
+  { names: new Set(["herb-380m"]), target: "herb-380m", envKey: "HERB_380M_ENDPOINT_URL" },
+  { names: OMNI_MODEL_NAMES, target: "herb-omni", envKey: "OMNI_UPSTREAM_URL" },
+  { names: new Set(["herb-omni-v3"]), target: "herb-omni-v3", envKey: "HERB_OMNI_V3_ENDPOINT_URL" },
+  { names: new Set(["herb-omni-next"]), target: "herb-omni-next", envKey: "HERB_OMNI_NEXT_ENDPOINT_URL" },
+  { names: VL_MODEL_NAMES, target: "herb-240m-vl", envKey: "VL_UPSTREAM_URL" },
+];
+const KNOWN_NON_CANONICAL_ALIASES = new Set([
+  ...HYBRID_MODEL_NAMES,
+  ...HYBRID_FAST_MODEL_NAMES,
+  ...DROPIN_ALIAS_NAMES,
+  ...HERB_380M_MODEL_NAMES,
+  ...OMNI_V3_MODEL_NAMES,
+  ...OMNI_NEXT_MODEL_NAMES,
+]);
+
 function hasExplicitCanonicalHeaderModel(headerModel, env, multimodal) {
   const trimmed = typeof headerModel === "string" ? headerModel.trim() : "";
   if (!trimmed) {
-    return { ok: false, selected: null };
+    return { ok: false, unknown: false, selected: null };
+  }
+  const norm = trimmed.toLowerCase();
+  const rule = CANONICAL_ENDPOINT_RULES.find((entry) => entry.names.has(norm));
+  if (!rule) {
+    if (KNOWN_NON_CANONICAL_ALIASES.has(norm)) {
+      return { ok: false, unknown: false, selected: resolveRoute(trimmed, env, { multimodal }) };
+    }
+    return { ok: false, unknown: true, selected: null };
+  }
+  if (!cleanBaseUrl(env[rule.envKey])) {
+    return { ok: false, unknown: false, selected: resolveRoute(trimmed, env, { multimodal }) };
   }
   const selected = resolveRoute(trimmed, env, { multimodal });
-  if (requiresStreamedAliasFailClosed(trimmed, selected)) {
-    return { ok: false, selected };
+  if (
+    selected.target !== rule.target ||
+    !selected.base ||
+    requiresStreamedAliasFailClosed(trimmed, selected)
+  ) {
+    return { ok: false, unknown: false, selected };
   }
-  return { ok: true, selected };
+  return { ok: true, unknown: false, selected };
 }
 
 function proxyErrorResponse(status, detail) {
@@ -243,21 +281,30 @@ function makeSplicedBodyStream(bufferedChunks, reader) {
         controller.enqueue(bufferedChunks[chunkIndex++]);
         return;
       }
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          try {
-            reader.releaseLock();
-          } catch {
-            // Ignore lock release errors on stream completion.
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore lock release errors on stream completion.
+            }
+            controller.close();
+            return;
           }
-          controller.close();
-          return;
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+            return;
+          }
         }
-        if (value && value.byteLength > 0) {
-          controller.enqueue(value);
-          return;
+      } catch (err) {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors on stream failure.
         }
+        controller.error(err);
       }
     },
     async cancel(reason) {
@@ -279,9 +326,21 @@ async function readRequestBytesUpToLimit(
   { maxBytes = MAX_ROUTING_BODY_BYTES, spliceOnExceed = false } = {}
 ) {
   if (!request.body) {
-    return { exceeded: false, bytes: new Uint8Array(0), stream: null };
+    return { ok: true, exceeded: false, readError: false, bytes: new Uint8Array(0), stream: null };
   }
-  const reader = request.body.getReader();
+  let reader;
+  try {
+    reader = request.body.getReader();
+  } catch (err) {
+    return {
+      ok: false,
+      exceeded: false,
+      readError: true,
+      error: err instanceof Error ? err.message : String(err),
+      bytes: null,
+      stream: null,
+    };
+  }
   const chunks = [];
   let total = 0;
   let released = false;
@@ -300,7 +359,9 @@ async function readRequestBytesUpToLimit(
           chunks.push(value);
           released = true;
           return {
+            ok: true,
             exceeded: true,
+            readError: false,
             bytes: null,
             stream: makeSplicedBodyStream(chunks, reader),
           };
@@ -310,10 +371,24 @@ async function readRequestBytesUpToLimit(
         } catch {
           // Ignore cancellation errors if already closed.
         }
-        return { exceeded: true, bytes: null, stream: null };
+        return { ok: true, exceeded: true, readError: false, bytes: null, stream: null };
       }
       chunks.push(value);
     }
+  } catch (err) {
+    try {
+      await reader.cancel("Request stream read failed");
+    } catch {
+      // Ignore cancel errors on already-errored stream.
+    }
+    return {
+      ok: false,
+      exceeded: false,
+      readError: true,
+      error: err instanceof Error ? err.message : String(err),
+      bytes: null,
+      stream: null,
+    };
   } finally {
     if (!released) {
       try {
@@ -329,7 +404,7 @@ async function readRequestBytesUpToLimit(
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { exceeded: false, bytes, stream: null };
+  return { ok: true, exceeded: false, readError: false, bytes, stream: null };
 }
 
 function resolveHybridMultimodalTarget(env) {
@@ -930,13 +1005,29 @@ async function handleUnbufferableInference({
   body = request.body,
   startMs,
 }) {
+  const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, multimodal);
+  if (headerCanon.unknown) {
+    return proxyErrorResponse(
+      400,
+      `Unknown X-Herb-Model header "${String(headerModel).trim()}"; pass a supported canonical model ID or alias.`
+    );
+  }
   const selected = resolveRoute(headerModel, env, { multimodal });
   if (requiresStreamedAliasFailClosed(headerModel, selected)) {
     return unsupportedStreamedAliasResponse(
       "Compressed or oversized streamed requests cannot use proxy-only hybrid or unnormalized model aliases; send uncompressed JSON within the 20 MiB buffer limit or pass a canonical model ID."
     );
   }
-  const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, multimodal);
+  if (headerModel && headerModel.trim() && !headerCanon.ok) {
+    return tooLarge
+      ? proxyErrorResponse(
+          413,
+          "Oversized request body exceeds 20 MiB buffer limit for an unbound X-Herb-Model target."
+        )
+      : unsupportedStreamedAliasResponse(
+          "Compressed or oversized streamed requests cannot target an unbound model endpoint without a bound canonical X-Herb-Model."
+        );
+  }
   if (tooLarge && !headerCanon.ok) {
     return proxyErrorResponse(
       413,
@@ -1137,6 +1228,26 @@ export default {
     const reqContentEncoding = (request.headers.get("content-encoding") || "").trim().toLowerCase();
     const rawLength = Number.parseInt(request.headers.get("content-length") || "", 10);
     const headerMultimodal = hasMultimodalHeaders(request.headers);
+    const isInferencePost =
+      request.method === "POST" &&
+      ((url.pathname === "/v1/systemone" &&
+        (reqContentType.startsWith("application/json") ||
+          reqContentType.startsWith("multipart/form-data"))) ||
+        (DIRECT_POST_PATHS.has(url.pathname) && reqContentType.includes("application/json")));
+
+    if (isInferencePost) {
+      const initialHeaderCheck = hasExplicitCanonicalHeaderModel(
+        headerModel,
+        env,
+        reqContentType.startsWith("multipart/form-data") ? true : headerMultimodal
+      );
+      if (initialHeaderCheck.unknown) {
+        return proxyErrorResponse(
+          400,
+          `Unknown X-Herb-Model header "${String(headerModel).trim()}"; pass a supported canonical model ID or alias.`
+        );
+      }
+    }
 
     if (
       request.method === "POST" &&
@@ -1156,15 +1267,16 @@ export default {
       }
 
       const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, headerMultimodal);
-      const readBudget = headerCanon.ok
-        ? headerCanon.selected.target === "herb-380m"
-          ? MAX_ROUTING_BODY_BYTES
-          : MAX_CACHE_BODY_BYTES
-        : MAX_ROUTING_BODY_BYTES;
       const bodyRead = await readRequestBytesUpToLimit(request, {
-        maxBytes: readBudget,
+        maxBytes: MAX_ROUTING_BODY_BYTES,
         spliceOnExceed: headerCanon.ok,
       });
+      if (!bodyRead.ok || bodyRead.readError) {
+        return proxyErrorResponse(
+          415,
+          "Unable to read request body stream for routing inspection."
+        );
+      }
       if (bodyRead.exceeded) {
         if (headerCanon.ok && bodyRead.stream) {
           return passthrough({
@@ -1321,6 +1433,12 @@ export default {
         maxBytes: MAX_ROUTING_BODY_BYTES,
         spliceOnExceed: false,
       });
+      if (!bodyRead.ok || bodyRead.readError) {
+        return proxyErrorResponse(
+          415,
+          "Unable to read multipart request body stream for routing inspection."
+        );
+      }
       if (bodyRead.exceeded) {
         return failClosedOversizedOrStreamedAlias({
           headerModel,
@@ -1419,6 +1537,12 @@ export default {
         maxBytes: MAX_ROUTING_BODY_BYTES,
         spliceOnExceed: false,
       });
+      if (!bodyRead.ok || bodyRead.readError) {
+        return proxyErrorResponse(
+          415,
+          "Unable to read request body stream for routing inspection."
+        );
+      }
       if (bodyRead.exceeded) {
         return failClosedOversizedOrStreamedAlias({
           headerModel,

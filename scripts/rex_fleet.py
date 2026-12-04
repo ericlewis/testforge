@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 ALLOWED_REMOTE_HOSTS: tuple[str, ...] = (
     "banana",
@@ -68,27 +69,100 @@ def _sanitize_host_for_error(host: str) -> str:
     return text or "<empty>"
 
 
+_URI_QUOTED_SINGLE_CREDS_RE = re.compile(r"('[^'\r\n]*?)[A-Za-z][A-Za-z0-9+.-]*://[^\r\n/']+?@")
+_URI_QUOTED_DOUBLE_CREDS_RE = re.compile(r'("[^"\r\n]*?)[A-Za-z][A-Za-z0-9+.-]*://[^\r\n/"]+?@')
 _URI_CREDENTIALS_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@'\"]+@")
 _RAW_USERINFO_RE = re.compile(r"(?<![A-Za-z0-9._-])[^\s:@/'\"]+:[^\s@/'\"]+@")
-_ENV_SECRET_RE = re.compile(
-    r"([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|AUTH|CREDENTIAL)[A-Za-z0-9_]*)=[^\s'\"]+",
+
+_SECRET_KEY_PART = r"[A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|AUTH|CREDENTIAL)[A-Za-z0-9_]*"
+_ENV_OUTER_SINGLE_SECRET_RE = re.compile(
+    rf"('[^'\r\n]*?(?<![A-Za-z0-9_]){_SECRET_KEY_PART})=[^\r\n']*'",
     re.IGNORECASE,
+)
+_ENV_OUTER_DOUBLE_SECRET_RE = re.compile(
+    rf'("[^"\r\n]*?(?<![A-Za-z0-9_]){_SECRET_KEY_PART})=[^\r\n"]*"',
+    re.IGNORECASE,
+)
+_ENV_QUOTED_VAL_SECRET_RE = re.compile(
+    rf'({_SECRET_KEY_PART})=(?:"[^"\r\n]*"|\'[^\'\r\n]*\')',
+    re.IGNORECASE,
+)
+_ENV_UNQUOTED_SECRET_RE = re.compile(
+    rf"({_SECRET_KEY_PART})=[^\r\n'\"]*?(?=(?:\s+--?[A-Za-z0-9_-]+|\s+\(choose from|\s*;\s*expected|\s*$))",
+    re.IGNORECASE,
+)
+_ARG_SECRET_ASSIGN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])({_SECRET_KEY_PART})=.*",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
+def _scrub_single_cli_arg(arg: str) -> str | None:
+    """Redact URI credentials or secret-like `KEY=VALUE` assignments across a whole raw CLI arg."""
+    scrubbed = arg
+    changed = False
+    if "://" in scrubbed and "@" in scrubbed:
+        next_val = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\r\n@]+@", "<redacted>@", scrubbed)
+        if next_val != scrubbed:
+            scrubbed = next_val
+            changed = True
+    if not changed and "@" in scrubbed and ":" in scrubbed.split("@", 1)[0]:
+        prefix, _, rest = scrubbed.partition("@")
+        if "=" in prefix and "://" not in prefix:
+            opt_lhs, eq, _ = prefix.partition("=")
+            scrubbed = f"{opt_lhs}{eq}<redacted>@{rest}"
+        else:
+            scrubbed = f"<redacted>@{rest}"
+        changed = True
+    next_val = _ARG_SECRET_ASSIGN_RE.sub(r"\1=<redacted>", scrubbed)
+    if next_val != scrubbed:
+        scrubbed = next_val
+        changed = True
+    return scrubbed if changed else None
+
+
 def _scrub_diagnostic_secrets(message: str) -> str:
-    """Scrub URI credentials and secret-like env values before emitting diagnostics."""
-    scrubbed = _URI_CREDENTIALS_RE.sub("<redacted>@", message)
+    """Scrub URI credentials and whole-value secret assignments (incl. spaces/quotes)."""
+    scrubbed = _URI_QUOTED_SINGLE_CREDS_RE.sub(r"\1<redacted>@", message)
+    scrubbed = _URI_QUOTED_DOUBLE_CREDS_RE.sub(r'\1<redacted>@', scrubbed)
+    scrubbed = _URI_CREDENTIALS_RE.sub("<redacted>@", scrubbed)
     scrubbed = _RAW_USERINFO_RE.sub("<redacted>@", scrubbed)
-    return _ENV_SECRET_RE.sub(r"\1=<redacted>", scrubbed)
+    scrubbed = _ENV_OUTER_SINGLE_SECRET_RE.sub(r"\1=<redacted>'", scrubbed)
+    scrubbed = _ENV_OUTER_DOUBLE_SECRET_RE.sub(r'\1=<redacted>"', scrubbed)
+    scrubbed = _ENV_QUOTED_VAL_SECRET_RE.sub(r"\1=<redacted>", scrubbed)
+    return _ENV_UNQUOTED_SECRET_RE.sub(r"\1=<redacted>", scrubbed)
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser that scrubs URI credentials and secrets from CLI error output."""
+    """ArgumentParser that scrubs URI credentials and multi-word/quoted secrets from CLI errors."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._raw_argv: list[str] = []
+
+    def parse_known_args(self, args: Sequence[str] | None = None, namespace: Any = None) -> Any:
+        self._raw_argv = [str(a) for a in (sys.argv[1:] if args is None else args)]
+        return super().parse_known_args(args=args, namespace=namespace)
+
+    def parse_known_intermixed_args(
+        self, args: Sequence[str] | None = None, namespace: Any = None
+    ) -> Any:
+        self._raw_argv = [str(a) for a in (sys.argv[1:] if args is None else args)]
+        return super().parse_known_intermixed_args(args=args, namespace=namespace)
 
     def error(self, message: str) -> None:  # pragma: no cover - exercised via CLI tests
+        scrubbed = message
+        for raw_tok in sorted(set(self._raw_argv), key=len, reverse=True):
+            replacement = _scrub_single_cli_arg(raw_tok)
+            if replacement is None:
+                continue
+            scrubbed = scrubbed.replace(raw_tok, replacement)
+            repr_inner = repr(raw_tok)[1:-1]
+            if repr_inner and repr_inner != raw_tok:
+                scrubbed = scrubbed.replace(repr_inner, replacement)
+        scrubbed = _scrub_diagnostic_secrets(scrubbed)
         self.print_usage(sys.stderr)
-        args = {"prog": self.prog, "message": _scrub_diagnostic_secrets(message)}
+        args = {"prog": self.prog, "message": scrubbed}
         self.exit(2, "%(prog)s: error: %(message)s\n" % args)
 
 
@@ -407,7 +481,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 action = items[0]
                 targets = items[1:]
             elif items:
-                safe_item = _sanitize_host_for_error(items[0])
+                redacted = _scrub_single_cli_arg(items[0])
+                safe_item = redacted if redacted is not None else _sanitize_host_for_error(items[0])
                 if is_forbidden_host(items[0]):
                     raise ValueError(
                         f"Refusing to touch forbidden hands-off target {safe_item!r}; "

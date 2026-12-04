@@ -1497,6 +1497,141 @@ test("Fix B: strict canonical origin fixture validates JSON, /v1/decide, multipa
       assert.equal(seen.at(-1).hasStreamBody, true);
       assert.equal(seen.at(-1).streamBytes, 30 * 1024 * 1024);
     }
+
+    // 7. Strict-origin parity across BOTH sides of the 512 KiB cache cutoff (<512 KiB vs ~600 KiB)
+    // Even with canonical X-Herb-Model: herb-omni-next, inspection uses the full 20 MiB budget
+    // so body model aliases (jev-latest -> herb-omni-next, herb-hybrid -> herb-380m) still normalize identically.
+    const smallState = "s".repeat(128);
+    const largeState = "s".repeat(600 * 1024);
+    for (const [label, stateText, expectedCache] of [
+      ["below_512k_cacheable", smallState, "MISS"],
+      ["above_512k_uncacheable", largeState, "PASS"],
+    ]) {
+      const rJev = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/v1/systemone", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Herb-Model": "herb-omni-next",
+          },
+          body: JSON.stringify({
+            model: "jev-latest",
+            state: `${label}:${stateText}`,
+            questions: { q: { type: "noul" } },
+          }),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rJev.status, 200, `jev-latest parity ${label}`);
+      assert.equal(rJev.headers.get("X-Herb-Cache"), expectedCache);
+      assert.equal(seen.at(-1).origin, "https://omninext.example");
+      assert.equal(seen.at(-1).bodyModel, "herb-omni-next");
+      assert.equal(seen.at(-1).headerModel, "herb-omni-next");
+
+      const rHybridBody = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/v1/systemone", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Herb-Model": "herb-omni-next",
+          },
+          body: JSON.stringify({
+            model: "herb-hybrid",
+            state: `${label}-hybrid:${stateText}`,
+            questions: { q: { type: "noul" } },
+          }),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rHybridBody.status, 200, `herb-hybrid body parity ${label}`);
+      assert.equal(rHybridBody.headers.get("X-Herb-Cache"), expectedCache);
+      assert.equal(seen.at(-1).origin, "https://herb380m.example");
+      assert.equal(seen.at(-1).bodyModel, "herb-380m");
+      assert.equal(seen.at(-1).headerModel, "herb-380m");
+    }
+
+    // 8. Positive canonical validation: unknown X-Herb-Model rejected cleanly, and unbound endpoints never stream canonically
+    const countBeforeInvalid = seen.length;
+    for (const [path, headers, body] of [
+      ["/v1/systemone", { "Content-Type": "application/json", "X-Herb-Model": "not-a-model" }, JSON.stringify({ state: "s", questions: { q: { type: "noul" } } })],
+      ["/v1/decide", { "Content-Type": "application/json", "X-Herb-Model": "not-a-model" }, JSON.stringify({ model: "not-a-model", state: "s", questions: { q: { type: "noul" } } })],
+      ["/v1/systemone", { "Content-Type": "application/json", "Content-Encoding": "gzip", "X-Herb-Model": "not-a-model" }, new Uint8Array([0x1f, 0x8b])],
+      ["/v1/systemone", { "Content-Type": "multipart/form-data; boundary=x", "X-Herb-Model": "not-a-model" }, "--x--"],
+      ["/v1/decide", { "Content-Type": "application/json", "Content-Length": String(21 * 1024 * 1024), "X-Herb-Model": "not-a-model" }, new Uint8Array([0x7b])],
+    ]) {
+      const rUnknown = await worker.fetch(
+        new Request(`https://herb.ericlewis.ai${path}`, { method: "POST", headers, body }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rUnknown.status, 400, `unknown model ${path} ${JSON.stringify(headers)}`);
+      assert.equal(rUnknown.headers.get("Access-Control-Allow-Origin"), "*");
+      const errJson = await rUnknown.json();
+      assert.match(errJson.detail, /Unknown X-Herb-Model/i);
+    }
+
+    // Unbound dedicated endpoint canonical IDs (e.g., herb-380m / herb-omni-next without bound URLs) must NOT stream canonically
+    const envNoDedicated = { ...ENV };
+    for (const [modelName, expectedStatus] of [
+      ["herb-380m", 413],
+      ["herb-omni-next", 415],
+    ]) {
+      const { stream, tracker } = makeTrackedStream(30, 1024 * 1024);
+      const rUnbound = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/v1/decide", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Herb-Model": modelName },
+          body: stream,
+          duplex: "half",
+        }),
+        envNoDedicated,
+        CTX,
+      );
+      assert.equal(rUnbound.status, expectedStatus, `unbound ${modelName} stream must fail closed`);
+      assert.equal(tracker.canceled, true);
+    }
+
+    // 9. Mid-read ReadableStream rejection returns structured 415 JSON + CORS without throwing or leaking reader lock
+    const makeErroringStream = () => {
+      let count = 0;
+      return new ReadableStream({
+        pull(controller) {
+          if (count === 0) {
+            count += 1;
+            controller.enqueue(new TextEncoder().encode('{"state":"partial"'));
+            return;
+          }
+          controller.error(new Error("simulated client disconnect mid-read"));
+        },
+      });
+    };
+
+    for (const [path, contentType, extraHeaders] of [
+      ["/v1/systemone", "application/json", {}],
+      ["/v1/systemone", "application/json", { "X-Herb-Model": "herb-omni-next" }],
+      ["/v1/systemone", "multipart/form-data; boundary=x", {}],
+      ["/v1/decide", "application/json", {}],
+      ["/v1/decide", "application/json", { "X-Herb-Model": "herb-hybrid" }],
+    ]) {
+      const stream = makeErroringStream();
+      const req = new Request(`https://herb.ericlewis.ai${path}`, {
+        method: "POST",
+        headers: { "Content-Type": contentType, ...extraHeaders },
+        body: stream,
+        duplex: "half",
+      });
+      const rStreamFail = await worker.fetch(req, ENV_FULL, CTX);
+      assert.equal(rStreamFail.status, 415, `errored stream on ${path} ${JSON.stringify(extraHeaders)}`);
+      assert.equal(rStreamFail.headers.get("Content-Type"), "application/json");
+      assert.equal(rStreamFail.headers.get("Access-Control-Allow-Origin"), "*");
+      assert.equal(rStreamFail.headers.get("X-Herb-Cache"), "BYPASS");
+      assert.equal(req.body.locked, false, "reader lock must be cleaned up on stream read failure");
+      const errBody = await rStreamFail.json();
+      assert.match(errBody.detail, /Unable to read/i);
+    }
+    assert.equal(seen.length, countBeforeInvalid);
   } finally {
     globalThis.fetch = origFetch;
   }
