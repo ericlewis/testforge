@@ -18,6 +18,8 @@ for _p in (str(_ROOT / "src"), str(_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 from eval_qwen4_clef_fixed1k import (  # noqa: E402
+    build_zero_shot_option_mapping,
+    build_zero_shot_question_prompt,
     compute_subquestion_calibration_metrics,
     score_zero_shot_1tok_logprob_batch,
 )
@@ -31,6 +33,7 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     save_qwen4_clef_checkpoint,
 )
 from testforge.training.losses import audit_zero_wd_names, typed_proper_scoring_loss  # noqa: E402
+from train_eg2_text_kd import load_english_text_kd_corpus  # noqa: E402
 from train_qwen4_clef import (  # noqa: E402
     collect_qwen4_blocked_sq_hashes,
     compute_qwen4_clef_step_loss,
@@ -341,3 +344,177 @@ def test_qwen4_clef_train_step_and_fixed1k_firewall_and_eval_metrics(tmp_path: P
     assert cal["n_subquestions"] == 1
     assert cal["accuracy"] == 1.0
     assert cal["brier"] == pytest.approx(0.02, abs=1e-4)
+
+
+def test_qwen4_firewall_id_preservation_missing_fixed1k_and_dict_instructions(tmp_path: Path) -> None:
+    import random
+
+    # 1. Explicit missing --fixed1k fails closed instead of silently skipping exclusions.
+    with pytest.raises(FileNotFoundError, match="Blocked fixed-1k path not found"):
+        collect_qwen4_blocked_sq_hashes(fixed1k_path=tmp_path / "missing_fixed1k.jsonl.gz")
+
+    # 2. End-to-end source-ID preservation & dict-instruction canonical JSON hashing through corpus loader.
+    data_root = tmp_path / "corpus"
+    ent_dir = data_root / "data_packs" / "entity_other_v1"
+    ent_dir.mkdir(parents=True)
+    train_rows = [
+        {
+            "id": "sealed_id_only_001",
+            "state": "Different wording in training parquet.",
+            "question": "Completely different question string?",
+            "options": {"a": "Yes", "b": "No"},
+            "gold_key": "a",
+            "probabilities": {"a": 0.9, "b": 0.1},
+        },
+        {
+            "id": "dict_q_002",
+            "state": {"k": 1},
+            "question": {"z": "last", "a": "first"},
+            "options": {"x": "Left", "y": "Right"},
+            "gold_key": "x",
+            "probabilities": {"x": 0.85, "y": 0.15},
+        },
+        {
+            "id": "clean_train_003",
+            "state": "Truly disjoint state paragraph.",
+            "question": "Which option holds?",
+            "options": {"a": "Alpha", "b": "Beta"},
+            "gold_key": "b",
+            "probabilities": {"a": 0.1, "b": 0.9},
+        },
+    ]
+    # Note: _load_entity_other_jsonl wraps `question` with `str(...)`, whereas raw `questions` JSON supports dict instructions directly.
+    raw_dict_row = {
+        "id": "dict_q_002",
+        "state": {"k": 1},
+        "questions": json.dumps(
+            {
+                "q0": {
+                    "type": "choice",
+                    "instructions": {"a": "first", "z": "last"},
+                    "criteria": {"x": "Left", "y": "Right"},
+                }
+            }
+        ),
+        "gold": json.dumps({"q0": {"type": "choice", "probabilities": {"x": 0.85, "y": 0.15}}}),
+        "teacher_probs": json.dumps({"q0": {"x": 0.85, "y": 0.15}}),
+    }
+    clean_row = {
+        "id": "clean_train_003",
+        "state": "Truly disjoint state paragraph.",
+        "questions": json.dumps(
+            {
+                "q0": {
+                    "type": "choice",
+                    "instructions": "Which option holds?",
+                    "criteria": {"a": "Alpha", "b": "Beta"},
+                }
+            }
+        ),
+        "gold": json.dumps({"q0": {"type": "choice", "probabilities": {"a": 0.1, "b": 0.9}}}),
+        "teacher_probs": json.dumps({"q0": {"a": 0.1, "b": 0.9}}),
+    }
+    sealed_row = dict(train_rows[0])
+    sealed_row["teacher_probs"] = {"a": 0.9, "b": 0.1}
+    (ent_dir / "train.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in (sealed_row, raw_dict_row, clean_row)) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded_items, _counts = load_english_text_kd_corpus(
+        data_root,
+        rng=random.Random(123),
+        rank=0,
+        world_size=1,
+        require_kd=False,
+        longctx_repeat=1,
+        high_k_repeat=1,
+    )
+    assert len(loaded_items) == 6  # entity_other_v1 has repeat=2 inside load_english_text_kd_corpus
+    assert all(it.get("id") and it.get("source_id") for it in loaded_items)
+
+    # ID-only blocked manifest row has NO state/question match with train_rows[0]; fixed-1k has reversed dict keys.
+    blocked_manifest = tmp_path / "sealed_ids.jsonl"
+    blocked_manifest.write_text(
+        json.dumps({"id": "sealed_id_only_001", "state": "unrelated", "question": "unrelated"}) + "\n",
+        encoding="utf-8",
+    )
+    f1k = tmp_path / "fixed1k_dict_q.jsonl.gz"
+    with gzip.open(f1k, "wt", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "_evaluation": {"run_id": "different_run_id"},
+                    "state": {"k": 1},
+                    "questions": {
+                        "q0": {
+                            "type": "choice",
+                            "instructions": {"z": "last", "a": "first"},
+                            "criteria": {"x": "Left", "y": "Right"},
+                        }
+                    },
+                    "expected": {"q0": "x"},
+                }
+            )
+            + "\n"
+        )
+
+    sq_h, id_h, fw_counts = collect_qwen4_blocked_sq_hashes(fixed1k_path=f1k, blocked_manifests=[blocked_manifest])
+    assert fw_counts["fixed1k_rows"] == 1
+    assert fw_counts["sealed_ids.jsonl"] == 1
+    kept, dropped = filter_items_against_eval_firewall(loaded_items, sq_hashes=sq_h, id_hashes=id_h)
+    assert dropped == 4
+    assert [it["source_id"] for it in kept] == ["clean_train_003", "clean_train_003"]
+
+
+def test_qwen4_before_high_cardinality_and_labeled_score_remap() -> None:
+    bb = _ToyQwen4ForConditionalGeneration()
+    proc = _MockQwen4Processor()
+
+    # High-cardinality 77-way (BANKING77-like) and 151-way (CLINC150-like) choice questions.
+    q_77 = {"type": "choice", "instructions": "Classify intent 77.", "criteria": {f"intent_{i}": f"Desc {i}" for i in range(77)}}
+    q_151 = {"type": "choice", "instructions": "Classify intent 151.", "criteria": {f"clinc_{i}": f"Opt {i}" for i in range(151)}}
+    q_score = {
+        "type": "score",
+        "instructions": "Rate response quality.",
+        "criteria": {"low": "Poor", "mid": "Fair", "high": "Great"},
+    }
+
+    for qspec, expected_n in ((q_77, 77), (q_151, 151), (q_score, 3)):
+        opt_items, qtype, sremap = build_zero_shot_option_mapping(qspec)
+        assert len(opt_items) == expected_n
+        if qtype == "score":
+            assert sremap == ["low", "mid", "high"]
+        else:
+            assert all(len(code) >= 2 for code, _, _ in opt_items)
+        msgs = build_zero_shot_question_prompt("Context state.", qspec, opt_items)
+        res, _ = score_zero_shot_1tok_logprob_batch(
+            bb, proc, [{"option_items": opt_items, "messages": msgs}], device=torch.device("cpu"), batch_size=1
+        )
+        assert len(res[0]["probs_by_canonical"]) == expected_n
+        assert sum(res[0]["probs_by_canonical"].values()) == pytest.approx(1.0, abs=1e-5)
+
+    # Verify compute_subquestion_calibration_metrics aligns labeled score predictions + gold via score_remap.
+    row_score = {
+        "_evaluation": {"run_id": "score_row_1", "dataset": "CustomScore"},
+        "state": "Candidate answer.",
+        "questions": {"q0": q_score},
+        "expected": {"q0": "high"},
+    }
+    cal = compute_subquestion_calibration_metrics(
+        [row_score],
+        {
+            "score_row_1": {
+                "q0": {
+                    "type": "score",
+                    "score": "high",
+                    "probabilities": {"low": 0.05, "mid": 0.15, "high": 0.80},
+                }
+            }
+        },
+    )
+    assert cal["n_subquestions"] == 1
+    assert cal["accuracy"] == 1.0
+    # 3-class Brier: mean((0.05-0)^2 + (0.15-0)^2 + (0.80-1)^2)? evaluate_predictions sums squared errors over classes = 0.0025+0.0225+0.04 = 0.065
+    assert cal["brier"] == pytest.approx(0.065, abs=1e-4)
+    assert cal["mean_conf"] == pytest.approx(0.80, abs=1e-4)
