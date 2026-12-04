@@ -772,3 +772,223 @@ def test_single_pass_non_quadratic_parquet_materialization(tmp_path: Path, monke
     assert man["generation_stats"]["accepted"] == 10
     assert write_calls == 1
     assert pq.read_table(out_pq).num_rows == 10
+
+
+def test_registry_rejects_empty_zero_identity_unsupported_and_missing_expected_sources(tmp_path: Path) -> None:
+    # 1. Unsupported extension & non-record JSON structure rejected fail-closed
+    bad_ext = tmp_path / "manifest.csv"
+    bad_ext.write_text("id,state\nx,hello world text\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported record file extension"):
+        qkd.build_blocked_registry(blocked_manifests=[bad_ext])
+    with pytest.raises(ValueError, match="Unsupported record file extension"):
+        qkd.collect_firewall_cleared_tasks(
+            [bad_ext],
+            registry=qkd.build_blocked_registry(allow_unprotected_no_firewall=True),
+        )
+
+    bad_json = tmp_path / "bad_struct.json"
+    bad_json.write_text(json.dumps(["not_a_dict"]), encoding="utf-8")
+    with pytest.raises(ValueError, match="Non-object JSON record"):
+        list(qkd._iter_records_any(bad_json))
+
+    # 2. Empty manifest & zero-identity dummy manifest rejected fail-closed
+    empty_man = tmp_path / "empty.jsonl"
+    empty_man.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="contributed 0 identities"):
+        qkd.build_blocked_registry(blocked_manifests=[empty_man])
+
+    dummy_man = tmp_path / "dummy.jsonl"
+    dummy_man.write_text(json.dumps({"note": "unrelated", "count": 42}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="contributed 0 identities"):
+        qkd.build_blocked_registry(blocked_manifests=[dummy_man])
+
+    # 3. Empty EvalFirewallIndex rejected fail-closed
+    empty_fw = tmp_path / "empty_fw.json"
+    EvalFirewallIndex().save(empty_fw)
+    with pytest.raises(ValueError, match="contributed 0 identities"):
+        qkd.build_blocked_registry(eval_firewall_path=empty_fw)
+
+    # 4. Missing expected_sources rejected fail-closed
+    valid_man = tmp_path / "valid_blocked.jsonl"
+    valid_man.write_text(
+        json.dumps({"id": "blk_1", "state": "Valid blocked eval state string > 16 chars."}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Expected firewall registry source 'fixed1k' was not loaded"):
+        qkd.build_blocked_registry(blocked_manifests=[valid_man], expected_sources=["fixed1k"])
+
+    # 5. Empty task input file & 0 cleared tasks fail closed before any teacher calls
+    empty_in = tmp_path / "empty_tasks.jsonl"
+    empty_in.write_text("", encoding="utf-8")
+    reg = qkd.build_blocked_registry(blocked_manifests=[valid_man])
+    with pytest.raises(ValueError, match="contains 0 rows"):
+        qkd.collect_firewall_cleared_tasks([empty_in], registry=reg)
+
+    blocked_only_in = tmp_path / "blocked_only.parquet"
+    _write_parquet(
+        blocked_only_in,
+        [
+            {
+                "id": "blk_1",
+                "state": "Valid blocked eval state string > 16 chars.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Q?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="No firewall-cleared tasks found"):
+        qkd.collect_firewall_cleared_tasks([blocked_only_in], registry=reg)
+
+
+def test_per_source_identity_coverage_logging_and_manifest_stats(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    fixed1k = tmp_path / "fixed-1k.jsonl.gz"
+    with gzip.open(fixed1k, "wt", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "_evaluation": {"run_id": "fx_cov_1"},
+                    "state": "Fixed 1k coverage state payload with sufficient length.",
+                    "questions": {"q0": {"type": "noul", "instructions": "Covered?"}},
+                }
+            )
+            + "\n"
+        )
+    fw_idx = EvalFirewallIndex()
+    fw_idx.case_ids.add("fw_cov_id_1")
+    fw_idx.text_hashes.add("a" * 32)
+    fw_path = tmp_path / "eval_firewall_v1.json"
+    fw_idx.save(fw_path)
+
+    in_pq = tmp_path / "clean.parquet"
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": "clean_cov_1",
+                "state": "Clean training context for coverage verification.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Is clean?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            }
+        ],
+    )
+
+    def _mock_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        return _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.6}], content="A")
+
+    server, srv_state = _start_mock_server(_mock_handler)
+    try:
+        out_pq = tmp_path / "cov_out.parquet"
+        with caplog.at_level(logging.INFO, logger="generate_qwen4_kd_pack"):
+            rc = qkd.main(
+                [
+                    "--input",
+                    str(in_pq),
+                    "--out-parquet",
+                    str(out_pq),
+                    "--base-url",
+                    f"http://127.0.0.1:{server.server_port}",
+                    "--fixed1k",
+                    str(fixed1k),
+                    "--eval-firewall",
+                    str(fw_path),
+                    "--expected-firewall-source",
+                    "fixed1k",
+                    "--expected-firewall-source",
+                    "eval_firewall_v1.json",
+                ]
+            )
+        assert rc == 0
+        assert len(srv_state.requests) == 1
+        assert "Firewall registry loaded source=fixed1k" in caplog.text
+        assert "Firewall registry loaded source=eval_firewall:eval_firewall_v1.json" in caplog.text
+
+        man = json.loads(out_pq.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+        rstats = man["firewall"]["registry_stats"]
+        assert rstats["fixed1k"]["rows"] == 1
+        assert rstats["fixed1k"]["id_hashes_added"] == 1
+        assert rstats["fixed1k"]["sq_hashes_added"] == 1
+        assert rstats["fixed1k"]["state_hashes_added"] == 1
+        assert rstats["fixed1k"]["total_identities_added"] >= 4
+        assert rstats["eval_firewall:eval_firewall_v1.json"]["total_identities_added"] == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_atomic_tail_repair_preserves_prefix_on_crash_and_recovers_torn_tail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    in_pq = tmp_path / "crash.parquet"
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": "t0",
+                "state": "Crash test state zero.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Q0?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            },
+            {
+                "id": "t1",
+                "state": "Crash test state one.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": "Q1?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            },
+        ],
+    )
+    reg = qkd.build_blocked_registry(allow_unprotected_no_firewall=True)
+    tasks, _ = qkd.collect_firewall_cleared_tasks([in_pq], registry=reg)
+    cfg_fp = qkd.compute_generation_config_fingerprint(mode="auto", model_name="qwen4")
+    uid0 = qkd.build_task_record_uid(in_pq, 0, "q0", config_fingerprint=cfg_fp)
+    uid1 = qkd.build_task_record_uid(in_pq, 1, "q0", config_fingerprint=cfg_fp)
+
+    valid_prefix_obj = {
+        "record_uid": uid0,
+        "status": "accepted",
+        "reason": "ok",
+        "kd_mode": "1tok_logprob",
+        "probs_by_canonical": {"false": 0.02, "true": 0.98},
+        "best_canonical": "true",
+        "valid_mass": 0.99,
+        "cot_trace": "",
+    }
+    torn_tail = f'{{"record_uid": "{uid1}", "status": "acc'
+    ckpt_path = tmp_path / "crash.ckpt.jsonl"
+    orig_bytes = (json.dumps(valid_prefix_obj) + "\n" + torn_tail).encode("utf-8")
+    ckpt_path.write_bytes(orig_bytes)
+
+    # (a) Interrupted os.replace during repair leaves original valid prefix bytes on disk untouched & cleans temp files
+    def _boom_replace(_src, _dst):
+        raise OSError("simulated interrupted os.replace")
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated interrupted os.replace"):
+        qkd._load_checkpoint(ckpt_path)
+    assert ckpt_path.read_bytes() == orig_bytes
+    assert list(tmp_path.glob("*.repair.*")) == []
+
+    # (b) Normal torn-tail repair preserves valid prefix (t0 skipped) and retries t1 cleanly
+    monkeypatch.undo()
+    calls: list[dict[str, Any]] = []
+
+    def _ok_post(_url: str, payload: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        calls.append(payload)
+        return 1.5, _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.6}], content="A")
+
+    out_pq = tmp_path / "crash_out.parquet"
+    man = qkd.run_kd_factory(tasks=tasks, out_parquet=out_pq, checkpoint_jsonl=ckpt_path, post_fn=_ok_post)
+    assert len(calls) == 1
+    assert man["generation_stats"]["resumed_from_checkpoint"] == 1
+    assert man["generation_stats"]["accepted"] == 2
+    assert pq.read_table(out_pq).num_rows == 2
+    # Checkpoint now has cleanly newline-terminated valid JSON lines for both t0 and t1
+    reloaded_lines = [json.loads(ln) for ln in ckpt_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [ln["record_uid"] for ln in reloaded_lines] == [uid0, uid1]
