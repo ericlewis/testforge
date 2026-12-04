@@ -449,5 +449,232 @@ class TestExplicitCriteriaGuardrailAndSuites(unittest.TestCase):
                 )
 
 
+class TestMergeExplicitCriteriaReceiptsHardening(unittest.TestCase):
+    def _make_valid_receipt(self, model_name: str = "herb-150m") -> dict[str, Any]:
+        suite = replay_mod.REPLAY_QUESTION_SUITES["when2call_tool"]
+        main_q = suite["main"]
+        side_qs = list(suite["side_questions"])
+        dist_q = suite["distractor"]
+        q_keys = [main_q.id, *(q.id for q in side_qs)]
+        return {
+            "schema_version": "herb.side_questions_dev_replay.v1",
+            "provenance": {"model_requested": model_name},
+            "pinned_split": {
+                "dataset_sha256": replay_mod.PINNED_WHEN2CALL_SHA256,
+                "train_families_count": 2,
+                "eval_families_count": 2,
+                "train_family_ids": ["fam_t1", "fam_t2"],
+                "eval_family_ids": ["fam_e1", "fam_e2"],
+            },
+            "suite": {
+                "name": "when2call_tool",
+                "main_question": {
+                    "id": main_q.id,
+                    "instructions": main_q.instructions,
+                    "criteria": dict(main_q.criteria or {}),
+                },
+                "side_questions": [
+                    {
+                        "id": q.id,
+                        "instructions": q.instructions,
+                        "criteria": dict(q.criteria or {}),
+                    }
+                    for q in side_qs
+                ],
+                "distractor_question": {
+                    "id": dist_q.id,
+                    "instructions": dist_q.instructions,
+                    "criteria": dict(dist_q.criteria or {}),
+                },
+            },
+            "frozen_combiner": {
+                "question_keys": q_keys,
+                "fit_summary": {"weights": {k: 0.2 for k in q_keys}},
+            },
+            "heldout_examples": [
+                {"example_id": "ex1", "family_id": "fam_e1", "label": True},
+                {"example_id": "ex2", "family_id": "fam_e2", "label": False},
+            ],
+        }
+
+    def test_merge_receipt_cli_roundtrip_and_real_repo_receipt_compatibility(self) -> None:
+        r150 = self._make_valid_receipt("herb-150m")
+        r380 = self._make_valid_receipt("herb-380m")
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "r150.json"
+            p2 = Path(tmp) / "r380.json"
+            out = Path(tmp) / "merged.json"
+            p1.write_text(json.dumps(r150), encoding="utf-8")
+            p2.write_text(json.dumps(r380), encoding="utf-8")
+            rc = replay_mod.main(
+                [
+                    "--merge-receipt",
+                    f"herb-150m={p1}",
+                    "--merge-receipt",
+                    f"herb-380m={p2}",
+                    "--json-out",
+                    str(out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            merged = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(merged["dataset_sha256"], replay_mod.PINNED_WHEN2CALL_SHA256)
+        self.assertEqual(merged["train_family_ids"], ["fam_t1", "fam_t2"])
+        self.assertEqual(merged["eval_family_ids"], ["fam_e1", "fam_e2"])
+        self.assertEqual(set(merged["models"].keys()), {"herb-150m", "herb-380m"})
+
+        explicit_path = REPO_ROOT / "receipts" / "her61_side_questions_replay" / "explicit_criteria_replay.json"
+        if explicit_path.is_file():
+            exp_data = json.loads(explicit_path.read_text(encoding="utf-8"))
+            remerged = replay_mod.merge_explicit_criteria_receipts(exp_data["models"])
+            self.assertEqual(remerged["dataset_sha256"], exp_data["dataset_sha256"])
+
+        legacy_150 = REPO_ROOT / "receipts" / "her61_side_questions_replay" / "replay_receipt.json"
+        legacy_380 = REPO_ROOT / "receipts" / "her61_side_questions_replay" / "replay_receipt_380m.json"
+        if legacy_150.is_file() and legacy_380.is_file():
+            with self.assertRaisesRegex(ValueError, "criteria"):
+                replay_mod.merge_explicit_criteria_receipts(
+                    {
+                        "herb-150m": json.loads(legacy_150.read_text(encoding="utf-8")),
+                        "herb-380m": json.loads(legacy_380.read_text(encoding="utf-8")),
+                    }
+                )
+
+    def test_merge_receipt_rejects_suite_definition_and_key_mismatches_without_writing(self) -> None:
+        base = self._make_valid_receipt("herb-150m")
+
+        diff_name = self._make_valid_receipt("herb-380m")
+        diff_name["suite"]["name"] = "other_suite"
+
+        diff_keys = self._make_valid_receipt("herb-380m")
+        diff_keys["suite"]["side_questions"] = list(reversed(diff_keys["suite"]["side_questions"]))
+
+        diff_criteria_text = self._make_valid_receipt("herb-380m")
+        diff_criteria_text["suite"]["side_questions"][0]["criteria"]["true"] = "Slightly altered label"
+
+        for bad_name, bad in (("suite_name", diff_name), ("question_order", diff_keys), ("criteria_text", diff_criteria_text)):
+            with self.subTest(case=bad_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p1 = Path(tmp) / "r150.json"
+                    p2 = Path(tmp) / "r380.json"
+                    out = Path(tmp) / "should_not_exist.json"
+                    p1.write_text(json.dumps(base), encoding="utf-8")
+                    p2.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        replay_mod.main(
+                            [
+                                "--merge-receipt",
+                                f"herb-150m={p1}",
+                                "--merge-receipt",
+                                f"herb-380m={p2}",
+                                "--json-out",
+                                str(out),
+                            ]
+                        )
+                    self.assertFalse(out.exists())
+
+    def test_merge_receipt_rejects_sha256_and_family_id_mismatches_without_writing(self) -> None:
+        base = self._make_valid_receipt("herb-150m")
+
+        diff_sha = self._make_valid_receipt("herb-380m")
+        diff_sha["pinned_split"]["dataset_sha256"] = "0" * 64
+
+        diff_train = self._make_valid_receipt("herb-380m")
+        diff_train["pinned_split"]["train_family_ids"] = ["fam_t1", "fam_t999"]
+
+        diff_eval = self._make_valid_receipt("herb-380m")
+        diff_eval["pinned_split"]["eval_family_ids"] = ["fam_e1", "fam_e999"]
+
+        empty_train = self._make_valid_receipt("herb-380m")
+        empty_train["pinned_split"]["train_family_ids"] = []
+
+        leak_split = self._make_valid_receipt("herb-380m")
+        leak_split["pinned_split"]["eval_family_ids"] = ["fam_t1", "fam_e2"]
+
+        count_mismatch = self._make_valid_receipt("herb-380m")
+        count_mismatch["pinned_split"]["eval_families_count"] = 99
+
+        cases = (
+            ("sha", diff_sha, "SHA-256"),
+            ("train_ids", diff_train, "Train family IDs"),
+            ("eval_ids", diff_eval, "Eval family IDs"),
+            ("empty_train", empty_train, "non-empty list"),
+            ("leak", leak_split, "leakage"),
+            ("count_mismatch", count_mismatch, "expected count"),
+        )
+        for case_name, bad, err_pat in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p1 = Path(tmp) / "r150.json"
+                    p2 = Path(tmp) / "r380.json"
+                    out = Path(tmp) / "should_not_exist.json"
+                    p1.write_text(json.dumps(base), encoding="utf-8")
+                    p2.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, err_pat):
+                        replay_mod.main(
+                            [
+                                "--merge-receipt",
+                                f"herb-150m={p1}",
+                                "--merge-receipt",
+                                f"herb-380m={p2}",
+                                "--json-out",
+                                str(out),
+                            ]
+                        )
+                    self.assertFalse(out.exists())
+
+    def test_merge_receipt_rejects_missing_or_empty_explicit_criteria_across_records(self) -> None:
+        base = self._make_valid_receipt("herb-150m")
+
+        missing_main = self._make_valid_receipt("herb-380m")
+        del missing_main["suite"]["main_question"]["criteria"]
+
+        empty_sq = self._make_valid_receipt("herb-380m")
+        empty_sq["suite"]["side_questions"][1]["criteria"] = {}
+
+        missing_dist_false = self._make_valid_receipt("herb-380m")
+        del missing_dist_false["suite"]["distractor_question"]["criteria"]["false"]
+
+        non_opposing = self._make_valid_receipt("herb-380m")
+        non_opposing["suite"]["side_questions"][0]["criteria"]["false"] = (
+            non_opposing["suite"]["side_questions"][0]["criteria"]["true"]
+        )
+
+        record_missing_criteria = self._make_valid_receipt("herb-380m")
+        record_missing_criteria["heldout_examples"][0]["criteria"] = None
+
+        extra_records_missing = self._make_valid_receipt("herb-380m")
+        extra_records_missing["records"] = [{"id": "sq_1", "instructions": "Relevant tool?"}]
+
+        cases = (
+            ("missing_main", missing_main),
+            ("empty_sq", empty_sq),
+            ("missing_dist_false", missing_dist_false),
+            ("non_opposing", non_opposing),
+            ("heldout_record_criteria_none", record_missing_criteria),
+            ("records_list_missing_criteria", extra_records_missing),
+        )
+        for case_name, bad in cases:
+            with self.subTest(case=case_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p1 = Path(tmp) / "r150.json"
+                    p2 = Path(tmp) / "r380.json"
+                    out = Path(tmp) / "should_not_exist.json"
+                    p1.write_text(json.dumps(base), encoding="utf-8")
+                    p2.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "criteria"):
+                        replay_mod.main(
+                            [
+                                "--merge-receipt",
+                                f"herb-150m={p1}",
+                                "--merge-receipt",
+                                f"herb-380m={p2}",
+                                "--json-out",
+                                str(out),
+                            ]
+                        )
+                    self.assertFalse(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
