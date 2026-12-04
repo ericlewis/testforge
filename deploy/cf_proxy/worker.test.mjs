@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import test from "node:test";
-import worker, { hasMultimodalHeaders, hasMultimodalPayload, resolveUpstream } from "./src/worker.js";
+import worker, {
+  buildStaticModelEntries,
+  hasMultimodalHeaders,
+  hasMultimodalPayload,
+  resolveRoute,
+  resolveUpstream,
+  rewrittenUpstreamModel,
+} from "./src/worker.js";
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -768,6 +775,327 @@ test("X-Herb-Truncated and X-Herb-Max-Seq-Len are exposed via CORS and preserved
     assert.equal(rHit.headers.get("X-Herb-Truncated"), "true");
     assert.equal(rHit.headers.get("X-Herb-Max-Seq-Len"), "32768");
     assert.equal(rHit.headers.get("X-Herb-Dropped-State-Tokens"), "1200");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Lever C: HERB_OMNI_NEXT_ENDPOINT_URL, herb-hybrid / herb-auto / herb-hybrid-fast routing, fallback chains, headers & /v1/models", async () => {
+  const ENV_FULL = {
+    ...ENV,
+    HERB_380M_ENDPOINT_URL: "https://herb380m.example/",
+    HERB_OMNI_V3_ENDPOINT_URL: "https://omniv3.example/",
+    HERB_OMNI_NEXT_ENDPOINT_URL: "https://omninext.example/",
+  };
+
+  // 1. Explicit omni-next / v4 aliases route to HERB_OMNI_NEXT_ENDPOINT_URL when bound, preserving explicit_model reason
+  for (const alias of [
+    "herb-omni-next",
+    "herb-omni-v4",
+    "herb-omni-v4-latest",
+    "ericlewis/herb-omni-next",
+    "ericlewis/herb-omni-v4",
+  ]) {
+    assert.deepEqual(resolveUpstream(alias, ENV_FULL), {
+      base: "https://omninext.example",
+      target: "herb-omni-next",
+    });
+    assert.deepEqual(resolveRoute(alias, ENV_FULL), {
+      base: "https://omninext.example",
+      target: "herb-omni-next",
+      reason: "explicit_model",
+    });
+    assert.deepEqual(resolveRoute(alias, ENV_FULL, { multimodal: true }), {
+      base: "https://omninext.example",
+      target: "herb-omni-next",
+      reason: "explicit_model",
+    });
+  }
+
+  // Unbound HERB_OMNI_NEXT_ENDPOINT_URL falls back cleanly without disturbing existing endpoints
+  assert.deepEqual(resolveRoute("herb-omni-next", ENV), {
+    base: "https://primary.example",
+    target: "herb-150m",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("herb-omni-v4", ENV, { multimodal: true }), {
+    base: "https://omni.example",
+    target: "herb-omni",
+    reason: "multimodal_payload",
+  });
+
+  // 2. herb-hybrid & herb-auto route pure-text -> herb-380m (fallback herb-150m) and multimodal -> herb-omni-next
+  for (const alias of ["herb-hybrid", "herb-auto"]) {
+    assert.deepEqual(resolveRoute(alias, ENV_FULL, { multimodal: false }), {
+      base: "https://herb380m.example",
+      target: "herb-380m",
+      reason: "pure_text_payload",
+    });
+    assert.deepEqual(resolveRoute(alias, ENV_FULL, { multimodal: true }), {
+      base: "https://omninext.example",
+      target: "herb-omni-next",
+      reason: "multimodal_payload",
+    });
+
+    // Fallback when HERB_380M_ENDPOINT_URL is unbound -> UPSTREAM_URL (herb-150m)
+    const no380Env = { ...ENV_FULL, HERB_380M_ENDPOINT_URL: undefined };
+    assert.deepEqual(resolveRoute(alias, no380Env, { multimodal: false }), {
+      base: "https://primary.example",
+      target: "herb-150m",
+      reason: "pure_text_payload",
+    });
+
+    // Fallback chain for multimodal: HERB_OMNI_NEXT -> HERB_OMNI_V3 -> OMNI_UPSTREAM -> UPSTREAM
+    const noOmniNextEnv = { ...ENV_FULL, HERB_OMNI_NEXT_ENDPOINT_URL: undefined };
+    assert.deepEqual(resolveRoute(alias, noOmniNextEnv, { multimodal: true }), {
+      base: "https://omniv3.example",
+      target: "herb-omni-v3",
+      reason: "multimodal_payload",
+    });
+    const onlyLegacyOmniEnv = { ...noOmniNextEnv, HERB_OMNI_V3_ENDPOINT_URL: undefined };
+    assert.deepEqual(resolveRoute(alias, onlyLegacyOmniEnv, { multimodal: true }), {
+      base: "https://omni.example",
+      target: "herb-omni",
+      reason: "multimodal_payload",
+    });
+    const textOnlyEnv = { UPSTREAM_URL: "https://primary.example" };
+    assert.deepEqual(resolveRoute(alias, textOnlyEnv, { multimodal: true }), {
+      base: "https://primary.example",
+      target: "herb-150m",
+      reason: "multimodal_payload",
+    });
+  }
+
+  // 3. herb-hybrid-fast routes pure-text -> UPSTREAM_URL (herb-150m) and multimodal -> omni-next (with fallback chain)
+  assert.deepEqual(resolveRoute("herb-hybrid-fast", ENV_FULL, { multimodal: false }), {
+    base: "https://primary.example",
+    target: "herb-150m",
+    reason: "pure_text_payload",
+  });
+  assert.deepEqual(resolveRoute("herb-hybrid-fast", ENV_FULL, { multimodal: true }), {
+    base: "https://omninext.example",
+    target: "herb-omni-next",
+    reason: "multimodal_payload",
+  });
+  assert.deepEqual(
+    resolveRoute("herb-hybrid-fast", { ...ENV_FULL, HERB_OMNI_NEXT_ENDPOINT_URL: undefined }, { multimodal: true }),
+    {
+      base: "https://omniv3.example",
+      target: "herb-omni-v3",
+      reason: "multimodal_payload",
+    },
+  );
+
+  // 4. Backward compatibility for all existing model names
+  assert.deepEqual(resolveRoute("herb-150m", ENV_FULL), {
+    base: "https://primary.example",
+    target: "herb-150m",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("herb-380m", ENV_FULL), {
+    base: "https://herb380m.example",
+    target: "herb-380m",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("herb-omni", ENV_FULL), {
+    base: "https://omni.example",
+    target: "herb-omni",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("herb-omni-v3", ENV_FULL), {
+    base: "https://omniv3.example",
+    target: "herb-omni-v3",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("herb-240m-vl", ENV_FULL), {
+    base: "https://vl.example",
+    target: "herb-240m-vl",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("jev-latest", ENV_FULL), {
+    base: "https://primary.example",
+    target: "herb-150m",
+    reason: "explicit_model",
+  });
+  assert.deepEqual(resolveRoute("herb-latest", ENV_FULL, { multimodal: true }), {
+    base: "https://omni.example",
+    target: "herb-omni",
+    reason: "multimodal_payload",
+  });
+
+  // 5. rewrittenUpstreamModel rewrites hybrid, omni-next/v4 aliases, and drop-in aliases accurately
+  assert.equal(rewrittenUpstreamModel("herb-omni-next", { target: "herb-omni-next" }), null);
+  assert.equal(rewrittenUpstreamModel("herb-omni-v4", { target: "herb-omni-next" }), "herb-omni-next");
+  assert.equal(rewrittenUpstreamModel("herb-omni-v4-latest", { target: "herb-omni-next" }), "herb-omni-next");
+  assert.equal(rewrittenUpstreamModel("ericlewis/herb-omni-next", { target: "herb-omni-next" }), "herb-omni-next");
+  assert.equal(rewrittenUpstreamModel("ericlewis/herb-omni-v4", { target: "herb-omni-next" }), "herb-omni-next");
+  assert.equal(rewrittenUpstreamModel("herb-hybrid", { target: "herb-380m" }), "herb-380m");
+  assert.equal(rewrittenUpstreamModel("herb-auto", { target: "herb-omni-next" }), "herb-omni-next");
+  assert.equal(rewrittenUpstreamModel("herb-hybrid-fast", { target: "herb-150m" }), "herb-150m");
+  assert.equal(rewrittenUpstreamModel("herb-hybrid", { target: "herb-150m" }), "herb-150m");
+  assert.equal(rewrittenUpstreamModel("jev-latest", { target: "herb-150m" }), "herb-150m");
+  assert.equal(rewrittenUpstreamModel("herb-150m", { target: "herb-150m" }), null);
+
+  // 6. buildStaticModelEntries / /v1/models advertise new aliases cleanly when bound
+  const textOnlyModels = buildStaticModelEntries({ UPSTREAM_URL: "https://primary.example" }).map((m) => m.name);
+  assert.ok(!textOnlyModels.includes("herb-omni-next"));
+  assert.ok(!textOnlyModels.includes("herb-omni-v4"));
+  assert.ok(!textOnlyModels.includes("herb-hybrid"));
+  assert.ok(!textOnlyModels.includes("herb-hybrid-fast"));
+
+  const fullStaticModels = buildStaticModelEntries(ENV_FULL).map((m) => m.name);
+  for (const name of [
+    "herb-omni-next",
+    "herb-omni-v4",
+    "herb-omni-v4-latest",
+    "ericlewis/herb-omni-next",
+    "ericlewis/herb-omni-v4",
+    "herb-hybrid",
+    "herb-auto",
+    "herb-hybrid-fast",
+  ]) {
+    assert.ok(fullStaticModels.includes(name), `expected ${name} in /v1/models`);
+  }
+
+  // 7. End-to-end Worker fetch tests: pure-text, image, audio, box, zstd, multipart, HIT/MISS & headers
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    let bodyJson = null;
+    let formReq = null;
+    if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
+      try {
+        bodyJson = JSON.parse(new TextDecoder().decode(init.body));
+      } catch {
+        bodyJson = null;
+      }
+    } else if (init?.body instanceof FormData) {
+      const rp = init.body.get("request");
+      formReq = typeof rp === "string" ? JSON.parse(rp) : null;
+    }
+    seen.push({ url: String(url), bodyJson, formReq });
+    return new Response(JSON.stringify({ ok: true, answers: { q: { type: "noul", noul: 0.9 } } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    installMockCaches();
+
+    // (a) herb-hybrid pure-text -> herb-380m (MISS then HIT preserving X-Herb-Routed-Target & X-Herb-Route-Reason)
+    const textBody = JSON.stringify({
+      model: "herb-hybrid",
+      state: "pure text query",
+      questions: { q: { type: "noul" } },
+    });
+    const rTextMiss = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: textBody,
+      }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rTextMiss.headers.get("X-Herb-Cache"), "MISS");
+    assert.equal(rTextMiss.headers.get("X-Herb-Upstream"), "herb-380m");
+    assert.equal(rTextMiss.headers.get("X-Herb-Routed-Target"), "herb-380m");
+    assert.equal(rTextMiss.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
+    const exposed = rTextMiss.headers.get("Access-Control-Expose-Headers") || "";
+    assert.match(exposed, /\bX-Herb-Routed-Target\b/);
+    assert.match(exposed, /\bX-Herb-Route-Reason\b/);
+    assert.equal(seen.at(-1).url, "https://herb380m.example/v1/systemone");
+    assert.equal(seen.at(-1).bodyJson.model, "herb-380m");
+
+    const rTextHit = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: textBody,
+      }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rTextHit.headers.get("X-Herb-Cache"), "HIT");
+    assert.equal(rTextHit.headers.get("X-Herb-Routed-Target"), "herb-380m");
+    assert.equal(rTextHit.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
+
+    // (b) herb-hybrid-fast pure-text -> herb-150m (cache key isolated from herb-hybrid)
+    const rFastText = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "herb-hybrid-fast",
+          state: "pure text query",
+          questions: { q: { type: "noul" } },
+        }),
+      }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rFastText.headers.get("X-Herb-Cache"), "MISS");
+    assert.equal(rFastText.headers.get("X-Herb-Routed-Target"), "herb-150m");
+    assert.equal(rFastText.headers.get("X-Herb-Route-Reason"), "pure_text_payload");
+    assert.equal(seen.at(-1).url, "https://primary.example/v1/systemone");
+    assert.equal(seen.at(-1).bodyJson.model, "herb-150m");
+
+    // (c) Multimodal image / audio / box payloads on herb-hybrid, herb-auto & herb-hybrid-fast -> herb-omni-next
+    const mmCases = [
+      { model: "herb-hybrid", state: "<img1>", assets: { img1: { type: "image", format: "png", data_base64: "AA" } }, questions: { q: { type: "noul" } } },
+      { model: "herb-auto", state: "listen", audio: "base64wav", questions: { q: { type: "noul" } } },
+      { model: "herb-hybrid-fast", state: "find object", questions: { b: { type: "box", instructions: "box" } } },
+    ];
+    for (const payload of mmCases) {
+      const rMm = await worker.fetch(
+        new Request("https://herb.ericlewis.ai/v1/systemone", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }),
+        ENV_FULL,
+        CTX,
+      );
+      assert.equal(rMm.headers.get("X-Herb-Upstream"), "herb-omni-next");
+      assert.equal(rMm.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
+      assert.equal(rMm.headers.get("X-Herb-Route-Reason"), "multimodal_payload");
+      assert.equal(seen.at(-1).url, "https://omninext.example/v1/systemone");
+      assert.equal(seen.at(-1).bodyJson.model, "herb-omni-next");
+    }
+
+    // (d) Multipart form-data with herb-hybrid -> herb-omni-next
+    const fd = new FormData();
+    fd.append("request", JSON.stringify({ model: "herb-hybrid", state: "mp", questions: { q: { type: "noul" } } }));
+    fd.append("clip", new Blob(["wav-bytes"], { type: "audio/wav" }), "clip.wav");
+    const rMp = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", { method: "POST", body: fd }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rMp.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
+    assert.equal(rMp.headers.get("X-Herb-Route-Reason"), "multimodal_payload");
+    assert.equal(seen.at(-1).url, "https://omninext.example/v1/systemone");
+    assert.equal(seen.at(-1).formReq.model, "herb-omni-next");
+
+    // (e) Compressed zstd with TypeSafe-Danger-Zone-Audio + X-Herb-Model: herb-hybrid -> herb-omni-next
+    const rZstd = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Encoding": "zstd",
+          "X-Herb-Model": "herb-hybrid",
+          "TypeSafe-Danger-Zone-Audio": "true",
+        },
+        body: new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]),
+      }),
+      ENV_FULL,
+      CTX,
+    );
+    assert.equal(rZstd.headers.get("X-Herb-Routed-Target"), "herb-omni-next");
+    assert.equal(rZstd.headers.get("X-Herb-Route-Reason"), "multimodal_payload");
+    assert.equal(seen.at(-1).url, "https://omninext.example/v1/systemone");
   } finally {
     globalThis.fetch = origFetch;
   }

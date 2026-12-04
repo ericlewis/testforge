@@ -1336,10 +1336,84 @@ pub(crate) fn write_synthetic_eg2_full_bundle(dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) struct SyntheticEg2TextShape {
+    pub num_layers: usize,
+    pub head_width: usize,
+    pub sab_heads: usize,
+    pub sab_ffn: usize,
+    pub scalar_mix_stride: usize,
+    pub per_type_scalar_mix: bool,
+    pub sliding_window: usize,
+    pub full_from_layer: Option<usize>,
+    pub post_norm_scale: f32,
+}
+
+#[cfg(test)]
+impl Default for SyntheticEg2TextShape {
+    fn default() -> Self {
+        Self {
+            num_layers: 2,
+            head_width: 24,
+            sab_heads: 4,
+            sab_ffn: 48,
+            scalar_mix_stride: 1,
+            per_type_scalar_mix: false,
+            sliding_window: 4,
+            full_from_layer: None,
+            post_norm_scale: 1.0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl SyntheticEg2TextShape {
+    fn is_wide_kv_layer(&self, idx: usize) -> bool {
+        if self.num_layers == 2 {
+            idx == 1
+        } else if self.scalar_mix_stride > 1 {
+            idx % self.scalar_mix_stride == self.scalar_mix_stride - 1
+        } else {
+            false
+        }
+    }
+
+    fn is_full_attention(&self, idx: usize) -> bool {
+        self.full_from_layer.is_some_and(|start| idx >= start)
+            || self.is_wide_kv_layer(idx)
+            || idx + 1 == self.num_layers
+    }
+
+    fn selected_count(&self) -> usize {
+        if self.scalar_mix_stride <= 1 {
+            self.num_layers
+        } else {
+            (0..self.num_layers)
+                .filter(|&i| i % self.scalar_mix_stride == self.scalar_mix_stride - 1)
+                .count()
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
     dir: &Path,
     include_span_head: bool,
     use_metaspace_sp: bool,
+) -> Result<()> {
+    write_synthetic_eg2_full_bundle_custom(
+        dir,
+        include_span_head,
+        use_metaspace_sp,
+        SyntheticEg2TextShape::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn write_synthetic_eg2_full_bundle_custom(
+    dir: &Path,
+    include_span_head: bool,
+    use_metaspace_sp: bool,
+    shape: SyntheticEg2TextShape,
 ) -> Result<()> {
     use std::collections::HashMap;
     let dev = Device::Cpu;
@@ -1350,7 +1424,7 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
     let h = 32usize;
     let embed_dim = 16usize;
     let inter = 64usize;
-    let num_layers = 2usize;
+    let num_layers = shape.num_layers;
     let num_attn_heads = 4usize;
     let ple_dim = 8usize;
 
@@ -1374,9 +1448,9 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
     let sub_c1 = 32usize;
     let sub_in_dim = (sub_c0 / 4) * sub_c1;
 
-    let width = 24usize;
-    let sab_heads = 4usize;
-    let sab_ffn = 48usize;
+    let width = shape.head_width;
+    let sab_heads = shape.sab_heads;
+    let sab_ffn = shape.sab_ffn;
     let box_d = 24usize;
     let span_proj_d = 16usize;
     let span_max_toks = 16usize;
@@ -1394,9 +1468,9 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
             "head_width": width,
             "sab_heads": sab_heads,
             "sab_ffn": sab_ffn,
-            "scalar_mix_stride": 1,
+            "scalar_mix_stride": shape.scalar_mix_stride,
             "use_scalar_mix": true,
-            "per_type_scalar_mix": false,
+            "per_type_scalar_mix": shape.per_type_scalar_mix,
             "init_scale": 12.0,
             "box_head_dim": box_d,
             "has_box_head": true,
@@ -1408,6 +1482,19 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
         })
         .to_string(),
     )?;
+
+    let layer_types: Vec<&str> = (0..num_layers)
+        .map(|i| if shape.is_full_attention(i) { "full_attention" } else { "sliding_attention" })
+        .collect();
+    let per_layer_config: serde_json::Map<String, serde_json::Value> = (0..num_layers)
+        .filter(|&i| shape.is_wide_kv_layer(i))
+        .map(|i| {
+            (
+                format!("{i:02}"),
+                serde_json::json!({ "head_dim": 16, "num_key_value_heads": 1 }),
+            )
+        })
+        .collect();
 
     std::fs::write(
         bb_dir.join("config.json"),
@@ -1429,11 +1516,9 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
                 "num_key_value_heads": 2,
                 "head_dim": 8,
                 "hidden_size_per_layer_input": ple_dim,
-                "layer_types": ["sliding_attention", "full_attention"],
-                "per_layer_config": {
-                    "01": { "head_dim": 16, "num_key_value_heads": 1 }
-                },
-                "sliding_window": 4,
+                "layer_types": layer_types,
+                "per_layer_config": per_layer_config,
+                "sliding_window": shape.sliding_window,
                 "max_position_embeddings": 256,
                 "rms_norm_eps": 1e-6,
                 "rope_parameters": {
@@ -1592,17 +1677,22 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
     );
     for i in 0..num_layers {
         let p = format!("language_model.layers.{i}");
-        let (kv_heads, hd) = if i == 1 { (1usize, 16usize) } else { (2usize, 8usize) };
+        let (kv_heads, hd) = if shape.is_wide_kv_layer(i) { (1usize, 16usize) } else { (2usize, 8usize) };
         let q_out = num_attn_heads * hd;
         let kv_out = kv_heads * hd;
         for nm in [
             "input_layernorm.weight",
-            "post_attention_layernorm.weight",
             "pre_feedforward_layernorm.weight",
+        ] {
+            bb.insert(format!("{p}.{nm}"), Tensor::ones(h, DType::F32, &dev)?);
+        }
+        for nm in [
+            "post_attention_layernorm.weight",
             "post_feedforward_layernorm.weight",
             "ple_block.post_per_layer_input_norm.weight",
         ] {
-            bb.insert(format!("{p}.{nm}"), Tensor::ones(h, DType::F32, &dev)?);
+            let w = Tensor::from_vec(vec![shape.post_norm_scale; h], h, &dev)?;
+            bb.insert(format!("{p}.{nm}"), w);
         }
         bb.insert(format!("{p}.layer_scalar"), Tensor::from_vec(vec![0.9_f32], 1, &dev)?);
         bb.insert(format!("{p}.self_attn.q_norm.weight"), Tensor::ones(hd, DType::F32, &dev)?);
@@ -1689,10 +1779,22 @@ pub(crate) fn write_synthetic_eg2_full_bundle_with_opts(
     candle_core::safetensors::save(&bb, bb_dir.join("model.safetensors"))?;
 
     // 4. herb_eg2_heads.safetensors: head.* + box_head.*
+    let n_sel = shape.selected_count();
     let mut hd: HashMap<String, Tensor> = HashMap::new();
-    hd.insert("head.scalar_mix.layer_logits".into(), Tensor::zeros(num_layers, DType::F32, &dev)?);
-    hd.insert("head.scalar_mix.gamma".into(), Tensor::ones(1, DType::F32, &dev)?);
-    for i in 0..num_layers {
+    if shape.per_type_scalar_mix {
+        let mut logits = Vec::with_capacity(3 * n_sel);
+        for qt in 0..3 {
+            for k in 0..n_sel {
+                logits.push(((qt as f32 - 1.0) * 0.8) + ((k as f32) - (n_sel as f32) * 0.5) * 0.45);
+            }
+        }
+        hd.insert("head.scalar_mix.layer_logits".into(), Tensor::from_vec(logits, (3, n_sel), &dev)?);
+        hd.insert("head.scalar_mix.gamma".into(), Tensor::from_vec(vec![0.8_f32, 1.3, 1.1], 3, &dev)?);
+    } else {
+        hd.insert("head.scalar_mix.layer_logits".into(), Tensor::zeros(n_sel, DType::F32, &dev)?);
+        hd.insert("head.scalar_mix.gamma".into(), Tensor::ones(1, DType::F32, &dev)?);
+    }
+    for i in 0..n_sel {
         hd.insert(format!("head.scalar_mix.norms.{i}.weight"), Tensor::ones(h, DType::F32, &dev)?);
     }
     hd.insert("head.span_pool.q_query".into(), det(vec![h], 50.0)?);
@@ -2219,6 +2321,98 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(diff < 1e-6, "R6 span hidden tap drifted: {diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn lever_a_eg2_wide_head_per_type_stride6_and_full_upper_layers_parity() -> Result<()> {
+        use crate::render::{SequencePass, QTYPE_CHOICE, QTYPE_NOUL, QTYPE_SCORE};
+
+        let tmp = tempdir()?;
+        let dir = tmp.path();
+        let dev = Device::Cpu;
+        write_synthetic_eg2_full_bundle_custom(
+            dir,
+            false,
+            false,
+            SyntheticEg2TextShape {
+                num_layers: 24,
+                head_width: 768,
+                sab_heads: 8,
+                sab_ffn: 1536,
+                scalar_mix_stride: 6,
+                per_type_scalar_mix: true,
+                sliding_window: 2048,
+                full_from_layer: Some(12),
+                post_norm_scale: 0.15,
+            },
+        )?;
+
+        let bundle = crate::config::ModelFiles::resolve(&dir.to_string_lossy())?
+            .eg2_bundle
+            .expect("eg2 bundle");
+        let rt_f32 = Eg2OmniRuntime::load_from_bundle(&bundle, &dir.join("tokenizer.json"), DType::F32, &dev)?;
+        let rt_bf16 = Eg2OmniRuntime::load_from_bundle(&bundle, &dir.join("tokenizer.json"), DType::BF16, &dev)?;
+
+        // Verify all 4 Lever A config dimensions loaded faithfully
+        assert_eq!(rt_f32.eg2_config.head_width, 768);
+        assert_eq!(rt_f32.eg2_config.sab_heads, 8);
+        assert_eq!(rt_f32.eg2_config.sab_ffn, 1536);
+        assert!(rt_f32.eg2_config.per_type_scalar_mix);
+        assert_eq!(rt_f32.eg2_config.scalar_mix_stride, 6);
+        assert_eq!(rt_f32.selected_indices, vec![5, 11, 17, 23]);
+        assert_eq!(rt_f32.head.selected_indices, vec![5, 11, 17, 23]);
+        assert_eq!(rt_f32.text_model.layers[0].self_attn.sliding_window, Some(2048));
+        assert!((rt_f32.text_model.layers[0].self_attn.rope_theta - 10_000.0).abs() < 1e-6);
+        for idx in 12..24 {
+            assert_eq!(rt_f32.text_model.layers[idx].self_attn.sliding_window, None, "layer {idx} should be full_attention");
+            assert!((rt_f32.text_model.layers[idx].self_attn.rope_theta - 1_000_000.0).abs() < 1e-6);
+        }
+
+        // Verify mixed-q_type score_batch parity: batched [choice, score, noul] vs individual passes + F32 vs BF16
+        let mk_pass = |ids: Vec<u32>, q_span: (usize, usize), o_spans: Vec<(usize, usize)>, q_type_id: usize| {
+            let unpadded_len = ids.len();
+            SequencePass {
+                input_ids: ids,
+                q_span,
+                o_spans,
+                q_type_id,
+                unpadded_len,
+                truncated: false,
+                dropped_state_tokens: 0,
+                media: None,
+                raw_q_ids: None,
+                raw_o_ids: None,
+                adapter: None,
+            }
+        };
+        let p_choice = mk_pass(vec![2, 28, 10, 17, 20, 18, 21, 1], (1, 2), vec![(3, 5), (5, 7)], QTYPE_CHOICE);
+        let p_score = mk_pass(vec![2, 29, 10, 23, 25, 24, 26, 1], (1, 2), vec![(3, 5), (5, 7)], QTYPE_SCORE);
+        let p_noul = mk_pass(vec![2, 27, 10, 14, 16, 13, 15, 1], (1, 2), vec![(3, 5), (5, 7)], QTYPE_NOUL);
+
+        let mixed_f32 = rt_f32.score_batch(&[p_choice.clone(), p_score.clone(), p_noul.clone()], true)?;
+        let ind_choice = rt_f32.score_batch(&[p_choice.clone()], true)?;
+        let ind_score = rt_f32.score_batch(&[p_score.clone()], true)?;
+        let ind_noul = rt_f32.score_batch(&[p_noul.clone()], true)?;
+        for (batched, single) in [
+            (&mixed_f32[0], &ind_choice[0]),
+            (&mixed_f32[1], &ind_score[0]),
+            (&mixed_f32[2], &ind_noul[0]),
+        ] {
+            assert_eq!(batched.len(), single.len());
+            for (a, b) in batched.iter().zip(single.iter()) {
+                assert!(a.is_finite() && (a - b).abs() < 1e-4, "batched={a} vs single={b}");
+            }
+        }
+
+        let mixed_bf16 = rt_bf16.score_batch(&[p_choice, p_score, p_noul], true)?;
+        for (lf, lb) in mixed_f32.iter().zip(mixed_bf16.iter()) {
+            let pf = crate::render::softmax_f32(lf);
+            let pb = crate::render::softmax_f32(lb);
+            for (a, b) in pf.iter().zip(pb.iter()) {
+                assert!(b.is_finite() && (a - b).abs() < 0.05, "F32={a} vs BF16={b}");
+            }
+        }
         Ok(())
     }
 }
