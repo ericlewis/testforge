@@ -34,6 +34,8 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
 
 from bench_qwen4_35b_a3b_spark import (  # noqa: E402
     OPTION_ALPHABET,
+    _answer_from_prediction,
+    _router_quality_score,
     format_state_text,
     score_dataset_slice,
 )
@@ -45,6 +47,7 @@ from testforge.eval.di_herb_eg2_engine import _resolve_noul_probabilities  # noq
 from testforge.eval.di_herb_rust_engine import _remap_answer, format_systemone_question  # noqa: E402
 from testforge.eval.vision_ood_gate import make_blank_control_image  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
+    _serialize_state_text,
     apply_eg2_modality_type_calibrator,
     infer_eg2_item_modality,
     move_model_inputs,
@@ -55,7 +58,11 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     HerbQwen4Clef,
     load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
+    prepare_qwen4_shared_prefix_row,
+    split_row_into_independent_questions,
 )
+
+EVAL_PACKING_MODES: tuple[str, ...] = ("packed", "independent", "shared_prefix_fork", "compare")
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
@@ -733,26 +740,25 @@ def _summarize_rwv2_results(
     }
 
 
-@torch.inference_mode()
-def predict_qwen4_clef_rows(
+def _run_packed_clef_batches(
     model: HerbQwen4Clef,
     processor: Any,
-    packed_rows: Sequence[Mapping[str, Any]],
+    item_rows: Sequence[Mapping[str, Any]],
     *,
     device: torch.device,
-    max_seq_len: int = 32768,
-    batch_size: int = 4,
-    apply_calibration: bool = True,
-) -> tuple[list[list[dict[str, float]]], list[float]]:
-    """Score single-question or multi-question Clef rows and return `(probs_per_q, per_row_ms)`."""
-    model.eval()
+    max_seq_len: int,
+    batch_size: int,
+    apply_calibration: bool,
+) -> tuple[list[list[dict[str, float]]], list[list[list[float]]], list[float]]:
+    """Run standard batched `forward_decisions` over `item_rows`, returning `(probs, logits, per_item_ms)`."""
     bs = max(1, int(batch_size))
-    out_per_row: list[list[dict[str, float]]] = [[] for _ in packed_rows]
-    lat_ms: list[float] = []
+    out_probs: list[list[dict[str, float]]] = [[] for _ in item_rows]
+    out_logits: list[list[list[float]]] = [[] for _ in item_rows]
+    item_ms: list[float] = [0.0] * len(item_rows)
     cfg = getattr(model, "config", None)
 
     def _run_sub(sub_indices: Sequence[int]) -> None:
-        sub_rows = [packed_rows[i] for i in sub_indices]
+        sub_rows = [item_rows[i] for i in sub_indices]
         batch = prepare_qwen4_decision_batch(
             processor,
             sub_rows,
@@ -782,9 +788,9 @@ def predict_qwen4_clef_rows(
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        per_row_dt = dt_ms / float(max(1, len(sub_indices)))
-        for _ in sub_indices:
-            lat_ms.append(per_row_dt)
+        per_item_dt = dt_ms / float(max(1, len(sub_indices)))
+        for idx_s in sub_indices:
+            item_ms[idx_s] = per_item_dt
 
         logits = out["logits"].detach().float().cpu()
         opt_mask = out["opt_mask"].detach().cpu()
@@ -797,27 +803,177 @@ def predict_qwen4_clef_rows(
             k = len(keys)
             valid = logits[qi, :k].masked_fill(~opt_mask[qi, :k], -1e4)
             probs = torch.softmax(valid, dim=-1).tolist()
-            out_per_row[orig_i].append({str(ok): float(pv) for ok, pv in zip(keys, probs)})
+            out_probs[orig_i].append({str(ok): float(pv) for ok, pv in zip(keys, probs)})
+            out_logits[orig_i].append([float(v) for v in valid.tolist()])
 
-    for start in range(0, len(packed_rows), bs):
-        _run_sub(list(range(start, min(len(packed_rows), start + bs))))
-    return out_per_row, lat_ms
+    for start in range(0, len(item_rows), bs):
+        _run_sub(list(range(start, min(len(item_rows), start + bs))))
+    return out_probs, out_logits, item_ms
 
 
-def _run_after_fixed1k_and_rwv2(
+@torch.inference_mode()
+def predict_qwen4_clef_rows_detailed(
     model: HerbQwen4Clef,
     processor: Any,
-    rows: Sequence[Mapping[str, Any]],
-    rwv2_items: Sequence[Any],
+    packed_rows: Sequence[Mapping[str, Any]],
     *,
     device: torch.device,
-    max_seq_len: int,
-    batch_size: int,
-    out_dir: Path,
-    suite_dir: Path | None,
-    di_src_dir: Path | None,
+    max_seq_len: int = 32768,
+    batch_size: int = 4,
+    apply_calibration: bool = True,
+    eval_packing_mode: str = "packed",
+    fallback_to_independent: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate trained Clef head (`0` generated tokens, shared-state row passes) on `fixed-1k` & `rwv2`."""
+    """Score Clef rows under `packed`, `independent`, or `shared_prefix_fork`, returning probs, logits, & timings."""
+    mode = str(eval_packing_mode or "packed").strip().lower()
+    if mode not in ("packed", "independent", "shared_prefix_fork"):
+        raise ValueError(f"Unsupported eval_packing_mode={eval_packing_mode!r}; expected packed/independent/shared_prefix_fork")
+
+    model.eval()
+    cfg = getattr(model, "config", None)
+
+    if mode == "packed":
+        probs, logits, lat_ms = _run_packed_clef_batches(
+            model, processor, packed_rows,
+            device=device, max_seq_len=max_seq_len, batch_size=batch_size, apply_calibration=apply_calibration,
+        )
+        return {
+            "probs": probs,
+            "logits": logits,
+            "lat_ms": lat_ms,
+            "eval_packing_mode": mode,
+            "cache_fallback_rows": 0,
+        }
+
+    if mode == "independent":
+        flat_items: list[dict[str, Any]] = []
+        flat_owners: list[int] = []
+        for orig_i, row in enumerate(packed_rows):
+            for ind_r in split_row_into_independent_questions(row):
+                flat_items.append(ind_r)
+                flat_owners.append(orig_i)
+
+        flat_probs, flat_logits, flat_ms = _run_packed_clef_batches(
+            model, processor, flat_items,
+            device=device, max_seq_len=max_seq_len, batch_size=batch_size, apply_calibration=apply_calibration,
+        )
+        out_probs: list[list[dict[str, float]]] = [[] for _ in packed_rows]
+        out_logits: list[list[list[float]]] = [[] for _ in packed_rows]
+        row_ms = [0.0] * len(packed_rows)
+        for owner, qp, ql, dt in zip(flat_owners, flat_probs, flat_logits, flat_ms):
+            out_probs[owner].extend(qp)
+            out_logits[owner].extend(ql)
+            row_ms[owner] += dt
+        return {
+            "probs": out_probs,
+            "logits": out_logits,
+            "lat_ms": row_ms,
+            "eval_packing_mode": mode,
+            "cache_fallback_rows": 0,
+        }
+
+    # mode == "shared_prefix_fork"
+    out_probs = [[] for _ in packed_rows]
+    out_logits = [[] for _ in packed_rows]
+    row_ms = []
+    cache_fallback_rows = 0
+
+    for orig_i, row in enumerate(packed_rows):
+        ind_rows = split_row_into_independent_questions(row)
+        if not ind_rows:
+            row_ms.append(0.0)
+            continue
+        if len(ind_rows) == 1:
+            p1, l1, t1 = _run_packed_clef_batches(
+                model, processor, ind_rows,
+                device=device, max_seq_len=max_seq_len, batch_size=1, apply_calibration=apply_calibration,
+            )
+            out_probs[orig_i] = p1[0]
+            out_logits[orig_i] = l1[0]
+            row_ms.append(t1[0])
+            continue
+
+        prep = prepare_qwen4_shared_prefix_row(
+            processor, row, max_state_chars=0, max_seq_len=max_seq_len, on_overflow="error"
+        )
+        dev_prefix = move_model_inputs(prep["prefix_inputs"], device)
+        dev_suffixes = [move_model_inputs(s, device) for s in prep["suffix_inputs_list"]]
+        dev_ind_batches = [
+            {**b, "model_inputs": move_model_inputs(b["model_inputs"], device)}
+            for b in prep["independent_batches"]
+        ]
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            out = model.forward_shared_prefix_fork(
+                prefix_inputs=dev_prefix,
+                suffix_inputs_list=dev_suffixes,
+                question_spans=prep["question_spans"],
+                option_spans=prep["option_spans"],
+                q_types=prep["q_types"].to(device=device),
+                fallback_to_independent=fallback_to_independent,
+                independent_batches=dev_ind_batches,
+            )
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        row_ms.append((time.perf_counter() - t0) * 1000.0)
+        if bool(out.get("cache_fallback")):
+            cache_fallback_rows += 1
+
+        logits = out["logits"].detach().float().cpu()
+        opt_mask = out["opt_mask"].detach().cpu()
+        if apply_calibration and cfg is not None:
+            mod = infer_eg2_item_modality(row)
+            logits = apply_eg2_modality_type_calibrator(
+                logits, prep["q_types"], opt_mask, cfg, [mod] * len(prep["opt_keys"])
+            )
+        for qi, keys in enumerate(prep["opt_keys"]):
+            k = len(keys)
+            valid = logits[qi, :k].masked_fill(~opt_mask[qi, :k], -1e4)
+            probs = torch.softmax(valid, dim=-1).tolist()
+            out_probs[orig_i].append({str(ok): float(pv) for ok, pv in zip(keys, probs)})
+            out_logits[orig_i].append([float(v) for v in valid.tolist()])
+
+    return {
+        "probs": out_probs,
+        "logits": out_logits,
+        "lat_ms": row_ms,
+        "eval_packing_mode": mode,
+        "cache_fallback_rows": cache_fallback_rows,
+    }
+
+
+@torch.inference_mode()
+def predict_qwen4_clef_rows(
+    model: HerbQwen4Clef,
+    processor: Any,
+    packed_rows: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int = 32768,
+    batch_size: int = 4,
+    apply_calibration: bool = True,
+    eval_packing_mode: str = "packed",
+) -> tuple[list[list[dict[str, float]]], list[float]]:
+    """Score single-question or multi-question Clef rows and return `(probs_per_q, per_row_ms)`."""
+    res = predict_qwen4_clef_rows_detailed(
+        model,
+        processor,
+        packed_rows,
+        device=device,
+        max_seq_len=max_seq_len,
+        batch_size=batch_size,
+        apply_calibration=apply_calibration,
+        eval_packing_mode=eval_packing_mode,
+    )
+    return res["probs"], res["lat_ms"]
+
+
+def _build_clef_eval_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[list[tuple[str, str, list[str] | None]]]]:
+    """Convert `fixed-1k` rows into Clef evaluation payloads & subquestion metadata."""
     packed_rows: list[dict[str, Any]] = []
     meta_rows: list[list[tuple[str, str, list[str] | None]]] = []
     for row in rows:
@@ -827,23 +983,46 @@ def _run_after_fixed1k_and_rwv2(
             payload, score_remap = format_systemone_question(qspec)
             kind = str(payload["type"]).lower()
             instr = payload.get("instructions", "")
-            q_txt = json.dumps(instr, ensure_ascii=False, sort_keys=True) if isinstance(instr, (Mapping, list, tuple)) else str(instr or "")
+            q_txt = (
+                json.dumps(instr, ensure_ascii=False, sort_keys=True)
+                if isinstance(instr, (Mapping, list, tuple))
+                else str(instr or "")
+            )
             if kind == "noul":
                 crit = payload.get("criteria")
-                opts = {str(k): str(v or "") for k, v in crit.items()} if (isinstance(crit, Mapping) and len(crit) >= 2) else {"false": "No / False", "true": "Yes / True"}
+                opts = (
+                    {str(k): str(v or "") for k, v in crit.items()}
+                    if (isinstance(crit, Mapping) and len(crit) >= 2)
+                    else {"false": "No / False", "true": "Yes / True"}
+                )
             elif kind == "score":
                 opts = {str(i): str(v if v is not None else i) for i, v in enumerate(list(payload["criteria"]))}
             else:
                 opts = {str(k): str(v if v is not None else k) for k, v in payload["criteria"].items()}
-            q_entries.append({"qid": str(qid), "question": q_txt, "options": opts, "kind": kind, "preserve_option_order": kind == "score"})
+            q_entries.append(
+                {
+                    "qid": str(qid),
+                    "question": q_txt,
+                    "options": opts,
+                    "kind": kind,
+                    "preserve_option_order": kind == "score",
+                }
+            )
             r_meta.append((str(qid), kind, score_remap))
-        packed_rows.append({"state": row.get("state"), "questions": q_entries})
+        row_payload: dict[str, Any] = {"state": row.get("state"), "questions": q_entries}
+        if "images" in row:
+            row_payload["images"] = row["images"]
+        packed_rows.append(row_payload)
         meta_rows.append(r_meta)
+    return packed_rows, meta_rows
 
-    prob_rows, row_lat_ms = predict_qwen4_clef_rows(
-        model, processor, packed_rows, device=device, max_seq_len=max_seq_len, batch_size=batch_size
-    )
 
+def _decode_clef_row_predictions(
+    rows: Sequence[Mapping[str, Any]],
+    meta_rows: Sequence[Sequence[tuple[str, str, list[str] | None]]],
+    prob_rows: Sequence[Sequence[Mapping[str, float]]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Decode raw option probabilities into canonical SystemOne `preds` and `slice_preds`."""
     preds: dict[str, dict[str, Any]] = {}
     for row, r_meta, q_probs in zip(rows, meta_rows, prob_rows):
         rid = str(row["_evaluation"]["run_id"])
@@ -851,7 +1030,12 @@ def _run_after_fixed1k_and_rwv2(
         for (qid, kind, score_remap), pmap in zip(r_meta, q_probs):
             if kind == "noul":
                 p_t, p_f = _resolve_noul_probabilities(pmap)
-                ans_map[qid] = {"type": "noul", "value": bool(p_t >= p_f), "noul": p_t, "probabilities": {"true": p_t, "false": p_f}}
+                ans_map[qid] = {
+                    "type": "noul",
+                    "value": bool(p_t >= p_f),
+                    "noul": p_t,
+                    "probabilities": {"true": p_t, "false": p_f},
+                }
             elif kind == "score":
                 keys = list(pmap.keys())
                 best_k = max(keys, key=lambda k: pmap[k])
@@ -859,7 +1043,10 @@ def _run_after_fixed1k_and_rwv2(
                     exp_v = sum(float(k) * float(pmap[k]) for k in keys)
                 except ValueError:
                     exp_v = sum(float(i) * float(pmap[k]) for i, k in enumerate(keys))
-                ans = _remap_answer({"type": "score", "score": best_k, "expected": float(exp_v), "probabilities": pmap}, score_remap)
+                ans = _remap_answer(
+                    {"type": "score", "score": best_k, "expected": float(exp_v), "probabilities": pmap},
+                    score_remap,
+                )
                 if score_remap is not None and best_k.isdigit() and int(best_k) < len(score_remap):
                     ans["score"] = score_remap[int(best_k)]
                 ans_map[qid] = ans
@@ -875,6 +1062,381 @@ def _run_after_fixed1k_and_rwv2(
         }
         for rid, pmap in preds.items()
     }
+    return preds, slice_preds
+
+
+def _row_char_length(row: Mapping[str, Any]) -> int:
+    state_len = len(_serialize_state_text(row.get("state")))
+    q_len = sum(len(json.dumps(q, ensure_ascii=False, sort_keys=True)) for q in (row.get("questions") or {}).values())
+    return state_len + q_len
+
+
+def classify_fixed1k_row_buckets(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    long_threshold_chars: int = 0,
+) -> dict[str, Any]:
+    """Partition rows into `multi_q` (`>=2q`) vs matched `1q_short` / `1q_long` controls."""
+    multi_rows: list[Mapping[str, Any]] = []
+    single_records: list[tuple[int, str, Mapping[str, Any]]] = []
+    row_bucket_by_rid: dict[str, str] = {}
+    row_char_len_by_rid: dict[str, int] = {}
+
+    for row in rows:
+        rid = str(row["_evaluation"]["run_id"])
+        clen = _row_char_length(row)
+        row_char_len_by_rid[rid] = clen
+        n_q = len(row.get("questions") or {})
+        if n_q >= 2:
+            multi_rows.append(row)
+            row_bucket_by_rid[rid] = "multi_q"
+        else:
+            single_records.append((clen, rid, row))
+
+    single_records.sort(key=lambda x: (x[0], x[1]))
+    short_rows: list[Mapping[str, Any]] = []
+    long_rows: list[Mapping[str, Any]] = []
+    threshold_used = int(long_threshold_chars)
+    if single_records:
+        if threshold_used > 0:
+            for clen, rid, row in single_records:
+                if clen <= threshold_used:
+                    short_rows.append(row)
+                    row_bucket_by_rid[rid] = "1q_short"
+                else:
+                    long_rows.append(row)
+                    row_bucket_by_rid[rid] = "1q_long"
+        else:
+            mid = len(single_records) // 2
+            threshold_used = single_records[mid][0] if mid < len(single_records) else single_records[-1][0]
+            for idx, (_clen, rid, row) in enumerate(single_records):
+                if idx < mid:
+                    short_rows.append(row)
+                    row_bucket_by_rid[rid] = "1q_short"
+                else:
+                    long_rows.append(row)
+                    row_bucket_by_rid[rid] = "1q_long"
+
+    single_lens = [clen for clen, _, _ in single_records]
+    return {
+        "buckets": {
+            "multi_q": multi_rows,
+            "1q_all": [r for _, _, r in single_records],
+            "1q_short": short_rows,
+            "1q_long": long_rows,
+        },
+        "row_bucket_by_rid": row_bucket_by_rid,
+        "row_char_len_by_rid": row_char_len_by_rid,
+        "1q_length_stats": {
+            "n_1q": len(single_records),
+            "threshold_chars": threshold_used,
+            "char_len_min": min(single_lens) if single_lens else 0,
+            "char_len_median": int(statistics.median(single_lens)) if single_lens else 0,
+            "char_len_max": max(single_lens) if single_lens else 0,
+        },
+    }
+
+
+def _score_row_and_fields_detail(
+    row: Mapping[str, Any],
+    pred_map: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Compute exact row score and per-field hits matching `score_dataset_slice`."""
+    ev = row.get("_evaluation") or {}
+    cat_id = ev.get("catalog_id")
+    sc_block = row.get("scoring") or {}
+    sc_type = sc_block.get("type")
+    fields: list[dict[str, Any]] = []
+
+    if sc_type == "routing_outcome":
+        q_pred = _answer_from_prediction(row, pred_map, "quality")
+        c_pred = _answer_from_prediction(row, pred_map, "cost_aware")
+        _, q_val, _ = _router_quality_score(row, q_pred, "quality")
+        for key, pval in (("quality", q_pred), ("cost_aware", c_pred)):
+            gval = row["expected"][key]
+            fields.append({"qid": key, "pred": pval, "gold": gval, "hit": bool(pval == gval)})
+        f_acc = sum(1 for f in fields if f["hit"]) / float(max(1, len(fields)))
+        return {"row_score": float(q_val), "field_accuracy": f_acc, "n_fields": len(fields), "fields": fields}
+
+    accepted = sc_block.get("accepted")
+    for key in row["expected"]:
+        pval = _answer_from_prediction(row, pred_map, key)
+        gval = row["expected"][key]
+        if accepted and cat_id in (31, 50):
+            hit = pval in accepted
+        else:
+            hit = pval == gval
+        fields.append({"qid": str(key), "pred": pval, "gold": gval, "hit": bool(hit)})
+
+    exact = bool(fields) and all(f["hit"] for f in fields)
+    f_acc = sum(1 for f in fields if f["hit"]) / float(max(1, len(fields)))
+    row_score = (1.0 if exact else 0.0) if cat_id in (1, 9, 33, 38) else f_acc
+    return {"row_score": float(row_score), "field_accuracy": float(f_acc), "n_fields": len(fields), "fields": fields}
+
+
+def run_qwen4_clef_packing_comparison(
+    model: HerbQwen4Clef,
+    processor: Any,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int = 32768,
+    batch_size: int = 4,
+    out_dir: Path | None = None,
+    suite_dir: Path | None = None,
+    di_src_dir: Path | None = None,
+    long_threshold_chars: int = 0,
+    include_shared_prefix_fork: bool = True,
+) -> dict[str, Any]:
+    """Run matched same-checkpoint `packed` vs `independent` vs `shared_prefix_fork` control."""
+    packed_rows, meta_rows = _build_clef_eval_rows(rows)
+    modes_to_run = ["packed", "independent"]
+    if include_shared_prefix_fork:
+        modes_to_run.append("shared_prefix_fork")
+
+    raw_by_mode: dict[str, dict[str, Any]] = {}
+    preds_by_mode: dict[str, dict[str, dict[str, Any]]] = {}
+    slice_preds_by_mode: dict[str, dict[str, dict[str, Any]]] = {}
+    summary_by_mode: dict[str, dict[str, Any]] = {}
+
+    for mode in modes_to_run:
+        res = predict_qwen4_clef_rows_detailed(
+            model,
+            processor,
+            packed_rows,
+            device=device,
+            max_seq_len=max_seq_len,
+            batch_size=batch_size,
+            eval_packing_mode=mode,
+        )
+        preds, slice_preds = _decode_clef_row_predictions(rows, meta_rows, res["probs"])
+        slice_metrics = score_dataset_slice(rows, slice_preds)
+        sub_cal = compute_subquestion_calibration_metrics(rows, preds)
+        di_res: dict[str, Any] = {}
+        if out_dir is not None:
+            di_res = _score_with_decision_index_if_available(
+                rows,
+                preds,
+                out_dir / f"after_{mode}",
+                f"qwen4_clef_{mode}",
+                suite_dir=suite_dir,
+                di_src_dir=di_src_dir,
+            )
+        raw_by_mode[mode] = res
+        preds_by_mode[mode] = preds
+        slice_preds_by_mode[mode] = slice_preds
+        summary_by_mode[mode] = {
+            "macro_row_score": slice_metrics["macro_row_score"],
+            "micro_field_accuracy": slice_metrics["micro_field_accuracy"],
+            "headline_slices": _extract_di_benchmark_slices(slice_metrics),
+            "per_dataset": slice_metrics["per_dataset"],
+            "subquestion_calibration": sub_cal,
+            "decision_index_screen": di_res,
+            "row_lat_ms_p50": _percentile_ms(res["lat_ms"], 0.50),
+            "row_lat_ms_p95": _percentile_ms(res["lat_ms"], 0.95),
+            "cache_fallback_rows": int(res.get("cache_fallback_rows", 0)),
+        }
+
+    bucket_info = classify_fixed1k_row_buckets(rows, long_threshold_chars=long_threshold_chars)
+    slice_breakout: dict[str, Any] = {}
+    for bname, brows in bucket_info["buckets"].items():
+        if not brows:
+            slice_breakout[bname] = {"n_rows": 0, "n_fields": 0, "by_mode": {}, "deltas": {}, "per_dataset": {}}
+            continue
+        b_by_mode: dict[str, Any] = {}
+        for mode in modes_to_run:
+            sm = score_dataset_slice(brows, slice_preds_by_mode[mode])
+            b_by_mode[mode] = {
+                "macro_row_score": sm["macro_row_score"],
+                "micro_field_accuracy": sm["micro_field_accuracy"],
+                "n_rows": sm["n_rows"],
+                "n_fields": sm["n_fields"],
+                "per_dataset": sm["per_dataset"],
+            }
+        deltas: dict[str, Any] = {
+            "independent_minus_packed": {
+                "macro_row_score_delta": round(
+                    b_by_mode["independent"]["macro_row_score"] - b_by_mode["packed"]["macro_row_score"], 4
+                ),
+                "micro_field_accuracy_delta": round(
+                    b_by_mode["independent"]["micro_field_accuracy"] - b_by_mode["packed"]["micro_field_accuracy"], 4
+                ),
+            }
+        }
+        if include_shared_prefix_fork:
+            deltas["shared_prefix_fork_minus_packed"] = {
+                "macro_row_score_delta": round(
+                    b_by_mode["shared_prefix_fork"]["macro_row_score"] - b_by_mode["packed"]["macro_row_score"], 4
+                ),
+                "micro_field_accuracy_delta": round(
+                    b_by_mode["shared_prefix_fork"]["micro_field_accuracy"] - b_by_mode["packed"]["micro_field_accuracy"], 4
+                ),
+            }
+            deltas["shared_prefix_fork_minus_independent"] = {
+                "macro_row_score_delta": round(
+                    b_by_mode["shared_prefix_fork"]["macro_row_score"] - b_by_mode["independent"]["macro_row_score"], 4
+                ),
+                "micro_field_accuracy_delta": round(
+                    b_by_mode["shared_prefix_fork"]["micro_field_accuracy"] - b_by_mode["independent"]["micro_field_accuracy"], 4
+                ),
+            }
+        per_ds_delta: dict[str, Any] = {}
+        for ds in sorted(b_by_mode["packed"]["per_dataset"]):
+            dp = b_by_mode["packed"]["per_dataset"][ds]
+            di = b_by_mode["independent"]["per_dataset"][ds]
+            entry: dict[str, Any] = {
+                "n_rows": dp["n_rows"],
+                "n_fields": dp["n_fields"],
+                "packed_score": dp["score"],
+                "independent_score": di["score"],
+                "delta_ind_minus_packed_score": round(di["score"] - dp["score"], 4),
+                "packed_field_accuracy": dp["field_accuracy"],
+                "independent_field_accuracy": di["field_accuracy"],
+                "delta_ind_minus_packed_field_acc": round(di["field_accuracy"] - dp["field_accuracy"], 4),
+            }
+            if include_shared_prefix_fork:
+                df = b_by_mode["shared_prefix_fork"]["per_dataset"][ds]
+                entry["shared_prefix_fork_score"] = df["score"]
+                entry["shared_prefix_fork_field_accuracy"] = df["field_accuracy"]
+                entry["delta_fork_minus_packed_score"] = round(df["score"] - dp["score"], 4)
+                entry["delta_fork_minus_packed_field_acc"] = round(df["field_accuracy"] - dp["field_accuracy"], 4)
+            per_ds_delta[ds] = entry
+
+        slice_breakout[bname] = {
+            "n_rows": b_by_mode["packed"]["n_rows"],
+            "n_fields": b_by_mode["packed"]["n_fields"],
+            "by_mode": {k: {kk: vv for kk, vv in v.items() if kk != "per_dataset"} for k, v in b_by_mode.items()},
+            "deltas": deltas,
+            "per_dataset": per_ds_delta,
+        }
+
+    # Exact per-row / per-field deltas + independent vs shared_prefix_fork logit parity
+    per_row_deltas: list[dict[str, Any]] = []
+    all_logit_diffs: list[float] = []
+    all_prob_diffs: list[float] = []
+    bucket_logit_diffs: dict[str, list[float]] = collections.defaultdict(list)
+
+    for row_i, row in enumerate(rows):
+        rid = str(row["_evaluation"]["run_id"])
+        ds = str(row["_evaluation"]["dataset"])
+        bucket = bucket_info["row_bucket_by_rid"][rid]
+        det_p = _score_row_and_fields_detail(row, slice_preds_by_mode["packed"].get(rid) or {})
+        det_i = _score_row_and_fields_detail(row, slice_preds_by_mode["independent"].get(rid) or {})
+        det_f = (
+            _score_row_and_fields_detail(row, slice_preds_by_mode["shared_prefix_fork"].get(rid) or {})
+            if include_shared_prefix_fork
+            else None
+        )
+
+        row_max_logit_diff = 0.0
+        q_logit_diffs: list[float] = []
+        if include_shared_prefix_fork:
+            ind_qs = raw_by_mode["independent"]["logits"][row_i]
+            fork_qs = raw_by_mode["shared_prefix_fork"]["logits"][row_i]
+            ind_ps = raw_by_mode["independent"]["probs"][row_i]
+            fork_ps = raw_by_mode["shared_prefix_fork"]["probs"][row_i]
+            for l_ind, l_fork, p_ind, p_fork in zip(ind_qs, fork_qs, ind_ps, fork_ps):
+                q_ldiff = max((abs(a - b) for a, b in zip(l_ind, l_fork)), default=0.0)
+                q_pdiff = max((abs(p_ind[k] - p_fork[k]) for k in p_ind), default=0.0)
+                q_logit_diffs.append(q_ldiff)
+                all_logit_diffs.append(q_ldiff)
+                all_prob_diffs.append(q_pdiff)
+                bucket_logit_diffs[bucket].append(q_ldiff)
+                row_max_logit_diff = max(row_max_logit_diff, q_ldiff)
+
+        field_entries: list[dict[str, Any]] = []
+        for fi, (fp, f_ind) in enumerate(zip(det_p["fields"], det_i["fields"])):
+            fe: dict[str, Any] = {
+                "qid": fp["qid"],
+                "gold": fp["gold"],
+                "pred_packed": fp["pred"],
+                "pred_independent": f_ind["pred"],
+                "hit_packed": fp["hit"],
+                "hit_independent": f_ind["hit"],
+                "hit_delta_ind_minus_packed": int(f_ind["hit"]) - int(fp["hit"]),
+            }
+            if det_f is not None:
+                ff = det_f["fields"][fi]
+                fe["pred_shared_prefix_fork"] = ff["pred"]
+                fe["hit_shared_prefix_fork"] = ff["hit"]
+                fe["hit_delta_fork_minus_packed"] = int(ff["hit"]) - int(fp["hit"])
+                if fi < len(q_logit_diffs):
+                    fe["max_abs_logit_diff_ind_vs_fork"] = round(q_logit_diffs[fi], 8)
+            field_entries.append(fe)
+
+        row_rec: dict[str, Any] = {
+            "run_id": rid,
+            "dataset": ds,
+            "n_questions": len(row.get("questions") or {}),
+            "bucket": bucket,
+            "char_len": bucket_info["row_char_len_by_rid"][rid],
+            "row_score_packed": round(det_p["row_score"], 4),
+            "row_score_independent": round(det_i["row_score"], 4),
+            "delta_ind_minus_packed": round(det_i["row_score"] - det_p["row_score"], 4),
+            "field_acc_packed": round(det_p["field_accuracy"], 4),
+            "field_acc_independent": round(det_i["field_accuracy"], 4),
+            "fields": field_entries,
+        }
+        if det_f is not None:
+            row_rec["row_score_shared_prefix_fork"] = round(det_f["row_score"], 4)
+            row_rec["delta_fork_minus_packed"] = round(det_f["row_score"] - det_p["row_score"], 4)
+            row_rec["field_acc_shared_prefix_fork"] = round(det_f["field_accuracy"], 4)
+            row_rec["max_abs_logit_diff_ind_vs_fork"] = round(row_max_logit_diff, 8)
+        per_row_deltas.append(row_rec)
+
+    max_logit_diff = max(all_logit_diffs, default=0.0)
+    parity_summary: dict[str, Any] = {
+        "compared": bool(include_shared_prefix_fork),
+        "n_questions_compared": len(all_logit_diffs),
+        "max_abs_logit_diff": round(max_logit_diff, 8),
+        "mean_abs_logit_diff": round(statistics.mean(all_logit_diffs), 8) if all_logit_diffs else 0.0,
+        "max_abs_prob_diff": round(max(all_prob_diffs, default=0.0), 8),
+        "by_bucket_max_abs_logit_diff": {
+            b: round(max(vals), 8) for b, vals in sorted(bucket_logit_diffs.items())
+        },
+        "all_close_1e4": bool(max_logit_diff <= 1e-4),
+    }
+
+    return {
+        "schema_version": "qwen4_clef_packing_compare_v1",
+        "modes_evaluated": modes_to_run,
+        "1q_length_stats": bucket_info["1q_length_stats"],
+        "summary_by_mode": summary_by_mode,
+        "slice_breakout": slice_breakout,
+        "parity_independent_vs_shared_prefix_fork": parity_summary,
+        "per_row_deltas": per_row_deltas,
+    }
+
+
+def _run_after_fixed1k_and_rwv2(
+    model: HerbQwen4Clef,
+    processor: Any,
+    rows: Sequence[Mapping[str, Any]],
+    rwv2_items: Sequence[Any],
+    *,
+    device: torch.device,
+    max_seq_len: int,
+    batch_size: int,
+    out_dir: Path,
+    suite_dir: Path | None,
+    di_src_dir: Path | None,
+    eval_packing_mode: str = "packed",
+) -> dict[str, Any]:
+    """Evaluate trained Clef head (`0` generated tokens) on `fixed-1k` & `rwv2`."""
+    packed_rows, meta_rows = _build_clef_eval_rows(rows)
+    det_res = predict_qwen4_clef_rows_detailed(
+        model,
+        processor,
+        packed_rows,
+        device=device,
+        max_seq_len=max_seq_len,
+        batch_size=batch_size,
+        eval_packing_mode=eval_packing_mode,
+    )
+    prob_rows = det_res["probs"]
+    row_lat_ms = det_res["lat_ms"]
+
+    preds, slice_preds = _decode_clef_row_predictions(rows, meta_rows, prob_rows)
     slice_metrics = score_dataset_slice(rows, slice_preds)
     sub_cal = compute_subquestion_calibration_metrics(rows, preds)
     di_res = _score_with_decision_index_if_available(
@@ -906,6 +1468,8 @@ def _run_after_fixed1k_and_rwv2(
 
     return {
         "mode": "after_clef_head",
+        "eval_packing_mode": eval_packing_mode,
+        "cache_fallback_rows": int(det_res.get("cache_fallback_rows", 0)),
         "fixed1k": {
             "macro_row_score": slice_metrics["macro_row_score"],
             "micro_field_accuracy": slice_metrics["micro_field_accuracy"],
@@ -1001,6 +1565,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-id", type=str, default=DEFAULT_QWEN4_MODEL_ID)
     p.add_argument("--clef-ckpt", type=Path, default=None)
     p.add_argument("--mode", type=str, default="both", choices=["before", "after", "both"])
+    p.add_argument(
+        "--eval-packing-mode",
+        type=str,
+        default="packed",
+        choices=list(EVAL_PACKING_MODES),
+        help=(
+            "Multi-question evaluation mode for Clef head: 'packed', 'independent', "
+            "'shared_prefix_fork', or 'compare' (matched packed vs independent vs shared_prefix_fork control)."
+        ),
+    )
+    p.add_argument(
+        "--compare-short-long-threshold-chars",
+        type=int,
+        default=0,
+        help="Optional char-length cutoff (>0) for 1q_short vs 1q_long in compare mode; 0 = median split.",
+    )
     p.add_argument("--fixed1k", type=Path, required=True)
     p.add_argument("--rwv2-manifest", type=Path, default=None)
     p.add_argument("--suite-dir", type=Path, default=None)
@@ -1041,6 +1621,7 @@ def main(argv: list[str] | None = None) -> int:
         "model_id": args.model_id,
         "n_fixed1k_rows": len(rows),
         "n_rwv2_items": len(rwv2_items),
+        "eval_packing_mode": args.eval_packing_mode,
         "panel_scope": "incomplete_screen_not_official_di" if len(rows) < 109759 else "complete_official_suite",
     }
 
@@ -1057,11 +1638,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["clef_ckpt"] = str(args.clef_ckpt.expanduser())
         report["clef_config"] = raw_cfg
-        report["after"] = _run_after_fixed1k_and_rwv2(
-            clef_model, processor, rows, rwv2_items,
-            device=device, max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), out_dir=out_dir,
-            suite_dir=args.suite_dir, di_src_dir=args.decision_index_src,
-        )
+        if args.eval_packing_mode == "compare":
+            report["after_packing_compare"] = run_qwen4_clef_packing_comparison(
+                clef_model,
+                processor,
+                rows,
+                device=device,
+                max_seq_len=int(args.max_seq_len),
+                batch_size=int(args.batch_size),
+                out_dir=out_dir,
+                suite_dir=args.suite_dir,
+                di_src_dir=args.decision_index_src,
+                long_threshold_chars=int(args.compare_short_long_threshold_chars),
+            )
+        else:
+            report["after"] = _run_after_fixed1k_and_rwv2(
+                clef_model, processor, rows, rwv2_items,
+                device=device, max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), out_dir=out_dir,
+                suite_dir=args.suite_dir, di_src_dir=args.decision_index_src,
+                eval_packing_mode=args.eval_packing_mode,
+            )
         if not args.skip_latency:
             report["b200_latency_ms"] = measure_b200_clef_latency(
                 clef_model, processor, device=device, include_before_baseline=True
@@ -1069,7 +1665,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({k: v for k, v in report.items() if k in ("schema_version", "n_fixed1k_rows", "panel_scope", "b200_latency_ms")}, indent=2), flush=True)
+    summary_keys = ("schema_version", "n_fixed1k_rows", "eval_packing_mode", "panel_scope", "b200_latency_ms")
+    print(json.dumps({k: v for k, v in report.items() if k in summary_keys}, indent=2), flush=True)
     return 0
 
 
