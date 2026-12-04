@@ -1,4 +1,4 @@
-# Cert Suite v2 Baseline — `text_head_a20_aud_20` (`/dev/shm/eg2_eval/track1_c1_v4_final_12648/soups/text_head_a20_aud_20`)
+# Cert Suite v2 Baseline — `c1_v4_final_12648_a20_aud20` (`/dev/shm/eg2_eval/track1_c1_v4_final_12648/soups/text_head_a20_aud_20`)
 
 - **Timestamp:** `2026-12-04T00:53:53Z` | **Frozen `dev_cal_v2` Platt (`seed=20261209`, `120+30`):** `a=1.3666`, `b=1.5996`, `tau_dev_0fp=2.23448`, `tau_platt_p05=-1.17050`
 - **`real_box_cert_v2` (`160+320`):**
@@ -16,9 +16,9 @@
 | `mmstar_tail` | 40 | 40.0% `[26.4,55.4]` | 22.5% | +17.5pp | 57.5% |
 | `textvqa_val` | 40 | 72.5% `[57.2,83.9]` | 35.0% | +37.5pp | 52.5% |
 
-## Apples-to-Apples Comparison: Live `herb-omni-v3` vs EG2 Phase 1 Arm 2 (`full_unified`)
+## Apples-to-Apples Comparison: Live `herb-omni-v3` vs `c1_v4_final_12648_a20_aud20`
 
-| Panel & Metric | Live `herb-omni-v3` | EG2 Phase 1 Arm 2 (`full_unified`) | Delta (EG2 - Prod) |
+| Panel & Metric | Live `herb-omni-v3` | `c1_v4_final_12648_a20_aud20` | Delta (EG2 - Prod) |
 |---|---:|---:|---:|
 | `real_box_cert_v2` Raw Acc@50 (`160`) | 73.12% | 85.62% | +12.50pp |
 | `real_box_cert_v2` PointAcc / mIoU | 90.00% / 0.6117 | 93.13% / 0.7527 | +3.13pp / +0.1410 |

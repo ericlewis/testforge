@@ -277,3 +277,70 @@ def test_herb_eg2_engine_unpacks_load_eg2_checkpoint_tuple(tmp_path: Path, monke
     assert engine.provenance["cal_a"] == [0.1, 0.0, 0.0]
     resp, _ = engine("s", {"q": {"type": "noul", "instructions": "True?"}})
     assert resp["answers"]["q"]["value"] is True
+
+
+def test_collect_blocked_fingerprints_fails_closed_on_invalid_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from scripts.calibrate_eg2 import collect_blocked_fingerprints
+
+    valid = tmp_path / "valid.jsonl"
+    valid.write_text(json.dumps({"state": "s0", "question": "q0"}) + "\n", encoding="utf-8")
+    assert len(collect_blocked_fingerprints([valid])) == 1
+
+    # 1. Missing manifest path
+    missing = tmp_path / "missing_manifest.jsonl"
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        collect_blocked_fingerprints([missing])
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        collect_blocked_fingerprints([valid, missing])
+
+    # 2. Non-file manifest path (directory)
+    non_file = tmp_path / "dir_manifest"
+    non_file.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        collect_blocked_fingerprints([non_file])
+
+    # 3. Unreadable / corrupt manifest inputs (bad JSON, non-UTF8, permission error)
+    malformed = tmp_path / "malformed.jsonl"
+    malformed.write_text("{not-valid-json\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        collect_blocked_fingerprints([malformed])
+
+    bad_utf8 = tmp_path / "bad_utf8.jsonl"
+    bad_utf8.write_bytes(b"\xff\xfe\xfd")
+    with pytest.raises(UnicodeDecodeError):
+        collect_blocked_fingerprints([bad_utf8])
+
+    unreadable = tmp_path / "unreadable.jsonl"
+    unreadable.write_text(json.dumps({"state": "s", "question": "q"}) + "\n", encoding="utf-8")
+    if os.geteuid() != 0:
+        unreadable.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                collect_blocked_fingerprints([unreadable])
+        finally:
+            unreadable.chmod(0o644)
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: (_ for _ in ()).throw(PermissionError("denied")))
+    with pytest.raises(PermissionError, match="denied"):
+        collect_blocked_fingerprints([valid])
+    monkeypatch.undo()
+
+    # 4. Empty / zero-usable-fingerprint manifest inputs
+    empty_file = tmp_path / "empty.jsonl"
+    empty_file.write_text("   \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="0 usable fingerprints"):
+        collect_blocked_fingerprints([empty_file])
+
+    empty_json = tmp_path / "empty.json"
+    empty_json.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="0 usable fingerprints"):
+        collect_blocked_fingerprints([empty_json])
+
+    no_q = tmp_path / "no_question.jsonl"
+    no_q.write_text(json.dumps({"id": "case_0", "state": "only_state"}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="0 usable fingerprints"):
+        collect_blocked_fingerprints([no_q])
+    with pytest.raises(ValueError, match="0 usable fingerprints"):
+        collect_blocked_fingerprints([valid, no_q])

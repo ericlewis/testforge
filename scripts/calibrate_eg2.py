@@ -75,23 +75,41 @@ def _canonical_item_fingerprint(state: Any, question: str) -> str:
 
 
 def collect_blocked_fingerprints(manifest_paths: Sequence[Path]) -> set[str]:
-    """Collect blocked prompt/state SHA-256 digests from confirmation/sealed manifests."""
+    """Collect blocked prompt/state SHA-256 digests from confirmation/sealed manifests.
+
+    Fails closed if any specified manifest path is missing, non-file, unreadable,
+    malformed, or yields zero usable fingerprints.
+    """
     blocked: set[str] = set()
     for mp in manifest_paths:
         p = Path(mp).expanduser()
         if not p.exists():
-            continue
-        if p.is_file():
-            if p.suffix == ".json":
-                obj = json.loads(p.read_text(encoding="utf-8"))
-                rows = obj if isinstance(obj, list) else obj.get("items", obj.get("cases", []))
+            raise FileNotFoundError(f"Blocked manifest does not exist: {p}")
+        if not p.is_file():
+            raise ValueError(f"Blocked manifest is not a regular file: {p}")
+        raw_text = p.read_text(encoding="utf-8")
+        if p.suffix.lower() == ".json":
+            obj = json.loads(raw_text)
+            if isinstance(obj, list):
+                rows = obj
+            elif isinstance(obj, Mapping):
+                rows = obj.get("items", obj.get("cases"))
+                if not isinstance(rows, list):
+                    raise ValueError(f"Blocked JSON manifest missing list/'items'/'cases': {p}")
             else:
-                rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
-            for r in rows:
-                if isinstance(r, Mapping):
-                    q = str(r.get("question") or r.get("instructions") or "")
-                    if q:
-                        blocked.add(_canonical_item_fingerprint(r.get("state"), q))
+                raise ValueError(f"Blocked JSON manifest must be a list or mapping: {p}")
+        else:
+            rows = [json.loads(line) for line in raw_text.splitlines() if line.strip()]
+
+        manifest_fps: set[str] = set()
+        for r in rows:
+            if isinstance(r, Mapping):
+                q = str(r.get("question") or r.get("instructions") or "").strip()
+                if q:
+                    manifest_fps.add(_canonical_item_fingerprint(r.get("state"), q))
+        if not manifest_fps:
+            raise ValueError(f"Blocked manifest yielded 0 usable fingerprints: {p}")
+        blocked.update(manifest_fps)
     return blocked
 
 
@@ -632,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         l2_reg=args.l2_reg,
     )
     report["ckpt_dir"] = str(ckpt_dir)
+    report["blocked_manifests"] = [str(Path(mp).expanduser()) for mp in args.blocked_manifest]
+    report["blocked_fingerprint_count"] = len(blocked)
     report["blocked_overlap_count"] = 0
     report["fit_n"] = len(fit_z)
     report["elapsed_sec"] = round(time.perf_counter() - t0, 2)

@@ -1,7 +1,66 @@
 {
+  "schema_version": "her28_arm2g_scorecard_v2",
+  "panel_scope": "incomplete_screen_not_official_di",
+  "scientific_framing": {
+    "candidate_role": "OMNI_CANDIDATE_ONLY_NOT_HERB150M_REPLACEMENT",
+    "di_panel_scope": "incomplete_screen_not_official_di",
+    "box_fp_claim_status": "NOT_A_CERTIFIED_LE_1PCT_FP_CLAIM",
+    "calibration_status": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
+    "calibration_selection_policy": "Decide raw vs modality-specific calibration on disjoint dev data before freezing; never select on confirmation.",
+    "cert_suite_v2_confirm_status": "CLOSED_UNTOUCHED_PENDING_ARCHIVE_OF_CKPT_CONFIG_THRESHOLD_AND_PANEL_HASHES"
+  },
+  "box_grounding_operating_point": {
+    "threshold_name": "tau_dev_0fp",
+    "threshold_logit": 2.21885,
+    "combined_box_cert_v2": {
+      "absent_fp_k": 5,
+      "absent_fp_n": 520,
+      "absent_fp_rate": 0.0096,
+      "absent_fp_cp95_upper": 0.02011,
+      "gated_acc50": 0.6194,
+      "pos_abstain_rate": 0.3194
+    },
+    "real_box_cert_v2": {
+      "absent_fp_k": 5,
+      "absent_fp_n": 320,
+      "absent_fp_rate": 0.0156,
+      "absent_fp_cp95_upper": 0.03257,
+      "gated_acc50": 0.8562,
+      "raw_acc50": 0.8625
+    },
+    "multi_image_box_cert_v2": {
+      "absent_fp_k": 0,
+      "absent_fp_n": 200,
+      "absent_fp_cp95_upper": 0.01487,
+      "gated_acc50": 0.43,
+      "raw_acc50": 0.975
+    }
+  },
+  "calibration_screen_status": {
+    "ood_text_aggregate": {
+      "n_rows": 24890.0,
+      "raw_soft_nll": 0.9536620860554611,
+      "final_soft_nll": 0.8901987987639755,
+      "raw_brier": 0.4666393290721054,
+      "final_brier": 0.4488886294218604,
+      "raw_ece": 0.08534352868947256,
+      "final_ece": 0.016739828103888982
+    },
+    "audio_sealed_regression": {
+      "n": 240,
+      "real_acc": 0.88333,
+      "precal_ece": 0.05213,
+      "postcal_ece": 0.17158,
+      "precal_nll": 0.30468,
+      "postcal_nll": 0.40517
+    },
+    "overlap_audit_receipt": "receipts/her28_arm2g/arm_2g_modulewise_postcal/calibration_overlap_audit.json",
+    "overlap_audit_verdict": "ZERO_OVERLAP_OBSERVED_ON_TEXT_INPUTS_RECALIBRATION_REQUIRED_BEFORE_FREEZE"
+  },
   "matched_herb150m": {
     "edition": "0.3",
-    "official": {
+    "panel_scope": "incomplete_screen_not_official_di",
+    "screen_summary": {
       "decision_index": 42.61,
       "raw_index": 54.41,
       "completed": 1000,
@@ -142,8 +201,11 @@
   "arms": [
     {
       "arm": "c1_v4_step12000 (raw)",
-      "fixed1k_di": 22.73,
-      "fixed1k_raw": 39.49,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 22.73,
+      "fixed1k_screen_raw": 39.49,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 23.51,
       "fixed1k_en_mean_raw_pct": 39.74,
       "fixed1k_areas": {
@@ -198,9 +260,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": -1.03115,
+        "tau_dev_gated_acc50": 0.7812,
+        "tau_dev_absent_fp_k": 25,
+        "tau_dev_absent_fp_rate": 0.0781,
+        "tau_dev_absent_fp_cp95_upper": 0.10741
       },
       "mib": {
         "raw_acc50": 0.91,
@@ -232,8 +296,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": -1.03115,
+        "tau_dev_gated_acc50": 0.855,
+        "tau_dev_absent_fp_k": 20,
+        "tau_dev_absent_fp_rate": 0.1,
+        "tau_dev_absent_fp_cp95_upper": 0.14199,
+        "platt_p05_gated_acc50": 0.865
+      },
+      "combined_box": {
+        "dev_tau": -1.03115,
+        "tau_dev_gated_acc50": 0.8222,
+        "tau_dev_absent_fp_k": 45,
+        "tau_dev_absent_fp_rate": 0.0865,
+        "tau_dev_absent_fp_cp95_upper": 0.10958,
+        "tau_dev_pos_abstain_rate": 0.0556
       },
       "rw": {
         "real_acc": 0.6,
@@ -265,8 +341,11 @@
     },
     {
       "arm": "c1_v4_step12000 + a15_aud20",
-      "fixed1k_di": 21.64,
-      "fixed1k_raw": 38.76,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.64,
+      "fixed1k_screen_raw": 38.76,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 22.89,
       "fixed1k_en_mean_raw_pct": 39.51,
       "fixed1k_areas": {
@@ -321,9 +400,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.85,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0156,
+        "tau_dev_absent_fp_cp95_upper": 0.03257
       },
       "mib": {
         "raw_acc50": 0.975,
@@ -355,8 +436,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.4,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.93
+      },
+      "combined_box": {
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.6,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0096,
+        "tau_dev_absent_fp_cp95_upper": 0.02011,
+        "tau_dev_pos_abstain_rate": 0.3361
       },
       "rw": {
         "real_acc": 0.6125,
@@ -388,8 +481,11 @@
     },
     {
       "arm": "c1_v4_step12000 + a10_aud20",
-      "fixed1k_di": 22.29,
-      "fixed1k_raw": 39.16,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 22.29,
+      "fixed1k_screen_raw": 39.16,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 23.65,
       "fixed1k_en_mean_raw_pct": 39.89,
       "fixed1k_areas": {
@@ -444,9 +540,11 @@
           "absent_fp_rate": 0.01875,
           "absent_fp_cp95_upper": 0.03667
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.8313,
+        "tau_dev_absent_fp_k": 6,
+        "tau_dev_absent_fp_rate": 0.0187,
+        "tau_dev_absent_fp_cp95_upper": 0.03667
       },
       "mib": {
         "raw_acc50": 0.97,
@@ -478,8 +576,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.42,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.925
+      },
+      "combined_box": {
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.6028,
+        "tau_dev_absent_fp_k": 6,
+        "tau_dev_absent_fp_rate": 0.0115,
+        "tau_dev_absent_fp_cp95_upper": 0.02265,
+        "tau_dev_pos_abstain_rate": 0.325
       },
       "rw": {
         "real_acc": 0.6312,
@@ -511,8 +621,11 @@
     },
     {
       "arm": "c1_v4_final_12648 (raw)",
-      "fixed1k_di": 22.75,
-      "fixed1k_raw": 39.65,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 22.75,
+      "fixed1k_screen_raw": 39.65,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 23.28,
       "fixed1k_en_mean_raw_pct": 39.57,
       "fixed1k_areas": {
@@ -567,9 +680,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": -1.05459,
+        "tau_dev_gated_acc50": 0.775,
+        "tau_dev_absent_fp_k": 25,
+        "tau_dev_absent_fp_rate": 0.0781,
+        "tau_dev_absent_fp_cp95_upper": 0.10741
       },
       "mib": {
         "raw_acc50": 0.91,
@@ -601,8 +716,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": -1.05459,
+        "tau_dev_gated_acc50": 0.855,
+        "tau_dev_absent_fp_k": 20,
+        "tau_dev_absent_fp_rate": 0.1,
+        "tau_dev_absent_fp_cp95_upper": 0.14199,
+        "platt_p05_gated_acc50": 0.865
+      },
+      "combined_box": {
+        "dev_tau": -1.05459,
+        "tau_dev_gated_acc50": 0.8194,
+        "tau_dev_absent_fp_k": 45,
+        "tau_dev_absent_fp_rate": 0.0865,
+        "tau_dev_absent_fp_cp95_upper": 0.10958,
+        "tau_dev_pos_abstain_rate": 0.0556
       },
       "rw": {
         "real_acc": 0.6,
@@ -634,8 +761,11 @@
     },
     {
       "arm": "c1_v4_final_12648 + a15_aud20",
-      "fixed1k_di": 21.78,
-      "fixed1k_raw": 38.87,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.78,
+      "fixed1k_screen_raw": 38.87,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 23.03,
       "fixed1k_en_mean_raw_pct": 39.37,
       "fixed1k_areas": {
@@ -690,9 +820,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.85,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0156,
+        "tau_dev_absent_fp_cp95_upper": 0.03257
       },
       "mib": {
         "raw_acc50": 0.975,
@@ -724,8 +856,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.405,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.93
+      },
+      "combined_box": {
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.6028,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0096,
+        "tau_dev_absent_fp_cp95_upper": 0.02011,
+        "tau_dev_pos_abstain_rate": 0.3333
       },
       "rw": {
         "real_acc": 0.6188,
@@ -757,8 +901,11 @@
     },
     {
       "arm": "c1_v4_final_12648 + a10_aud20",
-      "fixed1k_di": 21.77,
-      "fixed1k_raw": 38.92,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.77,
+      "fixed1k_screen_raw": 38.92,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 23.16,
       "fixed1k_en_mean_raw_pct": 39.58,
       "fixed1k_areas": {
@@ -813,9 +960,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.8313,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0156,
+        "tau_dev_absent_fp_cp95_upper": 0.03257
       },
       "mib": {
         "raw_acc50": 0.97,
@@ -847,8 +996,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.42,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.925
+      },
+      "combined_box": {
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.6028,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0096,
+        "tau_dev_absent_fp_cp95_upper": 0.02011,
+        "tau_dev_pos_abstain_rate": 0.325
       },
       "rw": {
         "real_acc": 0.6188,
@@ -880,8 +1041,11 @@
     },
     {
       "arm": "c1_v4_final_12648 + a20_aud20",
-      "fixed1k_di": 22.03,
-      "fixed1k_raw": 38.54,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 22.03,
+      "fixed1k_screen_raw": 38.54,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 22.9,
       "fixed1k_en_mean_raw_pct": 38.8,
       "fixed1k_areas": {
@@ -936,9 +1100,11 @@
           "absent_fp_rate": 0.01875,
           "absent_fp_cp95_upper": 0.03667
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.85,
+        "tau_dev_absent_fp_k": 6,
+        "tau_dev_absent_fp_rate": 0.0187,
+        "tau_dev_absent_fp_cp95_upper": 0.03667
       },
       "mib": {
         "raw_acc50": 0.975,
@@ -970,8 +1136,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.415,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.925
+      },
+      "combined_box": {
+        "dev_tau": 2.23448,
+        "tau_dev_gated_acc50": 0.6083,
+        "tau_dev_absent_fp_k": 6,
+        "tau_dev_absent_fp_rate": 0.0115,
+        "tau_dev_absent_fp_cp95_upper": 0.02265,
+        "tau_dev_pos_abstain_rate": 0.3278
       },
       "rw": {
         "real_acc": 0.6188,
@@ -1003,8 +1181,11 @@
     },
     {
       "arm": "traj3_a10_aud20 (pre-cal)",
-      "fixed1k_di": 21.63,
-      "fixed1k_raw": 38.55,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.63,
+      "fixed1k_screen_raw": 38.55,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 22.87,
       "fixed1k_en_mean_raw_pct": 39.24,
       "fixed1k_areas": {
@@ -1059,9 +1240,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.8375,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0156,
+        "tau_dev_absent_fp_cp95_upper": 0.03257
       },
       "mib": {
         "raw_acc50": 0.97,
@@ -1093,8 +1276,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.42,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.925
+      },
+      "combined_box": {
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.6056,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0096,
+        "tau_dev_absent_fp_cp95_upper": 0.02011,
+        "tau_dev_pos_abstain_rate": 0.325
       },
       "rw": {
         "real_acc": 0.6312,
@@ -1145,6 +1340,7 @@
       },
       "calibration": {
         "verdict": "PASSED_FULL",
+        "cal_status": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
         "cal_a": [
           0.4888295123618372,
           0.40232247445488273,
@@ -1176,8 +1372,11 @@
     },
     {
       "arm": "traj3_a15_aud20 (pre-cal winner)",
-      "fixed1k_di": 21.54,
-      "fixed1k_raw": 38.6,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.54,
+      "fixed1k_screen_raw": 38.6,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 22.56,
       "fixed1k_en_mean_raw_pct": 39.04,
       "fixed1k_areas": {
@@ -1232,9 +1431,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.8562,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0156,
+        "tau_dev_absent_fp_cp95_upper": 0.03257
       },
       "mib": {
         "raw_acc50": 0.975,
@@ -1266,8 +1467,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.43,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.925
+      },
+      "combined_box": {
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.6194,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0096,
+        "tau_dev_absent_fp_cp95_upper": 0.02011,
+        "tau_dev_pos_abstain_rate": 0.3194
       },
       "rw": {
         "real_acc": 0.625,
@@ -1318,6 +1531,7 @@
       },
       "calibration": {
         "verdict": "PASSED_FULL",
+        "cal_status": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
         "cal_a": [
           0.5022762399016601,
           0.3951758745812479,
@@ -1349,8 +1563,11 @@
     },
     {
       "arm": "traj3_a20_aud20 (pre-cal)",
-      "fixed1k_di": 21.08,
-      "fixed1k_raw": 38.19,
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.08,
+      "fixed1k_screen_raw": 38.19,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 22.41,
       "fixed1k_en_mean_raw_pct": 38.76,
       "fixed1k_areas": {
@@ -1405,9 +1622,11 @@
           "absent_fp_rate": 0.01875,
           "absent_fp_cp95_upper": 0.03667
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.2501,
+        "tau_dev_gated_acc50": 0.85,
+        "tau_dev_absent_fp_k": 6,
+        "tau_dev_absent_fp_rate": 0.0187,
+        "tau_dev_absent_fp_cp95_upper": 0.03667
       },
       "mib": {
         "raw_acc50": 0.975,
@@ -1439,8 +1658,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.2501,
+        "tau_dev_gated_acc50": 0.385,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.92
+      },
+      "combined_box": {
+        "dev_tau": 2.2501,
+        "tau_dev_gated_acc50": 0.5917,
+        "tau_dev_absent_fp_k": 6,
+        "tau_dev_absent_fp_rate": 0.0115,
+        "tau_dev_absent_fp_cp95_upper": 0.02265,
+        "tau_dev_pos_abstain_rate": 0.3444
       },
       "rw": {
         "real_acc": 0.6188,
@@ -1491,6 +1722,7 @@
       },
       "calibration": {
         "verdict": "PASSED_FULL",
+        "cal_status": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
         "cal_a": [
           0.5144719016560613,
           0.3894396165891574,
@@ -1521,9 +1753,12 @@
       }
     },
     {
-      "arm": "arm_2g_modulewise (post-cal verified)",
-      "fixed1k_di": 21.54,
-      "fixed1k_raw": 38.6,
+      "arm": "arm_2g_modulewise_postcal (screen cal)",
+      "panel_scope": "incomplete_screen_not_official_di",
+      "fixed1k_screen_di": 21.54,
+      "fixed1k_screen_raw": 38.6,
+      "fixed1k_completed": 1000,
+      "fixed1k_complete": false,
       "fixed1k_en_weighted_skill_pct": 22.56,
       "fixed1k_en_mean_raw_pct": 39.04,
       "fixed1k_areas": {
@@ -1578,9 +1813,11 @@
           "absent_fp_rate": 0.01562,
           "absent_fp_cp95_upper": 0.03257
         },
-        "dev_tau": null,
-        "tau_dev_gated_acc50": null,
-        "tau_dev_absent_fp_k": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.8562,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0156,
+        "tau_dev_absent_fp_cp95_upper": 0.03257
       },
       "mib": {
         "raw_acc50": 0.975,
@@ -1612,8 +1849,20 @@
           "absent_fp_rate": 0.0,
           "absent_fp_cp95_upper": 0.01487
         },
-        "tau_dev_absent_fp_k": null,
-        "platt_p05_gated_acc50": null
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.43,
+        "tau_dev_absent_fp_k": 0,
+        "tau_dev_absent_fp_rate": 0.0,
+        "tau_dev_absent_fp_cp95_upper": 0.01487,
+        "platt_p05_gated_acc50": 0.925
+      },
+      "combined_box": {
+        "dev_tau": 2.21885,
+        "tau_dev_gated_acc50": 0.6194,
+        "tau_dev_absent_fp_k": 5,
+        "tau_dev_absent_fp_rate": 0.0096,
+        "tau_dev_absent_fp_cp95_upper": 0.02011,
+        "tau_dev_pos_abstain_rate": 0.3194
       },
       "rw": {
         "real_acc": 0.625,
@@ -1664,6 +1913,7 @@
       },
       "calibration": {
         "verdict": "PASSED_FULL",
+        "cal_status": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
         "cal_a": [
           0.5022762399016601,
           0.3951758745812479,

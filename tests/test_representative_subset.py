@@ -154,6 +154,172 @@ class TestRepresentativeSubset(unittest.TestCase):
                 loaded = [json.loads(line) for line in fh if line.strip()]
             self.assertEqual([r["id"] for r in loaded], ["rep1", "rep2"])
 
+    def test_summarize_di03_english_split_gates_official_on_incomplete_screen(self) -> None:
+        import io
+        import sys
+        import types
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        from scripts.summarize_di03_english_split import build_english_breakout_report, main as split_main
+
+        fake_rows = [
+            {
+                "_evaluation": {"catalog_id": 11, "run_id": "11:ContractNLI:main:0"},
+                "benchmark": "ContractNLI",
+                "state": "Alice signed the agreement.",
+                "questions": {"q": {"instructions": "Does it entail?"}},
+            },
+            {
+                "_evaluation": {"catalog_id": 12, "run_id": "12:X:main:0"},
+                "benchmark": "X",
+                "state": "مرحبا بالعالم",
+                "questions": {"q": {"instructions": "ترجم النص"}},
+            },
+        ]
+
+        di_pkg = types.ModuleType("decision_index")
+        di_scoring = types.ModuleType("decision_index.scoring")
+        di_added = types.ModuleType("decision_index.scoring.added")
+        di_added.report = lambda cid, er, results: {"score": None}
+        di_index02 = types.ModuleType("decision_index.scoring.index02")
+        di_index02.spec = lambda edition: {
+            "added": [],
+            "metrics": {"11": {"name": "acc", "key": "acc"}, "12": {"name": "acc", "key": "acc"}},
+            "loss_rules": {},
+            "chance": {},
+        }
+        di_index02.bench_weights = lambda cids, spec: {cid: 1.0 for cid in cids}
+        di_report = types.ModuleType("decision_index.scoring.report")
+        di_report.load_results = lambda p: {}
+        di_report.benchmark_summary = lambda suite, results, label, rows, metrics: {
+            "benchmarks": [
+                {
+                    "catalog_id": int(r["_evaluation"]["catalog_id"]),
+                    "dataset": r["benchmark"],
+                    "requests": 1,
+                    "answered": 1,
+                    "score": 0.5,
+                }
+                for r in rows
+            ],
+            "counts": {"ok": len(rows)},
+        }
+        di_suite = types.ModuleType("decision_index.suite")
+        di_suite_io = types.ModuleType("decision_index.suite.io")
+
+        class _FakeSuite:
+            def __init__(self, suite_dir: Path, edition: str) -> None:
+                pass
+
+            def rows(self, apply_exclusions: bool = True):
+                return list(fake_rows)
+
+        di_suite_io.Suite = _FakeSuite
+
+        stub_mods = {
+            "decision_index": di_pkg,
+            "decision_index.scoring": di_scoring,
+            "decision_index.scoring.added": di_added,
+            "decision_index.scoring.index02": di_index02,
+            "decision_index.scoring.report": di_report,
+            "decision_index.suite": di_suite,
+            "decision_index.suite.io": di_suite_io,
+        }
+
+        with patch.dict(sys.modules, stub_mods), tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            res_p = tdir / "results.jsonl"
+            res_p.write_text("", encoding="utf-8")
+
+            # Case 1: real-world 1,000-row screen (complete=False and completed < scoreable)
+            s_1k = tdir / "scores_1k.json"
+            s_1k.write_text(
+                json.dumps(
+                    {
+                        "decision_index": 21.54,
+                        "raw_index": 38.6,
+                        "completed": 1000,
+                        "complete": False,
+                        "suite": {"scoreable": 109759, "requests": 110201},
+                        "counts": {"ok": 1000},
+                        "areas": [],
+                        "latency_ms": {"median": 10.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_1k = build_english_breakout_report(
+                suite_dir=tdir, results_path=res_p, scores_json_path=s_1k, edition="0.3"
+            )
+            self.assertNotIn("official", rep_1k)
+            self.assertEqual(rep_1k["panel_scope"], "incomplete_screen_not_official_di")
+            self.assertEqual(rep_1k["screen_summary"]["decision_index"], 21.54)
+            self.assertEqual(rep_1k["screen_summary"]["completed"], 1000)
+
+            # Case 2: screen=True flag alone
+            s_flag = tdir / "scores_flag.json"
+            s_flag.write_text(json.dumps({"decision_index": 20.0, "screen": True, "completed": 1000}), encoding="utf-8")
+            rep_flag = build_english_breakout_report(suite_dir=tdir, results_path=res_p, scores_json_path=s_flag)
+            self.assertNotIn("official", rep_flag)
+            self.assertEqual(rep_flag["panel_scope"], "incomplete_screen_not_official_di")
+
+            # Case 3: completed < total even without complete=False
+            s_short = tdir / "scores_short.json"
+            s_short.write_text(
+                json.dumps({"decision_index": 20.0, "complete": True, "completed": 1000, "total": 109759}),
+                encoding="utf-8",
+            )
+            rep_short = build_english_breakout_report(suite_dir=tdir, results_path=res_p, scores_json_path=s_short)
+            self.assertNotIn("official", rep_short)
+            self.assertEqual(rep_short["panel_scope"], "incomplete_screen_not_official_di")
+
+            # Case 4: complete full suite retains "official"
+            s_full = tdir / "scores_full.json"
+            s_full.write_text(
+                json.dumps(
+                    {
+                        "decision_index": 42.61,
+                        "raw_index": 54.41,
+                        "completed": 109759,
+                        "complete": True,
+                        "suite": {"scoreable": 109759, "requests": 110201},
+                        "counts": {"ok": 109759},
+                        "areas": [],
+                        "latency_ms": {"median": 50.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep_full = build_english_breakout_report(suite_dir=tdir, results_path=res_p, scores_json_path=s_full)
+            self.assertEqual(rep_full["panel_scope"], "complete_official_suite")
+            self.assertIn("official", rep_full)
+            self.assertNotIn("screen_summary", rep_full)
+            self.assertEqual(rep_full["official"]["decision_index"], 42.61)
+
+            # Case 5: CLI main() never prints or writes "official" on 1,000-row screen
+            out_json = tdir / "out.json"
+            buf = io.StringIO()
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "summarize_di03_english_split.py",
+                    "--suite-dir",
+                    str(tdir),
+                    "--results",
+                    str(res_p),
+                    "--scores-json",
+                    str(s_1k),
+                    "--out-json",
+                    str(out_json),
+                ],
+            ), redirect_stdout(buf):
+                rc = split_main()
+            self.assertEqual(rc, 0)
+            self.assertNotIn('"official"', out_json.read_text(encoding="utf-8"))
+            self.assertNotIn('"official"', buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

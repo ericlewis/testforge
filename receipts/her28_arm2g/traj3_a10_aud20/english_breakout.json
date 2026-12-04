@@ -1,6 +1,7 @@
 {
   "edition": "0.3",
-  "official": {
+  "panel_scope": "incomplete_screen_not_official_di",
+  "screen_summary": {
     "decision_index": 21.63,
     "raw_index": 38.55,
     "completed": 1000,
