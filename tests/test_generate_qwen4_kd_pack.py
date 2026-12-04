@@ -1,0 +1,506 @@
+"""Offline unit & contract tests for `scripts/generate_qwen4_kd_pack.py`."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import http.server
+import json
+import random
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (_REPO_ROOT / "src", _REPO_ROOT / "scripts"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import generate_qwen4_kd_pack as qkd  # noqa: E402
+from testforge.eval.eval_firewall import EvalFirewallIndex, bytes_sha256  # noqa: E402
+from testforge.training.train_from_scratch import parse_tern_parquet_row  # noqa: E402
+
+try:
+    from train_eg2_text_kd import parsed_example_to_eg2_item  # noqa: E402
+except ImportError:  # torch optional in lightweight CPU test envs
+    parsed_example_to_eg2_item = None
+
+
+class _MockTeacherState:
+    def __init__(self, handler_fn):
+        self.handler_fn = handler_fn
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+
+
+def _start_mock_server(handler_fn):
+    state = _MockTeacherState(handler_fn)
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path == "/health":
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            with state.lock:
+                state.requests.append(payload)
+            resp_obj = state.handler_fn(payload)
+            body = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, state
+
+
+def _lp_response(top_logprobs: list[dict[str, Any]], *, content: str = "A", reasoning: str = "") -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    return {
+        "choices": [
+            {
+                "index": 0,
+                "message": msg,
+                "logprobs": {"content": [{"token": content, "logprob": top_logprobs[0]["logprob"], "top_logprobs": top_logprobs}]},
+            }
+        ],
+        "timings": {"prompt_n": 100, "predicted_n": 1, "prompt_per_second": 500.0, "predicted_per_second": 0.0},
+    }
+
+
+def _cot_response(content: str, *, final_token: str | None = None, top_logprobs: list[dict[str, Any]] | None = None, reasoning: str = "") -> dict[str, Any]:
+    msg: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    choice: dict[str, Any] = {"index": 0, "message": msg}
+    if final_token is not None and top_logprobs is not None:
+        choice["logprobs"] = {
+            "content": [
+                {"token": "Step", "logprob": -0.1, "top_logprobs": [{"token": "Step", "logprob": -0.1}]},
+                {"token": f" {final_token}", "logprob": top_logprobs[0]["logprob"], "top_logprobs": top_logprobs},
+            ]
+        }
+    return {
+        "choices": [choice],
+        "timings": {"prompt_n": 140, "predicted_n": 24, "prompt_per_second": 550.0, "predicted_per_second": 48.0},
+    }
+
+
+def _write_parquet(path: Path, rows: list[dict[str, Any]]) -> None:
+    keys = list(rows[0].keys())
+    cols = {k: [r.get(k) for r in rows] for k in keys}
+    pq.write_table(pa.table(cols), path)
+
+
+def test_1tok_logprob_extraction_mass_floor_and_reasoning_leak() -> None:
+    opts = [("A", "opt_0", "Yes"), ("B", "opt_1", "No")]
+
+    # High valid mass >= 0.95 passes and normalizes cleanly
+    resp_ok = _lp_response(
+        [
+            {"token": "A", "logprob": -0.02},   # ~0.9802
+            {"token": " B", "logprob": -4.10},  # ~0.0166
+            {"token": "C", "logprob": -9.0},
+        ],
+        content="A",
+    )
+    out = qkd.extract_1tok_logprob_kd(resp_ok, opts, min_valid_mass=0.95)
+    assert out["ok"] is True
+    assert out["best_canonical"] == "opt_0"
+    assert out["valid_mass"] >= 0.99
+    assert pytest.approx(sum(out["probs_by_canonical"].values()), abs=1e-6) == 1.0
+    assert out["probs_by_canonical"]["opt_0"] > out["probs_by_canonical"]["opt_1"]
+
+    # Low valid mass (< 0.95 because 'C' is not in opts) is rejected
+    resp_low = _lp_response(
+        [
+            {"token": "A", "logprob": -0.40},  # ~0.67
+            {"token": "C", "logprob": -1.20},  # ~0.30 (invalid option)
+            {"token": "B", "logprob": -4.00},
+        ],
+        content="A",
+    )
+    out_low = qkd.extract_1tok_logprob_kd(resp_low, opts, min_valid_mass=0.95)
+    assert out_low["ok"] is False
+    assert out_low["reason"] == "low_valid_mass"
+
+    # Reasoning leak via reasoning_content or <think> is rejected
+    resp_leak1 = _lp_response([{"token": "A", "logprob": -0.01}], content="A", reasoning="secret")
+    assert qkd.extract_1tok_logprob_kd(resp_leak1, opts)["reason"] == "reasoning_leak"
+    resp_leak2 = _lp_response([{"token": "A", "logprob": -0.01}], content="<think>hmm</think>A")
+    assert qkd.extract_1tok_logprob_kd(resp_leak2, opts)["reason"] == "reasoning_leak"
+
+
+def test_brief_cot_strict_parsing_soft_and_hard_and_rejections() -> None:
+    opts = [(qkd.OPTION_ALPHABET[i], f"option_{i}", f"val {i}") for i in range(10)]
+
+    # Soft target extracted from FINAL token logprobs + CoT trace
+    resp_soft = _cot_response(
+        "Step 1: Compute 2*4=8.\nStep 2: Match option H.\nFINAL: H",
+        final_token="H",
+        top_logprobs=[{"token": " H", "logprob": -0.05}, {"token": " G", "logprob": -3.1}],
+    )
+    out_soft = qkd.parse_strict_cot_response(resp_soft, opts)
+    assert out_soft["ok"] is True
+    assert out_soft["best_canonical"] == "option_7"
+    assert "Step 1: Compute 2*4=8." in out_soft["cot_trace"]
+    assert out_soft["probs_by_canonical"]["option_7"] > 0.90
+    assert out_soft["probs_by_canonical"]["option_6"] > 0.01
+
+    # Hard target fallback when no logprobs present
+    resp_hard = _cot_response("Line 1.\nFINAL: C")
+    out_hard = qkd.parse_strict_cot_response(resp_hard, opts)
+    assert out_hard["ok"] is True
+    assert out_hard["best_canonical"] == "option_2"
+    assert out_hard["probs_by_canonical"]["option_2"] == 1.0
+    assert out_hard["cot_trace"] == "Line 1."
+
+    # Missing FINAL line or invalid option letter -> strictly rejected
+    resp_bad1 = _cot_response("I think option C might be nice, or maybe D.")
+    assert qkd.parse_strict_cot_response(resp_bad1, opts)["reason"] == "cot_parse_failed"
+    resp_bad2 = _cot_response("Done.\nFINAL: Z")  # Z not in A..J
+    assert qkd.parse_strict_cot_response(resp_bad2, opts)["reason"] == "cot_parse_failed"
+    resp_leak = _cot_response("Step.\nFINAL: A", reasoning="leaked")
+    assert qkd.parse_strict_cot_response(resp_leak, opts)["reason"] == "reasoning_leak"
+
+
+def test_fail_closed_firewall_zero_http_calls_on_blocked_rows(tmp_path: Path) -> None:
+    # 1. Blocked input paths fail closed immediately
+    for bad_path in (
+        Path("/tmp/eval_cal/v11_val_balanced.parquet"),
+        Path("/tmp/stage3_pending/draft.parquet"),
+        Path("/tmp/cert_suite_v2/train.parquet"),
+        Path("/tmp/test.parquet"),
+    ):
+        with pytest.raises(ValueError):
+            qkd.validate_input_source_path(bad_path)
+
+    # 2. Build blocked fixed-1k, sealed_gate, extra manifest, and eval_firewall_v1
+    fixed1k_path = tmp_path / "fixed-1k.jsonl.gz"
+    with gzip.open(fixed1k_path, "wt", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "_evaluation": {"run_id": "fx_row_001"},
+                    "state": {"b": 2, "a": 1, "note": "fixed1k canonical state collision check"},
+                    "questions": {"q0": {"type": "noul", "instructions": "Is fixed-1k blocked?"}},
+                }
+            )
+            + "\n"
+        )
+
+    sealed_gate_path = tmp_path / "sealed_gate.jsonl"
+    sealed_gate_path.write_text(
+        json.dumps(
+            {
+                "id": "sg_case_99",
+                "family_id": "fam_sealed_42",
+                "state": "Sealed invariance gate prompt text longer than sixteen chars.",
+                "questions": {"q0": {"type": "choice", "instructions": "Pick one."}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    extra_manifest = tmp_path / "blocked_manifest.jsonl"
+    blocked_img = b"\x89PNG\r\n\x1a\nblocked_img_bytes_payload"
+    extra_manifest.write_text(
+        json.dumps(
+            {
+                "id": "custom_blocked_7",
+                "image_sha256": bytes_sha256(blocked_img),
+                "state": "Custom manifest state payload that must never reach teacher.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    fw_idx = EvalFirewallIndex()
+    fw_idx.case_ids.add("fw_case_777")
+    fw_path = tmp_path / "eval_firewall_v1.json"
+    fw_path.write_text(json.dumps(fw_idx.to_dict()), encoding="utf-8")
+
+    # 3. Create a protected stage3_ready/ input parquet (500 rows -> 300 seed=9115 holdouts + blocked rows + 2 clean rows)
+    stage3_dir = tmp_path / "stage3_ready"
+    stage3_dir.mkdir(parents=True)
+    in_pq = stage3_dir / "v45_sample_allow380.parquet"
+
+    holdout_idx = qkd.compute_seed9115_holdout_indices(500, holdout_n=300, seed=9115)
+    non_holdout = [i for i in range(500) if i not in holdout_idx]
+
+    rows: list[dict[str, Any]] = []
+    for i in range(500):
+        # Default clean row
+        row: dict[str, Any] = {
+            "id": f"clean_id_{i}",
+            "family_id": f"clean_fam_{i}",
+            "source_family": "clean_train",
+            "source": "synthetic_clean",
+            "split": "train",
+            "state": f"Unique clean training state number {i} with sufficient length.",
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": f"Is item {i} valid?"}}),
+            "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            "image_bytes": None,
+        }
+        rows.append(row)
+
+    # Inject every type of blocked overlap into non-holdout indices
+    i_fx_id, i_fx_json, i_sg_fam, i_man_img, i_fw_id, i_bad_repo, i_clean_1, i_clean_2 = non_holdout[:8]
+    rows[i_fx_id]["id"] = "fx_row_001"
+    # Reordered JSON keys for canonical sorted-JSON match
+    rows[i_fx_json]["state"] = json.dumps({"note": "fixed1k canonical state collision check", "a": 1, "b": 2})
+    rows[i_sg_fam]["family_id"] = "fam_sealed_42"
+    rows[i_man_img]["image_bytes"] = blocked_img
+    rows[i_fw_id]["id"] = "fw_case_777:sub"
+    rows[i_bad_repo]["source"] = "lmms-lab/MME"
+    rows[i_bad_repo]["split"] = "test"
+    # Force all OTHER non-holdout rows after the first 8 to hit custom_blocked_7 ID so only i_clean_1 & i_clean_2 survive!
+    for j in non_holdout[8:]:
+        rows[j]["id"] = "custom_blocked_7"
+
+    _write_parquet(in_pq, rows)
+
+    def _mock_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        assert payload["chat_template_kwargs"]["enable_thinking"] is False
+        return _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.6}], content="A")
+
+    server, srv_state = _start_mock_server(_mock_handler)
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        out_pq = tmp_path / "out_kd.parquet"
+        rc = qkd.main(
+            [
+                "--input",
+                str(in_pq),
+                "--out-parquet",
+                str(out_pq),
+                "--base-url",
+                base_url,
+                "--fixed1k",
+                str(fixed1k_path),
+                "--sealed-gate",
+                str(sealed_gate_path),
+                "--blocked-manifest",
+                str(extra_manifest),
+                "--eval-firewall",
+                str(fw_path),
+            ]
+        )
+        assert rc == 0
+        # STRICTLY 2 HTTP calls total (0 HTTP calls for the 300 seed=9115 rows and 198 blocked rows!)
+        assert len(srv_state.requests) == 2
+        tbl = pq.read_table(out_pq)
+        assert tbl.num_rows == 2
+        emitted_ids = set(tbl["id"].to_pylist())
+        assert emitted_ids == {f"clean_id_{i_clean_1}", f"clean_id_{i_clean_2}"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_mixed_text_vqa_score_roundtrip_and_resume(tmp_path: Path) -> None:
+    # Build 1 text file (choice <8, choice >=8 high-K math, noul, score) + 1 VQA parquet
+    text_pq = tmp_path / "text_train.parquet"
+    text_rows = [
+        {
+            "id": "txt_choice_4",
+            "source_family": "broad_qa",
+            "source": "cais_mmlu_aux",
+            "workflow": "qa",
+            "state": "Water boils at 100C at sea level.",
+            "questions": json.dumps(
+                {
+                    "q0": {
+                        "type": "choice",
+                        "instructions": "At what temperature does water boil?",
+                        "criteria": {"a": "0C", "b": "50C", "c": "100C", "d": "212C"},
+                    }
+                }
+            ),
+            "gold": json.dumps({"q0": {"type": "choice", "label": "c"}}),
+        },
+        {
+            "id": "txt_highk_math",
+            "source_family": "v45_math_logic_aqua_gsm",
+            "source": "openai_gsm8k",
+            "workflow": "math",
+            "state": "A box holds 6 apples. Sam buys 3 boxes.",
+            "questions": json.dumps(
+                {
+                    "q_math": {
+                        "type": "choice",
+                        "instructions": "How many apples total?",
+                        "criteria": {f"option_{i}": f"{10 + i * 2} apples" for i in range(10)},
+                    }
+                }
+            ),
+            "gold": json.dumps({"q_math": {"type": "choice", "label": "option_4"}}),
+        },
+        {
+            "id": "txt_score",
+            "source_family": "nvidia_helpsteer2",
+            "source": "helpsteer2",
+            "workflow": "scoring",
+            "state": "Prompt: Explain gravity. Response: Gravity pulls mass together.",
+            "questions": json.dumps(
+                {
+                    "q0": {
+                        "type": "score",
+                        "instructions": "Rate correctness 0-4.",
+                        "criteria": {"0": "Wrong", "1": "Poor", "2": "Partial", "3": "Good", "4": "Exact"},
+                    }
+                }
+            ),
+            "gold": json.dumps({"q0": {"type": "score", "score": "4"}}),
+        },
+    ]
+    _write_parquet(text_pq, text_rows)
+
+    vqa_pq = tmp_path / "vqa_train.parquet"
+    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfakevqa"
+    vqa_rows = [
+        {
+            "uid": "vqa_noul_1",
+            "source": "aokvqa_train_r1",
+            "benchmark": "A-OKVQA-RealV1",
+            "split": "train",
+            "question_type": "noul",
+            "state": json.dumps({"image": "<image>", "wave": "wave3"}),
+            "question": "Is there a red bus in the photo?",
+            "options_json": json.dumps({"false": "No", "true": "Yes"}),
+            "gold_key": "true",
+            "image_bytes": fake_png,
+            "license": "Apache-2.0",
+            "license_tier": "commercial_clean",
+            "infonce_caption": "A red bus on a street.",
+        }
+    ]
+    _write_parquet(vqa_pq, vqa_rows)
+
+    def _mock_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        assert payload["chat_template_kwargs"]["enable_thinking"] is False
+        user_msg = payload["messages"][1]["content"]
+        # VQA multimodal check
+        if isinstance(user_msg, list):
+            assert user_msg[0]["type"] == "image_url"
+            assert user_msg[0]["image_url"]["url"].startswith("data:image/png;base64,")
+            return _lp_response([{"token": "A", "logprob": -0.02}, {"token": "B", "logprob": -4.0}], content="A")
+        if "Show concise steps" in user_msg:
+            return _cot_response(
+                "Step 1: 6 * 3 = 18 apples.\nFINAL: E",
+                final_token="E",
+                top_logprobs=[{"token": " E", "logprob": -0.02}, {"token": " D", "logprob": -4.1}],
+            )
+        if "Rate correctness" in user_msg:
+            return _lp_response([{"token": "E", "logprob": -0.03}, {"token": "D", "logprob": -3.6}], content="E")
+        return _lp_response([{"token": "C", "logprob": -0.02}, {"token": "A", "logprob": -4.1}], content="C")
+
+    server, srv_state = _start_mock_server(_mock_handler)
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        out_pq = tmp_path / "qwen4_kd_out.parquet"
+
+        # Pre-seed checkpoint for txt_choice_4 to verify resume skips it (0 redundant calls)
+        ckpt_path = out_pq.with_suffix(".ckpt.jsonl")
+        ckpt_path.write_text(
+            json.dumps(
+                {
+                    "record_uid": "text_train.parquet:0:q0",
+                    "status": "accepted",
+                    "reason": "ok",
+                    "kd_mode": "1tok_logprob",
+                    "probs_by_canonical": {"a": 0.01, "b": 0.01, "c": 0.97, "d": 0.01},
+                    "best_canonical": "c",
+                    "valid_mass": 0.99,
+                    "cot_trace": "",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        rc = qkd.main(
+            [
+                "--input",
+                str(text_pq),
+                "--input",
+                str(vqa_pq),
+                "--out-parquet",
+                str(out_pq),
+                "--base-url",
+                base_url,
+                "--mode",
+                "auto",
+                "--flush-every",
+                "2",
+            ]
+        )
+        assert rc == 0
+        # 4 total tasks, 1 pre-checkpointed -> only 3 HTTP calls!
+        assert len(srv_state.requests) == 3
+
+        tbl = pq.read_table(out_pq)
+        assert tbl.num_rows == 4
+        out_rows = tbl.to_pylist()
+        by_id = {r["id"]: r for r in out_rows}
+
+        assert by_id["txt_highk_math:q_math"]["kd_mode"] == "brief_cot"
+        assert "6 * 3 = 18" in by_id["txt_highk_math:q_math"]["cot_trace"]
+        assert by_id["txt_score"]["question_type"] == "score"
+        assert by_id["vqa_noul_1"]["modality"] == "vision"
+        assert by_id["vqa_noul_1"]["image_bytes"] == fake_png
+        assert by_id["vqa_noul_1"]["image_sha256"] == bytes_sha256(fake_png)
+
+        # Round-trip compatibility with parse_tern_parquet_row & parsed_example_to_eg2_item
+        for row in out_rows:
+            assert "herb-380m" not in str(row["target_models"]).lower()
+            assert "herb-150m" in str(row["target_models"])
+            assert "eg2-omni-vqa" in str(row["target_models"])
+            admitted, quarantined = parse_tern_parquet_row(row, render_format="compact")
+            assert quarantined == 0
+            assert len(admitted) == 1
+            ex = admitted[0]
+            assert ex["teacher_probs"] is not None
+            assert pytest.approx(sum(ex["teacher_probs"]), abs=1e-5) == 1.0
+            if parsed_example_to_eg2_item is not None:
+                eg2_item = parsed_example_to_eg2_item(ex)
+                assert eg2_item is not None
+                assert eg2_item["teacher_map"] is not None
+
+        # Verify manifest + sha256 sidecar
+        man = json.loads(out_pq.with_suffix(".manifest.json").read_text(encoding="utf-8"))
+        assert man["generation_stats"]["resumed_from_checkpoint"] == 1
+        assert man["generation_stats"]["accepted"] == 4
+        assert man["quality_metrics"]["teacher_gold_agreement"] == 1.0
+        sha_txt = out_pq.with_suffix(".parquet.sha256").read_text(encoding="utf-8").strip()
+        assert sha_txt.startswith(hashlib.sha256(out_pq.read_bytes()).hexdigest())
+    finally:
+        server.shutdown()
+        server.server_close()
