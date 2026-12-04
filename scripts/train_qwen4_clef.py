@@ -56,6 +56,7 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     HerbQwen4Clef,
     HerbQwen4ClefConfig,
     build_qwen4_clef_param_groups,
+    load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
     save_qwen4_clef_checkpoint,
 )
@@ -275,14 +276,6 @@ def compute_qwen4_clef_step_loss(
         _maybe_permute_choice_item(it, rng, force=False) if rng.random() < 0.7 else dict(it)
         for it in chunk
     ]
-    batch = prepare_qwen4_decision_batch(
-        processor,
-        prepped,
-        max_state_chars=max_state_chars,
-        max_seq_len=max_seq_len,
-        on_overflow="truncate_state",
-    )
-    bsz, seq_len = int(batch["model_inputs"]["input_ids"].shape[0]), int(batch["model_inputs"]["input_ids"].shape[1])
 
     def _split_and_recurse() -> tuple[torch.Tensor, dict[str, float]]:
         mid = max(1, len(chunk) // 2)
@@ -306,6 +299,24 @@ def compute_qwen4_clef_step_loss(
             max_fwd_tokens=max_fwd_tokens,
         )
         return (w_l * l_loss + w_r * r_loss), {k: (w_l * st_l[k] + w_r * st_r[k]) for k in st_l}
+
+    try:
+        batch = prepare_qwen4_decision_batch(
+            processor,
+            prepped,
+            max_state_chars=max_state_chars,
+            max_seq_len=max_seq_len,
+            on_overflow="truncate_state",
+        )
+    except ValueError as exc:
+        if "exceeds max_seq_len" not in str(exc):
+            raise
+        if len(chunk) > 1:
+            return _split_and_recurse()
+        print(f"[warn] skipping single >max_seq_len item ({chunk[0].get('pack_tag', chunk[0].get('source', '?'))}): {exc}", flush=True)
+        return torch.zeros((), device=device, dtype=torch.float32), {"psr": 0.0, "kd": 0.0, "js": 0.0, "kd_frac": 0.0}
+
+    bsz, seq_len = int(batch["model_inputs"]["input_ids"].shape[0]), int(batch["model_inputs"]["input_ids"].shape[1])
 
     if bsz > 1 and (bsz * seq_len) > int(max_fwd_tokens):
         del batch
@@ -368,9 +379,14 @@ def compute_qwen4_clef_step_loss(
         if cands:
             for js_i in range(0, len(cands), 2):
                 sub = cands[js_i : js_i + 2]
-                l_js = compute_qwen4_permutation_js_loss(
-                    model, processor, sub, device=device, rng=rng, max_seq_len=max_seq_len
-                )
+                try:
+                    l_js = compute_qwen4_permutation_js_loss(
+                        model, processor, sub, device=device, rng=rng, max_seq_len=max_seq_len
+                    )
+                except ValueError as exc:
+                    if "exceeds max_seq_len" in str(exc):
+                        continue
+                    raise
                 sub_w = float(len(sub)) / float(len(cands))
                 stats["js"] += float(l_js.item()) * sub_w
                 scaled_js = float(js_weight) * sub_w * l_js
@@ -422,6 +438,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--blocked-manifest", type=Path, action="append", default=[])
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--bucket-uri", type=str, default="")
+    p.add_argument("--init-clef-ckpt", type=Path, default=None, help="Optional saved Clef head checkpoint dir to resume from.")
+    p.add_argument("--start-step", type=int, default=0, help="Resume step counter (continues from start_step + 1 through --steps).")
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--max-per-source", type=int, default=20000)
@@ -483,16 +501,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     backbone.to(device)
 
-    clef_cfg = HerbQwen4ClefConfig.from_backbone_config(
-        bb_cfg,
-        backbone_model_id=args.model_id,
-        head_width=int(args.head_width),
-        sab_heads=int(args.sab_heads),
-        sab_ffn=int(args.sab_ffn),
-        per_type_scalar_mix=bool(args.per_type_scalar_mix),
-        max_seq_len=int(args.max_seq_len),
-    )
-    model = HerbQwen4Clef(backbone=backbone, config=clef_cfg)
+    if args.init_clef_ckpt is not None:
+        ckpt_dir = args.init_clef_ckpt.expanduser()
+        if not ckpt_dir.is_dir():
+            raise FileNotFoundError(f"Resume Clef checkpoint directory not found: {ckpt_dir}")
+        model, _ = load_qwen4_clef_checkpoint(ckpt_dir, backbone=backbone, device=device)
+    else:
+        clef_cfg = HerbQwen4ClefConfig.from_backbone_config(
+            bb_cfg,
+            backbone_model_id=args.model_id,
+            head_width=int(args.head_width),
+            sab_heads=int(args.sab_heads),
+            sab_ffn=int(args.sab_ffn),
+            per_type_scalar_mix=bool(args.per_type_scalar_mix),
+            max_seq_len=int(args.max_seq_len),
+        )
+        model = HerbQwen4Clef(backbone=backbone, config=clef_cfg)
     model.head.to(device=device, dtype=torch.float32)
 
     p_counts = model.param_counts()
@@ -528,6 +552,11 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
 
+    start_step = max(0, int(args.start_step))
+    if start_step > 0:
+        rng.seed(int(args.seed) + start_step)
+        rng.shuffle(items)
+
     batches = build_length_bucketed_batches(
         items, rng=rng, short_bs=int(args.short_bs), med_bs=int(args.med_bs), long_bs=int(args.long_bs),
         max_batch_tokens=int(args.max_batch_tokens), max_seq_len=int(args.max_seq_len),
@@ -537,10 +566,10 @@ def main(argv: list[str] | None = None) -> int:
     model.train()
     trainable_params = [p for p in model.head.parameters() if p.requires_grad]
     ckpt_hashes: dict[str, dict[str, str]] = {}
-    completed_steps = 0
+    completed_steps = start_step
     stopped_early = False
 
-    for step in range(1, int(args.steps) + 1):
+    for step in range(start_step + 1, int(args.steps) + 1):
         mult = compute_lr_multiplier(
             step - 1, total_steps=int(args.steps), warmup_steps=int(args.warmup_steps),
             lr_schedule=str(args.lr_schedule), min_lr_ratio=float(args.min_lr_ratio),
@@ -575,9 +604,10 @@ def main(argv: list[str] | None = None) -> int:
         completed_steps = step
 
         wall_hit = float(args.max_wall_seconds) > 0.0 and (time.perf_counter() - t0) >= float(args.max_wall_seconds)
-        if step == 1 or step == 25 or step % int(args.log_every) == 0 or step == int(args.steps) or wall_hit:
+        if step == start_step + 1 or step == 25 or step % int(args.log_every) == 0 or step == int(args.steps) or wall_hit:
             elapsed = time.perf_counter() - t0
-            rate = step / max(elapsed, 1e-3)
+            steps_done_session = max(1, step - start_step)
+            rate = steps_done_session / max(elapsed, 1e-3)
             eta = (int(args.steps) - step) / max(rate, 1e-6)
             print(
                 f"[qwen4_clef] step {step}/{args.steps} lr={optimizer.param_groups[0]['lr']:.2e} "

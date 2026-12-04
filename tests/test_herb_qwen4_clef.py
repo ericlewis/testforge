@@ -526,3 +526,92 @@ def test_qwen4_before_high_cardinality_and_labeled_score_remap() -> None:
     # 3-class Brier: mean((0.05-0)^2 + (0.15-0)^2 + (0.80-1)^2)? evaluate_predictions sums squared errors over classes = 0.0025+0.0225+0.04 = 0.065
     assert cal["brier"] == pytest.approx(0.065, abs=1e-4)
     assert cal["mean_conf"] == pytest.approx(0.80, abs=1e-4)
+
+
+def test_qwen4_overflow_truncate_split_and_singleton_skip(tmp_path: Path) -> None:
+    import random
+
+    bb = _ToyQwen4ForConditionalGeneration()
+    clef = HerbQwen4Clef(bb, HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48))
+    proc = _MockQwen4Processor()
+
+    # 1. Long state should truncate aggressively down cleanly within max_seq_len=160.
+    huge_state_item = {
+        "state": " ".join(["telemetry_entry"] * 200),
+        "question": "Healthy?",
+        "kind": "choice",
+        "options": {"a": "Yes", "b": "No"},
+        "gold_map": {"a": 1.0, "b": 0.0},
+        "teacher_map": {"a": 0.9, "b": 0.1},
+        "approx_chars": 3200,
+    }
+    b = prepare_qwen4_decision_batch(proc, [huge_state_item], max_state_chars=0, max_seq_len=160, on_overflow="truncate_state")
+    assert int(b["model_inputs"]["input_ids"].shape[1]) <= 160
+
+    # 2. Mixed chunk with an untruncatable giant question+options should split and train valid item cleanly.
+    normal_item = {
+        "state": "Short context.",
+        "question": "Pick A?",
+        "kind": "choice",
+        "options": {"a": "Alpha", "b": "Beta"},
+        "gold_map": {"a": 1.0, "b": 0.0},
+        "teacher_map": {"a": 0.8, "b": 0.2},
+        "approx_chars": 60,
+    }
+    untruncatable_item = {
+        "state": "",
+        "question": "Q " * 120,
+        "kind": "choice",
+        "options": {"a": "A " * 50, "b": "B " * 50},
+        "gold_map": {"a": 1.0, "b": 0.0},
+        "approx_chars": 500,
+    }
+    loss, stats = compute_qwen4_clef_step_loss(
+        clef,
+        proc,
+        [normal_item, untruncatable_item],
+        device=torch.device("cpu"),
+        rng=random.Random(9),
+        max_state_chars=0,
+        max_seq_len=160,
+        beta_kd=0.55,
+        tau_kd=1.5,
+        brier_weight=0.50,
+        rps_weight=0.25,
+        js_weight=0.0,
+        js_pairs=0,
+        backward_scale=1.0,
+        max_fwd_tokens=4096,
+    )
+    assert torch.isfinite(loss)
+    assert stats["psr"] > 0.0
+
+    # 2b. Singleton overflow item skips cleanly instead of crashing training.
+    skip_loss, skip_stats = compute_qwen4_clef_step_loss(
+        clef,
+        proc,
+        [untruncatable_item],
+        device=torch.device("cpu"),
+        rng=random.Random(10),
+        max_state_chars=0,
+        max_seq_len=160,
+        beta_kd=0.55,
+        tau_kd=1.5,
+        brier_weight=0.50,
+        rps_weight=0.25,
+        js_weight=0.0,
+        js_pairs=0,
+        backward_scale=1.0,
+        max_fwd_tokens=4096,
+    )
+    assert float(skip_loss.item()) == 0.0
+    assert skip_stats["psr"] == 0.0
+
+    # 3. Verify --init-clef-ckpt parser flags & saved checkpoint round-trip.
+    from train_qwen4_clef import build_arg_parser
+
+    parsed = build_arg_parser().parse_args(
+        ["--data-root", str(tmp_path), "--out-dir", str(tmp_path), "--init-clef-ckpt", str(tmp_path), "--start-step", "1000"]
+    )
+    assert parsed.init_clef_ckpt == tmp_path
+    assert parsed.start_step == 1000

@@ -475,6 +475,7 @@ def _format_single_row_prompt(
     row: Mapping[str, Any],
     *,
     max_state_chars: int = 0,
+    strip_state: bool = False,
 ) -> tuple[str, list[dict[str, Any]], list[Any]]:
     """Render 1q or multi-question shared-state row into prompt text + UTF-8 byte spans."""
     raw_imgs = row.get("images")
@@ -485,8 +486,8 @@ def _format_single_row_prompt(
     else:
         images = [raw_imgs]
 
-    state_str = _IMAGE_TOKEN_STRIP_RE.sub("", _serialize_state_text(row.get("state"))).strip()
-    if int(max_state_chars) > 0 and len(state_str) > int(max_state_chars):
+    state_str = "" if strip_state else _IMAGE_TOKEN_STRIP_RE.sub("", _serialize_state_text(row.get("state"))).strip()
+    if (not strip_state) and int(max_state_chars) > 0 and len(state_str) > int(max_state_chars):
         half = int(max_state_chars) // 2
         tail = int(max_state_chars) - half
         state_str = state_str[:half].rstrip() + "\n...[state truncated]...\n" + state_str[-tail:].lstrip()
@@ -683,14 +684,18 @@ def prepare_qwen4_decision_batch(
     tokenizer = getattr(processor, "tokenizer", processor)
     max_len_int = int(max_seq_len) if max_seq_len is not None and int(max_seq_len) > 0 else None
 
-    state_budget = int(max_state_chars)
+    state_budget: int | None = int(max_state_chars) if int(max_state_chars) > 0 else None
     for attempt in range(5):
         convs: list[list[dict[str, Any]]] = []
         prompt_texts: list[str] = []
         metas_per_row: list[list[dict[str, Any]]] = []
         imgs_per_row: list[list[Any]] = []
         for row in rows:
-            p_txt, q_meta, imgs = _format_single_row_prompt(row, max_state_chars=state_budget)
+            p_txt, q_meta, imgs = _format_single_row_prompt(
+                row,
+                max_state_chars=(state_budget if state_budget is not None else 0),
+                strip_state=(state_budget == 0),
+            )
             content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in imgs]
             content.append({"type": "text", "text": p_txt})
             convs.append([{"role": "user", "content": content}])
@@ -702,15 +707,16 @@ def prepare_qwen4_decision_batch(
         seq_len = int(model_inputs["input_ids"].shape[1])
         if max_len_int is None or seq_len <= max_len_int:
             break
-        if on_overflow == "error" or attempt == 4:
+        if on_overflow == "error" or attempt == 4 or state_budget == 0:
             raise ValueError(
                 f"Input length {seq_len} exceeds max_seq_len={max_len_int} (on_overflow={on_overflow!r})"
             )
-        # Shrink state budget proportionally with headroom so options & questions always remain intact
-        est_ratio = max(0.1, float(max_len_int - 256) / float(max(seq_len, 1)))
+        # Shrink state budget aggressively with headroom (down to 0) so Questions & Options always stay intact
         cur_max_state = max(len(_serialize_state_text(r.get("state"))) for r in rows)
-        eff_cur = cur_max_state if state_budget <= 0 else min(state_budget, cur_max_state)
-        state_budget = max(128, int(eff_cur * est_ratio * 0.85))
+        eff_cur = cur_max_state if state_budget is None else min(state_budget, cur_max_state)
+        cut_chars = max(256, int((seq_len - max_len_int + 192) * 3.5))
+        next_budget = max(0, eff_cur - cut_chars)
+        state_budget = 0 if (attempt >= 3 or eff_cur <= 256) else next_budget
 
     input_ids_list = model_inputs["input_ids"].detach().cpu().tolist()
     attn_tensor = model_inputs.get("attention_mask")
