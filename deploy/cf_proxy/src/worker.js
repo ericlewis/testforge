@@ -165,6 +165,43 @@ function cleanBaseUrl(raw) {
   return typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "";
 }
 
+function isHybridModelAlias(modelName) {
+  const norm = typeof modelName === "string" ? modelName.trim().toLowerCase() : "";
+  return HYBRID_MODEL_NAMES.has(norm) || HYBRID_FAST_MODEL_NAMES.has(norm);
+}
+
+function selectModelHint(parsedObj, headerModel) {
+  const bodyModel =
+    parsedObj && typeof parsedObj === "object" && !Array.isArray(parsedObj) && typeof parsedObj.model === "string"
+      ? parsedObj.model.trim()
+      : "";
+  const isDefaultAlias = /^(?:herb-latest|jev-latest|jev)$/i.test(bodyModel);
+  const hdr = typeof headerModel === "string" ? headerModel.trim() : "";
+  return isDefaultAlias && hdr ? hdr : bodyModel || hdr || null;
+}
+
+function isUnbufferableStreamedRequest(reqContentEncoding, rawLength) {
+  const hasEncoding = Boolean(reqContentEncoding && reqContentEncoding !== "identity");
+  const tooLarge = Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES;
+  return hasEncoding || tooLarge;
+}
+
+function requiresStreamedAliasFailClosed(headerModel, selected) {
+  return isHybridModelAlias(headerModel) || Boolean(rewrittenUpstreamModel(headerModel, selected));
+}
+
+function unsupportedStreamedAliasResponse(detail) {
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    "X-Herb-Cache": "BYPASS",
+  });
+  applyCorsHeaders(headers);
+  return new Response(JSON.stringify({ detail }), {
+    status: 415,
+    headers,
+  });
+}
+
 function resolveHybridMultimodalTarget(env) {
   const omniNextBase = cleanBaseUrl(env.HERB_OMNI_NEXT_ENDPOINT_URL);
   if (omniNextBase) {
@@ -474,15 +511,20 @@ function applyRoutingAndCorsHeaders(headers, upstreamTarget, routeReason = "expl
  * Builds filtered headers forwarded to the upstream inference endpoint.
  * @param {Headers} reqHeaders
  * @param {Record<string, string | undefined>} env
+ * @param {BodyInit | undefined} [body]
+ * @param {string | null} [overrideModelHeader]
  * @returns {Headers}
  */
-function buildUpstreamHeaders(reqHeaders, env, body) {
+function buildUpstreamHeaders(reqHeaders, env, body, overrideModelHeader = null) {
   const out = new Headers();
   for (const name of FORWARDED_HEADER_NAMES) {
     const val = reqHeaders.get(name);
     if (val !== null) {
       out.set(name, val);
     }
+  }
+  if (overrideModelHeader) {
+    out.set("x-herb-model", overrideModelHeader);
   }
   // Explicit Content-Length for buffered binary bodies avoids chunked HTTP/1.1 framing
   // and Linux's 40ms TCP_DELACK_MIN stall on HF ingress.
@@ -585,6 +627,7 @@ async function handleCachedRequest({
   upstreamBase,
   upstreamTarget,
   routeReason = "explicit_model",
+  overrideModelHeader = null,
   cacheReq,
   cacheKeyShort,
   ttlSeconds,
@@ -624,7 +667,7 @@ async function handleCachedRequest({
     targetUrl,
     {
       method: request.method,
-      headers: buildUpstreamHeaders(request.headers, env, forwardBody),
+      headers: buildUpstreamHeaders(request.headers, env, forwardBody, overrideModelHeader),
       ...(forwardBody !== undefined ? { body: forwardBody } : {}),
     },
     request.method,
@@ -693,6 +736,7 @@ async function passthrough({
   upstreamBase,
   upstreamTarget,
   routeReason = "explicit_model",
+  overrideModelHeader = null,
   body,
   cacheLabel,
   forceNoStore,
@@ -703,7 +747,7 @@ async function passthrough({
     targetUrl,
     {
       method: request.method,
-      headers: buildUpstreamHeaders(request.headers, env, body),
+      headers: buildUpstreamHeaders(request.headers, env, body, overrideModelHeader),
       ...(body !== undefined ? { body } : {}),
     },
     request.method,
@@ -739,6 +783,35 @@ async function passthrough({
   return new Response(upstreamResp.body, {
     status: upstreamResp.status,
     headers,
+  });
+}
+
+async function handleUnbufferableInference({
+  request,
+  env,
+  url,
+  headerModel,
+  multimodal,
+  body = request.body,
+  startMs,
+}) {
+  const selected = resolveRoute(headerModel, env, { multimodal });
+  if (requiresStreamedAliasFailClosed(headerModel, selected)) {
+    return unsupportedStreamedAliasResponse(
+      "Compressed or oversized streamed requests cannot use proxy-only hybrid or unnormalized model aliases; send uncompressed JSON within the 20 MiB buffer limit or pass a canonical model ID."
+    );
+  }
+  return passthrough({
+    request,
+    env,
+    url,
+    upstreamBase: selected.base,
+    upstreamTarget: selected.target,
+    routeReason: selected.reason,
+    body,
+    cacheLabel: "PASS",
+    forceNoStore: false,
+    startMs,
   });
 }
 
@@ -927,28 +1000,30 @@ export default {
       url.pathname === "/v1/systemone" &&
       reqContentType.startsWith("application/json")
     ) {
-      if (
-        reqContentEncoding ||
-        (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
-      ) {
-        const selected = resolveRoute(headerModel, env, {
-          multimodal: hasMultimodalHeaders(request.headers),
-        });
-        return passthrough({
+      if (isUnbufferableStreamedRequest(reqContentEncoding, rawLength)) {
+        return handleUnbufferableInference({
           request,
           env,
           url,
-          upstreamBase: selected.base,
-          upstreamTarget: selected.target,
-          routeReason: selected.reason,
-          body: request.body,
-          cacheLabel: "PASS",
-          forceNoStore: false,
+          headerModel,
+          multimodal: hasMultimodalHeaders(request.headers),
           startMs,
         });
       }
 
       const bodyBytes = new Uint8Array(await request.arrayBuffer());
+      if (bodyBytes.byteLength > MAX_ROUTING_BODY_BYTES) {
+        return handleUnbufferableInference({
+          request,
+          env,
+          url,
+          headerModel,
+          multimodal: hasMultimodalHeaders(request.headers),
+          body: bodyBytes,
+          startMs,
+        });
+      }
+
       let parsed = null;
       let validJson = false;
       try {
@@ -958,17 +1033,12 @@ export default {
         validJson = false;
       }
 
-      const bodyModel =
-        parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string"
-          ? parsed.model.trim()
-          : "";
-      const isDefaultAlias = /^(?:herb-latest|jev-latest|jev)$/i.test(bodyModel);
-      const modelHint =
-        isDefaultAlias && headerModel && headerModel.trim()
-          ? headerModel.trim()
-          : bodyModel || headerModel;
-      const isMultimodal = validJson && hasMultimodalPayload(parsed);
+      const modelHint = selectModelHint(parsed, headerModel);
+      const isMultimodal = validJson
+        ? hasMultimodalPayload(parsed)
+        : hasMultimodalHeaders(request.headers);
       const selected = resolveRoute(modelHint, env, { multimodal: isMultimodal });
+      const overrideModelHeader = rewrittenUpstreamModel(headerModel, selected);
 
       if (!validJson) {
         return passthrough({
@@ -978,6 +1048,7 @@ export default {
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
           routeReason: selected.reason,
+          overrideModelHeader,
           body: bodyBytes,
           cacheLabel: "SKIP",
           forceNoStore: false,
@@ -998,6 +1069,7 @@ export default {
           upstreamBase: selected.base,
           upstreamTarget: selected.target,
           routeReason: selected.reason,
+          overrideModelHeader,
           body: forwardBytes,
           cacheLabel: "PASS",
           forceNoStore: false,
@@ -1029,6 +1101,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        overrideModelHeader,
         cacheReq,
         cacheKeyShort: hash.slice(0, 16),
         ttlSeconds,
@@ -1044,28 +1117,30 @@ export default {
       url.pathname === "/v1/systemone" &&
       reqContentType.startsWith("multipart/form-data")
     ) {
-      if (
-        headerModel ||
-        reqContentEncoding ||
-        (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
-      ) {
-        const selected = resolveRoute(headerModel, env, { multimodal: true });
-        return passthrough({
+      if (isUnbufferableStreamedRequest(reqContentEncoding, rawLength)) {
+        return handleUnbufferableInference({
           request,
           env,
           url,
-          upstreamBase: selected.base,
-          upstreamTarget: selected.target,
-          routeReason: selected.reason,
-          body: request.body,
-          cacheLabel: "PASS",
-          forceNoStore: false,
+          headerModel,
+          multimodal: true,
           startMs,
         });
       }
 
       const buf = await request.arrayBuffer();
-      let modelHint = null;
+      if (buf.byteLength > MAX_ROUTING_BODY_BYTES) {
+        return handleUnbufferableInference({
+          request,
+          env,
+          url,
+          headerModel,
+          multimodal: true,
+          body: buf,
+          startMs,
+        });
+      }
+
       let parsedReq = null;
       let parsedForm = null;
       try {
@@ -1076,16 +1151,14 @@ export default {
         } else if (reqPart && typeof reqPart.text === "function") {
           parsedReq = JSON.parse(await reqPart.text());
         }
-        if (parsedReq && typeof parsedReq.model === "string") {
-          modelHint = parsedReq.model;
-        }
       } catch {
-        modelHint = null;
         parsedReq = null;
         parsedForm = null;
       }
 
+      const modelHint = selectModelHint(parsedReq, headerModel);
       const selected = resolveRoute(modelHint, env, { multimodal: true });
+      const overrideModelHeader = rewrittenUpstreamModel(headerModel, selected);
       let forwardBody = buf;
       const rewrittenModel = rewrittenUpstreamModel(parsedReq?.model, selected);
       if (rewrittenModel && parsedForm && parsedReq) {
@@ -1105,6 +1178,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        overrideModelHeader,
         body: forwardBody,
         cacheLabel: "PASS",
         forceNoStore: false,
@@ -1117,42 +1191,68 @@ export default {
       DIRECT_POST_PATHS.has(url.pathname) &&
       reqContentType.includes("application/json")
     ) {
-      if (
-        headerModel ||
-        reqContentEncoding ||
-        (Number.isFinite(rawLength) && rawLength > MAX_ROUTING_BODY_BYTES)
-      ) {
-        const selected = resolveRoute(headerModel, env, {
-          multimodal: hasMultimodalHeaders(request.headers),
-        });
-        return passthrough({
+      if (isUnbufferableStreamedRequest(reqContentEncoding, rawLength)) {
+        return handleUnbufferableInference({
           request,
           env,
           url,
-          upstreamBase: selected.base,
-          upstreamTarget: selected.target,
-          routeReason: selected.reason,
-          body: request.body,
-          cacheLabel: "PASS",
-          forceNoStore: false,
+          headerModel,
+          multimodal: hasMultimodalHeaders(request.headers),
           startMs,
         });
       }
 
+      if (headerModel) {
+        const headerOnlySelected = resolveRoute(headerModel, env, {
+          multimodal: hasMultimodalHeaders(request.headers),
+        });
+        if (
+          !isHybridModelAlias(headerModel) &&
+          !rewrittenUpstreamModel(headerModel, headerOnlySelected)
+        ) {
+          return passthrough({
+            request,
+            env,
+            url,
+            upstreamBase: headerOnlySelected.base,
+            upstreamTarget: headerOnlySelected.target,
+            routeReason: headerOnlySelected.reason,
+            body: request.body,
+            cacheLabel: "PASS",
+            forceNoStore: false,
+            startMs,
+          });
+        }
+      }
+
       const buf = await request.arrayBuffer();
-      let modelHint = null;
+      if (buf.byteLength > MAX_ROUTING_BODY_BYTES) {
+        return handleUnbufferableInference({
+          request,
+          env,
+          url,
+          headerModel,
+          multimodal: hasMultimodalHeaders(request.headers),
+          body: buf,
+          startMs,
+        });
+      }
+
       let parsed = null;
+      let validJson = false;
       try {
         parsed = JSON.parse(new TextDecoder().decode(buf));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.model === "string") {
-          modelHint = parsed.model;
-        }
+        validJson = true;
       } catch {
-        modelHint = null;
         parsed = null;
+        validJson = false;
       }
-      const isMultimodal = hasMultimodalPayload(parsed);
+      const modelHint = selectModelHint(parsed, headerModel);
+      const isMultimodal = validJson
+        ? hasMultimodalPayload(parsed)
+        : hasMultimodalHeaders(request.headers);
       const selected = resolveRoute(modelHint, env, { multimodal: isMultimodal });
+      const overrideModelHeader = rewrittenUpstreamModel(headerModel, selected);
       const rewrittenModel = rewrittenUpstreamModel(parsed?.model, selected);
       const forwardBody =
         rewrittenModel && parsed && typeof parsed === "object" && !Array.isArray(parsed)
@@ -1165,6 +1265,7 @@ export default {
         upstreamBase: selected.base,
         upstreamTarget: selected.target,
         routeReason: selected.reason,
+        overrideModelHeader,
         body: forwardBody,
         cacheLabel: "PASS",
         forceNoStore: false,
