@@ -173,6 +173,14 @@ function isHerb380mModel(modelName) {
   return HERB_380M_MODEL_NAMES.has(norm);
 }
 
+function isHerb380mSoftAlias(modelName, env) {
+  return (
+    isHerb380mModel(modelName) &&
+    getHerb380mDelistMode(env) !== "410" &&
+    !cleanBaseUrl(env?.HERB_380M_ENDPOINT_URL)
+  );
+}
+
 function buildHerb380mDeprecation(requestedModel, selected) {
   if (!isHerb380mModel(requestedModel) || selected.target === "herb-380m") {
     return null;
@@ -1036,6 +1044,12 @@ async function handleUnbufferableInference({
   body = request.body,
   startMs,
 }) {
+  const delistMode = getHerb380mDelistMode(env);
+  const queryModel = url.searchParams.get("model");
+  if (delistMode === "410" && (isHerb380mModel(headerModel) || isHerb380mModel(queryModel))) {
+    return herb380mDelistedResponse(isHerb380mModel(headerModel) ? headerModel : queryModel);
+  }
+  const softAliasStream = isHerb380mSoftAlias(headerModel, env);
   const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, multimodal);
   if (headerCanon.unknown) {
     return proxyErrorResponse(
@@ -1044,12 +1058,14 @@ async function handleUnbufferableInference({
     );
   }
   const selected = resolveRoute(headerModel, env, { multimodal });
-  if (requiresStreamedAliasFailClosed(headerModel, selected)) {
+  const deprecation = buildHerb380mDeprecation(headerModel, selected);
+  const overrideModelHeader = softAliasStream ? rewrittenUpstreamModel(headerModel, selected) : null;
+  if (!softAliasStream && requiresStreamedAliasFailClosed(headerModel, selected)) {
     return unsupportedStreamedAliasResponse(
       "Compressed or oversized streamed requests cannot use proxy-only hybrid or unnormalized model aliases; send uncompressed JSON within the 20 MiB buffer limit or pass a canonical model ID."
     );
   }
-  if (headerModel && headerModel.trim() && !headerCanon.ok) {
+  if (headerModel && headerModel.trim() && !headerCanon.ok && !softAliasStream) {
     return tooLarge
       ? proxyErrorResponse(
           413,
@@ -1059,7 +1075,7 @@ async function handleUnbufferableInference({
           "Compressed or oversized streamed requests cannot target an unbound model endpoint without a bound canonical X-Herb-Model."
         );
   }
-  if (tooLarge && !headerCanon.ok) {
+  if (tooLarge && !headerCanon.ok && !softAliasStream) {
     return proxyErrorResponse(
       413,
       "Oversized request body exceeds 20 MiB buffer limit without an explicit canonical X-Herb-Model header; pass a canonical X-Herb-Model header to stream larger uploads."
@@ -1072,6 +1088,8 @@ async function handleUnbufferableInference({
     upstreamBase: selected.base,
     upstreamTarget: selected.target,
     routeReason: selected.reason,
+    deprecation,
+    overrideModelHeader,
     body,
     cacheLabel: "PASS",
     forceNoStore: false,
@@ -1273,8 +1291,9 @@ export default {
         (DIRECT_POST_PATHS.has(url.pathname) && reqContentType.includes("application/json")));
 
     if (isInferencePost) {
-      if (isHerb380mModel(headerModel) && delistMode === "410") {
-        return herb380mDelistedResponse(headerModel);
+      const queryModel = url.searchParams.get("model");
+      if (delistMode === "410" && (isHerb380mModel(headerModel) || isHerb380mModel(queryModel))) {
+        return herb380mDelistedResponse(isHerb380mModel(headerModel) ? headerModel : queryModel);
       }
       const initialHeaderCheck = hasExplicitCanonicalHeaderModel(
         headerModel,
@@ -1307,9 +1326,11 @@ export default {
       }
 
       const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, headerMultimodal);
+      const softAliasStream = isHerb380mSoftAlias(headerModel, env);
+      const allowStreamSplice = (headerCanon.ok && delistMode !== "410") || softAliasStream;
       const bodyRead = await readRequestBytesUpToLimit(request, {
         maxBytes: MAX_ROUTING_BODY_BYTES,
-        spliceOnExceed: headerCanon.ok,
+        spliceOnExceed: allowStreamSplice,
       });
       if (!bodyRead.ok || bodyRead.readError) {
         return proxyErrorResponse(
@@ -1318,14 +1339,19 @@ export default {
         );
       }
       if (bodyRead.exceeded) {
-        if (headerCanon.ok && bodyRead.stream) {
+        if (allowStreamSplice && bodyRead.stream) {
+          const selected = softAliasStream
+            ? resolveRoute(headerModel, env, { multimodal: headerMultimodal })
+            : headerCanon.selected;
           return passthrough({
             request,
             env,
             url,
-            upstreamBase: headerCanon.selected.base,
-            upstreamTarget: headerCanon.selected.target,
-            routeReason: headerCanon.selected.reason,
+            upstreamBase: selected.base,
+            upstreamTarget: selected.target,
+            routeReason: selected.reason,
+            deprecation: buildHerb380mDeprecation(headerModel, selected),
+            overrideModelHeader: softAliasStream ? rewrittenUpstreamModel(headerModel, selected) : null,
             body: bodyRead.stream,
             cacheLabel: "PASS",
             forceNoStore: false,
@@ -1356,7 +1382,7 @@ export default {
 
       if (!validJson) {
         const fallbackCanon = hasExplicitCanonicalHeaderModel(headerModel, env, isMultimodal);
-        if (!fallbackCanon.ok) {
+        if (!fallbackCanon.ok || delistMode === "410") {
           return proxyErrorResponse(
             415,
             "Unreadable JSON payload requires an explicit canonical X-Herb-Model header."
@@ -1460,7 +1486,8 @@ export default {
       }
 
       const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, true);
-      if (headerCanon.ok) {
+      const softAliasStream = isHerb380mSoftAlias(headerModel, env);
+      if (headerCanon.ok && delistMode !== "410") {
         return passthrough({
           request,
           env,
@@ -1477,7 +1504,7 @@ export default {
 
       const bodyRead = await readRequestBytesUpToLimit(request, {
         maxBytes: MAX_ROUTING_BODY_BYTES,
-        spliceOnExceed: false,
+        spliceOnExceed: softAliasStream,
       });
       if (!bodyRead.ok || bodyRead.readError) {
         return proxyErrorResponse(
@@ -1486,6 +1513,23 @@ export default {
         );
       }
       if (bodyRead.exceeded) {
+        if (softAliasStream && bodyRead.stream) {
+          const selected = resolveRoute(headerModel, env, { multimodal: true });
+          return passthrough({
+            request,
+            env,
+            url,
+            upstreamBase: selected.base,
+            upstreamTarget: selected.target,
+            routeReason: selected.reason,
+            deprecation: buildHerb380mDeprecation(headerModel, selected),
+            overrideModelHeader: rewrittenUpstreamModel(headerModel, selected),
+            body: bodyRead.stream,
+            cacheLabel: "PASS",
+            forceNoStore: false,
+            startMs,
+          });
+        }
         return failClosedOversizedOrStreamedAlias({
           headerModel,
           env,
@@ -1569,7 +1613,8 @@ export default {
       }
 
       const headerCanon = hasExplicitCanonicalHeaderModel(headerModel, env, headerMultimodal);
-      if (headerCanon.ok) {
+      const softAliasStream = isHerb380mSoftAlias(headerModel, env);
+      if (headerCanon.ok && delistMode !== "410") {
         return passthrough({
           request,
           env,
@@ -1586,7 +1631,7 @@ export default {
 
       const bodyRead = await readRequestBytesUpToLimit(request, {
         maxBytes: MAX_ROUTING_BODY_BYTES,
-        spliceOnExceed: false,
+        spliceOnExceed: softAliasStream,
       });
       if (!bodyRead.ok || bodyRead.readError) {
         return proxyErrorResponse(
@@ -1595,6 +1640,23 @@ export default {
         );
       }
       if (bodyRead.exceeded) {
+        if (softAliasStream && bodyRead.stream) {
+          const selected = resolveRoute(headerModel, env, { multimodal: headerMultimodal });
+          return passthrough({
+            request,
+            env,
+            url,
+            upstreamBase: selected.base,
+            upstreamTarget: selected.target,
+            routeReason: selected.reason,
+            deprecation: buildHerb380mDeprecation(headerModel, selected),
+            overrideModelHeader: rewrittenUpstreamModel(headerModel, selected),
+            body: bodyRead.stream,
+            cacheLabel: "PASS",
+            forceNoStore: false,
+            startMs,
+          });
+        }
         return failClosedOversizedOrStreamedAlias({
           headerModel,
           env,
