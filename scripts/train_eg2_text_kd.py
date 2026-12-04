@@ -650,6 +650,37 @@ def compute_text_kd_step_loss(
     return total, stats
 
 
+def compute_lr_multiplier(
+    step_zero_idx: int,
+    *,
+    total_steps: int,
+    warmup_steps: int,
+    lr_schedule: str = "wsd",
+    min_lr_ratio: float = 0.10,
+) -> float:
+    """Compute LR multiplier for `wsd` (default) or warmup + `cosine` decay."""
+    warmup_frac = min(0.25, float(max(1, int(warmup_steps))) / float(max(1, int(total_steps))))
+    sched = str(lr_schedule).strip().lower()
+    if sched == "wsd":
+        return wsd_lr_multiplier(
+            step_zero_idx,
+            total_steps=int(total_steps),
+            warmup_frac=warmup_frac,
+            stable_frac=0.65,
+            min_lr_ratio=float(min_lr_ratio),
+        )
+    if sched == "cosine":
+        return wsd_lr_multiplier(
+            step_zero_idx,
+            total_steps=int(total_steps),
+            warmup_frac=warmup_frac,
+            stable_frac=0.0,
+            cooldown_profile="cosine",
+            min_lr_ratio=float(min_lr_ratio),
+        )
+    raise ValueError(f"Unsupported lr_schedule: {lr_schedule!r} (expected 'wsd' or 'cosine')")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--init-ckpt", type=Path, required=True)
@@ -670,7 +701,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--llrd", type=float, default=1.0)
     p.add_argument("--embed-lr-mult", type=float, default=-1.0)
     p.add_argument("--lr-head", type=float, default=4.0e-4)
+    p.add_argument("--lr-schedule", type=str, default="wsd", choices=("wsd", "cosine"))
+    p.add_argument("--min-lr-ratio", type=float, default=0.10)
     p.add_argument("--warmup-steps", type=int, default=120)
+    p.add_argument("--max-wall-seconds", type=float, default=0.0)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--beta-kd", type=float, default=0.55)
     p.add_argument("--tau-kd", type=float, default=1.5)
@@ -781,14 +815,16 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.perf_counter()
     model.train()
     trainable_params = [p for p in model.parameters() if p.requires_grad]
+    completed_steps = 0
+    stopped_early = False
 
     for step in range(1, int(args.steps) + 1):
-        mult = wsd_lr_multiplier(
+        mult = compute_lr_multiplier(
             step - 1,
             total_steps=int(args.steps),
-            warmup_frac=min(0.25, float(args.warmup_steps) / float(max(1, int(args.steps)))),
-            stable_frac=0.65,
-            min_lr_ratio=0.10,
+            warmup_steps=int(args.warmup_steps),
+            lr_schedule=str(args.lr_schedule),
+            min_lr_ratio=float(args.min_lr_ratio),
         )
         for pg in optimizer.param_groups:
             pg["lr"] = float(pg["base_lr"]) * mult
@@ -839,8 +875,15 @@ def main(argv: list[str] | None = None) -> int:
 
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
         optimizer.step()
+        completed_steps = step
 
-        if rank == 0 and (step == 1 or step % int(args.log_every) == 0 or step == int(args.steps)):
+        wall_hit = float(args.max_wall_seconds) > 0.0 and (time.perf_counter() - t0) >= float(args.max_wall_seconds)
+        if is_dist:
+            stop_flag = torch.tensor([1 if wall_hit else 0], device=device, dtype=torch.int32)
+            dist.broadcast(stop_flag, src=0)
+            wall_hit = bool(int(stop_flag.item()))
+
+        if rank == 0 and (step == 1 or step % int(args.log_every) == 0 or step == int(args.steps) or wall_hit):
             elapsed = time.perf_counter() - t0
             rate = step / max(elapsed, 1e-3)
             eta = (int(args.steps) - step) / max(rate, 1e-6)
@@ -855,17 +898,33 @@ def main(argv: list[str] | None = None) -> int:
                 flush=True,
             )
 
-        if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < int(args.steps):
+        if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < int(args.steps) and not wall_hit:
             if rank == 0:
                 save_eg2_checkpoint(model, args.out_dir / f"ckpt_step_{step}")
             if is_dist:
                 dist.barrier()
 
+        if wall_hit:
+            stopped_early = True
+            if rank == 0:
+                print(
+                    f"[eg2_text_kd] Stopping gracefully at step {step}/{args.steps} after "
+                    f"{time.perf_counter() - t0:.1f}s (max_wall_seconds={float(args.max_wall_seconds):.1f}s).",
+                    flush=True,
+                )
+            break
+
     if rank == 0:
         final_dir = save_eg2_checkpoint(model, args.out_dir / "checkpoint")
         summary = {
             "init_ckpt": str(init_dir),
-            "steps": int(args.steps),
+            "target_steps": int(args.steps),
+            "steps_completed": int(completed_steps),
+            "steps": int(completed_steps),
+            "stopped_early_wall_limit": bool(stopped_early),
+            "lr_schedule": str(args.lr_schedule),
+            "min_lr_ratio": float(args.min_lr_ratio),
+            "max_wall_seconds": float(args.max_wall_seconds),
             "world_size": world_size,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "trainable_counts": param_counts,

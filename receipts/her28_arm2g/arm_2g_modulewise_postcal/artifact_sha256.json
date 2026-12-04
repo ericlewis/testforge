@@ -1,0 +1,8 @@
+{
+  "herb_eg2_config.json": "32cdb7270a3b007387816cb53bdefdc671ee393e5bad690d73769898b2a17564",
+  "herb_eg2_config.json.raw_bak": "85513e552c5dc7f77b8a5dc2d891d386e9a932c60a5059333cfb4b819792f9d8",
+  "herb_eg2_heads.safetensors": "c2c3da6704cd284b6e7857d3418f5014b2375ec80bb645bc55ffcf3e685b192e",
+  "backbone/config.json": "2288051dbd51154965ceb4130b3b04c9c17ea5fac6c919731c04ae0cec757e3d",
+  "backbone/model.safetensors": "83f99af411291f629ad44eeb0bba58a1378f76f09fbb1b3d07f2dfe24786efa2",
+  "soup_manifest.json": "2349486fa9e93930ef0768c553c79f1ddf25cde9e2496ca91d97b82c20412984"
+}

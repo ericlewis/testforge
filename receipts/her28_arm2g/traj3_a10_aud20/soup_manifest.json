@@ -1,0 +1,70 @@
+{
+  "schema_version": "eg2_modulewise_soup_v1",
+  "created_utc": "2026-12-04T00:52:47Z",
+  "arm_label": "traj3_a10_aud20",
+  "arm_type": "lm_plus_head_graft",
+  "mode": "alpha_lm",
+  "head_mode": "text_keep",
+  "audio_mode": "alpha",
+  "alpha_mm_lm": 0.1,
+  "alpha_mm_head": 0.0,
+  "alpha_mm_audio": 0.2,
+  "ties": null,
+  "out_dtype": "bf16",
+  "reset_calibration": true,
+  "partition_tensor_counts": {
+    "modality_exclusive": 1048,
+    "shared_lm": 413,
+    "shared_head": 35
+  },
+  "sources": {
+    "text_checkpoints": [
+      {
+        "uri": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/embeddinggemma2_omni_v2/stage_2_2_wip/c1_v4_step9000",
+        "weight": 0.2,
+        "sha256": {
+          "backbone/config.json": "263d46e53fdbd9ac6d02574651c0777e5bb2bb23bb27996c247d1aaaa4e42540",
+          "backbone/model.safetensors": "9792ed2f8f10e1cab5e5ec1726e837a3ddcdb77a06efe19e2365400d5d47277a",
+          "herb_eg2_config.json": "f7f6656209ef7cdd0a6720d76f164a763f7de525f830e57efcdf7426899c4171",
+          "herb_eg2_heads.safetensors": "18d782ab01c8b24bdc51d0f25cdd0ab22e25e05eef3b69e4b5e2ecd55e4a0a3b"
+        }
+      },
+      {
+        "uri": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/embeddinggemma2_omni_v2/stage_2_2_wip/c1_v4_step12000",
+        "weight": 0.4,
+        "sha256": {
+          "backbone/config.json": "263d46e53fdbd9ac6d02574651c0777e5bb2bb23bb27996c247d1aaaa4e42540",
+          "backbone/model.safetensors": "05a9596090769a649dc5bbcd06d1e08c47af7520a80f350ef9ce7bcf9d3bd94c",
+          "herb_eg2_config.json": "f7f6656209ef7cdd0a6720d76f164a763f7de525f830e57efcdf7426899c4171",
+          "herb_eg2_heads.safetensors": "87ca950c8554e1a53edaa92a7f202a592efa68561ae6e3975460a971d461522c"
+        }
+      },
+      {
+        "uri": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/embeddinggemma2_omni_v2/stage_2_2_wip/c1_v4_final_12648",
+        "weight": 0.4,
+        "sha256": {
+          "backbone/config.json": "263d46e53fdbd9ac6d02574651c0777e5bb2bb23bb27996c247d1aaaa4e42540",
+          "backbone/model.safetensors": "f8979421fe0654a75f16f55a34786c90a7944c2e6c3f34908834e510658c3d38",
+          "herb_eg2_config.json": "f7f6656209ef7cdd0a6720d76f164a763f7de525f830e57efcdf7426899c4171",
+          "herb_eg2_heads.safetensors": "380001f5b406b69f29728fd867b9c7b197fe93d2ab3f64ddade2c838a9ce2174"
+        }
+      }
+    ],
+    "mm_checkpoint": {
+      "uri": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/embeddinggemma2_omni_v2/stage_2_2_wip/c2_mm_step600",
+      "sha256": {
+        "backbone/config.json": "2288051dbd51154965ceb4130b3b04c9c17ea5fac6c919731c04ae0cec757e3d",
+        "backbone/model.safetensors": "2f11b6144c1e0224c1a6a91506305ec8d1f67839703f3a868c8e6c8b6096643d",
+        "herb_eg2_config.json": "85513e552c5dc7f77b8a5dc2d891d386e9a932c60a5059333cfb4b819792f9d8",
+        "herb_eg2_heads.safetensors": "6c4f6edfd98241892b0885e59b1752da662cc7fb43d48b9cbd9c8b9587c7bac7"
+      }
+    },
+    "base_checkpoint": null
+  },
+  "output_sha256": {
+    "backbone/config.json": "2288051dbd51154965ceb4130b3b04c9c17ea5fac6c919731c04ae0cec757e3d",
+    "backbone/model.safetensors": "fbdcad4626bd6b73ef433c731b489524838d5f5140ba5c049020ee17b85b2dad",
+    "herb_eg2_config.json": "85513e552c5dc7f77b8a5dc2d891d386e9a932c60a5059333cfb4b819792f9d8",
+    "herb_eg2_heads.safetensors": "c2c3da6704cd284b6e7857d3418f5014b2375ec80bb645bc55ffcf3e685b192e"
+  }
+}

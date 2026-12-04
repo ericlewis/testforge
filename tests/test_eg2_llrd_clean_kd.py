@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import torch
 import torch.nn as nn
 
-from scripts.train_eg2_text_kd import load_english_text_kd_corpus
+from scripts.train_eg2_text_kd import compute_lr_multiplier, load_english_text_kd_corpus
 from testforge.modeling.herb_embeddinggemma2 import (
     HerbEmbeddingGemma2Config,
     build_eg2_param_groups,
@@ -100,3 +100,17 @@ def test_load_english_text_kd_corpus_skips_h380v2_and_non_kd_by_default(tmp_path
     assert len(items) == 1
     assert counts == {"stage1_v19": 1}
     assert items[0]["teacher_map"] is not None
+
+
+def test_compute_lr_multiplier_cosine_and_wsd() -> None:
+    # Linear warmup ends at warmup_steps with 1.0, then cosine decays smoothly to min_lr_ratio.
+    w_start = compute_lr_multiplier(0, total_steps=100, warmup_steps=10, lr_schedule="cosine", min_lr_ratio=0.1)
+    w_peak = compute_lr_multiplier(9, total_steps=100, warmup_steps=10, lr_schedule="cosine", min_lr_ratio=0.1)
+    w_mid = compute_lr_multiplier(55, total_steps=100, warmup_steps=10, lr_schedule="cosine", min_lr_ratio=0.1)
+    w_end = compute_lr_multiplier(100, total_steps=100, warmup_steps=10, lr_schedule="cosine", min_lr_ratio=0.1)
+    assert abs(w_start - 0.1) < 1e-9
+    assert abs(w_peak - 1.0) < 1e-9
+    assert 0.1 < w_mid < 1.0
+    assert abs(w_end - 0.1) < 1e-9
+    # WSD retains plateau at 1.0 during stable phase.
+    assert compute_lr_multiplier(55, total_steps=100, warmup_steps=10, lr_schedule="wsd", min_lr_ratio=0.1) == 1.0

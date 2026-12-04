@@ -124,6 +124,34 @@ def score_eg2_box_cases(
     return preds, records, summarize_box_eval_outputs(cases, preds, records, latencies, errors=0, log_prefix="[cert_v2_eg2]")
 
 
+def score_box_records_at_threshold(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    threshold_logit: float,
+) -> dict[str, Any]:
+    """Compute present recall (`iou>=0.5 & conf_logit>=tau`) and absent FP at a locked logit threshold."""
+    pos = [r for r in records if r["present"]]
+    neg = [r for r in records if not r["present"]]
+    n_pos = max(1, len(pos))
+    n_neg = max(1, len(neg))
+    tau = float(threshold_logit)
+    tp_acc50 = sum(1 for r in pos if float(r["conf_logit"]) >= tau and float(r["iou"]) >= 0.50)
+    tp_accept = sum(1 for r in pos if float(r["conf_logit"]) >= tau)
+    fp = sum(1 for r in neg if float(r["conf_logit"]) >= tau)
+    return {
+        "threshold_logit": tau,
+        "n_present": len(pos),
+        "n_absent": len(neg),
+        "present_recall_iou50_k": tp_acc50,
+        "present_recall_iou50": round(tp_acc50 / n_pos, 5),
+        "present_accept_k": tp_accept,
+        "present_accept_rate": round(tp_accept / n_pos, 5),
+        "absent_fp_k": fp,
+        "absent_fp_rate": round(fp / n_neg, 5),
+        "absent_fp_cp95_upper": clopper_pearson_one_sided_upper(fp, n_neg, 0.05),
+    }
+
+
 def _augment_transfer_cp95(
     records: Sequence[Mapping[str, Any]],
     transfer: dict[str, Any],
@@ -327,6 +355,7 @@ def run_cert_v2_eg2_eval(
     batch_size: int = 8,
     model_and_proc: tuple[Any, Any] | None = None,
     rw_score_override: Callable[[Sequence[Mapping[str, Any]]], list[dict[str, float]]] | None = None,
+    fixed_threshold_logits: Sequence[float] = (0.0,),
 ) -> dict[str, Any]:
     cert_dir = Path(cert_dir).expanduser()
     dev = torch.device(device_str if (device_str == "cpu" or torch.cuda.is_available()) else "cpu")
@@ -353,11 +382,14 @@ def run_cert_v2_eg2_eval(
     real_cases = [json.loads(ln) for ln in (real_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     _, real_recs, real_meta = score_eg2_box_cases(model, proc, real_cases, base_dir=real_dir, device=dev)
     real_dev_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(dev_recs, real_recs))
+    taus = [0.0] + [float(t) for t in fixed_threshold_logits if abs(float(t)) > 1e-9]
+    real_fixed = {f"{t:.5f}": score_box_records_at_threshold(real_recs, threshold_logit=t) for t in taus}
 
     proc_dir = cert_dir / "multi_image_box_cert_v2"
     proc_cases = [json.loads(ln) for ln in (proc_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     _, proc_recs, proc_meta = score_eg2_box_cases(model, proc, proc_cases, base_dir=proc_dir, device=dev)
     proc_dev_xfer = _augment_transfer_cp95(proc_recs, fit_dev_and_transfer_to_sealed(dev_recs, proc_recs))
+    proc_fixed = {f"{t:.5f}": score_box_records_at_threshold(proc_recs, threshold_logit=t) for t in taus}
 
     comb_recs = real_recs + proc_recs
     comb_dev_xfer = _augment_transfer_cp95(comb_recs, fit_dev_and_transfer_to_sealed(dev_recs, comb_recs))
@@ -384,8 +416,8 @@ def run_cert_v2_eg2_eval(
         "model_label": model_label,
         "checkpoint_dir": str(ckpt_dir),
         "dev_cal_v2": dev_meta,
-        "real_box_cert_v2": {**real_meta, "disjoint_dev_transfer": real_dev_xfer},
-        "multi_image_box_cert_v2": {**proc_meta, "disjoint_dev_transfer": proc_dev_xfer},
+        "real_box_cert_v2": {**real_meta, "disjoint_dev_transfer": real_dev_xfer, "fixed_thresholds": real_fixed},
+        "multi_image_box_cert_v2": {**proc_meta, "disjoint_dev_transfer": proc_dev_xfer, "fixed_thresholds": proc_fixed},
         "combined_box_cert_v2": {
             "n_present": sum(1 for r in comb_recs if r["present"]),
             "n_absent": n_comb_neg,
@@ -418,6 +450,7 @@ def main() -> int:
     ap.add_argument("--prod-baseline-json", type=Path, default=None)
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--fixed-threshold-logits", type=float, nargs="*", default=[0.0])
     args = ap.parse_args()
     run_cert_v2_eg2_eval(
         ckpt_dir=args.ckpt_dir,
@@ -429,6 +462,7 @@ def main() -> int:
         prod_baseline_json=args.prod_baseline_json,
         device_str=args.device,
         batch_size=args.batch_size,
+        fixed_threshold_logits=args.fixed_threshold_logits,
     )
     print(Path(args.out_md).read_text(encoding="utf-8"), flush=True)
     return 0
