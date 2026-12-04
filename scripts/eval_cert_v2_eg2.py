@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate an EG2 checkpoint (e.g. Phase 1 Arm 2 `full_unified`) on Cert Suite v2 panels."""
+"""Evaluate an EG2 checkpoint on Cert Suite v2 panels."""
 
 from __future__ import annotations
 
@@ -210,7 +210,7 @@ def score_realworld_v2_eg2(
     manifest_path: Path,
     *,
     device: torch.device,
-    label: str = "eg2_arm2_full_unified",
+    label: str = "eg2_checkpoint",
     batch_size: int = 8,
     score_fn_override: Callable[[Sequence[Mapping[str, Any]]], list[dict[str, float]]] | None = None,
 ) -> dict[str, Any]:
@@ -320,11 +320,12 @@ def render_eg2_cert_v2_markdown(
         pcb = prod["combined_box_cert_v2"]
         pcx = pcb["disjoint_dev_transfer"]["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
         prw = prod["realworld_multimodal_v2"]
+        model_label = str(report["model_label"])
         lines.extend([
             "",
-            "## Apples-to-Apples Comparison: Live `herb-omni-v3` vs EG2 Phase 1 Arm 2 (`full_unified`)",
+            f"## Apples-to-Apples Comparison: Live `herb-omni-v3` vs `{model_label}`",
             "",
-            "| Panel & Metric | Live `herb-omni-v3` | EG2 Phase 1 Arm 2 (`full_unified`) | Delta (EG2 - Prod) |",
+            f"| Panel & Metric | Live `herb-omni-v3` | `{model_label}` | Delta (EG2 - Prod) |",
             "|---|---:|---:|---:|",
             f"| `real_box_cert_v2` Raw Acc@50 (`160`) | {prb['acc50']*100:.2f}% | {rb['acc50']*100:.2f}% | {(rb['acc50']-prb['acc50'])*100:+.2f}pp |",
             f"| `real_box_cert_v2` PointAcc / mIoU | {prb['point_acc']*100:.2f}% / {prb['miou']:.4f} | {rb['point_acc']*100:.2f}% / {rb['miou']:.4f} | {(rb['point_acc']-prb['point_acc'])*100:+.2f}pp / {rb['miou']-prb['miou']:+.4f} |",
@@ -349,7 +350,7 @@ def run_cert_v2_eg2_eval(
     out_json: Path,
     out_md: Path,
     fallback_backbone: str = DEFAULT_EG2_MODEL_ID,
-    model_label: str = "eg2_phase1_arm2_full_unified",
+    model_label: str = "eg2_checkpoint",
     prod_baseline_json: Path | None = None,
     device_str: str = "cuda",
     batch_size: int = 8,
@@ -446,7 +447,7 @@ def main() -> int:
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--out-md", type=Path, required=True)
     ap.add_argument("--fallback-backbone", type=str, default=DEFAULT_EG2_MODEL_ID)
-    ap.add_argument("--model-label", type=str, default="eg2_phase1_arm2_full_unified")
+    ap.add_argument("--model-label", type=str, default="eg2_checkpoint")
     ap.add_argument("--prod-baseline-json", type=Path, default=None)
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--batch-size", type=int, default=8)

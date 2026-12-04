@@ -1447,3 +1447,98 @@ def test_her28_eg2_task_lora_presets_footprint_and_premerge(tmp_path: Path) -> N
         w_cur = model.backbone.language_model.state_dict()[k]
         assert float((w_cur - w0).abs().max().item()) == 0.0
 
+
+def test_eval_cert_v2_eg2_markdown_uses_custom_model_label_not_phase1_arm2() -> None:
+    from scripts.eval_cert_v2_eg2 import render_eg2_cert_v2_markdown
+
+    tau_0 = {
+        "threshold_logit": 2.0,
+        "gated_acc50": 0.85,
+        "gated_point_acc": 0.90,
+        "absent_fp_count": "1/20",
+        "absent_fp_rate": 0.05,
+        "absent_fp_cp95_upper": 0.21,
+        "pos_abstain_rate": 0.05,
+    }
+    tau_p05 = {
+        "threshold_logit": -1.2,
+        "gated_acc50": 0.85,
+        "absent_fp_count": "2/20",
+        "absent_fp_rate": 0.10,
+        "absent_fp_cp95_upper": 0.28,
+    }
+    panel_stub = {
+        "raw_metrics": {
+            "n_present": 10,
+            "n_absent": 20,
+            "acc50": 0.85,
+            "acc75": 0.60,
+            "point_acc": 0.90,
+            "miou": 0.72,
+            "absent_fp_rate": 0.05,
+        },
+        "auroc": 0.99,
+        "raw_acc50_ci95": [0.60, 0.95],
+        "absent_fp_050_k": 1,
+        "absent_fp_050_n": 20,
+        "absent_fp_050_cp95_upper": 0.21,
+        "disjoint_dev_transfer": {
+            "platt_params_fit_on_dev": {"a": 1.2, "b": 1.5},
+            "calibration_metrics_sealed_frozen": {
+                "raw": {"ece": 0.03, "brier": 0.02},
+                "platt_frozen_transfer": {"ece": 0.04, "brier": 0.03},
+            },
+            "sealed_zero_leak_transfer": {
+                "tau_dev_0fp_frozen": tau_0,
+                "platt_p05_frozen": tau_p05,
+            },
+        },
+    }
+    report = {
+        "model_label": "custom_arm2g_candidate",
+        "checkpoint_dir": "/tmp/custom_ckpt",
+        "timestamp_utc": "2026-12-04T00:00:00Z",
+        "real_box_cert_v2": panel_stub,
+        "multi_image_box_cert_v2": panel_stub,
+        "combined_box_cert_v2": {
+            "n_present": 20,
+            "n_absent": 40,
+            "absent_fp_050_k": 2,
+            "absent_fp_050_cp95_upper": 0.15,
+            "disjoint_dev_transfer": panel_stub["disjoint_dev_transfer"],
+        },
+        "realworld_multimodal_v2": {
+            "n": 16,
+            "real_acc": 0.625,
+            "real_acc_ci95": [0.40, 0.82],
+            "blank_acc": 0.3125,
+            "real_minus_blank_lift_pp": 31.25,
+            "flip_rate": 0.50,
+            "swap_acc": 0.3125,
+            "real_minus_swap_lift_pp": 31.25,
+            "swap_flip_rate": 0.5625,
+            "by_benchmark": {
+                "chartqa_val": {
+                    "n": 4,
+                    "real_acc": 0.5,
+                    "real_acc_ci95": [0.15, 0.85],
+                    "blank_acc": 0.25,
+                    "lift_pp": 25.0,
+                    "flip_rate": 0.5,
+                }
+            },
+        },
+    }
+    prod = {
+        "real_box_cert_v2": panel_stub,
+        "multi_image_box_cert_v2": panel_stub,
+        "combined_box_cert_v2": report["combined_box_cert_v2"],
+        "realworld_multimodal_v2": report["realworld_multimodal_v2"],
+    }
+    md = render_eg2_cert_v2_markdown(report, prod=prod)
+    assert "# Cert Suite v2 Baseline — `custom_arm2g_candidate`" in md
+    assert "## Apples-to-Apples Comparison: Live `herb-omni-v3` vs `custom_arm2g_candidate`" in md
+    assert "| Panel & Metric | Live `herb-omni-v3` | `custom_arm2g_candidate` |" in md
+    assert "Phase 1 Arm 2" not in md
+    assert "full_unified" not in md
+

@@ -1,0 +1,1067 @@
+{
+  "schema_version": "eg2_calibration_overlap_audit_v1",
+  "audit_mode": "CPU_ONLY_ZERO_GPU_ZERO_HOLDOUT_SCORING",
+  "audited_target": "receipts/her28_arm2g/arm_2g_modulewise_postcal/calibration_report.json",
+  "prior_postcal_classification": "SCREEN_RESULTS_PENDING_DISJOINT_RECALIBRATION",
+  "audit_verdict": "ZERO_OVERLAP_OBSERVED_ON_TEXT_INPUTS_RECALIBRATION_REQUIRED_BEFORE_FREEZE",
+  "recovered_prior_cal_inputs": {
+    "status": "ALL_RECOVERED_EXACT_MATCH",
+    "provenance_note": "Recovered exact eval_cal/*.parquet suite matching calibration_report.json counts exact to the single item (fit_n=2,445 from v11_ood_cal.parquet; ood_pooled_raw.n_rows=24,890 across 6 OOD text val splits; --allow-hf-mm was NOT enabled). Total audited items=27,335 across 125 text sources.",
+    "fit_n_parsed": 2445,
+    "ood_val_n_parsed": 24890,
+    "total_parsed_items": 27335,
+    "modality_coverage": [
+      "text"
+    ],
+    "inputs": [
+      {
+        "role": "fit",
+        "bucket_rel_path": "eval_cal/v11_ood_cal.parquet",
+        "sha256": "b9b972420031bc2545b581fa1d039c8c027d370e7043bcba31415cc3dbb67758",
+        "parquet_num_rows": 2445,
+        "parsed_item_count": 2445,
+        "parquet_schema": {
+          "id": "string",
+          "source_family": "string",
+          "source": "string",
+          "workflow": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string"
+        },
+        "unique_canonical_state_question_fps": 2427,
+        "unique_norm_state_question_fps": 2427
+      },
+      {
+        "role": "ood:v11_val_balanced",
+        "bucket_rel_path": "eval_cal/v11_val_balanced.parquet",
+        "sha256": "876c2e04b976860624ea3ba49779158d26df1d63d964387129dec56888e1b648",
+        "parquet_num_rows": 3475,
+        "parsed_item_count": 5682,
+        "parquet_schema": {
+          "id": "string",
+          "source_family": "string",
+          "source": "string",
+          "workflow": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string"
+        },
+        "unique_canonical_state_question_fps": 5468,
+        "unique_norm_state_question_fps": 5468
+      },
+      {
+        "role": "ood:amber_gold_val",
+        "bucket_rel_path": "eval_cal/amber_gold_val.parquet",
+        "sha256": "8f192a3059e41815d69e31897e570f3197d9b759e4d84da54e5d11f0833092c0",
+        "parquet_num_rows": 8136,
+        "parsed_item_count": 8136,
+        "parquet_schema": {
+          "id": "string",
+          "workflow": "string",
+          "split": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string",
+          "factors": "string",
+          "label_agreement": "string",
+          "n_questions": "int64"
+        },
+        "unique_canonical_state_question_fps": 7879,
+        "unique_norm_state_question_fps": 7879
+      },
+      {
+        "role": "ood:public_core_val",
+        "bucket_rel_path": "eval_cal/public_core_val.parquet",
+        "sha256": "3a144539e41ee2443b906b63847e8c5e5b96bc1ae540709313b574300ad5f271",
+        "parquet_num_rows": 7501,
+        "parsed_item_count": 6973,
+        "parquet_schema": {
+          "id": "string",
+          "workflow": "string",
+          "split": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string",
+          "factors": "string",
+          "label_agreement": "string",
+          "n_questions": "int64"
+        },
+        "unique_canonical_state_question_fps": 6973,
+        "unique_norm_state_question_fps": 6973
+      },
+      {
+        "role": "ood:when2call_pref_val",
+        "bucket_rel_path": "eval_cal/when2call_pref_val.parquet",
+        "sha256": "fc1570adf484d0c91a17808b798768d363ec0e0f3f692beed885252e7a70c03a",
+        "parquet_num_rows": 785,
+        "parsed_item_count": 2355,
+        "parquet_schema": {
+          "id": "string",
+          "source_family": "string",
+          "source": "string",
+          "workflow": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string"
+        },
+        "unique_canonical_state_question_fps": 2355,
+        "unique_norm_state_question_fps": 2355
+      },
+      {
+        "role": "ood:nli_144_confirmation",
+        "bucket_rel_path": "eval_cal/nli_144_confirmation.parquet",
+        "sha256": "cde7376e2afb8148b3fe1b07859b4dde5792163f865970bc0bb3f940c4ef347b",
+        "parquet_num_rows": 144,
+        "parsed_item_count": 144,
+        "parquet_schema": {
+          "id": "string",
+          "triplet_id": "string",
+          "source_family": "string",
+          "source": "string",
+          "workflow": "string",
+          "mechanism": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string",
+          "teacher_probs": "string",
+          "teacher_logits": "string",
+          "teacher_3way_probs": "string"
+        },
+        "unique_canonical_state_question_fps": 144,
+        "unique_norm_state_question_fps": 144
+      },
+      {
+        "role": "ood:routing_cal",
+        "bucket_rel_path": "eval_cal/routing_cal.parquet",
+        "sha256": "d2d8a5e4e873c4698ae3f027a374972d37042682483016a2adc77decc1359e98",
+        "parquet_num_rows": 400,
+        "parsed_item_count": 1600,
+        "parquet_schema": {
+          "id": "string",
+          "triplet_id": "string",
+          "source_family": "string",
+          "source": "string",
+          "workflow": "string",
+          "mechanism": "string",
+          "variant": "string",
+          "pair_block_id": "string",
+          "release_rights": "string",
+          "state": "string",
+          "questions": "string",
+          "gold": "string"
+        },
+        "unique_canonical_state_question_fps": 1576,
+        "unique_norm_state_question_fps": 1576
+      }
+    ]
+  },
+  "blocked_panels_audited": {
+    "sealed_gate": {
+      "panel_group": "sealed_gate",
+      "bucket_rel_path": "eval_harness/eval_invariance_gate_v1/sealed_gate.jsonl",
+      "manifest_sha256": "4d49fc98987bd3502ef29145c445568a806a3ea2793db45d9068f6f95c85f20c",
+      "n_rows": 2250,
+      "input_schema_keys": [
+        "area",
+        "family_id",
+        "gold_id",
+        "gold_slot",
+        "id",
+        "kind",
+        "license",
+        "license_tier",
+        "options",
+        "question",
+        "slice",
+        "slot_to_choice_id",
+        "split",
+        "state",
+        "view_id",
+        "view_type"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 1050,
+        "normalized_state_question_count": 1050,
+        "state_only_count": 800,
+        "question_only_count": 37,
+        "panel_native_case_count": 2250
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      }
+    },
+    "cert_v2_real_box": {
+      "panel_group": "cert_suite_v2",
+      "bucket_rel_path": "eval_harness/cert_suite_v2/real_box_cert_v2/manifest_cert_v2.jsonl",
+      "manifest_sha256": "1c830b7f920105fd8d968b3be3248b2fd3a2356ef5b17f6a926f54a28c7dc20d",
+      "n_rows": 480,
+      "input_schema_keys": [
+        "case_id",
+        "coco_image_id",
+        "description",
+        "exemplar_coco_image_id",
+        "exemplar_path",
+        "exemplar_raw_sha256",
+        "exemplar_rel",
+        "gt_box",
+        "instructions",
+        "license",
+        "license_tier",
+        "present",
+        "regime",
+        "scene_path",
+        "scene_raw_sha256",
+        "scene_rel",
+        "source",
+        "source_split",
+        "split",
+        "state"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 1,
+        "normalized_state_question_count": 1,
+        "state_only_count": 1,
+        "question_only_count": 1,
+        "panel_native_case_count": 480
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      },
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+    },
+    "cert_v2_multi_image_box": {
+      "panel_group": "cert_suite_v2",
+      "bucket_rel_path": "eval_harness/cert_suite_v2/multi_image_box_cert_v2/manifest_cert_v2.jsonl",
+      "manifest_sha256": "ff5457f96a7e2631d6b2d943e3f229ca87ed71183b5fd43cdbd6fa1a05088bce",
+      "n_rows": 400,
+      "input_schema_keys": [
+        "case_id",
+        "category",
+        "difficulty",
+        "distractor_boxes",
+        "exemplar_path",
+        "gt_box",
+        "instructions",
+        "present",
+        "scene_path",
+        "split",
+        "state"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 1,
+        "normalized_state_question_count": 1,
+        "state_only_count": 1,
+        "question_only_count": 1,
+        "panel_native_case_count": 400
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      },
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+    },
+    "cert_v2_realworld_mm": {
+      "panel_group": "cert_suite_v2",
+      "bucket_rel_path": "eval_harness/cert_suite_v2/realworld_multimodal_v2/manifest.jsonl",
+      "manifest_sha256": "594d6300dab497288a3af1b83e82e8a3c85ae0515fc7fd2a1384e4f71dba1ef0",
+      "n_rows": 160,
+      "input_schema_keys": [
+        "benchmark",
+        "gold_label",
+        "image_path",
+        "image_raw_sha256",
+        "image_rel",
+        "image_rgb_sha256",
+        "item_id",
+        "kind",
+        "license",
+        "option_keys",
+        "options",
+        "question",
+        "source_split",
+        "state",
+        "subtask"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 158,
+        "normalized_state_question_count": 158,
+        "state_only_count": 4,
+        "question_only_count": 158,
+        "panel_native_case_count": 160
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      }
+    },
+    "cert_v2_needle_32k": {
+      "panel_group": "cert_suite_v2",
+      "bucket_rel_path": "eval_harness/cert_suite_v2/needle_32k_cert_v2_manifest.jsonl",
+      "manifest_sha256": "a6c531aceead82b7fca4d082ddeb722c918d5e0d4693f0b0c6969edc25a3ac3d",
+      "n_rows": 240,
+      "input_schema_keys": [
+        "case_seed",
+        "exact_post_processor_tokens",
+        "family_id",
+        "filler_template",
+        "gold_carrier",
+        "gold_settled",
+        "gold_tier",
+        "id",
+        "kind",
+        "paired_eval_contract",
+        "pos_bucket",
+        "pos_frac",
+        "pos_idx",
+        "prefix_tag",
+        "split",
+        "target_len"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 0,
+        "normalized_state_question_count": 0,
+        "state_only_count": 0,
+        "question_only_count": 0,
+        "panel_native_case_count": 240
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      },
+      "runtime_needle_32k_eval_audit": {
+        "generator_script": "scripts/bench_diagnostic2_1q_vs_4q_needle.py",
+        "canonical_state_question_fps_generated": 16,
+        "filler_template_count": 1,
+        "eval_eg2_needle_32k_overlap_vs_27335_cal_items": 0,
+        "manifest_filler_and_id_overlap_vs_27335_cal_items": 0,
+        "schema_note": "needle_32k_cert_v2_manifest.jsonl uses generator-specification fields (case_seed, family_id, filler_template, gold_carrier, prefix_tag) without rendered state/question keys, so calibrate_eg2.collect_blocked_fingerprints extracts 0 canonical (state, question) fingerprints from it directly while panel-native case fingerprints cover all 240 cases and runtime eval_eg2_needle_32k covers all 16 (4 placements x 4 questions) prompts."
+      }
+    },
+    "cert_v2_confirm_real_box": {
+      "panel_group": "cert_suite_v2_confirm",
+      "bucket_rel_path": "eval_harness/cert_suite_v2_confirm/real_box_cert_v2_confirm/manifest_cert_v2.jsonl",
+      "manifest_sha256": "bd6ad784359dd9ee6d2d10817a52ee45ec76bb2c271458aed1ea8312b4f96929",
+      "n_rows": 480,
+      "input_schema_keys": [
+        "case_id",
+        "coco_image_id",
+        "description",
+        "exemplar_coco_image_id",
+        "exemplar_path",
+        "exemplar_raw_sha256",
+        "exemplar_rel",
+        "gt_box",
+        "instructions",
+        "license",
+        "license_tier",
+        "present",
+        "regime",
+        "scene_path",
+        "scene_raw_sha256",
+        "scene_rel",
+        "source",
+        "source_split",
+        "split",
+        "state"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 1,
+        "normalized_state_question_count": 1,
+        "state_only_count": 1,
+        "question_only_count": 1,
+        "panel_native_case_count": 480
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      },
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+    },
+    "cert_v2_confirm_multi_image_box": {
+      "panel_group": "cert_suite_v2_confirm",
+      "bucket_rel_path": "eval_harness/cert_suite_v2_confirm/multi_image_box_cert_v2_confirm/manifest_cert_v2_confirm.jsonl",
+      "manifest_sha256": "9fc8e8e94f8aae1ca01d7fd703ee64d634eb4245c56fd205ed394b2711917690",
+      "n_rows": 400,
+      "input_schema_keys": [
+        "case_id",
+        "category",
+        "difficulty",
+        "distractor_boxes",
+        "exemplar_path",
+        "gt_box",
+        "instructions",
+        "present",
+        "scene_path",
+        "split",
+        "state"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 1,
+        "normalized_state_question_count": 1,
+        "state_only_count": 1,
+        "question_only_count": 1,
+        "panel_native_case_count": 400
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      },
+      "schema_note": "All rows share generic template placeholder state=\"<scene_image>\" and generic instructions, collapsing canonical (state, question) fingerprinting to 1 digest; panel_native_case_count audits unique image/case metadata across all rows (zero overlap because eval_cal inputs are text-only)."
+    },
+    "cert_v2_confirm_realworld_mm": {
+      "panel_group": "cert_suite_v2_confirm",
+      "bucket_rel_path": "eval_harness/cert_suite_v2_confirm/realworld_multimodal_v2_confirm/manifest.jsonl",
+      "manifest_sha256": "3f08d70fe8a1c3e6e0302d20ae939c67e894ccb6f2f4b1e2fbccaeffda39f667",
+      "n_rows": 160,
+      "input_schema_keys": [
+        "benchmark",
+        "gold_label",
+        "image_path",
+        "image_raw_sha256",
+        "image_rel",
+        "image_rgb_sha256",
+        "item_id",
+        "kind",
+        "license",
+        "option_keys",
+        "options",
+        "question",
+        "source_split",
+        "state",
+        "subtask"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 158,
+        "normalized_state_question_count": 158,
+        "state_only_count": 4,
+        "question_only_count": 158,
+        "panel_native_case_count": 160
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      }
+    },
+    "cert_v2_confirm_needle_32k": {
+      "panel_group": "cert_suite_v2_confirm",
+      "bucket_rel_path": "eval_harness/cert_suite_v2_confirm/needle_32k_confirm_manifest.jsonl",
+      "manifest_sha256": "7685f08a65e86cb542ab61ffb5aa07346ae06f183991bd8aa64a64903fc38149",
+      "n_rows": 240,
+      "input_schema_keys": [
+        "gold_key",
+        "id",
+        "kind",
+        "opt_keys",
+        "options",
+        "pos_bucket",
+        "pos_frac",
+        "pos_idx",
+        "question",
+        "split",
+        "state",
+        "target",
+        "target_len"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 240,
+        "normalized_state_question_count": 240,
+        "state_only_count": 240,
+        "question_only_count": 240,
+        "panel_native_case_count": 240
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "state_only_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      }
+    },
+    "audio_decision_sealed_v1": {
+      "panel_group": "audio_sealed",
+      "bucket_rel_path": "eval_harness/audio_decision_sealed_v1/eval_sealed.parquet",
+      "manifest_sha256": "12ef3b65fd4290ab332db0cd0d40ae2360ff17bf335f8e3d864d00c665cd1b04",
+      "n_rows": 240,
+      "input_schema_keys": [
+        "id",
+        "split",
+        "source",
+        "family",
+        "task_type",
+        "question",
+        "options_json",
+        "gold_key",
+        "gold_idx",
+        "audio_path",
+        "image_path",
+        "infonce_caption",
+        "license",
+        "license_tier",
+        "audio_sha256"
+      ],
+      "usable_fingerprints": {
+        "canonical_state_question_count": 9,
+        "normalized_state_question_count": 9,
+        "panel_native_case_count": 240
+      },
+      "intersections_vs_prior_cal_inputs": {
+        "canonical_state_question_overlap": 0,
+        "normalized_state_question_overlap": 0,
+        "question_only_overlap": 0,
+        "id_overlap": 0,
+        "by_cal_input": {
+          "v11_ood_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "v11_val_balanced.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "amber_gold_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "public_core_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "when2call_pref_val.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "nli_144_confirmation.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          },
+          "routing_cal.parquet": {
+            "canonical_fp_overlap": 0,
+            "norm_fp_overlap": 0,
+            "state_only_overlap": 0,
+            "question_only_overlap": 0,
+            "id_overlap": 0
+          }
+        }
+      }
+    }
+  },
+  "overall_intersection_counts": {
+    "canonical_state_question_overlap_total": 0,
+    "normalized_state_question_overlap_total": 0,
+    "state_only_overlap_total": 0,
+    "question_only_overlap_total": 0,
+    "id_overlap_total": 0,
+    "needle_filler_or_runtime_overlap_total": 0,
+    "mm_box_template_marker_overlap_total": 0
+  },
+  "scientific_caveats_requiring_screen_classification": [
+    "Prior arm_2g_modulewise_postcal calibration run only passed eval_invariance_gate_v1/sealed_gate.jsonl via --blocked-manifest; cert_suite_v2 and cert_suite_v2_confirm were NOT passed to calibrate_eg2.py at runtime and were only audited retroactively here on CPU.",
+    "Prior calibrate_eg2.collect_blocked_fingerprints silently skipped missing/non-file/0-fingerprint manifests (hardened in this PR to fail closed), and generator-spec manifests such as cert_suite_v2/needle_32k_cert_v2_manifest.jsonl carry 0 canonical (state, question) keys.",
+    "Prior fit (2,445 items) and OOD validation (24,890 items) inputs were strictly text-only (--allow-hf-mm disabled), leaving audio and vision modalities uncalibrated/out-of-distribution and driving the observed audio_sealed calibration regression (ece 0.05213 -> 0.17158, nll 0.30468 -> 0.40517).",
+    "All prior arm_2g_modulewise_postcal post-calibration metrics remain SCREEN results pending disjoint recalibration (and raw vs modality-specific calibration selection on disjoint dev data prior to freezing)."
+  ]
+}

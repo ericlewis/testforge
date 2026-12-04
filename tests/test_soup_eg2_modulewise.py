@@ -221,3 +221,71 @@ def test_audio_mode_decouples_audio_from_vision_box_and_head(tmp_path: Path) -> 
     assert torch.allclose(hd["head.out_proj.weight"].float(), torch.full((4, 4), 9.0))
     assert torch.allclose(bb["audio_tower.conv.weight"].float(), torch.full((4, 4), 11.0))
     assert torch.allclose(bb["embed_audio.proj.weight"].float(), torch.full((4, 4), 12.0))
+
+
+def test_build_modulewise_soup_rejects_overlapping_input_and_output_dirs(tmp_path: Path) -> None:
+    base_dir = _write_synthetic_eg2_ckpt(tmp_path / "base", fill_lm=1.0, fill_vis=0.0, fill_aud=0.0, fill_head=0.0, fill_box=0.0)
+    text_dir = _write_synthetic_eg2_ckpt(tmp_path / "text", fill_lm=2.0, fill_vis=0.0, fill_aud=0.0, fill_head=0.0, fill_box=0.0)
+    mm_wrap = tmp_path / "container"
+    mm_dir = _write_synthetic_eg2_ckpt(mm_wrap / "mm", fill_lm=4.0, fill_vis=1.0, fill_aud=1.0, fill_head=1.0, fill_box=1.0)
+
+    for bad_out in (text_dir, mm_dir, base_dir, text_dir / "nested_out", mm_wrap):
+        with pytest.raises(ValueError, match="overlaps"):
+            build_modulewise_soup(
+                text_ckpts=[text_dir],
+                text_weights=[1.0],
+                mm_ckpt=mm_dir,
+                base_ckpt=base_dir,
+                out_dir=bad_out,
+                mode="alpha_lm",
+                alpha_mm_lm=0.25,
+            )
+
+    assert (text_dir / "backbone" / "model.safetensors").is_file()
+    assert (mm_dir / "herb_eg2_heads.safetensors").is_file()
+    assert (base_dir / "herb_eg2_config.json").is_file()
+
+
+def test_build_modulewise_soup_stages_in_temp_dir_and_preserves_out_on_failure(tmp_path: Path) -> None:
+    text_dir = _write_synthetic_eg2_ckpt(tmp_path / "text", fill_lm=2.0, fill_vis=0.0, fill_aud=0.0, fill_head=0.0, fill_box=0.0)
+    mm_dir = _write_synthetic_eg2_ckpt(tmp_path / "mm", fill_lm=4.0, fill_vis=1.0, fill_aud=1.0, fill_head=1.0, fill_box=1.0)
+    # Introduce a mismatched tensor shape in mm_dir so merging aborts halfway through.
+    bad_heads = load_file(str(mm_dir / "herb_eg2_heads.safetensors"))
+    bad_heads["box_head.mlp.weight"] = torch.zeros((2, 2), dtype=torch.bfloat16)
+    save_file(bad_heads, str(mm_dir / "herb_eg2_heads.safetensors"))
+
+    out_dir = tmp_path / "existing_out"
+    out_dir.mkdir(parents=True)
+    sentinel = out_dir / "keep_me.txt"
+    sentinel.write_text("prior checkpoint artifact\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        build_modulewise_soup(
+            text_ckpts=[text_dir],
+            text_weights=[1.0],
+            mm_ckpt=mm_dir,
+            out_dir=out_dir,
+            mode="alpha_lm",
+            alpha_mm_lm=0.25,
+        )
+
+    assert sentinel.read_text(encoding="utf-8") == "prior checkpoint artifact\n"
+    leftovers = [p.name for p in tmp_path.iterdir() if ".staging." in p.name or ".backup." in p.name]
+    assert leftovers == []
+
+    # Fix mm_dir shape and confirm clean staged swap succeeds without leaving temp dirs.
+    good_heads = load_file(str(text_dir / "herb_eg2_heads.safetensors"))
+    save_file(good_heads, str(mm_dir / "herb_eg2_heads.safetensors"))
+    man = build_modulewise_soup(
+        text_ckpts=[text_dir],
+        text_weights=[1.0],
+        mm_ckpt=mm_dir,
+        out_dir=out_dir,
+        mode="alpha_lm",
+        alpha_mm_lm=0.25,
+    )
+    assert not sentinel.exists()
+    assert (out_dir / "soup_manifest.json").is_file()
+    assert "herb_eg2_heads.safetensors" in man["output_sha256"]
+    leftovers_after = [p.name for p in tmp_path.iterdir() if ".staging." in p.name or ".backup." in p.name]
+    assert leftovers_after == []

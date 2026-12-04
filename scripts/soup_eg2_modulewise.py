@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -287,6 +288,39 @@ def _merge_policy_tensor(
     )
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    """Return True if resolved paths ``a`` and ``b`` are equal or in a parent-child relation."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def _assert_disjoint_output_dir(out: Path, inputs: Sequence[tuple[str, Path]]) -> None:
+    """Reject ``out`` if it equals, contains, or lies inside any source checkpoint dir."""
+    for label, src in inputs:
+        if _paths_overlap(out, src):
+            raise ValueError(
+                f"Output directory {out} overlaps with input {label} directory {src}; "
+                "use a disjoint output directory."
+            )
+
+
+def _finalize_staged_dir(stage_dir: Path, out: Path) -> None:
+    """Atomically replace ``out`` with ``stage_dir``, preserving ``out`` on swap failure."""
+    backup_dir: Path | None = None
+    try:
+        if out.exists() or out.is_symlink():
+            backup_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.backup.", dir=str(out.parent)))
+            backup_dir.rmdir()
+            out.rename(backup_dir)
+        stage_dir.rename(out)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not (out.exists() or out.is_symlink()):
+            backup_dir.rename(out)
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir)
+
+
 def _effective_policy_alpha(policy: str, *, mode_norm: str, alpha_mm_lm: float, alpha_mm_policy: float) -> float | None:
     if policy == "mm_keep":
         return 1.0
@@ -354,52 +388,81 @@ def build_modulewise_soup(
     _validate_durable_uris(check_uris, require_durable=require_durable_uris)
 
     out = Path(out_dir).expanduser().resolve()
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "backbone").mkdir(parents=True, exist_ok=True)
+    input_checks: list[tuple[str, Path]] = [(f"text_ckpt[{idx}]", d) for idx, d in enumerate(t_dirs)]
+    input_checks.append(("mm_ckpt", m_dir))
+    if b_dir is not None:
+        input_checks.append(("base_ckpt", b_dir))
+    _assert_disjoint_output_dir(out, input_checks)
 
-    # Preserve structural backbone & EG2 config from the multimodal checkpoint so box/audio/vision specs stay intact.
-    for cfg_name in ("backbone/config.json", "herb_eg2_config.json"):
-        src_cfg = m_dir / cfg_name if (m_dir / cfg_name).is_file() else t_dirs[0] / cfg_name
-        if src_cfg.is_file():
-            shutil.copy2(src_cfg, out / cfg_name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging.", dir=str(out.parent)))
+    try:
+        (stage_dir / "backbone").mkdir(parents=True, exist_ok=True)
 
-    if reset_calibration and (out / "herb_eg2_config.json").is_file():
-        cfg_obj = json.loads((out / "herb_eg2_config.json").read_text(encoding="utf-8"))
-        cfg_obj["cal_a"] = [0.0, 0.0, 0.0]
-        cfg_obj["cal_b"] = [0.0, 0.0, 0.0]
-        (out / "herb_eg2_config.json").write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
+        # Preserve structural backbone & EG2 config from the multimodal checkpoint so box/audio/vision specs stay intact.
+        for cfg_name in ("backbone/config.json", "herb_eg2_config.json"):
+            src_cfg = m_dir / cfg_name if (m_dir / cfg_name).is_file() else t_dirs[0] / cfg_name
+            if src_cfg.is_file():
+                shutil.copy2(src_cfg, stage_dir / cfg_name)
 
-    partition_counts = {"modality_exclusive": 0, "shared_lm": 0, "shared_head": 0}
-    ties_conflict_elements = 0
+        if reset_calibration and (stage_dir / "herb_eg2_config.json").is_file():
+            cfg_obj = json.loads((stage_dir / "herb_eg2_config.json").read_text(encoding="utf-8"))
+            cfg_obj["cal_a"] = [0.0, 0.0, 0.0]
+            cfg_obj["cal_b"] = [0.0, 0.0, 0.0]
+            (stage_dir / "herb_eg2_config.json").write_text(json.dumps(cfg_obj, indent=2) + "\n", encoding="utf-8")
 
-    for rel in ("herb_eg2_heads.safetensors", "backbone/model.safetensors"):
-        sd_text = _average_text_state_dicts(t_dirs, t_weights, rel)
-        sd_mm = load_file(str(m_dir / rel), device="cpu")
-        sd_base = load_file(str(b_dir / rel), device="cpu") if b_dir is not None else None
+        partition_counts = {"modality_exclusive": 0, "shared_lm": 0, "shared_head": 0}
+        ties_conflict_elements = 0
 
-        # Iterate union in mm order, ensuring every key matches shape between sources.
-        keys = list(sd_mm.keys())
-        if set(keys) != set(sd_text.keys()):
-            missing_t = sorted(set(keys) - set(sd_text.keys()))
-            extra_t = sorted(set(sd_text.keys()) - set(keys))
-            raise KeyError(f"Key mismatch in {rel}: missing_in_text={missing_t[:5]}, extra_in_text={extra_t[:5]}")
+        for rel in ("herb_eg2_heads.safetensors", "backbone/model.safetensors"):
+            sd_text = _average_text_state_dicts(t_dirs, t_weights, rel)
+            sd_mm = load_file(str(m_dir / rel), device="cpu")
+            sd_base = load_file(str(b_dir / rel), device="cpu") if b_dir is not None else None
 
-        merged_sd: dict[str, torch.Tensor] = {}
-        for k in keys:
-            t_t = sd_text[k]
-            m_t = sd_mm[k]
-            if t_t.shape != m_t.shape:
-                raise ValueError(f"Shape mismatch on {rel}:{k}: text={tuple(t_t.shape)} vs mm={tuple(m_t.shape)}")
-            target_dt = _resolve_out_dtype(out_dtype, t_t, m_t)
-            group = classify_eg2_tensor(rel, k)
-            partition_counts[group] += 1
-            b_t = sd_base[k] if sd_base is not None else None
+            # Iterate union in mm order, ensuring every key matches shape between sources.
+            keys = list(sd_mm.keys())
+            if set(keys) != set(sd_text.keys()):
+                missing_t = sorted(set(keys) - set(sd_text.keys()))
+                extra_t = sorted(set(sd_text.keys()) - set(keys))
+                raise KeyError(f"Key mismatch in {rel}: missing_in_text={missing_t[:5]}, extra_in_text={extra_t[:5]}")
 
-            if group == "modality_exclusive":
-                if is_audio_backbone_tensor(rel, k):
+            merged_sd: dict[str, torch.Tensor] = {}
+            for k in keys:
+                t_t = sd_text[k]
+                m_t = sd_mm[k]
+                if t_t.shape != m_t.shape:
+                    raise ValueError(f"Shape mismatch on {rel}:{k}: text={tuple(t_t.shape)} vs mm={tuple(m_t.shape)}")
+                target_dt = _resolve_out_dtype(out_dtype, t_t, m_t)
+                group = classify_eg2_tensor(rel, k)
+                partition_counts[group] += 1
+                b_t = sd_base[k] if sd_base is not None else None
+
+                if group == "modality_exclusive":
+                    if is_audio_backbone_tensor(rel, k):
+                        val, n_conf = _merge_policy_tensor(
+                            a_mode,
+                            t_t,
+                            m_t,
+                            b_t,
+                            rel=rel,
+                            key=k,
+                            mode_norm=mode_norm,
+                            alpha_mm_lm=float(alpha_mm_lm),
+                            alpha_mm_policy=float(alpha_mm_audio),
+                            ties_lambda_text=float(ties_lambda_text),
+                            ties_lambda_mm=float(ties_lambda_mm),
+                            ties_trim_density=float(ties_trim_density),
+                            target_dt=target_dt,
+                        )
+                        merged_sd[k] = val
+                        ties_conflict_elements += n_conf
+                    else:
+                        merged_sd[k] = m_t.to(dtype=target_dt).clone() if m_t.is_floating_point() else m_t.clone()
+                    continue
+
+                if group == "shared_head":
                     val, n_conf = _merge_policy_tensor(
-                        a_mode,
+                        h_mode,
                         t_t,
                         m_t,
                         b_t,
@@ -407,7 +470,7 @@ def build_modulewise_soup(
                         key=k,
                         mode_norm=mode_norm,
                         alpha_mm_lm=float(alpha_mm_lm),
-                        alpha_mm_policy=float(alpha_mm_audio),
+                        alpha_mm_policy=float(alpha_mm_head),
                         ties_lambda_text=float(ties_lambda_text),
                         ties_lambda_mm=float(ties_lambda_mm),
                         ties_trim_density=float(ties_trim_density),
@@ -415,13 +478,9 @@ def build_modulewise_soup(
                     )
                     merged_sd[k] = val
                     ties_conflict_elements += n_conf
-                else:
-                    merged_sd[k] = m_t.to(dtype=target_dt).clone() if m_t.is_floating_point() else m_t.clone()
-                continue
+                    continue
 
-            if group == "shared_head":
-                val, n_conf = _merge_policy_tensor(
-                    h_mode,
+                val, n_conf = _merge_lm_tensor(
                     t_t,
                     m_t,
                     b_t,
@@ -429,7 +488,6 @@ def build_modulewise_soup(
                     key=k,
                     mode_norm=mode_norm,
                     alpha_mm_lm=float(alpha_mm_lm),
-                    alpha_mm_policy=float(alpha_mm_head),
                     ties_lambda_text=float(ties_lambda_text),
                     ties_lambda_mm=float(ties_lambda_mm),
                     ties_trim_density=float(ties_trim_density),
@@ -437,66 +495,53 @@ def build_modulewise_soup(
                 )
                 merged_sd[k] = val
                 ties_conflict_elements += n_conf
-                continue
 
-            val, n_conf = _merge_lm_tensor(
-                t_t,
-                m_t,
-                b_t,
-                rel=rel,
-                key=k,
-                mode_norm=mode_norm,
-                alpha_mm_lm=float(alpha_mm_lm),
-                ties_lambda_text=float(ties_lambda_text),
-                ties_lambda_mm=float(ties_lambda_mm),
-                ties_trim_density=float(ties_trim_density),
-                target_dt=target_dt,
-            )
-            merged_sd[k] = val
-            ties_conflict_elements += n_conf
+            save_file(merged_sd, str(stage_dir / rel))
 
-        save_file(merged_sd, str(out / rel))
-
-    arm_type = "lm_only_graft" if h_mode == "mm_keep" else "lm_plus_head_graft"
-    text_sources = [
-        {
-            "uri": uri,
-            "weight": round(float(w) / float(sum(t_weights)), 6),
-            "sha256": collect_ckpt_digests(d),
+        arm_type = "lm_only_graft" if h_mode == "mm_keep" else "lm_plus_head_graft"
+        text_sources = [
+            {
+                "uri": uri,
+                "weight": round(float(w) / float(sum(t_weights)), 6),
+                "sha256": collect_ckpt_digests(d),
+            }
+            for uri, w, d in zip(eff_text_uris, t_weights, t_dirs)
+        ]
+        manifest: dict[str, Any] = {
+            "schema_version": "eg2_modulewise_soup_v1",
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "arm_label": arm_label or out.name,
+            "arm_type": arm_type,
+            "mode": mode_norm,
+            "head_mode": h_mode,
+            "audio_mode": a_mode,
+            "alpha_mm_lm": float(alpha_mm_lm) if mode_norm == "alpha_lm" else None,
+            "alpha_mm_head": _effective_policy_alpha(h_mode, mode_norm=mode_norm, alpha_mm_lm=alpha_mm_lm, alpha_mm_policy=alpha_mm_head),
+            "alpha_mm_audio": _effective_policy_alpha(a_mode, mode_norm=mode_norm, alpha_mm_lm=alpha_mm_lm, alpha_mm_policy=alpha_mm_audio),
+            "ties": {
+                "lambda_text": float(ties_lambda_text),
+                "lambda_mm": float(ties_lambda_mm),
+                "trim_density": float(ties_trim_density),
+                "sign_conflict_elements": int(ties_conflict_elements),
+            }
+            if mode_norm == "ties_lm"
+            else None,
+            "out_dtype": out_dtype,
+            "reset_calibration": bool(reset_calibration),
+            "partition_tensor_counts": partition_counts,
+            "sources": {
+                "text_checkpoints": text_sources,
+                "mm_checkpoint": {"uri": eff_mm_uri, "sha256": collect_ckpt_digests(m_dir)},
+                "base_checkpoint": {"uri": eff_base_uri, "sha256": collect_ckpt_digests(b_dir)} if b_dir is not None else None,
+            },
+            "output_sha256": collect_ckpt_digests(stage_dir),
         }
-        for uri, w, d in zip(eff_text_uris, t_weights, t_dirs)
-    ]
-    manifest: dict[str, Any] = {
-        "schema_version": "eg2_modulewise_soup_v1",
-        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "arm_label": arm_label or out.name,
-        "arm_type": arm_type,
-        "mode": mode_norm,
-        "head_mode": h_mode,
-        "audio_mode": a_mode,
-        "alpha_mm_lm": float(alpha_mm_lm) if mode_norm == "alpha_lm" else None,
-        "alpha_mm_head": _effective_policy_alpha(h_mode, mode_norm=mode_norm, alpha_mm_lm=alpha_mm_lm, alpha_mm_policy=alpha_mm_head),
-        "alpha_mm_audio": _effective_policy_alpha(a_mode, mode_norm=mode_norm, alpha_mm_lm=alpha_mm_lm, alpha_mm_policy=alpha_mm_audio),
-        "ties": {
-            "lambda_text": float(ties_lambda_text),
-            "lambda_mm": float(ties_lambda_mm),
-            "trim_density": float(ties_trim_density),
-            "sign_conflict_elements": int(ties_conflict_elements),
-        }
-        if mode_norm == "ties_lm"
-        else None,
-        "out_dtype": out_dtype,
-        "reset_calibration": bool(reset_calibration),
-        "partition_tensor_counts": partition_counts,
-        "sources": {
-            "text_checkpoints": text_sources,
-            "mm_checkpoint": {"uri": eff_mm_uri, "sha256": collect_ckpt_digests(m_dir)},
-            "base_checkpoint": {"uri": eff_base_uri, "sha256": collect_ckpt_digests(b_dir)} if b_dir is not None else None,
-        },
-        "output_sha256": collect_ckpt_digests(out),
-    }
-    (out / "soup_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return manifest
+        (stage_dir / "soup_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        _finalize_staged_dir(stage_dir, out)
+        return manifest
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

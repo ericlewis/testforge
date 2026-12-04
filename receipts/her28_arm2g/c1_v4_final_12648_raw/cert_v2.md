@@ -16,9 +16,9 @@
 | `mmstar_tail` | 40 | 37.5% `[24.2,53.0]` | 25.0% | +12.5pp | 57.5% |
 | `textvqa_val` | 40 | 72.5% `[57.2,83.9]` | 35.0% | +37.5pp | 55.0% |
 
-## Apples-to-Apples Comparison: Live `herb-omni-v3` vs EG2 Phase 1 Arm 2 (`full_unified`)
+## Apples-to-Apples Comparison: Live `herb-omni-v3` vs `c1_v4_final_12648_raw`
 
-| Panel & Metric | Live `herb-omni-v3` | EG2 Phase 1 Arm 2 (`full_unified`) | Delta (EG2 - Prod) |
+| Panel & Metric | Live `herb-omni-v3` | `c1_v4_final_12648_raw` | Delta (EG2 - Prod) |
 |---|---:|---:|---:|
 | `real_box_cert_v2` Raw Acc@50 (`160`) | 73.12% | 78.75% | +5.63pp |
 | `real_box_cert_v2` PointAcc / mIoU | 90.00% / 0.6117 | 93.13% / 0.6898 | +3.13pp / +0.0781 |

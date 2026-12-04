@@ -49,6 +49,29 @@ def _iter_jsonl_gz(path: Path) -> Iterable[dict[str, Any]]:
                 yield json.loads(line)
 
 
+def _extract_scores_total(scores_obj: dict[str, Any]) -> int | None:
+    if scores_obj.get("total") is not None:
+        return int(scores_obj["total"])
+    suite_meta = scores_obj.get("suite")
+    if isinstance(suite_meta, dict):
+        for key in ("scoreable", "requests", "total"):
+            if suite_meta.get(key) is not None:
+                return int(suite_meta[key])
+    return None
+
+
+def _is_incomplete_scores(scores_obj: dict[str, Any]) -> bool:
+    if bool(scores_obj.get("screen")):
+        return True
+    if scores_obj.get("complete") is False:
+        return True
+    completed = scores_obj.get("completed")
+    total = _extract_scores_total(scores_obj)
+    if completed is not None and total is not None and int(completed) < int(total):
+        return True
+    return False
+
+
 def build_english_breakout_report(
     *,
     suite_dir: Path,
@@ -139,9 +162,9 @@ def build_english_breakout_report(
     en_summary = _score_subset(en_rows, "english")
     non_en_summary = _score_subset(non_en_rows, "non_english")
 
-    official = {}
+    out: dict[str, Any] = {"edition": edition}
     if scores_obj is not None:
-        official = {
+        score_payload = {
             "decision_index": scores_obj.get("decision_index"),
             "raw_index": scores_obj.get("raw_index"),
             "completed": scores_obj.get("completed"),
@@ -150,18 +173,23 @@ def build_english_breakout_report(
             "areas": scores_obj.get("areas"),
             "latency_ms": scores_obj.get("latency_ms"),
         }
+        if _is_incomplete_scores(scores_obj):
+            out["panel_scope"] = "incomplete_screen_not_official_di"
+            out["screen_summary"] = score_payload
+        else:
+            out["panel_scope"] = "complete_official_suite"
+            out["official"] = score_payload
+    else:
+        out["panel_scope"] = "no_scores_json"
 
-    return {
-        "edition": edition,
-        "official": official,
-        "english": {k: v for k, v in en_summary.items() if k != "benchmarks"},
-        "non_english": non_en_summary,
-        "mixed_language_splits_english": {
-            str(cid): en_summary["benchmarks"][cid]
-            for cid in (37, 40)
-            if cid in en_summary["benchmarks"]
-        },
+    out["english"] = {k: v for k, v in en_summary.items() if k != "benchmarks"}
+    out["non_english"] = non_en_summary
+    out["mixed_language_splits_english"] = {
+        str(cid): en_summary["benchmarks"][cid]
+        for cid in (37, 40)
+        if cid in en_summary["benchmarks"]
     }
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,7 +209,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"official": rep["official"].get("decision_index"), "english": rep["english"], "non_english_n": rep["non_english"]["n_rows"]}))
+    summary_block = rep.get("official") or rep.get("screen_summary") or {}
+    summary_key = "official" if "official" in rep else "screen_summary"
+    print(
+        json.dumps(
+            {
+                "panel_scope": rep.get("panel_scope"),
+                summary_key: summary_block.get("decision_index"),
+                "english": rep["english"],
+                "non_english_n": rep["non_english"]["n_rows"],
+            }
+        )
+    )
     return 0
 
 
