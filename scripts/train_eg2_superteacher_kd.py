@@ -24,6 +24,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 from contextlib import nullcontext
@@ -61,6 +62,7 @@ from testforge.eval.di_herb_eg2_engine import (  # noqa: E402
     resolve_eg2_processor,
     resolve_eg2_processor_source,
 )
+from testforge.eval.eval_firewall import check_source_path_and_split  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
     KIND_TO_TYPE_ID,
     build_eg2_param_groups,
@@ -75,6 +77,85 @@ from testforge.training.train_from_scratch import parse_tern_parquet_row  # noqa
 
 DEFAULT_TEACHER_MODEL_ID = "ericlewis/herb-380m"
 DEFAULT_TARGET_LAYERS: tuple[int, ...] = (3, 7, 11, 15, 19, 23)
+_NOUL_TRUE_ALIASES: frozenset[str] = frozenset({"true", "yes", "1", "t", "y"})
+_NOUL_FALSE_ALIASES: frozenset[str] = frozenset({"false", "no", "0", "f", "n"})
+_PROTECTED_SEED9115_RE = re.compile(
+    r"(?:^|[/_\-])(?:stage3|allow380|herb_380m_v2|longctx|v(?:2[1-9]|[3-9]\d))",
+    re.IGNORECASE,
+)
+
+
+def _normalize_noul_key(key: Any) -> str:
+    """Canonicalize Boolean/binary noul alias keys (`no`/`yes`, `False`/`True`) to `false`/`true`."""
+    low = str(key).strip().lower()
+    if low in _NOUL_TRUE_ALIASES:
+        return "true"
+    if low in _NOUL_FALSE_ALIASES:
+        return "false"
+    return low
+
+
+def _normalize_noul_mapping(options: Any) -> Any:
+    """Map Boolean-aliased noul option/label mappings onto canonical `true`/`false` keys."""
+    if not isinstance(options, Mapping):
+        return options
+    out: dict[str, Any] = {}
+    for k, v in options.items():
+        out[_normalize_noul_key(k)] = v
+    return out
+
+
+def _is_protected_seed9115_pack(path: Path) -> bool:
+    """Return True when `path` matches Stage 3 / allow380 / v21+ protected `seed=9115` holdout packs."""
+    return bool(_PROTECTED_SEED9115_RE.search(str(path)))
+
+
+def save_superteacher_student_checkpoint(
+    student: nn.Module,
+    out_dir: Path | str,
+    *,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> Path:
+    """Save EG2 checkpoint and explicitly persist `backbone/` weights even when trunk is frozen."""
+    raw = _unwrap_module(student)
+    ckpt_dir = save_eg2_checkpoint(raw, out_dir, extra_meta=extra_meta)
+    bb_dir = ckpt_dir / "backbone"
+    has_bb_weights = bb_dir.is_dir() and any(bb_dir.glob("*.safetensors"))
+    if not has_bb_weights:
+        raw.backbone.save_pretrained(str(bb_dir))
+    return ckpt_dir
+
+
+def reduce_fixed_trainable_grads(
+    student: nn.Module,
+    kd_module: nn.Module,
+    *,
+    world_size: int,
+    is_dist: bool,
+) -> list[nn.Parameter]:
+    """Coordinate missing grads and all-reduce a fixed ordered trainable parameter list across ranks."""
+    raw = _unwrap_module(student)
+    trainable_params = [p for p in (*raw.parameters(), *kd_module.parameters()) if p.requires_grad]
+    if not trainable_params:
+        return []
+
+    local_has_grad = any(p.grad is not None for p in trainable_params)
+    if not is_dist or int(world_size) <= 1:
+        return [p for p in trainable_params if p.grad is not None] if local_has_grad else []
+
+    ref_dev = trainable_params[0].device
+    has_grad_flag = torch.tensor([1 if local_has_grad else 0], dtype=torch.int32, device=ref_dev)
+    dist.all_reduce(has_grad_flag, op=dist.ReduceOp.SUM)
+    if int(has_grad_flag.item()) == 0:
+        return []
+
+    w_scale = 1.0 / float(world_size)
+    for p in trainable_params:
+        if p.grad is None:
+            p.grad = torch.zeros_like(p.data)
+        dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+        p.grad.mul_(w_scale)
+    return trainable_params
 
 
 def _unwrap_module(mod: nn.Module) -> nn.Module:
@@ -300,12 +381,15 @@ class Herb380MSuperTeacherAdapter:
 
         for bi, it in enumerate(items):
             kind = str(it.get("kind") or "choice").strip().lower()
-            target_keys = [str(k) for k in student_opt_keys[bi]]
+            raw_keys = [str(k) for k in student_opt_keys[bi]]
+            target_keys = [_normalize_noul_key(k) for k in raw_keys] if kind == "noul" else raw_keys
             orders = self.teacher_orders if (kind == "choice" and len(target_keys) >= 2) else 1
             try:
                 raw_state_ids = self.model._tokenize_state(it.get("state"))
                 if kind == "score":
                     spec_kwargs: dict[str, Any] = {"levels": it["options"]}
+                elif kind == "noul":
+                    spec_kwargs = {"options": _normalize_noul_mapping(it["options"])}
                 else:
                     spec_kwargs = {"options": it["options"]}
                 inferred, meta, passes = self.model._prepare_question_spec(
@@ -574,7 +658,12 @@ def _build_gold_tensors(
         k_i = len(keys)
         q_num_opts[bi] = k_i
         raw_gold = it.get("gold_map")
-        g_vec = _align_map_to_opt_keys(raw_gold, kind, keys) if raw_gold else None
+        if raw_gold and kind == "noul":
+            norm_gold = _normalize_noul_mapping(raw_gold)
+            norm_keys = [_normalize_noul_key(k) for k in keys]
+            g_vec = _align_map_to_opt_keys(norm_gold, kind, norm_keys)
+        else:
+            g_vec = _align_map_to_opt_keys(raw_gold, kind, keys) if raw_gold else None
         if g_vec is not None and k_i > 0:
             t = torch.tensor(g_vec, dtype=torch.float32, device=device)
             gold_targets[bi, :k_i] = t
@@ -685,6 +774,7 @@ def compute_superteacher_kd_step(
             s_logits[v_idx_t],
             t_out["logits"][v_idx_t].detach(),
             gold_idx=gold_idx[v_idx_t],
+            gold_probs=gold_targets[v_idx_t],
             student_taps=s_taps_arg,
             teacher_taps=t_taps_arg,
             student_opt_vecs=s_sab[v_idx_t],
@@ -786,29 +876,68 @@ def load_superteacher_training_items(
             source_counts[k] = source_counts.get(k, 0) + int(v)
 
     w_size = max(1, int(world_size))
+    shared_rng = random.Random(20261203)
     if extra_parquet_dirs:
         import pyarrow.parquet as pq
 
         for raw_dir in extra_parquet_dirs:
             d = Path(raw_dir).expanduser()
+            for candidate_dir in (str(d), str(d.resolve())):
+                ok_d, reason_d = check_source_path_and_split(candidate_dir)
+                if not ok_d:
+                    raise ValueError(f"Blocked --extra-parquet-dir by eval firewall ({d}): {reason_d}")
             if not d.is_dir():
                 continue
-            for pq_path in sorted(d.glob("*.parquet")):
-                name_low = pq_path.name.lower()
-                if any(tok in name_low for tok in ("sealed", "seed9115", "eval_", "confirmation")):
-                    continue
+            for pq_path in sorted(d.rglob("*.parquet")):
+                for candidate_p in (str(pq_path), str(pq_path.resolve())):
+                    ok_p, reason_p = check_source_path_and_split(candidate_p)
+                    if not ok_p:
+                        raise ValueError(f"Blocked source path by eval firewall ({pq_path}): {reason_p}")
                 pf = pq.ParquetFile(str(pq_path))
+                total = int(pf.metadata.num_rows)
+                if total <= 0:
+                    continue
+                holdout_idx: set[int] = set()
+                if _is_protected_seed9115_pack(pq_path):
+                    idx = list(range(total))
+                    random.Random(9115).shuffle(idx)
+                    holdout_idx = set(idx[: min(300, total)])
+                rg_counts = [int(pf.metadata.row_group(i).num_rows) for i in range(pf.num_row_groups)]
+                rg_starts: list[int] = []
+                cur = 0
+                for c in rg_counts:
+                    rg_starts.append(cur)
+                    cur += c
+                rg_order = list(range(pf.num_row_groups))
+                limit = max(0, int(max_per_source))
+                if limit < total:
+                    shared_rng.shuffle(rg_order)
+                rank_cap = math.ceil(float(limit) / float(w_size))
                 tag = pq_path.stem
+                rank_kept = 0
+                seen_valid = 0
                 taken = 0
-                seen = 0
-                for batch in pf.iter_batches(batch_size=512):
-                    for raw in batch.to_pylist():
-                        if (seen % w_size) == rank:
-                            raw_src = str(raw.get("source") or "").lower()
-                            raw_id = str(raw.get("id") or "").lower()
-                            if "seed9115" in raw_src or "seed9115" in raw_id:
-                                seen += 1
-                                continue
+                for rg_idx in rg_order:
+                    if limit <= 0 or rank_kept >= rank_cap or taken >= rank_cap:
+                        break
+                    base_row = rg_starts[rg_idx]
+                    row_indices = list(range(rg_counts[rg_idx]))
+                    if limit < total:
+                        shared_rng.shuffle(row_indices)
+                    keep_local: list[int] = []
+                    for local_i in row_indices:
+                        global_i = base_row + local_i
+                        if global_i in holdout_idx:
+                            continue
+                        if (seen_valid % w_size) == rank:
+                            keep_local.append(local_i)
+                            rank_kept += 1
+                        seen_valid += 1
+                        if rank_kept >= rank_cap:
+                            break
+                    if keep_local:
+                        rg_rows = pf.read_row_group(rg_idx).take(keep_local).to_pylist()
+                        for raw in rg_rows:
                             parsed, _ = parse_tern_parquet_row(raw, render_format="compact")
                             for ex in parsed:
                                 if filter_english and not is_english_text_row(raw, ex["question"].prompt, ex["state_text"]):
@@ -821,13 +950,10 @@ def load_superteacher_training_items(
                                 item["pack_tag"] = tag
                                 items.append(item)
                                 taken += 1
-                                if taken >= int(max_per_source):
+                                if taken >= rank_cap:
                                     break
-                        seen += 1
-                        if taken >= int(max_per_source):
-                            break
-                    if taken >= int(max_per_source):
-                        break
+                            if taken >= rank_cap:
+                                break
                 if taken > 0:
                     source_counts[tag] = source_counts.get(tag, 0) + taken
 
@@ -1130,11 +1256,12 @@ def main(argv: list[str] | None = None) -> int:
             for k in stat_keys:
                 agg_stats[k] += st[k] / float(accum)
 
-        active_params = [p for p in (*student.parameters(), *kd_module.parameters()) if p.requires_grad and p.grad is not None]
-        if is_dist:
-            for p in active_params:
-                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
-                p.grad.div_(float(world_size))
+        active_params = reduce_fixed_trainable_grads(
+            student,
+            kd_module,
+            world_size=world_size,
+            is_dist=is_dist,
+        )
         if active_params:
             torch.nn.utils.clip_grad_norm_(active_params, 1.0)
             optimizer.step()
@@ -1165,7 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < int(args.steps) and not wall_hit:
             if rank == 0:
-                save_eg2_checkpoint(student, args.out_dir / f"ckpt_step_{step}")
+                save_superteacher_student_checkpoint(student, args.out_dir / f"ckpt_step_{step}")
             if is_dist:
                 dist.barrier()
 
@@ -1174,7 +1301,7 @@ def main(argv: list[str] | None = None) -> int:
             break
 
     if rank == 0:
-        ckpt_dir = save_eg2_checkpoint(
+        ckpt_dir = save_superteacher_student_checkpoint(
             student,
             args.out_dir / "checkpoint",
             extra_meta={

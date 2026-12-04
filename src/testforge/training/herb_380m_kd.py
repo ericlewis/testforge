@@ -66,6 +66,7 @@ class SameFamilySuperTeacherKD(nn.Module):
         teacher_logits: torch.Tensor,
         *,
         gold_idx: torch.Tensor | None,
+        gold_probs: torch.Tensor | None = None,
         opt_mask: torch.Tensor | None,
         tau: float,
     ) -> tuple[torch.Tensor, float]:
@@ -79,22 +80,44 @@ class SameFamilySuperTeacherKD(nn.Module):
         p_t = F.softmax(t_f / tau, dim=-1)
         kl_per_row = F.kl_div(log_p_s, p_t, reduction="none").sum(dim=-1) * (tau**2)
 
-        if gold_idx is None:
+        effective_gold_idx = gold_idx
+        g_probs_norm: torch.Tensor | None = None
+        has_soft_row: torch.Tensor | None = None
+        if gold_probs is not None:
+            g_p = gold_probs.detach().float()
+            if opt_mask is not None:
+                g_p = g_p.masked_fill(~opt_mask, 0.0)
+            g_sum = g_p.sum(dim=-1, keepdim=True)
+            has_soft_row = g_sum.squeeze(-1) > 0.0
+            g_probs_norm = g_p / g_sum.clamp_min(1e-9)
+            if effective_gold_idx is None:
+                effective_gold_idx = torch.where(
+                    has_soft_row,
+                    g_probs_norm.argmax(dim=-1),
+                    torch.full((s_f.shape[0],), -1, dtype=torch.long, device=s_f.device),
+                )
+
+        if effective_gold_idx is None:
             return kl_per_row.mean(), 1.0
 
-        valid_gold = (gold_idx >= 0) & (gold_idx < s_f.shape[-1])
+        valid_gold = (effective_gold_idx >= 0) & (effective_gold_idx < s_f.shape[-1])
         if not valid_gold.any():
             return kl_per_row.mean(), 1.0
 
         teacher_pred = t_f.argmax(dim=-1)
-        agree = valid_gold & (teacher_pred == gold_idx)
+        agree = valid_gold & (teacher_pred == effective_gold_idx)
         agree_rate = float(agree[valid_gold].float().mean().item())
 
-        safe_gold = gold_idx.clamp(min=0, max=s_f.shape[-1] - 1)
+        safe_gold = effective_gold_idx.clamp(min=0, max=s_f.shape[-1] - 1)
         ce_gold = F.cross_entropy(s_f, safe_gold, reduction="none")
+        if g_probs_norm is not None and has_soft_row is not None:
+            soft_ce = -(g_probs_norm * F.log_softmax(s_f, dim=-1)).sum(dim=-1)
+            gold_loss = torch.where(has_soft_row, soft_ce, ce_gold)
+        else:
+            gold_loss = ce_gold
 
         use_teacher = (~valid_gold) | agree
-        per_row = torch.where(use_teacher, kl_per_row, ce_gold)
+        per_row = torch.where(use_teacher, kl_per_row, gold_loss)
         return per_row.mean(), agree_rate
 
     def _compute_hidden_loss(
@@ -141,6 +164,7 @@ class SameFamilySuperTeacherKD(nn.Module):
         teacher_logits: torch.Tensor,
         *,
         gold_idx: torch.Tensor | None = None,
+        gold_probs: torch.Tensor | None = None,
         student_taps: Sequence[torch.Tensor] | None = None,
         teacher_taps: Sequence[torch.Tensor] | None = None,
         student_opt_vecs: torch.Tensor | None = None,
@@ -156,6 +180,7 @@ class SameFamilySuperTeacherKD(nn.Module):
             student_logits,
             teacher_logits,
             gold_idx=gold_idx,
+            gold_probs=gold_probs,
             opt_mask=opt_mask,
             tau=float(tau),
         )

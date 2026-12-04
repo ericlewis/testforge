@@ -19,7 +19,9 @@ from scripts.train_eg2_superteacher_kd import (
     compute_superteacher_kd_step,
     configure_eg2_kd_phase,
     load_superteacher_training_items,
+    reduce_fixed_trainable_grads,
     resolve_matched_tap_layers,
+    save_superteacher_student_checkpoint,
 )
 from testforge.modeling.heads import HybridSetAttentionHead
 from testforge.modeling.herb_embeddinggemma2 import (
@@ -430,7 +432,7 @@ def test_load_superteacher_training_items_accepts_unscored_gold_parquets(tmp_pat
             "teacher_logits": [None],
         }
     )
-    pq.write_table(table, extra_dir / "v40_unit_unscored.parquet")
+    pq.write_table(table, extra_dir / "train_unit_unscored.parquet")
 
     items, counts = load_superteacher_training_items(
         None,
@@ -439,6 +441,340 @@ def test_load_superteacher_training_items_accepts_unscored_gold_parquets(tmp_pat
         require_offline_kd=False,
     )
     assert len(items) == 1
-    assert counts["v40_unit_unscored"] == 1
+    assert counts["train_unit_unscored"] == 1
     assert items[0]["teacher_map"] is None
     assert items[0]["gold_map"] == {"a": 1.0, "b": 0.0}
+
+
+def test_extra_parquet_dir_firewall_before_open_and_seed9115_holdout_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # 1. Firewall check runs BEFORE pq.ParquetFile is opened on forbidden paths/filenames.
+    bad_dir = tmp_path / "extra_bad"
+    bad_dir.mkdir()
+    eval_file = bad_dir / "eval_sealed.parquet"
+    eval_file.write_bytes(b"NOT_A_VALID_PARQUET")
+    opened_paths: list[str] = []
+    orig_pf = pq.ParquetFile
+
+    def _spy_pf(path: Any, *a: Any, **kw: Any) -> Any:
+        opened_paths.append(str(path))
+        return orig_pf(path, *a, **kw)
+
+    monkeypatch.setattr(pq, "ParquetFile", _spy_pf)
+    with pytest.raises(ValueError, match="eval firewall"):
+        load_superteacher_training_items(
+            None,
+            extra_parquet_dirs=[bad_dir],
+            rng=random.Random(0),
+        )
+    assert opened_paths == []
+
+    monkeypatch.setattr(pq, "ParquetFile", orig_pf)
+
+    # 2. Protected stage3/v45 pack deterministically holds out seed=9115 row indices (min(300, N)).
+    prot_dir = tmp_path / "extra_prot"
+    prot_dir.mkdir()
+    n_rows = 400
+    rows_table = pa.table(
+        {
+            "id": [f"row_{i}" for i in range(n_rows)],
+            "source_family": ["tools"] * n_rows,
+            "source": ["unit_prot"] * n_rows,
+            "workflow": ["diag"] * n_rows,
+            "state": [f'{{"idx": {i}, "ticket": "refund"}}' for i in range(n_rows)],
+            "questions": [
+                json.dumps({"q0": {"type": "choice", "instructions": f"Pick {i}", "criteria": {"a": "Yes", "b": "No"}}})
+                for i in range(n_rows)
+            ],
+            "gold": [json.dumps({"q0": {"type": "choice", "choice": "a", "probabilities": {"a": 1.0, "b": 0.0}}})] * n_rows,
+            "teacher_probs": [None] * n_rows,
+            "teacher_logits": [None] * n_rows,
+        }
+    )
+    pq.write_table(rows_table, prot_dir / "v45_real_causal_400.parquet", row_group_size=100)
+
+    all_indices = list(range(n_rows))
+    random.Random(9115).shuffle(all_indices)
+    expected_holdout = {f"Pick {i}" for i in all_indices[:300]}
+    expected_keep = {f"Pick {i}" for i in all_indices[300:]}
+
+    r0_items, _ = load_superteacher_training_items(
+        None,
+        extra_parquet_dirs=[prot_dir],
+        rng=random.Random(1),
+        rank=0,
+        world_size=2,
+        max_per_source=1000,
+    )
+    r1_items, _ = load_superteacher_training_items(
+        None,
+        extra_parquet_dirs=[prot_dir],
+        rng=random.Random(2),
+        rank=1,
+        world_size=2,
+        max_per_source=1000,
+    )
+    prompts_r0 = {it["question"] for it in r0_items}
+    prompts_r1 = {it["question"] for it in r1_items}
+    assert prompts_r0.isdisjoint(expected_holdout)
+    assert prompts_r1.isdisjoint(expected_holdout)
+    assert prompts_r0.isdisjoint(prompts_r1)
+    assert prompts_r0 | prompts_r1 == expected_keep
+
+
+def test_warmup_checkpoint_explicitly_persists_backbone_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import transformers
+    from safetensors.torch import load_file
+
+    student = _make_tiny_eg2(text_hidden_size=32, head_width=24, scalar_mix_stride=2)
+    with torch.no_grad():
+        marker_weight = student.backbone.language_model.embed_tokens.weight.detach().clone() + 0.375
+        student.backbone.language_model.embed_tokens.weight.copy_(marker_weight)
+
+    kd_module = SameFamilySuperTeacherKD(num_taps=3, student_dim=32, teacher_dim=48)
+    counts = configure_eg2_kd_phase(student, kd_module, warmup_only=True)
+    assert counts["trainable_text_backbone"] == 0
+    assert all(not p.requires_grad for p in student.backbone.parameters())
+
+    ckpt_dir = save_superteacher_student_checkpoint(student, tmp_path / "warmup_ckpt")
+    assert (ckpt_dir / "backbone" / "model.safetensors").is_file()
+    bb_sd = load_file(str(ckpt_dir / "backbone" / "model.safetensors"))
+    emb_key = next(k for k in bb_sd if "embed_tokens.weight" in k)
+    assert torch.allclose(bb_sd[emb_key], marker_weight)
+
+    proc = _DummyOffsetTokenizer()
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda *a, **kw: proc))
+    reloaded, _ = load_eg2_checkpoint(ckpt_dir, dtype=torch.float32, device=torch.device("cpu"))
+    assert torch.allclose(reloaded.backbone.language_model.embed_tokens.weight, marker_weight)
+
+
+def test_noul_boolean_aliases_normalized_before_teacher_lookup() -> None:
+    student = _make_tiny_eg2(text_hidden_size=32, head_width=24, scalar_mix_stride=2)
+    teacher = _SyntheticCrossTokenizerHerb380M(hidden_size=48, width=32, tap_layers=(1, 3, 5))
+    adapter = Herb380MSuperTeacherAdapter(teacher, tap_layers=(1, 3, 5), max_seq_len=256)
+    kd_module = SameFamilySuperTeacherKD(num_taps=3, student_dim=32, teacher_dim=48)
+    configure_eg2_kd_phase(student, kd_module, warmup_only=False)
+
+    alias_chunk = [
+        {
+            "state": "Refund requested within 30 days",
+            "question": "Approve refund?",
+            "kind": "noul",
+            "options": {"no": "Deny request", "yes": "Approve request"},
+            "gold_map": {"yes": 1.0, "no": 0.0},
+            "preserve_option_order": False,
+        },
+        {
+            "state": "Account flagged for review",
+            "question": "Allow auto-payout?",
+            "kind": "noul",
+            "options": {"False": "Block", "True": "Allow"},
+            "gold_map": {"False": 1.0, "True": 0.0},
+            "preserve_option_order": False,
+        },
+    ]
+
+    t_out = adapter.extract_batch(
+        alias_chunk,
+        [["no", "yes"], ["False", "True"]],
+        device=torch.device("cpu"),
+    )
+    assert bool(t_out["valid_mask"].all().item())
+    assert bool(t_out["opt_mask"][0, :2].all().item())
+    assert bool(t_out["opt_mask"][1, :2].all().item())
+
+    proc = _DummyOffsetTokenizer()
+    loss, stats = compute_superteacher_kd_step(
+        student,
+        proc,
+        lambda its, keys, dev: adapter.extract_batch(its, keys, device=dev),
+        kd_module,
+        alias_chunk,
+        device=torch.device("cpu"),
+        rng=random.Random(11),
+        tap_layers=(1, 3, 5),
+        max_seq_len=256,
+        warmup_only=False,
+    )
+    assert torch.isfinite(loss)
+    assert stats["teacher_valid_frac"] == 1.0
+
+
+def test_soft_gold_targets_preserved_on_teacher_disagreement_fallback() -> None:
+    kd_module = SameFamilySuperTeacherKD(num_taps=3, student_dim=32, teacher_dim=48)
+    s_logits = torch.tensor([[1.0, 2.0, 0.5]], dtype=torch.float32, requires_grad=True)
+    # Teacher predicts option 0; gold argmax is 2 -> teacher disagrees!
+    t_logits = torch.tensor([[5.0, 0.1, 0.2]], dtype=torch.float32)
+    opt_mask = torch.tensor([[True, True, True]], dtype=torch.bool)
+    gold_probs = torch.tensor([[0.0, 0.30, 0.70]], dtype=torch.float32)
+    gold_idx = torch.tensor([2], dtype=torch.long)
+
+    loss_soft, metrics_soft = kd_module.compute_super_teacher_kd_loss(
+        s_logits,
+        t_logits,
+        gold_idx=gold_idx,
+        gold_probs=gold_probs,
+        opt_mask=opt_mask,
+        alpha_logit=1.0,
+        alpha_hid=0.0,
+        alpha_rel=0.0,
+    )
+    expected_soft_ce = -(gold_probs * torch.log_softmax(s_logits, dim=-1)).sum(dim=-1).mean()
+    expected_hard_ce = torch.nn.functional.cross_entropy(s_logits, gold_idx)
+    assert metrics_soft["teacher_agree_rate"] == pytest.approx(0.0)
+    assert loss_soft.item() == pytest.approx(expected_soft_ce.item(), rel=1e-5, abs=1e-6)
+    assert abs(loss_soft.item() - expected_hard_ce.item()) > 0.1
+
+
+def test_reduce_fixed_trainable_grads_2rank_missing_rank_collective(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+    import torch.multiprocessing as mp
+    import scripts.train_eg2_superteacher_kd as st_mod
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    sock.close()
+
+    out_dir = tmp_path / "ddp_collective"
+    out_dir.mkdir()
+    mp.spawn(
+        _ddp_worker_missing_rank,
+        args=(port, str(out_dir)),
+        nprocs=2,
+        join=True,
+    )
+    res_0 = torch.load(out_dir / "rank_0.pt", weights_only=False)
+    res_1 = torch.load(out_dir / "rank_1.pt", weights_only=False)
+    assert res_0["count"] == res_1["count"] > 0
+    assert res_0["shapes"] == res_1["shapes"]
+    assert res_0["rank_had_grad"] is True
+    assert res_1["rank_had_grad"] is False
+    for g0, g1 in zip(res_0["grads"], res_1["grads"]):
+        assert torch.allclose(g0, g1, atol=1e-6)
+        assert float(g0.abs().sum()) > 0.0
+
+    # Also test ordered collective invocation directly when rank 1 supplies zero local gradients.
+    torch.manual_seed(7)
+    s_a = _make_tiny_eg2(text_hidden_size=32, head_width=24, scalar_mix_stride=2)
+    kd_a = SameFamilySuperTeacherKD(num_taps=3, student_dim=32, teacher_dim=48)
+    configure_eg2_kd_phase(s_a, kd_a, warmup_only=True)
+    for idx, p in enumerate(kd_a.parameters()):
+        p.grad = torch.full_like(p.data, float(idx + 1) * 0.5)
+
+    torch.manual_seed(7)
+    s_b = _make_tiny_eg2(text_hidden_size=32, head_width=24, scalar_mix_stride=2)
+    kd_b = SameFamilySuperTeacherKD(num_taps=3, student_dim=32, teacher_dim=48)
+    configure_eg2_kd_phase(s_b, kd_b, warmup_only=True)
+    for p in (*s_b.parameters(), *kd_b.parameters()):
+        assert p.grad is None
+
+    seen_calls: list[list[tuple[str, tuple[int, ...]]]] = [[], []]
+
+    def _make_recorder(rank_idx: int) -> Any:
+        def _record(t: torch.Tensor, op: Any = None) -> None:
+            del op
+            seen_calls[rank_idx].append((str(t.dtype), tuple(t.shape)))
+
+        return _record
+
+    monkeypatch.setattr(st_mod.dist, "all_reduce", _make_recorder(0))
+    red_a = reduce_fixed_trainable_grads(s_a, kd_a, world_size=2, is_dist=True)
+    monkeypatch.setattr(st_mod.dist, "all_reduce", _make_recorder(1))
+    red_b = reduce_fixed_trainable_grads(s_b, kd_b, world_size=2, is_dist=True)
+    # No rank had grads on s_b/kd_b, so s_b stopped at flag check; verify same ordered reduction when flag > 0:
+    assert red_a and red_b == []
+
+    # Now coordinate rank 0 + rank 1 with flag all_reduce returning non-zero global count.
+    seen_calls = [[], []]
+
+    def _make_coord_recorder(rank_idx: int) -> Any:
+        def _coord_all_reduce(t: torch.Tensor, op: Any = None) -> None:
+            del op
+            if t.numel() == 1 and t.dtype == torch.int32:
+                t.fill_(1)
+            seen_calls[rank_idx].append((str(t.dtype), tuple(t.shape)))
+
+        return _coord_all_reduce
+
+    for p in (*s_a.parameters(), *kd_a.parameters()):
+        p.grad = None
+    for idx, p in enumerate(kd_a.parameters()):
+        p.grad = torch.full_like(p.data, float(idx + 1) * 0.5)
+    for p in (*s_b.parameters(), *kd_b.parameters()):
+        p.grad = None
+
+    monkeypatch.setattr(st_mod.dist, "all_reduce", _make_coord_recorder(0))
+    red_a2 = reduce_fixed_trainable_grads(s_a, kd_a, world_size=2, is_dist=True)
+    monkeypatch.setattr(st_mod.dist, "all_reduce", _make_coord_recorder(1))
+    red_b2 = reduce_fixed_trainable_grads(s_b, kd_b, world_size=2, is_dist=True)
+    assert len(red_a2) == len(red_b2) > 0
+    assert seen_calls[0] == seen_calls[1]
+
+
+def _ddp_worker_missing_rank(rank: int, port: int, out_dir: str) -> None:
+    import os
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=2)
+    try:
+        torch.manual_seed(101)
+        student = _make_tiny_eg2(text_hidden_size=32, head_width=24, scalar_mix_stride=2)
+        kd_module = SameFamilySuperTeacherKD(num_taps=3, student_dim=32, teacher_dim=48)
+        configure_eg2_kd_phase(student, kd_module, warmup_only=True)
+
+        proc = _DummyOffsetTokenizer()
+        chunk = _sample_mixed_chunk()[:1]
+
+        def _rank_teacher_fn(items: Sequence[Mapping[str, Any]], keys_all: Sequence[Sequence[str]], dev: torch.device) -> dict[str, Any]:
+            bsz = len(items)
+            max_k = len(keys_all[0])
+            valid = rank == 0
+            return {
+                "logits": torch.zeros((bsz, max_k), dtype=torch.float32, device=dev),
+                "opt_mask": torch.ones((bsz, max_k), dtype=torch.bool, device=dev),
+                "per_item_taps": (
+                    [{1: torch.ones(1 + max_k, 48), 3: torch.ones(1 + max_k, 48), 5: torch.ones(1 + max_k, 48)}]
+                    if valid
+                    else [None]
+                ),
+                "sab_opt_vecs": torch.zeros((bsz, max_k, 32), dtype=torch.float32, device=dev),
+                "valid_mask": torch.tensor([valid], dtype=torch.bool, device=dev),
+            }
+
+        compute_superteacher_kd_step(
+            student,
+            proc,
+            _rank_teacher_fn,
+            kd_module,
+            chunk,
+            device=torch.device("cpu"),
+            rng=random.Random(7),
+            tap_layers=(1, 3, 5),
+            max_seq_len=256,
+            warmup_only=True,
+            backward_scale=1.0,
+        )
+        rank_had_grad = any(p.grad is not None for p in kd_module.parameters())
+        reduced = reduce_fixed_trainable_grads(student, kd_module, world_size=2, is_dist=True)
+        torch.save(
+            {
+                "rank_had_grad": rank_had_grad,
+                "count": len(reduced),
+                "shapes": [tuple(p.shape) for p in reduced],
+                "grads": [p.grad.detach().cpu().clone() for p in reduced if p.grad is not None],
+            },
+            Path(out_dir) / f"rank_{rank}.pt",
+        )
+    finally:
+        dist.destroy_process_group()
