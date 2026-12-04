@@ -50,6 +50,7 @@ from run_cross_basin_ba_kd import (  # noqa: E402
 )
 from testforge.core.types import KIND_TO_TYPE_ID  # noqa: E402
 from testforge.eval.di_herb_eg2_engine import resolve_eg2_processor, resolve_eg2_processor_source  # noqa: E402
+from testforge.modeling.heads import HybridSetAttentionHead  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
     HerbEmbeddingGemma2,
     build_eg2_param_groups,
@@ -121,6 +122,109 @@ def configure_eg2_text_only_trainable(model: HerbEmbeddingGemma2) -> dict[str, i
         "frozen_total": sum(p.numel() for p in model.parameters() if not p.requires_grad),
     }
     return counts
+
+
+def configure_leverA_architecture(
+    model: HerbEmbeddingGemma2,
+    *,
+    sliding_window: int = 0,
+    head_width: int = 0,
+    sab_heads: int = 0,
+    sab_ffn: int = 0,
+    scalar_mix_stride: int = 0,
+    per_type_scalar_mix: bool | None = None,
+) -> dict[str, Any]:
+    """Opt-in Lever A sliding-window expansion and HybridSetAttentionHead capacity upgrade with warm-start."""
+    info: dict[str, Any] = {"sliding_window_updated": False, "head_rebuilt": False}
+    lm = model.backbone.language_model
+
+    sw = int(sliding_window)
+    if sw > 0:
+        lm.config.sliding_window = sw
+        if hasattr(model.backbone.config, "text_config") and model.backbone.config.text_config is not None:
+            model.backbone.config.text_config.sliding_window = sw
+        elif hasattr(model.backbone.config, "sliding_window"):
+            model.backbone.config.sliding_window = sw
+        layer_types = list(getattr(lm.config, "layer_types", []) or [])
+        for idx, layer in enumerate(lm.layers):
+            ltype = layer_types[idx] if idx < len(layer_types) else None
+            if ltype == "sliding_attention":
+                layer.self_attn.sliding_window = sw + 1
+            else:
+                layer.self_attn.sliding_window = None
+        info["sliding_window_updated"] = True
+        info["sliding_window"] = sw
+
+    t_width = int(head_width) if int(head_width) > 0 else int(model.config.head_width)
+    t_heads = int(sab_heads) if int(sab_heads) > 0 else int(model.config.sab_heads)
+    t_ffn = int(sab_ffn) if int(sab_ffn) > 0 else int(model.config.sab_ffn)
+    t_stride = int(scalar_mix_stride) if int(scalar_mix_stride) > 0 else int(model.config.scalar_mix_stride)
+    t_per_type = bool(per_type_scalar_mix) if per_type_scalar_mix is not None else bool(model.config.per_type_scalar_mix)
+
+    needs_rebuild = (
+        t_width != int(model.config.head_width)
+        or t_heads != int(model.config.sab_heads)
+        or t_ffn != int(model.config.sab_ffn)
+        or t_stride != int(model.config.scalar_mix_stride)
+        or t_per_type != bool(model.config.per_type_scalar_mix)
+    )
+    if needs_rebuild:
+        old_head = model.head
+        dev = next(model.parameters()).device
+        new_head = HybridSetAttentionHead(
+            hidden_size=int(model.config.text_hidden_size),
+            num_layers=int(model.config.num_hidden_layers),
+            width=t_width,
+            sab_heads=t_heads,
+            sab_ffn=t_ffn,
+            scalar_mix_stride=t_stride,
+            use_scalar_mix=bool(model.config.use_scalar_mix),
+            per_type_scalar_mix=t_per_type,
+            init_scale=float(model.config.init_scale),
+        ).to(device=dev, dtype=torch.float32)
+
+        copied_norm_indices: list[int] = []
+        with torch.no_grad():
+            if hasattr(old_head, "span_pool") and hasattr(new_head, "span_pool"):
+                for q_attr in ("q_query", "o_query"):
+                    if hasattr(old_head.span_pool, q_attr) and hasattr(new_head.span_pool, q_attr):
+                        src_t = getattr(old_head.span_pool, q_attr)
+                        dst_t = getattr(new_head.span_pool, q_attr)
+                        if src_t.shape == dst_t.shape:
+                            dst_t.copy_(src_t.to(device=dev, dtype=torch.float32))
+            for attr in ("log_scale", "card_slope", "lin_gate", "rank_gate"):
+                if hasattr(old_head, attr) and hasattr(new_head, attr):
+                    src_t = getattr(old_head, attr)
+                    dst_t = getattr(new_head, attr)
+                    if src_t.shape == dst_t.shape:
+                        dst_t.copy_(src_t.to(device=dev, dtype=torch.float32))
+            old_mix = getattr(old_head, "scalar_mix", None)
+            new_mix = getattr(new_head, "scalar_mix", None)
+            if old_mix is not None and new_mix is not None:
+                old_idx_map = {int(lidx): i for i, lidx in enumerate(old_mix.selected_indices)}
+                for new_i, lidx in enumerate(new_mix.selected_indices):
+                    if int(lidx) in old_idx_map:
+                        old_n = old_mix.norms[old_idx_map[int(lidx)]]
+                        new_mix.norms[new_i].load_state_dict(old_n.state_dict())
+                        copied_norm_indices.append(int(lidx))
+
+        model.head = new_head
+        model.config.head_width = t_width
+        model.config.sab_heads = t_heads
+        model.config.sab_ffn = t_ffn
+        model.config.scalar_mix_stride = t_stride
+        model.config.per_type_scalar_mix = t_per_type
+        info["head_rebuilt"] = True
+        info["head_width"] = t_width
+        info["sab_heads"] = t_heads
+        info["sab_ffn"] = t_ffn
+        info["scalar_mix_stride"] = t_stride
+        info["per_type_scalar_mix"] = t_per_type
+        info["copied_scalar_mix_norm_layers"] = copied_norm_indices
+        info["old_head_params"] = sum(p.numel() for p in old_head.parameters())
+        info["new_head_params"] = sum(p.numel() for p in new_head.parameters())
+
+    return info
 
 
 def parsed_example_to_eg2_item(
@@ -306,6 +410,29 @@ def compute_permutation_js_loss(
     return torch.stack(js_terms).mean() if js_terms else torch.zeros((), device=device, dtype=torch.float32)
 
 
+def upsample_text_kd_items(
+    items: Sequence[dict[str, Any]],
+    *,
+    longctx_repeat: int = 1,
+    high_k_repeat: int = 1,
+) -> list[dict[str, Any]]:
+    """Upsample `v21_longctx`/`replay_longctx` and high-K (>=8-way choice) training items."""
+    l_rep = max(1, int(longctx_repeat))
+    k_rep = max(1, int(high_k_repeat))
+    if l_rep == 1 and k_rep == 1:
+        return list(items)
+    out: list[dict[str, Any]] = []
+    for it in items:
+        tag = str(it.get("pack_tag") or it.get("source") or "")
+        is_longctx = ("v21_longctx" in tag) or ("replay_longctx" in tag)
+        is_high_k = (str(it.get("kind") or "").strip().lower() == "choice") and (len(it.get("options") or {}) >= 8)
+        copies = max(l_rep if is_longctx else 1, k_rep if is_high_k else 1)
+        out.append(it)
+        for _ in range(copies - 1):
+            out.append(dict(it))
+    return out
+
+
 def load_english_text_kd_corpus(
     data_root: Path,
     *,
@@ -317,6 +444,8 @@ def load_english_text_kd_corpus(
     filter_english: bool = True,
     include_herb380_v2: bool = False,
     require_kd: bool = True,
+    longctx_repeat: int = 1,
+    high_k_repeat: int = 1,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Load English-primary Stage 1/2/3/allow380/h380v2 + Entity + FailureFamily sharded per rank."""
     items: list[dict[str, Any]] = []
@@ -379,6 +508,7 @@ def load_english_text_kd_corpus(
                             continue
                         if require_kd and item.get("teacher_map") is None:
                             continue
+                        item["pack_tag"] = tag
                         items.append(item)
                         source_counts[tag] = source_counts.get(tag, 0) + 1
             if rank_kept >= rank_cap:
@@ -443,6 +573,7 @@ def load_english_text_kd_corpus(
                             continue
                         if require_kd and item.get("teacher_map") is None:
                             continue
+                        item["pack_tag"] = tag
                         items.append(item)
                         source_counts[tag] = source_counts.get(tag, 0) + 1
                 seen += 1
@@ -461,6 +592,11 @@ def load_english_text_kd_corpus(
     _stream_jsonl("entity_other", data_root / "data_packs/entity_other_v1/train.jsonl", repeat=2)
     _stream_jsonl("failure_family_step_b", data_root / "failure_family_her20_step_b_v1/train.jsonl", repeat=2, use_ff=True)
 
+    items = upsample_text_kd_items(
+        items,
+        longctx_repeat=int(longctx_repeat),
+        high_k_repeat=int(high_k_repeat),
+    )
     rng.shuffle(items)
     return items, source_counts
 
@@ -486,6 +622,13 @@ def build_length_bucketed_batches(
     for it in jittered:
         # Conservative ~2.2 chars/token + 96 prompt/option tokens so code/JSON never bursts VRAM
         est_tok = min(int(max_seq_len), max(64, int(it["approx_chars"] // 2 + 96)))
+        if est_tok > tok_budget:
+            if cur:
+                batches.append(cur)
+                cur = []
+                cur_max_tok = 0
+            batches.append([it])
+            continue
         row_cap = cap_bs if est_tok <= 640 else (max(1, int(med_bs)) if est_tok <= 1280 else max(1, int(long_bs)))
         new_max = max(cur_max_tok, est_tok)
         new_len = len(cur) + 1
@@ -719,6 +862,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-non-english", action="store_true")
     p.add_argument("--include-herb380-v2", action="store_true")
     p.add_argument("--allow-non-kd", action="store_true")
+    p.add_argument("--sliding-window", type=int, default=0)
+    p.add_argument("--head-width", type=int, default=0)
+    p.add_argument("--sab-heads", type=int, default=0)
+    p.add_argument("--sab-ffn", type=int, default=0)
+    p.add_argument("--scalar-mix-stride", type=int, default=0)
+    p.add_argument("--per-type-scalar-mix", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--longctx-repeat", type=int, default=1)
+    p.add_argument("--high-k-repeat", type=int, default=1)
     return p
 
 
@@ -756,8 +907,20 @@ def main(argv: list[str] | None = None) -> int:
     model.config.cal_a = [0.0, 0.0, 0.0]
     model.config.cal_b = [0.0, 0.0, 0.0]
 
+    leverA_arch = configure_leverA_architecture(
+        model,
+        sliding_window=int(args.sliding_window),
+        head_width=int(args.head_width),
+        sab_heads=int(args.sab_heads),
+        sab_ffn=int(args.sab_ffn),
+        scalar_mix_stride=int(args.scalar_mix_stride),
+        per_type_scalar_mix=args.per_type_scalar_mix,
+    )
+
     if args.grad_checkpoint and hasattr(model.backbone.language_model, "gradient_checkpointing_enable"):
         model.backbone.language_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if hasattr(model.backbone.language_model, "config"):
+            model.backbone.language_model.config.use_cache = False
 
     param_counts = configure_eg2_text_only_trainable(model)
     param_groups = build_eg2_param_groups(
@@ -791,6 +954,8 @@ def main(argv: list[str] | None = None) -> int:
         filter_english=not bool(args.include_non_english),
         include_herb380_v2=bool(args.include_herb380_v2),
         require_kd=not bool(args.allow_non_kd),
+        longctx_repeat=int(args.longctx_repeat),
+        high_k_repeat=int(args.high_k_repeat),
     )
     if not items:
         raise RuntimeError(f"Rank {rank}: loaded zero English training items from {args.data_root}")
@@ -798,7 +963,8 @@ def main(argv: list[str] | None = None) -> int:
     if rank == 0:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         print(
-            f"[eg2_text_kd] world={world_size} rank0_items={len(items)} trainable={param_counts} sources={source_counts}",
+            f"[eg2_text_kd] world={world_size} rank0_items={len(items)} trainable={param_counts} "
+            f"leverA_arch={leverA_arch} sources={source_counts}",
             flush=True,
         )
 
@@ -928,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
             "world_size": world_size,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "trainable_counts": param_counts,
+            "leverA_arch": leverA_arch,
             "rank0_items": len(items),
             "rank0_sources": source_counts,
             "final_stats": agg_stats,

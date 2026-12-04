@@ -11,15 +11,23 @@ import torch
 
 from scripts.summarize_di03_english_split import classify_row_language
 from scripts.train_eg2_text_kd import (
+    build_arg_parser,
+    build_length_bucketed_batches,
     compute_text_kd_step_loss,
     configure_eg2_text_only_trainable,
+    configure_leverA_architecture,
     is_english_text_row,
+    parsed_example_to_eg2_item,
+    upsample_text_kd_items,
 )
 from scripts.wise_ft_eg2 import soup_eg2_checkpoints
 from tests.test_di_herb_eg2_engine import _DummyOffsetTokenizer
 from testforge.modeling.herb_embeddinggemma2 import (
     HerbEmbeddingGemma2,
     HerbEmbeddingGemma2Config,
+    build_eg2_param_groups,
+    load_eg2_checkpoint,
+    prepare_eg2_decision_batch,
     save_eg2_checkpoint,
 )
 
@@ -118,3 +126,180 @@ def test_configure_text_only_and_text_kd_step_loss_backward() -> None:
     assert 0.0 <= stats["kd_frac"] <= 1.0
     loss.backward()
     assert any(p.grad is not None for p in model.head.parameters())
+
+
+def test_leverA_head_upgrade_warmstart_sliding_window_and_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import transformers
+    from testforge.core.types import DecisionQuestion, OptionSpec
+    from testforge.training.losses import audit_zero_wd_names
+
+    # 1. Verify opt-in CLI defaults stay unchanged
+    parser = build_arg_parser()
+    def_args = parser.parse_args(["--init-ckpt", "a", "--data-root", "b", "--out-dir", "c"])
+    assert def_args.sliding_window == 0
+    assert def_args.head_width == 0
+    assert def_args.sab_heads == 0
+    assert def_args.sab_ffn == 0
+    assert def_args.scalar_mix_stride == 0
+    assert def_args.per_type_scalar_mix is None
+    assert def_args.longctx_repeat == 1
+    assert def_args.high_k_repeat == 1
+
+    # 2. No-op when Lever A flags remain at default
+    model = _make_tiny_eg2()
+    orig_head = model.head
+    lm = model.backbone.language_model
+    orig_rope_theta = getattr(lm.config, "rope_theta", None)
+    noop_info = configure_leverA_architecture(model)
+    assert noop_info == {"sliding_window_updated": False, "head_rebuilt": False}
+    assert model.head is orig_head
+
+    # 3. Populate recognizable warm-start weights before Lever A upgrade
+    with torch.no_grad():
+        orig_head.span_pool.q_query.fill_(0.25)
+        orig_head.span_pool.o_query.fill_(-0.15)
+        orig_head.log_scale.copy_(torch.tensor([1.1, 1.2, 1.3]))
+        orig_head.card_slope.copy_(torch.tensor([0.2, 0.3, 0.4]))
+        orig_head.lin_gate.copy_(torch.tensor([0.5, 0.6, 0.7]))
+        orig_head.rank_gate.fill_(0.42)
+        # Tiny model has 6 layers; stride=2 -> [1, 3, 5], so norms[2] corresponds to layer 5
+        orig_head.scalar_mix.norms[2].weight.fill_(1.75)
+
+    info = configure_leverA_architecture(
+        model,
+        sliding_window=128,
+        head_width=48,
+        sab_heads=4,
+        sab_ffn=96,
+        scalar_mix_stride=6,
+        per_type_scalar_mix=True,
+    )
+    assert info["sliding_window_updated"] is True
+    assert info["sliding_window"] == 128
+    assert info["head_rebuilt"] is True
+    assert info["copied_scalar_mix_norm_layers"] == [5]
+    assert lm.config.sliding_window == 128
+    assert model.backbone.config.text_config.sliding_window == 128
+    assert getattr(lm.config, "rope_theta", None) == orig_rope_theta
+    for idx, layer in enumerate(lm.layers):
+        if lm.config.layer_types[idx] == "sliding_attention":
+            assert layer.self_attn.sliding_window == 129
+        else:
+            assert layer.self_attn.sliding_window is None
+
+    assert model.head is not orig_head
+    assert model.head.width == 48
+    assert model.head.per_type_scalar_mix is True
+    assert list(model.head.scalar_mix.selected_indices) == [5]
+    assert model.config.head_width == 48
+    assert model.config.sab_heads == 4
+    assert model.config.sab_ffn == 96
+    assert model.config.scalar_mix_stride == 6
+    assert model.config.per_type_scalar_mix is True
+
+    assert torch.allclose(model.head.span_pool.q_query, torch.full_like(model.head.span_pool.q_query, 0.25))
+    assert torch.allclose(model.head.span_pool.o_query, torch.full_like(model.head.span_pool.o_query, -0.15))
+    assert torch.allclose(model.head.log_scale, torch.tensor([1.1, 1.2, 1.3]))
+    assert torch.allclose(model.head.card_slope, torch.tensor([0.2, 0.3, 0.4]))
+    assert torch.allclose(model.head.lin_gate, torch.tensor([0.5, 0.6, 0.7]))
+    assert torch.allclose(model.head.rank_gate, torch.tensor(0.42))
+    assert torch.allclose(model.head.scalar_mix.norms[0].weight, torch.full((32,), 1.75))
+
+    configure_eg2_text_only_trainable(model)
+    param_groups = build_eg2_param_groups(model, lr_trunk=2e-5, lr_towers=0.0, lr_head=4e-4, llrd=0.92)
+    assert audit_zero_wd_names(param_groups) == []
+
+    # Save & reload checkpoint round-trip preserves backbone sliding_window & herb_eg2_config
+    saved_dir = save_eg2_checkpoint(model, tmp_path / "leverA_ckpt")
+    bb_cfg = json.loads((saved_dir / "backbone" / "config.json").read_text(encoding="utf-8"))
+    eg2_cfg = json.loads((saved_dir / "herb_eg2_config.json").read_text(encoding="utf-8"))
+    assert bb_cfg["text_config"]["sliding_window"] == 128
+    assert eg2_cfg["head_width"] == 48
+    assert eg2_cfg["sab_heads"] == 4
+    assert eg2_cfg["sab_ffn"] == 96
+    assert eg2_cfg["scalar_mix_stride"] == 6
+    assert eg2_cfg["per_type_scalar_mix"] is True
+
+    proc = _DummyOffsetTokenizer()
+    monkeypatch.setattr(transformers.AutoProcessor, "from_pretrained", staticmethod(lambda *a, **kw: proc))
+    reloaded, _ = load_eg2_checkpoint(saved_dir, device="cpu")
+    assert reloaded.backbone.language_model.config.sliding_window == 128
+    assert reloaded.config.head_width == 48
+    assert reloaded.config.per_type_scalar_mix is True
+    for idx, layer in enumerate(reloaded.backbone.language_model.layers):
+        if reloaded.backbone.language_model.config.layer_types[idx] == "sliding_attention":
+            assert layer.self_attn.sliding_window == 129
+        else:
+            assert layer.self_attn.sliding_window is None
+
+    batch = prepare_eg2_decision_batch(
+        proc,
+        [{"state": "Invoice 42", "question": "Approve?", "options": {"false": "No", "true": "Yes"}, "kind": "noul"}],
+    )
+    model.eval()
+    reloaded.eval()
+    with torch.no_grad():
+        out_orig = model(
+            mode="decisions",
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+        )["logits"]
+        out_rel = reloaded(
+            mode="decisions",
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+        )["logits"]
+        assert torch.allclose(out_orig, out_rel, atol=0.0)
+
+    # 4. max_state_chars=0 disables hard_cap while positive cap filters oversized states
+    dq = DecisionQuestion(
+        qid="q0",
+        kind="choice",
+        prompt="Select bucket",
+        options=[
+            OptionSpec(id="a", label="A", description="A"),
+            OptionSpec(id="b", label="B", description="B"),
+        ],
+        target_probs=[1.0, 0.0],
+    )
+    long_ex = {"question": dq, "raw_state": "x" * 35000, "state_text": "x" * 35000, "source": "v21"}
+    assert parsed_example_to_eg2_item(long_ex, max_state_chars=9000) is None
+    kept_long = parsed_example_to_eg2_item(long_ex, max_state_chars=0)
+    assert kept_long is not None and len(kept_long["state"]) == 35000
+
+    # 5. Upsampling repeats (--longctx-repeat & --high-k-repeat) and 16K single-item batch retention
+    raw_items = [
+        {"id": "v21", "pack_tag": "v21_longctx", "kind": "choice", "options": {"a": "A", "b": "B"}, "approx_chars": 36000},
+        {"id": "rep", "pack_tag": "replay_longctx", "kind": "noul", "options": {"false": "No", "true": "Yes"}, "approx_chars": 16000},
+        {"id": "hk", "pack_tag": "v55_allow380_500k", "kind": "choice", "options": {f"k{i}": str(i) for i in range(10)}, "approx_chars": 400},
+        {"id": "sc8", "pack_tag": "v55_allow380_500k", "kind": "score", "options": {f"k{i}": str(i) for i in range(8)}, "approx_chars": 400},
+        {"id": "std", "pack_tag": "stage1_v19", "kind": "choice", "options": {"a": "A", "b": "B"}, "approx_chars": 300},
+    ]
+    up = upsample_text_kd_items(raw_items, longctx_repeat=3, high_k_repeat=2)
+    ids = [it["id"] for it in up]
+    assert ids.count("v21") == 3
+    assert ids.count("rep") == 3
+    assert ids.count("hk") == 2
+    assert ids.count("sc8") == 1
+    assert ids.count("std") == 1
+
+    # Even when est_tok (16384) > max_batch_tokens (8000), single long items must not be dropped
+    batches = build_length_bucketed_batches(
+        up,
+        rng=random.Random(11),
+        short_bs=8,
+        med_bs=4,
+        long_bs=2,
+        max_batch_tokens=8000,
+        max_seq_len=16384,
+    )
+    flat_ids = [it["id"] for b in batches for it in b]
+    assert sorted(flat_ids) == sorted(ids)
+    v21_batches = [b for b in batches if any(it["id"] == "v21" for it in b)]
+    assert len(v21_batches) == 3 and all(len(b) == 1 for b in v21_batches)
