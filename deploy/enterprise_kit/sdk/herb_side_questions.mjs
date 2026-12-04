@@ -53,19 +53,46 @@ function solveLinearSystem(matrix, rhs) {
   return aug.map((row) => row[n]);
 }
 
+export function hasExplicitCriteria(criteria) {
+  if (!criteria || typeof criteria !== "object" || Array.isArray(criteria)) {
+    return false;
+  }
+  const rawTrue = criteria.true;
+  const rawFalse = criteria.false;
+  return Boolean(
+    typeof rawTrue === "string" &&
+      rawTrue.trim() &&
+      typeof rawFalse === "string" &&
+      rawFalse.trim()
+  );
+}
+
+function warnMissingExplicitCriteria(qid) {
+  if (typeof console !== "undefined" && typeof console.warn === "function") {
+    console.warn(
+      `SideQuestion '${qid}' was constructed without explicit opposing criteria ({ true: ..., false: ... }); Herb falls back to generic truth/falsity labels, which can cause polarity collapse on negated or contrasting side questions.`
+    );
+  }
+}
+
 export function coerceSideQuestion(item, defaultId) {
   if (typeof item === "string") {
+    warnMissingExplicitCriteria(defaultId);
     return { id: defaultId, type: "noul", instructions: item };
   }
   if (!item || typeof item !== "object") {
     throw new TypeError(`Unsupported side-question specification: ${typeof item}`);
   }
   const qid = String(item.id ?? item.key ?? defaultId);
+  const criteria = item.criteria ? { ...item.criteria } : undefined;
+  if (!hasExplicitCriteria(criteria)) {
+    warnMissingExplicitCriteria(qid);
+  }
   return {
     id: qid,
     type: "noul",
     instructions: String(item.instructions),
-    ...(item.criteria ? { criteria: { ...item.criteria } } : {}),
+    ...(criteria ? { criteria } : {}),
     ...(item.adapter !== undefined ? { adapter: item.adapter } : {}),
     ...(item.includeEvidenceSpan !== undefined || item.include_evidence_span !== undefined
       ? { includeEvidenceSpan: Boolean(item.includeEvidenceSpan ?? item.include_evidence_span) }
@@ -301,6 +328,9 @@ export class HerbSideQuestionsRunner {
       this.sideQuestions.push(sq);
     });
     this.questionKeys = [this.mainKey, ...this.sideQuestions.map((q) => q.id)];
+    this.questionsWithoutExplicitCriteria = [this.mainQuestion, ...this.sideQuestions]
+      .filter((q) => !hasExplicitCriteria(q.criteria))
+      .map((q) => q.id);
     this.model = options.model ?? "herb-150m";
     this.adapter = options.adapter;
     this.includeEvidenceSpan = Boolean(options.includeEvidenceSpan ?? false);

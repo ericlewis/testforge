@@ -61,6 +61,8 @@ export interface SideQuestionsRunnerOptions extends SystemOneClientOptions {
   combiner?: SideQuestionCombiner;
 }
 
+export declare function hasExplicitCriteria(criteria: Record<string, string> | null | undefined): boolean;
+
 export declare function coerceSideQuestion(item: SideQuestionInput, defaultId: string): SideQuestionSpec;
 
 export declare class SideQuestionCombiner {
@@ -98,6 +100,7 @@ export declare class HerbSideQuestionsRunner {
   readonly mainQuestion: SideQuestionSpec;
   readonly sideQuestions: SideQuestionSpec[];
   readonly questionKeys: string[];
+  readonly questionsWithoutExplicitCriteria: string[];
   readonly client: SystemOneClient;
   combiner: SideQuestionCombiner;
   constructor(

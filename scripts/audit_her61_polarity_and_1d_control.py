@@ -48,7 +48,9 @@ from scripts.replay_side_questions_dev import (  # noqa: E402
     _run_separate_example,
     build_bundle_questions_variant,
     build_separate_question_payloads,
+    compute_pearson_matrix,
     compute_selective_risk_at_coverage,
+    exact_mcnemar_test,
     load_when2call_disjoint_dev_split,
     summarize_arm_metrics,
     summarize_latencies,
@@ -243,90 +245,6 @@ def build_single_tool_minimal_pairs() -> list[dict[str, Any]]:
     return pairs
 
 
-def exact_mcnemar_test(
-    ref_probs: Sequence[float],
-    cmp_probs: Sequence[float],
-    labels: Sequence[bool],
-    *,
-    threshold: float = 0.5,
-) -> dict[str, Any]:
-    """Compute discordant counts (`fixed` vs `introduced`) and exact two-sided McNemar p-value."""
-    if not (len(ref_probs) == len(cmp_probs) == len(labels)):
-        raise ValueError("ref_probs, cmp_probs, and labels must have equal length")
-    both_correct = 0
-    both_wrong = 0
-    fixed = 0       # ref wrong, cmp right
-    introduced = 0  # ref right, cmp wrong
-
-    for pr, pc, y in zip(ref_probs, cmp_probs, labels):
-        y_b = bool(y)
-        r_ok = (float(pr) >= threshold) == y_b
-        c_ok = (float(pc) >= threshold) == y_b
-        if r_ok and c_ok:
-            both_correct += 1
-        elif (not r_ok) and (not c_ok):
-            both_wrong += 1
-        elif (not r_ok) and c_ok:
-            fixed += 1
-        else:
-            introduced += 1
-
-    n_disc = fixed + introduced
-    if n_disc == 0:
-        p_val = 1.0
-    else:
-        m = min(fixed, introduced)
-        two_sided = 2.0 * math.ldexp(sum(math.comb(n_disc, i) for i in range(m + 1)), -n_disc)
-        p_val = min(1.0, two_sided)
-
-    return {
-        "n": len(labels),
-        "both_correct": both_correct,
-        "both_wrong": both_wrong,
-        "fixed": fixed,
-        "introduced": introduced,
-        "net_gain": fixed - introduced,
-        "discordant_total": n_disc,
-        "exact_two_sided_p": round(p_val, 8),
-    }
-
-
-def compute_pearson_matrix(
-    rows: Sequence[Mapping[str, float]],
-    keys: Sequence[str],
-) -> dict[str, Any]:
-    """Compute exact NxN pairwise Pearson correlation matrix plus sq_2 & sq_3 >= 0.5 overlap."""
-    cols = {k: [float(r[k]) for r in rows] for k in keys}
-    means = {k: statistics.fmean(vals) for k, vals in cols.items()}
-
-    def _corr(a: Sequence[float], b: Sequence[float], ma: float, mb: float) -> float:
-        num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
-        da = sum((x - ma) ** 2 for x in a)
-        db = sum((y - mb) ** 2 for y in b)
-        den = math.sqrt(da * db)
-        return round(num / den, 6) if den > 0.0 else 0.0
-
-    matrix: dict[str, dict[str, float]] = {}
-    for ki in keys:
-        matrix[ki] = {kj: _corr(cols[ki], cols[kj], means[ki], means[kj]) for kj in keys}
-
-    n = len(rows)
-    both_sq2_sq3_ge_05 = (
-        sum(1 for r in rows if float(r["sq_2"]) >= 0.5 and float(r["sq_3"]) >= 0.5)
-        if ("sq_2" in cols and "sq_3" in cols)
-        else 0
-    )
-    return {
-        "n": n,
-        "keys": list(keys),
-        "means": {k: round(means[k], 6) for k in keys},
-        "ge_05_counts": {k: sum(1 for v in cols[k] if v >= 0.5) for k in keys},
-        "sq2_and_sq3_both_ge_05_count": both_sq2_sq3_ge_05,
-        "sq2_and_sq3_both_ge_05_rate": round(both_sq2_sq3_ge_05 / n, 6) if n else 0.0,
-        "pearson_matrix": matrix,
-    }
-
-
 def _make_runner(
     *,
     base_url: str,
@@ -336,16 +254,18 @@ def _make_runner(
     suite = REPLAY_QUESTION_SUITES["when2call_tool"]
     side_qs: list[SideQuestion] = []
     for q in suite["side_questions"]:
-        if explicit_criteria and q.id in EXPLICIT_SQ_CRITERIA:
+        if explicit_criteria:
+            crit = EXPLICIT_SQ_CRITERIA.get(q.id) or q.criteria
             side_qs.append(
                 SideQuestion(
                     id=q.id,
                     instructions=q.instructions,
-                    criteria=dict(EXPLICIT_SQ_CRITERIA[q.id]),
+                    criteria=dict(crit) if crit is not None else None,
                 )
             )
         else:
-            side_qs.append(q)
+            # Intentional omit-criteria control matching historical pre-fix behavior.
+            side_qs.append(SideQuestion(id=q.id, instructions=q.instructions, criteria=None))
     return HerbSideQuestionsRunner(
         main_question=suite["main"],
         side_questions=side_qs,

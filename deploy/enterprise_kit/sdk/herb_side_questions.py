@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -86,6 +87,20 @@ def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
     return [aug[i][n] for i in range(n)]
 
 
+def has_explicit_criteria(criteria: Mapping[str, Any] | None) -> bool:
+    """Return True iff `criteria` supplies non-empty opposing `true` and `false` labels."""
+    if not isinstance(criteria, Mapping):
+        return False
+    raw_true = criteria.get("true")
+    raw_false = criteria.get("false")
+    return bool(
+        isinstance(raw_true, str)
+        and raw_true.strip()
+        and isinstance(raw_false, str)
+        and raw_false.strip()
+    )
+
+
 @dataclass(frozen=True)
 class SideQuestion:
     """Single typed `noul` question used as either `main` or a decomposing side question."""
@@ -96,6 +111,22 @@ class SideQuestion:
     adapter: str | None = None
     include_evidence_span: bool | None = None
     evidence_target: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.has_explicit_criteria:
+            warnings.warn(
+                f"SideQuestion {self.id!r} was constructed without explicit opposing "
+                "criteria={'true': ..., 'false': ...}. Herb falls back to generic "
+                "truth/falsity labels, which can cause polarity collapse on negated "
+                "or contrasting side questions.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+    @property
+    def has_explicit_criteria(self) -> bool:
+        """Whether explicit opposing `true` and `false` criteria strings are attached."""
+        return has_explicit_criteria(self.criteria)
 
     def to_question_dict(
         self,
@@ -516,6 +547,9 @@ class HerbSideQuestionsRunner:
             self.side_questions.append(sq)
 
         self.question_keys = [self.main_key] + [sq.id for sq in self.side_questions]
+        self.questions_without_explicit_criteria: tuple[str, ...] = tuple(
+            q.id for q in self.all_questions() if not q.has_explicit_criteria
+        )
         self.combiner = combiner or SideQuestionCombiner(question_keys=self.question_keys)
         if not self.combiner.question_keys:
             self.combiner.question_keys = list(self.question_keys)
@@ -854,4 +888,5 @@ __all__ = [
     "SideQuestionResult",
     "SideQuestionsNoul",
     "coerce_side_question",
+    "has_explicit_criteria",
 ]
