@@ -31,6 +31,8 @@ ALLOWED_HOST_TAG = "tag:rex-spark-allowed"
 RESERVED_HOST_TAG = "tag:reserved-hands-off"
 
 DEFAULT_WORKER_IDENTITY_FILE = "~/.ssh/rex_worker_canary_ed25519"
+DEFAULT_WORKER_KNOWN_HOSTS_FILE = "~/.ssh/rex_worker_known_hosts"
+DEFAULT_SSH_PORT = 22
 
 CANARY_ALLOWED_HOSTS: tuple[str, ...] = (
     "banana",
@@ -49,16 +51,49 @@ RESERVED_HANDS_OFF_TARGETS: tuple[str, ...] = (
 _RESERVED_PATTERN = re.compile(r"(?:^|[^a-z0-9])(?:bolt|breeze)(?:$|[^a-z0-9])|bolt|breeze")
 
 
-def _normalize_target_host(host: str) -> str:
-    """Strip scheme, userinfo, port, path, query, and lowercase without leaking secrets."""
+def _split_host_and_port(host: str) -> tuple[str, int | None, bool]:
+    """Extract normalized target host and optional port without leaking userinfo."""
     text = host.strip().lower()
     if "://" in text:
         text = text.split("://", 1)[1]
     if "@" in text:
         text = text.rsplit("@", 1)[1]
-    text = text.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0]
-    text = text.split(":", 1)[0]
-    return text.strip()
+    text = text.split("?", 1)[0].split("#", 1)[0].split("/", 1)[0].strip()
+    if not text:
+        return "", None, False
+
+    port_str: str | None = None
+    if text.startswith("["):
+        if "]:" in text:
+            host_part, port_str = text[1:].split("]:", 1)
+        elif text.endswith("]"):
+            host_part = text[1:-1]
+        else:
+            return "", None, False
+    elif text.count(":") == 1:
+        host_part, port_str = text.split(":", 1)
+    else:
+        host_part = text
+
+    host_part = host_part.strip()
+    if not host_part:
+        return "", None, False
+
+    if port_str is not None:
+        if not port_str.isdigit():
+            return host_part, None, False
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            return host_part, None, False
+        return host_part, port_num, True
+
+    return host_part, None, True
+
+
+def _normalize_target_host(host: str) -> str:
+    """Strip scheme, userinfo, port, path, query, and lowercase without leaking secrets."""
+    norm_host, _, _ = _split_host_and_port(host)
+    return norm_host
 
 
 def _is_reserved_target(norm_host: str) -> bool:
@@ -111,6 +146,7 @@ def build_tailscale_acl_canary() -> dict[str, Any]:
 def render_worker_ssh_config(
     *,
     identity_file: str = DEFAULT_WORKER_IDENTITY_FILE,
+    user_known_hosts_file: str = DEFAULT_WORKER_KNOWN_HOSTS_FILE,
     worker_user: str = WORKER_SSH_PRINCIPAL,
 ) -> str:
     """Render fail-closed worker ssh_config independent of scripts/rex_fleet.py."""
@@ -132,6 +168,8 @@ def render_worker_ssh_config(
         f"    User {worker_user}",
         "    IdentitiesOnly yes",
         f"    IdentityFile {identity_file}",
+        f"    UserKnownHostsFile {user_known_hosts_file}",
+        "    StrictHostKeyChecking yes",
         "    BatchMode yes",
         "    ConnectTimeout 10",
         "",
@@ -152,6 +190,7 @@ def render_worker_ssh_config(
 def build_canary_policy(
     *,
     identity_file: str = DEFAULT_WORKER_IDENTITY_FILE,
+    user_known_hosts_file: str = DEFAULT_WORKER_KNOWN_HOSTS_FILE,
 ) -> dict[str, Any]:
     """Build combined dry-canary policy bundle (Tailscale ACL + ssh_config + node tags)."""
     return {
@@ -165,16 +204,62 @@ def build_canary_policy(
         }
         | {host: RESERVED_HOST_TAG for host in RESERVED_HANDS_OFF_TARGETS},
         "tailscale_acl": build_tailscale_acl_canary(),
-        "worker_ssh_config": render_worker_ssh_config(identity_file=identity_file),
+        "worker_ssh_config": render_worker_ssh_config(
+            identity_file=identity_file,
+            user_known_hosts_file=user_known_hosts_file,
+        ),
     }
 
 
-def _resolve_acl_dst_ports(acl_rule: Mapping[str, Any]) -> set[str]:
-    targets: set[str] = set()
+def _port_matches_spec(port: int, port_spec: str) -> bool:
+    """Match an integer TCP port against Tailscale ACL destination port specs."""
+    spec = port_spec.strip()
+    if spec == "*":
+        return True
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            bounds = token.split("-", 1)
+            if bounds[0].isdigit() and bounds[1].isdigit():
+                low, high = int(bounds[0]), int(bounds[1])
+                if low <= port <= high:
+                    return True
+        elif token.isdigit() and int(token) == port:
+            return True
+    return False
+
+
+def _acl_rule_matches_target_port(acl_rule: Mapping[str, Any], host_tag: str, port: int) -> bool:
+    """Return True iff the Tailscale ACL rule allows `(host_tag, port)`."""
+    norm_tag = host_tag.strip().lower()
     for dst in acl_rule.get("dst", ()):
-        if isinstance(dst, str):
-            targets.add(dst.rsplit(":", 1)[0])
-    return targets
+        if not isinstance(dst, str) or ":" not in dst:
+            continue
+        target, port_spec = dst.rsplit(":", 1)
+        norm_target = target.strip().lower()
+        if norm_target not in ("*", norm_tag):
+            continue
+        if _port_matches_spec(port, port_spec):
+            return True
+    return False
+
+
+def _matches_ssh_host_patterns(norm_host: str, patterns: Sequence[str]) -> bool:
+    """OpenSSH Host pattern semantics: >=1 positive match AND 0 negated `!pattern` vetoes."""
+    matched_positive = False
+    for pat in patterns:
+        raw = pat.strip().lower()
+        if not raw:
+            continue
+        if raw.startswith("!"):
+            neg_pat = raw[1:]
+            if neg_pat and fnmatch.fnmatchcase(norm_host, neg_pat):
+                return False
+        elif fnmatch.fnmatchcase(norm_host, raw):
+            matched_positive = True
+    return matched_positive
 
 
 def evaluate_ssh_config(host: str, ssh_config_text: str) -> dict[str, Any]:
@@ -195,7 +280,7 @@ def evaluate_ssh_config(host: str, ssh_config_text: str) -> dict[str, Any]:
         key, val = parts[0].lower(), parts[1].strip()
         if key == "host":
             patterns = val.split()
-            in_matching_block = any(fnmatch.fnmatchcase(norm, pat.lower()) for pat in patterns)
+            in_matching_block = _matches_ssh_host_patterns(norm, patterns)
         elif in_matching_block and key not in options:
             options[key] = val
 
@@ -220,13 +305,39 @@ def evaluate_worker_access(
     principal: str,
     host: str,
     policy: Mapping[str, Any] | None = None,
+    *,
+    port: int | None = None,
 ) -> dict[str, Any]:
-    """Evaluate `(principal, host)` against Tailscale ACL + transport ssh_config canary policy."""
+    """Evaluate `(principal, host[, port])` against Tailscale ACL + transport ssh_config canary policy."""
     pol = build_canary_policy() if policy is None else policy
     norm_principal = principal.strip().lower()
-    norm_host = _normalize_target_host(host)
+    norm_host, host_port, host_port_valid = _split_host_and_port(host)
     if not norm_principal or not norm_host:
         return {"decision": "DENY", "reason": "empty_principal_or_host"}
+
+    if not host_port_valid:
+        return {
+            "decision": "DENY",
+            "reason": "invalid_target_port",
+            "principal": norm_principal,
+            "host": norm_host,
+        }
+
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            return {
+                "decision": "DENY",
+                "reason": "invalid_target_port",
+                "principal": norm_principal,
+                "host": norm_host,
+            }
+        if host_port is not None and port != host_port:
+            return {
+                "decision": "DENY",
+                "reason": "conflicting_target_port",
+                "principal": norm_principal,
+                "host": norm_host,
+            }
 
     if norm_principal == HUMAN_PRINCIPAL.lower():
         acls = pol.get("tailscale_acl", {}).get("acls", ())
@@ -268,15 +379,36 @@ def evaluate_worker_access(
             "host": norm_host,
         }
 
-    acl_allowed = False
-    for rule in pol.get("tailscale_acl", {}).get("acls", ()):
-        if (
-            rule.get("action") == "accept"
-            and WORKER_TAG in rule.get("src", ())
-            and host_tag in _resolve_acl_dst_ports(rule)
-        ):
-            acl_allowed = True
-            break
+    ssh_res = evaluate_ssh_config(norm_host, str(pol.get("worker_ssh_config", "")))
+    if ssh_res["decision"] != "ALLOW":
+        return {
+            "decision": "DENY",
+            "reason": f"transport_layer_{ssh_res['reason']}",
+            "principal": WORKER_TAG,
+            "host": norm_host,
+        }
+
+    effective_port = port if port is not None else host_port
+    if effective_port is None:
+        cfg_port_raw = ssh_res["options"].get("port")
+        if cfg_port_raw is not None:
+            if not cfg_port_raw.isdigit() or not (1 <= int(cfg_port_raw) <= 65535):
+                return {
+                    "decision": "DENY",
+                    "reason": "invalid_ssh_config_port",
+                    "principal": WORKER_TAG,
+                    "host": norm_host,
+                }
+            effective_port = int(cfg_port_raw)
+        else:
+            effective_port = DEFAULT_SSH_PORT
+
+    acl_allowed = any(
+        rule.get("action") == "accept"
+        and WORKER_TAG in rule.get("src", ())
+        and _acl_rule_matches_target_port(rule, host_tag, effective_port)
+        for rule in pol.get("tailscale_acl", {}).get("acls", ())
+    )
 
     ssh_allowed = any(
         rule.get("action") == "accept"
@@ -289,18 +421,10 @@ def evaluate_worker_access(
     if not (acl_allowed and ssh_allowed):
         return {
             "decision": "DENY",
-            "reason": "default_deny_acl_rejects_tag",
+            "reason": "default_deny_acl_rejects_tag_or_port",
             "principal": WORKER_TAG,
             "host": norm_host,
-        }
-
-    ssh_res = evaluate_ssh_config(norm_host, str(pol.get("worker_ssh_config", "")))
-    if ssh_res["decision"] != "ALLOW":
-        return {
-            "decision": "DENY",
-            "reason": f"transport_layer_{ssh_res['reason']}",
-            "principal": WORKER_TAG,
-            "host": norm_host,
+            "port": effective_port,
         }
 
     return {
@@ -308,6 +432,7 @@ def evaluate_worker_access(
         "reason": "scoped_worker_canary_allow",
         "principal": WORKER_TAG,
         "host": norm_host,
+        "port": effective_port,
         "host_tag": host_tag,
     }
 
@@ -330,6 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_eval = sub.add_parser("evaluate", help="Evaluate (principal, host) against dry-canary policy.")
     p_eval.add_argument("--principal", default=WORKER_TAG, help=f"Principal (default: {WORKER_TAG}).")
     p_eval.add_argument("--host", required=True, help="Target host to evaluate.")
+    p_eval.add_argument("--port", type=int, default=None, help="Optional explicit TCP port (default: SSH config Port or 22).")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     policy = build_canary_policy()
@@ -343,7 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(policy, indent=2))
         return 0
 
-    result = evaluate_worker_access(args.principal, args.host, policy)
+    result = evaluate_worker_access(args.principal, args.host, policy, port=args.port)
     print(json.dumps(result, indent=2))
     return 0 if result["decision"] == "ALLOW" else 2
 

@@ -399,6 +399,13 @@ def test_main_dry_run_never_invokes_subprocess(
     hosts_pos_argv = json.loads(capsys.readouterr().out)
     assert hosts_flag_argv == hosts_pos_argv == ["rex", "hosts", "check", "banana"]
 
+    assert rex_fleet.main(["hosts", "check", "--json", "banana", "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["rex", "hosts", "check", "--json", "banana"]
+    assert rex_fleet.main(["hosts", "--check", "--json", "banana", "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["rex", "hosts", "check", "--json", "banana"]
+
+    assert rex_fleet.main(["hosts", "check"]) == 2
+    assert "requires explicit" in capsys.readouterr().err
     assert rex_fleet.main(["hosts", "--check"]) == 2
     assert "requires explicit" in capsys.readouterr().err
     assert rex_fleet.main(["run", "--host", "codex-bolt", "--", "echo", "nope"]) == 2
@@ -415,6 +422,14 @@ def test_cli_entrypoint_dry_run_and_validation_errors() -> None:
     )
     assert json.loads(cli_hosts_flag.stdout) == ["rex", "hosts", "check", "banana"]
 
+    cli_hosts_interleaved = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "check", "--json", "banana", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(cli_hosts_interleaved.stdout) == ["rex", "hosts", "check", "--json", "banana"]
+
     cli_hosts_empty = subprocess.run(
         [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "--check"],
         capture_output=True,
@@ -423,6 +438,49 @@ def test_cli_entrypoint_dry_run_and_validation_errors() -> None:
     )
     assert cli_hosts_empty.returncode == 2
     assert "requires explicit" in cli_hosts_empty.stderr
+
+    cli_hosts_pos_empty = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "check", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_hosts_pos_empty.returncode == 2
+    assert "requires explicit" in cli_hosts_pos_empty.stderr
+
+    cli_hosts_uri_creds = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "ssh://user:password@bolt"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_hosts_uri_creds.returncode == 2
+    assert "forbidden" in cli_hosts_uri_creds.stderr
+    assert "password" not in cli_hosts_uri_creds.stderr
+    assert "user" not in cli_hosts_uri_creds.stderr
+    assert "ssh://" not in cli_hosts_uri_creds.stderr
+
+    cli_argparse_uri_creds = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "hosts", "--bogus=ssh://user:password@bolt"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_argparse_uri_creds.returncode == 2
+    assert "password" not in cli_argparse_uri_creds.stderr
+    assert "user" not in cli_argparse_uri_creds.stderr
+    assert "ssh://" not in cli_argparse_uri_creds.stderr
+
+    cli_bad_subcmd_creds = subprocess.run(
+        [sys.executable, str(REX_FLEET_SCRIPT), "ssh://user:password@bolt"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cli_bad_subcmd_creds.returncode == 2
+    assert "password" not in cli_bad_subcmd_creds.stderr
+    assert "user" not in cli_bad_subcmd_creds.stderr
+    assert "ssh://" not in cli_bad_subcmd_creds.stderr
 
     cli_ok = subprocess.run(
         [

@@ -68,6 +68,30 @@ def _sanitize_host_for_error(host: str) -> str:
     return text or "<empty>"
 
 
+_URI_CREDENTIALS_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@'\"]+@")
+_RAW_USERINFO_RE = re.compile(r"(?<![A-Za-z0-9._-])[^\s:@/'\"]+:[^\s@/'\"]+@")
+_ENV_SECRET_RE = re.compile(
+    r"([A-Za-z0-9_]*(?:TOKEN|KEY|SECRET|PASS|AUTH|CREDENTIAL)[A-Za-z0-9_]*)=[^\s'\"]+",
+    re.IGNORECASE,
+)
+
+
+def _scrub_diagnostic_secrets(message: str) -> str:
+    """Scrub URI credentials and secret-like env values before emitting diagnostics."""
+    scrubbed = _URI_CREDENTIALS_RE.sub("<redacted>@", message)
+    scrubbed = _RAW_USERINFO_RE.sub("<redacted>@", scrubbed)
+    return _ENV_SECRET_RE.sub(r"\1=<redacted>", scrubbed)
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that scrubs URI credentials and secrets from CLI error output."""
+
+    def error(self, message: str) -> None:  # pragma: no cover - exercised via CLI tests
+        self.print_usage(sys.stderr)
+        args = {"prog": self.prog, "message": _scrub_diagnostic_secrets(message)}
+        self.exit(2, "%(prog)s: error: %(message)s\n" % args)
+
+
 def is_forbidden_host(host: str) -> bool:
     """Return True if host touches hands-off nodes (`bolt*`, `breeze*`)."""
     raw = host.strip().lower()
@@ -269,17 +293,7 @@ def build_wait_argv(
     return argv
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Guarded Superlogical Rex fleet wrapper (hub + 6 non-reserved DGX Sparks)."
-    )
-    sub = parser.add_subparsers(dest="subcommand", required=True)
-
-    p_status = sub.add_parser("status", help="Show `rex server status`, `rex ls`, and `rex hosts list`.")
-    p_status.add_argument("--host", default="hub", help="Target host (default: hub).")
-    p_status.add_argument("--dry-run", action="store_true", help="Print exact rex argv lists without running.")
-
-    p_hosts = sub.add_parser("hosts", help="Run `rex hosts list` or `rex hosts check <host>...`.")
+def _configure_hosts_parser(p_hosts: argparse.ArgumentParser) -> None:
     p_hosts.add_argument("--check", action="store_true", help="Alias for `hosts check`.")
     p_hosts.add_argument("--json", action="store_true", help="Output hosts as JSON.")
     p_hosts.add_argument("--dry-run", action="store_true", help="Print exact rex argv list without running.")
@@ -288,6 +302,29 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Sub-action (`list` or `check`) followed by explicit Spark target(s) for `check`.",
     )
+
+
+def _build_hosts_parser() -> argparse.ArgumentParser:
+    parser = _SafeArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} hosts",
+        description="Run `rex hosts list` or `rex hosts check <host>...`.",
+    )
+    _configure_hosts_parser(parser)
+    return parser
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _SafeArgumentParser(
+        description="Guarded Superlogical Rex fleet wrapper (hub + 6 non-reserved DGX Sparks)."
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True, parser_class=_SafeArgumentParser)
+
+    p_status = sub.add_parser("status", help="Show `rex server status`, `rex ls`, and `rex hosts list`.")
+    p_status.add_argument("--host", default="hub", help="Target host (default: hub).")
+    p_status.add_argument("--dry-run", action="store_true", help="Print exact rex argv lists without running.")
+
+    p_hosts = sub.add_parser("hosts", help="Run `rex hosts list` or `rex hosts check <host>...`.")
+    _configure_hosts_parser(p_hosts)
 
     p_run = sub.add_parser("run", help="Launch a guarded command in a Rex pane.")
     p_run.add_argument("--host", default="hub", help="Target host (hub or Spark name).")
@@ -338,8 +375,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "hosts":
+        hosts_parser = _build_hosts_parser()
+        args = hosts_parser.parse_intermixed_args(raw_argv[1:])
+        args.subcommand = "hosts"
+    else:
+        parser = _build_parser()
+        args = parser.parse_args(raw_argv)
 
     try:
         if args.subcommand == "status":
@@ -364,8 +407,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 action = items[0]
                 targets = items[1:]
             elif items:
+                safe_item = _sanitize_host_for_error(items[0])
+                if is_forbidden_host(items[0]):
+                    raise ValueError(
+                        f"Refusing to touch forbidden hands-off target {safe_item!r}; "
+                        "expected `list` or `check <host>...`"
+                    )
                 raise ValueError(
-                    f"Unsupported `hosts` action {items[0]!r}; expected `list` or `check <host>...`"
+                    f"Unsupported `hosts` action {safe_item!r}; expected `list` or `check <host>...`"
                 )
             else:
                 action = "list"
@@ -406,7 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:  # pragma: no cover
             raise ValueError(f"Unknown subcommand: {args.subcommand}")
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_scrub_diagnostic_secrets(str(exc))}", file=sys.stderr)
         return 2
 
     if args.dry_run:
