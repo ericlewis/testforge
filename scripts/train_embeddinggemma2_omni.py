@@ -247,12 +247,24 @@ def _row_dict_to_vision_item(row: Mapping[str, Any], rng: random.Random) -> dict
     )
     if n_imgs > 1:
         state_d = {"images": " ".join(["<image>"] * n_imgs)}
-    elif isinstance(row.get("raw_state"), Mapping):
+    if isinstance(row.get("raw_state"), Mapping):
+        _media_state_keys = {
+            "image",
+            "photo",
+            "picture",
+            "scene",
+            "visual",
+            "images",
+            "images_b64",
+            "image_b64_list",
+            "image_bytes_list",
+            "extra_images_b64",
+            "image_paths",
+        }
         extra_meta = {
             str(k): v
             for k, v in row["raw_state"].items()
-            if str(k).lower() not in ("image", "photo", "picture", "scene", "visual", "images")
-            and "<image>" not in str(v)
+            if str(k).lower() not in _media_state_keys and "<image>" not in str(v)
         }
         if extra_meta:
             state_d = {**state_d, **extra_meta}

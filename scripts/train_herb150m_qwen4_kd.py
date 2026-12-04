@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import random
 import shutil
 import subprocess
 import sys
@@ -35,12 +34,29 @@ from testforge.training.lwf_lab import LwFTrainConfig, fit_bundle_calibrator_on_
 from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     DEFAULT_QWEN4_50K_DIR,
     HERB150M_PROD_BASELINES,
+    aggregate_exclusion_audits,
     estimate_single_gpu_vast_cost,
     load_qwen4_kd_parquet_rows,
+    load_replay_parquet_rows,
     validate_qwen4_50k_recipe,
 )
 
 DEFAULT_RECIPE_PATH = _REPO_ROOT / "configs" / "recipes" / "qwen4_50k_kd_wave1.yaml"
+DEFAULT_REPLAY_PARQUET = Path("~/bucket/ablation_20261129/herb150m_v114_campaign_r2/goal_artifacts/replay_combined_40000.parquet")
+
+
+def _extract_balanced_skill(doc: Mapping[str, Any]) -> float | None:
+    """Extract `balanced_skill` / `decision_index` using explicit `is not None` checks so `0.0` is preserved."""
+    scores_block = doc.get("scores") if isinstance(doc.get("scores"), Mapping) else {}
+    for cand in (
+        doc.get("balanced_skill"),
+        doc.get("decision_index"),
+        scores_block.get("balanced_skill"),
+        scores_block.get("decision_index"),
+    ):
+        if cand is not None and not isinstance(cand, bool):
+            return float(cand)
+    return None
 
 
 def build_wise_ft_blend(base_dir: Path, donor_dir: Path, out_dir: Path, alpha: float) -> Path:
@@ -116,23 +132,89 @@ def run_fixed1k_parity_gate(
         tail = "\n".join((proc.stdout + "\n" + proc.stderr).strip().splitlines()[-20:])
         raise RuntimeError(f"fixed-1k parity gate failed (rc={proc.returncode}):\n{tail}")
 
-    scores_candidates = sorted(out_dir.glob("*scores*.json")) + sorted(out_dir.glob("summary.json"))
+    cand_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+    for p in list(sorted(out_dir.glob("summary.json"))) + list(sorted(out_dir.glob("*scores*.json"))) + list(
+        sorted(out_dir.glob("**/scores.json"))
+    ):
+        rp = p.resolve()
+        if rp not in seen_paths:
+            seen_paths.add(rp)
+            cand_paths.append(p)
+
     measured_di: float | None = None
-    for cand in scores_candidates:
+    metric_source: str | None = None
+    for cand in cand_paths:
         doc = json.loads(cand.read_text(encoding="utf-8"))
-        val = doc.get("decision_index") or (doc.get("scores") or {}).get("balanced_skill")
+        val = _extract_balanced_skill(doc)
         if val is not None:
             measured_di = float(val)
+            metric_source = str(cand)
             break
+
+    if measured_di is None:
+        raise RuntimeError(
+            f"fixed-1k evaluator produced no balanced_skill/decision_index metric in {out_dir} "
+            f"(checked {[str(p) for p in cand_paths]})"
+        )
 
     return {
         "panel_scope": "incomplete_screen_not_official_di",
         "model_dir": str(model_dir),
         "out_dir": str(out_dir),
+        "metric_source": metric_source,
         "baseline_fixed1k_di": float(baseline_fixed1k_di),
         "measured_fixed1k_di": measured_di,
-        "passes_non_regression": bool(measured_di is not None and measured_di >= float(baseline_fixed1k_di)),
+        "passes_non_regression": bool(measured_di >= float(baseline_fixed1k_di)),
     }
+
+
+def _validate_calibration_parquet(val_p: Path) -> int:
+    import pyarrow.parquet as pq
+
+    if not val_p.is_file():
+        raise FileNotFoundError(f"Fail-closed: calibration validation parquet missing: {val_p}")
+    pf = pq.ParquetFile(str(val_p))
+    n_rows = int(pf.metadata.num_rows) if pf.metadata is not None else pq.read_table(str(val_p)).num_rows
+    if n_rows <= 0:
+        raise ValueError(f"Fail-closed: calibration validation parquet is empty (0 rows): {val_p}")
+    return n_rows
+
+
+def _build_optional_firewall_probe(args: argparse.Namespace) -> Any | None:
+    has_fw = any(
+        (
+            args.eval_firewall is not None,
+            args.fixed1k is not None,
+            args.sealed_gate is not None,
+            bool(args.blocked_manifest),
+        )
+    )
+    if not has_fw and not args.blocked_id and not args.blocked_hash:
+        return None
+
+    registry = None
+    if has_fw:
+        from generate_qwen4_kd_pack import build_blocked_registry
+
+        registry = build_blocked_registry(
+            eval_firewall_path=args.eval_firewall,
+            fixed1k_path=args.fixed1k,
+            sealed_gate_path=args.sealed_gate,
+            blocked_manifests=args.blocked_manifest,
+            allow_unprotected_no_firewall=False,
+        )
+    if not args.blocked_id and not args.blocked_hash:
+        return registry
+
+    from testforge.training.qwen4_kd_recipe import _compile_blocked_identity_probe
+
+    probe = _compile_blocked_identity_probe(
+        blocked_eval_index=registry,
+        blocked_ids=args.blocked_id,
+        blocked_hashes=args.blocked_hash,
+    )
+    return probe
 
 
 def _copy_herb_companion_files(base_dir: Path, dst_dir: Path) -> None:
@@ -162,10 +244,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-dir", type=Path, default=Path("~/bucket/ablation_20261129/herb150m_v114_campaign_r2/release_v114_staged"))
     p.add_argument("--kd-parquet", type=Path, action="append", default=[], help="Qwen4 KD Parquet file(s)/dir (defaults to ~/bucket/kd_packs/qwen4_35b_a3b_50k).")
     p.add_argument("--high-k-replay-parquet", type=Path, action="append", default=[], help="Optional >26-way / 120-way High-K + 16K replay Parquet path(s).")
-    p.add_argument("--replay-parquet", type=Path, default=Path("~/bucket/ablation_20261129/herb150m_v114_campaign_r2/goal_artifacts/replay_combined_40000.parquet"))
+    p.add_argument("--replay-parquet", type=Path, default=None, help="Baseline replay Parquet path (defaults to ~/bucket/.../replay_combined_40000.parquet during live runs).")
     p.add_argument("--val-parquet", type=Path, default=Path("~/bucket/eval_cal/v11_val_balanced.parquet"))
     p.add_argument("--eval-dir", type=Path, default=Path("~/bucket/eval_harness/eval"))
     p.add_argument("--kit-dir", type=Path, default=Path("~/bucket/eval_harness/kit"))
+    p.add_argument("--eval-firewall", type=Path, default=None, help="Optional eval_firewall_v1.json for additional ID/text/image exclusion.")
+    p.add_argument("--fixed1k", type=Path, default=None, help="Optional fixed-1k.jsonl(.gz) manifest for row-level firewall exclusion.")
+    p.add_argument("--sealed-gate", type=Path, default=None, help="Optional sealed_gate.jsonl manifest for row-level firewall exclusion.")
+    p.add_argument("--blocked-manifest", type=Path, action="append", default=[], help="Optional extra blocked eval manifest(s).")
+    p.add_argument("--blocked-id", action="append", default=[], help="Optional explicit blocked eval row IDs.")
+    p.add_argument("--blocked-hash", action="append", default=[], help="Optional explicit blocked eval text/image hashes.")
     p.add_argument("--out-dir", type=Path, default=Path("/dev/shm/runs/herb150m_qwen4_50k_kd"))
     p.add_argument("--max-steps", type=int, default=2400)
     p.add_argument("--batch-size", type=int, default=16)
@@ -188,6 +276,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--wise-alphas", default="0.25,0.40,0.60,1.0")
     p.add_argument("--attn-implementation", default="auto", choices=("auto", "sdpa", "flash_attention_2", "flex_attention"))
     p.add_argument("--gpu-tier", default="rtx_5090_1x")
+    p.add_argument("--calibration", action=argparse.BooleanOptionalAction, default=True, help="Fit LogCardinalityTemperatureCalibrator on --val-parquet (fail-closed unless --no-calibration diagnostic override).")
     p.add_argument("--run-fixed1k-gate", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--plan-only", "--dry-run", dest="plan_only", action="store_true", help="Validate recipe, audit available KD Parquets, and print Vast single-GPU estimate at $0.")
     p.add_argument("--seed", type=int, default=20261204)
@@ -201,26 +290,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if violations:
         raise ValueError(f"Recipe validation failed for {args.recipe}: {violations}")
 
+    fw_probe = _build_optional_firewall_probe(args)
     kd_patterns = args.kd_parquet if args.kd_parquet else [DEFAULT_QWEN4_50K_DIR]
-    kd_audit: dict[str, Any] | None = None
-    if args.kd_parquet:
-        _, kd_audit = load_qwen4_kd_parquet_rows(
-            kd_patterns,
-            modality="text",
-            disagreement_policy=args.disagreement_policy,
-            min_valid_mass=args.min_valid_mass,
-        )
-
-    hk_audit: dict[str, Any] | None = None
-    if args.high_k_replay_parquet:
-        _, hk_audit = load_qwen4_kd_parquet_rows(
-            args.high_k_replay_parquet,
-            modality="text",
-            disagreement_policy="wclip",
-            min_valid_mass=0.0,
-            max_rows=args.high_k_replay_rows,
-            seed=args.seed,
-        )
 
     cfg = LwFTrainConfig(
         max_steps=int(args.max_steps),
@@ -245,6 +316,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.plan_only:
+        kd_audit: dict[str, Any] | None = None
+        if args.kd_parquet:
+            _, kd_audit = load_qwen4_kd_parquet_rows(
+                kd_patterns,
+                modality="text",
+                disagreement_policy=args.disagreement_policy,
+                min_valid_mass=args.min_valid_mass,
+                blocked_eval_index=fw_probe,
+            )
+
+        hk_audit: dict[str, Any] | None = None
+        if args.high_k_replay_parquet:
+            _, hk_audit = load_qwen4_kd_parquet_rows(
+                args.high_k_replay_parquet,
+                modality="text",
+                disagreement_policy="wclip",
+                min_valid_mass=0.0,
+                max_rows=args.high_k_replay_rows,
+                seed=args.seed,
+                blocked_eval_index=fw_probe,
+            )
+
+        rep_audit_plan: dict[str, Any] | None = None
+        if args.replay_parquet is not None and int(args.replay_rows) > 0:
+            _, rep_audit_plan = load_replay_parquet_rows(
+                [args.replay_parquet.expanduser()],
+                max_rows=int(args.replay_rows),
+                seed=int(args.seed),
+                blocked_eval_index=fw_probe,
+            )
+
         plan = {
             "plan_only": True,
             "recipe": str(args.recipe),
@@ -256,6 +358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "wise_alphas": [float(x) for x in args.wise_alphas.split(",") if x.strip()],
             "qwen4_text_audit": kd_audit,
             "high_k_replay_audit": hk_audit,
+            "replay_audit": rep_audit_plan,
+            "exclusion_audit": aggregate_exclusion_audits(
+                {"kd": kd_audit, "high_k_replay": hk_audit, "replay": rep_audit_plan}
+            ),
             "vast_single_gpu_estimate": estimate_single_gpu_vast_cost(
                 herb150m_steps=int(args.max_steps),
                 gpu_tier=str(args.gpu_tier),
@@ -264,30 +370,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
-    import pyarrow.parquet as pq
+    val_p = args.val_parquet.expanduser()
+    if args.calibration:
+        _validate_calibration_parquet(val_p)
 
     target_rows, kd_audit_live = load_qwen4_kd_parquet_rows(
         kd_patterns,
         modality="text",
         disagreement_policy=args.disagreement_policy,
         min_valid_mass=args.min_valid_mass,
+        blocked_eval_index=fw_probe,
     )
+    hk_audit_live: dict[str, Any] | None = None
     if args.high_k_replay_parquet:
-        hk_rows, _ = load_qwen4_kd_parquet_rows(
+        hk_rows, hk_audit_live = load_qwen4_kd_parquet_rows(
             args.high_k_replay_parquet,
             modality="text",
             disagreement_policy="wclip",
             min_valid_mass=0.0,
             max_rows=args.high_k_replay_rows,
             seed=args.seed,
+            blocked_eval_index=fw_probe,
         )
         target_rows.extend(hk_rows)
+    if not target_rows:
+        raise ValueError("Fail-closed: 0 target rows survived KD and exclusion filters.")
 
-    rep_path = args.replay_parquet.expanduser()
-    rep_all = pq.read_table(str(rep_path)).to_pylist()
-    rep_idxs = list(range(len(rep_all)))
-    random.Random(int(args.seed)).shuffle(rep_idxs)
-    replay_rows = [rep_all[i] for i in rep_idxs[: int(args.replay_rows)]]
+    replay_rows: list[dict[str, Any]] = []
+    replay_audit_live: dict[str, Any] | None = None
+    if int(args.replay_rows) > 0:
+        rep_p_live = (args.replay_parquet or DEFAULT_REPLAY_PARQUET).expanduser()
+        replay_rows, replay_audit_live = load_replay_parquet_rows(
+            [rep_p_live],
+            max_rows=int(args.replay_rows),
+            seed=int(args.seed),
+            blocked_eval_index=fw_probe,
+        )
+        if not replay_rows:
+            raise ValueError("Fail-closed: 0 replay rows survived row-level exclusion filters.")
+
+    exclusion_audit = aggregate_exclusion_audits(
+        {"kd": kd_audit_live, "high_k_replay": hk_audit_live, "replay": replay_audit_live}
+    )
 
     base_dir = args.base_dir.expanduser()
     out_dir = args.out_dir.expanduser()
@@ -303,7 +427,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     _copy_herb_companion_files(base_dir, raw_donor_dir)
 
     candidates: list[dict[str, Any]] = []
-    val_p = args.val_parquet.expanduser()
     for alpha_str in args.wise_alphas.split(","):
         if not alpha_str.strip():
             continue
@@ -311,7 +434,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         c_dir = raw_donor_dir if abs(alpha - 1.0) <= 1e-6 else build_wise_ft_blend(
             base_dir, raw_donor_dir, out_dir / f"wise_a{int(round(alpha * 100)):03d}", alpha
         )
-        cal_res = fit_bundle_calibrator_on_val(c_dir, val_p) if val_p.is_file() else {"skipped": "val_parquet_missing"}
+        if args.calibration:
+            cal_res = fit_bundle_calibrator_on_val(c_dir, val_p)
+            if (
+                not isinstance(cal_res, Mapping)
+                or cal_res.get("skipped")
+                or ("n_eval" in cal_res and int(cal_res["n_eval"]) <= 0)
+            ):
+                raise RuntimeError(
+                    f"Fail-closed: calibration did not evaluate any validation examples ({cal_res!r}) on {val_p}"
+                )
+        else:
+            cal_res = {"skipped": "disabled_by_diagnostic_flag"}
+
         gate_res = (
             run_fixed1k_parity_gate(
                 c_dir,
@@ -327,16 +462,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         candidates.append({"alpha": alpha, "ckpt_dir": str(c_dir), "calibration": cal_res, "fixed1k_gate": gate_res})
 
+    if args.run_fixed1k_gate:
+        survivors = [c for c in candidates if c["fixed1k_gate"].get("passes_non_regression") is True]
+        best_survivor = (
+            max(survivors, key=lambda c: float(c["fixed1k_gate"]["measured_fixed1k_di"]))
+            if survivors
+            else None
+        )
+        gate_passed = len(survivors) > 0
+        failure_reason = None if gate_passed else "zero_candidates_passed_fixed1k_parity_gate"
+    else:
+        survivors = []
+        best_survivor = None
+        gate_passed = True
+        failure_reason = None
+
     summary = {
         "recipe": str(args.recipe),
         "prod_baselines": HERB150M_PROD_BASELINES,
         "kd_audit": kd_audit_live,
+        "high_k_replay_audit": hk_audit_live,
+        "replay_audit": replay_audit_live,
+        "exclusion_audit": exclusion_audit,
         "train_meta": train_meta,
         "candidates": candidates,
+        "promoted_survivors": [
+            {
+                "alpha": s["alpha"],
+                "ckpt_dir": s["ckpt_dir"],
+                "measured_fixed1k_di": s["fixed1k_gate"]["measured_fixed1k_di"],
+            }
+            for s in survivors
+        ],
+        "num_survivors": len(survivors),
+        "best_survivor": (
+            {
+                "alpha": best_survivor["alpha"],
+                "ckpt_dir": best_survivor["ckpt_dir"],
+                "measured_fixed1k_di": best_survivor["fixed1k_gate"]["measured_fixed1k_di"],
+            }
+            if best_survivor is not None
+            else None
+        ),
+        "gate_passed": gate_passed,
+        "failure_reason": failure_reason,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2))
+    if args.run_fixed1k_gate and not gate_passed:
+        return 2
     return 0
 
 

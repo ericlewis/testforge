@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import io
 import json
 import random
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,7 +24,7 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 from generate_qwen4_kd_pack import QWEN4_KD_PARQUET_SCHEMA, write_parquet_atomic  # noqa: E402
-from testforge.eval.eval_firewall import bytes_sha256  # noqa: E402
+from testforge.eval.eval_firewall import EvalFirewallIndex, bytes_sha256, text_fingerprint  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import HerbEmbeddingGemma2, HerbEmbeddingGemma2Config  # noqa: E402
 from testforge.training.losses import logit_distillation_loss  # noqa: E402
 from testforge.training.qwen4_kd_recipe import (  # noqa: E402
@@ -30,6 +32,7 @@ from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     HERB150M_PROD_BASELINES,
     estimate_single_gpu_vast_cost,
     load_qwen4_kd_parquet_rows,
+    load_replay_parquet_rows,
     validate_qwen4_50k_recipe,
 )
 from testforge.training.train_from_scratch import (  # noqa: E402
@@ -593,3 +596,518 @@ def test_cli_dry_runs_plan_only_zero_cost(tmp_path: Path, capsys: pytest.Capture
     assert out_v["qwen4_vqa_audit"]["admitted"] == 2
     assert out_v["qwen4_text_audit"]["admitted"] == 3
     assert out_v["arm2g_baselines"]["multi_image_box_raw_acc50"] == pytest.approx(0.9750)
+
+
+def _write_replay_mixed_parquet(path: Path, *, leak_state: str, leak_id: str) -> Path:
+    rows = [
+        {
+            "id": "rep_clean_0",
+            "source_family": "replay_clean",
+            "source": "replay_clean",
+            "state": json.dumps({"text": "Standard clean replay example."}),
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": "Is clean?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 0.0, "true": 1.0}}}),
+            "split": "train",
+        },
+        {
+            "id": "rep_clean_1",
+            "source_family": "replay_clean",
+            "source": "replay_clean",
+            "state": json.dumps({"text": "Second clean replay example."}),
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": "Valid?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 0.0, "true": 1.0}}}),
+            "split": "train",
+        },
+        {
+            "id": "rep_blocked_src",
+            "source_family": "fixed1k",
+            "source": "fixed1k",
+            "state": json.dumps({"text": "Leaked fixed1k replay row."}),
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": "Leak?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+            "split": "train",
+        },
+        {
+            "id": "rep_blocked_split",
+            "source_family": "replay_clean",
+            "source": "replay_clean",
+            "state": json.dumps({"text": "Test split replay leak."}),
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": "Leak?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+            "split": "test",
+        },
+        {
+            "id": leak_id,
+            "source_family": "replay_clean",
+            "source": "replay_clean",
+            "state": json.dumps({"text": "Firewall ID leak inside replay."}),
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": "Leak?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+            "split": "train",
+        },
+        {
+            "id": "rep_blocked_hash",
+            "source_family": "replay_clean",
+            "source": "replay_clean",
+            "state": leak_state,
+            "questions": json.dumps({"q0": {"type": "noul", "instructions": "Leak?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+            "split": "train",
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), str(path))
+    return path
+
+
+def _make_qwen4_text_row(
+    row_id: str,
+    *,
+    source: str = "unit_test",
+    split: str = "train",
+    state_obj: Any = None,
+) -> dict[str, Any]:
+    return {
+        "id": row_id,
+        "source_family": source,
+        "source": source,
+        "workflow": "policy_check",
+        "triplet_id": "",
+        "state": json.dumps(state_obj if state_obj is not None else {"status": "ok", "id": row_id}),
+        "questions": json.dumps(
+            {"q0": {"type": "noul", "instructions": "Check policy compliance.", "criteria": {"false": "No", "true": "Yes"}}}
+        ),
+        "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 0.0, "true": 1.0}, "label": "true"}}),
+        "teacher_probs": json.dumps({"q0": {"false": 0.08, "true": 0.92}}),
+        "teacher_logits": json.dumps({"q0": {"false": -2.44, "true": -0.08}}),
+        "target_models": "herb-150m",
+        "modality": "text",
+        "split": split,
+        "license": "apache-2.0",
+        "license_tier": "commercial_clean",
+        "kd_mode": "1tok_logprob",
+        "teacher_model": "Qwen4-35B-A3B",
+        "valid_mass": 0.999,
+        "cot_trace": "",
+        "teacher_agrees_with_gold": True,
+        "question_type": "noul",
+        "num_options": 2,
+        "image_bytes": None,
+        "image_sha256": None,
+        "infonce_caption": None,
+    }
+
+
+def _stub_herb150m_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    alpha_to_summary: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    import train_herb150m_qwen4_kd as h150_mod
+
+    state: dict[str, Any] = {"cal_calls": [], "captured_target_rows": None, "captured_replay_rows": None}
+    base_dir = tmp_path / "base_ckpt"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    eval_dir = tmp_path / "eval_dir"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    kit_dir = tmp_path / "kit_dir"
+    kit_dir.mkdir(parents=True, exist_ok=True)
+    state["base_dir"] = base_dir
+    state["eval_dir"] = eval_dir
+    state["kit_dir"] = kit_dir
+
+    def _fake_train(base_arg, target_rows, replay_rows, cfg, out_dir, **kwargs):
+        state["captured_target_rows"] = list(target_rows)
+        state["captured_replay_rows"] = list(replay_rows)
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        return {"steps": cfg.max_steps, "target_rows": len(target_rows), "replay_rows": len(replay_rows)}
+
+    def _fake_blend(base_arg, donor_dir, out_dir, alpha):
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        return Path(out_dir)
+
+    def _fake_cal(c_dir, val_p):
+        state["cal_calls"].append({"ckpt_dir": str(c_dir), "val_parquet": str(val_p)})
+        return {"n_eval": 16, "cal_a": [0.1, 0.1, 0.1], "cal_b": [0.0, 0.0, 0.0]}
+
+    def _fake_subprocess_run(cmd, **kwargs):
+        eval_out = Path(cmd[cmd.index("--out-dir") + 1])
+        eval_out.mkdir(parents=True, exist_ok=True)
+        matched_tag = next((k for k in alpha_to_summary if k in eval_out.name), None)
+        assert matched_tag is not None, f"Unexpected eval out dir {eval_out.name}"
+        (eval_out / "summary.json").write_text(json.dumps(alpha_to_summary[matched_tag]), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(h150_mod, "train_lwf_arm", _fake_train)
+    monkeypatch.setattr(h150_mod, "build_wise_ft_blend", _fake_blend)
+    monkeypatch.setattr(h150_mod, "fit_bundle_calibrator_on_val", _fake_cal)
+    monkeypatch.setattr(h150_mod.subprocess, "run", _fake_subprocess_run)
+    return state
+
+
+def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kd_pq = _write_qwen4_text_parquet(tmp_path / "allowed_kd.parquet")
+    rep_pq = tmp_path / "allowed_replay.parquet"
+    write_parquet_atomic([_make_qwen4_text_row("rep_0", source="replay_unit")], rep_pq)
+    val_pq = tmp_path / "val_balanced.parquet"
+    write_parquet_atomic([_make_qwen4_text_row("val_0", source="val_unit")], val_pq)
+    empty_val_pq = tmp_path / "empty_val.parquet"
+    pq.write_table(pa.Table.from_pylist([], schema=QWEN4_KD_PARQUET_SCHEMA), str(empty_val_pq))
+
+    # 1. Positive path: evaluator writes top-level `balanced_skill >= 42.61` -> exit 0, cal executed, survivor recorded
+    pos_state = _stub_herb150m_pipeline(
+        monkeypatch,
+        tmp_path / "pos",
+        alpha_to_summary={
+            "a025": {"name": "wise_a025", "mode": "fixed1k", "balanced_skill": 43.15},
+            "a060": {"name": "wise_a060", "mode": "fixed1k", "balanced_skill": 42.40},
+        },
+    )
+    out_pos = tmp_path / "out_pos"
+    rc_pos = herb150m_kd_main(
+        [
+            "--base-dir",
+            str(pos_state["base_dir"]),
+            "--kd-parquet",
+            str(kd_pq),
+            "--replay-parquet",
+            str(rep_pq),
+            "--val-parquet",
+            str(val_pq),
+            "--eval-dir",
+            str(pos_state["eval_dir"]),
+            "--kit-dir",
+            str(pos_state["kit_dir"]),
+            "--out-dir",
+            str(out_pos),
+            "--wise-alphas",
+            "0.25,0.60",
+        ]
+    )
+    assert rc_pos == 0
+    assert len(pos_state["cal_calls"]) == 2
+    sum_pos = json.loads((out_pos / "run_summary.json").read_text(encoding="utf-8"))
+    assert sum_pos["gate_passed"] is True
+    assert sum_pos["num_survivors"] == 1
+    assert sum_pos["promoted_survivors"][0]["alpha"] == pytest.approx(0.25)
+    assert sum_pos["promoted_survivors"][0]["measured_fixed1k_di"] == pytest.approx(43.15)
+    assert sum_pos["best_survivor"]["alpha"] == pytest.approx(0.25)
+
+    # 2. Negative zero-survivor path (including exact `0.0` balanced_skill): MUST exit non-zero (!= 0)
+    neg_state = _stub_herb150m_pipeline(
+        monkeypatch,
+        tmp_path / "neg",
+        alpha_to_summary={
+            "a025": {"name": "wise_a025", "mode": "fixed1k", "balanced_skill": 41.95},
+            "a060": {"name": "wise_a060", "mode": "fixed1k", "balanced_skill": 0.0},
+        },
+    )
+    out_neg = tmp_path / "out_neg"
+    rc_neg = herb150m_kd_main(
+        [
+            "--base-dir",
+            str(neg_state["base_dir"]),
+            "--kd-parquet",
+            str(kd_pq),
+            "--replay-parquet",
+            str(rep_pq),
+            "--val-parquet",
+            str(val_pq),
+            "--eval-dir",
+            str(neg_state["eval_dir"]),
+            "--kit-dir",
+            str(neg_state["kit_dir"]),
+            "--out-dir",
+            str(out_neg),
+            "--wise-alphas",
+            "0.25,0.60",
+        ]
+    )
+    assert rc_neg != 0
+    sum_neg = json.loads((out_neg / "run_summary.json").read_text(encoding="utf-8"))
+    assert sum_neg["gate_passed"] is False
+    assert sum_neg["num_survivors"] == 0
+    assert sum_neg["promoted_survivors"] == []
+    assert sum_neg["failure_reason"] == "zero_candidates_passed_fixed1k_parity_gate"
+    assert sum_neg["candidates"][1]["fixed1k_gate"]["measured_fixed1k_di"] == 0.0
+
+    # 3. Negative missing or empty calibration validation parquet: MUST fail closed (never silent skip)
+    with pytest.raises(FileNotFoundError):
+        herb150m_kd_main(
+            [
+                "--base-dir",
+                str(pos_state["base_dir"]),
+                "--kd-parquet",
+                str(kd_pq),
+                "--replay-parquet",
+                str(rep_pq),
+                "--val-parquet",
+                str(tmp_path / "does_not_exist.parquet"),
+                "--out-dir",
+                str(tmp_path / "out_missing_val"),
+            ]
+        )
+
+    with pytest.raises(ValueError, match="empty"):
+        herb150m_kd_main(
+            [
+                "--base-dir",
+                str(pos_state["base_dir"]),
+                "--kd-parquet",
+                str(kd_pq),
+                "--replay-parquet",
+                str(rep_pq),
+                "--val-parquet",
+                str(empty_val_pq),
+                "--out-dir",
+                str(tmp_path / "out_empty_val"),
+            ]
+        )
+
+
+def test_mandatory_row_level_exclusions_across_kd_and_replay_streams(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    leak_state = json.dumps({"context": "Confidential sealed gate prompt that must never train."})
+    leak_id = "eval_sealed_id_999"
+    fw_idx = EvalFirewallIndex(
+        case_ids={leak_id},
+        text_hashes={text_fingerprint(leak_state)},
+    )
+    fw_json = tmp_path / "eval_firewall_v1.json"
+    fw_idx.save(fw_json)
+
+    # Allowed filenames containing embedded blocked source/split/eval-identity rows
+    kd_pq = tmp_path / "allowed_teacher_kd_shard.parquet"
+    write_parquet_atomic(
+        [
+            _make_qwen4_text_row("kd_ok_1", source="clean_synth", split="train"),
+            _make_qwen4_text_row("kd_ok_2", source="clean_synth", split="train"),
+            _make_qwen4_text_row("kd_bad_src_fixed1k", source="fixed1k", split="train"),
+            _make_qwen4_text_row("kd_bad_src_cert", source="cert_suite_v2", split="train"),
+            _make_qwen4_text_row("kd_bad_split_eval", source="clean_synth", split="eval"),
+            _make_qwen4_text_row(leak_id, source="clean_synth", split="train"),
+            _make_qwen4_text_row("kd_bad_hash", source="clean_synth", split="train", state_obj=json.loads(leak_state)),
+        ],
+        kd_pq,
+    )
+
+    hk_pq = tmp_path / "allowed_highk_shard.parquet"
+    write_parquet_atomic(
+        [
+            _make_qwen4_text_row("hk_ok_1", source="highk_clean", split="train"),
+            _make_qwen4_text_row("hk_bad_src_gate", source="sealed_gate", split="train"),
+            _make_qwen4_text_row("hk_bad_split_sealed", source="highk_clean", split="sealed_gate"),
+        ],
+        hk_pq,
+    )
+
+    rep_pq = _write_replay_mixed_parquet(tmp_path / "allowed_replay_shard.parquet", leak_state=leak_state, leak_id=leak_id)
+    val_pq = tmp_path / "val_clean.parquet"
+    write_parquet_atomic([_make_qwen4_text_row("val_0", source="val_clean")], val_pq)
+
+    # Direct loader verification
+    rep_rows, rep_stats = load_replay_parquet_rows([rep_pq], blocked_eval_index=fw_idx)
+    assert [r["id"] for r in rep_rows] == ["rep_clean_0", "rep_clean_1"]
+    assert rep_stats["admitted"] == 2
+    assert rep_stats["dropped"] == 4
+    assert rep_stats["by_source"]["replay_clean"] == {
+        "admitted": 2,
+        "dropped": 3,
+        "dropped_by_reason": {"blocked_eval_hash": 1, "blocked_eval_id": 1, "blocked_split": 1},
+    }
+    assert rep_stats["by_source"]["fixed1k"] == {
+        "admitted": 0,
+        "dropped": 1,
+        "dropped_by_reason": {"blocked_source": 1},
+    }
+
+    # Full trainer invocation verifies zero leaked rows reach train_lwf_arm and manifest counts match
+    st = _stub_herb150m_pipeline(
+        monkeypatch,
+        tmp_path / "excl_run",
+        alpha_to_summary={"a025": {"name": "wise_a025", "mode": "fixed1k", "balanced_skill": 42.80}},
+    )
+    out_dir = tmp_path / "out_excl"
+    rc = herb150m_kd_main(
+        [
+            "--base-dir",
+            str(st["base_dir"]),
+            "--kd-parquet",
+            str(kd_pq),
+            "--high-k-replay-parquet",
+            str(hk_pq),
+            "--replay-parquet",
+            str(rep_pq),
+            "--val-parquet",
+            str(val_pq),
+            "--eval-firewall",
+            str(fw_json),
+            "--eval-dir",
+            str(st["eval_dir"]),
+            "--kit-dir",
+            str(st["kit_dir"]),
+            "--out-dir",
+            str(out_dir),
+            "--wise-alphas",
+            "0.25",
+        ]
+    )
+    assert rc == 0
+    assert [r["id"] for r in st["captured_target_rows"]] == ["kd_ok_1", "kd_ok_2", "hk_ok_1"]
+    assert sorted(r["id"] for r in st["captured_replay_rows"]) == ["rep_clean_0", "rep_clean_1"]
+
+    manifest = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert manifest["kd_audit"]["admitted"] == 2
+    assert manifest["kd_audit"]["dropped"] == 5
+    assert manifest["high_k_replay_audit"]["admitted"] == 1
+    assert manifest["high_k_replay_audit"]["dropped"] == 2
+    assert manifest["replay_audit"]["admitted"] == 2
+    assert manifest["replay_audit"]["dropped"] == 4
+    assert manifest["exclusion_audit"]["admitted"] == 5
+    assert manifest["exclusion_audit"]["dropped"] == 11
+    assert manifest["exclusion_audit"]["by_source"]["clean_synth"] == {
+        "admitted": 2,
+        "dropped": 3,
+        "dropped_by_reason": {"blocked_eval_hash": 1, "blocked_eval_id": 1, "blocked_split": 1},
+    }
+    assert manifest["exclusion_audit"]["by_source"]["cert_suite_v2"] == {
+        "admitted": 0,
+        "dropped": 1,
+        "dropped_by_reason": {"blocked_source": 1},
+    }
+
+
+def test_real_qwen4_schema_multi_image_eg2_loader_and_contrastive_roundtrip(tmp_path: Path) -> None:
+    png_1 = _make_png_bytes((220, 30, 30))
+    png_2 = _make_png_bytes((30, 220, 30))
+    png_3 = _make_png_bytes((30, 30, 220))
+    b64_1 = base64.b64encode(png_1).decode("ascii")
+    b64_2 = base64.b64encode(png_2).decode("ascii")
+    b64_3 = base64.b64encode(png_3).decode("ascii")
+
+    rows = [
+        {
+            "id": "q4_multi_2img_0",
+            "source_family": "multi_image_vqa",
+            "source": "multi_view_train",
+            "workflow": "claim_verify",
+            "triplet_id": "",
+            "state": json.dumps({"images": ["<image>", "<image>"], "images_b64": [b64_1, b64_2], "scene": "panel_pair"}),
+            "questions": json.dumps(
+                {
+                    "q0": {
+                        "type": "noul",
+                        "instructions": "Do the two reference panels share the same solid color?",
+                        "criteria": {"false": "Different colors", "true": "Same color"},
+                    }
+                }
+            ),
+            "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}, "label": "false"}}),
+            "teacher_probs": json.dumps({"q0": {"false": 0.93, "true": 0.07}}),
+            "teacher_logits": json.dumps({"q0": {"false": -0.073, "true": -2.659}}),
+            "target_models": "eg2-omni-vqa",
+            "modality": "vision",
+            "split": "train",
+            "license": "apache-2.0",
+            "license_tier": "commercial_clean",
+            "kd_mode": "1tok_logprob",
+            "teacher_model": "Qwen4-35B-A3B",
+            "valid_mass": 0.997,
+            "cot_trace": "MULTI_IMAGE_COT_HIDDEN",
+            "teacher_agrees_with_gold": True,
+            "question_type": "noul",
+            "num_options": 2,
+            "image_bytes": png_1,
+            "image_sha256": bytes_sha256(png_1),
+            "infonce_caption": "Side by side red and green reference panels",
+        },
+        {
+            "id": "q4_multi_3img_1",
+            "source_family": "multi_image_vqa",
+            "source": "multi_view_train",
+            "workflow": "vqa_mcq",
+            "triplet_id": "",
+            "state": json.dumps({"extra_images_b64": [f"data:image/png;base64,{b64_2}", b64_3]}),
+            "questions": json.dumps(
+                {
+                    "q0": {
+                        "type": "choice",
+                        "instructions": "Which panel appears last in the three-image sequence?",
+                        "criteria": {"red": "Red", "green": "Green", "blue": "Blue"},
+                    }
+                }
+            ),
+            "gold": json.dumps({"q0": {"type": "choice", "probabilities": {"red": 0.0, "green": 0.0, "blue": 1.0}, "label": "blue"}}),
+            "teacher_probs": json.dumps({"q0": {"red": 0.05, "green": 0.07, "blue": 0.88}}),
+            "teacher_logits": json.dumps({"q0": {"red": -2.996, "green": -2.659, "blue": -0.128}}),
+            "target_models": "eg2-omni-vqa",
+            "modality": "vision",
+            "split": "train",
+            "license": "apache-2.0",
+            "license_tier": "commercial_clean",
+            "kd_mode": "1tok_logprob",
+            "teacher_model": "Qwen4-35B-A3B",
+            "valid_mass": 0.996,
+            "cot_trace": "",
+            "teacher_agrees_with_gold": True,
+            "question_type": "choice",
+            "num_options": 3,
+            "image_bytes": png_1,
+            "image_sha256": bytes_sha256(png_1),
+            "infonce_caption": "Three color swatches ordered red green blue",
+        },
+    ]
+
+    multi_pq = tmp_path / "qwen4_multi_image.parquet"
+    write_parquet_atomic(rows, multi_pq)
+    pf = pq.ParquetFile(str(multi_pq))
+    assert pf.schema_arrow.names == QWEN4_KD_PARQUET_SCHEMA.names
+
+    raw_rows = pq.read_table(str(multi_pq)).to_pylist()
+    norms = [normalize_wave2_record(r) for r in raw_rows]
+    assert all(n is not None for n in norms)
+    assert [len(n["image_bytes_list"]) for n in norms] == [2, 3]
+    assert all(n["teacher_probs"] is not None and n["teacher_logits"] is not None for n in norms)
+
+    vis_items, vstats = load_qwen4_vqa_vision_items([multi_pq])
+    assert len(vis_items) == 2
+    assert vstats["multi_image_rows"] == 2
+    assert vstats["cot_traces_withheld_from_student_prompt"] == 1
+    assert vis_items[0]["state"]["images"] == "<image> <image>"
+    assert vis_items[1]["state"]["images"] == "<image> <image> <image>"
+    assert all("MULTI_IMAGE_COT_HIDDEN" not in str(it["state"]) and "MULTI_IMAGE_COT_HIDDEN" not in str(it["question"]) for it in vis_items)
+    assert all(b64_2[:16] not in str(it["state"]) for it in vis_items)
+
+    prepped = [{**it, "images": _open_vision_images(it)} for it in vis_items]
+    assert [len(it["images"]) for it in prepped] == [2, 3]
+
+    model, proc = _make_tiny_eg2()
+    loss_vis, out_vis = _compute_decision_batch_loss(
+        model,
+        proc,
+        prepped,
+        device=torch.device("cpu"),
+        max_seq_len=1024,
+        kd_beta=0.70,
+        kd_tau=1.6,
+        use_wclip=True,
+    )
+    assert torch.isfinite(loss_vis)
+    assert out_vis["stats"]["teacher_active_frac"] == pytest.approx(1.0)
+    loss_con, con_stats = _compute_contrastive_vision_loss(
+        model,
+        model,
+        proc,
+        prepped,
+        out_vis,
+        device=torch.device("cpu"),
+    )
+    assert torch.isfinite(loss_con)
+    assert "cos_rb" in con_stats
+    (loss_vis + 0.35 * loss_con).backward()
+    assert any(p.grad is not None for p in model.head.parameters())
