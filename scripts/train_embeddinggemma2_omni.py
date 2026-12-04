@@ -78,7 +78,12 @@ from testforge.training.invariance_losses import (  # noqa: E402
     compute_family_total_loss,
     group_rows_into_families,
 )
-from testforge.training.losses import typed_proper_scoring_loss  # noqa: E402
+from testforge.training.losses import logit_distillation_loss, typed_proper_scoring_loss  # noqa: E402
+from testforge.training.qwen4_kd_recipe import (  # noqa: E402
+    ARM2G_OMNI_BASELINES,
+    load_qwen4_kd_parquet_rows,
+    qwen4_kd_row_to_vision_record,
+)
 
 ARMS: tuple[str, ...] = (
     "head_only",
@@ -215,17 +220,177 @@ def load_text_commercial_clean(pack_dir: Path, *, max_rows: int = 24000, seed: i
     return items[:max_rows]
 
 
+def _row_dict_to_vision_item(row: Mapping[str, Any], rng: random.Random) -> dict[str, Any] | None:
+    """Format one vision record (`Wave2/Wave3` or `QWEN4_KD_PARQUET_SCHEMA`) for EG2 decisions."""
+    from train_omni_v3_wave2 import format_natural_vision_prompt
+
+    opts = row["options"]
+    pairs = ordered_option_pairs(opts, row["kind"])
+    opt_keys = [k for k, _ in pairs]
+    if "gold_probs" in row and isinstance(row["gold_probs"], Sequence) and "opt_keys" in row:
+        src_keys = [str(k) for k in row["opt_keys"]]
+        gmap = {src_keys[i]: float(row["gold_probs"][i]) for i in range(min(len(src_keys), len(row["gold_probs"])))}
+        target = [gmap.get(k, 0.0) for k in opt_keys]
+    else:
+        orig_keys = list(opts.keys())
+        gold_key = orig_keys[row["gold_idx"]]
+        if gold_key not in opt_keys:
+            return None
+        gidx = opt_keys.index(gold_key)
+        target = [1.0 if i == gidx else 0.0 for i in range(len(opt_keys))]
+
+    gold_key_best = opt_keys[max(range(len(target)), key=lambda i: target[i])]
+    raw_imgs = row.get("image_bytes_list") or row.get("image_paths")
+    n_imgs = len(raw_imgs) if isinstance(raw_imgs, Sequence) and not isinstance(raw_imgs, (str, bytes)) else 1
+    state_d, nat_q = format_natural_vision_prompt(
+        row["question"], kind=row["kind"], rng=rng, varied_phrasing=True
+    )
+    if n_imgs > 1:
+        state_d = {"images": " ".join(["<image>"] * n_imgs)}
+    elif isinstance(row.get("raw_state"), Mapping):
+        extra_meta = {
+            str(k): v
+            for k, v in row["raw_state"].items()
+            if str(k).lower() not in ("image", "photo", "picture", "scene", "visual", "images")
+            and "<image>" not in str(v)
+        }
+        if extra_meta:
+            state_d = {**state_d, **extra_meta}
+
+    cap = extract_positive_infonce_caption(
+        kind=row["kind"],
+        question=row["question"],
+        options=opts,
+        gold_key=gold_key_best,
+        infonce_caption=row.get("infonce_caption"),
+    )
+
+    teacher_map = row.get("teacher_map")
+    teacher_logits_map = row.get("teacher_logits_map")
+    if teacher_map is None and isinstance(row.get("teacher_probs"), Sequence) and len(row["teacher_probs"]) == len(row.get("opt_keys") or opt_keys):
+        tk = [str(k) for k in (row.get("opt_keys") or opt_keys)]
+        teacher_map = {tk[i]: float(row["teacher_probs"][i]) for i in range(len(tk))}
+    if teacher_logits_map is None and isinstance(row.get("teacher_logits"), Sequence) and len(row["teacher_logits"]) == len(row.get("opt_keys") or opt_keys):
+        tk = [str(k) for k in (row.get("opt_keys") or opt_keys)]
+        teacher_logits_map = {tk[i]: float(row["teacher_logits"][i]) for i in range(len(tk))}
+
+    out_item: dict[str, Any] = {
+        "state": state_d,
+        "question": nat_q,
+        "options": dict(pairs),
+        "opt_keys": opt_keys,
+        "kind": row["kind"],
+        "target": target,
+        "image_path": row.get("image_path"),
+        "image_bytes": row.get("image_bytes"),
+        "image_paths": row.get("image_paths"),
+        "image_bytes_list": row.get("image_bytes_list"),
+        "infonce_caption": cap,
+    }
+    if teacher_map is not None:
+        out_item["teacher_map"] = teacher_map
+    if teacher_logits_map is not None:
+        out_item["teacher_logits_map"] = teacher_logits_map
+    if row.get("kd_mode") is not None:
+        out_item["kd_mode"] = str(row["kd_mode"])
+    if row.get("teacher_agrees_with_gold") is not None:
+        out_item["teacher_agrees_with_gold"] = bool(row["teacher_agrees_with_gold"])
+    return out_item
+
+
+def load_qwen4_vqa_vision_items(
+    parquet_patterns: Sequence[str | Path],
+    *,
+    disagreement_policy: str = "wclip",
+    min_valid_mass: float = 0.95,
+    max_rows: int = 0,
+    seed: int = 20261202,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load `qwen4_35b_a3b_50k` vision VQA & multi-image KD rows with firewall & quality checks."""
+    raw_rows, stats = load_qwen4_kd_parquet_rows(
+        parquet_patterns,
+        modality="vision",
+        disagreement_policy=disagreement_policy,
+        min_valid_mass=min_valid_mass,
+        max_rows=max_rows,
+        seed=seed,
+    )
+    rng = random.Random(seed)
+    vis_items: list[dict[str, Any]] = []
+    for raw in raw_rows:
+        rec = qwen4_kd_row_to_vision_record(
+            raw,
+            disagreement_policy=disagreement_policy,
+            min_valid_mass=min_valid_mass,
+        )
+        if rec is None:
+            continue
+        item = _row_dict_to_vision_item(rec, rng)
+        if item is not None:
+            vis_items.append(item)
+    return vis_items, stats
+
+
+def load_qwen4_text_kd_items(
+    parquet_patterns: Sequence[str | Path],
+    *,
+    disagreement_policy: str = "wclip",
+    min_valid_mass: float = 0.95,
+    max_rows: int = 0,
+    seed: int = 20261202,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load `qwen4_35b_a3b_50k` text high-K/CoT KD rows for unified EG2-Omni batches."""
+    from testforge.training.train_from_scratch import parse_tern_parquet_row
+
+    raw_rows, stats = load_qwen4_kd_parquet_rows(
+        parquet_patterns,
+        modality="text",
+        disagreement_policy=disagreement_policy,
+        min_valid_mass=min_valid_mass,
+        max_rows=max_rows,
+        seed=seed,
+    )
+    items: list[dict[str, Any]] = []
+    for raw in raw_rows:
+        parsed, _ = parse_tern_parquet_row(raw, render_format="compact")
+        for ex in parsed:
+            dq = ex["question"]
+            opts_raw = {str(o.id): str(o.description or o.id) for o in dq.options}
+            pairs = ordered_option_pairs(opts_raw, str(dq.kind))
+            opt_keys = [k for k, _ in pairs]
+            g_src = {str(o.id): float(p) for o, p in zip(dq.options, dq.target_probs)}
+            target = [g_src.get(k, 0.0) for k in opt_keys]
+            it: dict[str, Any] = {
+                "state": ex.get("raw_state") if ex.get("raw_state") is not None else ex.get("state_text", ""),
+                "question": str(dq.prompt),
+                "options": dict(pairs),
+                "opt_keys": opt_keys,
+                "kind": str(dq.kind),
+                "target": target,
+            }
+            if isinstance(ex.get("teacher_probs"), Sequence) and len(ex["teacher_probs"]) == len(dq.options):
+                it["teacher_map"] = {str(o.id): float(p) for o, p in zip(dq.options, ex["teacher_probs"])}
+            if isinstance(ex.get("teacher_logits"), Sequence) and len(ex["teacher_logits"]) == len(dq.options):
+                it["teacher_logits_map"] = {str(o.id): float(l) for o, l in zip(dq.options, ex["teacher_logits"])}
+            items.append(it)
+    return items, stats
+
+
 def load_multimodal_pools(
     data_root: Path,
     *,
     max_text_rows: int = 24000,
     max_vision_per_bucket: int = 8000,
     seed: int = 20261202,
+    qwen4_vqa_parquets: Sequence[Path | str] = (),
+    qwen4_text_parquets: Sequence[Path | str] = (),
+    disagreement_policy: str = "wclip",
+    min_valid_mass: float = 0.95,
 ) -> dict[str, Any]:
-    """Verify receipts and load text, failure-family, vision, audio, and box pools from ``data_root``."""
+    """Verify receipts and load text, failure-family, vision (single+multi-image/Qwen4 KD), audio, and box pools."""
     from train_omni_v3_audio_lora import load_audio_decision_rows, normalize_audio_row
     from train_omni_v3_stage3_box import load_real_box_grounding_pool
-    from train_omni_v3_wave2 import CANONICAL_BUCKETS, format_natural_vision_prompt, load_wave2_vision_pack
+    from train_omni_v3_wave2 import CANONICAL_BUCKETS, load_wave2_vision_pack
 
     p_text = data_root / "herb_380m_v3_pack"
     p_fail = data_root / "failure_family_no_teacher_v1"
@@ -237,50 +402,42 @@ def load_multimodal_pools(
 
     vis_dirs = [d for d in (p_rv, p_w2, p_w3) if d.exists()]
     required = [p_text, p_fail, p_aud, p_box, *vis_dirs]
-    if not vis_dirs:
+    if not vis_dirs and not qwen4_vqa_parquets:
         raise FileNotFoundError(f"Expected at least one vision pack under {data_root}")
     verify_pack_firewalls(required)
 
     text_rows = load_text_commercial_clean(p_text, max_rows=max_text_rows, seed=seed)
+    if qwen4_text_parquets:
+        q4_txt, _ = load_qwen4_text_kd_items(
+            qwen4_text_parquets,
+            disagreement_policy=disagreement_policy,
+            min_valid_mass=min_valid_mass,
+            max_rows=max_text_rows,
+            seed=seed,
+        )
+        text_rows.extend(q4_txt)
+        random.Random(seed).shuffle(text_rows)
+
     raw_ff = [json.loads(ln) for ln in (p_fail / "train.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     families = group_rows_into_families(raw_ff, allowed_splits=("train",))
 
-    buckets = load_wave2_vision_pack(vis_dirs, max_per_bucket=max_vision_per_bucket, seed=seed)
+    buckets = load_wave2_vision_pack(vis_dirs, max_per_bucket=max_vision_per_bucket, seed=seed) if vis_dirs else {}
     vis_rows: list[dict[str, Any]] = []
     rng = random.Random(seed)
     for bname in CANONICAL_BUCKETS:
         for row in buckets.get(bname, []):
-            opts = row["options"]
-            pairs = ordered_option_pairs(opts, row["kind"])
-            opt_keys = [k for k, _ in pairs]
-            orig_keys = list(opts.keys())
-            gold_key = orig_keys[row["gold_idx"]]
-            if gold_key not in opt_keys:
-                continue
-            gidx = opt_keys.index(gold_key)
-            state_d, nat_q = format_natural_vision_prompt(
-                row["question"], kind=row["kind"], rng=rng, varied_phrasing=True
-            )
-            cap = extract_positive_infonce_caption(
-                kind=row["kind"],
-                question=row["question"],
-                options=opts,
-                gold_key=gold_key,
-                infonce_caption=row.get("infonce_caption"),
-            )
-            vis_rows.append(
-                {
-                    "state": state_d,
-                    "question": nat_q,
-                    "options": dict(pairs),
-                    "opt_keys": opt_keys,
-                    "kind": row["kind"],
-                    "target": [1.0 if i == gidx else 0.0 for i in range(len(opt_keys))],
-                    "image_path": row.get("image_path"),
-                    "image_bytes": row.get("image_bytes"),
-                    "infonce_caption": cap,
-                }
-            )
+            item = _row_dict_to_vision_item(row, rng)
+            if item is not None:
+                vis_rows.append(item)
+    if qwen4_vqa_parquets:
+        q4_vis, _ = load_qwen4_vqa_vision_items(
+            qwen4_vqa_parquets,
+            disagreement_policy=disagreement_policy,
+            min_valid_mass=min_valid_mass,
+            max_rows=max_vision_per_bucket * 4 if max_vision_per_bucket > 0 else 0,
+            seed=seed,
+        )
+        vis_rows.extend(q4_vis)
     rng.shuffle(vis_rows)
 
     raw_aud = load_audio_decision_rows(p_aud, split="train")
@@ -388,6 +545,64 @@ def _open_vision_image(row: Mapping[str, Any]) -> Image.Image:
     return Image.open(str(row["image_path"])).convert("RGB")
 
 
+def _open_vision_images(row: Mapping[str, Any]) -> list[Image.Image]:
+    """Load 1 or multiple RGB images cleanly for single-image VQA and multi-image comparison items."""
+    raw_imgs = row.get("images")
+    if isinstance(raw_imgs, Sequence) and not isinstance(raw_imgs, (str, bytes)) and len(raw_imgs) > 0:
+        out: list[Image.Image] = []
+        for im in raw_imgs:
+            if isinstance(im, Image.Image):
+                out.append(im.convert("RGB"))
+            elif isinstance(im, (bytes, bytearray)):
+                out.append(Image.open(io.BytesIO(im)).convert("RGB"))
+            else:
+                out.append(Image.open(str(im)).convert("RGB"))
+        return out
+    raw_bl = row.get("image_bytes_list")
+    if isinstance(raw_bl, Sequence) and not isinstance(raw_bl, (str, bytes)) and len(raw_bl) > 0:
+        return [Image.open(io.BytesIO(b)).convert("RGB") for b in raw_bl]
+    raw_pl = row.get("image_paths")
+    if isinstance(raw_pl, Sequence) and not isinstance(raw_pl, (str, bytes)) and len(raw_pl) > 0:
+        return [Image.open(str(p)).convert("RGB") for p in raw_pl]
+    return [_open_vision_image(row)]
+
+
+def _align_teacher_vec_to_opt_keys(
+    m: Mapping[str, Any],
+    kind: str,
+    opt_keys: Sequence[str],
+    *,
+    is_logits: bool = False,
+) -> list[float] | None:
+    str_map = {str(k): v for k, v in m.items()}
+    low_map = {str(k).strip().lower(): v for k, v in m.items()}
+    vals: list[float] = []
+    for k in opt_keys:
+        raw_v = str_map.get(str(k))
+        if raw_v is None and kind == "noul":
+            kl = str(k).strip().lower()
+            aliases = ("true", "yes", "1") if kl in ("true", "yes", "1") else ("false", "no", "0")
+            for al in aliases:
+                if al in low_map:
+                    raw_v = low_map[al]
+                    break
+        if raw_v is None:
+            return None
+        try:
+            fv = float(raw_v)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fv) or (not is_logits and fv < 0.0):
+            return None
+        vals.append(fv)
+    if not is_logits:
+        tot = math.fsum(vals)
+        if tot <= 1e-12:
+            return None
+        vals = [v / tot for v in vals]
+    return vals
+
+
 def _compute_decision_batch_loss(
     model: nn.Module,
     processor: Any,
@@ -397,6 +612,9 @@ def _compute_decision_batch_loss(
     max_seq_len: int | None = None,
     w_brier: float = 0.5,
     w_rps: float = 0.5,
+    kd_beta: float = 0.0,
+    kd_tau: float = 1.5,
+    use_wclip: bool = True,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     batch = prepare_eg2_decision_batch(processor, items, max_seq_len=max_seq_len)
     dev_in = move_model_inputs(batch["model_inputs"], device)
@@ -416,20 +634,66 @@ def _compute_decision_batch_loss(
     q_num_opts = out["q_num_opts"]
     max_k = int(logits.shape[1])
     targets = torch.zeros((len(items), max_k), dtype=torch.float32, device=device)
-    for bi, it in enumerate(items):
-        tv = it["target"]
+    t_probs_t = torch.zeros((len(items), max_k), dtype=torch.float32, device=device)
+    has_tp = torch.zeros((len(items),), dtype=torch.bool, device=device)
+    t_logits_t = torch.zeros((len(items), max_k), dtype=torch.float32, device=device)
+    has_tl = torch.zeros((len(items),), dtype=torch.bool, device=device)
+
+    opt_keys_batch = batch.get("opt_keys") or [list((it.get("options") or {}).keys()) for it in items]
+    for bi, (it, b_keys) in enumerate(zip(items, opt_keys_batch)):
+        src_keys = [str(k) for k in (it.get("opt_keys") or list((it.get("options") or {}).keys()))]
+        tv_raw = list(it["target"])
+        if src_keys and b_keys and len(src_keys) == len(tv_raw) and set(src_keys) == set(b_keys) and src_keys != list(b_keys):
+            g_map = {src_keys[j]: float(tv_raw[j]) for j in range(len(src_keys))}
+            tv = [g_map[str(k)] for k in b_keys]
+        else:
+            tv = tv_raw
         targets[bi, : len(tv)] = torch.tensor(tv, dtype=torch.float32, device=device)
 
-    loss, stats = typed_proper_scoring_loss(
-        logits,
-        targets,
-        opt_mask,
-        qt,
-        q_num_opts,
-        w_rps=w_rps,
-        w_brier=w_brier,
-        reduction="mean",
-    )
+        kind_i = str(it.get("kind") or "choice").strip().lower()
+        tp_m = it.get("teacher_map")
+        if isinstance(tp_m, Mapping):
+            tp_vec = _align_teacher_vec_to_opt_keys(tp_m, kind_i, b_keys, is_logits=False)
+            if tp_vec is not None:
+                t_probs_t[bi, : len(tp_vec)] = torch.tensor(tp_vec, dtype=torch.float32, device=device)
+                has_tp[bi] = True
+        tl_m = it.get("teacher_logits_map")
+        if isinstance(tl_m, Mapping):
+            tl_vec = _align_teacher_vec_to_opt_keys(tl_m, kind_i, b_keys, is_logits=True)
+            if tl_vec is not None:
+                t_logits_t[bi, : len(tl_vec)] = torch.tensor(tl_vec, dtype=torch.float32, device=device)
+                has_tl[bi] = True
+
+    if float(kd_beta) > 0.0 and (bool(has_tp.any().item()) or bool(has_tl.any().item())):
+        loss, stats = logit_distillation_loss(
+            logits,
+            targets,
+            opt_mask,
+            qt,
+            q_num_opts,
+            teacher_probs=t_probs_t,
+            has_teacher_probs=has_tp,
+            teacher_logits=t_logits_t,
+            has_teacher_logits=has_tl,
+            mode="temp_kl",
+            alpha_kd=float(kd_beta),
+            tau=float(kd_tau),
+            use_wclip=bool(use_wclip),
+            w_rps=float(w_rps),
+            w_brier=float(w_brier),
+            reduction="mean",
+        )
+    else:
+        loss, stats = typed_proper_scoring_loss(
+            logits,
+            targets,
+            opt_mask,
+            qt,
+            q_num_opts,
+            w_rps=w_rps,
+            w_brier=w_brier,
+            reduction="mean",
+        )
     out["stats"] = stats
     out["targets"] = targets
     return loss, out
@@ -445,10 +709,21 @@ def _compute_contrastive_vision_loss(
     device: torch.device,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Enforce symmetric InfoNCE + Real-vs-Blank/Swapped embedding separation without bridges."""
-    # Pair real images against blank (128,128,128) and cyclic swapped controls
-    blank_items = [{**it, "images": [make_blank_control_image(it["images"][0])]} for it in vis_items]
+    # Pair real images against blank (128,128,128) and cyclic swapped controls preserving per-item image count
+    blank_items = [{**it, "images": [make_blank_control_image(im) for im in it["images"]]} for it in vis_items]
     n = len(vis_items)
-    swap_items = [{**it, "images": [vis_items[(i + max(1, n // 2)) % n]["images"][0]]} for i, it in enumerate(vis_items)]
+    swap_items = [
+        {
+            **it,
+            "images": [
+                vis_items[(i + max(1, n // 2)) % n]["images"][
+                    j % max(1, len(vis_items[(i + max(1, n // 2)) % n]["images"]))
+                ]
+                for j in range(max(1, len(it["images"])))
+            ],
+        }
+        for i, it in enumerate(vis_items)
+    ]
 
     b_blank = prepare_eg2_decision_batch(processor, blank_items)
     b_swap = prepare_eg2_decision_batch(processor, swap_items)
@@ -1033,6 +1308,14 @@ def _train_and_certify(args: argparse.Namespace) -> int:
     if raw_model.box_head is not None:
         raw_model.box_head.float()
     counts = configure_trainable_arm(raw_model, args.arm)
+    if bool(getattr(args, "freeze_box_and_audio", False)):
+        for n, p in raw_model.named_parameters():
+            if n.startswith("box_head.") or "audio_tower." in n or "embed_audio." in n:
+                p.requires_grad_(False)
+        counts = {
+            "total_params": int(sum(p.numel() for p in raw_model.parameters())),
+            "trainable_params": int(sum(p.numel() for p in raw_model.parameters() if p.requires_grad)),
+        }
 
     teacher_model: HerbEmbeddingGemma2 | None = None
     if args.arm == "stage2_1_grounding_distill":
@@ -1058,6 +1341,10 @@ def _train_and_certify(args: argparse.Namespace) -> int:
         max_text_rows=int(args.max_text_rows),
         max_vision_per_bucket=int(args.max_vision_per_bucket),
         seed=int(args.seed),
+        qwen4_vqa_parquets=[Path(p).expanduser() for p in (getattr(args, "qwen4_vqa_parquet", []) or [])],
+        qwen4_text_parquets=[Path(p).expanduser() for p in (getattr(args, "qwen4_text_parquet", []) or [])],
+        disagreement_policy=str(getattr(args, "kd_disagreement_policy", "wclip")),
+        min_valid_mass=float(getattr(args, "kd_min_valid_mass", 0.95)),
     )
     if rank == 0:
         print(
@@ -1112,16 +1399,34 @@ def _train_and_certify(args: argparse.Namespace) -> int:
 
         # 1. Text core batch
         txt_items = [rng.choice(pools["text"]) for _ in range(int(args.batch_text))]
-        loss_txt, out_txt = _compute_decision_batch_loss(model, proc, txt_items, device=device, max_seq_len=2048)
+        loss_txt, out_txt = _compute_decision_batch_loss(
+            model,
+            proc,
+            txt_items,
+            device=device,
+            max_seq_len=2048,
+            kd_beta=float(getattr(args, "kd_beta", 0.0)),
+            kd_tau=float(getattr(args, "kd_tau", 1.5)),
+            use_wclip=bool(getattr(args, "wclip", True)),
+        )
         if use_pcgrad_collect:
             task_grads.append(collect_task_param_grads(loss_txt, all_trainable))
         else:
             loss_txt.backward()
 
-        # 2. Vision batch (+ Arm 3 / Arm 2C task-conditioned contrastive real/blank/swap + InfoNCE)
+        # 2. Vision batch (single + multi-image VQA + optional Qwen4 KD + contrastive real/blank/swap + InfoNCE)
         vis_raw = [rng.choice(pools["vision"]) for _ in range(int(args.batch_vision))]
-        vis_items = [{**r, "images": [_open_vision_image(r)]} for r in vis_raw]
-        loss_vis, out_vis = _compute_decision_batch_loss(model, proc, vis_items, device=device, max_seq_len=2048)
+        vis_items = [{**r, "images": _open_vision_images(r)} for r in vis_raw]
+        loss_vis, out_vis = _compute_decision_batch_loss(
+            model,
+            proc,
+            vis_items,
+            device=device,
+            max_seq_len=2048,
+            kd_beta=float(getattr(args, "kd_beta", 0.0)),
+            kd_tau=float(getattr(args, "kd_tau", 1.5)),
+            use_wclip=bool(getattr(args, "wclip", True)),
+        )
         vis_extras: dict[str, float] = {}
         if args.arm in {"full_unified_contrastive", "stage2_1_pcgrad_contrastive"}:
             l_con, vis_extras = _compute_contrastive_vision_loss(
@@ -1395,6 +1700,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pos-conf-margin", type=float, default=1.0)
     p.add_argument("--neg-conf-margin", type=float, default=-1.5)
     p.add_argument("--end-cert", action=argparse.BooleanOptionalAction, default=True)
+    # Qwen4 50K VQA + multi-image KD extensions
+    p.add_argument("--qwen4-vqa-parquet", type=Path, action="append", default=[], help="Optional Qwen4 VQA/multi-image KD Parquet path/glob.")
+    p.add_argument("--qwen4-text-parquet", type=Path, action="append", default=[], help="Optional Qwen4 text KD Parquet path/glob.")
+    p.add_argument("--kd-beta", type=float, default=0.0, help="Born-Again KL blend weight on teacher soft targets (0 = hard targets only).")
+    p.add_argument("--kd-tau", type=float, default=1.6, help="Temperature for Born-Again KL over VQA/text teacher logits.")
+    p.add_argument("--wclip", action=argparse.BooleanOptionalAction, default=True, help="Enable W-Clip protection when teacher disagrees with gold.")
+    p.add_argument("--kd-disagreement-policy", default="wclip", choices=("wclip", "keep_all", "require_agree", "gold_fallback"))
+    p.add_argument("--kd-min-valid-mass", type=float, default=0.95)
+    p.add_argument("--freeze-box-and-audio", action=argparse.BooleanOptionalAction, default=False, help="Freeze box_head and audio tower during VQA KD pass.")
+    p.add_argument("--dry-run-config", action="store_true", help="Audit Qwen4 VQA/text KD compatibility and print baseline preservation summary without GPU training.")
     return p
 
 
@@ -1403,6 +1718,44 @@ def main(argv: list[str] | None = None) -> int:
     if args.smoke_synthetic:
         res = run_synthetic_smoke(arm=args.arm, steps=3)
         print(json.dumps(res, indent=2))
+        return 0
+    if args.dry_run_config:
+        vqa_stats = (
+            load_qwen4_kd_parquet_rows(
+                args.qwen4_vqa_parquet,
+                modality="vision",
+                disagreement_policy=args.kd_disagreement_policy,
+                min_valid_mass=args.kd_min_valid_mass,
+            )[1]
+            if args.qwen4_vqa_parquet
+            else None
+        )
+        txt_stats = (
+            load_qwen4_kd_parquet_rows(
+                args.qwen4_text_parquet,
+                modality="text",
+                disagreement_policy=args.kd_disagreement_policy,
+                min_valid_mass=args.kd_min_valid_mass,
+            )[1]
+            if args.qwen4_text_parquet
+            else None
+        )
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "arm": args.arm,
+                    "kd_beta": float(args.kd_beta),
+                    "kd_tau": float(args.kd_tau),
+                    "wclip": bool(args.wclip),
+                    "freeze_box_and_audio": bool(args.freeze_box_and_audio),
+                    "arm2g_baselines": ARM2G_OMNI_BASELINES,
+                    "qwen4_vqa_audit": vqa_stats,
+                    "qwen4_text_audit": txt_stats,
+                },
+                indent=2,
+            )
+        )
         return 0
     return _train_and_certify(args)
 

@@ -172,14 +172,23 @@ def _infer_task_bucket(rec: Mapping[str, Any], kind: str) -> str:
 
 
 def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = None) -> dict[str, Any] | None:
-    """Normalizes a heterogeneous Wave 2 JSONL/Parquet vision record into a canonical sample."""
+    """Normalizes a heterogeneous Wave 2/3 JSONL/Parquet OR `QWEN4_KD_PARQUET_SCHEMA` vision record."""
+    if (
+        rec.get("questions") is not None
+        and rec.get("gold") is not None
+        and not (rec.get("question") or rec.get("instructions") or rec.get("prompt"))
+    ):
+        from testforge.training.qwen4_kd_recipe import qwen4_kd_row_to_vision_record
+
+        return qwen4_kd_row_to_vision_record(rec, pack_dir=pack_dir)
+
     # Extract question
     question = str(rec.get("question") or rec.get("instructions") or rec.get("prompt") or "").strip()
     if not question:
         return None
     question = sanitize_natural_question(question)
 
-    # Extract image reference (path or embedded bytes)
+    # Extract image reference(s) (path, list of paths/bytes, or embedded bytes)
     img_path = rec.get("image_path") or rec.get("image_file") or rec.get("img_path")
     img_bytes = None
     raw_bytes = rec.get("image_bytes")
@@ -203,7 +212,30 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
             p = pack_dir / p
         resolved_path = str(p)
 
-    if resolved_path is None and img_bytes is None:
+    resolved_paths: list[str] | None = None
+    if isinstance(rec.get("image_paths"), Sequence) and not isinstance(rec.get("image_paths"), (str, bytes)):
+        rp_list: list[str] = []
+        for raw_p in rec["image_paths"]:
+            if not raw_p:
+                continue
+            p = Path(str(raw_p))
+            if not p.is_absolute() and pack_dir is not None:
+                p = pack_dir / p
+            rp_list.append(str(p))
+        if rp_list:
+            resolved_paths = rp_list
+            if resolved_path is None:
+                resolved_path = rp_list[0]
+
+    img_bytes_list: list[bytes] | None = None
+    if isinstance(rec.get("image_bytes_list"), Sequence) and not isinstance(rec.get("image_bytes_list"), (str, bytes)):
+        b_list = [bytes(b) for b in rec["image_bytes_list"] if isinstance(b, (bytes, bytearray)) and len(b) > 0]
+        if b_list:
+            img_bytes_list = b_list
+            if img_bytes is None:
+                img_bytes = b_list[0]
+
+    if resolved_path is None and img_bytes is None and not resolved_paths and not img_bytes_list:
         return None
 
     # Determine kind & options/gold (supports omni_train_v2.parquet `question_type` + `options_json`)
@@ -273,7 +305,7 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
 
     bucket = _infer_task_bucket(rec, kind)
     high_res = bool(rec.get("high_res", bucket == "defect_attribute"))
-    return {
+    out_rec: dict[str, Any] = {
         "id": str(rec.get("id") or rec.get("uid") or ""),
         "kind": kind,
         "bucket": bucket,
@@ -283,9 +315,18 @@ def normalize_wave2_record(rec: Mapping[str, Any], *, pack_dir: Path | None = No
         "high_res": high_res,
         "image_path": resolved_path,
         "image_bytes": img_bytes,
+        "image_paths": resolved_paths,
+        "image_bytes_list": img_bytes_list,
         "source": str(rec.get("source") or rec.get("dataset") or bucket),
         "infonce_caption": rec.get("infonce_caption"),
     }
+    if rec.get("teacher_probs") is not None:
+        out_rec["teacher_probs"] = rec.get("teacher_probs")
+    if rec.get("teacher_logits") is not None:
+        out_rec["teacher_logits"] = rec.get("teacher_logits")
+    if rec.get("teacher_agrees_with_gold") is not None:
+        out_rec["teacher_agrees_with_gold"] = bool(rec.get("teacher_agrees_with_gold"))
+    return out_rec
 
 
 def load_wave2_vision_pack(
