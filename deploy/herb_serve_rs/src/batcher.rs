@@ -275,8 +275,19 @@ impl DynamicBatcher {
         passes: Vec<SequencePass>,
         calibrate: bool,
     ) -> Result<(Vec<Vec<f32>>, f64)> {
+        let (results, gpu_ms, _batch_ids) = self.submit_many_traced(passes, calibrate).await?;
+        Ok((results, gpu_ms))
+    }
+
+    /// Like `submit_many_timed`, also returning the deduplicated worker `batch_id`s
+    /// invoked to score `passes` (`len() == 1` when all passes ran in one packed batch).
+    pub async fn submit_many_traced(
+        &self,
+        passes: Vec<SequencePass>,
+        calibrate: bool,
+    ) -> Result<(Vec<Vec<f32>>, f64, Vec<u64>)> {
         if passes.is_empty() {
-            return Ok((Vec::new(), 0.0));
+            return Ok((Vec::new(), 0.0, Vec::new()));
         }
         let mut items = Vec::with_capacity(passes.len());
         let mut receivers = Vec::with_capacity(passes.len());
@@ -305,7 +316,8 @@ impl DynamicBatcher {
             results.push(logits);
         }
         let gpu_ms = aggregate_batch_gpu_ms(&timing_samples);
-        Ok((results, gpu_ms))
+        let batch_ids = collect_unique_batch_ids(&timing_samples);
+        Ok((results, gpu_ms, batch_ids))
     }
 
     /// Encode (or hit LRU cache) `StatePrefixKv` once and score `suffix_passes` on the
@@ -344,6 +356,16 @@ fn aggregate_batch_gpu_ms(samples: &[(u64, f64)]) -> f64 {
         seen.entry(batch_id).or_insert(ms);
     }
     seen.values().sum()
+}
+
+fn collect_unique_batch_ids(samples: &[(u64, f64)]) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for &(batch_id, _) in samples {
+        if !ids.contains(&batch_id) {
+            ids.push(batch_id);
+        }
+    }
+    ids
 }
 
 fn fits_token_budget(
@@ -632,12 +654,26 @@ fn run_score_queue(
             passes.push(item.pass);
             replies.push(item.reply);
         }
+        let batch_size = passes.len();
+        let sum_seq_len: usize = passes.iter().map(|p| p.total_len()).sum();
+        let max_seq_len = passes.iter().map(|p| p.total_len()).max().unwrap_or(0);
         let t_gpu = Instant::now();
         let batch_id = *next_score_batch_id;
         *next_score_batch_id = next_score_batch_id.wrapping_add(1).max(1);
         match engine.score_batch(&passes, calibrate) {
             Ok(all_logits) => {
                 let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+                tracing::debug!(
+                    target: "herb_serve::pass_trace",
+                    batch_id,
+                    batch_size,
+                    max_seq_len,
+                    sum_seq_len,
+                    is_varlen,
+                    calibrate,
+                    gpu_ms,
+                    "score_batch_completed"
+                );
                 for (reply, logits) in replies.into_iter().zip(all_logits.into_iter()) {
                     let _ = reply.send(Ok((logits, batch_id, gpu_ms)));
                 }
@@ -920,6 +956,9 @@ fn worker_loop(
                 .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
             note_infer_step(&backlogs);
         } else if let Some(job) = backlogs.prefix_score.pop_front() {
+            let prefix_len = job.prefix_ids.len();
+            let suffix_passes_len = job.suffix_passes.len();
+            let calibrate = job.calibrate;
             let t_gpu = Instant::now();
             let res = {
                 #[cfg(feature = "flash-attn")]
@@ -944,6 +983,16 @@ fn worker_loop(
                 }
             };
             let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            if res.is_ok() {
+                tracing::debug!(
+                    target: "herb_serve::pass_trace",
+                    prefix_len,
+                    suffix_passes = suffix_passes_len,
+                    calibrate,
+                    gpu_ms,
+                    "prefix_score_completed"
+                );
+            }
             let _ = job.reply.send(res.map(|logits| (logits, gpu_ms)));
             note_infer_step(&backlogs);
         } else if !backlogs.media_encode.is_empty() {
@@ -977,11 +1026,15 @@ mod tests {
     #[test]
     fn test_aggregate_batch_gpu_ms_sums_split_microbatches() {
         // 4 items split across 2 micro-batches (batch_id 1 and 2): deduplicate within batch, sum across batches
-        let total = aggregate_batch_gpu_ms(&[(1, 590.0), (1, 590.0), (2, 610.0), (2, 610.0)]);
+        let split = &[(1, 590.0), (1, 590.0), (2, 610.0), (2, 610.0)];
+        let total = aggregate_batch_gpu_ms(split);
         assert!((total - 1200.0).abs() < 1e-9);
+        assert_eq!(collect_unique_batch_ids(split), vec![1, 2]);
         // Single micro-batch of 4 items: deduplicated to 1x
-        let single = aggregate_batch_gpu_ms(&[(7, 42.5), (7, 42.5), (7, 42.5), (7, 42.5)]);
+        let single_samples = &[(7, 42.5), (7, 42.5), (7, 42.5), (7, 42.5)];
+        let single = aggregate_batch_gpu_ms(single_samples);
         assert!((single - 42.5).abs() < 1e-9);
+        assert_eq!(collect_unique_batch_ids(single_samples), vec![7]);
     }
 
     #[test]

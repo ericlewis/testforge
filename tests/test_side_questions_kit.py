@@ -25,6 +25,7 @@ for _p in (str(SDK_DIR), str(EXAMPLES_DIR), str(SCRIPTS_DIR)):
 
 import bench_side_questions as bench_mod  # noqa: E402
 import herb_side_questions as hsq  # noqa: E402
+import replay_side_questions_dev as replay_mod  # noqa: E402
 import side_questions_quickstart as qs_mod  # noqa: E402
 
 
@@ -229,6 +230,83 @@ class SideQuestionsKitTests(unittest.TestCase):
         self.assertIn("HERB_SIDE_QUESTIONS_KIT.md", DOCS_INDEX_PATH.read_text(encoding="utf-8"))
         self.assertTrue((SDK_DIR / "herb_side_questions.mjs").is_file())
         self.assertTrue((SDK_DIR / "herb_side_questions.d.ts").is_file())
+
+
+class TestSideQuestionsDevReplayHelpers(unittest.TestCase):
+    def _make_runner(self) -> hsq.HerbSideQuestionsRunner:
+        suite = replay_mod.REPLAY_QUESTION_SUITES["when2call_tool"]
+        return hsq.HerbSideQuestionsRunner(
+            main_question=suite["main"],
+            side_questions=suite["side_questions"],
+            base_url="http://127.0.0.1:9",
+            model="herb-150m",
+        )
+
+    def test_packing_perturbation_question_builders_preserve_ids(self) -> None:
+        runner = self._make_runner()
+        distractor = replay_mod.REPLAY_QUESTION_SUITES["when2call_tool"]["distractor"]
+
+        canon = replay_mod.build_bundle_questions_variant(runner, variant="canonical")
+        self.assertEqual(list(canon.keys()), ["main", "sq_1", "sq_2", "sq_3", "sq_4"])
+
+        rev = replay_mod.build_bundle_questions_variant(runner, variant="reverse_siblings")
+        self.assertEqual(list(rev.keys()), ["main", "sq_4", "sq_3", "sq_2", "sq_1"])
+
+        moved = replay_mod.build_bundle_questions_variant(runner, variant="move_main_to_end")
+        self.assertEqual(list(moved.keys()), ["sq_1", "sq_2", "sq_3", "sq_4", "main"])
+
+        dist = replay_mod.build_bundle_questions_variant(
+            runner, variant="add_distractor", distractor_question=distractor
+        )
+        self.assertEqual(list(dist.keys()), ["main", "sq_1", "sq_2", "sq_3", "sq_4", "sq_distractor"])
+        self.assertEqual(dist["main"], canon["main"])
+
+        sep = replay_mod.build_separate_question_payloads(runner)
+        self.assertEqual([k for k, _ in sep], ["main", "sq_1", "sq_2", "sq_3", "sq_4"])
+        for k, payload in sep:
+            self.assertEqual(list(payload.keys()), [k])
+
+    def test_selective_risk_and_drift_metrics(self) -> None:
+        probs = [0.95, 0.05, 0.85, 0.15, 0.65, 0.35, 0.55, 0.45, 0.52, 0.48]
+        labels = [True, False, True, False, True, False, False, True, False, True]
+        sel = replay_mod.compute_selective_risk_at_coverage(probs, labels)
+        cov = sel["at_coverage"]
+        self.assertEqual(set(cov.keys()), {"50%", "70%", "80%", "90%", "100%"})
+        self.assertEqual(cov["50%"]["risk_error_rate"], 0.0)
+        self.assertEqual(cov["70%"]["count"], 7)
+        self.assertAlmostEqual(cov["100%"]["risk_error_rate"], 0.4, places=6)
+        self.assertGreater(sel["aurc"], 0.0)
+
+        drift = replay_mod.summarize_prob_drift(
+            [0.9, 0.2, 0.51, 0.49],
+            [0.9, 0.25, 0.49, 0.52],
+            example_ids=["a", "b", "c", "d"],
+        )
+        self.assertEqual(drift["flip_count"], 2)
+        self.assertEqual(drift["flip_ids"], ["c", "d"])
+        self.assertAlmostEqual(drift["max_abs_delta"], 0.05, places=6)
+
+    def test_parse_herb_serve_pass_trace_log(self) -> None:
+        sample_log = "\n".join(
+            [
+                "\x1b[2m2026-12-04T13:00:00Z\x1b[0m \x1b[34mDEBUG\x1b[0m \x1b[2mherb_serve::pass_trace\x1b[0m: "
+                "score_batch_completed batch_id=12 batch_size=5 max_seq_len=140 sum_seq_len=680 is_varlen=true calibrate=true gpu_ms=4.25",
+                "2026-12-04T13:00:00Z DEBUG herb_serve::pass_trace: "
+                "keyed_eval_completed endpoint=\"/v1/systemone\" model=herb-150m questions=5 passes_submitted=5 encoder_batch_calls=1 "
+                "batch_ids=[12] prefix_kv=false input_tokens=680 parse_ms=0.12 queue_ms=0.05 infer_ms=4.25 total_ms=4.42",
+            ]
+        )
+        parsed = replay_mod.parse_herb_serve_pass_trace_log(sample_log)
+        self.assertEqual(parsed["http_requests_logged"], 1)
+        self.assertEqual(parsed["score_batch_kernel_calls_logged"], 1)
+        self.assertEqual(parsed["total_passes_submitted_logged"], 5)
+        self.assertEqual(parsed["total_sequence_passes_scored_logged"], 5)
+        self.assertEqual(parsed["batch_events"][0]["batch_id"], 12)
+        self.assertEqual(parsed["request_events"][0]["batch_ids"], [12])
+
+    def test_sealed_dataset_path_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            replay_mod.load_when2call_disjoint_dev_split(Path("/tmp/sealed_eval.parquet"))
 
 
 if __name__ == "__main__":
