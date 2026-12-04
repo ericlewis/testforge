@@ -61,10 +61,13 @@ from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
     save_eg2_checkpoint,
 )
 from testforge.training.losses import (  # noqa: E402
+    _resolve_teacher_logits_and_probs,
     audit_zero_wd_names,
+    stable_forward_kl_from_log_probs,
     typed_proper_scoring_loss,
     wsd_lr_multiplier,
 )
+from testforge.training.qwen4_kd_recipe import load_qwen4_kd_parquet_rows  # noqa: E402
 from testforge.training.train_from_scratch import parse_tern_parquet_row  # noqa: E402
 
 
@@ -302,6 +305,7 @@ def parsed_example_to_eg2_item(
     gold_map = {str(opt.id): float(p) for opt, p in zip(dq.options, dq.target_probs)}
 
     tmap: dict[str, float] | None = None
+    tl_map: dict[str, float] | None = None
     t_probs = ex.get("teacher_probs")
     t_logits = ex.get("teacher_logits")
     if isinstance(t_probs, Sequence) and len(t_probs) == len(dq.options):
@@ -309,14 +313,17 @@ def parsed_example_to_eg2_item(
         tot = sum(vec)
         if tot > 1e-8 and all(math.isfinite(x) for x in vec):
             tmap = {str(opt.id): x / tot for opt, x in zip(dq.options, vec)}
-    elif isinstance(t_logits, Sequence) and len(t_logits) == len(dq.options):
-        arr = np.asarray(t_logits, dtype=np.float64)
-        arr = arr - np.max(arr)
-        e = np.exp(arr)
-        tot = float(np.sum(e))
-        if math.isfinite(tot) and tot > 0.0:
-            probs = (e / tot).tolist()
-            tmap = {str(opt.id): float(p) for opt, p in zip(dq.options, probs)}
+    if isinstance(t_logits, Sequence) and len(t_logits) == len(dq.options):
+        if all(math.isfinite(float(x)) for x in t_logits):
+            tl_map = {str(opt.id): float(x) for opt, x in zip(dq.options, t_logits)}
+            if tmap is None:
+                arr = np.asarray(t_logits, dtype=np.float64)
+                arr = arr - np.max(arr)
+                e = np.exp(arr)
+                tot = float(np.sum(e))
+                if math.isfinite(tot) and tot > 0.0:
+                    probs = (e / tot).tolist()
+                    tmap = {str(opt.id): float(p) for opt, p in zip(dq.options, probs)}
 
     raw_state = ex.get("raw_state")
     state = raw_state if raw_state is not None else ex.get("state_text", "")
@@ -335,6 +342,8 @@ def parsed_example_to_eg2_item(
         "source": str(ex.get("source", "unknown")),
         "approx_chars": st_len + len(str(dq.prompt)) + sum(len(v) for v in options.values()),
     }
+    if tl_map is not None:
+        item["teacher_logits_map"] = tl_map
     if ex.get("row_id"):
         item["id"] = str(ex["row_id"])
     return item
@@ -355,6 +364,15 @@ def _align_map_to_opt_keys(m: Mapping[str, float], kind: str, opt_keys: Sequence
     if tot > 1e-9:
         return [v / tot for v in vec]
     return [1.0 / max(1, len(opt_keys)) for _ in opt_keys]
+
+
+def _align_logit_map_to_opt_keys(m: Mapping[str, float], kind: str, opt_keys: Sequence[str]) -> list[float]:
+    if kind == "noul":
+        low = {str(k).strip().lower(): float(v) for k, v in m.items()}
+        l_true = float(low.get("true", low.get("yes", low.get("1", 0.0))))
+        l_false = float(low.get("false", low.get("no", low.get("0", 0.0))))
+        return [l_true if str(k).strip().lower() in ("true", "yes", "1") else l_false for k in opt_keys]
+    return [float(m.get(str(k), -30.0)) for k in opt_keys]
 
 
 def _maybe_shuffle_state_dict(state: Any, rng: random.Random, *, force: bool = False) -> Any:
@@ -499,7 +517,7 @@ def upsample_text_kd_items(
 
 
 def load_english_text_kd_corpus(
-    data_root: Path,
+    data_root: Path | None,
     *,
     rng: random.Random,
     rank: int,
@@ -511,8 +529,11 @@ def load_english_text_kd_corpus(
     require_kd: bool = True,
     longctx_repeat: int = 1,
     high_k_repeat: int = 1,
+    kd_parquets: Sequence[Path | str] = (),
+    disagreement_policy: str = "wclip",
+    min_valid_mass: float = 0.95,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Load English-primary Stage 1/2/3/allow380/h380v2 + Entity + FailureFamily sharded per rank."""
+    """Load English-primary Stage 1/2/3/allow380/h380v2/Qwen4-KD + Entity + FailureFamily sharded per rank."""
     items: list[dict[str, Any]] = []
     source_counts: dict[str, int] = {}
     # Use identical shard-order RNG across DDP ranks so `(seen_valid % world_size) == rank` stays disjoint
@@ -649,19 +670,49 @@ def load_english_text_kd_corpus(
                         source_counts[tag] = source_counts.get(tag, 0) + 1
                 seen += 1
 
-    _stream_pq("stage1_v19", data_root / "stage1/v19_stage1_820k_karpo_kd.parquet", max_per_source)
-    _stream_pq("stage2_v20", data_root / "stage2_ready/v20_stage2_260k_karpo_kd.parquet", max_per_source)
-    for tag, fn in STAGE3_FILES:
-        _stream_pq(f"stage3_{tag}", data_root / "stage3_ready" / fn, max(4000, max_per_source // 3), exclude_seed9115=True)
-    for tag, fn in EXTRA_KD_FILES:
-        _stream_pq(tag, data_root / "stage3_ready" / fn, max_per_source, exclude_seed9115=True)
-    if include_herb380_v2:
-        for tag, fn in HERB380_V2_FILES:
-            _stream_pq(tag, data_root / fn, max_per_source, exclude_seed9115=True)
-    _stream_pq("replay_longctx", data_root / "replay/replay_longctx_48000.parquet", max_per_source // 2)
+    if data_root is not None:
+        _stream_pq("stage1_v19", data_root / "stage1/v19_stage1_820k_karpo_kd.parquet", max_per_source)
+        _stream_pq("stage2_v20", data_root / "stage2_ready/v20_stage2_260k_karpo_kd.parquet", max_per_source)
+        for tag, fn in STAGE3_FILES:
+            _stream_pq(f"stage3_{tag}", data_root / "stage3_ready" / fn, max(4000, max_per_source // 3), exclude_seed9115=True)
+        for tag, fn in EXTRA_KD_FILES:
+            _stream_pq(tag, data_root / "stage3_ready" / fn, max_per_source, exclude_seed9115=True)
+        if include_herb380_v2:
+            for tag, fn in HERB380_V2_FILES:
+                _stream_pq(tag, data_root / fn, max_per_source, exclude_seed9115=True)
+        _stream_pq("replay_longctx", data_root / "replay/replay_longctx_48000.parquet", max_per_source // 2)
 
-    _stream_jsonl("entity_other", data_root / "data_packs/entity_other_v1/train.jsonl", repeat=2)
-    _stream_jsonl("failure_family_step_b", data_root / "failure_family_her20_step_b_v1/train.jsonl", repeat=2, use_ff=True)
+        _stream_jsonl("entity_other", data_root / "data_packs/entity_other_v1/train.jsonl", repeat=2)
+        _stream_jsonl("failure_family_step_b", data_root / "failure_family_her20_step_b_v1/train.jsonl", repeat=2, use_ff=True)
+
+    if kd_parquets:
+        q4_rows, _ = load_qwen4_kd_parquet_rows(
+            kd_parquets,
+            modality="text",
+            disagreement_policy=disagreement_policy,
+            min_valid_mass=min_valid_mass,
+            max_rows=max_per_source if int(max_per_source) > 0 else 0,
+            seed=20261204,
+        )
+        seen_q4 = 0
+        for raw in q4_rows:
+            if (seen_q4 % w_size) == rank:
+                parsed, _ = parse_tern_parquet_row(raw, render_format="compact")
+                for ex in parsed:
+                    if filter_english and not is_english_text_row(raw, ex["question"].prompt, ex["state_text"]):
+                        continue
+                    item = parsed_example_to_eg2_item(ex, max_state_chars=max_state_chars)
+                    if item is None:
+                        continue
+                    if require_kd and item.get("teacher_map") is None:
+                        continue
+                    raw_src_id = raw.get("id") or raw.get("example_id")
+                    if raw_src_id is not None and str(raw_src_id).strip():
+                        item["source_id"] = str(raw_src_id)
+                    item["pack_tag"] = "qwen4_kd"
+                    items.append(item)
+                    source_counts["qwen4_kd"] = source_counts.get("qwen4_kd", 0) + 1
+            seen_q4 += 1
 
     items = upsample_text_kd_items(
         items,
@@ -732,8 +783,9 @@ def compute_text_kd_step_loss(
     js_pairs: int = 4,
     backward_scale: float | None = None,
     max_fwd_tokens: int = 12000,
+    use_wclip: bool = False,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute Track 1A proper scoring + Born-Again KL + optional permutation JS consistency."""
+    """Compute Track 1A proper scoring + Born-Again KL (logits/probs + optional W-Clip) + JS consistency."""
     prepped_items = [_maybe_permute_choice_item(it, rng) for it in chunk]
     batch = prepare_eg2_decision_batch(processor, prepped_items, max_seq_len=max_seq_len)
     cur_bs, cur_seq = batch["model_inputs"]["input_ids"].shape
@@ -762,6 +814,7 @@ def compute_text_kd_step_loss(
             js_pairs=js_pairs,
             backward_scale=float(backward_scale) * w_l,
             max_fwd_tokens=max_fwd_tokens,
+            use_wclip=use_wclip,
         )
         loss_r, st_r = compute_text_kd_step_loss(
             model,
@@ -778,6 +831,7 @@ def compute_text_kd_step_loss(
             js_pairs=js_pairs,
             backward_scale=float(backward_scale) * w_r,
             max_fwd_tokens=max_fwd_tokens,
+            use_wclip=use_wclip,
         )
         merged_stats = {k: (w_l * st_l[k] + w_r * st_r[k]) for k in st_l}
         return (w_l * loss_l + w_r * loss_r), merged_stats
@@ -799,6 +853,8 @@ def compute_text_kd_step_loss(
     gold_t = torch.zeros((bsz, k_max), dtype=torch.float32, device=device)
     teacher_t = torch.zeros((bsz, k_max), dtype=torch.float32, device=device)
     has_teacher = torch.zeros((bsz,), dtype=torch.bool, device=device)
+    teacher_l_t = torch.zeros((bsz, k_max), dtype=torch.float32, device=device)
+    has_teacher_l = torch.zeros((bsz,), dtype=torch.bool, device=device)
 
     for bi, (it, keys) in enumerate(zip(prepped_items, batch["opt_keys"])):
         k = len(keys)
@@ -809,6 +865,11 @@ def compute_text_kd_step_loss(
             tv = _align_map_to_opt_keys(tmap, it["kind"], keys)
             teacher_t[bi, :k] = torch.tensor(tv, dtype=torch.float32, device=device)
             has_teacher[bi] = True
+        tlmap = it.get("teacher_logits_map")
+        if tlmap is not None:
+            tlv = _align_logit_map_to_opt_keys(tlmap, it["kind"], keys)
+            teacher_l_t[bi, :k] = torch.tensor(tlv, dtype=torch.float32, device=device)
+            has_teacher_l[bi] = True
 
     psr, _ = typed_proper_scoring_loss(
         logits,
@@ -820,9 +881,35 @@ def compute_text_kd_step_loss(
         w_brier=float(brier_weight),
         reduction="mean",
     )
-    kd = compute_kd_kl_loss(logits, teacher_t, opt_mask, has_teacher, tau=float(tau_kd))
+    if bool(use_wclip) or bool(has_teacher_l.any().item()):
+        z_t, _p_t, has_t, _t_st = _resolve_teacher_logits_and_probs(
+            opt_mask=opt_mask,
+            gold_targets=gold_t,
+            teacher_probs=teacher_t,
+            has_teacher_probs=has_teacher,
+            teacher_logits=teacher_l_t,
+            has_teacher_logits=has_teacher_l,
+            use_wclip=bool(use_wclip),
+            wclip_eta=0.50,
+            wclip_margin=0.70,
+        )
+        if bool(has_t.any().item()):
+            t = max(0.25, float(tau_kd))
+            z_src = z_t[has_t].masked_fill(~opt_mask[has_t], -1e9)
+            z_s = logits[has_t].float().masked_fill(~opt_mask[has_t], -1e9)
+            kl_rows = (t * t) * stable_forward_kl_from_log_probs(
+                F.log_softmax(z_src / t, dim=-1),
+                F.log_softmax(z_s / t, dim=-1),
+                opt_mask[has_t],
+            )
+            kd = kl_rows.mean()
+        else:
+            kd = logits.sum() * 0.0
+        kd_frac = float(has_t.float().mean().item())
+    else:
+        kd = compute_kd_kl_loss(logits, teacher_t, opt_mask, has_teacher, tau=float(tau_kd))
+        kd_frac = float(has_teacher.float().mean().item())
 
-    kd_frac = float(has_teacher.float().mean().item())
     eff_beta = float(beta_kd) * kd_frac
     main_loss = (1.0 - eff_beta) * psr + eff_beta * kd
     stats = {"psr": float(psr.item()), "kd": float(kd.item()), "js": 0.0, "kd_frac": kd_frac}
@@ -899,7 +986,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--init-ckpt", type=Path, required=True)
     p.add_argument("--processor-path", type=str, default=None)
-    p.add_argument("--data-root", type=Path, required=True)
+    p.add_argument("--data-root", type=Path, default=None)
+    p.add_argument("--kd-parquet", type=Path, action="append", default=[], help="Optional Qwen4 KD Parquet path/glob.")
+    p.add_argument("--kd-disagreement-policy", default="wclip", choices=("wclip", "keep_all", "require_agree", "gold_fallback"))
+    p.add_argument("--kd-min-valid-mass", type=float, default=0.95)
+    p.add_argument("--wclip", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--dry-run-config", action="store_true", help="Audit `--kd-parquet` compatibility and exit 0 without GPU training.")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--steps", type=int, default=2500)
     p.add_argument("--grad-accum", type=int, default=2)
@@ -946,6 +1038,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.dry_run_config:
+        audit = (
+            load_qwen4_kd_parquet_rows(
+                args.kd_parquet,
+                modality="text",
+                disagreement_policy=args.kd_disagreement_policy,
+                min_valid_mass=args.kd_min_valid_mass,
+            )[1]
+            if args.kd_parquet
+            else None
+        )
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "beta_kd": float(args.beta_kd),
+                    "tau_kd": float(args.tau_kd),
+                    "wclip": bool(args.wclip),
+                    "qwen4_text_audit": audit,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if args.data_root is None and not args.kd_parquet:
+        raise ValueError("Provide --data-root and/or at least one --kd-parquet")
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     is_dist = world_size > 1
@@ -1016,7 +1134,7 @@ def main(argv: list[str] | None = None) -> int:
             dist.broadcast(p.data, src=0)
 
     items, source_counts = load_english_text_kd_corpus(
-        args.data_root.expanduser(),
+        args.data_root.expanduser() if args.data_root is not None else None,
         rng=rng,
         rank=rank,
         world_size=world_size,
@@ -1027,6 +1145,9 @@ def main(argv: list[str] | None = None) -> int:
         require_kd=not bool(args.allow_non_kd),
         longctx_repeat=int(args.longctx_repeat),
         high_k_repeat=int(args.high_k_repeat),
+        kd_parquets=[Path(p).expanduser() for p in (args.kd_parquet or [])],
+        disagreement_policy=str(args.kd_disagreement_policy),
+        min_valid_mass=float(args.kd_min_valid_mass),
     )
     if not items:
         raise RuntimeError(f"Rank {rank}: loaded zero English training items from {args.data_root}")
@@ -1100,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
                 js_pairs=int(args.js_pairs),
                 backward_scale=1.0 / float(accum),
                 max_fwd_tokens=int(args.max_fwd_tokens),
+                use_wclip=bool(args.wclip),
             )
             for k in agg_stats:
                 agg_stats[k] += st[k] / float(accum)

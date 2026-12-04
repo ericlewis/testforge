@@ -121,6 +121,7 @@ jobs:
             tests/test_enterprise_case_study.py \
             tests/test_enterprise_router_middleware.py \
             tests/test_herb_compression_recipe.py \
+            tests/test_qwen4_50k_recipe_contract.py \
             tests/test_side_questions_kit.py \
             tests/test_her20_packing_swap_control.py \
             tests/test_rex_fleet.py \
