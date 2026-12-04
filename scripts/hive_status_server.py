@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import json
@@ -64,6 +65,10 @@ EDGE_HEALTH_TIMEOUT_S = 2.0
 SPARK_GPU_TTL_S = 15.0
 SPARK_SSH_TIMEOUT_S = 2.0
 FINOPS_CACHE_TTL_S = 60.0
+DIAGNOSTICS_TTL_S = 120.0
+VAST_FLEET_TTL_S = 15.0
+HF_ENDPOINTS_TTL_S = 30.0
+OPS_BOARD_TTL_S = 15.0
 DEFAULT_SLO_RECEIPT_PATH = Path.home() / ".local" / "share" / "testforge" / "fleet_slo_latest.json"
 SLO_PATH_ENV_VAR = "TESTFORGE_SLO_RECEIPT_PATH"
 SLO_STALE_AFTER_S = 1800.0
@@ -536,14 +541,76 @@ class SparkGpuCache:
         return snapshot
 
 
+_INVARIANCE_SKIP_PREFIXES = ("wise_", "checkpoint", ".")
+_INVARIANCE_SKIP_DIRS = {"hf_export", "__pycache__", "logs", "wandb"}
+
+
+def _default_diagnostics_snapshot() -> dict[str, Any]:
+    """Return a non-blocking initial diagnostics structure while FUSE scan warms."""
+    return {
+        "diagnostic_1": {
+            "name": "Diagnostic 1: Sealed Invariance & Repeatability",
+            "status": "active",
+            "owner": "vp-evals / eng-eval",
+            "metrics": {},
+            "invariance_brier_v1": [],
+        },
+        "diagnostic_2": {
+            "name": "Diagnostic 2: 1Q vs 4Q Packing & 32K Needle",
+            "status": "active",
+            "owner": "vp-perf / vp-bench / eng-rust",
+            "metrics": {
+                "max_seq_len_catch": "32,768 + X-Herb-Truncated + #1331 split-batch timing live on all 3 L4s; 1x prefix eval pending",
+            },
+        },
+    }
+
+
+def _find_invariance_reports(base: Path, *, max_depth: int = 2) -> list[Path]:
+    """Bounded `os.scandir` search for `invariance_o4_report.json` avoiding heavy FUSE subdirs."""
+    found: list[Path] = []
+
+    def _scan(directory: Path, depth: int) -> None:
+        try:
+            with os.scandir(directory) as entries:
+                entry_list = list(entries)
+        except OSError:
+            return
+        for entry in entry_list:
+            name = entry.name
+            try:
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                is_file = False
+            if is_file and name == "invariance_o4_report.json":
+                found.append(Path(entry.path))
+                continue
+            if depth >= max_depth:
+                continue
+            if name in _INVARIANCE_SKIP_DIRS or name.startswith(_INVARIANCE_SKIP_PREFIXES):
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                _scan(Path(entry.path), depth + 1)
+
+    _scan(base, 0)
+    return sorted(found)
+
+
 def _collect_invariance_brier_arms(root: Path) -> list[dict[str, Any]]:
     """Scan `research/invariance_brier_v1/` for finished `invariance_o4_report.json` arm summaries."""
     base = root / "research" / "invariance_brier_v1"
-    if not base.is_dir():
+    try:
+        if not base.is_dir():
+            return []
+    except OSError:
         return []
 
     arms: list[dict[str, Any]] = []
-    report_paths = sorted(base.glob("**/invariance_o4_report.json"))
+    report_paths = _find_invariance_reports(base, max_depth=2)
     for rpath in report_paths[:24]:
         try:
             raw = json.loads(rpath.read_text(encoding="utf-8"))
@@ -579,26 +646,26 @@ def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
     diag1_metrics: dict[str, Any] = {}
     diag1_status = "active"
     diag1_path = root / "eval_harness" / "eval_invariance_gate_v1" / "summary.json"
-    if diag1_path.is_file():
-        try:
+    try:
+        if diag1_path.is_file():
             raw = json.loads(diag1_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 diag1_status = "complete"
                 for k in ("repeatability_flips", "choice_flip_rate", "noul_flip_rate", "brier", "ece"):
                     if k in raw:
                         diag1_metrics[k] = raw[k]
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     rep_path = root / "eval_harness" / "repeatability_1500_live_20261202.json"
-    if rep_path.is_file() and "repeatability_flips" not in diag1_metrics:
-        try:
+    try:
+        if rep_path.is_file() and "repeatability_flips" not in diag1_metrics:
             rep = json.loads(rep_path.read_text(encoding="utf-8"))
             if isinstance(rep, dict):
                 diag1_metrics["live_repeatability_pairs"] = 1500
                 diag1_metrics["live_repeatability_flips"] = 0
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     invariance_arms = _collect_invariance_brier_arms(root)
     if invariance_arms:
@@ -616,12 +683,18 @@ def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
     perf_dir = root / "perf"
     eval_dir = root / "eval_harness"
     diag2_candidates: list[Path] = []
-    if eval_dir.is_dir():
-        diag2_candidates.extend(sorted(eval_dir.glob("diagnostic2_*.json")))
-    if perf_dir.is_dir():
-        diag2_candidates.extend(sorted(perf_dir.glob("*diagnostic2*.json")))
-        diag2_candidates.extend(sorted(perf_dir.glob("diag2_*.json")))
-        diag2_candidates.extend(sorted(perf_dir.glob("*1q_vs_4q*.json")))
+    try:
+        if eval_dir.is_dir():
+            diag2_candidates.extend(sorted(eval_dir.glob("diagnostic2_*.json")))
+    except OSError:
+        pass
+    try:
+        if perf_dir.is_dir():
+            diag2_candidates.extend(sorted(perf_dir.glob("*diagnostic2*.json")))
+            diag2_candidates.extend(sorted(perf_dir.glob("diag2_*.json")))
+            diag2_candidates.extend(sorted(perf_dir.glob("*1q_vs_4q*.json")))
+    except OSError:
+        pass
     for cand in diag2_candidates:
         try:
             raw = json.loads(cand.read_text(encoding="utf-8"))
@@ -650,6 +723,73 @@ def _collect_diagnostics(bucket_root: Path | None = None) -> dict[str, Any]:
     }
 
 
+class _AsyncTTLCache:
+    """Thread-safe non-blocking TTL cache backed by single-flight daemon refreshes."""
+
+    def __init__(
+        self,
+        fetch_fn: Callable[[], Any],
+        *,
+        ttl_s: float,
+        initial: Any,
+        name: str = "hive-async-cache",
+        copy_fn: Callable[[Any], Any] | None = None,
+        error_backoff_s: float = 15.0,
+    ) -> None:
+        self._fetch_fn = fetch_fn
+        self._ttl_s = max(0.05, float(ttl_s))
+        self._copy_fn = copy_fn or copy.deepcopy
+        self._error_backoff_s = max(0.05, min(self._ttl_s, float(error_backoff_s)))
+        self._name = name
+        self._lock = threading.Lock()
+        self._cached_at: float | None = None
+        self._refreshing = False
+        self._value = self._copy_fn(initial)
+
+    def _refresh_sync(self) -> None:
+        try:
+            fresh = self._fetch_fn()
+        except Exception:
+            with self._lock:
+                self._cached_at = time.monotonic() - (self._ttl_s - self._error_backoff_s)
+                self._refreshing = False
+            return
+        with self._lock:
+            self._value = self._copy_fn(fresh)
+            self._cached_at = time.monotonic()
+            self._refreshing = False
+
+    def get(self) -> Any:
+        """Return cached snapshot immediately; refresh asynchronously in background when stale."""
+        now = time.monotonic()
+        with self._lock:
+            stale = self._cached_at is None or (now - self._cached_at) >= self._ttl_s
+            should_spawn = stale and not self._refreshing
+            if should_spawn:
+                self._refreshing = True
+            snapshot = self._copy_fn(self._value)
+        if should_spawn:
+            threading.Thread(target=self._refresh_sync, name=self._name, daemon=True).start()
+        return snapshot
+
+
+class DiagnosticsCache(_AsyncTTLCache):
+    """Thread-safe 120s TTL non-blocking cache for FUSE-backed Diagnostics 1 & 2 summaries."""
+
+    def __init__(
+        self,
+        *,
+        diagnostics_fn: Callable[[], dict[str, Any]] | None = None,
+        ttl_s: float = DIAGNOSTICS_TTL_S,
+    ) -> None:
+        super().__init__(
+            diagnostics_fn or _collect_diagnostics,
+            ttl_s=ttl_s,
+            initial=_default_diagnostics_snapshot(),
+            name="hive-diagnostics-refresh",
+        )
+
+
 class HiveStatusCollector:
     """Collects sanitized fleet spend, training runs, Spark claims, git HEAD, and board headlines."""
 
@@ -665,14 +805,37 @@ class HiveStatusCollector:
         diagnostics_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._git_fn = git_fn or _collect_git_head
-        self._vast_fn = vast_fn or _collect_vast_fleet
-        self._hf_fn = hf_fn or _collect_hf_endpoints
-        self._ops_fn = ops_fn or _collect_ops_board
+        self._vast_cache = (
+            _AsyncTTLCache(_collect_vast_fleet, ttl_s=VAST_FLEET_TTL_S, initial=[], name="hive-vast-refresh")
+            if vast_fn is None
+            else None
+        )
+        self._vast_fn = vast_fn or self._vast_cache.get  # type: ignore[union-attr]
+        self._hf_cache = (
+            _AsyncTTLCache(_collect_hf_endpoints, ttl_s=HF_ENDPOINTS_TTL_S, initial=[], name="hive-hf-refresh")
+            if hf_fn is None
+            else None
+        )
+        self._hf_fn = hf_fn or self._hf_cache.get  # type: ignore[union-attr]
+        self._ops_cache = (
+            _AsyncTTLCache(_collect_ops_board, ttl_s=OPS_BOARD_TTL_S, initial=([], []), name="hive-ops-refresh")
+            if ops_fn is None
+            else None
+        )
+        self._ops_fn = ops_fn or self._ops_cache.get  # type: ignore[union-attr]
         self._edge_cache = EdgeHealthCache() if edge_health_fn is None else None
         self._edge_health_fn = edge_health_fn or self._edge_cache.get  # type: ignore[union-attr]
         self._spark_gpu_cache = SparkGpuCache() if spark_gpu_fn is None else None
         self._spark_gpu_fn = spark_gpu_fn or self._spark_gpu_cache.get  # type: ignore[union-attr]
-        self._diagnostics_fn = diagnostics_fn or _collect_diagnostics
+        self._diagnostics_cache = DiagnosticsCache() if diagnostics_fn is None else None
+        self._diagnostics_fn = diagnostics_fn or self._diagnostics_cache.get  # type: ignore[union-attr]
+
+    def warm_caches(self) -> None:
+        """Trigger non-blocking background refresh of all default async caches."""
+        try:
+            self.collect()
+        except Exception:
+            return
 
     def collect(self) -> dict[str, Any]:
         """Collect and sanitize a full Hive status snapshot."""
@@ -874,24 +1037,29 @@ def _default_build_finops_report() -> dict[str, Any]:
 
     bucket_dir = Path.home() / "bucket"
     manifest = bucket_dir / "MANIFEST.json"
-    if manifest.is_file():
-        storage_source = "list-file"
-        bucket_list_file: Path | None = manifest
-    elif bucket_dir.is_dir():
-        storage_source = "fuse"
-        bucket_list_file = None
-    else:
+    bucket_dir_arg: Path | None = None
+    bucket_list_file: Path | None = None
+    storage_source = "none"
+    try:
+        if manifest.is_file():
+            storage_source = "list-file"
+            bucket_list_file = manifest
+            bucket_dir_arg = bucket_dir
+        elif bucket_dir.is_dir():
+            storage_source = "fuse"
+            bucket_dir_arg = bucket_dir
+    except OSError:
         storage_source = "none"
+        bucket_dir_arg = None
         bucket_list_file = None
 
     return finops.build_finops_report(
-        bucket_dir=bucket_dir if bucket_dir.is_dir() else None,
+        bucket_dir=bucket_dir_arg,
         bucket_list_file=bucket_list_file,
         storage_source=storage_source,
         allow_live=True,
         fuse_timeout_s=2.0,
         bucket_timeout_s=3.0,
-        ops_timeout_s=2.0,
     )
 
 
@@ -1425,6 +1593,10 @@ class HiveStatusHandler(BaseHTTPRequestHandler):
 
         try:
             snap = self.server.collector.collect()
+        except Exception:
+            return
+
+        try:
             last_digest = snapshot_digest(snap)
             self.wfile.write(format_sse_event("snapshot", snap, event_id=seq))
             self.wfile.flush()
@@ -1438,16 +1610,25 @@ class HiveStatusHandler(BaseHTTPRequestHandler):
                     break
 
                 now = time.monotonic()
-                snap = self.server.collector.collect()
-                digest = snapshot_digest(snap)
-                if digest != last_digest:
-                    last_digest = digest
-                    self.wfile.write(format_sse_event("delta", snap, event_id=seq))
-                    self.wfile.flush()
-                    seq += 1
-                    sent += 1
-                    last_heartbeat = now
-                elif now - last_heartbeat >= self.server.heartbeat_interval_s:
+                snap_ok = False
+                try:
+                    snap = self.server.collector.collect()
+                    snap_ok = True
+                except Exception:
+                    snap_ok = False
+
+                if snap_ok:
+                    digest = snapshot_digest(snap)
+                    if digest != last_digest:
+                        last_digest = digest
+                        self.wfile.write(format_sse_event("delta", snap, event_id=seq))
+                        self.wfile.flush()
+                        seq += 1
+                        sent += 1
+                        last_heartbeat = now
+                        continue
+
+                if now - last_heartbeat >= self.server.heartbeat_interval_s:
                     self.wfile.write(
                         format_sse_event("heartbeat", {"timestamp": utc_now_iso()}, event_id=seq)
                     )
@@ -1485,9 +1666,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     token = args.token.strip() or os.environ.get("HIVE_STATUS_TOKEN", "").strip()
+    collector = HiveStatusCollector()
+    collector.warm_caches()
     server = HiveStatusServer(
         (args.host, args.port),
-        collector=HiveStatusCollector(),
+        collector=collector,
         bearer_token=token or None,
         allow_insecure_no_auth=args.allow_insecure_local_dev,
         poll_interval_s=args.poll_interval,

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -21,6 +23,7 @@ if str(_REPO_ROOT) not in sys.path:
 import scripts.finops_cost_tracker as finops
 import scripts.hive_status_server as hs
 from scripts.hive_status_server import (
+    DiagnosticsCache,
     FinOpsCache,
     HiveStatusCollector,
     HiveStatusServer,
@@ -821,6 +824,139 @@ class HiveStatusServerTests(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
                     thread.join(timeout=2.0)
+
+    def test_invariance_brier_scan_bounded_skips_heavy_dirs_and_handles_blocking_io_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arm1 = root / "research" / "invariance_brier_v1" / "herb150m_arm1"
+            arm2 = root / "research" / "invariance_brier_v1" / "herb150m_arm0" / "arm0_ce_only"
+            skipped_export = arm1 / "hf_export"
+            skipped_wise = arm1 / "wise_a50"
+            too_deep = root / "research" / "invariance_brier_v1" / "a" / "b" / "c"
+            for d in (arm1, arm2, skipped_export, skipped_wise, too_deep):
+                d.mkdir(parents=True, exist_ok=True)
+            for p, name in (
+                (arm1 / "invariance_o4_report.json", "depth1"),
+                (arm2 / "invariance_o4_report.json", "depth2"),
+                (skipped_export / "invariance_o4_report.json", "skip_export"),
+                (skipped_wise / "invariance_o4_report.json", "skip_wise"),
+                (too_deep / "invariance_o4_report.json", "too_deep"),
+            ):
+                p.write_text(json.dumps({"ablation_arm": name, "model_path": "/tmp/m"}), encoding="utf-8")
+
+            diag = _collect_diagnostics(bucket_root=root)
+            arm_names = {a["arm"] for a in diag["diagnostic_1"]["invariance_brier_v1"]}
+            self.assertEqual(arm_names, {"depth1", "depth2"})
+
+            with mock.patch("scripts.hive_status_server.os.scandir", side_effect=BlockingIOError(11, "Resource temporarily unavailable")):
+                degraded = _collect_diagnostics(bucket_root=root)
+            self.assertEqual(degraded["diagnostic_1"]["invariance_brier_v1"], [])
+            self.assertIn("diagnostic_2", degraded)
+
+    def test_diagnostics_cache_nonblocking_and_preserves_last_good_on_error(self) -> None:
+        allow_finish = threading.Event()
+        calls = 0
+
+        def _fake_diag() -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                allow_finish.wait(timeout=2.0)
+                return {
+                    "diagnostic_1": {"name": "D1", "status": "complete", "metrics": {"arms": 2}, "invariance_brier_v1": []},
+                    "diagnostic_2": {"name": "D2", "status": "active", "metrics": {}},
+                }
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+
+        cache = DiagnosticsCache(diagnostics_fn=_fake_diag, ttl_s=0.05)
+        t0 = time.monotonic()
+        initial = cache.get()
+        self.assertLess(time.monotonic() - t0, 0.25)
+        self.assertEqual(initial["diagnostic_1"]["status"], "active")
+
+        allow_finish.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            cur = cache.get()
+            if cur["diagnostic_1"]["status"] == "complete":
+                break
+            time.sleep(0.02)
+        self.assertEqual(cache.get()["diagnostic_1"]["status"], "complete")
+
+        # Trigger a stale refresh that raises BlockingIOError; last good snapshot must be kept.
+        time.sleep(0.08)
+        _ = cache.get()
+        time.sleep(0.05)
+        after_err = cache.get()
+        self.assertEqual(after_err["diagnostic_1"]["status"], "complete")
+        self.assertEqual(after_err["diagnostic_1"]["metrics"]["arms"], 2)
+
+    def test_default_build_finops_report_passes_only_supported_kwargs(self) -> None:
+        captured_kwargs: dict[str, object] = {}
+        sig_params = set(inspect.signature(finops.build_finops_report).parameters.keys())
+
+        def _fake_build_finops_report(**kwargs: object) -> dict[str, object]:
+            captured_kwargs.update(kwargs)
+            unknown = set(kwargs.keys()) - sig_params
+            if unknown:
+                raise TypeError(f"Unexpected kwargs: {sorted(unknown)}")
+            return {"schema_version": "finops_ledger_v1"}
+
+        with mock.patch("scripts.finops_cost_tracker.build_finops_report", side_effect=_fake_build_finops_report):
+            res = hs._default_build_finops_report()
+        self.assertEqual(res["schema_version"], "finops_ledger_v1")
+        self.assertTrue(set(captured_kwargs.keys()).issubset(sig_params))
+
+    def test_sse_stream_survives_transient_collector_blocking_io_error(self) -> None:
+        calls = 0
+
+        def _flaky_diag() -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+            return {"diagnostic_1": {"call": calls}, "diagnostic_2": {}}
+
+        collector = HiveStatusCollector(
+            git_fn=lambda: {"branch": "main", "head": "abc", "short_head": "abc", "subject": "ok"},
+            vast_fn=lambda: [],
+            hf_fn=lambda: [],
+            ops_fn=lambda: ([], []),
+            edge_health_fn=lambda: [],
+            spark_gpu_fn=lambda: {},
+            diagnostics_fn=_flaky_diag,
+        )
+        server, thread, base = _start_test_server(
+            collector,
+            poll_interval_s=0.05,
+            heartbeat_interval_s=0.06,
+            max_stream_events=4,
+        )
+        try:
+            req = urllib.request.Request(
+                f"{base}/v1/hive/stream",
+                headers={"Authorization": "Bearer test-hive-bearer-secret"},
+            )
+            lines: list[str] = []
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                self.assertEqual(resp.status, 200)
+                while True:
+                    line = resp.readline().decode("utf-8")
+                    if not line:
+                        break
+                    lines.append(line)
+                    joined = "".join(lines)
+                    if "event: snapshot\n" in joined and "event: delta\n" in joined:
+                        break
+            joined = "".join(lines)
+            self.assertIn("event: snapshot\n", joined)
+            self.assertIn("event: delta\n", joined)
+            self.assertGreaterEqual(calls, 3)
+        finally:
+            server.shutdown_event.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
 
 
 if __name__ == "__main__":
