@@ -785,6 +785,18 @@ pub struct Eg2Config {
     pub cal_a: Vec<f32>,
     #[serde(default = "default_cal")]
     pub cal_b: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_cal_a: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_cal_b: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_cal_a: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_cal_b: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omni_cal_a: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omni_cal_b: Option<Vec<f32>>,
 }
 
 impl Eg2Config {
@@ -810,6 +822,23 @@ impl Eg2Config {
                 self.cal_a.len(),
                 self.cal_b.len()
             );
+        }
+        for (name, opt) in [
+            ("vision_cal_a", &self.vision_cal_a),
+            ("vision_cal_b", &self.vision_cal_b),
+            ("audio_cal_a", &self.audio_cal_a),
+            ("audio_cal_b", &self.audio_cal_b),
+            ("omni_cal_a", &self.omni_cal_a),
+            ("omni_cal_b", &self.omni_cal_b),
+        ] {
+            if let Some(vec) = opt {
+                if vec.len() != 3 {
+                    bail!(
+                        "Eg2Config {name} must have 3 elements (choice, score, noul), got {}",
+                        vec.len()
+                    );
+                }
+            }
         }
         Ok(())
     }

@@ -1,0 +1,1774 @@
+{
+  "schema_version": "eg2_modality_aware_panel_comparable_overlap_v1",
+  "audit_mode": "PANEL_COMPARABLE_IDENTITIES_ZERO_CONFIRM_SCORING",
+  "pre_filter_collision_count": 0,
+  "pre_filter_collisions": [],
+  "post_filter_total_overlap": 0,
+  "verdict": "FULL_ZERO_OVERLAP_PANEL_COMPARABLE",
+  "pool_identity_coverage": {
+    "text_fit:v11_ood_cal": {
+      "n_input": 2445,
+      "n_kept": 2445,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "text_ood:v11_val_balanced": {
+      "n_input": 5682,
+      "n_kept": 5682,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "text_ood:amber_gold_val": {
+      "n_input": 8136,
+      "n_kept": 8136,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "text_ood:public_core_val": {
+      "n_input": 6973,
+      "n_kept": 6973,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "text_ood:when2call_pref_val": {
+      "n_input": 2355,
+      "n_kept": 2355,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "text_ood:nli_144_confirmation": {
+      "n_input": 144,
+      "n_kept": 144,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "text_ood:routing_cal": {
+      "n_input": 1600,
+      "n_kept": 1600,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "vision_fit": {
+      "n_input": 550,
+      "n_kept": 550,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 100.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "vision_ood": {
+      "n_input": 550,
+      "n_kept": 550,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 100.0,
+      "has_audio_pcm_hash_pct": 0.0
+    },
+    "audio_fit": {
+      "n_input": 600,
+      "n_kept": 600,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 100.0
+    },
+    "audio_ood": {
+      "n_input": 600,
+      "n_kept": 600,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 0.0,
+      "has_audio_pcm_hash_pct": 100.0
+    },
+    "omni_av_fit": {
+      "n_input": 400,
+      "n_kept": 400,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 100.0,
+      "has_audio_pcm_hash_pct": 100.0
+    },
+    "omni_av_ood": {
+      "n_input": 400,
+      "n_kept": 400,
+      "n_excluded_collisions": 0,
+      "has_text_sq_pct": 100.0,
+      "has_image_rgb_hash_pct": 100.0,
+      "has_audio_pcm_hash_pct": 100.0
+    }
+  },
+  "blocked_panels": {
+    "sealed_gate": {
+      "panel_group": "sealed_gate",
+      "manifest_path": "/dev/shm/eg2_eval/eval_sealed/eval_harness/eval_invariance_gate_v1/sealed_gate.jsonl",
+      "manifest_sha256": "4d49fc98987bd3502ef29145c445568a806a3ea2793db45d9068f6f95c85f20c",
+      "n_rows": 2250,
+      "comparable_identity_key": [
+        "state",
+        "question",
+        "family_id",
+        "view_id"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 1050,
+        "image_raw_sha256": 0,
+        "image_rgb_sha256": 0,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_real_box": {
+      "panel_group": "cert_suite_v2",
+      "manifest_path": "/dev/shm/eg2_eval/cert_suite_v2/real_box_cert_v2/manifest_cert_v2.jsonl",
+      "manifest_sha256": "1c830b7f920105fd8d968b3be3248b2fd3a2356ef5b17f6a926f54a28c7dc20d",
+      "n_rows": 480,
+      "comparable_identity_key": [
+        "exemplar_raw_sha256",
+        "scene_raw_sha256",
+        "coco_image_id",
+        "instructions"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 1,
+        "image_raw_sha256": 960,
+        "image_rgb_sha256": 960,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 640
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_multi_image_box": {
+      "panel_group": "cert_suite_v2",
+      "manifest_path": "/dev/shm/eg2_eval/cert_suite_v2/multi_image_box_cert_v2/manifest_cert_v2.jsonl",
+      "manifest_sha256": "8f52c3f14285c0748fb1f48c9c69a5ea144fda1284da2bdcbe2c446f8bb5a5ac",
+      "n_rows": 400,
+      "comparable_identity_key": [
+        "scene_sha256",
+        "exemplar_sha256",
+        "category",
+        "instructions"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 1,
+        "image_raw_sha256": 751,
+        "image_rgb_sha256": 751,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_realworld_mm": {
+      "panel_group": "cert_suite_v2",
+      "manifest_path": "/dev/shm/eg2_eval/cert_suite_v2/realworld_multimodal_v2/manifest.jsonl",
+      "manifest_sha256": "594d6300dab497288a3af1b83e82e8a3c85ae0515fc7fd2a1384e4f71dba1ef0",
+      "n_rows": 160,
+      "comparable_identity_key": [
+        "image_rgb_sha256",
+        "image_raw_sha256",
+        "question",
+        "benchmark"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 158,
+        "image_raw_sha256": 160,
+        "image_rgb_sha256": 160,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_needle_32k": {
+      "panel_group": "cert_suite_v2",
+      "manifest_path": "/dev/shm/eg2_eval/cert_suite_v2/needle_32k_cert_v2_manifest.jsonl",
+      "manifest_sha256": "a6c531aceead82b7fca4d082ddeb722c918d5e0d4693f0b0c6969edc25a3ac3d",
+      "n_rows": 240,
+      "comparable_identity_key": [
+        "id",
+        "case_seed",
+        "filler_template",
+        "gold_carrier"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 0,
+        "image_raw_sha256": 0,
+        "image_rgb_sha256": 0,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_confirm_real_box": {
+      "panel_group": "cert_suite_v2_confirm",
+      "manifest_path": "/home/ericlewis/herb_work/her28_her6_work/confirm_manifests_meta/real_box_cert_v2_confirm/manifest_cert_v2.jsonl",
+      "manifest_sha256": "bd6ad784359dd9ee6d2d10817a52ee45ec76bb2c271458aed1ea8312b4f96929",
+      "n_rows": 480,
+      "comparable_identity_key": [
+        "exemplar_raw_sha256",
+        "scene_raw_sha256",
+        "coco_image_id"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 1,
+        "image_raw_sha256": 960,
+        "image_rgb_sha256": 0,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 640
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_confirm_multi_image_box": {
+      "panel_group": "cert_suite_v2_confirm",
+      "manifest_path": "/home/ericlewis/herb_work/her28_her6_work/confirm_manifests_meta/multi_image_box_cert_v2_confirm/manifest_cert_v2_confirm.jsonl",
+      "manifest_sha256": "9fc8e8e94f8aae1ca01d7fd703ee64d634eb4245c56fd205ed394b2711917690",
+      "n_rows": 400,
+      "comparable_identity_key": [
+        "case_id",
+        "scene_path",
+        "exemplar_path",
+        "category"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 1,
+        "image_raw_sha256": 0,
+        "image_rgb_sha256": 0,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_confirm_realworld_mm": {
+      "panel_group": "cert_suite_v2_confirm",
+      "manifest_path": "/home/ericlewis/herb_work/her28_her6_work/confirm_manifests_meta/realworld_multimodal_v2_confirm/manifest.jsonl",
+      "manifest_sha256": "3f08d70fe8a1c3e6e0302d20ae939c67e894ccb6f2f4b1e2fbccaeffda39f667",
+      "n_rows": 160,
+      "comparable_identity_key": [
+        "image_rgb_sha256",
+        "image_raw_sha256",
+        "question"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 158,
+        "image_raw_sha256": 160,
+        "image_rgb_sha256": 160,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "cert_v2_confirm_needle_32k": {
+      "panel_group": "cert_suite_v2_confirm",
+      "manifest_path": "/home/ericlewis/herb_work/her28_her6_work/confirm_manifests_meta/needle_32k_confirm_manifest.jsonl",
+      "manifest_sha256": "7685f08a65e86cb542ab61ffb5aa07346ae06f183991bd8aa64a64903fc38149",
+      "n_rows": 240,
+      "comparable_identity_key": [
+        "id",
+        "state",
+        "question"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 240,
+        "image_raw_sha256": 0,
+        "image_rgb_sha256": 0,
+        "audio_raw_sha256": 0,
+        "audio_pcm_sha256": 0,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    },
+    "audio_decision_sealed_v1": {
+      "panel_group": "audio_sealed",
+      "manifest_path": "/dev/shm/eg2_eval/eval_sealed/eval_harness/audio_decision_sealed_v1/eval_sealed.parquet",
+      "manifest_sha256": "12ef3b65fd4290ab332db0cd0d40ae2360ff17bf335f8e3d864d00c665cd1b04",
+      "n_rows": 240,
+      "comparable_identity_key": [
+        "audio_sha256",
+        "audio_pcm_sha256",
+        "image_rgb_sha256",
+        "question",
+        "id"
+      ],
+      "indexed_counts": {
+        "canonical_sq": 9,
+        "image_raw_sha256": 16,
+        "image_rgb_sha256": 16,
+        "audio_raw_sha256": 157,
+        "audio_pcm_sha256": 157,
+        "coco_ids": 0
+      },
+      "post_filter_total_overlap": 0,
+      "by_pool": {
+        "text_fit:v11_ood_cal": {
+          "n_kept": 2445,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:v11_val_balanced": {
+          "n_kept": 5682,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:amber_gold_val": {
+          "n_kept": 8136,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:public_core_val": {
+          "n_kept": 6973,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:when2call_pref_val": {
+          "n_kept": 2355,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:nli_144_confirmation": {
+          "n_kept": 144,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "text_ood:routing_cal": {
+          "n_kept": 1600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_fit": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "vision_ood": {
+          "n_kept": 550,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_fit": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "audio_ood": {
+          "n_kept": 600,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_fit": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        },
+        "omni_av_ood": {
+          "n_kept": 400,
+          "canonical_sq_overlap": 0,
+          "norm_sq_overlap": 0,
+          "image_raw_sha256_overlap": 0,
+          "image_rgb_sha256_overlap": 0,
+          "audio_raw_sha256_overlap": 0,
+          "audio_pcm_sha256_overlap": 0,
+          "coco_image_id_overlap": 0,
+          "id_overlap": 0
+        }
+      }
+    }
+  }
+}

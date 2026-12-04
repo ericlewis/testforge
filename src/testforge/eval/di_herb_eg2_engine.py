@@ -41,7 +41,8 @@ from testforge.eval.di_herb_rust_engine import (
 )
 from testforge.modeling.herb_embeddinggemma2 import (
     DEFAULT_EG2_MODEL_ID,
-    apply_eg2_type_calibrator,
+    apply_eg2_modality_type_calibrator,
+    infer_eg2_item_modality,
     load_eg2_checkpoint,
     move_model_inputs,
     ordered_option_pairs,
@@ -251,6 +252,11 @@ class HerbEG2Engine(_BaseEngine):
             "calibrate": self.calibrate,
             "cal_a": list(getattr(cfg, "cal_a", (0.0, 0.0, 0.0))) if cfg is not None else [0.0, 0.0, 0.0],
             "cal_b": list(getattr(cfg, "cal_b", (0.0, 0.0, 0.0))) if cfg is not None else [0.0, 0.0, 0.0],
+            **{
+                k: list(getattr(cfg, k))
+                for k in ("vision_cal_a", "vision_cal_b", "audio_cal_a", "audio_cal_b", "omni_cal_a", "omni_cal_b")
+                if cfg is not None and getattr(cfg, k, None) is not None
+            },
             "spark_triton_guard": self.spark_triton_guard,
         }
 
@@ -258,8 +264,6 @@ class HerbEG2Engine(_BaseEngine):
         dev = torch.device(self.device)
         use_bf16_amp = dev.type == "cuda" and self.dtype in ("bfloat16", "bf16")
         cfg = getattr(self.model, "config", None)
-        cal_a = getattr(cfg, "cal_a", (0.0, 0.0, 0.0)) if cfg is not None else (0.0, 0.0, 0.0)
-        cal_b = getattr(cfg, "cal_b", (0.0, 0.0, 0.0)) if cfg is not None else (0.0, 0.0, 0.0)
 
         try:
             # Strictly pass max_seq_len=None & max_state_chars=0 so state is NEVER truncated.
@@ -324,8 +328,14 @@ class HerbEG2Engine(_BaseEngine):
                 )
             raise
 
-        if self.calibrate:
-            logits = apply_eg2_type_calibrator(logits, batch["q_types"], opt_mask, cal_a, cal_b)
+        if self.calibrate and cfg is not None:
+            logits = apply_eg2_modality_type_calibrator(
+                logits,
+                batch["q_types"],
+                opt_mask,
+                cfg,
+                [infer_eg2_item_modality(it) for it in chunk],
+            )
         chunk_probs: list[dict[str, float]] = []
         for bi, keys in enumerate(batch["opt_keys"]):
             k = len(keys)

@@ -344,3 +344,97 @@ def test_collect_blocked_fingerprints_fails_closed_on_invalid_inputs(
         collect_blocked_fingerprints([no_q])
     with pytest.raises(ValueError, match="0 usable fingerprints"):
         collect_blocked_fingerprints([valid, no_q])
+
+
+def test_eg2_modality_aware_calibrator_honors_explicit_unscaled_and_mixed_batches() -> None:
+    from PIL import Image
+    from testforge.modeling.herb_embeddinggemma2 import (
+        apply_eg2_modality_type_calibrator,
+        infer_eg2_item_modality,
+        resolve_eg2_modality_calibrator,
+    )
+
+    # Legacy config omits modality fields -> to_dict preserves backward schema, falls back to text cal_a/b
+    legacy_cfg = HerbEmbeddingGemma2Config(cal_a=[0.4, 0.0, 1.2], cal_b=[0.1, 0.0, 0.0])
+    assert "audio_cal_a" not in legacy_cfg.to_dict()
+    assert resolve_eg2_modality_calibrator(legacy_cfg, "audio") == ([0.4, 0.0, 1.2], [0.1, 0.0, 0.0])
+
+    # Explicit audio_cal_a=[0,0,0] keeps audio unscaled while text stays calibrated
+    mod_cfg = HerbEmbeddingGemma2Config(
+        cal_a=[0.4, 0.0, 1.2],
+        cal_b=[0.1, 0.0, 0.0],
+        vision_cal_a=[0.2, 0.0, 0.3],
+        vision_cal_b=[0.0, 0.0, 0.0],
+        audio_cal_a=[0.0, 0.0, 0.0],
+        audio_cal_b=[0.0, 0.0, 0.0],
+    )
+    assert mod_cfg.to_dict()["audio_cal_a"] == [0.0, 0.0, 0.0]
+    assert resolve_eg2_modality_calibrator(mod_cfg, "text") == ([0.4, 0.0, 1.2], [0.1, 0.0, 0.0])
+    assert resolve_eg2_modality_calibrator(mod_cfg, "vision") == ([0.2, 0.0, 0.3], [0.0, 0.0, 0.0])
+    assert resolve_eg2_modality_calibrator(mod_cfg, "audio") == ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+
+    img = Image.new("RGB", (8, 8), (10, 20, 30))
+    wav = np.zeros(160, dtype=np.float32)
+    assert infer_eg2_item_modality({"state": "txt"}) == "text"
+    assert infer_eg2_item_modality({"images": [img]}) == "vision"
+    assert infer_eg2_item_modality({"audio": wav}) == "audio"
+    assert infer_eg2_item_modality({"images": img, "audio": wav}) == "omni_av"
+
+    logits = torch.tensor([[2.0, 0.5], [-1.0, 2.5], [1.5, -0.5]], dtype=torch.float32)
+    q_types = torch.tensor([2, 2, 0])
+    opt_mask = torch.tensor([[True, True], [True, True], [True, True]])
+    scaled = apply_eg2_modality_type_calibrator(
+        logits, q_types, opt_mask, mod_cfg, ["text", "audio", "vision"]
+    )
+    # Text row 0 scaled by exp(1.2)
+    p_text_ref = LogCardinalityTemperatureCalibrator([0.4, 0.0, 1.2], [0.1, 0.0, 0.0]).calibrate_probs(
+        logits[0].numpy(), 2
+    )
+    assert np.allclose(torch.softmax(scaled[0], dim=-1).numpy(), p_text_ref, atol=1e-6)
+    # Audio row 1 strictly unscaled
+    assert torch.allclose(scaled[1], logits[1], atol=1e-7)
+    # Vision row 2 scaled by exp(0.2)
+    p_vis_ref = LogCardinalityTemperatureCalibrator([0.2, 0.0, 0.3], [0.0, 0.0, 0.0]).calibrate_probs(
+        logits[2].numpy(), 0
+    )
+    assert np.allclose(torch.softmax(scaled[2], dim=-1).numpy(), p_vis_ref, atol=1e-6)
+
+
+def test_fit_modality_aware_eg2_calibrators_isolates_and_reverts_failing_to_raw() -> None:
+    from scripts.calibrate_eg2 import fit_modality_aware_eg2_calibrators
+
+    # Text fit + OOD both overconfident -> text cal keeps non-zero scaling
+    text_fit_z = [[3.0, -3.0] if i % 2 == 0 else [-3.0, 3.0] for i in range(60)]
+    text_fit_y = [[0.9, 0.1] if i % 2 == 0 else [0.1, 0.9] for i in range(60)]
+    text_fit_t = [TYPE_NOUL] * 60
+    # Audio fit looks overconfident, but OOD is actually confident & 100% accurate -> non-sharpening reverts audio to [0,0,0]
+    aud_fit_z = [[2.5, -2.5] for _ in range(40)]
+    aud_fit_y = [[0.65, 0.35] for _ in range(40)]
+    aud_ood_z = [[0.2, -0.2] for _ in range(40)]
+    aud_ood_y = [[0.98, 0.02] for _ in range(40)]
+
+    patch, rep = fit_modality_aware_eg2_calibrators(
+        fit_by_modality={
+            "text": (text_fit_z, text_fit_y, text_fit_t, None),
+            "audio": (aud_fit_z, aud_fit_y, [TYPE_NOUL] * 40, None),
+        },
+        ood_splits_by_modality={
+            "text": {"text_ood": (text_fit_z, text_fit_y, text_fit_t)},
+            "audio": {"audio_ood": (aud_ood_z, aud_ood_y, [TYPE_NOUL] * 40)},
+        },
+    )
+    assert rep["modalities"]["text"]["gate_passed"] is True
+    assert patch["cal_a"][2] > 0.1
+    assert patch["audio_cal_a"] == [0.0, 0.0, 0.0]
+    assert patch["audio_cal_b"] == [0.0, 0.0, 0.0]
+    assert rep["modalities"]["vision"]["verdict"] == "NO_DATA_EXPLICIT_UNSCALED"
+    assert patch["vision_cal_a"] == [0.0, 0.0, 0.0]
+
+    # Explicit keep_unscaled_modalities=("audio",) preserves [0,0,0] directly
+    patch_keep, rep_keep = fit_modality_aware_eg2_calibrators(
+        fit_by_modality={"text": (text_fit_z, text_fit_y, text_fit_t, None), "audio": (aud_fit_z, aud_fit_y, [TYPE_NOUL] * 40, None)},
+        ood_splits_by_modality={"text": {"text_ood": (text_fit_z, text_fit_y, text_fit_t)}, "audio": {"audio_ood": (aud_ood_z, aud_ood_y, [TYPE_NOUL] * 40)}},
+        keep_unscaled_modalities=("audio",),
+    )
+    assert rep_keep["modalities"]["audio"]["verdict"] == "EXPLICIT_UNSCALED"
+    assert patch_keep["audio_cal_a"] == [0.0, 0.0, 0.0]
