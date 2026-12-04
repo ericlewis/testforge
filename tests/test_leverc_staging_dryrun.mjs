@@ -7,12 +7,20 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
+import {
+  assertValidAudioAnswerPayload,
+  isDisallowedStagingHost,
+  validateStagingConfig,
+} from "../scripts/leverc_staging_dryrun.mjs";
+
 const execFileAsync = promisify(execFile);
 
 function makeMockUpstream(expectedModel, extraHealth = {}, answersFactory = null) {
   const seen = [];
+  const allRequests = [];
   const server = http.createServer(async (req, res) => {
     const url = req.url || "/";
+    allRequests.push({ method: req.method, path: url });
     if (req.method === "GET" && url.startsWith("/health")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok", backend: "mock", model: expectedModel, ...extraHealth }));
@@ -29,14 +37,15 @@ function makeMockUpstream(expectedModel, extraHealth = {}, answersFactory = null
     const ct = (req.headers["content-type"] || "").toLowerCase();
 
     let modelInBody = null;
+    let parsedBody = null;
     if (ct.includes("application/json")) {
-      const parsed = JSON.parse(bodyBuf.toString("utf8"));
-      modelInBody = parsed.model || null;
+      parsedBody = JSON.parse(bodyBuf.toString("utf8"));
+      modelInBody = parsedBody.model || null;
     } else if (ct.startsWith("multipart/form-data")) {
       const reqResp = await new Response(bodyBuf, { headers: req.headers }).formData();
       const rp = reqResp.get("request");
-      const parsed = JSON.parse(typeof rp === "string" ? rp : await rp.text());
-      modelInBody = parsed.model || null;
+      parsedBody = JSON.parse(typeof rp === "string" ? rp : await rp.text());
+      modelInBody = parsedBody.model || null;
     }
 
     const headerModel = req.headers["x-herb-model"] || null;
@@ -53,7 +62,7 @@ function makeMockUpstream(expectedModel, extraHealth = {}, answersFactory = null
     }
 
     const answers = answersFactory
-      ? answersFactory(url)
+      ? answersFactory({ url, parsedBody, headers: req.headers })
       : {
           q: { type: "noul", noul: 0.9 },
           loc: { type: "box", box: { top: 0.2, bottom: 0.8, left: 0.2, right: 0.8 }, confidence: 0.7 },
@@ -74,6 +83,7 @@ function makeMockUpstream(expectedModel, extraHealth = {}, answersFactory = null
       resolve({
         url: `http://127.0.0.1:${port}`,
         seen,
+        allRequests,
         close: () => new Promise((r) => server.close(r)),
       });
     });
@@ -123,9 +133,202 @@ test("scripts/leverc_staging_dryrun.mjs runs end-to-end against dual HTTP upstre
     assert.match(fs.readFileSync(mdOut, "utf8"), /End-to-End Proxy Latency/);
     assert.ok(primary.seen.length >= 6);
     assert.ok(omni.seen.length >= 6);
+    const mmCheck = report.checks.find((c) => c.name === "multimodal_image_box_audio_multipart_dz");
+    assert.equal(mmCheck.audio.answer.type, "noul");
+    assert.equal(mmCheck.audio.answer.noul, 0.8);
+    assert.equal(mmCheck.danger_zone_audio.answer.type, "noul");
+    assert.equal(mmCheck.danger_zone_audio.answer.noul, 0.9);
   } finally {
     await primary.close();
     await omni.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("leverc_staging_dryrun fails closed with zero upstream requests or writes when endpoints omitted", async () => {
+  const primary = await makeMockUpstream("herb-150m");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "leverc-omit-test-"));
+  const jsonOut = path.join(tmpDir, "should_not_exist.json");
+  const mdOut = path.join(tmpDir, "should_not_exist.md");
+  const scriptPath = path.resolve("scripts", "leverc_staging_dryrun.mjs");
+  const cleanEnv = {
+    ...process.env,
+    UPSTREAM_URL: "",
+    OMNI_UPSTREAM_URL: "",
+    HERB_OMNI_NEXT_ENDPOINT_URL: "",
+    HERB_380M_ENDPOINT_URL: "",
+  };
+
+  try {
+    // 1. Both --primary-url and --omni-url omitted
+    await assert.rejects(
+      execFileAsync(process.execPath, [scriptPath, "--json-out", jsonOut, "--md-out", mdOut], { env: cleanEnv }),
+      (err) => err.code !== 0 && /Missing required staging endpoint/i.test(err.stderr),
+    );
+    assert.equal(fs.existsSync(jsonOut), false);
+    assert.equal(fs.existsSync(mdOut), false);
+
+    // 2. --omni-url omitted (no bunny default!) even when --primary-url is supplied
+    await assert.rejects(
+      execFileAsync(
+        process.execPath,
+        [scriptPath, "--primary-url", primary.url, "--json-out", jsonOut, "--md-out", mdOut],
+        { env: cleanEnv },
+      ),
+      (err) => err.code !== 0 && /--omni-url/i.test(err.stderr),
+    );
+    assert.equal(primary.allRequests.length, 0);
+    assert.equal(fs.existsSync(jsonOut), false);
+    assert.equal(fs.existsSync(mdOut), false);
+  } finally {
+    await primary.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("leverc_staging_dryrun fails closed before network calls for reserved/protected and prod hosts", async () => {
+  const primary = await makeMockUpstream("herb-150m");
+  const omni = await makeMockUpstream("herb-omni");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "leverc-reserved-test-"));
+  const jsonOut = path.join(tmpDir, "receipt.json");
+  const mdOut = path.join(tmpDir, "receipt.md");
+  const scriptPath = path.resolve("scripts", "leverc_staging_dryrun.mjs");
+  const cleanEnv = {
+    ...process.env,
+    UPSTREAM_URL: "",
+    OMNI_UPSTREAM_URL: "",
+    HERB_OMNI_NEXT_ENDPOINT_URL: "",
+    HERB_380M_ENDPOINT_URL: "",
+  };
+
+  const reservedUrls = [
+    "http://bunny.tail6b82b4.ts.net:8090",
+    "http://codex-bunny:8090",
+    `http://${["bolt", "1"].join("-")}.tail6b82b4.ts.net:8090`,
+    `http://${["codex", "bolt"].join("-")}:8090`,
+    "http://breeze.tail6b82b4.ts.net:8090",
+    "https://herb.ericlewis.ai",
+    "https://abc123.endpoints.huggingface.cloud",
+  ];
+
+  for (const h of reservedUrls) {
+    assert.equal(isDisallowedStagingHost(new URL(h).hostname), true, `Expected ${h} to be disallowed`);
+  }
+  assert.equal(isDisallowedStagingHost("127.0.0.1"), false);
+  assert.equal(isDisallowedStagingHost("localhost"), false);
+  assert.throws(
+    () => validateStagingConfig({ primaryUrl: primary.url, omniUrl: omni.url, omniNextUrl: "https://herb.ericlewis.ai", herb380mUrl: "" }),
+    /Refusing reserved\/protected or production host/i,
+  );
+
+  try {
+    for (const badOmni of reservedUrls) {
+      await assert.rejects(
+        execFileAsync(
+          process.execPath,
+          [
+            scriptPath,
+            "--primary-url",
+            primary.url,
+            "--omni-url",
+            badOmni,
+            "--json-out",
+            jsonOut,
+            "--md-out",
+            mdOut,
+          ],
+          { env: cleanEnv },
+        ),
+        (err) => err.code !== 0 && /Refusing reserved\/protected or production host/i.test(err.stderr),
+      );
+    }
+    // Optional endpoints (--omni-next-url / --herb-380m-url) also fail closed preflight
+    await assert.rejects(
+      execFileAsync(
+        process.execPath,
+        [
+          scriptPath,
+          "--primary-url",
+          primary.url,
+          "--omni-url",
+          omni.url,
+          "--omni-next-url",
+          "http://bunny.tail6b82b4.ts.net:8090",
+          "--json-out",
+          jsonOut,
+        ],
+        { env: cleanEnv },
+      ),
+      (err) => err.code !== 0 && /Refusing reserved\/protected or production host/i.test(err.stderr),
+    );
+
+    assert.equal(primary.allRequests.length, 0);
+    assert.equal(omni.allRequests.length, 0);
+    assert.equal(fs.existsSync(jsonOut), false);
+    assert.equal(fs.existsSync(mdOut), false);
+  } finally {
+    await primary.close();
+    await omni.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("leverc_staging_dryrun validates audio answer payloads and rejects malformed HTTP 200 payloads", async () => {
+  assert.throws(
+    () => assertValidAudioAnswerPayload({ model: "herb-omni", answers: {} }, "tone", "unit"),
+    /missing answers\.tone/i,
+  );
+  assert.throws(
+    () => assertValidAudioAnswerPayload({ model: "herb-omni", answers: { tone: { type: "box" } } }, "tone", "unit"),
+    /expected answers\.tone\.type === "noul"/i,
+  );
+  assert.throws(
+    () =>
+      assertValidAudioAnswerPayload(
+        { model: "herb-omni", answers: { tone: { type: "noul", noul: 1.5 } } },
+        "tone",
+        "unit",
+      ),
+    /expected finite answers\.tone\.noul in \[0, 1\]/i,
+  );
+
+  const primary = await makeMockUpstream("herb-150m");
+  const badAudioOmni = await makeMockUpstream("herb-omni", {}, ({ parsedBody }) => {
+    if (parsedBody?.questions?.tone) {
+      // Simulate HTTP 200 with missing `tone` audio score payload
+      return { q: { type: "noul", noul: 0.9 } };
+    }
+    return {
+      q: { type: "noul", noul: 0.9 },
+      loc: { type: "box", box: { top: 0.2, bottom: 0.8, left: 0.2, right: 0.8 }, confidence: 0.7 },
+      box_mp: { type: "box", box: { top: 0.1, bottom: 0.5, left: 0.1, right: 0.5 }, confidence: 0.8 },
+    };
+  });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "leverc-bad-audio-test-"));
+  const jsonOut = path.join(tmpDir, "should_not_exist.json");
+  const scriptPath = path.resolve("scripts", "leverc_staging_dryrun.mjs");
+
+  try {
+    await assert.rejects(
+      execFileAsync(process.execPath, [
+        scriptPath,
+        "--primary-url",
+        primary.url,
+        "--omni-url",
+        badAudioOmni.url,
+        "--warmup",
+        "1",
+        "--iterations",
+        "1",
+        "--json-out",
+        jsonOut,
+      ]),
+      (err) => err.code !== 0 && /missing answers\.tone/i.test(err.stderr),
+    );
+    assert.equal(fs.existsSync(jsonOut), false);
+  } finally {
+    await primary.close();
+    await badAudioOmni.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

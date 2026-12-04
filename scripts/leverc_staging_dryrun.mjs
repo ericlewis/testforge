@@ -25,11 +25,104 @@ if (!globalThis.crypto) {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-function parseArgs(argv) {
+const RESERVED_HOST_PREFIX_RE = /^(?:codex-)?(?:bunny|bolt|breeze)(?:$|[.-])/i;
+const DISALLOWED_DOMAIN_SUFFIXES = [
+  "ericlewis.ai",
+  "endpoints.huggingface.cloud",
+  "hf.space",
+  "huggingface.co",
+  "workers.dev",
+  "typesafe.ai",
+];
+
+export function isDisallowedStagingHost(hostname) {
+  const host = String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.+$/, "")
+    .replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host.split(".").some((label) => RESERVED_HOST_PREFIX_RE.test(label))) {
+    return true;
+  }
+  return DISALLOWED_DOMAIN_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
+export function validateStagingEndpoint(rawUrl, label, { required = true } = {}) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) {
+    if (required) {
+      throw new Error(`Missing required staging endpoint for ${label} (explicit URL must be provided)`);
+    }
+    return "";
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (err) {
+    throw new Error(`Invalid URL for ${label} (${trimmed}): ${err.message}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported protocol for ${label}: ${parsed.protocol}`);
+  }
+  if (isDisallowedStagingHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing reserved/protected or production host for ${label}: ${parsed.hostname} (${trimmed})`,
+    );
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function validateStagingConfig(opts) {
+  return {
+    ...opts,
+    primaryUrl: validateStagingEndpoint(opts.primaryUrl, "--primary-url / UPSTREAM_URL", { required: true }),
+    omniUrl: validateStagingEndpoint(opts.omniUrl, "--omni-url / OMNI_UPSTREAM_URL", { required: true }),
+    omniNextUrl: validateStagingEndpoint(opts.omniNextUrl, "--omni-next-url / HERB_OMNI_NEXT_ENDPOINT_URL", {
+      required: false,
+    }),
+    herb380mUrl: validateStagingEndpoint(opts.herb380mUrl, "--herb-380m-url / HERB_380M_ENDPOINT_URL", {
+      required: false,
+    }),
+  };
+}
+
+export function assertValidAudioAnswerPayload(jsonBody, questionKey, label) {
+  assert.ok(
+    jsonBody && typeof jsonBody === "object" && !Array.isArray(jsonBody),
+    `${label}: expected JSON object payload`,
+  );
+  assert.equal(
+    jsonBody.model,
+    "herb-omni",
+    `${label}: expected upstream model "herb-omni", got ${JSON.stringify(jsonBody.model)}`,
+  );
+  assert.ok(
+    jsonBody.answers && typeof jsonBody.answers === "object" && !Array.isArray(jsonBody.answers),
+    `${label}: missing answers object in audio response`,
+  );
+  const ans = jsonBody.answers[questionKey];
+  assert.ok(
+    ans && typeof ans === "object" && !Array.isArray(ans),
+    `${label}: missing answers.${questionKey} in audio response`,
+  );
+  assert.equal(
+    ans.type,
+    "noul",
+    `${label}: expected answers.${questionKey}.type === "noul", got ${JSON.stringify(ans.type)}`,
+  );
+  assert.ok(
+    typeof ans.noul === "number" && Number.isFinite(ans.noul) && ans.noul >= 0 && ans.noul <= 1,
+    `${label}: expected finite answers.${questionKey}.noul in [0, 1], got ${JSON.stringify(ans.noul)}`,
+  );
+  return ans;
+}
+
+export function parseArgs(argv) {
   const opts = {
     workerPath: path.join(REPO_ROOT, "deploy", "cf_proxy", "src", "worker.js"),
-    primaryUrl: process.env.UPSTREAM_URL || "http://127.0.0.1:8092",
-    omniUrl: process.env.OMNI_UPSTREAM_URL || "http://bunny.tail6b82b4.ts.net:8090",
+    primaryUrl: process.env.UPSTREAM_URL || "",
+    omniUrl: process.env.OMNI_UPSTREAM_URL || "",
     omniNextUrl: process.env.HERB_OMNI_NEXT_ENDPOINT_URL || "",
     herb380mUrl: process.env.HERB_380M_ENDPOINT_URL || "",
     iterations: 15,
@@ -218,8 +311,8 @@ async function httpRequest(baseUrl, pathStr, init = {}) {
   return { status: resp.status, headers: resp.headers, json, text, wallMs };
 }
 
-async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2)) {
+  const opts = validateStagingConfig(parseArgs(argv));
   const workerMod = await import(opts.workerPath);
   const worker = workerMod.default;
 
@@ -368,6 +461,7 @@ async function main() {
     assert.equal(rAudio.status, 200);
     assert.equal(rAudio.headers.get("x-herb-routed-target"), expectedOmniTarget);
     assert.equal(rAudio.headers.get("x-herb-route-reason"), "multimodal_payload");
+    const rAudioAns = assertValidAudioAnswerPayload(rAudio.json, "tone", "check_audio");
 
     const fd = new FormData();
     fd.append(
@@ -409,6 +503,7 @@ async function main() {
     assert.equal(rDzAudio.status, 200);
     assert.equal(rDzAudio.headers.get("x-herb-routed-target"), expectedOmniTarget);
     assert.equal(rDzAudio.headers.get("x-herb-route-reason"), "multimodal_payload");
+    const rDzAudioAns = assertValidAudioAnswerPayload(rDzAudio.json, "q", "check_danger_zone_audio");
 
     recordCheck("multimodal_image_box_audio_multipart_dz", true, {
       image_box: {
@@ -419,7 +514,7 @@ async function main() {
       audio: {
         status: rAudio.status,
         target: rAudio.headers.get("x-herb-routed-target"),
-        answer: rAudio.json?.answers?.tone,
+        answer: rAudioAns,
       },
       multipart: {
         status: rMp.status,
@@ -430,6 +525,7 @@ async function main() {
         status: rDzAudio.status,
         target: rDzAudio.headers.get("x-herb-routed-target"),
         reason: rDzAudio.headers.get("x-herb-route-reason"),
+        answer: rDzAudioAns,
       },
     });
 
@@ -661,6 +757,9 @@ async function main() {
         const r = await httpRequest(proxy.baseUrl, spec.url, spec.init);
         assert.equal(r.status, 200, `warmup ${name} failed: ${r.status} ${r.text}`);
         assert.equal(r.headers.get("x-herb-routed-target"), spec.expectedTarget);
+        if (name === "audio_hybrid") {
+          assertValidAudioAnswerPayload(r.json, "tone", `warmup_${name}_${w}`);
+        }
       }
       const wallSamples = [];
       const upSamples = [];
@@ -672,6 +771,9 @@ async function main() {
         assert.equal(r.status, 200, `bench ${name} iter ${i} failed: ${r.status} ${r.text}`);
         routedTarget = r.headers.get("x-herb-routed-target") || "";
         assert.equal(routedTarget, spec.expectedTarget);
+        if (name === "audio_hybrid") {
+          assertValidAudioAnswerPayload(r.json, "tone", `bench_${name}_${i}`);
+        }
         wallSamples.push(r.wallMs);
         const upMs = Number.parseFloat(r.headers.get("x-herb-upstream-ms") || "");
         if (Number.isFinite(upMs)) upSamples.push(upMs);
@@ -747,7 +849,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

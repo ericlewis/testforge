@@ -1218,11 +1218,181 @@ def render_replay_markdown(receipt: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_question_criteria_record(model_name: str, location: str, q_obj: Any) -> str:
+    """Validate that a suite/record question object carries explicit non-empty opposing `criteria`."""
+    if not isinstance(q_obj, Mapping):
+        raise ValueError(f"{model_name} ({location}): expected question mapping, got {type(q_obj).__name__}")
+    qid = q_obj.get("id")
+    inst = q_obj.get("instructions")
+    if not isinstance(qid, str) or not qid.strip():
+        raise ValueError(f"{model_name} ({location}): missing non-empty question id")
+    if not isinstance(inst, str) or not inst.strip():
+        raise ValueError(f"{model_name} ({location}:{qid}): missing non-empty instructions")
+    crit = q_obj.get("criteria")
+    if not isinstance(crit, Mapping):
+        raise ValueError(f"{model_name} ({location}:{qid}): missing explicit opposing criteria")
+    if "true" not in crit or "false" not in crit:
+        raise ValueError(f"{model_name} ({location}:{qid}): criteria missing required 'true'/'false' keys")
+    t_val = crit["true"].strip() if isinstance(crit["true"], str) else ""
+    f_val = crit["false"].strip() if isinstance(crit["false"], str) else ""
+    if not t_val or not f_val:
+        raise ValueError(f"{model_name} ({location}:{qid}): empty explicit criteria label")
+    if t_val == f_val:
+        raise ValueError(f"{model_name} ({location}:{qid}): criteria 'true' and 'false' must be opposing")
+    return qid
+
+
+def _validate_family_id_list(model_name: str, field_name: str, raw: Any, expected_count: Any = None) -> list[str]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{model_name}: pinned_split.{field_name} must be a non-empty list")
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{model_name}: invalid empty/non-string entry in pinned_split.{field_name}")
+        if item in seen:
+            raise ValueError(f"{model_name}: duplicate family id {item!r} in pinned_split.{field_name}")
+        seen.add(item)
+        ids.append(item)
+    if expected_count is not None and int(expected_count) != len(ids):
+        raise ValueError(
+            f"{model_name}: pinned_split.{field_name} length {len(ids)} != expected count {expected_count}"
+        )
+    return ids
+
+
+def _validate_explicit_criteria_receipt(
+    model_name: str,
+    receipt: Mapping[str, Any],
+) -> tuple[dict[str, Any], list[str], str, list[str], list[str]]:
+    """Validate single replay receipt schema, explicit criteria on all records, and split invariants."""
+    if not isinstance(receipt, Mapping):
+        raise ValueError(f"{model_name}: receipt must be a JSON object")
+
+    missing_explicit = receipt.get("questions_without_explicit_criteria")
+    if isinstance(missing_explicit, (list, tuple)) and len(missing_explicit) > 0:
+        raise ValueError(f"{model_name}: receipt reports missing explicit criteria on {list(missing_explicit)}")
+    present_flags = receipt.get("explicit_criteria_keys_present")
+    if isinstance(present_flags, Mapping) and any(not bool(v) for v in present_flags.values()):
+        raise ValueError(f"{model_name}: explicit_criteria_keys_present has missing keys: {dict(present_flags)}")
+
+    suite = receipt.get("suite")
+    if not isinstance(suite, Mapping):
+        raise ValueError(f"{model_name}: receipt missing 'suite' object")
+    suite_name = suite.get("name")
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        raise ValueError(f"{model_name}: suite missing non-empty 'name'")
+
+    main_q = suite.get("main_question")
+    side_qs = suite.get("side_questions")
+    if not isinstance(side_qs, list) or not side_qs:
+        raise ValueError(f"{model_name}: suite.side_questions must be a non-empty list")
+
+    main_id = _validate_question_criteria_record(model_name, "suite.main_question", main_q)
+    sq_ids = [
+        _validate_question_criteria_record(model_name, f"suite.side_questions[{idx}]", sq)
+        for idx, sq in enumerate(side_qs)
+    ]
+    suite_keys = [main_id, *sq_ids]
+    if len(suite_keys) != len(set(suite_keys)):
+        raise ValueError(f"{model_name}: duplicate question keys in suite: {suite_keys}")
+
+    if "distractor_question" in suite:
+        dq_id = _validate_question_criteria_record(
+            model_name, "suite.distractor_question", suite["distractor_question"]
+        )
+        if dq_id in suite_keys:
+            raise ValueError(f"{model_name}: distractor_question id {dq_id!r} collides with suite keys")
+
+    fc = receipt.get("frozen_combiner")
+    if isinstance(fc, Mapping):
+        fc_keys = fc.get("question_keys")
+        if fc_keys is not None and list(fc_keys) != suite_keys:
+            raise ValueError(f"{model_name}: frozen_combiner.question_keys {fc_keys} != suite keys {suite_keys}")
+        fit_weights = (fc.get("fit_summary") or {}).get("weights") if isinstance(fc.get("fit_summary"), Mapping) else None
+        if isinstance(fit_weights, Mapping) and set(fit_weights.keys()) != set(suite_keys):
+            raise ValueError(
+                f"{model_name}: frozen_combiner weights keys {sorted(fit_weights.keys())} != suite keys {sorted(suite_keys)}"
+            )
+
+    for col_name in ("records", "question_records", "questions"):
+        if col_name in receipt:
+            col = receipt[col_name]
+            items = list(col.values()) if isinstance(col, Mapping) else col
+            if not isinstance(items, list):
+                raise ValueError(f"{model_name}: {col_name} must be a list or mapping")
+            for idx, item in enumerate(items):
+                _validate_question_criteria_record(model_name, f"{col_name}[{idx}]", item)
+
+    heldout = receipt.get("heldout_examples")
+    if heldout is not None:
+        if not isinstance(heldout, list):
+            raise ValueError(f"{model_name}: heldout_examples must be a list")
+        for idx, row in enumerate(heldout):
+            if not isinstance(row, Mapping):
+                raise ValueError(f"{model_name}: heldout_examples[{idx}] must be a mapping")
+            if row.get("has_explicit_criteria") is False or row.get("explicit_criteria") is False:
+                raise ValueError(f"{model_name}: heldout_examples[{idx}] marked missing explicit criteria")
+            if "criteria" in row:
+                crit = row["criteria"]
+                if (
+                    not isinstance(crit, Mapping)
+                    or "true" not in crit
+                    or "false" not in crit
+                    or not str(crit["true"]).strip()
+                    or not str(crit["false"]).strip()
+                    or str(crit["true"]).strip() == str(crit["false"]).strip()
+                ):
+                    raise ValueError(f"{model_name}: heldout_examples[{idx}] has invalid or missing criteria")
+
+    split = receipt.get("pinned_split")
+    if not isinstance(split, Mapping):
+        raise ValueError(f"{model_name}: receipt missing 'pinned_split' object")
+    sha = split.get("dataset_sha256")
+    if not isinstance(sha, str) or not sha.strip():
+        raise ValueError(f"{model_name}: pinned_split.dataset_sha256 must be a non-empty string")
+    train_ids = _validate_family_id_list(
+        model_name, "train_family_ids", split.get("train_family_ids"), split.get("train_families_count")
+    )
+    eval_ids = _validate_family_id_list(
+        model_name, "eval_family_ids", split.get("eval_family_ids"), split.get("eval_families_count")
+    )
+    overlap = set(train_ids) & set(eval_ids)
+    if overlap:
+        raise ValueError(f"{model_name}: train/eval family leakage detected: {sorted(overlap)[:5]}")
+
+    return dict(suite), suite_keys, sha, train_ids, eval_ids
+
+
 def merge_explicit_criteria_receipts(receipts_by_model: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
-    """Combine per-model explicit-criteria replay receipts into one multi-model audit artifact."""
+    """Combine per-model explicit-criteria replay receipts after strict schema/split/criteria verification."""
     if not receipts_by_model:
         raise ValueError("receipts_by_model cannot be empty")
-    first = next(iter(receipts_by_model.values()))
+
+    validated = [
+        (model_name, *_validate_explicit_criteria_receipt(model_name, rec))
+        for model_name, rec in receipts_by_model.items()
+    ]
+    ref_model, ref_suite, ref_keys, ref_sha, ref_train_ids, ref_eval_ids = validated[0]
+
+    for model_name, suite, keys, sha, train_ids, eval_ids in validated[1:]:
+        if keys != ref_keys or suite != ref_suite:
+            raise ValueError(
+                f"Suite definition/keys mismatch between {ref_model!r} and {model_name!r}"
+            )
+        if sha != ref_sha:
+            raise ValueError(
+                f"Dataset SHA-256 mismatch between {ref_model!r} ({ref_sha}) and {model_name!r} ({sha})"
+            )
+        if train_ids != ref_train_ids:
+            raise ValueError(
+                f"Train family IDs mismatch between {ref_model!r} and {model_name!r}"
+            )
+        if eval_ids != ref_eval_ids:
+            raise ValueError(
+                f"Eval family IDs mismatch between {ref_model!r} and {model_name!r}"
+            )
+
     return {
         "schema_version": "herb.side_questions_explicit_criteria_replay.v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -1231,10 +1401,12 @@ def merge_explicit_criteria_receipts(receipts_by_model: Mapping[str, Mapping[str
             "criteria={'true': ..., 'false': ...} across main and all sq_1..sq_4 side questions; "
             "zero sealed sets or paid prod hosts touched."
         ),
-        "dataset_sha256": first["pinned_split"]["dataset_sha256"],
-        "train_families_count": first["pinned_split"]["train_families_count"],
-        "eval_families_count": first["pinned_split"]["eval_families_count"],
-        "suite": first["suite"],
+        "dataset_sha256": ref_sha,
+        "train_families_count": len(ref_train_ids),
+        "eval_families_count": len(ref_eval_ids),
+        "train_family_ids": list(ref_train_ids),
+        "eval_family_ids": list(ref_eval_ids),
+        "suite": ref_suite,
         "models": dict(receipts_by_model),
     }
 
@@ -1270,17 +1442,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     json_path = Path(args.json_out)
-    json_path.parent.mkdir(parents=True, exist_ok=True)
     if args.merge_receipt:
         loaded: dict[str, Any] = {}
         for spec in args.merge_receipt:
+            if "=" not in spec:
+                raise ValueError(f"--merge-receipt must be <model>=<json_path>, got {spec!r}")
             m_name, r_path = spec.split("=", 1)
+            if not m_name.strip() or not r_path.strip():
+                raise ValueError(f"--merge-receipt must have non-empty model and path, got {spec!r}")
+            if m_name in loaded:
+                raise ValueError(f"Duplicate model key in --merge-receipt: {m_name!r}")
             loaded[m_name] = json.loads(Path(r_path).read_text(encoding="utf-8"))
         combined = merge_explicit_criteria_receipts(loaded)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
         print(f"Merged {list(loaded.keys())} into {json_path}")
         return 0
 
+    json_path.parent.mkdir(parents=True, exist_ok=True)
     receipt = run_dev_replay(args)
     json_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     md = render_replay_markdown(receipt)
