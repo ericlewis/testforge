@@ -1555,3 +1555,207 @@ def test_qwen4_compare_mode_reordered_expected_vs_questions_qid_mapping(
     assert by_qid["q0"]["max_abs_logit_diff_ind_vs_fork"] == pytest.approx(0.001, abs=1e-5)
     assert by_qid["q1"]["max_abs_logit_diff_ind_vs_fork"] == pytest.approx(0.002, abs=1e-5)
     assert by_qid["q2"]["max_abs_logit_diff_ind_vs_fork"] == pytest.approx(0.003, abs=1e-5)
+
+
+def test_qwen4_autocast_precision_parity_across_independent_fork_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import testforge.modeling.herb_qwen4_clef as hqc_mod
+
+    torch.manual_seed(123)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    autocast_records: list[tuple[bool, torch.dtype]] = []
+    orig_lm_forward = bb.model.language_model.forward
+
+    def _probing_lm_forward(*args: Any, **kwargs: Any):
+        autocast_records.append((bool(torch.is_autocast_enabled("cpu")), torch.get_autocast_dtype("cpu")))
+        return orig_lm_forward(*args, **kwargs)
+
+    bb.model.language_model.forward = _probing_lm_forward  # type: ignore[method-assign]
+
+    row = {
+        "state": "Autocast parity state context with shared tokens.",
+        "questions": [
+            {"qid": "q0", "question": "First decision?", "options": {"a": "Alpha", "b": "Beta"}, "kind": "choice"},
+            {"qid": "q1", "question": "Second decision?", "options": {"a": "Gamma", "b": "Delta"}, "kind": "choice"},
+        ],
+    }
+    prep = prepare_qwen4_shared_prefix_row(proc, row)
+    assert prep["l_common"] > 0
+
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        # 1. Normal forward_independent
+        autocast_records.clear()
+        res_ind = clef.forward_independent(prep["independent_batches"])
+        assert len(autocast_records) == 2
+        assert all(rec == (True, torch.bfloat16) for rec in autocast_records)
+
+        # 2. Normal forward_shared_prefix_fork (1 prefix + 2 suffix branches)
+        autocast_records.clear()
+        res_fork = clef.forward_shared_prefix_fork(
+            prefix_inputs=prep["prefix_inputs"],
+            suffix_inputs_list=prep["suffix_inputs_list"],
+            question_spans=prep["question_spans"],
+            option_spans=prep["option_spans"],
+            q_types=prep["q_types"],
+            fallback_to_independent=True,
+            independent_batches=prep["independent_batches"],
+        )
+        assert res_fork["cache_fallback"] is False
+        assert len(autocast_records) == 3
+        assert all(rec == (True, torch.bfloat16) for rec in autocast_records)
+        assert torch.allclose(res_fork["logits"], res_ind["logits"], atol=1e-4)
+
+        # 3. Early CacheCloneError fallback (fails on qi == 0)
+        orig_clone = hqc_mod.clone_qwen4_cache
+        monkeypatch.setattr(hqc_mod, "clone_qwen4_cache", lambda _c: (_ for _ in ()).throw(CacheCloneError("early fail")))
+        autocast_records.clear()
+        res_early_fb = clef.forward_shared_prefix_fork(
+            prefix_inputs=prep["prefix_inputs"],
+            suffix_inputs_list=prep["suffix_inputs_list"],
+            question_spans=prep["question_spans"],
+            option_spans=prep["option_spans"],
+            q_types=prep["q_types"],
+            fallback_to_independent=True,
+            independent_batches=prep["independent_batches"],
+        )
+        assert res_early_fb["cache_fallback"] is True
+        assert all(rec == (True, torch.bfloat16) for rec in autocast_records)
+        assert torch.allclose(res_early_fb["logits"], res_ind["logits"], atol=1e-6)
+
+        # 4. Late CacheCloneError fallback (succeeds on qi == 0, fails on qi == 1)
+        clone_calls = {"n": 0}
+
+        def _fail_on_second_clone(cache_obj: Any) -> Any:
+            clone_calls["n"] += 1
+            if clone_calls["n"] >= 2:
+                raise CacheCloneError("late fail on branch 1")
+            return orig_clone(cache_obj)
+
+        monkeypatch.setattr(hqc_mod, "clone_qwen4_cache", _fail_on_second_clone)
+        autocast_records.clear()
+        res_late_fb = clef.forward_shared_prefix_fork(
+            prefix_inputs=prep["prefix_inputs"],
+            suffix_inputs_list=prep["suffix_inputs_list"],
+            question_spans=prep["question_spans"],
+            option_spans=prep["option_spans"],
+            q_types=prep["q_types"],
+            fallback_to_independent=True,
+            independent_batches=prep["independent_batches"],
+        )
+        assert res_late_fb["cache_fallback"] is True
+        assert "late fail on branch 1" in res_late_fb["cache_fallback_reason"]
+        assert all(rec == (True, torch.bfloat16) for rec in autocast_records)
+        assert torch.allclose(res_late_fb["logits"], res_ind["logits"], atol=1e-6)
+
+
+def test_qwen4_compare_separates_actual_fork_vs_fallback_and_single_q_metrics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import testforge.modeling.herb_qwen4_clef as hqc_mod
+
+    torch.manual_seed(202)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    rows: list[dict[str, Any]] = [
+        {
+            "_evaluation": {"run_id": "fork_row_acos", "dataset": "ACOS", "catalog_id": 101},
+            "state": "Review: Display is crisp and battery lasts all day.",
+            "questions": {
+                "q0": {"type": "choice", "instructions": "Display?", "criteria": {"neg": "Neg", "pos": "Pos"}},
+                "q1": {"type": "choice", "instructions": "Battery?", "criteria": {"neg": "Neg", "pos": "Pos"}},
+                "q2": {"type": "noul", "instructions": "Overall positive?"},
+            },
+            "expected": {"q0": "pos", "q1": "pos", "q2": True},
+        },
+        {
+            "_evaluation": {"run_id": "fb_row_cnli", "dataset": "ContractNLI", "catalog_id": 102},
+            "state": "FORCE_FALLBACK Clause: Confidential documents expire in 5 years.",
+            "questions": {
+                "q0": {"type": "choice", "instructions": "Clause A?", "criteria": {"entail": "Yes", "contra": "No"}},
+                "q1": {"type": "choice", "instructions": "Clause B?", "criteria": {"entail": "Yes", "contra": "No"}},
+            },
+            "expected": {"q0": "entail", "q1": "entail"},
+        },
+        {
+            "_evaluation": {"run_id": "single_row_1", "dataset": "GSM8K", "catalog_id": 104},
+            "state": "3 + 5 = 8.",
+            "questions": {"q0": {"type": "choice", "instructions": "Sum?", "criteria": {"8": "Eight", "9": "Nine"}}},
+            "expected": {"q0": "8"},
+        },
+    ]
+
+    # Force CacheCloneError ONLY on fb_row_cnli during shared_prefix_fork so we exercise actual fork + fallback + single_q in one panel
+    orig_prepare_sp = hqc_mod.prepare_qwen4_shared_prefix_row
+    orig_fwd_fork = clef.forward_shared_prefix_fork
+
+    def _tag_prepare(processor: Any, row_obj: Mapping[str, Any], **kw: Any) -> dict[str, Any]:
+        prep = orig_prepare_sp(processor, row_obj, **kw)
+        if "FORCE_FALLBACK" in str(row_obj.get("state", "")):
+            # Simulate unclonable zero-common-prefix fallback on just this row
+            prep["l_common"] = 0
+            prep["prefix_inputs"] = {}
+            prep["suffix_inputs_list"] = [dict(b["model_inputs"]) for b in prep["independent_batches"]]
+            prep["question_spans"] = [b["question_spans"][0] for b in prep["independent_batches"]]
+            prep["option_spans"] = [list(b["option_spans"][0]) for b in prep["independent_batches"]]
+        return prep
+
+    import eval_qwen4_clef_fixed1k as ev_mod
+    monkeypatch.setattr(ev_mod, "prepare_qwen4_shared_prefix_row", _tag_prepare)
+
+    cmp_rep = run_qwen4_clef_packing_comparison(
+        clef,
+        proc,
+        rows,
+        device=torch.device("cpu"),
+        max_seq_len=2048,
+        batch_size=1,
+        out_dir=tmp_path / "cmp_sep",
+    )
+
+    fvb = cmp_rep["fork_vs_fallback_breakout"]
+    assert fvb["fork_only"]["n_rows"] == 1
+    assert fvb["fork_only"]["n_questions"] == 3
+    assert fvb["fork_only"]["n_fields"] == 3
+    assert fvb["fork_only"]["parity_independent_vs_shared_prefix_fork"]["n_questions_compared"] == 3
+    assert fvb["fork_only"]["parity_independent_vs_shared_prefix_fork"]["max_abs_logit_diff"] <= 1e-4
+
+    assert fvb["fallback_only"]["n_rows"] == 1
+    assert fvb["fallback_only"]["n_questions"] == 2
+    assert fvb["fallback_only"]["n_fields"] == 2
+    assert fvb["fallback_only"]["parity_independent_vs_shared_prefix_fork"]["n_questions_compared"] == 2
+    assert fvb["fallback_only"]["parity_independent_vs_shared_prefix_fork"]["max_abs_logit_diff"] <= 1e-6
+
+    assert fvb["single_q_only"]["n_rows"] == 1
+    assert fvb["single_q_only"]["n_questions"] == 1
+    assert fvb["fallback_or_single_q"]["n_rows"] == 2
+    assert fvb["fallback_or_single_q"]["n_questions"] == 3
+
+    lat = cmp_rep["per_path_latency_ms"]
+    assert lat["independent"]["n_rows"] == 3 and lat["independent"]["n_questions"] == 6
+    assert lat["fork_serial_suffix_actual"]["n_rows"] == 1 and lat["fork_serial_suffix_actual"]["n_questions"] == 3
+    assert lat["fallback_independent"]["n_rows"] == 1 and lat["fallback_independent"]["n_questions"] == 2
+    assert lat["single_q"]["n_rows"] == 1 and lat["single_q"]["n_questions"] == 1
+    assert "serially" in lat["latency_note"].lower()
+    assert "132 ms" in lat["latency_note"]
+
+    paths_by_rid = {r["run_id"]: r["shared_prefix_fork_path"] for r in cmp_rep["per_row_deltas"]}
+    assert paths_by_rid == {
+        "fork_row_acos": "fork_serial_suffix_actual",
+        "fb_row_cnli": "fallback_independent",
+        "single_row_1": "single_q",
+    }
+    _ = orig_fwd_fork

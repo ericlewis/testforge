@@ -811,6 +811,34 @@ def _run_packed_clef_batches(
     return out_probs, out_logits, item_ms
 
 
+SHARED_PREFIX_FORK_LATENCY_NOTE = (
+    "shared_prefix_fork executes M suffix branches serially after 1x [STATE] prefill "
+    "and never inherits packed Clef ~132 ms single-pass latency."
+)
+
+
+def _summarize_path_latencies(
+    row_paths: Sequence[str],
+    row_lat_ms: Sequence[float],
+    packed_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-row `p50_ms` / `p95_ms` and question counts strictly by execution path."""
+    by_path_ms: dict[str, list[float]] = collections.defaultdict(list)
+    by_path_qs: dict[str, int] = collections.defaultdict(int)
+    for path, dt, row in zip(row_paths, row_lat_ms, packed_rows):
+        by_path_ms[path].append(float(dt))
+        by_path_qs[path] += len(row.get("questions") or [])
+    return {
+        path: {
+            "n_rows": len(dts),
+            "n_questions": int(by_path_qs[path]),
+            "p50_ms": _percentile_ms(dts, 0.50),
+            "p95_ms": _percentile_ms(dts, 0.95),
+        }
+        for path, dts in sorted(by_path_ms.items())
+    }
+
+
 @torch.inference_mode()
 def predict_qwen4_clef_rows_detailed(
     model: HerbQwen4Clef,
@@ -837,11 +865,16 @@ def predict_qwen4_clef_rows_detailed(
             model, processor, packed_rows,
             device=device, max_seq_len=max_seq_len, batch_size=batch_size, apply_calibration=apply_calibration,
         )
+        row_paths = ["packed"] * len(packed_rows)
         return {
             "probs": probs,
             "logits": logits,
             "lat_ms": lat_ms,
             "eval_packing_mode": mode,
+            "row_paths": row_paths,
+            "path_latency_summary_ms": _summarize_path_latencies(row_paths, lat_ms, packed_rows),
+            "actual_forked_rows": 0,
+            "single_q_rows": 0,
             "cache_fallback_rows": 0,
         }
 
@@ -864,11 +897,16 @@ def predict_qwen4_clef_rows_detailed(
             out_probs[owner].extend(qp)
             out_logits[owner].extend(ql)
             row_ms[owner] += dt
+        row_paths = ["independent"] * len(packed_rows)
         return {
             "probs": out_probs,
             "logits": out_logits,
             "lat_ms": row_ms,
             "eval_packing_mode": mode,
+            "row_paths": row_paths,
+            "path_latency_summary_ms": _summarize_path_latencies(row_paths, row_ms, packed_rows),
+            "actual_forked_rows": 0,
+            "single_q_rows": 0,
             "cache_fallback_rows": 0,
         }
 
@@ -876,12 +914,16 @@ def predict_qwen4_clef_rows_detailed(
     out_probs = [[] for _ in packed_rows]
     out_logits = [[] for _ in packed_rows]
     row_ms = []
+    row_paths: list[str] = []
+    actual_forked_rows = 0
+    single_q_rows = 0
     cache_fallback_rows = 0
 
     for orig_i, row in enumerate(packed_rows):
         ind_rows = split_row_into_independent_questions(row)
         if not ind_rows:
             row_ms.append(0.0)
+            row_paths.append("empty")
             continue
         if len(ind_rows) == 1:
             p1, l1, t1 = _run_packed_clef_batches(
@@ -891,6 +933,8 @@ def predict_qwen4_clef_rows_detailed(
             out_probs[orig_i] = p1[0]
             out_logits[orig_i] = l1[0]
             row_ms.append(t1[0])
+            row_paths.append("single_q")
+            single_q_rows += 1
             continue
 
         prep = prepare_qwen4_shared_prefix_row(
@@ -920,6 +964,10 @@ def predict_qwen4_clef_rows_detailed(
         row_ms.append((time.perf_counter() - t0) * 1000.0)
         if bool(out.get("cache_fallback")):
             cache_fallback_rows += 1
+            row_paths.append("fallback_independent")
+        else:
+            actual_forked_rows += 1
+            row_paths.append("fork_serial_suffix_actual")
 
         logits = out["logits"].detach().float().cpu()
         opt_mask = out["opt_mask"].detach().cpu()
@@ -940,7 +988,12 @@ def predict_qwen4_clef_rows_detailed(
         "logits": out_logits,
         "lat_ms": row_ms,
         "eval_packing_mode": mode,
+        "row_paths": row_paths,
+        "path_latency_summary_ms": _summarize_path_latencies(row_paths, row_ms, packed_rows),
+        "actual_forked_rows": actual_forked_rows,
+        "single_q_rows": single_q_rows,
         "cache_fallback_rows": cache_fallback_rows,
+        "latency_note": SHARED_PREFIX_FORK_LATENCY_NOTE,
     }
 
 
@@ -1234,18 +1287,18 @@ def run_qwen4_clef_packing_comparison(
             "decision_index_screen": di_res,
             "row_lat_ms_p50": _percentile_ms(res["lat_ms"], 0.50),
             "row_lat_ms_p95": _percentile_ms(res["lat_ms"], 0.95),
+            "actual_forked_rows": int(res.get("actual_forked_rows", 0)),
+            "single_q_rows": int(res.get("single_q_rows", 0)),
             "cache_fallback_rows": int(res.get("cache_fallback_rows", 0)),
+            "path_latency_summary_ms": res.get("path_latency_summary_ms") or {},
         }
 
-    bucket_info = classify_fixed1k_row_buckets(rows, long_threshold_chars=long_threshold_chars)
-    slice_breakout: dict[str, Any] = {}
-    for bname, brows in bucket_info["buckets"].items():
-        if not brows:
-            slice_breakout[bname] = {"n_rows": 0, "n_fields": 0, "by_mode": {}, "deltas": {}, "per_dataset": {}}
-            continue
+    def _score_subset_modes(sub_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        if not sub_rows:
+            return {"n_rows": 0, "n_fields": 0, "n_questions": 0, "by_mode": {}, "deltas": {}, "per_dataset": {}}
         b_by_mode: dict[str, Any] = {}
         for mode in modes_to_run:
-            sm = score_dataset_slice(brows, slice_preds_by_mode[mode])
+            sm = score_dataset_slice(sub_rows, slice_preds_by_mode[mode])
             b_by_mode[mode] = {
                 "macro_row_score": sm["macro_row_score"],
                 "micro_field_accuracy": sm["micro_field_accuracy"],
@@ -1301,20 +1354,27 @@ def run_qwen4_clef_packing_comparison(
                 entry["delta_fork_minus_packed_score"] = round(df["score"] - dp["score"], 4)
                 entry["delta_fork_minus_packed_field_acc"] = round(df["field_accuracy"] - dp["field_accuracy"], 4)
             per_ds_delta[ds] = entry
-
-        slice_breakout[bname] = {
+        return {
             "n_rows": b_by_mode["packed"]["n_rows"],
             "n_fields": b_by_mode["packed"]["n_fields"],
+            "n_questions": sum(len(r.get("questions") or {}) for r in sub_rows),
             "by_mode": {k: {kk: vv for kk, vv in v.items() if kk != "per_dataset"} for k, v in b_by_mode.items()},
             "deltas": deltas,
             "per_dataset": per_ds_delta,
         }
+
+    bucket_info = classify_fixed1k_row_buckets(rows, long_threshold_chars=long_threshold_chars)
+    slice_breakout: dict[str, Any] = {
+        bname: _score_subset_modes(brows) for bname, brows in bucket_info["buckets"].items()
+    }
 
     # Exact per-row / per-field deltas + independent vs shared_prefix_fork logit parity
     per_row_deltas: list[dict[str, Any]] = []
     all_logit_diffs: list[float] = []
     all_prob_diffs: list[float] = []
     bucket_logit_diffs: dict[str, list[float]] = collections.defaultdict(list)
+    row_logit_diffs_by_idx: list[list[float]] = [[] for _ in rows]
+    row_prob_diffs_by_idx: list[list[float]] = [[] for _ in rows]
 
     for row_i, row in enumerate(rows):
         rid = str(row["_evaluation"]["run_id"])
@@ -1345,6 +1405,8 @@ def run_qwen4_clef_packing_comparison(
                 all_logit_diffs.append(q_ldiff)
                 all_prob_diffs.append(q_pdiff)
                 bucket_logit_diffs[bucket].append(q_ldiff)
+                row_logit_diffs_by_idx[row_i].append(q_ldiff)
+                row_prob_diffs_by_idx[row_i].append(q_pdiff)
                 row_max_logit_diff = max(row_max_logit_diff, q_ldiff)
 
         det_i_by_qid = {str(f["qid"]): f for f in det_i["fields"]}
@@ -1386,6 +1448,7 @@ def run_qwen4_clef_packing_comparison(
             "fields": field_entries,
         }
         if det_f is not None:
+            row_rec["shared_prefix_fork_path"] = raw_by_mode["shared_prefix_fork"]["row_paths"][row_i]
             row_rec["row_score_shared_prefix_fork"] = round(det_f["row_score"], 4)
             row_rec["delta_fork_minus_packed"] = round(det_f["row_score"] - det_p["row_score"], 4)
             row_rec["field_acc_shared_prefix_fork"] = round(det_f["field_accuracy"], 4)
@@ -1405,12 +1468,55 @@ def run_qwen4_clef_packing_comparison(
         "all_close_1e4": bool(max_logit_diff <= 1e-4),
     }
 
+    fork_vs_fallback_breakout: dict[str, Any] = {}
+    per_path_latency_ms: dict[str, Any] = {
+        "independent": summary_by_mode["independent"]["path_latency_summary_ms"].get(
+            "independent", {"n_rows": 0, "n_questions": 0, "p50_ms": 0.0, "p95_ms": 0.0}
+        ),
+        "packed": summary_by_mode["packed"]["path_latency_summary_ms"].get(
+            "packed", {"n_rows": 0, "n_questions": 0, "p50_ms": 0.0, "p95_ms": 0.0}
+        ),
+        "latency_note": SHARED_PREFIX_FORK_LATENCY_NOTE,
+    }
+    if include_shared_prefix_fork:
+        fork_paths = raw_by_mode["shared_prefix_fork"]["row_paths"]
+        fork_lat_summary = raw_by_mode["shared_prefix_fork"]["path_latency_summary_ms"]
+        for pname in ("fork_serial_suffix_actual", "fallback_independent", "single_q"):
+            per_path_latency_ms[pname] = fork_lat_summary.get(
+                pname, {"n_rows": 0, "n_questions": 0, "p50_ms": 0.0, "p95_ms": 0.0}
+            )
+
+        path_groups = {
+            "fork_only": [i for i, p in enumerate(fork_paths) if p == "fork_serial_suffix_actual"],
+            "fallback_only": [i for i, p in enumerate(fork_paths) if p == "fallback_independent"],
+            "single_q_only": [i for i, p in enumerate(fork_paths) if p == "single_q"],
+            "fallback_or_single_q": [i for i, p in enumerate(fork_paths) if p in ("fallback_independent", "single_q")],
+        }
+        for gname, idxs in path_groups.items():
+            sub_rows = [rows[i] for i in idxs]
+            scored = _score_subset_modes(sub_rows)
+            g_ldiffs = [d for i in idxs for d in row_logit_diffs_by_idx[i]]
+            g_pdiffs = [d for i in idxs for d in row_prob_diffs_by_idx[i]]
+            g_max_ldiff = max(g_ldiffs, default=0.0)
+            fork_vs_fallback_breakout[gname] = {
+                **scored,
+                "parity_independent_vs_shared_prefix_fork": {
+                    "n_questions_compared": len(g_ldiffs),
+                    "max_abs_logit_diff": round(g_max_ldiff, 8),
+                    "mean_abs_logit_diff": round(statistics.mean(g_ldiffs), 8) if g_ldiffs else 0.0,
+                    "max_abs_prob_diff": round(max(g_pdiffs, default=0.0), 8),
+                    "all_close_1e4": bool(g_max_ldiff <= 1e-4) if g_ldiffs else True,
+                },
+            }
+
     return {
         "schema_version": "qwen4_clef_packing_compare_v1",
         "modes_evaluated": modes_to_run,
         "1q_length_stats": bucket_info["1q_length_stats"],
         "summary_by_mode": summary_by_mode,
         "slice_breakout": slice_breakout,
+        "fork_vs_fallback_breakout": fork_vs_fallback_breakout,
+        "per_path_latency_ms": per_path_latency_ms,
         "parity_independent_vs_shared_prefix_fork": parity_summary,
         "per_row_deltas": per_row_deltas,
     }
@@ -1474,10 +1580,13 @@ def _run_after_fixed1k_and_rwv2(
             rwv2_items, [x[0] for x in pr_real], [x[0] for x in pr_blank], [x[0] for x in pr_swap], lat_rw
         )
 
-    return {
+    out_payload: dict[str, Any] = {
         "mode": "after_clef_head",
         "eval_packing_mode": eval_packing_mode,
+        "actual_forked_rows": int(det_res.get("actual_forked_rows", 0)),
+        "single_q_rows": int(det_res.get("single_q_rows", 0)),
         "cache_fallback_rows": int(det_res.get("cache_fallback_rows", 0)),
+        "path_latency_summary_ms": det_res.get("path_latency_summary_ms") or {},
         "fixed1k": {
             "macro_row_score": slice_metrics["macro_row_score"],
             "micro_field_accuracy": slice_metrics["micro_field_accuracy"],
@@ -1490,6 +1599,9 @@ def _run_after_fixed1k_and_rwv2(
         },
         "realworld_multimodal_v2": rwv2_res,
     }
+    if eval_packing_mode == "shared_prefix_fork":
+        out_payload["latency_note"] = SHARED_PREFIX_FORK_LATENCY_NOTE
+    return out_payload
 
 
 @torch.inference_mode()
