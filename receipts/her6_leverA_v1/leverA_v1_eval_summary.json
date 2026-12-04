@@ -1,0 +1,233 @@
+{
+  "schema_version": "eg2_leverA_v1_eval_summary_v1",
+  "run_id": "leverA_v1",
+  "training": {
+    "init_ckpt": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/embeddinggemma2_omni_v2/c1_v4_final_12648",
+    "bucket_uri": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/research/embeddinggemma2_omni_v2/leverA_v1",
+    "target_steps": 3000,
+    "steps_completed": 3000,
+    "stopped_early_wall_limit": false,
+    "lr_schedule": "wsd",
+    "min_lr_ratio": 0.1,
+    "elapsed_sec": 6117.29,
+    "world_size": 8,
+    "trainable_counts": {
+      "trainable_text_backbone": 271002624,
+      "trainable_head": 5808025,
+      "frozen_total": 475924861
+    },
+    "leverA_arch": {
+      "sliding_window": 2048,
+      "head_width": 768,
+      "sab_heads": 8,
+      "sab_ffn": 1536,
+      "scalar_mix_stride": 6,
+      "per_type_scalar_mix": true,
+      "copied_scalar_mix_norm_layers": [5, 11, 17, 23],
+      "old_head_params": 1656279,
+      "new_head_params": 5808025
+    },
+    "checkpoint_sha256_highlights": {
+      "ckpt_step_750": {
+        "backbone/model.safetensors": "a0d29d63dbd3715588bbbacaf1f4ed40281f36661d3da2c2a03f01ed76ae03dd",
+        "herb_eg2_heads.safetensors": "c7c9c2612c65a12bfd5699be58df3cec8031bc7ca6cd48558dd87484c3137619"
+      },
+      "ckpt_step_1500": {
+        "backbone/model.safetensors": "de9746b4f5dd136d3fbdb073ddec89fc6d77f8537667b730677edb34e066ada6",
+        "herb_eg2_heads.safetensors": "3688000125654eb81885ec1b604d707eccae253f2613d23d735d36bcb6a3178d"
+      },
+      "ckpt_step_2250": {
+        "backbone/model.safetensors": "f8d35b115bdeddbfd41a84cc0e616d5f5a566655f39b5ec43308ff211ddc8a28",
+        "herb_eg2_heads.safetensors": "8539d7a88feaeb311e84c57da8119fb0da35b032a3b0e112e20e10e327aa0d42"
+      },
+      "final": {
+        "backbone/model.safetensors": "491062475b4acae498007ab88845936ed0072d935e1b2e13e1c9cec8171114fb",
+        "herb_eg2_heads.safetensors": "59c0f29ea9ff477423796503507031a61ed5b493d4f943ef893e251ed7ce751b"
+      }
+    }
+  },
+  "spark_eval_scope_note": "fixed-1k results are 1,000-row screen runs (panel_scope: incomplete_screen_not_official_di, completed=1000 of 109759 scoreable); zero cert_suite_v2_confirm runs executed.",
+  "arms": {
+    "c1_v4_final_12648_baseline": {
+      "fixed1k_screen": {
+        "completed": 1000,
+        "decision_index": 22.75,
+        "raw_index": 39.65,
+        "english_weighted_skill_pct": 23.28,
+        "english_mean_raw_pct": 39.57,
+        "slices_raw": {
+          "RouterBench": 0.5461,
+          "HomeAppliance": 0.0,
+          "ContractNLI": 0.5132,
+          "MMLU": 0.5,
+          "GSM8K": 0.1944,
+          "MMLU-Pro": 0.0556
+        }
+      },
+      "cert_v2": {
+        "real_box_raw_acc50": 0.7875,
+        "real_box_auroc": 0.9963,
+        "real_box_tau_dev_0fp_acc50": 0.775,
+        "real_box_tau_dev_0fp_absent_fp_k": 25,
+        "real_box_tau_dev_0fp_absent_fp_n": 320,
+        "multi_image_raw_acc50": 0.91,
+        "multi_image_auroc": 0.95801,
+        "multi_image_tau_dev_0fp_acc50": 0.855,
+        "multi_image_tau_dev_0fp_absent_fp_k": 20,
+        "realworld_vqa_real_acc": 0.6,
+        "realworld_vqa_blank_lift_pp": 27.5
+      },
+      "omni_gates": {
+        "audio_sealed_real_acc": 0.8625,
+        "audio_sealed_silence_lift_pp": 44.167,
+        "audio_sealed_ece": 0.06016,
+        "audio_sealed_nll": 0.36181,
+        "sealed_gate_o1": 0.6,
+        "sealed_gate_o4": 0.672,
+        "sealed_gate_order_flip": 0.324,
+        "sealed_gate_cf_acc": 0.5
+      }
+    },
+    "leverA_v1_final": {
+      "fixed1k_screen": {
+        "panel_scope": "incomplete_screen_not_official_di",
+        "completed": 1000,
+        "decision_index": 19.44,
+        "raw_index": 37.3,
+        "english_weighted_skill_pct": 20.69,
+        "english_mean_raw_pct": 38.12,
+        "slices_raw": {
+          "RouterBench": 0.5395,
+          "HomeAppliance": 0.0,
+          "ContractNLI": 0.4848,
+          "MMLU": 0.4444,
+          "GSM8K": 0.1667,
+          "MMLU-Pro": 0.0556
+        }
+      },
+      "cert_v2": {
+        "real_box_raw_acc50": 0.7875,
+        "real_box_auroc": 0.99583,
+        "real_box_tau_dev_0fp_acc50": 0.7812,
+        "real_box_tau_dev_0fp_absent_fp_k": 29,
+        "real_box_tau_dev_0fp_absent_fp_n": 320,
+        "multi_image_raw_acc50": 0.91,
+        "multi_image_auroc": 0.96005,
+        "multi_image_tau_dev_0fp_acc50": 0.855,
+        "multi_image_tau_dev_0fp_absent_fp_k": 25,
+        "realworld_vqa_real_acc": 0.5813,
+        "realworld_vqa_blank_lift_pp": 26.25
+      },
+      "omni_gates": {
+        "audio_sealed_real_acc": 0.87083,
+        "audio_sealed_silence_lift_pp": 47.083,
+        "audio_sealed_ece": 0.08032,
+        "audio_sealed_nll": 0.34061,
+        "sealed_gate_o1": 0.568,
+        "sealed_gate_o4": 0.564,
+        "sealed_gate_order_flip": 0.336,
+        "sealed_gate_cf_acc": 0.42,
+        "needle_32k_acc": {
+          "short_control": 0.75,
+          "start": 0.5,
+          "middle": 0.5,
+          "end": 0.5
+        }
+      }
+    },
+    "leverA_final_graft_a15_aud20": {
+      "fixed1k_screen": {
+        "panel_scope": "incomplete_screen_not_official_di",
+        "completed": 1000,
+        "decision_index": 19.47,
+        "raw_index": 37.26,
+        "english_weighted_skill_pct": 20.12,
+        "english_mean_raw_pct": 37.21,
+        "slices_raw": {
+          "RouterBench": 0.4013,
+          "HomeAppliance": 0.0,
+          "ContractNLI": 0.4928,
+          "MMLU": 0.3889,
+          "GSM8K": 0.1389,
+          "MMLU-Pro": 0.0556
+        }
+      },
+      "cert_v2": {
+        "real_box_raw_acc50": 0.8313,
+        "real_box_auroc": 0.99919,
+        "real_box_tau_dev_0fp_acc50": 0.825,
+        "real_box_tau_dev_0fp_absent_fp_k": 6,
+        "real_box_tau_dev_0fp_absent_fp_n": 320,
+        "multi_image_raw_acc50": 0.975,
+        "multi_image_auroc": 0.99013,
+        "multi_image_tau_dev_0fp_acc50": 0.355,
+        "multi_image_tau_dev_0fp_absent_fp_k": 0,
+        "realworld_vqa_real_acc": 0.6062,
+        "realworld_vqa_blank_lift_pp": 28.75
+      },
+      "omni_gates": {
+        "audio_sealed_real_acc": 0.875,
+        "audio_sealed_silence_lift_pp": 47.083,
+        "audio_sealed_ece": 0.06138,
+        "audio_sealed_nll": 0.29998,
+        "sealed_gate_o1": 0.56,
+        "sealed_gate_o4": 0.624,
+        "sealed_gate_order_flip": 0.432,
+        "sealed_gate_cf_acc": 0.456,
+        "needle_32k_acc": {
+          "short_control": 0.75,
+          "start": 0.5,
+          "middle": 0.5,
+          "end": 0.5
+        }
+      }
+    },
+    "leverA_traj3_graft_a15_aud20": {
+      "fixed1k_screen": {
+        "panel_scope": "incomplete_screen_not_official_di",
+        "completed": 1000,
+        "decision_index": 19.45,
+        "raw_index": 37.3,
+        "english_weighted_skill_pct": 19.75,
+        "english_mean_raw_pct": 37.03,
+        "slices_raw": {
+          "RouterBench": 0.4276,
+          "HomeAppliance": 0.0,
+          "ContractNLI": 0.4854,
+          "MMLU": 0.3889,
+          "GSM8K": 0.1389,
+          "MMLU-Pro": 0.0556
+        }
+      },
+      "cert_v2": {
+        "real_box_raw_acc50": 0.8438,
+        "real_box_auroc": 0.99923,
+        "real_box_tau_dev_0fp_acc50": 0.8375,
+        "real_box_tau_dev_0fp_absent_fp_k": 5,
+        "real_box_tau_dev_0fp_absent_fp_n": 320,
+        "multi_image_raw_acc50": 0.975,
+        "multi_image_auroc": 0.99052,
+        "multi_image_tau_dev_0fp_acc50": 0.35,
+        "multi_image_tau_dev_0fp_absent_fp_k": 0,
+        "realworld_vqa_real_acc": 0.6125,
+        "realworld_vqa_blank_lift_pp": 28.75
+      },
+      "omni_gates": {
+        "audio_sealed_real_acc": 0.87083,
+        "audio_sealed_silence_lift_pp": 46.25,
+        "audio_sealed_ece": 0.06589,
+        "audio_sealed_nll": 0.29346,
+        "sealed_gate_o1": 0.58,
+        "sealed_gate_o4": 0.6,
+        "sealed_gate_order_flip": 0.38,
+        "sealed_gate_cf_acc": 0.468,
+        "needle_32k_acc": {
+          "short_control": 0.75,
+          "start": 0.5,
+          "middle": 0.5,
+          "end": 0.5
+        }
+      }
+    }
+  }
+}

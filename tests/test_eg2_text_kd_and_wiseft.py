@@ -303,3 +303,96 @@ def test_leverA_head_upgrade_warmstart_sliding_window_and_roundtrip(
     assert sorted(flat_ids) == sorted(ids)
     v21_batches = [b for b in batches if any(it["id"] == "v21" for it in b)]
     assert len(v21_batches) == 3 and all(len(b) == 1 for b in v21_batches)
+
+
+def _populate_distinct_head_weights(head: torch.nn.Module) -> dict[str, torch.Tensor]:
+    snap: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for idx, (name, param) in enumerate(head.named_parameters(), start=1):
+            fill = torch.arange(param.numel(), dtype=torch.float32).reshape(param.shape) * 0.01 + idx * 0.5
+            param.copy_(fill)
+            snap[name] = param.detach().clone()
+    return snap
+
+
+def test_leverA_warmstart_preserves_compatible_tensors_and_records_inventories() -> None:
+    # 1. Unchanged-load: default args OR matching explicit flags keep exact head object & tensors
+    m_same = _make_tiny_eg2()
+    snap_same = _populate_distinct_head_weights(m_same.head)
+    orig_head = m_same.head
+    info_same = configure_leverA_architecture(
+        m_same,
+        head_width=int(m_same.config.head_width),
+        sab_heads=int(m_same.config.sab_heads),
+        sab_ffn=int(m_same.config.sab_ffn),
+        scalar_mix_stride=int(m_same.config.scalar_mix_stride),
+        per_type_scalar_mix=bool(m_same.config.per_type_scalar_mix),
+    )
+    assert info_same == {"sliding_window_updated": False, "head_rebuilt": False}
+    assert m_same.head is orig_head
+    for name, p in m_same.head.named_parameters():
+        assert torch.allclose(p, snap_same[name], atol=0.0)
+
+    # 2. Stride-only override: preserve ALL scoring tensors + gamma, remap norms & layer_logits by layer index, 0 reset
+    m_stride = _make_tiny_eg2()
+    snap_stride = _populate_distinct_head_weights(m_stride.head)
+    info_stride = configure_leverA_architecture(m_stride, scalar_mix_stride=6)
+    assert info_stride["head_rebuilt"] is True
+    assert info_stride["copied_scalar_mix_norm_layers"] == [5]
+    inv_stride = info_stride["head_tensor_transfer"]
+    copied_s, remapped_s, reset_s = set(inv_stride["copied"]), set(inv_stride["remapped"]), set(inv_stride["reset"])
+    all_names_s = {n for n, _ in m_stride.head.named_parameters()}
+    assert copied_s | remapped_s | reset_s == all_names_s
+    assert copied_s.isdisjoint(remapped_s) and copied_s.isdisjoint(reset_s) and remapped_s.isdisjoint(reset_s)
+    assert reset_s == set()
+    assert remapped_s == {"scalar_mix.norms.0.weight", "scalar_mix.layer_logits"}
+    for scoring_name in (
+        "q_proj.weight",
+        "o_proj.weight",
+        "rank_mlp.0.weight",
+        "rank_mlp.2.weight",
+        "sab.qkv.weight",
+        "sab.out_proj.weight",
+        "sab.ffn_in.weight",
+        "sab.ffn_out.weight",
+        "lin_norm.weight",
+        "lin_readout.weight",
+        "scalar_mix.gamma",
+    ):
+        assert scoring_name in copied_s
+        assert torch.allclose(dict(m_stride.head.named_parameters())[scoring_name], snap_stride[scoring_name], atol=0.0)
+    # Old stride=2 selected [1, 3, 5]; index 2 corresponds to layer 5
+    assert torch.allclose(m_stride.head.scalar_mix.norms[0].weight, snap_stride["scalar_mix.norms.2.weight"], atol=0.0)
+    assert torch.allclose(m_stride.head.scalar_mix.layer_logits[0], snap_stride["scalar_mix.layer_logits"][2], atol=0.0)
+
+    # 3. per_type_scalar_mix-only override: scoring & norms copied, layer_logits remapped, gamma reset
+    m_pt = _make_tiny_eg2()
+    snap_pt = _populate_distinct_head_weights(m_pt.head)
+    info_pt = configure_leverA_architecture(m_pt, per_type_scalar_mix=True)
+    inv_pt = info_pt["head_tensor_transfer"]
+    copied_p, remapped_p, reset_p = set(inv_pt["copied"]), set(inv_pt["remapped"]), set(inv_pt["reset"])
+    assert copied_p | remapped_p | reset_p == {n for n, _ in m_pt.head.named_parameters()}
+    assert copied_p.isdisjoint(remapped_p) and copied_p.isdisjoint(reset_p) and remapped_p.isdisjoint(reset_p)
+    assert remapped_p == {"scalar_mix.layer_logits"}
+    assert reset_p == {"scalar_mix.gamma"}
+    assert "q_proj.weight" in copied_p and "sab.qkv.weight" in copied_p and "lin_readout.weight" in copied_p
+    assert torch.allclose(m_pt.head.q_proj.weight, snap_pt["q_proj.weight"], atol=0.0)
+    assert torch.allclose(m_pt.head.sab.qkv.weight, snap_pt["sab.qkv.weight"], atol=0.0)
+    for row_idx in range(3):
+        assert torch.allclose(m_pt.head.scalar_mix.layer_logits[row_idx], snap_pt["scalar_mix.layer_logits"], atol=0.0)
+    assert torch.allclose(m_pt.head.scalar_mix.gamma, torch.ones(3), atol=0.0)
+
+    # 4. Width-only override: width-dependent tensors reset, scalar_mix & shape-compatible params copied
+    m_w = _make_tiny_eg2()
+    snap_w = _populate_distinct_head_weights(m_w.head)
+    info_w = configure_leverA_architecture(m_w, head_width=48)
+    inv_w = info_w["head_tensor_transfer"]
+    copied_w, remapped_w, reset_w = set(inv_w["copied"]), set(inv_w["remapped"]), set(inv_w["reset"])
+    assert copied_w | remapped_w | reset_w == {n for n, _ in m_w.head.named_parameters()}
+    assert copied_w.isdisjoint(remapped_w) and copied_w.isdisjoint(reset_w) and remapped_w.isdisjoint(reset_w)
+    assert remapped_w == set()
+    for expected_reset in ("q_proj.weight", "o_proj.weight", "rank_mlp.0.weight", "sab.qkv.weight", "lin_norm.weight", "lin_readout.weight"):
+        assert expected_reset in reset_w
+    for expected_copied in ("span_pool.q_query", "log_scale", "scalar_mix.norms.0.weight", "scalar_mix.layer_logits", "scalar_mix.gamma"):
+        assert expected_copied in copied_w
+        assert torch.allclose(dict(m_w.head.named_parameters())[expected_copied], snap_w[expected_copied], atol=0.0)

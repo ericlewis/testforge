@@ -274,6 +274,31 @@ class TestRepresentativeSubset(unittest.TestCase):
             self.assertNotIn("official", rep_short)
             self.assertEqual(rep_short["panel_scope"], "incomplete_screen_not_official_di")
 
+            # Case 3b: missing complete/total metadata must retain incomplete screen classification
+            s_missing = tdir / "scores_missing_meta.json"
+            s_missing.write_text(
+                json.dumps({"decision_index": 21.54, "completed": 1000}),
+                encoding="utf-8",
+            )
+            rep_missing = build_english_breakout_report(
+                suite_dir=tdir, results_path=res_p, scores_json_path=s_missing
+            )
+            self.assertNotIn("official", rep_missing)
+            self.assertEqual(rep_missing["panel_scope"], "incomplete_screen_not_official_di")
+            self.assertEqual(rep_missing["screen_summary"]["decision_index"], 21.54)
+
+            # Case 3c: complete=True without positive matching total must also stay incomplete
+            s_no_total = tdir / "scores_no_total.json"
+            s_no_total.write_text(
+                json.dumps({"decision_index": 21.54, "complete": True, "completed": 1000}),
+                encoding="utf-8",
+            )
+            rep_no_total = build_english_breakout_report(
+                suite_dir=tdir, results_path=res_p, scores_json_path=s_no_total
+            )
+            self.assertNotIn("official", rep_no_total)
+            self.assertEqual(rep_no_total["panel_scope"], "incomplete_screen_not_official_di")
+
             # Case 4: complete full suite retains "official"
             s_full = tdir / "scores_full.json"
             s_full.write_text(

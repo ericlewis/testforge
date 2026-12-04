@@ -249,15 +249,26 @@ def test_build_modulewise_soup_rejects_overlapping_input_and_output_dirs(tmp_pat
 def test_build_modulewise_soup_stages_in_temp_dir_and_preserves_out_on_failure(tmp_path: Path) -> None:
     text_dir = _write_synthetic_eg2_ckpt(tmp_path / "text", fill_lm=2.0, fill_vis=0.0, fill_aud=0.0, fill_head=0.0, fill_box=0.0)
     mm_dir = _write_synthetic_eg2_ckpt(tmp_path / "mm", fill_lm=4.0, fill_vis=1.0, fill_aud=1.0, fill_head=1.0, fill_box=1.0)
-    # Introduce a mismatched tensor shape in mm_dir so merging aborts halfway through.
+
+    out_dir = tmp_path / "existing_out"
+    man_v1 = build_modulewise_soup(
+        text_ckpts=[text_dir],
+        text_weights=[1.0],
+        mm_ckpt=mm_dir,
+        out_dir=out_dir,
+        mode="alpha_lm",
+        alpha_mm_lm=0.25,
+    )
+    assert out_dir.is_symlink()
+    v1_target = out_dir.resolve()
+    assert v1_target.parent == tmp_path
+    assert (v1_target / "soup_manifest.json").is_file()
+    assert "herb_eg2_heads.safetensors" in man_v1["output_sha256"]
+
+    # Introduce a mismatched tensor shape in mm_dir so a subsequent publish aborts halfway through.
     bad_heads = load_file(str(mm_dir / "herb_eg2_heads.safetensors"))
     bad_heads["box_head.mlp.weight"] = torch.zeros((2, 2), dtype=torch.bfloat16)
     save_file(bad_heads, str(mm_dir / "herb_eg2_heads.safetensors"))
-
-    out_dir = tmp_path / "existing_out"
-    out_dir.mkdir(parents=True)
-    sentinel = out_dir / "keep_me.txt"
-    sentinel.write_text("prior checkpoint artifact\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match="Shape mismatch"):
         build_modulewise_soup(
@@ -269,14 +280,16 @@ def test_build_modulewise_soup_stages_in_temp_dir_and_preserves_out_on_failure(t
             alpha_mm_lm=0.25,
         )
 
-    assert sentinel.read_text(encoding="utf-8") == "prior checkpoint artifact\n"
-    leftovers = [p.name for p in tmp_path.iterdir() if ".staging." in p.name or ".backup." in p.name]
+    assert out_dir.is_symlink()
+    assert out_dir.resolve() == v1_target
+    assert (out_dir / "soup_manifest.json").is_file()
+    leftovers = [p.name for p in tmp_path.iterdir() if ".staging." in p.name or ".ptr." in p.name or ".backup." in p.name]
     assert leftovers == []
 
-    # Fix mm_dir shape and confirm clean staged swap succeeds without leaving temp dirs.
+    # Fix mm_dir shape and confirm atomic pointer publish swaps to a new immutable version dir.
     good_heads = load_file(str(text_dir / "herb_eg2_heads.safetensors"))
     save_file(good_heads, str(mm_dir / "herb_eg2_heads.safetensors"))
-    man = build_modulewise_soup(
+    man_v2 = build_modulewise_soup(
         text_ckpts=[text_dir],
         text_weights=[1.0],
         mm_ckpt=mm_dir,
@@ -284,8 +297,90 @@ def test_build_modulewise_soup_stages_in_temp_dir_and_preserves_out_on_failure(t
         mode="alpha_lm",
         alpha_mm_lm=0.25,
     )
-    assert not sentinel.exists()
-    assert (out_dir / "soup_manifest.json").is_file()
-    assert "herb_eg2_heads.safetensors" in man["output_sha256"]
-    leftovers_after = [p.name for p in tmp_path.iterdir() if ".staging." in p.name or ".backup." in p.name]
+    assert out_dir.is_symlink()
+    v2_target = out_dir.resolve()
+    assert v2_target != v1_target
+    assert v1_target.is_dir() and (v1_target / "soup_manifest.json").is_file()
+    assert v2_target.is_dir() and (v2_target / "soup_manifest.json").is_file()
+    assert "herb_eg2_heads.safetensors" in man_v2["output_sha256"]
+    leftovers_after = [p.name for p in tmp_path.iterdir() if ".staging." in p.name or ".ptr." in p.name or ".backup." in p.name]
     assert leftovers_after == []
+
+
+def test_build_modulewise_soup_rejects_non_directory_and_publishes_atomic_pointer(tmp_path: Path) -> None:
+    text_dir = _write_synthetic_eg2_ckpt(tmp_path / "text", fill_lm=2.0, fill_vis=0.0, fill_aud=0.0, fill_head=0.0, fill_box=0.0)
+    mm_dir = _write_synthetic_eg2_ckpt(tmp_path / "mm", fill_lm=4.0, fill_vis=1.0, fill_aud=1.0, fill_head=1.0, fill_box=1.0)
+
+    # 1. Existing regular file destination must be rejected BEFORE staging/moving anything.
+    file_dest = tmp_path / "regular_file.ckpt"
+    file_dest.write_text("do not touch\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        build_modulewise_soup(
+            text_ckpts=[text_dir],
+            text_weights=[1.0],
+            mm_ckpt=mm_dir,
+            out_dir=file_dest,
+            mode="alpha_lm",
+            alpha_mm_lm=0.25,
+        )
+    assert file_dest.is_file() and not file_dest.is_symlink()
+    assert file_dest.read_text(encoding="utf-8") == "do not touch\n"
+    assert [p.name for p in tmp_path.iterdir() if ".v." in p.name or ".staging." in p.name or ".ptr." in p.name] == []
+
+    # 2. Broken symlink destination must also be rejected untouched.
+    broken_dest = tmp_path / "broken_pointer"
+    broken_dest.symlink_to(tmp_path / "missing_target")
+    with pytest.raises(ValueError, match="not a directory"):
+        build_modulewise_soup(
+            text_ckpts=[text_dir],
+            text_weights=[1.0],
+            mm_ckpt=mm_dir,
+            out_dir=broken_dest,
+            mode="alpha_lm",
+            alpha_mm_lm=0.25,
+        )
+    assert broken_dest.is_symlink() and not broken_dest.exists()
+
+    # 3. Concrete existing non-symlink directory must be rejected untouched (no two-rename window).
+    concrete_dir = tmp_path / "concrete_dir"
+    concrete_dir.mkdir(parents=True)
+    sentinel = concrete_dir / "keep.txt"
+    sentinel.write_text("intact\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="concrete directory"):
+        build_modulewise_soup(
+            text_ckpts=[text_dir],
+            text_weights=[1.0],
+            mm_ckpt=mm_dir,
+            out_dir=concrete_dir,
+            mode="alpha_lm",
+            alpha_mm_lm=0.25,
+        )
+    assert concrete_dir.is_dir() and not concrete_dir.is_symlink()
+    assert sentinel.read_text(encoding="utf-8") == "intact\n"
+
+    # 4. Atomic pointer publish creates sibling immutable dirs and swaps symlink without missing window.
+    ptr_dest = tmp_path / "soup_ptr"
+    build_modulewise_soup(
+        text_ckpts=[text_dir],
+        text_weights=[1.0],
+        mm_ckpt=mm_dir,
+        out_dir=ptr_dest,
+        mode="alpha_lm",
+        alpha_mm_lm=0.0,
+    )
+    first_rev = ptr_dest.resolve()
+    assert ptr_dest.is_symlink() and ptr_dest.is_dir()
+    assert torch.allclose(load_file(str(ptr_dest / "backbone" / "model.safetensors"))["language_model.layers.0.weight"].float(), torch.full((4, 4), 2.0))
+
+    build_modulewise_soup(
+        text_ckpts=[text_dir],
+        text_weights=[1.0],
+        mm_ckpt=mm_dir,
+        out_dir=ptr_dest,
+        mode="alpha_lm",
+        alpha_mm_lm=1.0,
+    )
+    second_rev = ptr_dest.resolve()
+    assert ptr_dest.is_symlink() and second_rev != first_rev
+    assert torch.allclose(load_file(str(first_rev / "backbone" / "model.safetensors"))["language_model.layers.0.weight"].float(), torch.full((4, 4), 2.0))
+    assert torch.allclose(load_file(str(ptr_dest / "backbone" / "model.safetensors"))["language_model.layers.0.weight"].float(), torch.full((4, 4), 4.0))
