@@ -348,40 +348,47 @@ async function httpRequest(baseUrl, pathStr, init = {}, fetchImpl = globalThis.f
   return { status: resp.status, headers: resp.headers, json, text, wallMs };
 }
 
-export async function main(argv = process.argv.slice(2)) {
-  const opts = validateStagingConfig(parseArgs(argv));
+export async function main(argv = process.argv.slice(2), { startProxy = startLocalProxyServer } = {}) {
   const originalFetch = globalThis.fetch;
-  const approvedUpstreamOrigins = buildApprovedStagingOrigins(opts);
-  const guardedUpstreamFetch = createGuardedStagingFetch(originalFetch, approvedUpstreamOrigins);
-  globalThis.fetch = guardedUpstreamFetch;
-
-  const workerMod = await import(opts.workerPath);
-  const worker = workerMod.default;
-
-  installLocalCache();
-  let currentEnv = {
-    UPSTREAM_URL: opts.primaryUrl.replace(/\/+$/, ""),
-    OMNI_UPSTREAM_URL: opts.omniUrl.replace(/\/+$/, ""),
-    ...(opts.herb380mUrl ? { HERB_380M_ENDPOINT_URL: opts.herb380mUrl.replace(/\/+$/, "") } : {}),
-    CACHE_VERSION: `leverc-dryrun-${Date.now()}`,
-    CACHE_TTL_SECONDS: "60",
-  };
-  const expectedTextTarget = opts.herb380mUrl ? "herb-380m" : "herb-150m";
-  const expectedOmniTarget = "herb-omni";
-
-  const proxy = await startLocalProxyServer(worker, () => currentEnv);
-  const approvedClientOrigins = buildApprovedStagingOrigins(opts, [proxy.baseUrl]);
-  const clientFetch = createGuardedStagingFetch(originalFetch, approvedClientOrigins);
-  const req = (baseUrl, pathStr, init = {}) => httpRequest(baseUrl, pathStr, init, clientFetch);
-  const checks = [];
-  const latencyBench = {};
-
-  const recordCheck = (name, ok, details) => {
-    checks.push({ name, ok, ...details });
-    assert.ok(ok, `Check failed [${name}]: ${JSON.stringify(details)}`);
-  };
+  const hadCaches = Object.prototype.hasOwnProperty.call(globalThis, "caches");
+  const originalCaches = globalThis.caches;
+  let proxy = null;
 
   try {
+    const opts = validateStagingConfig(parseArgs(argv));
+    const approvedUpstreamOrigins = buildApprovedStagingOrigins(opts);
+    const guardedUpstreamFetch = createGuardedStagingFetch(originalFetch, approvedUpstreamOrigins);
+    globalThis.fetch = guardedUpstreamFetch;
+
+    const workerMod = await import(opts.workerPath);
+    const worker = workerMod.default;
+    if (!worker || typeof worker.fetch !== "function") {
+      throw new Error(`Invalid Worker module at ${opts.workerPath}: missing default.fetch`);
+    }
+
+    installLocalCache();
+    let currentEnv = {
+      UPSTREAM_URL: opts.primaryUrl.replace(/\/+$/, ""),
+      OMNI_UPSTREAM_URL: opts.omniUrl.replace(/\/+$/, ""),
+      ...(opts.herb380mUrl ? { HERB_380M_ENDPOINT_URL: opts.herb380mUrl.replace(/\/+$/, "") } : {}),
+      CACHE_VERSION: `leverc-dryrun-${Date.now()}`,
+      CACHE_TTL_SECONDS: "60",
+    };
+    const expectedTextTarget = opts.herb380mUrl ? "herb-380m" : "herb-150m";
+    const expectedOmniTarget = "herb-omni";
+
+    proxy = await startProxy(worker, () => currentEnv);
+    const approvedClientOrigins = buildApprovedStagingOrigins(opts, [proxy.baseUrl]);
+    const clientFetch = createGuardedStagingFetch(originalFetch, approvedClientOrigins);
+    const req = (baseUrl, pathStr, init = {}) => httpRequest(baseUrl, pathStr, init, clientFetch);
+    const checks = [];
+    const latencyBench = {};
+
+    const recordCheck = (name, ok, details) => {
+      checks.push({ name, ok, ...details });
+      assert.ok(ok, `Check failed [${name}]: ${JSON.stringify(details)}`);
+    };
+
     // 1. Direct upstream /health verification & proxy /health + /v1/models
     const primHealth = await req(currentEnv.UPSTREAM_URL, "/health");
     const omniHealth = await req(currentEnv.OMNI_UPSTREAM_URL, "/health");
@@ -891,7 +898,14 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(jsonText);
   } finally {
     globalThis.fetch = originalFetch;
-    await proxy.close();
+    if (hadCaches) {
+      globalThis.caches = originalCaches;
+    } else {
+      delete globalThis.caches;
+    }
+    if (proxy) {
+      await proxy.close();
+    }
   }
 }
 
