@@ -1,0 +1,39 @@
+{
+  "init_ckpt": "/dev/shm/ckpts/c1_v3_step1500",
+  "target_steps": 13500,
+  "steps_completed": 12648,
+  "steps": 12648,
+  "stopped_early_wall_limit": true,
+  "lr_schedule": "cosine",
+  "min_lr_ratio": 0.1,
+  "max_wall_seconds": 10200.0,
+  "world_size": 8,
+  "elapsed_sec": 10201.01,
+  "trainable_counts": {
+    "trainable_text_backbone": 271002624,
+    "trainable_head": 1656279,
+    "frozen_total": 475924861
+  },
+  "rank0_items": 268889,
+  "rank0_sources": {
+    "stage1_v19": 61191,
+    "stage2_v20": 31940,
+    "stage3_v26_know_arts": 14893,
+    "stage3_v38_pyexec": 3963,
+    "stage3_v39_arts_math": 7463,
+    "stage3_v41_causal": 7463,
+    "stage3_v42_tools_arts": 7463,
+    "stage3_v43_esci_anli_wino": 7425,
+    "stage3_v45_real_causal_math": 7463,
+    "v55_allow380_500k": 62249,
+    "v54_allow380_460k": 57272,
+    "v21_longctx": 104
+  },
+  "final_stats": {
+    "psr": 0.4408632218837738,
+    "kd": 0.19183623790740967,
+    "js": 0.00013899421819019153,
+    "kd_frac": 1.0
+  },
+  "checkpoint": "/dev/shm/runs/c1_v4_full_kd/checkpoint"
+}

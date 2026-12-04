@@ -1,0 +1,140 @@
+{
+  "edition": "0.3",
+  "official": {
+    "decision_index": 22.75,
+    "raw_index": 39.65,
+    "completed": 1000,
+    "complete": false,
+    "counts": {
+      "ok": 1000
+    },
+    "areas": [
+      {
+        "id": "knowledge",
+        "label": "Knowledge & Reasoning",
+        "raw": 0.2968,
+        "skill": 0.1132,
+        "coverage": 1.0,
+        "n": 11,
+        "benchmarks": [
+          25,
+          30,
+          31,
+          32,
+          33,
+          43,
+          44,
+          45,
+          57,
+          58,
+          28
+        ]
+      },
+      {
+        "id": "language",
+        "label": "Language Understanding",
+        "raw": 0.4109,
+        "skill": 0.1919,
+        "coverage": 1.0,
+        "n": 9,
+        "benchmarks": [
+          11,
+          12,
+          29,
+          38,
+          39,
+          40,
+          41,
+          42,
+          59
+        ]
+      },
+      {
+        "id": "retrieval",
+        "label": "Retrieval & Classification",
+        "raw": 0.5088,
+        "skill": 0.3847,
+        "coverage": 1.0,
+        "n": 6,
+        "benchmarks": [
+          4,
+          5,
+          36,
+          37,
+          56,
+          61
+        ]
+      },
+      {
+        "id": "tools",
+        "label": "Tools & Automation",
+        "raw": 0.4034,
+        "skill": 0.3316,
+        "coverage": 1.0,
+        "n": 5,
+        "benchmarks": [
+          1,
+          2,
+          3,
+          9,
+          62
+        ]
+      },
+      {
+        "id": "arts",
+        "label": "Arts & Human Taste",
+        "raw": 0.3794,
+        "skill": 0.1101,
+        "coverage": 1.0,
+        "n": 6,
+        "benchmarks": [
+          20,
+          21,
+          22,
+          23,
+          50,
+          64
+        ]
+      }
+    ],
+    "latency_ms": {
+      "median": 291.9,
+      "p95": 456.7,
+      "mean": 298.1
+    }
+  },
+  "english": {
+    "n_rows": 136914,
+    "n_benchmarks": 42,
+    "mean_raw_pct": 39.57,
+    "weighted_skill_pct": 23.28
+  },
+  "non_english": {
+    "n_rows": 3264,
+    "n_benchmarks": 1,
+    "mean_raw_pct": 20.83,
+    "weighted_skill_pct": 0.7,
+    "benchmarks": {
+      "37": {
+        "catalog_id": 37,
+        "dataset": "Amazon ESCI",
+        "requests": 1664,
+        "answered": 7,
+        "raw_score": 0.20833333333333331,
+        "skill": 0.7,
+        "raw_pct": 20.83
+      }
+    }
+  },
+  "mixed_language_splits_english": {
+    "37": {
+      "catalog_id": 37,
+      "dataset": "Amazon ESCI",
+      "requests": 3336,
+      "answered": 11,
+      "raw_score": 0.2,
+      "skill": 0.0,
+      "raw_pct": 20.0
+    }
+  }
+}
