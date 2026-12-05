@@ -69,6 +69,7 @@ from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     add_holdout_firewall_args,
     build_mandatory_holdout_probe_from_args,
     build_preflight_audit_report,
+    classify_row_exclusion,
     load_qwen4_kd_parquet_rows,
     resolve_parquet_files,
 )
@@ -864,7 +865,55 @@ def main(argv: list[str] | None = None) -> int:
         unprotected = bool(args.allow_unprotected_no_firewall)
         gate_failures: list[str] = []
         input_files: list[str] = []
-        kd_audit_pf: dict[str, Any] | None = None
+        stream_audits: dict[str, Any] = {}
+        if args.data_root is not None:
+            dr = Path(args.data_root).expanduser()
+            if fw_probe is None:
+                gate_failures.append("unprotected_data_root_disallowed")
+            elif not dr.exists():
+                gate_failures.append("missing_data_root")
+            else:
+                dr_rng = random.Random(int(args.seed))
+                dr_items, dr_counts = load_english_text_kd_corpus(
+                    dr,
+                    rng=dr_rng,
+                    rank=0,
+                    world_size=1,
+                    max_per_source=int(args.max_per_source),
+                    max_state_chars=int(args.max_state_chars),
+                    filter_english=not bool(args.include_non_english),
+                    include_herb380_v2=bool(args.include_herb380_v2),
+                    require_kd=not bool(args.allow_non_kd),
+                    longctx_repeat=int(args.longctx_repeat),
+                    high_k_repeat=int(args.high_k_repeat),
+                )
+                sq_dr, id_dr, _ = collect_qwen4_blocked_sq_hashes(
+                    fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
+                    blocked_manifests=args.blocked_manifest,
+                )
+                dr_after_hash, drop_hash = filter_items_against_eval_firewall(
+                    dr_items, sq_hashes=sq_dr, id_hashes=id_dr
+                )
+                dr_admitted: list[dict[str, Any]] = []
+                drop_probe = 0
+                for it in dr_after_hash:
+                    excl, _reason, _src = classify_row_exclusion(it, _compiled_probe=fw_probe, base_dir=dr)
+                    if excl:
+                        drop_probe += 1
+                    else:
+                        dr_admitted.append(it)
+                stream_audits["data_root"] = {
+                    "admitted_before_cap": len(dr_admitted),
+                    "admitted_after_cap": len(dr_admitted),
+                    "admitted": len(dr_admitted),
+                    "dropped": int(drop_hash + drop_probe),
+                    "dropped_by_cap": 0,
+                    "dropped_by_reason": {"sq_id_firewall": int(drop_hash), "holdout_probe": int(drop_probe)},
+                    "by_source": dict(dr_counts),
+                }
+                if not dr_admitted:
+                    gate_failures.append("zero_data_root_rows_survived_exclusion")
+
         if args.kd_parquet:
             if resolve_parquet_files(args.kd_parquet):
                 kd_rows_pf, kd_audit_pf = load_qwen4_kd_parquet_rows(
@@ -877,20 +926,21 @@ def main(argv: list[str] | None = None) -> int:
                     blocked_hashes=args.blocked_hash,
                 )
                 input_files.extend(kd_audit_pf["files"])
+                stream_audits["kd"] = kd_audit_pf
                 if not kd_rows_pf:
                     gate_failures.append("zero_kd_rows_survived_exclusion")
             elif not unprotected:
                 raise FileNotFoundError(f"No Parquet files matched --kd-parquet: {args.kd_parquet}")
             else:
                 gate_failures.append("missing_kd_parquet_files")
-        else:
+        elif "data_root" not in stream_audits:
             gate_failures.append("missing_kd_parquet_files")
 
         report = build_preflight_audit_report(
             entry_point="scripts/train_qwen4_clef.py",
             input_files=input_files,
             firewall_registries=fw_registries,
-            stream_audits={"kd": kd_audit_pf},
+            stream_audits=stream_audits,
             allow_unprotected_no_firewall=unprotected,
             gate_failure_reasons=gate_failures,
         )

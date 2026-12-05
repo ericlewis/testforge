@@ -1,0 +1,1661 @@
+{
+  "schema_version": "herb_pro_v2_no_training_gate_b200_v2",
+  "model_id": "Qwen/Qwen4-35B-A3B",
+  "dtype": "bfloat16",
+  "gate1_zero_residual_before_parity_k_le_26": {
+    "n_rows": 40,
+    "n_questions_k_le_26": 149,
+    "n_questions_gt_26_multi_tok_skipped": 4,
+    "exact_token_match_count": 149,
+    "exact_top1_matches": 149,
+    "max_abs_prob_diff": 1.3e-07,
+    "mean_abs_prob_diff": 3e-08,
+    "pass_1e3": true
+  },
+  "gate2_zero_res_no_lora": {
+    "max_abs_norm_logit_diff_active": 3.75,
+    "mean_abs_norm_logit_diff_active": 0.896881,
+    "max_abs_prob_diff_active": 0.076522,
+    "mean_abs_prob_diff_active": 0.010774,
+    "paired_counterfactual_flips": {
+      "q_health": {
+        "ind_A": "true",
+        "ind_B": "false",
+        "fork64_A": "true",
+        "fork64_B": "false",
+        "paired_flip_ok": true
+      },
+      "q_action": {
+        "ind_A": "a",
+        "ind_B": "b",
+        "fork64_A": "a",
+        "fork64_B": "b",
+        "paired_flip_ok": true
+      }
+    },
+    "cases": {
+      "base_2q": {
+        "latency_ms": {
+          "independent": 187.18,
+          "batched_fork_chunk64": 177.05,
+          "batched_fork_chunk0": 166.93
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008577,
+                0.991422
+              ],
+              "norm_logits": [
+                -4.758615,
+                -0.008615
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.053403,
+                0.946597
+              ],
+              "norm_logits": [
+                -2.929882,
+                -0.054882
+              ],
+              "max_abs_norm_logit_diff": 1.828732,
+              "mean_abs_norm_logit_diff": 0.9375,
+              "max_abs_prob_diff": 0.044826
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.022977,
+                0.977023
+              ],
+              "norm_logits": [
+                -3.773245,
+                -0.023245
+              ],
+              "max_abs_norm_logit_diff": 0.985369,
+              "mean_abs_norm_logit_diff": 0.5,
+              "max_abs_prob_diff": 0.0144
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999936,
+                5.8e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.4e-05,
+                -9.750063,
+                -12.000064
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999792,
+                0.000123,
+                8.5e-05
+              ],
+              "norm_logits": [
+                -0.000208,
+                -9.000208,
+                -9.375208
+              ],
+              "max_abs_norm_logit_diff": 2.624856,
+              "mean_abs_norm_logit_diff": 1.124952,
+              "max_abs_prob_diff": 0.000144
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999988,
+                1e-05,
+                2e-06
+              ],
+              "norm_logits": [
+                -1.2e-05,
+                -11.500012,
+                -13.125012
+              ],
+              "max_abs_norm_logit_diff": 1.749949,
+              "mean_abs_norm_logit_diff": 0.958317,
+              "max_abs_prob_diff": 5.2e-05
+            }
+          }
+        }
+      },
+      "add_3q_long_sib": {
+        "latency_ms": {
+          "independent": 184.15,
+          "batched_fork_chunk64": 149.39,
+          "batched_fork_chunk0": 151.96
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008577,
+                0.991422
+              ],
+              "norm_logits": [
+                -4.758615,
+                -0.008615
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.037327,
+                0.962673
+              ],
+              "norm_logits": [
+                -3.288041,
+                -0.038041
+              ],
+              "max_abs_norm_logit_diff": 1.470573,
+              "mean_abs_norm_logit_diff": 0.75,
+              "max_abs_prob_diff": 0.028749
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.075858,
+                0.924142
+              ],
+              "norm_logits": [
+                -2.57889,
+                -0.07889
+              ],
+              "max_abs_norm_logit_diff": 2.179725,
+              "mean_abs_norm_logit_diff": 1.125,
+              "max_abs_prob_diff": 0.067281
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999936,
+                5.8e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.4e-05,
+                -9.750063,
+                -12.000064
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999733,
+                0.000158,
+                0.000109
+              ],
+              "norm_logits": [
+                -0.000267,
+                -8.750267,
+                -9.125267
+              ],
+              "max_abs_norm_logit_diff": 2.874797,
+              "mean_abs_norm_logit_diff": 1.291599,
+              "max_abs_prob_diff": 0.000203
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.99998,
+                1.7e-05,
+                4e-06
+              ],
+              "norm_logits": [
+                -2e-05,
+                -11.000018,
+                -12.500019
+              ],
+              "max_abs_norm_logit_diff": 1.249955,
+              "mean_abs_norm_logit_diff": 0.583318,
+              "max_abs_prob_diff": 4.4e-05
+            }
+          },
+          "q_long": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.99884,
+                0.000804,
+                0.000335,
+                2.1e-05
+              ],
+              "norm_logits": [
+                -0.001161,
+                -7.126161,
+                -8.001161,
+                -10.751161
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.998352,
+                0.001325,
+                0.000296,
+                2.7e-05
+              ],
+              "norm_logits": [
+                -0.001649,
+                -6.626649,
+                -8.126649,
+                -10.501649
+              ],
+              "max_abs_norm_logit_diff": 0.499512,
+              "mean_abs_norm_logit_diff": 0.21875,
+              "max_abs_prob_diff": 0.000521
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999912,
+                3.5e-05,
+                5.1e-05,
+                1e-06
+              ],
+              "norm_logits": [
+                -8.8e-05,
+                -10.250089,
+                -9.875089,
+                -13.500089
+              ],
+              "max_abs_norm_logit_diff": 3.123928,
+              "mean_abs_norm_logit_diff": 1.936964,
+              "max_abs_prob_diff": 0.001072
+            }
+          }
+        }
+      },
+      "add_3q_short_sib": {
+        "latency_ms": {
+          "independent": 206.12,
+          "batched_fork_chunk64": 148.55,
+          "batched_fork_chunk0": 148.65
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008577,
+                0.991422
+              ],
+              "norm_logits": [
+                -4.758615,
+                -0.008615
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.085099,
+                0.914901
+              ],
+              "norm_logits": [
+                -2.463939,
+                -0.088939
+              ],
+              "max_abs_norm_logit_diff": 2.294675,
+              "mean_abs_norm_logit_diff": 1.1875,
+              "max_abs_prob_diff": 0.076522
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.014064,
+                0.985936
+              ],
+              "norm_logits": [
+                -4.264163,
+                -0.014163
+              ],
+              "max_abs_norm_logit_diff": 0.494452,
+              "mean_abs_norm_logit_diff": 0.25,
+              "max_abs_prob_diff": 0.005486
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999936,
+                5.8e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.4e-05,
+                -9.750063,
+                -12.000064
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999802,
+                0.000123,
+                7.5e-05
+              ],
+              "norm_logits": [
+                -0.000198,
+                -9.000197,
+                -9.500198
+              ],
+              "max_abs_norm_logit_diff": 2.499866,
+              "mean_abs_norm_logit_diff": 1.083288,
+              "max_abs_prob_diff": 0.000134
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999978,
+                2.1e-05,
+                1e-06
+              ],
+              "norm_logits": [
+                -2.2e-05,
+                -10.750013,
+                -13.87502
+              ],
+              "max_abs_norm_logit_diff": 1.874956,
+              "mean_abs_norm_logit_diff": 0.958316,
+              "max_abs_prob_diff": 4.2e-05
+            }
+          },
+          "q_short": {
+            "opt_keys": [
+              "a",
+              "b"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.974043,
+                0.025957
+              ],
+              "norm_logits": [
+                -0.0263,
+                -3.6513
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.979668,
+                0.020332
+              ],
+              "norm_logits": [
+                -0.020542,
+                -3.895542
+              ],
+              "max_abs_norm_logit_diff": 0.244242,
+              "mean_abs_norm_logit_diff": 0.125,
+              "max_abs_prob_diff": 0.005625
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.996827,
+                0.003173
+              ],
+              "norm_logits": [
+                -0.003178,
+                -5.753177
+              ],
+              "max_abs_norm_logit_diff": 2.101877,
+              "mean_abs_norm_logit_diff": 1.0625,
+              "max_abs_prob_diff": 0.022785
+            }
+          }
+        }
+      },
+      "reorder_3q_long_first": {
+        "latency_ms": {
+          "independent": 183.97,
+          "batched_fork_chunk64": 127.3,
+          "batched_fork_chunk0": 126.93
+        },
+        "questions": {
+          "q_long": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.99884,
+                0.000804,
+                0.000335,
+                2.1e-05
+              ],
+              "norm_logits": [
+                -0.001161,
+                -7.126161,
+                -8.001161,
+                -10.751161
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.998352,
+                0.001325,
+                0.000296,
+                2.7e-05
+              ],
+              "norm_logits": [
+                -0.001649,
+                -6.626649,
+                -8.126649,
+                -10.501649
+              ],
+              "max_abs_norm_logit_diff": 0.499512,
+              "mean_abs_norm_logit_diff": 0.21875,
+              "max_abs_prob_diff": 0.000521
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999912,
+                3.5e-05,
+                5.1e-05,
+                1e-06
+              ],
+              "norm_logits": [
+                -8.8e-05,
+                -10.250089,
+                -9.875089,
+                -13.500089
+              ],
+              "max_abs_norm_logit_diff": 3.123928,
+              "mean_abs_norm_logit_diff": 1.936964,
+              "max_abs_prob_diff": 0.001072
+            }
+          },
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008577,
+                0.991422
+              ],
+              "norm_logits": [
+                -4.758615,
+                -0.008615
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.037327,
+                0.962673
+              ],
+              "norm_logits": [
+                -3.288041,
+                -0.038041
+              ],
+              "max_abs_norm_logit_diff": 1.470573,
+              "mean_abs_norm_logit_diff": 0.75,
+              "max_abs_prob_diff": 0.028749
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.075858,
+                0.924142
+              ],
+              "norm_logits": [
+                -2.57889,
+                -0.07889
+              ],
+              "max_abs_norm_logit_diff": 2.179725,
+              "mean_abs_norm_logit_diff": 1.125,
+              "max_abs_prob_diff": 0.067281
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999936,
+                5.8e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.4e-05,
+                -9.750063,
+                -12.000064
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999733,
+                0.000158,
+                0.000109
+              ],
+              "norm_logits": [
+                -0.000267,
+                -8.750267,
+                -9.125267
+              ],
+              "max_abs_norm_logit_diff": 2.874797,
+              "mean_abs_norm_logit_diff": 1.291599,
+              "max_abs_prob_diff": 0.000203
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.99998,
+                1.7e-05,
+                4e-06
+              ],
+              "norm_logits": [
+                -2e-05,
+                -11.000018,
+                -12.500019
+              ],
+              "max_abs_norm_logit_diff": 1.249955,
+              "mean_abs_norm_logit_diff": 0.583318,
+              "max_abs_prob_diff": 4.4e-05
+            }
+          }
+        }
+      },
+      "counterfactual_state_A": {
+        "latency_ms": {
+          "independent": 123.77,
+          "batched_fork_chunk64": 126.07,
+          "batched_fork_chunk0": 124.78
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008577,
+                0.991422
+              ],
+              "norm_logits": [
+                -4.758615,
+                -0.008615
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.053403,
+                0.946597
+              ],
+              "norm_logits": [
+                -2.929882,
+                -0.054882
+              ],
+              "max_abs_norm_logit_diff": 1.828732,
+              "mean_abs_norm_logit_diff": 0.9375,
+              "max_abs_prob_diff": 0.044826
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.022977,
+                0.977023
+              ],
+              "norm_logits": [
+                -3.773245,
+                -0.023245
+              ],
+              "max_abs_norm_logit_diff": 0.985369,
+              "mean_abs_norm_logit_diff": 0.5,
+              "max_abs_prob_diff": 0.0144
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999936,
+                5.8e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.4e-05,
+                -9.750063,
+                -12.000064
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999792,
+                0.000123,
+                8.5e-05
+              ],
+              "norm_logits": [
+                -0.000208,
+                -9.000208,
+                -9.375208
+              ],
+              "max_abs_norm_logit_diff": 2.624856,
+              "mean_abs_norm_logit_diff": 1.124952,
+              "max_abs_prob_diff": 0.000144
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999988,
+                1e-05,
+                2e-06
+              ],
+              "norm_logits": [
+                -1.2e-05,
+                -11.500012,
+                -13.125012
+              ],
+              "max_abs_norm_logit_diff": 1.749949,
+              "mean_abs_norm_logit_diff": 0.958317,
+              "max_abs_prob_diff": 5.2e-05
+            }
+          }
+        }
+      },
+      "counterfactual_state_B": {
+        "latency_ms": {
+          "independent": 186.27,
+          "batched_fork_chunk64": 125.02,
+          "batched_fork_chunk0": 166.8
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "false",
+              "probs": [
+                1.0,
+                0.0
+              ],
+              "norm_logits": [
+                -0.0,
+                -15.125
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "false",
+              "probs": [
+                1.0,
+                0.0
+              ],
+              "norm_logits": [
+                0.0,
+                -18.875
+              ],
+              "max_abs_norm_logit_diff": 3.75,
+              "mean_abs_norm_logit_diff": 1.875,
+              "max_abs_prob_diff": 0.0
+            },
+            "batched_fork_chunk0": {
+              "top1": "false",
+              "probs": [
+                1.0,
+                0.0
+              ],
+              "norm_logits": [
+                -0.0,
+                -15.875
+              ],
+              "max_abs_norm_logit_diff": 0.75,
+              "mean_abs_norm_logit_diff": 0.375,
+              "max_abs_prob_diff": 0.0
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "b",
+              "probs": [
+                0.0,
+                0.989013,
+                0.010987
+              ],
+              "norm_logits": [
+                -16.886049,
+                -0.011048,
+                -4.511048
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "b",
+              "probs": [
+                0.0,
+                0.99478,
+                0.00522
+              ],
+              "norm_logits": [
+                -16.317734,
+                -0.005234,
+                -5.255234
+              ],
+              "max_abs_norm_logit_diff": 0.744186,
+              "mean_abs_norm_logit_diff": 0.439438,
+              "max_abs_prob_diff": 0.005767
+            },
+            "batched_fork_chunk0": {
+              "top1": "b",
+              "probs": [
+                0.0,
+                0.989013,
+                0.010987
+              ],
+              "norm_logits": [
+                -16.573547,
+                -0.011048,
+                -4.511048
+              ],
+              "max_abs_norm_logit_diff": 0.312502,
+              "mean_abs_norm_logit_diff": 0.104167,
+              "max_abs_prob_diff": 0.0
+            }
+          }
+        }
+      }
+    }
+  },
+  "gate2_nonzero_alpha05_active_lora": {
+    "max_abs_norm_logit_diff_active": 3.836154,
+    "mean_abs_norm_logit_diff_active": 0.899243,
+    "max_abs_prob_diff_active": 0.086089,
+    "mean_abs_prob_diff_active": 0.011881,
+    "paired_counterfactual_flips": {
+      "q_health": {
+        "ind_A": "true",
+        "ind_B": "false",
+        "fork64_A": "true",
+        "fork64_B": "false",
+        "paired_flip_ok": true
+      },
+      "q_action": {
+        "ind_A": "a",
+        "ind_B": "b",
+        "fork64_A": "a",
+        "fork64_B": "b",
+        "paired_flip_ok": true
+      }
+    },
+    "cases": {
+      "base_2q": {
+        "latency_ms": {
+          "independent": 132.17,
+          "batched_fork_chunk64": 127.18,
+          "batched_fork_chunk0": 130.06
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008464,
+                0.991536
+              ],
+              "norm_logits": [
+                -4.771992,
+                -0.0085
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.05289,
+                0.94711
+              ],
+              "norm_logits": [
+                -2.939535,
+                -0.05434
+              ],
+              "max_abs_norm_logit_diff": 1.832457,
+              "mean_abs_norm_logit_diff": 0.939149,
+              "max_abs_prob_diff": 0.044427
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.022744,
+                0.977256
+              ],
+              "norm_logits": [
+                -3.783474,
+                -0.023006
+              ],
+              "max_abs_norm_logit_diff": 0.988518,
+              "mean_abs_norm_logit_diff": 0.501512,
+              "max_abs_prob_diff": 0.01428
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999937,
+                5.7e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.3e-05,
+                -9.775038,
+                -11.967209
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999794,
+                0.00012,
+                8.6e-05
+              ],
+              "norm_logits": [
+                -0.000206,
+                -9.028354,
+                -9.36412
+              ],
+              "max_abs_norm_logit_diff": 2.603089,
+              "mean_abs_norm_logit_diff": 1.116639,
+              "max_abs_prob_diff": 0.000143
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999989,
+                1e-05,
+                2e-06
+              ],
+              "norm_logits": [
+                -1.1e-05,
+                -11.558071,
+                -13.143238
+              ],
+              "max_abs_norm_logit_diff": 1.783033,
+              "mean_abs_norm_logit_diff": 0.986371,
+              "max_abs_prob_diff": 5.2e-05
+            }
+          }
+        }
+      },
+      "add_3q_long_sib": {
+        "latency_ms": {
+          "independent": 188.85,
+          "batched_fork_chunk64": 130.84,
+          "batched_fork_chunk0": 128.12
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008464,
+                0.991536
+              ],
+              "norm_logits": [
+                -4.771991,
+                -0.0085
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.037221,
+                0.962778
+              ],
+              "norm_logits": [
+                -3.290869,
+                -0.037932
+              ],
+              "max_abs_norm_logit_diff": 1.481122,
+              "mean_abs_norm_logit_diff": 0.755277,
+              "max_abs_prob_diff": 0.028758
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.083663,
+                0.916337
+              ],
+              "norm_logits": [
+                -2.480961,
+                -0.087371
+              ],
+              "max_abs_norm_logit_diff": 2.29103,
+              "mean_abs_norm_logit_diff": 1.184951,
+              "max_abs_prob_diff": 0.075199
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999937,
+                5.7e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.3e-05,
+                -9.775038,
+                -11.967209
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999739,
+                0.000152,
+                0.000109
+              ],
+              "norm_logits": [
+                -0.000261,
+                -8.792209,
+                -9.123693
+              ],
+              "max_abs_norm_logit_diff": 2.843515,
+              "mean_abs_norm_logit_diff": 1.275514,
+              "max_abs_prob_diff": 0.000198
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.99998,
+                1.6e-05,
+                4e-06
+              ],
+              "norm_logits": [
+                -2e-05,
+                -11.044541,
+                -12.496193
+              ],
+              "max_abs_norm_logit_diff": 1.269504,
+              "mean_abs_norm_logit_diff": 0.59951,
+              "max_abs_prob_diff": 4.4e-05
+            }
+          },
+          "q_long": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.99889,
+                0.000747,
+                0.000342,
+                2.1e-05
+              ],
+              "norm_logits": [
+                -0.001111,
+                -7.198839,
+                -7.981923,
+                -10.75545
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.998223,
+                0.001407,
+                0.000343,
+                2.7e-05
+              ],
+              "norm_logits": [
+                -0.001779,
+                -6.566475,
+                -7.976737,
+                -10.514799
+              ],
+              "max_abs_norm_logit_diff": 0.632364,
+              "mean_abs_norm_logit_diff": 0.219717,
+              "max_abs_prob_diff": 0.000667
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999894,
+                3.7e-05,
+                6.7e-05,
+                2e-06
+              ],
+              "norm_logits": [
+                -0.000106,
+                -10.214744,
+                -9.603808,
+                -13.378868
+              ],
+              "max_abs_norm_logit_diff": 3.015905,
+              "mean_abs_norm_logit_diff": 1.815553,
+              "max_abs_prob_diff": 0.001005
+            }
+          }
+        }
+      },
+      "add_3q_short_sib": {
+        "latency_ms": {
+          "independent": 185.49,
+          "batched_fork_chunk64": 126.66,
+          "batched_fork_chunk0": 129.8
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008464,
+                0.991536
+              ],
+              "norm_logits": [
+                -4.771992,
+                -0.0085
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.094553,
+                0.905447
+              ],
+              "norm_logits": [
+                -2.358599,
+                -0.099326
+              ],
+              "max_abs_norm_logit_diff": 2.413393,
+              "mean_abs_norm_logit_diff": 1.25211,
+              "max_abs_prob_diff": 0.086089
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.014286,
+                0.985714
+              ],
+              "norm_logits": [
+                -4.248488,
+                -0.014389
+              ],
+              "max_abs_norm_logit_diff": 0.523503,
+              "mean_abs_norm_logit_diff": 0.264696,
+              "max_abs_prob_diff": 0.005822
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999937,
+                5.7e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.3e-05,
+                -9.775038,
+                -11.967209
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999817,
+                0.000106,
+                7.7e-05
+              ],
+              "norm_logits": [
+                -0.000183,
+                -9.149283,
+                -9.473972
+              ],
+              "max_abs_norm_logit_diff": 2.493237,
+              "mean_abs_norm_logit_diff": 1.039704,
+              "max_abs_prob_diff": 0.00012
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999978,
+                2.1e-05,
+                1e-06
+              ],
+              "norm_logits": [
+                -2.2e-05,
+                -10.786585,
+                -13.868567
+              ],
+              "max_abs_norm_logit_diff": 1.901358,
+              "mean_abs_norm_logit_diff": 0.970982,
+              "max_abs_prob_diff": 4.2e-05
+            }
+          },
+          "q_short": {
+            "opt_keys": [
+              "a",
+              "b"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.964522,
+                0.035478
+              ],
+              "norm_logits": [
+                -0.036123,
+                -3.338836
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.975823,
+                0.024177
+              ],
+              "norm_logits": [
+                -0.024474,
+                -3.722352
+              ],
+              "max_abs_norm_logit_diff": 0.383515,
+              "mean_abs_norm_logit_diff": 0.197582,
+              "max_abs_prob_diff": 0.011301
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.99647,
+                0.00353
+              ],
+              "norm_logits": [
+                -0.003536,
+                -5.646517
+              ],
+              "max_abs_norm_logit_diff": 2.307681,
+              "mean_abs_norm_logit_diff": 1.170134,
+              "max_abs_prob_diff": 0.031948
+            }
+          }
+        }
+      },
+      "reorder_3q_long_first": {
+        "latency_ms": {
+          "independent": 187.96,
+          "batched_fork_chunk64": 128.66,
+          "batched_fork_chunk0": 127.81
+        },
+        "questions": {
+          "q_long": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c",
+              "d"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.99889,
+                0.000747,
+                0.000342,
+                2.1e-05
+              ],
+              "norm_logits": [
+                -0.001111,
+                -7.198839,
+                -7.981923,
+                -10.75545
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.998223,
+                0.001407,
+                0.000343,
+                2.7e-05
+              ],
+              "norm_logits": [
+                -0.001779,
+                -6.566475,
+                -7.976737,
+                -10.514799
+              ],
+              "max_abs_norm_logit_diff": 0.632364,
+              "mean_abs_norm_logit_diff": 0.219717,
+              "max_abs_prob_diff": 0.000667
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999894,
+                3.7e-05,
+                6.7e-05,
+                2e-06
+              ],
+              "norm_logits": [
+                -0.000106,
+                -10.214744,
+                -9.603808,
+                -13.378868
+              ],
+              "max_abs_norm_logit_diff": 3.015905,
+              "mean_abs_norm_logit_diff": 1.815553,
+              "max_abs_prob_diff": 0.001005
+            }
+          },
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008464,
+                0.991536
+              ],
+              "norm_logits": [
+                -4.771991,
+                -0.0085
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.037221,
+                0.962778
+              ],
+              "norm_logits": [
+                -3.290869,
+                -0.037932
+              ],
+              "max_abs_norm_logit_diff": 1.481122,
+              "mean_abs_norm_logit_diff": 0.755277,
+              "max_abs_prob_diff": 0.028758
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.083663,
+                0.916337
+              ],
+              "norm_logits": [
+                -2.480961,
+                -0.087371
+              ],
+              "max_abs_norm_logit_diff": 2.29103,
+              "mean_abs_norm_logit_diff": 1.184951,
+              "max_abs_prob_diff": 0.075199
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999937,
+                5.7e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.3e-05,
+                -9.775038,
+                -11.967209
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999739,
+                0.000152,
+                0.000109
+              ],
+              "norm_logits": [
+                -0.000261,
+                -8.792209,
+                -9.123693
+              ],
+              "max_abs_norm_logit_diff": 2.843515,
+              "mean_abs_norm_logit_diff": 1.275514,
+              "max_abs_prob_diff": 0.000198
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.99998,
+                1.6e-05,
+                4e-06
+              ],
+              "norm_logits": [
+                -2e-05,
+                -11.044541,
+                -12.496193
+              ],
+              "max_abs_norm_logit_diff": 1.269504,
+              "mean_abs_norm_logit_diff": 0.59951,
+              "max_abs_prob_diff": 4.4e-05
+            }
+          }
+        }
+      },
+      "counterfactual_state_A": {
+        "latency_ms": {
+          "independent": 124.55,
+          "batched_fork_chunk64": 126.66,
+          "batched_fork_chunk0": 126.05
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "true",
+              "probs": [
+                0.008464,
+                0.991536
+              ],
+              "norm_logits": [
+                -4.771992,
+                -0.0085
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "true",
+              "probs": [
+                0.05289,
+                0.94711
+              ],
+              "norm_logits": [
+                -2.939535,
+                -0.05434
+              ],
+              "max_abs_norm_logit_diff": 1.832457,
+              "mean_abs_norm_logit_diff": 0.939149,
+              "max_abs_prob_diff": 0.044427
+            },
+            "batched_fork_chunk0": {
+              "top1": "true",
+              "probs": [
+                0.022744,
+                0.977256
+              ],
+              "norm_logits": [
+                -3.783474,
+                -0.023006
+              ],
+              "max_abs_norm_logit_diff": 0.988518,
+              "mean_abs_norm_logit_diff": 0.501512,
+              "max_abs_prob_diff": 0.01428
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "a",
+              "probs": [
+                0.999937,
+                5.7e-05,
+                6e-06
+              ],
+              "norm_logits": [
+                -6.3e-05,
+                -9.775038,
+                -11.967209
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "a",
+              "probs": [
+                0.999794,
+                0.00012,
+                8.6e-05
+              ],
+              "norm_logits": [
+                -0.000206,
+                -9.028354,
+                -9.36412
+              ],
+              "max_abs_norm_logit_diff": 2.603089,
+              "mean_abs_norm_logit_diff": 1.116639,
+              "max_abs_prob_diff": 0.000143
+            },
+            "batched_fork_chunk0": {
+              "top1": "a",
+              "probs": [
+                0.999989,
+                1e-05,
+                2e-06
+              ],
+              "norm_logits": [
+                -1.1e-05,
+                -11.558071,
+                -13.143238
+              ],
+              "max_abs_norm_logit_diff": 1.783033,
+              "mean_abs_norm_logit_diff": 0.986371,
+              "max_abs_prob_diff": 5.2e-05
+            }
+          }
+        }
+      },
+      "counterfactual_state_B": {
+        "latency_ms": {
+          "independent": 126.39,
+          "batched_fork_chunk64": 125.16,
+          "batched_fork_chunk0": 125.46
+        },
+        "questions": {
+          "q_health": {
+            "opt_keys": [
+              "false",
+              "true"
+            ],
+            "independent": {
+              "top1": "false",
+              "probs": [
+                1.0,
+                0.0
+              ],
+              "norm_logits": [
+                -0.0,
+                -15.154817
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "false",
+              "probs": [
+                1.0,
+                0.0
+              ],
+              "norm_logits": [
+                0.0,
+                -18.990971
+              ],
+              "max_abs_norm_logit_diff": 3.836154,
+              "mean_abs_norm_logit_diff": 1.918077,
+              "max_abs_prob_diff": 0.0
+            },
+            "batched_fork_chunk0": {
+              "top1": "false",
+              "probs": [
+                1.0,
+                0.0
+              ],
+              "norm_logits": [
+                -0.0,
+                -15.795023
+              ],
+              "max_abs_norm_logit_diff": 0.640206,
+              "mean_abs_norm_logit_diff": 0.320103,
+              "max_abs_prob_diff": 0.0
+            }
+          },
+          "q_action": {
+            "opt_keys": [
+              "a",
+              "b",
+              "c"
+            ],
+            "independent": {
+              "top1": "b",
+              "probs": [
+                0.0,
+                0.98711,
+                0.01289
+              ],
+              "norm_logits": [
+                -16.74811,
+                -0.012973,
+                -4.351334
+              ]
+            },
+            "batched_fork_chunk64": {
+              "top1": "b",
+              "probs": [
+                0.0,
+                0.995849,
+                0.004151
+              ],
+              "norm_logits": [
+                -16.395403,
+                -0.004159,
+                -5.484493
+              ],
+              "max_abs_norm_logit_diff": 1.133159,
+              "mean_abs_norm_logit_diff": 0.498227,
+              "max_abs_prob_diff": 0.008739
+            },
+            "batched_fork_chunk0": {
+              "top1": "b",
+              "probs": [
+                0.0,
+                0.988752,
+                0.011248
+              ],
+              "norm_logits": [
+                -16.392626,
+                -0.011312,
+                -4.487586
+              ],
+              "max_abs_norm_logit_diff": 0.355484,
+              "mean_abs_norm_logit_diff": 0.164466,
+              "max_abs_prob_diff": 0.001642
+            }
+          }
+        }
+      }
+    }
+  }
+}

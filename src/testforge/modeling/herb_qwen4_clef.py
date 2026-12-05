@@ -572,12 +572,33 @@ def _resolve_lm_head_module(backbone: nn.Module) -> nn.Module | None:
     return None
 
 
+def _format_qwen4_state_text(state: Any) -> str:
+    """Format a row's `state` identically to Qwen4 zero-shot `format_state_text` (leaves EG2 untouched)."""
+    if state is None or state == "" or state == {}:
+        return ""
+    if isinstance(state, str):
+        return state.strip()
+    return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+
+
 def _option_codes_for_count(k: int) -> list[str]:
-    """Generate canonical option letter codes (`A..Z`, then `A1..`) without importing eval packages."""
+    """Return canonical option letter codes (`A..Z` for `k<=26`, fixed-width base-26 above)."""
     alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     if k <= 26:
-        return [alpha[i] for i in range(k)]
-    return [f"O{i}" if i >= 26 else alpha[i] for i in range(k)]
+        return [alpha[i] for i in range(max(0, int(k)))]
+    base = 26
+    width = 2
+    while (base**width) < k:
+        width += 1
+    codes: list[str] = []
+    for idx in range(k):
+        rem = idx
+        chars: list[str] = []
+        for _ in range(width):
+            chars.append(alpha[rem % base])
+            rem //= base
+        codes.append("".join(reversed(chars)))
+    return codes
 
 
 def build_option_token_ids_tensor(
@@ -1465,13 +1486,12 @@ class HerbQwen4Clef(nn.Module):
         option_token_ids: torch.Tensor | None = None,
         anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        """Prefill `[STATE]` once (`B=1`), broadcast cache `1 -> M`, & score all `M` suffixes in ONE batched forward.
+        """[EXPERIMENTAL / NON-EXACT ON BF16 GATED-DELTANET] Prefill `[STATE]` once & score `M` suffixes batched.
 
-        When ``pad_prefix_to_chunk_size > 1`` (default ``64`` for ``Qwen4`` ``GatedDeltaNet``),
-        left-pads ``[STATE]`` with ``attention_mask = 0`` and ``position_ids`` starting at ``0``
-        for real prefix tokens so ``L_prefix_padded`` ends cleanly on a ``chunk_size`` boundary
-        without perturbing ``conv_states`` or ``RoPE``. Suffixes are then right-padded to
-        ``L_suf_max`` and executed in a single batched forward pass ``[M, L_suf_max]``.
+        Quarantine notice: Verified B200 measurements on ``Qwen/Qwen4-35B-A3B`` (``bfloat16``) show
+        BF16 ``GatedDeltaNet`` prefix-cache splits introduce ``~0.897–0.899`` mean (``3.75–3.84`` max)
+        normalized logit drift (``~0.011–0.012`` mean, ``0.077–0.086`` max probability diff) vs ``1q``
+        ``independent``. Use ``forward_independent`` (batched ``1q`` isolation) for canonical exact serving.
         """
         q_count, l_prefix, qt, head_dev = self._validate_shared_prefix_call(
             prefix_inputs=prefix_inputs,
@@ -1866,7 +1886,8 @@ def _format_single_row_prompt(
         else:
             images.append(im)
 
-    state_str = "" if strip_state else _IMAGE_TOKEN_STRIP_RE.sub("", _serialize_state_text(row.get("state"))).strip()
+    raw_st = _format_qwen4_state_text(row.get("state")) if use_zs else _serialize_state_text(row.get("state"))
+    state_str = "" if strip_state else _IMAGE_TOKEN_STRIP_RE.sub("", raw_st).strip()
     if (not strip_state) and int(max_state_chars) > 0 and len(state_str) > int(max_state_chars):
         half = int(max_state_chars) // 2
         tail = int(max_state_chars) - half
@@ -2163,7 +2184,10 @@ def prepare_qwen4_decision_batch(
                 f"Input length {seq_len} exceeds max_seq_len={max_len_int} (on_overflow={on_overflow!r})"
             )
         # Shrink state budget aggressively with headroom (down to 0) so Questions & Options always stay intact
-        cur_max_state = max(len(_serialize_state_text(r.get("state"))) for r in rows)
+        cur_max_state = max(
+            len(_format_qwen4_state_text(r.get("state")) if use_zs else _serialize_state_text(r.get("state")))
+            for r in rows
+        )
         eff_cur = cur_max_state if state_budget is None else min(state_budget, cur_max_state)
         cut_chars = max(256, int((seq_len - max_len_int + 192) * 3.5))
         next_budget = max(0, eff_cur - cut_chars)
