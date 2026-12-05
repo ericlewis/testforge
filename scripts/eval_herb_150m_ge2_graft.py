@@ -69,6 +69,8 @@ from testforge.training.qwen4_kd_recipe import _maybe_json_mapping, qwen4_kd_row
 from train_herb_150m_ge2_graft import (  # noqa: E402
     _decode_pil_images,
     _tokenize_decision_sequence,
+    partition_photo_box_train_dev_disjoint,
+    verify_photo_split_disjointness,
 )
 
 
@@ -925,6 +927,143 @@ def score_audio_sealed_graft(
     }
 
 
+def evaluate_photo_box_dev_transfer(
+    *,
+    photo_box_dev_parquet: Path | None,
+    photo_box_parquet: Path | None,
+    real_cases: Sequence[Mapping[str, Any]],
+    real_dir: Path,
+    real_recs: Sequence[Mapping[str, Any]],
+    scorer_fn: Any,
+    dev_pos: int = 120,
+    dev_neg: int = 80,
+    seed: int = 20261219,
+) -> dict[str, Any] | None:
+    """Evaluate strictly disjoint ``photo_box_dev`` -> frozen ``tau_photo_dev_0fp`` -> ``real_box_cert_v2`` transfer."""
+    import pyarrow.parquet as pq
+
+    train_audit: dict[str, Any] | None = None
+    dev_rows: list[dict[str, Any]] = []
+    if photo_box_dev_parquet is not None and photo_box_dev_parquet.is_file():
+        t_dev = pq.read_table(str(photo_box_dev_parquet))
+        for ridx in range(len(t_dev)):
+            r = {c: t_dev[c][ridx].as_py() for c in t_dev.column_names}
+            r["_pack_dir"] = str(photo_box_dev_parquet.parent)
+            dev_rows.append(r)
+        dev_source = str(photo_box_dev_parquet)
+        base_dir = photo_box_dev_parquet.parent
+        if photo_box_parquet is not None and photo_box_parquet.is_file():
+            t_tr = pq.read_table(str(photo_box_parquet))
+            train_rows = []
+            for ridx in range(len(t_tr)):
+                r = {c: t_tr[c][ridx].as_py() for c in t_tr.column_names}
+                r["_pack_dir"] = str(photo_box_parquet.parent)
+                train_rows.append(r)
+            train_audit = verify_photo_split_disjointness(
+                train_rows,
+                dev_rows,
+                name_a="photo_box_train",
+                name_b="photo_box_dev",
+                base_dir_a=photo_box_parquet.parent,
+                base_dir_b=base_dir,
+                raise_on_overlap=True,
+            )
+    elif photo_box_parquet is not None and photo_box_parquet.is_file():
+        t_all = pq.read_table(str(photo_box_parquet))
+        all_rows = []
+        for ridx in range(len(t_all)):
+            r = {c: t_all[c][ridx].as_py() for c in t_all.column_names}
+            r["_pack_dir"] = str(photo_box_parquet.parent)
+            all_rows.append(r)
+        train_rows, dev_rows, split_audit = partition_photo_box_train_dev_disjoint(
+            all_rows,
+            dev_pos=int(dev_pos),
+            dev_neg=int(dev_neg),
+            seed=int(seed),
+            base_dir=photo_box_parquet.parent,
+            blocked_rows=real_cases,
+            blocked_base_dir=real_dir,
+        )
+        train_audit = split_audit
+        dev_source = f"partitioned:{photo_box_parquet}"
+        base_dir = photo_box_parquet.parent
+    else:
+        return None
+
+    cert_audit = verify_photo_split_disjointness(
+        dev_rows,
+        real_cases,
+        name_a="photo_box_dev",
+        name_b="real_box_cert_v2",
+        base_dir_a=base_dir,
+        base_dir_b=real_dir,
+        raise_on_overlap=True,
+    )
+
+    p_pos: list[dict[str, Any]] = []
+    p_neg: list[dict[str, Any]] = []
+    rng = random.Random(int(seed))
+    idxs = list(range(len(dev_rows)))
+    rng.shuffle(idxs)
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmp_root = Path(tmpd)
+        for ridx in idxs:
+            if len(p_pos) >= int(dev_pos) and len(p_neg) >= int(dev_neg):
+                break
+            r = dev_rows[ridx]
+            imgs_p = list(r.get("image_paths") or [])
+            if len(imgs_p) < 2:
+                pil_imgs = _decode_pil_images(r)
+                if len(pil_imgs) < 2:
+                    continue
+                sc_p = tmp_root / f"pdev_{ridx}_sc.png"
+                ex_p = tmp_root / f"pdev_{ridx}_ex.png"
+                pil_imgs[0].save(sc_p)
+                pil_imgs[1].save(ex_p)
+                imgs_p = [str(sc_p), str(ex_p)]
+            pres = bool(r.get("present", r.get("gt_box") is not None))
+            case_d = {
+                "case_id": str(r.get("id") or f"pdev_{ridx}"),
+                "scene_path": str(imgs_p[0]),
+                "exemplar_path": str(imgs_p[1]),
+                "state": str(r.get("state") or "<image> <image>"),
+                "instructions": str(r.get("question") or "Locate target."),
+                "present": pres,
+                "gt_box": r.get("gt_box"),
+                "difficulty": "photo_dev",
+            }
+            if pres and len(p_pos) < int(dev_pos):
+                p_pos.append(case_d)
+            elif (not pres) and len(p_neg) < int(dev_neg):
+                p_neg.append(case_d)
+
+        selected_cases = p_pos + p_neg
+        if not p_pos or not p_neg:
+            raise ValueError(f"photo_box_dev requires both present and absent rows, got pos={len(p_pos)}, neg={len(p_neg)}")
+        pdev_recs = scorer_fn(selected_cases, base_dir)
+
+    xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(pdev_recs, real_recs))
+    for blk in (xfer.get("sealed_zero_leak_transfer") or {}).values():
+        if isinstance(blk, dict):
+            blk["present_recall_iou50"] = blk["gated_acc50"]
+            blk["present_accept_rate"] = round(1.0 - float(blk.get("pos_abstain_rate", 0.0)), 4)
+    rxp = xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    xfer["disjointness_audit"] = {
+        "dev_source": dev_source,
+        "vs_real_box_cert_v2": cert_audit,
+        "vs_photo_box_train": train_audit,
+    }
+    xfer["tau_photo_dev_0fp_summary"] = {
+        "threshold_logit": rxp["threshold_logit"],
+        "present_recall_iou50": rxp["gated_acc50"],
+        "present_accept_rate": rxp["present_accept_rate"],
+        "absent_fp_count": rxp["absent_fp_count"],
+        "absent_fp_rate": rxp["absent_fp_rate"],
+        "absent_fp_cp95_upper": rxp["absent_fp_cp95_upper"],
+    }
+    return xfer
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt-dir", type=Path, required=True)
@@ -936,6 +1075,7 @@ def main() -> int:
     ap.add_argument("--vqa-kd-parquet", type=Path, default=None)
     ap.add_argument("--audio-train-parquet", type=Path, default=None)
     ap.add_argument("--photo-box-parquet", type=Path, default=None)
+    ap.add_argument("--photo-box-dev-parquet", type=Path, default=None)
     ap.add_argument("--fit-calibrators", action="store_true", default=False)
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--out-md", type=Path, required=True)
@@ -986,41 +1126,16 @@ def main() -> int:
     _, real_recs, real_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev)
     real_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(dev_recs, real_recs))
 
-    photo_dev_xfer: dict[str, Any] | None = None
-    if args.photo_box_parquet is not None and args.photo_box_parquet.is_file():
-        import pyarrow.parquet as pq
-
-        tp = pq.read_table(str(args.photo_box_parquet))
-        p_pos: list[dict[str, Any]] = []
-        p_neg: list[dict[str, Any]] = []
-        p_idxs = list(range(len(tp)))
-        random.Random(20261219).shuffle(p_idxs)
-        for ridx in p_idxs:
-            if len(p_pos) >= 120 and len(p_neg) >= 80:
-                break
-            r = {c: tp[c][ridx].as_py() for c in tp.column_names}
-            imgs_p = r.get("image_paths") or []
-            if len(imgs_p) < 2:
-                continue
-            pres = bool(r.get("present", r.get("gt_box") is not None))
-            case_d = {
-                "case_id": str(r.get("id") or f"pdev_{ridx}"),
-                "scene_path": str(imgs_p[0]),
-                "exemplar_path": str(imgs_p[1]),
-                "state": str(r.get("state") or "<image> <image>"),
-                "instructions": str(r.get("question") or "Locate target."),
-                "present": pres,
-                "gt_box": r.get("gt_box"),
-                "difficulty": "photo_dev",
-            }
-            if pres and len(p_pos) < 120:
-                p_pos.append(case_d)
-            elif (not pres) and len(p_neg) < 80:
-                p_neg.append(case_d)
-        _, pdev_recs, _ = score_graft_box_cases(
-            graft, tokenizer, eg2_proc, p_pos + p_neg, base_dir=args.photo_box_parquet.parent, device=dev, log_every=200
-        )
-        photo_dev_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(pdev_recs, real_recs))
+    photo_dev_xfer = evaluate_photo_box_dev_transfer(
+        photo_box_dev_parquet=args.photo_box_dev_parquet,
+        photo_box_parquet=args.photo_box_parquet,
+        real_cases=real_cases,
+        real_dir=real_dir,
+        real_recs=real_recs,
+        scorer_fn=lambda cases, bdir: score_graft_box_cases(
+            graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200
+        )[1],
+    )
 
     proc_dir = args.cert_dir / "multi_image_box_cert_v2"
     proc_cases = [json.loads(ln) for ln in (proc_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -1059,9 +1174,11 @@ def main() -> int:
     rx = real_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
     rx_p_str = ""
     if photo_dev_xfer is not None:
-        rxp = photo_dev_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+        rxp = photo_dev_xfer["tau_photo_dev_0fp_summary"]
         rx_p_str = (
-            f" | `tau_photo_dev_0fp` (`{rxp['threshold_logit']:.3f}`) Gated Acc@50 `{rxp['gated_acc50']*100:.2f}%`, "
+            f" | `tau_photo_dev_0fp` (`{rxp['threshold_logit']:.3f}`) "
+            f"PresentRecall@IoU50 `{rxp['present_recall_iou50']*100:.2f}%`, "
+            f"PresentAccept `{rxp['present_accept_rate']*100:.2f}%`, "
             f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
         )
     pb = proc_meta["raw_metrics"]

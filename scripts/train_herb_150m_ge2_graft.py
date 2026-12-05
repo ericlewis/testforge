@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import io
 import json
 import math
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -67,6 +69,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--vqa-kd-parquet", type=Path, action="append", default=[], help="VQA KD Parquet file/dir/glob.")
     p.add_argument("--photo-box-parquet", type=Path, action="append", default=[], help="Photo Box Parquet file/dir/glob.")
+    p.add_argument(
+        "--photo-box-dev-parquet",
+        type=Path,
+        default=None,
+        help="Optional pre-split Photo Box dev Parquet (verified strictly scene/hash-disjoint from train).",
+    )
+    p.add_argument(
+        "--photo-box-dev-out",
+        type=Path,
+        default=None,
+        help="Optional output path to write carved scene/hash-disjoint Photo Box dev Parquet.",
+    )
+    p.add_argument("--photo-box-dev-pos", type=int, default=120, help="Target present count for carved Photo Box dev split.")
+    p.add_argument("--photo-box-dev-neg", type=int, default=80, help="Target absent count for carved Photo Box dev split.")
     p.add_argument("--multi-image-parquet", type=Path, action="append", default=[], help="Multi-Image Box/VQA Parquet.")
     p.add_argument("--audio-parquet", type=Path, action="append", default=[], help="Audio Sealed-clean train Parquet.")
     p.add_argument("--val-parquet", type=Path, default=None, help="Optional held-out val Parquet for logging/SHA.")
@@ -90,7 +106,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lora-alpha", type=float, default=32.0)
     p.add_argument("--has-mm-head", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--box-absent-conf-weight", type=float, default=2.5)
-    p.add_argument("--box-hard-neg-swap-prob", type=float, default=0.15)
     p.add_argument("--noul-polarity-weight", type=float, default=0.15)
     p.add_argument("--option-perm-weight", type=float, default=0.15)
     p.add_argument("--kd-tau", type=float, default=1.4)
@@ -319,10 +334,14 @@ def _build_plan_dict(args: argparse.Namespace) -> dict[str, Any]:
             "option_perm_weight": float(args.option_perm_weight),
             "disagreement_policy": args.disagreement_policy,
             "kd_tau": float(args.kd_tau),
+            "box_absent_conf_weight": float(args.box_absent_conf_weight),
+            "box_donor_swap_enabled": False,
         },
         "streams": {
             "vqa_kd_parquet": vqa_pats,
             "photo_box_parquet": [str(x) for x in args.photo_box_parquet],
+            "photo_box_dev_parquet": str(args.photo_box_dev_parquet) if args.photo_box_dev_parquet else None,
+            "photo_box_dev_out": str(args.photo_box_dev_out) if args.photo_box_dev_out else None,
             "multi_image_parquet": [str(x) for x in args.multi_image_parquet],
             "audio_parquet": [str(x) for x in args.audio_parquet],
         },
@@ -332,6 +351,350 @@ def _build_plan_dict(args: argparse.Namespace) -> dict[str, Any]:
             "arm2g_omni": ARM2G_OMNI_BASELINES,
         },
     }
+
+
+_PHOTO_FAMILY_META_KEYS = (
+    "coco_image_id",
+    "scene_coco_id",
+    "scene_id",
+    "image_id",
+    "family_id",
+    "scene_family_id",
+    "source_image_id",
+    "group_id",
+)
+_COCO_12DIGIT_RE = re.compile(r"0\d{11}")
+
+
+def _resolve_photo_media_path(raw_path: Any, rel_path: Any, base_dir: Path | None) -> Path | None:
+    if raw_path:
+        p = Path(str(raw_path))
+        if p.is_file():
+            return p
+        if base_dir is not None:
+            for cand in (
+                base_dir / str(rel_path or ""),
+                base_dir / p,
+                base_dir / "images" / p.name,
+            ):
+                if str(cand) and cand.is_file():
+                    return cand
+    if rel_path and base_dir is not None:
+        cand = base_dir / str(rel_path)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def extract_photo_scene_identity(
+    row: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extract scene/COCO family keys and exact media SHA256s for zero-leak train/dev/cert partitioning."""
+    eff_base = Path(str(row["_pack_dir"])) if row.get("_pack_dir") else base_dir
+    img_b, img_p, img_bl, img_pl = _extract_row_image_payloads(row, pack_dir=eff_base)
+
+    family_keys: set[str] = set()
+    media_sha256s: set[str] = set()
+    resolved_scene_paths: set[str] = set()
+
+    # 1. Explicit scene / COCO / family metadata on top-level row or nested meta mappings
+    sources: list[Mapping[str, Any]] = [row]
+    for mk in ("meta", "metadata", "meta_json", "source_meta"):
+        parsed = _maybe_json_mapping(row.get(mk))
+        if isinstance(parsed, Mapping):
+            sources.append(parsed)
+    for src in sources:
+        for fk in _PHOTO_FAMILY_META_KEYS:
+            val = src.get(fk)
+            if val is not None and str(val).strip() != "":
+                sval = str(val).strip()
+                norm_k = "coco_id" if "coco" in fk else fk
+                family_keys.add(f"{norm_k}:{sval}")
+
+    # 2. Inline image byte digests
+    raw_bytes_seq = list(img_bl) if img_bl else ([img_b] if img_b is not None else [])
+    scene_sha256 = ""
+    for idx, raw_bytes in enumerate(raw_bytes_seq):
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        media_sha256s.add(digest)
+        if idx == 0 and not scene_sha256:
+            scene_sha256 = digest
+
+    # 3. Path-referenced scene / exemplar files (supports both Parquet image_paths and cert manifest JSONL)
+    path_specs: list[tuple[Any, Any]] = [(p, None) for p in (img_pl or ([img_p] if img_p is not None else []))]
+    if row.get("scene_path") or row.get("scene_rel"):
+        path_specs.insert(0, (row.get("scene_path"), row.get("scene_rel")))
+    if row.get("exemplar_path") or row.get("exemplar_rel"):
+        path_specs.append((row.get("exemplar_path"), row.get("exemplar_rel")))
+
+    seen_path_strs: set[str] = set()
+    for p_idx, (raw_p, rel_p) in enumerate(path_specs):
+        if not raw_p and not rel_p:
+            continue
+        resolved = _resolve_photo_media_path(raw_p, rel_p, eff_base)
+        target_p = resolved if resolved is not None else Path(str(raw_p or rel_p))
+        if _COCO_12DIGIT_RE.fullmatch(target_p.stem):
+            family_keys.add(f"coco_id:{target_p.stem}")
+        canon_p = str(resolved.resolve()) if resolved is not None else str(raw_p or rel_p)
+        if canon_p in seen_path_strs:
+            continue
+        seen_path_strs.add(canon_p)
+        if p_idx == 0 and canon_p:
+            resolved_scene_paths.add(canon_p)
+            family_keys.add(f"scene_path:{canon_p}")
+        if resolved is not None:
+            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            media_sha256s.add(digest)
+            if p_idx == 0 and not scene_sha256:
+                scene_sha256 = digest
+
+    if scene_sha256:
+        family_keys.add(f"scene_sha:{scene_sha256}")
+
+    row_id = str(row.get("id") or row.get("case_id") or "").strip()
+    if not family_keys and row_id:
+        family_keys.add(f"row_id:{row_id}")
+
+    return {
+        "row_id": row_id,
+        "scene_sha256": scene_sha256,
+        "family_keys": family_keys,
+        "media_sha256s": media_sha256s,
+        "resolved_scene_paths": resolved_scene_paths,
+    }
+
+
+def verify_photo_split_disjointness(
+    rows_a: Sequence[Mapping[str, Any]],
+    rows_b: Sequence[Mapping[str, Any]],
+    *,
+    name_a: str = "split_a",
+    name_b: str = "split_b",
+    base_dir_a: Path | None = None,
+    base_dir_b: Path | None = None,
+    raise_on_overlap: bool = True,
+) -> dict[str, Any]:
+    """Verify strict zero overlap on scene/COCO family keys, media SHA256s, scene paths, and IDs."""
+    ids_a: set[str] = set()
+    fams_a: set[str] = set()
+    sha_a: set[str] = set()
+    paths_a: set[str] = set()
+    for r in rows_a:
+        ident = extract_photo_scene_identity(r, base_dir=base_dir_a)
+        if ident["row_id"]:
+            ids_a.add(ident["row_id"])
+        fams_a.update(ident["family_keys"])
+        sha_a.update(ident["media_sha256s"])
+        paths_a.update(ident["resolved_scene_paths"])
+
+    ids_b: set[str] = set()
+    fams_b: set[str] = set()
+    sha_b: set[str] = set()
+    paths_b: set[str] = set()
+    for r in rows_b:
+        ident = extract_photo_scene_identity(r, base_dir=base_dir_b)
+        if ident["row_id"]:
+            ids_b.add(ident["row_id"])
+        fams_b.update(ident["family_keys"])
+        sha_b.update(ident["media_sha256s"])
+        paths_b.update(ident["resolved_scene_paths"])
+
+    ov_ids = sorted(ids_a & ids_b)
+    ov_fams = sorted(fams_a & fams_b)
+    ov_sha = sorted(sha_a & sha_b)
+    ov_paths = sorted(paths_a & paths_b)
+    disjoint_ok = not (ov_ids or ov_fams or ov_sha or ov_paths)
+
+    audit = {
+        "name_a": name_a,
+        "name_b": name_b,
+        "n_a": len(rows_a),
+        "n_b": len(rows_b),
+        "overlap_id_count": len(ov_ids),
+        "overlap_family_key_count": len(ov_fams),
+        "overlap_media_sha256_count": len(ov_sha),
+        "overlap_scene_path_count": len(ov_paths),
+        "overlap_sample_ids": ov_ids[:5],
+        "overlap_sample_family_keys": ov_fams[:5],
+        "overlap_sample_media_sha256s": ov_sha[:5],
+        "disjoint_ok": disjoint_ok,
+    }
+    if raise_on_overlap and not disjoint_ok:
+        raise ValueError(
+            f"Photo Box split leakage between {name_a} and {name_b}: "
+            f"ids={len(ov_ids)} ({ov_ids[:3]}), "
+            f"family_keys={len(ov_fams)} ({ov_fams[:3]}), "
+            f"media_sha256s={len(ov_sha)} ({ov_sha[:3]}), "
+            f"scene_paths={len(ov_paths)} ({ov_paths[:3]})"
+        )
+    return audit
+
+
+def partition_photo_box_train_dev_disjoint(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    dev_pos: int = 120,
+    dev_neg: int = 80,
+    seed: int = 20261219,
+    base_dir: Path | None = None,
+    blocked_rows: Sequence[Mapping[str, Any]] = (),
+    blocked_base_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Partition Photo Box rows into strictly scene-family & media-SHA256 disjoint ``(train_rows, dev_rows, audit)``."""
+    n = len(rows)
+    if n < 2:
+        raise ValueError(f"Need at least 2 Photo Box rows to form disjoint train/dev split, got {n}")
+
+    idents = [extract_photo_scene_identity(r, base_dir=base_dir) for r in rows]
+    blocked_fams: set[str] = set()
+    blocked_shas: set[str] = set()
+    blocked_paths: set[str] = set()
+    blocked_ids: set[str] = set()
+    for br in blocked_rows:
+        bi = extract_photo_scene_identity(br, base_dir=blocked_base_dir)
+        if bi["row_id"]:
+            blocked_ids.add(bi["row_id"])
+        blocked_fams.update(bi["family_keys"])
+        blocked_shas.update(bi["media_sha256s"])
+        blocked_paths.update(bi["resolved_scene_paths"])
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    # Connect all rows sharing any scene/COCO family key, resolved scene path, row_id, OR media SHA256
+    token_owner: dict[str, int] = {}
+    for idx, ident in enumerate(idents):
+        tokens: list[str] = [f"F:{k}" for k in ident["family_keys"]]
+        tokens.extend(f"M:{s}" for s in ident["media_sha256s"])
+        tokens.extend(f"P:{p}" for p in ident["resolved_scene_paths"])
+        if ident["row_id"]:
+            tokens.append(f"I:{ident['row_id']}")
+        for tok in tokens:
+            prev = token_owner.get(tok)
+            if prev is None:
+                token_owner[tok] = idx
+            else:
+                _union(prev, idx)
+
+    groups_map: dict[int, list[int]] = {}
+    for idx in range(n):
+        groups_map.setdefault(_find(idx), []).append(idx)
+
+    # Sort component representatives deterministically, then shuffle components by seed
+    groups = [groups_map[k] for k in sorted(groups_map.keys())]
+    rng = random.Random(int(seed))
+    rng.shuffle(groups)
+
+    def _is_present(r: Mapping[str, Any]) -> bool:
+        return bool(r.get("present", (r.get("gt_box") or r.get("box")) is not None))
+
+    def _hits_blocked(grp: Sequence[int]) -> bool:
+        if not blocked_rows:
+            return False
+        for i in grp:
+            idn = idents[i]
+            if (idn["row_id"] and idn["row_id"] in blocked_ids) or (idn["family_keys"] & blocked_fams) or (
+                idn["media_sha256s"] & blocked_shas
+            ) or (idn["resolved_scene_paths"] & blocked_paths):
+                return True
+        return False
+
+    dev_indices: list[int] = []
+    train_indices: list[int] = []
+    cur_pos = 0
+    cur_neg = 0
+
+    for g_idx, grp in enumerate(groups):
+        remaining_rows = sum(len(g) for g in groups[g_idx:])
+        # Always reserve at least 1 component / >=1 row for train
+        can_take_for_train_reserve = (len(train_indices) + (remaining_rows - len(grp))) >= 1
+        need_pos = cur_pos < int(dev_pos)
+        need_neg = cur_neg < int(dev_neg)
+        g_pos = sum(1 for i in grp if _is_present(rows[i]))
+        g_neg = len(grp) - g_pos
+
+        wants_grp = ((need_pos and g_pos > 0) or (need_neg and g_neg > 0))
+        if wants_grp and can_take_for_train_reserve and not _hits_blocked(grp):
+            dev_indices.extend(grp)
+            cur_pos += g_pos
+            cur_neg += g_neg
+        else:
+            train_indices.extend(grp)
+
+    train_rows = [dict(rows[i]) for i in sorted(train_indices)]
+    dev_rows = [dict(rows[i]) for i in sorted(dev_indices)]
+    if not train_rows or not dev_rows:
+        raise ValueError(
+            f"Disjoint Photo Box split failed to populate both splits: "
+            f"train={len(train_rows)}, dev={len(dev_rows)} across {len(groups)} scene components"
+        )
+
+    audit = verify_photo_split_disjointness(
+        train_rows,
+        dev_rows,
+        name_a="photo_box_train",
+        name_b="photo_box_dev",
+        base_dir_a=base_dir,
+        base_dir_b=base_dir,
+        raise_on_overlap=True,
+    )
+    audit["num_scene_components"] = len(groups)
+    audit["dev_present"] = cur_pos
+    audit["dev_absent"] = cur_neg
+    audit["train_present"] = sum(1 for r in train_rows if _is_present(r))
+    audit["train_absent"] = len(train_rows) - audit["train_present"]
+    return train_rows, dev_rows, audit
+
+
+def _write_photo_box_dev_parquet(
+    dev_rows: Sequence[Mapping[str, Any]],
+    out_path: Path,
+    split_audit: Mapping[str, Any],
+) -> dict[str, Any]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_rows: list[dict[str, Any]] = []
+    for raw in dev_rows:
+        pack_dir = Path(str(raw["_pack_dir"])) if raw.get("_pack_dir") else None
+        rec = {k: v for k, v in raw.items() if k != "_pack_dir"}
+        if isinstance(rec.get("image_paths"), Sequence) and not isinstance(rec["image_paths"], (str, bytes)):
+            resolved_list: list[str] = []
+            for p_str in rec["image_paths"]:
+                rp = _resolve_photo_media_path(p_str, None, pack_dir)
+                resolved_list.append(str(rp) if rp is not None else str(p_str))
+            rec["image_paths"] = resolved_list
+        if rec.get("image_path") and pack_dir is not None:
+            rp = _resolve_photo_media_path(rec["image_path"], None, pack_dir)
+            if rp is not None:
+                rec["image_path"] = str(rp)
+        clean_rows.append(rec)
+
+    tbl = pa.Table.from_pylist(clean_rows)
+    pq.write_table(tbl, str(out_path))
+    sha256 = hashlib.sha256(out_path.read_bytes()).hexdigest()
+    receipt = {
+        "schema_version": "herb.photo_box_dev_split_receipt.v1",
+        "dev_parquet": str(out_path),
+        "dev_parquet_sha256": sha256,
+        **dict(split_audit),
+    }
+    receipt_path = out_path.with_suffix(".split_receipt.json")
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return receipt
 
 
 def _decode_pil_images(row: Mapping[str, Any]) -> list[Any]:
@@ -525,7 +888,12 @@ def _run_training(args: argparse.Namespace) -> int:
     torch.manual_seed(int(args.seed))
 
     if args.init_ckpt is not None:
-        model = Herb150mGe2Graft.from_pretrained(args.init_ckpt, device=device, dtype=dtype)
+        model = Herb150mGe2Graft.from_pretrained(
+            args.init_ckpt,
+            device=device,
+            dtype=dtype,
+            has_mm_head=bool(args.has_mm_head),
+        )
         tokenizer = AutoTokenizer.from_pretrained(str(args.init_ckpt), trust_remote_code=True)
         proc_src = args.eg2_proc_dir or (
             args.eg2_dir if (Path(args.eg2_dir) / "preprocessor_config.json").is_file() else "google/embeddinggemma-2"
@@ -579,12 +947,48 @@ def _run_training(args: argparse.Namespace) -> int:
         cast_graft_precision(model, device=device, backbone_dtype=dtype)
         tok_src_dir = args.herb150m_dir if Path(args.herb150m_dir).is_dir() else None
 
+    if bool(args.has_mm_head) and (model.mm_head is None or not model.config.has_mm_head):
+        raise RuntimeError("has_mm_head=True requested, but model.mm_head is missing/inactive after load.")
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "preflight_audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     # Build stream training pools (keep photo_box and multi_image balanced independently)
     vqa_pool = audited["stream_rows"]["vqa_kd"]
     photo_pool = audited["stream_rows"]["photo_box"]
+    if args.photo_box_dev_parquet is not None:
+        photo_dev_rows, _ = audit_generic_multimodal_parquet(
+            [args.photo_box_dev_parquet],
+            stream_name="photo_box_dev",
+            max_rows=0,
+            seed=args.seed,
+            blocked_eval_index=fw_probe,
+            blocked_ids=args.blocked_id,
+            blocked_hashes=args.blocked_hash,
+        )
+        if photo_pool:
+            dev_split_audit = verify_photo_split_disjointness(
+                photo_pool,
+                photo_dev_rows,
+                name_a="photo_box_train",
+                name_b="photo_box_dev",
+                raise_on_overlap=True,
+            )
+            print(json.dumps({"event": "photo_box_dev_verified", **dev_split_audit}), flush=True)
+    elif photo_pool and (
+        args.photo_box_dev_out is not None
+        or len(photo_pool) >= int(args.photo_box_dev_pos) + int(args.photo_box_dev_neg) + 50
+    ):
+        photo_pool, photo_dev_rows, split_audit = partition_photo_box_train_dev_disjoint(
+            photo_pool,
+            dev_pos=int(args.photo_box_dev_pos),
+            dev_neg=int(args.photo_box_dev_neg),
+            seed=20261219,
+        )
+        dev_out = args.photo_box_dev_out or (args.out_dir / "photo_box_dev.parquet")
+        dev_receipt = _write_photo_box_dev_parquet(photo_dev_rows, dev_out, split_audit)
+        print(json.dumps({"event": "photo_box_dev_carved", **dev_receipt}), flush=True)
+
     multi_pool = audited["stream_rows"]["multi_image"]
     box_pool = photo_pool + multi_pool
     aud_pool = audited["stream_rows"]["audio"]
@@ -617,11 +1021,41 @@ def _run_training(args: argparse.Namespace) -> int:
             weight_decay=float(args.weight_decay),
         )
         optim = torch.optim.AdamW(param_groups)
+        opt_param_ids = {id(p) for g in param_groups for p in g.get("params", [])}
+        mm_params = list(model.mm_head.parameters()) if model.mm_head is not None else []
+        mm_trainable_count = sum(1 for p in mm_params if p.requires_grad)
+        mm_opt_count = sum(1 for p in mm_params if id(p) in opt_param_ids)
+        self_head_trainable_count = sum(1 for p in model.head.parameters() if p.requires_grad)
+        if bool(args.has_mm_head) and (mm_opt_count == 0 or mm_trainable_count == 0):
+            raise RuntimeError(
+                f"has_mm_head=True in {st}, but mm_head optimizer/trainable check failed: "
+                f"mm_trainable={mm_trainable_count}, mm_in_opt={mm_opt_count}"
+            )
+        if self_head_trainable_count != 0:
+            raise AssertionError(f"self.head must have 0 trainable parameters, got {self_head_trainable_count}")
+        print(
+            json.dumps(
+                {
+                    "event": "stage_startup_receipt",
+                    "stage": st,
+                    "has_mm_head": bool(model.config.has_mm_head and model.mm_head is not None),
+                    "mm_head_tensor_count": len(mm_params),
+                    "mm_head_trainable_tensor_count": mm_trainable_count,
+                    "mm_head_in_optimizer": bool(mm_opt_count > 0),
+                    "mm_head_optimizer_tensor_count": mm_opt_count,
+                    "self_head_trainable_count": self_head_trainable_count,
+                    "box_donor_swap_enabled": False,
+                }
+            ),
+            flush=True,
+        )
         model.train()
         optim.zero_grad(set_to_none=True)
 
         running_loss = 0.0
         running_n = 0
+        mm_grad_norm_sum = 0.0
+        last_mm_head_grad_norm = 0.0
         t0 = time.monotonic()
         warmup_steps = max(1, min(steps // 10, max(10, int(0.05 * steps))))
 
@@ -648,22 +1082,6 @@ def _run_training(args: argparse.Namespace) -> int:
                             continue
                         gt_box = row.get("gt_box") or row.get("box")
                         present = bool(row.get("present", gt_box is not None))
-                        # Hard-negative mismatch augmentation on Photo Box to suppress real-scene absent FPs
-                        if (
-                            is_photo_choice
-                            and present
-                            and len(imgs) >= 2
-                            and len(photo_pool) >= 2
-                            and float(args.box_hard_neg_swap_prob) > 0.0
-                            and rng.random() < float(args.box_hard_neg_swap_prob)
-                        ):
-                            donor = rng.choice(photo_pool)
-                            if donor.get("id") != row.get("id"):
-                                d_imgs = _decode_pil_images(donor)
-                                if d_imgs:
-                                    imgs = [imgs[0], d_imgs[-1]]
-                                    gt_box = None
-                                    present = False
                         img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
                         pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
                         ip_ids = img_enc["image_position_ids"].to(device=device)
@@ -911,6 +1329,18 @@ def _run_training(args: argparse.Namespace) -> int:
                 (sub_loss / float(args.grad_accum)).backward()
                 step_loss = step_loss + sub_loss.detach() / float(args.grad_accum)
 
+            for pname, p in model.head.named_parameters():
+                if p.grad is not None:
+                    raise AssertionError(f"Invariant violation: frozen head.{pname} received non-None gradient in {st}!")
+            mm_grad_sq = 0.0
+            if model.mm_head is not None:
+                for p in model.mm_head.parameters():
+                    if p.grad is not None:
+                        g = p.grad.detach().float()
+                        mm_grad_sq += float(torch.sum(g * g).item())
+            last_mm_head_grad_norm = math.sqrt(mm_grad_sq)
+            mm_grad_norm_sum += last_mm_head_grad_norm
+
             torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
             optim.step()
             optim.zero_grad(set_to_none=True)
@@ -919,6 +1349,7 @@ def _run_training(args: argparse.Namespace) -> int:
 
             if step % max(1, int(args.log_every)) == 0 or step == steps:
                 avg_l = running_loss / max(1, running_n)
+                avg_mm_gn = mm_grad_norm_sum / max(1, running_n)
                 elapsed = time.monotonic() - t0
                 print(
                     json.dumps(
@@ -927,6 +1358,8 @@ def _run_training(args: argparse.Namespace) -> int:
                             "step": step,
                             "steps": steps,
                             "loss": round(avg_l, 5),
+                            "mm_head_grad_norm": round(last_mm_head_grad_norm, 6),
+                            "mm_head_grad_norm_mean": round(avg_mm_gn, 6),
                             "elapsed_s": round(elapsed, 2),
                             **counts,
                         }
@@ -935,6 +1368,7 @@ def _run_training(args: argparse.Namespace) -> int:
                 )
                 running_loss = 0.0
                 running_n = 0
+                mm_grad_norm_sum = 0.0
 
             if step % max(1, int(args.save_every)) == 0 or step == steps:
                 model.save_pretrained(args.out_dir / f"{st}_step{step}", tokenizer_dir=tok_src_dir)
