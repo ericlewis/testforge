@@ -1,0 +1,1 @@
+{"arm_key": "arm_b_qwen4_kd_wclip", "arm_dir": "arm_b_qwen4_kd", "alpha": 1.0, "balanced_skill": 43.05, "ckpt_path": "/workspace/runs/her67/arm_b_qwen4_kd/donor_raw"}
