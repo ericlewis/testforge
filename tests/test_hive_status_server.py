@@ -958,6 +958,12 @@ class HiveStatusServerTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2.0)
 
+    def test_default_monitoring_targets_exclude_delisted_herb_380m(self) -> None:
+        self.assertNotIn("herb-380m-rs", hs.DEFAULT_HF_ENDPOINT_NAMES)
+        self.assertEqual(hs.DEFAULT_HF_ENDPOINT_NAMES, ("herb-150m-rs", "herb-omni", "herb-omni-v3-rs"))
+        self.assertNotIn("herb-380m", hs.EDGE_HEALTH_MODELS)
+        self.assertEqual(hs.EDGE_HEALTH_MODELS, ("herb-150m", "herb-omni-v3", "herb-omni"))
+
     def test_finops_collect_bucket_storage_list_file_timeout_and_blocking_io(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             manifest = Path(td) / "MANIFEST.json"
