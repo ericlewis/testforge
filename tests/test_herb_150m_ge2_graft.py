@@ -1908,6 +1908,48 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
     """Prove structural & provenance pass never imply promotion when panels are missing or fail quality gates."""
     import eval_herb_150m_ge2_graft as eval_cli
 
+    def _make_pinned_specs(eval_cli_mod: Any) -> dict[str, dict[str, Any]]:
+        import hashlib as _hl
+
+        f1k_ids = [f"f1k_{i}" for i in range(1000)]
+        rb_ids = [f"rb_{i}" for i in range(480)]
+        mb_ids = [f"mb_{i}" for i in range(400)]
+        aud_ids = [f"aud_{i}" for i in range(240)]
+        rw_ids = [f"rw_{i}" for i in range(160)]
+        return {
+            "fixed1k": {
+                "expected_count": 1000,
+                "expected_case_ids_sha256": eval_cli_mod._case_ids_sha256(f1k_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"syn_f1k").hexdigest(),
+            },
+            "real_box_cert_v2": {
+                "expected_count": 480,
+                "expected_n_present": 160,
+                "expected_n_absent": 320,
+                "expected_case_ids_sha256": eval_cli_mod._case_ids_sha256(rb_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"syn_rb").hexdigest(),
+            },
+            "multi_image_box_cert_v2": {
+                "expected_count": 400,
+                "expected_n_present": 200,
+                "expected_n_absent": 200,
+                "expected_case_ids_sha256": eval_cli_mod._case_ids_sha256(mb_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"syn_mb").hexdigest(),
+            },
+            "audio_decision_sealed_v1": {
+                "expected_count": 240,
+                "expected_case_ids_sha256": eval_cli_mod._case_ids_sha256(aud_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"syn_aud").hexdigest(),
+            },
+            "realworld_multimodal_v2": {
+                "expected_count": 160,
+                "expected_case_ids_sha256": eval_cli_mod._case_ids_sha256(rw_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"syn_rw").hexdigest(),
+            },
+        }
+
+    syn_specs = _make_pinned_specs(eval_cli)
+
     def _base_inputs() -> dict[str, Any]:
         f1k_ids = [f"f1k_{i}" for i in range(1000)]
         rb_ids = [f"rb_{i}" for i in range(480)]
@@ -1932,14 +1974,26 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 "coverage_ok": True,
                 "non_finite_count": 0,
                 "cobatch_non_finite_count": 0,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    f1k_ids,
+                    expected_ids=f1k_ids,
+                    panel_name="fixed1k",
+                    content_identity_sha256=syn_specs["fixed1k"]["expected_content_identity_sha256"],
+                    pinned_spec=syn_specs["fixed1k"],
+                ),
             },
             "real_meta": {
                 "errors": 0,
                 "non_finite_count": 0,
                 "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
                 "auroc": 0.985,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rb_ids, expected_ids=rb_ids, panel_name="real_box_cert_v2"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    rb_ids,
+                    expected_ids=rb_ids,
+                    panel_name="real_box_cert_v2",
+                    content_identity_sha256=syn_specs["real_box_cert_v2"]["expected_content_identity_sha256"],
+                    pinned_spec=syn_specs["real_box_cert_v2"],
+                ),
             },
             "photo_dev_xfer": {
                 "cert_valid": True,
@@ -1958,7 +2012,13 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 "non_finite_count": 0,
                 "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
                 "auroc": 0.995,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    mb_ids,
+                    expected_ids=mb_ids,
+                    panel_name="multi_image_box_cert_v2",
+                    content_identity_sha256=syn_specs["multi_image_box_cert_v2"]["expected_content_identity_sha256"],
+                    pinned_spec=syn_specs["multi_image_box_cert_v2"],
+                ),
             },
             "proc_xfer": {
                 "sealed_zero_leak_transfer": {
@@ -1971,7 +2031,13 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 "accuracy": 0.90,
                 "brier": 0.05,
                 "non_finite_count": 0,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(aud_ids, expected_ids=aud_ids, panel_name="audio_decision_sealed_v1"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    aud_ids,
+                    expected_ids=aud_ids,
+                    panel_name="audio_decision_sealed_v1",
+                    content_identity_sha256=syn_specs["audio_decision_sealed_v1"]["expected_content_identity_sha256"],
+                    pinned_spec=syn_specs["audio_decision_sealed_v1"],
+                ),
                 "by_family": {},
             },
             "rw_res": {
@@ -1983,8 +2049,15 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 "real_minus_swap_lift_pp": 22.0,
                 "flip_rate": 0.45,
                 "non_finite_count": 0,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    rw_ids,
+                    expected_ids=rw_ids,
+                    panel_name="realworld_multimodal_v2",
+                    content_identity_sha256=syn_specs["realworld_multimodal_v2"]["expected_content_identity_sha256"],
+                    pinned_spec=syn_specs["realworld_multimodal_v2"],
+                ),
             },
+            "pinned_manifest_specs": syn_specs,
         }
 
     def _to_report(verdicts: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
@@ -2087,11 +2160,44 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
     import eval_herb_150m_ge2_graft as eval_cli
 
     def _clean_green() -> dict[str, Any]:
+        import hashlib as _hl
+
         f1k_ids = [f"f1k_{i}" for i in range(1000)]
         rb_ids = [f"rb_{i}" for i in range(480)]
         mb_ids = [f"mb_{i}" for i in range(400)]
         aud_ids = [f"aud_{i}" for i in range(240)]
         rw_ids = [f"rw_{i}" for i in range(160)]
+        specs = {
+            "fixed1k": {
+                "expected_count": 1000,
+                "expected_case_ids_sha256": eval_cli._case_ids_sha256(f1k_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"g_f1k").hexdigest(),
+            },
+            "real_box_cert_v2": {
+                "expected_count": 480,
+                "expected_n_present": 160,
+                "expected_n_absent": 320,
+                "expected_case_ids_sha256": eval_cli._case_ids_sha256(rb_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"g_rb").hexdigest(),
+            },
+            "multi_image_box_cert_v2": {
+                "expected_count": 400,
+                "expected_n_present": 200,
+                "expected_n_absent": 200,
+                "expected_case_ids_sha256": eval_cli._case_ids_sha256(mb_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"g_mb").hexdigest(),
+            },
+            "audio_decision_sealed_v1": {
+                "expected_count": 240,
+                "expected_case_ids_sha256": eval_cli._case_ids_sha256(aud_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"g_aud").hexdigest(),
+            },
+            "realworld_multimodal_v2": {
+                "expected_count": 160,
+                "expected_case_ids_sha256": eval_cli._case_ids_sha256(rw_ids),
+                "expected_content_identity_sha256": _hl.sha256(b"g_rw").hexdigest(),
+            },
+        }
         return {
             "inv": {"inventory_ok": True, "size_mb": 1200.0, "total_tensors": 100, "has_mm_head": True},
             "fixed1k_res": {
@@ -2110,14 +2216,26 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
                 "coverage_ok": True,
                 "non_finite_count": 0,
                 "cobatch_non_finite_count": 0,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    f1k_ids,
+                    expected_ids=f1k_ids,
+                    panel_name="fixed1k",
+                    content_identity_sha256=specs["fixed1k"]["expected_content_identity_sha256"],
+                    pinned_spec=specs["fixed1k"],
+                ),
             },
             "real_meta": {
                 "errors": 0,
                 "non_finite_count": 0,
                 "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
                 "auroc": 0.985,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rb_ids, expected_ids=rb_ids, panel_name="real_box_cert_v2"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    rb_ids,
+                    expected_ids=rb_ids,
+                    panel_name="real_box_cert_v2",
+                    content_identity_sha256=specs["real_box_cert_v2"]["expected_content_identity_sha256"],
+                    pinned_spec=specs["real_box_cert_v2"],
+                ),
             },
             "photo_dev_xfer": {
                 "cert_valid": True,
@@ -2136,7 +2254,13 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
                 "non_finite_count": 0,
                 "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
                 "auroc": 0.995,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    mb_ids,
+                    expected_ids=mb_ids,
+                    panel_name="multi_image_box_cert_v2",
+                    content_identity_sha256=specs["multi_image_box_cert_v2"]["expected_content_identity_sha256"],
+                    pinned_spec=specs["multi_image_box_cert_v2"],
+                ),
             },
             "proc_xfer": {
                 "sealed_zero_leak_transfer": {
@@ -2149,7 +2273,13 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
                 "accuracy": 0.90,
                 "brier": 0.05,
                 "non_finite_count": 0,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(aud_ids, expected_ids=aud_ids, panel_name="audio_decision_sealed_v1"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    aud_ids,
+                    expected_ids=aud_ids,
+                    panel_name="audio_decision_sealed_v1",
+                    content_identity_sha256=specs["audio_decision_sealed_v1"]["expected_content_identity_sha256"],
+                    pinned_spec=specs["audio_decision_sealed_v1"],
+                ),
                 "by_family": {},
             },
             "rw_res": {
@@ -2161,8 +2291,15 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
                 "real_minus_swap_lift_pp": 22.0,
                 "flip_rate": 0.45,
                 "non_finite_count": 0,
-                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2"),
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    rw_ids,
+                    expected_ids=rw_ids,
+                    panel_name="realworld_multimodal_v2",
+                    content_identity_sha256=specs["realworld_multimodal_v2"]["expected_content_identity_sha256"],
+                    pinned_spec=specs["realworld_multimodal_v2"],
+                ),
             },
+            "pinned_manifest_specs": specs,
         }
 
     # Baseline sanity
@@ -2234,13 +2371,231 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
     # Fixture 2d: Pinned manifest SHA-256 mismatch caught even if local expected_ids was tampered to match wrong_rw
     tampered_local = _clean_green()
     tampered_local["rw_res"]["manifest_coverage"] = eval_cli.audit_panel_manifest_coverage(
-        wrong_rw, expected_ids=wrong_rw, panel_name="realworld_multimodal_v2"
+        wrong_rw,
+        expected_ids=wrong_rw,
+        panel_name="realworld_multimodal_v2",
+        content_identity_sha256=tampered_local["pinned_manifest_specs"]["realworld_multimodal_v2"]["expected_content_identity_sha256"],
+        pinned_spec=tampered_local["pinned_manifest_specs"]["realworld_multimodal_v2"],
     )
-    pinned_specs = {
-        **eval_cli.DEFAULT_PINNED_PANEL_MANIFEST_SPECS,
-        "realworld_multimodal_v2": {"expected_count": 160, "expected_case_ids_sha256": eval_cli._case_ids_sha256(exp_rw)},
-    }
-    v_pinned_sha = eval_cli.build_graft_eval_verdicts(**tampered_local, pinned_manifest_specs=pinned_specs)
+    v_pinned_sha = eval_cli.build_graft_eval_verdicts(**tampered_local)
     assert v_pinned_sha["promotion_eligible"] is False
     assert v_pinned_sha["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
-    assert any("coverage_pinned_sha_mismatch:realworld_multimodal_v2" in b for b in v_pinned_sha["promotion_blockers"])
+    assert any("counterfeit_or_unpinned_manifest:realworld_multimodal_v2:case_ids_sha256_mismatch" in b for b in v_pinned_sha["promotion_blockers"])
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_counterfeit_same_size_substitution_fails_closed_against_immutable_pinned_digests(tmp_path: Path) -> None:
+    """Prove same-size manifest substitution (IDs, gold labels, or media bytes) fails closed against immutable specs."""
+    import hashlib as _hl
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    # 1. Verify committed immutable production specs in configs/ pin all 5 panels with full 64-hex digests
+    for p_name in (
+        "fixed1k",
+        "real_box_cert_v2",
+        "multi_image_box_cert_v2",
+        "audio_decision_sealed_v1",
+        "realworld_multimodal_v2",
+    ):
+        sp = eval_cli.DEFAULT_PINNED_PANEL_MANIFEST_SPECS[p_name]
+        assert len(str(sp.get("expected_case_ids_sha256") or "")) == 64
+        assert len(str(sp.get("expected_content_identity_sha256") or "")) == 64
+        assert len(str(sp.get("expected_manifest_file_sha256") or "")) == 64
+
+    # 2. Same-size counterfeit manifests (exact 1000/480/400/240/160 counts matching runtime IDs locally)
+    # against production DEFAULT_PINNED_PANEL_MANIFEST_SPECS MUST be marked coverage_against_supplied_manifest_only
+    # and HOLD_DO_NOT_PROMOTE!
+    f1k_ids = [f"fake_f1k_{i}" for i in range(1000)]
+    rb_ids = [f"fake_rb_{i}" for i in range(480)]
+    mb_ids = [f"fake_mb_{i}" for i in range(400)]
+    aud_ids = [f"fake_aud_{i}" for i in range(240)]
+    rw_ids = [f"fake_rw_{i}" for i in range(160)]
+    rw_cov_fake = eval_cli.audit_panel_manifest_coverage(
+        rw_ids,
+        expected_ids=rw_ids,
+        panel_name="realworld_multimodal_v2",
+        content_identity_sha256=_hl.sha256(b"counterfeit_content").hexdigest(),
+    )
+    assert rw_cov_fake["coverage_complete"] is True
+    assert rw_cov_fake["pinned_identity_verified"] is False
+    assert rw_cov_fake["coverage_scope"] == "coverage_against_supplied_manifest_only"
+
+    # 2a. When fixed1k IS genuine, counterfeit same-size multimodal panels keep structural_checks_pass=True
+    #     and photo_provenance_status="VERIFIED", yet force HOLD_DO_NOT_PROMOTE!
+    f1k_sp = eval_cli.DEFAULT_PINNED_PANEL_MANIFEST_SPECS["fixed1k"]
+    genuine_f1k_cov = {
+        "panel_name": "fixed1k",
+        "manifest_path": None,
+        "manifest_file_sha256": f1k_sp["expected_manifest_file_sha256"],
+        "content_identity_sha256": f1k_sp["expected_content_identity_sha256"],
+        "expected_count": 1000,
+        "evaluated_count": 1000,
+        "unique_evaluated_count": 1000,
+        "duplicate_count": 0,
+        "missing_count": 0,
+        "extra_count": 0,
+        "expected_case_ids_sha256": f1k_sp["expected_case_ids_sha256"],
+        "evaluated_case_ids_sha256": f1k_sp["expected_case_ids_sha256"],
+        "coverage_complete": True,
+        "pinned_identity_verified": True,
+        "coverage_scope": "pinned_immutable_manifest_verified",
+        "media_integrity_errors": [],
+    }
+    base_fake_kwargs = dict(
+        inv={"inventory_ok": True, "size_mb": 1200.0, "total_tensors": 100, "has_mm_head": True},
+        fixed1k_res={
+            "rows_total": 1000,
+            "rows_checked": 1000,
+            "rows_skipped": 0,
+            "questions_checked": 2500,
+            "questions_skipped": 0,
+            "max_abs_diff_raw_logits": 0.0,
+            "max_abs_diff_calibrated_logits": 0.0,
+            "max_abs_diff_probs": 0.0,
+            "cobatched_pure_text_max_abs_diff_probs": 0.0,
+            "exact_top1_agreement": 1.0,
+            "parity_pass": True,
+            "cobatch_checked": True,
+            "coverage_ok": True,
+            "non_finite_count": 0,
+            "cobatch_non_finite_count": 0,
+            "manifest_coverage": genuine_f1k_cov,
+        },
+        real_meta={
+            "errors": 0,
+            "non_finite_count": 0,
+            "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
+            "auroc": 0.985,
+            "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rb_ids, expected_ids=rb_ids, panel_name="real_box_cert_v2"),
+        },
+        photo_dev_xfer={
+            "cert_valid": True,
+            "diagnostic_only_unverified_split": False,
+            "tau_photo_dev_0fp_summary": {
+                "threshold_logit": 1.25,
+                "present_recall_iou50": 0.89,
+                "present_accept_rate": 0.91,
+                "absent_fp_count": "0/320",
+                "absent_fp_rate": 0.0,
+                "absent_fp_cp95_upper": 0.0093,
+            },
+        },
+        proc_meta={
+            "errors": 0,
+            "non_finite_count": 0,
+            "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
+            "auroc": 0.995,
+            "manifest_coverage": eval_cli.audit_panel_manifest_coverage(mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2"),
+        },
+        proc_xfer={
+            "sealed_zero_leak_transfer": {
+                "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
+            }
+        },
+        audio_res={
+            "n": 240,
+            "correct": 216,
+            "accuracy": 0.90,
+            "brier": 0.05,
+            "non_finite_count": 0,
+            "manifest_coverage": eval_cli.audit_panel_manifest_coverage(aud_ids, expected_ids=aud_ids, panel_name="audio_decision_sealed_v1"),
+        },
+        rw_res={
+            "n": 160,
+            "real_acc": 0.71,
+            "blank_acc": 0.50,
+            "swap_acc": 0.49,
+            "real_minus_blank_lift_pp": 21.0,
+            "real_minus_swap_lift_pp": 22.0,
+            "flip_rate": 0.45,
+            "non_finite_count": 0,
+            "manifest_coverage": rw_cov_fake,
+        },
+    )
+    counterfeit_mm_v = eval_cli.build_graft_eval_verdicts(**base_fake_kwargs)
+    assert counterfeit_mm_v["structural_checks_pass"] is True
+    assert counterfeit_mm_v["photo_provenance_status"] == "VERIFIED"
+    assert counterfeit_mm_v["promotion_eligible"] is False
+    assert counterfeit_mm_v["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("counterfeit_or_unpinned_manifest:" in b for b in counterfeit_mm_v["promotion_blockers"])
+
+    # 2b. Substituting same-size counterfeit fixed1k ALSO fails structural_checks_pass!
+    fake_f1k_kwargs = dict(base_fake_kwargs)
+    fake_f1k_kwargs["fixed1k_res"] = {
+        **base_fake_kwargs["fixed1k_res"],
+        "manifest_coverage": eval_cli.audit_panel_manifest_coverage(f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k"),
+    }
+    counterfeit_f1k_v = eval_cli.build_graft_eval_verdicts(**fake_f1k_kwargs)
+    assert counterfeit_f1k_v["structural_checks_pass"] is False
+    assert counterfeit_f1k_v["promotion_eligible"] is False
+    assert counterfeit_f1k_v["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("counterfeit_or_unpinned_manifest:fixed1k:" in b for b in counterfeit_f1k_v["promotion_blockers"])
+
+    # 3. Same-ID & same-count counterfeit gold-label substitution + on-disk media-byte substitution
+    img_dir = tmp_path / "images"
+    img_dir.mkdir()
+    canon_rows = []
+    for i in range(160):
+        img_p = img_dir / f"rw_{i}.png"
+        img_bytes = f"REAL_IMAGE_{i}".encode()
+        img_p.write_bytes(img_bytes)
+        canon_rows.append(
+            {
+                "item_id": f"rw_{i}",
+                "benchmark": "rwv2",
+                "subtask": "chart",
+                "kind": "choice",
+                "state": f"img_{i}",
+                "question": "Q?",
+                "options": {"A": "1", "B": "2"},
+                "option_keys": ["A", "B"],
+                "gold_label": "A",
+                "image_rel": f"images/rw_{i}.png",
+                "image_raw_sha256": _hl.sha256(img_bytes).hexdigest(),
+            }
+        )
+    canon_content_sha, canon_errs = eval_cli.compute_panel_content_identity_sha256(
+        "realworld_multimodal_v2", canon_rows, base_dir=tmp_path
+    )
+    assert canon_errs == []
+    pinned_rw_spec = {
+        "expected_count": 160,
+        "expected_case_ids_sha256": eval_cli._case_ids_sha256(rw_ids),
+        "expected_content_identity_sha256": canon_content_sha,
+    }
+    ok_rw_cov = eval_cli.audit_panel_manifest_coverage(
+        rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2", content_identity_sha256=canon_content_sha, pinned_spec=pinned_rw_spec
+    )
+    assert ok_rw_cov["pinned_identity_verified"] is True and ok_rw_cov["coverage_scope"] == "pinned_immutable_manifest_verified"
+
+    # 3a. Flip gold_label while keeping identical item_ids and identical 160 count -> content_identity_sha256 rejects!
+    flipped_gold_rows = [dict(r) for r in canon_rows]
+    flipped_gold_rows[0]["gold_label"] = "B"
+    flip_sha, flip_errs = eval_cli.compute_panel_content_identity_sha256(
+        "realworld_multimodal_v2", flipped_gold_rows, base_dir=tmp_path
+    )
+    assert flip_errs == [] and flip_sha != canon_content_sha
+    flip_cov = eval_cli.audit_panel_manifest_coverage(
+        rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2", content_identity_sha256=flip_sha, pinned_spec=pinned_rw_spec
+    )
+    assert flip_cov["pinned_identity_verified"] is False
+    assert flip_cov["coverage_scope"] == "coverage_against_supplied_manifest_only"
+    assert eval_cli._check_panel_manifest_coverage({"manifest_coverage": flip_cov}, "realworld_multimodal_v2", spec=pinned_rw_spec, reported_n=160)
+
+    # 3b. Swap media file bytes on disk while keeping identical manifest rows/IDs/gold -> media mismatch rejects!
+    (img_dir / "rw_0.png").write_bytes(b"TAMPERED_IMAGE_0")
+    disk_sha, disk_errs = eval_cli.compute_panel_content_identity_sha256(
+        "realworld_multimodal_v2", canon_rows, base_dir=tmp_path
+    )
+    assert disk_errs and "image_media_sha256_mismatch" in disk_errs[0]
+    disk_cov = eval_cli.audit_panel_manifest_coverage(
+        rw_ids,
+        expected_ids=rw_ids,
+        panel_name="realworld_multimodal_v2",
+        content_identity_sha256=disk_sha,
+        pinned_spec=pinned_rw_spec,
+        media_integrity_errors=disk_errs,
+    )
+    assert disk_cov["pinned_identity_verified"] is False
+    assert disk_cov["coverage_scope"] == "counterfeit_on_disk_media_mismatch"
+    assert eval_cli._check_panel_manifest_coverage({"manifest_coverage": disk_cov}, "realworld_multimodal_v2", spec=pinned_rw_spec, reported_n=160)
