@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gzip
 import json
 import subprocess
 import sys
@@ -22,11 +23,17 @@ from testforge.eval.eval_firewall import EvalFirewallIndex, bytes_sha256, text_f
 from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     ARM2G_OMNI_BASELINES,
     HERB150M_PROD_BASELINES,
+    build_holdout_identity_probe,
+    build_mandatory_holdout_probe_from_args,
     estimate_single_gpu_vast_cost,
     filter_excluded_training_rows,
     validate_qwen4_50k_recipe,
 )
-from train_herb150m_qwen4_kd import _extract_balanced_skill, run_fixed1k_parity_gate  # noqa: E402
+from train_herb150m_qwen4_kd import (  # noqa: E402
+    _extract_balanced_skill,
+    build_arg_parser as build_herb150m_arg_parser,
+    run_fixed1k_parity_gate,
+)
 
 RECIPE_YAML_PATH = REPO_ROOT / "configs" / "recipes" / "qwen4_50k_kd_wave1.yaml"
 PLAYBOOK_MD_PATH = REPO_ROOT / "docs" / "QWEN4_50K_KD_RECIPES.md"
@@ -165,7 +172,10 @@ class Qwen450kRecipeContractTests(unittest.TestCase):
         self.assertEqual(
             audit["by_source"]["unit_test"],
             {
+                "admitted_before_cap": 1,
+                "admitted_after_cap": 1,
                 "admitted": 1,
+                "dropped_by_cap": 0,
                 "dropped": 6,
                 "dropped_by_reason": {
                     "blocked_eval_hash": 1,
@@ -177,8 +187,130 @@ class Qwen450kRecipeContractTests(unittest.TestCase):
         )
         self.assertEqual(
             audit["by_source"]["chartqa_train"],
-            {"admitted": 1, "dropped": 1, "dropped_by_reason": {"blocked_eval_hash": 1}},
+            {
+                "admitted_before_cap": 1,
+                "admitted_after_cap": 1,
+                "admitted": 1,
+                "dropped_by_cap": 0,
+                "dropped": 1,
+                "dropped_by_reason": {"blocked_eval_hash": 1},
+            },
         )
         for bad_src in ("fixed1k", "sealed_gate", "cert_suite_v2", "polyguard-itw"):
             self.assertEqual(audit["by_source"][bad_src]["admitted"], 0)
             self.assertEqual(audit["by_source"][bad_src]["dropped"], 1)
+
+    def test_jsonl_gz_canonical_nested_identities_path_image_and_capping(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fx_gz = tmp / "fixed-1k.jsonl.gz"
+            img_path = tmp / "sealed_scene.png"
+            sealed_img_bytes = b"\x89PNG\r\n\x1a\nCANONICAL_SEALED_SCENE_PNG_123"
+            img_path.write_bytes(sealed_img_bytes)
+
+            holdout_rows = [
+                {
+                    "id": "fx1k_0",
+                    "state": {"zeta": 2, "alpha": "Exact holdout canonical text payload"},
+                    "questions": {
+                        "q0": {
+                            "type": "choice",
+                            "instructions": "Select exact sealed answer.",
+                            "criteria": {"A": "One", "B": "Two"},
+                        }
+                    },
+                },
+                {
+                    "id": "fx1k_img_0",
+                    "state": "Visual holdout scene description",
+                    "question": "What object is centered?",
+                    "image_path": str(img_path),
+                },
+            ]
+            with gzip.open(fx_gz, "wt", encoding="utf-8") as fh:
+                for r in holdout_rows:
+                    fh.write(json.dumps(r) + "\n")
+
+            probe = build_holdout_identity_probe({"fixed1k": fx_gz})
+            self.assertIsNotNone(probe)
+            assert probe is not None
+            self.assertGreater(probe["registries"]["fixed1k"]["total_identities_added"], 0)
+
+            bad_ext = tmp / "bad_manifest.txt"
+            bad_ext.write_text("dummy\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_holdout_identity_probe({"bad": bad_ext})
+
+            empty_gz = tmp / "empty_manifest.jsonl.gz"
+            with gzip.open(empty_gz, "wt", encoding="utf-8") as fh:
+                fh.write("")
+            with self.assertRaises(ValueError):
+                build_holdout_identity_probe({"empty": empty_gz})
+
+            with self.assertRaises(FileNotFoundError):
+                build_holdout_identity_probe({"missing": tmp / "nonexistent.jsonl.gz"})
+
+            # Default entry-point args MUST resolve real configured holdout paths (never silent probe=None)
+            default_args = build_herb150m_arg_parser().parse_args([])
+            self.assertEqual(default_args.eval_firewall.name, "eval_firewall_v1.json")
+            self.assertEqual(default_args.fixed1k.name, "fixed-1k.jsonl.gz")
+            self.assertEqual(default_args.sealed_gate.name, "sealed_gate.jsonl")
+            import testforge.training.qwen4_kd_recipe as q4r
+
+            with mock.patch.dict(
+                q4r.DEFAULT_HOLDOUT_MANIFEST_PATHS,
+                {
+                    "eval_firewall": tmp / "missing_fw.json",
+                    "fixed1k": tmp / "missing_fx.jsonl.gz",
+                    "sealed_gate": tmp / "missing_sg.jsonl",
+                    "cert_suite_v2_needle_32k": tmp / "missing_cert.jsonl",
+                },
+            ):
+                missing_default_args = build_herb150m_arg_parser().parse_args([])
+                with self.assertRaises(FileNotFoundError):
+                    build_mandatory_holdout_probe_from_args(missing_default_args)
+
+            # Equivalent/changed-ID nested state+questions row + embedded image matching path-backed holdout image
+            embedded_dup_path_row = {
+                "id": "changed_id_vqa",
+                "source": "vqa_clean",
+                "split": "train",
+                "image_bytes": sealed_img_bytes,
+                "state": "safe vqa prompt",
+            }
+            path_from_other_dir = tmp / "copied_scene.png"
+            path_from_other_dir.write_bytes(sealed_img_bytes)
+            cand_rows = [
+                {
+                    "id": "rebranded_id_999",
+                    "source": "src_a",
+                    "split": "train",
+                    "state": '{"alpha": "Exact holdout canonical text payload", "zeta": 2}',
+                    "questions": json.dumps(
+                        {"q_alt": {"type": "choice", "instructions": "Select  exact   sealed answer.", "criteria": {"B": "Two", "A": "One"}}}
+                    ),
+                },
+                embedded_dup_path_row,
+                {
+                    "id": "changed_id_path_vqa",
+                    "source": "vqa_clean",
+                    "split": "train",
+                    "image_path": str(path_from_other_dir),
+                    "state": "other clean text",
+                },
+                {"id": "ok_a1", "source": "src_a", "split": "train", "state": "safe train row a1"},
+                {"id": "ok_a2", "source": "src_a", "split": "train", "state": "safe train row a2"},
+                {"id": "ok_b1", "source": "src_b", "split": "train", "state": "safe train row b1"},
+                {"id": "ok_b2", "source": "src_b", "split": "train", "state": "safe train row b2"},
+            ]
+            admitted, audit = filter_excluded_training_rows(cand_rows, blocked_eval_index=probe, max_rows=2, seed=42)
+            self.assertEqual(len(admitted), 2)
+            self.assertEqual(audit["dropped"], 3)
+            self.assertEqual(audit["admitted_before_cap"], 4)
+            self.assertEqual(audit["admitted_after_cap"], 2)
+            self.assertEqual(audit["dropped_by_cap"], 2)
+            self.assertEqual(sum(audit["admitted_before_cap_by_source"].values()), 4)
+            self.assertEqual(sum(audit["admitted_after_cap_by_source"].values()), 2)
+            self.assertEqual(sum(audit["dropped_by_cap_by_source"].values()), 2)
+            self.assertEqual(audit["by_source"]["src_a"]["dropped"], 1)
+            self.assertEqual(audit["by_source"]["vqa_clean"]["dropped"], 2)

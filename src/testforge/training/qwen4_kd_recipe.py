@@ -15,9 +15,11 @@ Delisted `herb-380m` models are strictly excluded across configs, targets, and v
 
 from __future__ import annotations
 
+import argparse
 import base64
 import collections
 import glob
+import gzip
 import hashlib
 import json
 import math
@@ -30,11 +32,30 @@ from testforge.eval.eval_firewall import (
     _extract_row_fingerprints,
     bytes_sha256,
     check_source_path_and_split,
+    file_sha256,
     normalize_text_for_hash,
     text_fingerprint,
 )
 
 DEFAULT_QWEN4_50K_DIR = Path("~/bucket/kd_packs/qwen4_35b_a3b_50k")
+
+SUPPORTED_HOLDOUT_EXTENSIONS: frozenset[str] = frozenset(
+    {".parquet", ".json", ".jsonl", ".ndjson", ".jsonl.gz", ".ndjson.gz"}
+)
+
+DEFAULT_HOLDOUT_MANIFEST_PATHS: dict[str, Path] = {
+    "eval_firewall": Path("~/bucket/eval_harness/eval_firewall_v1.json"),
+    "fixed1k": Path("~/bucket/eval_harness/eval/fixed-1k.jsonl.gz"),
+    "sealed_gate": Path("~/bucket/eval_harness/eval_invariance_gate_v1/sealed_gate.jsonl"),
+    "cert_suite_v2_needle_32k": Path("~/bucket/eval_harness/cert_suite_v2/needle_32k_cert_v2_manifest.jsonl"),
+}
+
+DEFAULT_EG2_VQA_CERT_MANIFEST_PATHS: tuple[Path, ...] = (
+    Path("~/bucket/eval_harness/cert_suite_v2/needle_32k_cert_v2_manifest.jsonl"),
+    Path("~/bucket/eval_harness/cert_suite_v2/realworld_multimodal_v2/manifest.jsonl"),
+    Path("~/bucket/eval_harness/cert_suite_v2/real_box_cert_v2/manifest_cert_v2.jsonl"),
+    Path("~/bucket/eval_harness/cert_suite_v2/multi_image_box_cert_v2/manifest_cert_v2.jsonl"),
+)
 
 HERB150M_PROD_BASELINES: dict[str, float] = {
     "official_di03_o1": 43.03,
@@ -378,109 +399,514 @@ def _extract_row_image_payloads(
     return img_bytes, img_path, img_bytes_list, img_paths
 
 
+def _canonical_json_str(value: Any) -> str:
+    parsed = _maybe_json_mapping(value)
+    if isinstance(parsed, (Mapping, list, tuple)):
+        return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    if parsed is None:
+        return ""
+    return str(parsed).strip()
+
+
+def _canonical_norm_sha256(value: Any) -> str:
+    norm = " ".join(_canonical_json_str(value).lower().split())
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _sq_sha256(state: Any, question: Any) -> str:
+    s_norm = " ".join(_canonical_json_str(state).lower().split())
+    q_norm = " ".join(_canonical_json_str(question).lower().split())
+    return hashlib.sha256(f"{s_norm}\n{q_norm}".encode("utf-8")).hexdigest()
+
+
+def _resolve_existing_image_path(raw_path: Any, base_dir: Path | None) -> Path | None:
+    if raw_path is None:
+        return None
+    s = str(raw_path).strip()
+    if not s or (s.startswith("<") and s.endswith(">")):
+        return None
+    p = Path(s).expanduser()
+    if p.is_file():
+        return p
+    if base_dir is not None and not p.is_absolute():
+        cand = base_dir / p
+        if cand.is_file():
+            return cand
+        cand_imgs = base_dir / "images" / p.name
+        if cand_imgs.is_file():
+            return cand_imgs
+    elif base_dir is not None:
+        cand_imgs = base_dir / "images" / p.name
+        if cand_imgs.is_file():
+            return cand_imgs
+    return None
+
+
+def extract_canonical_row_identities(
+    row: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, set[str]]:
+    """Extract canonical ID, text-fingerprint, state, `(state, question)`, and embedded/path image hashes.
+
+    Mirrors `generate_qwen4_kd_pack.BlockedEvalRegistry._collect_row_identities` and
+    `eval_firewall._extract_row_fingerprints` while additionally hashing path-backed images
+    from disk so changed-ID or embedded-vs-path-backed eval duplicates cannot slip through.
+    """
+    case_ids: set[str] = set()
+    id_hashes: set[str] = set()
+    family_id_hashes: set[str] = set()
+    state_hashes: set[str] = set()
+    sq_hashes: set[str] = set()
+    text_hashes: set[str] = set()
+    image_hashes: set[str] = set()
+
+    for id_k in ("id", "source_id", "row_id", "case_id", "item_id", "run_id", "uid", "example_id", "question_id", "triplet_id"):
+        val = row.get(id_k)
+        if val is not None and str(val).strip():
+            sv = str(val).strip()
+            case_ids.add(sv)
+            id_hashes.add(_id_sha256(sv))
+            if ":" in sv:
+                base_id = sv.rsplit(":", 1)[0].strip()
+                if base_id:
+                    case_ids.add(base_id)
+                    id_hashes.add(_id_sha256(base_id))
+
+    fam = row.get("family_id")
+    if fam is not None and str(fam).strip():
+        fs = str(fam).strip()
+        case_ids.add(fs)
+        id_hashes.add(_id_sha256(fs))
+        family_id_hashes.add(_id_sha256(fs))
+
+    ev = row.get("_evaluation")
+    if isinstance(ev, Mapping) and ev.get("run_id"):
+        sv = str(ev["run_id"]).strip()
+        case_ids.add(sv)
+        id_hashes.add(_id_sha256(sv))
+
+    fw_hashes, fw_ids = _extract_row_fingerprints(row)
+    text_hashes.update(h.lower() for h in fw_hashes if h)
+    for cid in fw_ids:
+        if cid:
+            case_ids.add(cid)
+            id_hashes.add(_id_sha256(cid))
+
+    state = row.get("state")
+    parsed_state = _maybe_json_mapping(state)
+    st_canon = _canonical_json_str(state)
+    if state is not None and st_canon not in ("", "{}", "[]", "null"):
+        if len(st_canon) >= 16:
+            st_h = _canonical_norm_sha256(state)
+            if st_h:
+                state_hashes.add(st_h)
+        for st_variant in (state, parsed_state, st_canon):
+            fp = text_fingerprint(st_variant)
+            if fp:
+                text_hashes.add(fp)
+
+    for hk in ("text_hash", "state_hash", "sq_hash"):
+        hv = row.get(hk)
+        if isinstance(hv, str) and len(hv.strip()) >= 16:
+            hl = hv.strip().lower()
+            text_hashes.add(hl)
+            if hk == "state_hash":
+                state_hashes.add(hl)
+            elif hk == "sq_hash":
+                sq_hashes.add(hl)
+
+    for qk in ("question", "instructions", "prompt"):
+        qv = row.get(qk)
+        if qv is not None:
+            sq_hashes.add(_sq_sha256(state, qv))
+            parsed_q = _maybe_json_mapping(qv)
+            q_canon = _canonical_json_str(qv)
+            for q_variant in (qv, parsed_q, q_canon):
+                fp = text_fingerprint(q_variant)
+                if fp:
+                    text_hashes.add(fp)
+            for st_v, q_v in ((parsed_state, parsed_q), (st_canon, q_canon)):
+                combined = f"{normalize_text_for_hash(st_v)} || {normalize_text_for_hash(q_v)}"
+                fp_c = text_fingerprint(combined)
+                if fp_c:
+                    text_hashes.add(fp_c)
+
+    qs = _maybe_json_mapping(row.get("questions"))
+    if isinstance(qs, Mapping):
+        for qid, qspec in qs.items():
+            if not isinstance(qspec, Mapping):
+                continue
+            q_raw = qspec.get("instructions")
+            if q_raw is None:
+                q_raw = qspec.get("prompt")
+            if q_raw is None:
+                q_raw = qspec.get("question")
+            if q_raw is None:
+                q_raw = str(qid)
+            sq_hashes.add(_sq_sha256(state, q_raw))
+            parsed_q = _maybe_json_mapping(q_raw)
+            q_canon = _canonical_json_str(q_raw)
+            for st_v, q_v in ((parsed_state, parsed_q), (st_canon, q_canon)):
+                combined = f"{normalize_text_for_hash(st_v)} || {normalize_text_for_hash(q_v)}"
+                fp_c = text_fingerprint(combined)
+                if fp_c:
+                    text_hashes.add(fp_c)
+
+    img_b, img_p, img_bl, img_pl = _extract_row_image_payloads(row, pack_dir=base_dir)
+    for ib in (img_bl if img_bl else ([img_b] if img_b is not None else [])):
+        image_hashes.add(bytes_sha256(ib).lower())
+
+    for ik in (
+        "image_sha256",
+        "image_raw_sha256",
+        "image_rgb_sha256",
+        "scene_sha256",
+        "scene_raw_sha256",
+        "exemplar_sha256",
+        "exemplar_raw_sha256",
+    ):
+        iv = row.get(ik)
+        if isinstance(iv, str) and len(iv.strip()) >= 16:
+            image_hashes.add(iv.strip().lower())
+
+    path_candidates: list[Any] = []
+    if img_p:
+        path_candidates.append(img_p)
+    path_candidates.extend(img_pl)
+    for pk in ("scene_path", "exemplar_path", "image_path", "image_file", "img_path"):
+        if row.get(pk) is not None:
+            path_candidates.append(row.get(pk))
+    raw_im = row.get("image")
+    if isinstance(raw_im, Mapping) and raw_im.get("path"):
+        path_candidates.append(raw_im["path"])
+    elif isinstance(raw_im, str):
+        path_candidates.append(raw_im)
+    seen_img_paths: set[Path] = set()
+    for pc in path_candidates:
+        resolved = _resolve_existing_image_path(pc, base_dir)
+        if resolved is not None:
+            rp = resolved.resolve()
+            if rp not in seen_img_paths:
+                seen_img_paths.add(rp)
+                image_hashes.add(file_sha256(rp).lower())
+
+    return {
+        "case_ids": case_ids,
+        "id_hashes": id_hashes,
+        "family_id_hashes": family_id_hashes,
+        "state_hashes": state_hashes,
+        "sq_hashes": sq_hashes,
+        "text_hashes": text_hashes,
+        "image_hashes": image_hashes,
+    }
+
+
+def _iter_holdout_manifest_records(path: Path) -> tuple[str, list[dict[str, Any]] | Any]:
+    """Load records or an `EvalFirewallIndex` from `.json`, `.jsonl`, `.ndjson`, `.jsonl.gz`, `.ndjson.gz`, or `.parquet`."""
+    from testforge.eval.eval_firewall import EvalFirewallIndex
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Holdout manifest/firewall not found: {path}")
+    low = path.name.lower()
+    if not any(low.endswith(ext) for ext in SUPPORTED_HOLDOUT_EXTENSIONS):
+        raise ValueError(
+            f"Unsupported holdout manifest extension for {path!s}; "
+            f"expected one of {sorted(SUPPORTED_HOLDOUT_EXTENSIONS)}"
+        )
+
+    if low.endswith(".parquet"):
+        import pyarrow.parquet as pq
+
+        pf = pq.ParquetFile(str(path))
+        rows: list[dict[str, Any]] = []
+        for batch in pf.iter_batches(batch_size=4096):
+            for row in batch.to_pylist():
+                if not isinstance(row, Mapping):
+                    raise ValueError(f"Non-mapping Parquet row in {path!s}: {type(row).__name__}")
+                rows.append(dict(row))
+        return "rows", rows
+
+    if low.endswith(".json"):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, Mapping) and (
+            str(data.get("schema_version") or "").startswith("eval_firewall")
+            or any(k in data for k in ("text_hashes", "case_ids", "image_hashes"))
+        ):
+            return "firewall_index", EvalFirewallIndex.from_dict(data)
+        if isinstance(data, list):
+            for idx_i, item in enumerate(data):
+                if not isinstance(item, Mapping):
+                    raise ValueError(f"Non-object JSON record at index {idx_i} in {path!s}")
+            return "rows", [dict(item) for item in data]
+        if isinstance(data, Mapping):
+            container_key = next((k for k in ("rows", "items", "cases") if k in data), None)
+            if container_key is not None:
+                seq = data[container_key]
+                if not isinstance(seq, list):
+                    raise ValueError(f"Expected list for {container_key!r} in {path!s}")
+                for idx_i, item in enumerate(seq):
+                    if not isinstance(item, Mapping):
+                        raise ValueError(f"Non-object JSON record in {container_key!r}[{idx_i}] in {path!s}")
+                return "rows", [dict(item) for item in seq]
+            return "rows", [dict(data)]
+        raise ValueError(f"Unsupported top-level JSON structure ({type(data).__name__}) in {path!s}")
+
+    opener = gzip.open if low.endswith(".gz") else open
+    out_rows: list[dict[str, Any]] = []
+    with opener(path, "rt", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, Mapping):
+                raise ValueError(f"Non-object JSONL record at line {lineno} in {path!s}")
+            out_rows.append(dict(obj))
+    return "rows", out_rows
+
+
+def _new_empty_probe() -> dict[str, Any]:
+    return {
+        "_is_compiled_holdout_probe": True,
+        "check_row": None,
+        "case_ids": set(),
+        "id_hashes": set(),
+        "family_id_hashes": set(),
+        "text_hashes": set(),
+        "image_hashes": set(),
+        "state_hashes": set(),
+        "sq_hashes": set(),
+        "registries": {},
+    }
+
+
+def _merge_mapping_or_obj_into_probe(probe: dict[str, Any], label: str, idx: Any) -> dict[str, Any]:
+    id_hs: set[str] = set()
+    fam_hs: set[str] = set()
+    txt_hs: set[str] = set()
+    img_hs: set[str] = set()
+    st_hs: set[str] = set()
+    sq_hs: set[str] = set()
+    cids: set[str] = set()
+
+    if callable(getattr(idx, "check_row", None)) and probe["check_row"] is None:
+        probe["check_row"] = idx.check_row
+
+    if isinstance(idx, Mapping):
+        for cid in idx.get("case_ids") or idx.get("ids") or ():
+            s = str(cid or "").strip()
+            if s:
+                cids.add(s)
+                id_hs.add(_id_sha256(s))
+        id_hs.update(str(h).strip().lower() for h in (idx.get("id_hashes") or ()) if str(h).strip())
+        fam_hs.update(str(h).strip().lower() for h in (idx.get("family_id_hashes") or ()) if str(h).strip())
+        txt_hs.update(str(h).strip().lower() for h in (idx.get("text_hashes") or idx.get("text_fps") or ()) if str(h).strip())
+        img_hs.update(str(h).strip().lower() for h in (idx.get("image_hashes") or ()) if str(h).strip())
+        st_hs.update(str(h).strip().lower() for h in (idx.get("state_hashes") or ()) if str(h).strip())
+        sq_hs.update(str(h).strip().lower() for h in (idx.get("sq_hashes") or ()) if str(h).strip())
+        if isinstance(idx.get("registries"), Mapping):
+            for rk, rv in idx["registries"].items():
+                probe["registries"][str(rk)] = dict(rv)
+    else:
+        for cid in getattr(idx, "case_ids", ()) or ():
+            s = str(cid or "").strip()
+            if s:
+                cids.add(s)
+                id_hs.add(_id_sha256(s))
+        for attr, dst in (
+            ("id_hashes", id_hs),
+            ("family_id_hashes", fam_hs),
+            ("text_hashes", txt_hs),
+            ("text_fps", txt_hs),
+            ("image_hashes", img_hs),
+            ("state_hashes", st_hs),
+            ("sq_hashes", sq_hs),
+        ):
+            dst.update(str(h).strip().lower() for h in (getattr(idx, attr, ()) or ()) if str(h).strip())
+
+    probe["case_ids"].update(cids)
+    probe["id_hashes"].update(id_hs)
+    probe["family_id_hashes"].update(fam_hs)
+    probe["text_hashes"].update(txt_hs)
+    probe["image_hashes"].update(img_hs)
+    probe["state_hashes"].update(st_hs)
+    probe["sq_hashes"].update(sq_hs)
+    return {
+        "rows": len(cids) + len(txt_hs) + len(st_hs) + len(sq_hs),
+        "id_hashes_added": len(id_hs | fam_hs),
+        "text_hashes_added": len(txt_hs),
+        "state_hashes_added": len(st_hs),
+        "sq_hashes_added": len(sq_hs),
+        "image_hashes_added": len(img_hs),
+        "total_identities_added": len(id_hs) + len(fam_hs) + len(txt_hs) + len(st_hs) + len(sq_hs) + len(img_hs),
+    }
+
+
+def _load_single_holdout_into_probe(probe: dict[str, Any], label: str, target: Any) -> None:
+    if isinstance(target, (str, Path)):
+        p = Path(target).expanduser()
+        kind, loaded = _iter_holdout_manifest_records(p)
+        manifest_sha = file_sha256(p)
+        if kind == "firewall_index":
+            st = _merge_mapping_or_obj_into_probe(probe, label, loaded)
+            st["path"] = str(p)
+            st["sha256"] = manifest_sha
+        else:
+            rows: list[dict[str, Any]] = loaded
+            id_hs: set[str] = set()
+            fam_hs: set[str] = set()
+            txt_hs: set[str] = set()
+            st_hs: set[str] = set()
+            sq_hs: set[str] = set()
+            img_hs: set[str] = set()
+            cids: set[str] = set()
+            for r in rows:
+                idents = extract_canonical_row_identities(r, base_dir=p.parent)
+                cids.update(idents["case_ids"])
+                id_hs.update(idents["id_hashes"])
+                fam_hs.update(idents["family_id_hashes"])
+                st_hs.update(idents["state_hashes"])
+                sq_hs.update(idents["sq_hashes"])
+                txt_hs.update(idents["text_hashes"])
+                img_hs.update(idents["image_hashes"])
+            probe["case_ids"].update(cids)
+            probe["id_hashes"].update(id_hs)
+            probe["family_id_hashes"].update(fam_hs)
+            probe["state_hashes"].update(st_hs)
+            probe["sq_hashes"].update(sq_hs)
+            probe["text_hashes"].update(txt_hs)
+            probe["image_hashes"].update(img_hs)
+            st = {
+                "path": str(p),
+                "sha256": manifest_sha,
+                "rows": len(rows),
+                "id_hashes_added": len(id_hs),
+                "text_hashes_added": len(txt_hs),
+                "state_hashes_added": len(st_hs),
+                "sq_hashes_added": len(sq_hs),
+                "image_hashes_added": len(img_hs),
+                "total_identities_added": len(id_hs) + len(fam_hs) + len(txt_hs) + len(st_hs) + len(sq_hs) + len(img_hs),
+            }
+        if int(st.get("total_identities_added") or 0) <= 0:
+            raise ValueError(f"Holdout registry {label!r} ({p}) contributed 0 identities; failing closed.")
+        probe["registries"][str(label)] = st
+        return
+
+    st = _merge_mapping_or_obj_into_probe(probe, label, target)
+    if int(st.get("total_identities_added") or 0) <= 0 and not probe["registries"]:
+        raise ValueError(f"Holdout registry {label!r} contributed 0 identities; failing closed.")
+    if str(label) not in probe["registries"]:
+        probe["registries"][str(label)] = st
+
+
+def build_holdout_identity_probe(
+    registries: Mapping[str, Any] | Sequence[Any],
+    *,
+    blocked_ids: Iterable[str] | None = None,
+    blocked_hashes: Iterable[str] | None = None,
+    allow_unprotected_no_firewall: bool = False,
+) -> dict[str, Any] | None:
+    """Build a fail-closed compiled holdout identity probe verifying EVERY configured registry contributes `> 0` identities."""
+    probe = _new_empty_probe()
+    items: list[tuple[str, Any]] = []
+    if isinstance(registries, Mapping):
+        for k, v in registries.items():
+            if v is not None:
+                items.append((str(k), v))
+    else:
+        for i, v in enumerate(registries):
+            if v is not None:
+                lbl = Path(v).name if isinstance(v, (str, Path)) else f"registry_{i}"
+                items.append((lbl, v))
+
+    has_explicit_ids = False
+    for raw_id in blocked_ids or ():
+        s = str(raw_id or "").strip()
+        if s:
+            probe["case_ids"].add(s)
+            probe["id_hashes"].add(_id_sha256(s))
+            has_explicit_ids = True
+    for raw_h in blocked_hashes or ():
+        s = str(raw_h or "").strip().lower()
+        if s:
+            probe["text_hashes"].add(s)
+            probe["image_hashes"].add(s)
+            probe["id_hashes"].add(s)
+            probe["family_id_hashes"].add(s)
+            probe["state_hashes"].add(s)
+            probe["sq_hashes"].add(s)
+            has_explicit_ids = True
+
+    if not items and not has_explicit_ids:
+        if allow_unprotected_no_firewall:
+            return None
+        raise ValueError(
+            "Fail-closed firewall requires at least one configured holdout registry "
+            "(eval_firewall, fixed1k, sealed_gate, cert_manifest, or blocked_manifest)."
+        )
+
+    for lbl, target in items:
+        _load_single_holdout_into_probe(probe, lbl, target)
+
+    return probe
+
+
 def _compile_blocked_identity_probe(
     *,
     blocked_eval_index: Any | None = None,
     blocked_ids: Iterable[str] | None = None,
     blocked_hashes: Iterable[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Compile O(1) lookup sets from `EvalFirewallIndex`, `BlockedEvalRegistry`, Path, Mapping, or raw ID/hash sets."""
-    if blocked_eval_index is None and blocked_ids is None and blocked_hashes is None:
+    """Compile O(1) lookup sets from a compiled probe, `EvalFirewallIndex`, `BlockedEvalRegistry`, Path(s), or ID/hash sets."""
+    if blocked_eval_index is None and not blocked_ids and not blocked_hashes:
         return None
 
-    case_ids: set[str] = set()
-    id_hashes: set[str] = set()
-    text_hashes: set[str] = set()
-    image_hashes: set[str] = set()
-    state_hashes: set[str] = set()
-    sq_hashes: set[str] = set()
-    check_row_fn = None
+    if (
+        isinstance(blocked_eval_index, Mapping)
+        and blocked_eval_index.get("_is_compiled_holdout_probe") is True
+        and not blocked_ids
+        and not blocked_hashes
+    ):
+        return dict(blocked_eval_index)
+
+    probe = _new_empty_probe()
+    if blocked_eval_index is not None:
+        if isinstance(blocked_eval_index, (str, Path)):
+            p = Path(blocked_eval_index).expanduser()
+            _load_single_holdout_into_probe(probe, p.name, p)
+        elif isinstance(blocked_eval_index, Mapping) and not (
+            blocked_eval_index.get("_is_compiled_holdout_probe") is True
+            or any(k in blocked_eval_index for k in ("case_ids", "ids", "id_hashes", "text_hashes", "text_fps", "image_hashes", "state_hashes", "sq_hashes"))
+        ):
+            for k, v in blocked_eval_index.items():
+                if v is not None:
+                    _load_single_holdout_into_probe(probe, str(k), v)
+        elif isinstance(blocked_eval_index, Sequence) and not isinstance(blocked_eval_index, (str, bytes)):
+            for i, elem in enumerate(blocked_eval_index):
+                if elem is not None:
+                    lbl = Path(elem).name if isinstance(elem, (str, Path)) else f"registry_{i}"
+                    _load_single_holdout_into_probe(probe, lbl, elem)
+        else:
+            _merge_mapping_or_obj_into_probe(probe, "blocked_eval_index", blocked_eval_index)
 
     for raw_id in blocked_ids or ():
         s = str(raw_id or "").strip()
         if s:
-            case_ids.add(s)
-            id_hashes.add(_id_sha256(s))
+            probe["case_ids"].add(s)
+            probe["id_hashes"].add(_id_sha256(s))
     for raw_h in blocked_hashes or ():
         s = str(raw_h or "").strip().lower()
         if s:
-            text_hashes.add(s)
-            image_hashes.add(s)
-            id_hashes.add(s)
-            state_hashes.add(s)
-            sq_hashes.add(s)
+            probe["text_hashes"].add(s)
+            probe["image_hashes"].add(s)
+            probe["id_hashes"].add(s)
+            probe["family_id_hashes"].add(s)
+            probe["state_hashes"].add(s)
+            probe["sq_hashes"].add(s)
 
-    idx = blocked_eval_index
-    if isinstance(idx, (str, Path)):
-        from testforge.eval.eval_firewall import EvalFirewallIndex
-
-        p = Path(idx).expanduser()
-        if not p.is_file():
-            raise FileNotFoundError(f"Blocked eval index/manifest not found: {p}")
-        if p.suffix.lower() == ".json":
-            idx = EvalFirewallIndex.load(p)
-        elif p.suffix.lower() == ".jsonl":
-            for ln in p.read_text(encoding="utf-8").splitlines():
-                if not ln.strip():
-                    continue
-                rec = json.loads(ln)
-                hs, cids = _extract_row_fingerprints(rec)
-                text_hashes.update(hs)
-                for cid in cids:
-                    case_ids.add(cid)
-                    id_hashes.add(_id_sha256(cid))
-            idx = None
-        elif p.suffix.lower() == ".parquet":
-            import pyarrow.parquet as pq
-
-            for rec in pq.read_table(str(p)).to_pylist():
-                hs, cids = _extract_row_fingerprints(rec)
-                text_hashes.update(hs)
-                for cid in cids:
-                    case_ids.add(cid)
-                    id_hashes.add(_id_sha256(cid))
-            idx = None
-
-    if idx is not None:
-        if callable(getattr(idx, "check_row", None)):
-            check_row_fn = idx.check_row
-        if isinstance(idx, Mapping):
-            for cid in idx.get("case_ids") or idx.get("ids") or ():
-                s = str(cid or "").strip()
-                if s:
-                    case_ids.add(s)
-                    id_hashes.add(_id_sha256(s))
-            id_hashes.update(str(h).strip().lower() for h in (idx.get("id_hashes") or ()) if str(h).strip())
-            text_hashes.update(str(h).strip().lower() for h in (idx.get("text_hashes") or idx.get("text_fps") or ()) if str(h).strip())
-            image_hashes.update(str(h).strip().lower() for h in (idx.get("image_hashes") or ()) if str(h).strip())
-            state_hashes.update(str(h).strip().lower() for h in (idx.get("state_hashes") or ()) if str(h).strip())
-            sq_hashes.update(str(h).strip().lower() for h in (idx.get("sq_hashes") or ()) if str(h).strip())
-        else:
-            for cid in getattr(idx, "case_ids", ()) or ():
-                s = str(cid or "").strip()
-                if s:
-                    case_ids.add(s)
-                    id_hashes.add(_id_sha256(s))
-            for attr, dst in (
-                ("id_hashes", id_hashes),
-                ("family_id_hashes", id_hashes),
-                ("text_hashes", text_hashes),
-                ("text_fps", text_hashes),
-                ("image_hashes", image_hashes),
-                ("state_hashes", state_hashes),
-                ("sq_hashes", sq_hashes),
-            ):
-                dst.update(str(h).strip().lower() for h in (getattr(idx, attr, ()) or ()) if str(h).strip())
-
-    return {
-        "check_row": check_row_fn,
-        "case_ids": case_ids,
-        "id_hashes": id_hashes,
-        "text_hashes": text_hashes,
-        "image_hashes": image_hashes,
-        "state_hashes": state_hashes,
-        "sq_hashes": sq_hashes,
-    }
+    return probe
 
 
 def classify_row_exclusion(
@@ -490,8 +916,9 @@ def classify_row_exclusion(
     blocked_ids: Iterable[str] | None = None,
     blocked_hashes: Iterable[str] | None = None,
     _compiled_probe: Mapping[str, Any] | None = None,
+    base_dir: Path | None = None,
 ) -> tuple[bool, str | None, str]:
-    """Return `(excluded, reason, source_label)` enforcing row-level source, split, and eval-identity exclusions."""
+    """Return `(excluded, reason, source_label)` enforcing row-level source, split, and canonical eval-identity exclusions."""
     source_label = _extract_row_source_label(row)
 
     role = str(row.get("role") or "").strip().lower()
@@ -537,70 +964,46 @@ def classify_row_exclusion(
         )
 
     if probe is not None:
-        if probe["check_row"] is not None:
+        if probe.get("check_row") is not None:
             hit, fw_reason = probe["check_row"](row)
             if hit:
                 r = str(fw_reason or "eval_registry")
                 return True, (r if r.startswith("blocked_") else f"blocked_{r}"), source_label
 
-        cand_ids: list[str] = []
-        for id_k in ("id", "source_id", "row_id", "case_id", "item_id", "run_id", "uid", "example_id", "question_id", "family_id", "triplet_id"):
-            val = row.get(id_k)
-            if val is not None and str(val).strip():
-                sv = str(val).strip()
-                cand_ids.append(sv)
-                if ":" in sv:
-                    cand_ids.append(sv.rsplit(":", 1)[0])
-        ev = row.get("_evaluation")
-        if isinstance(ev, Mapping) and ev.get("run_id"):
-            cand_ids.append(str(ev["run_id"]).strip())
-
-        fw_hashes, fw_ids = _extract_row_fingerprints(row)
-        cand_ids.extend(fw_ids)
-        for cid in cand_ids:
-            if not cid:
-                continue
-            if cid in probe["case_ids"] or _id_sha256(cid) in probe["id_hashes"]:
+        idents = extract_canonical_row_identities(row, base_dir=base_dir)
+        for cid in idents["case_ids"]:
+            if cid in probe["case_ids"]:
                 return True, "blocked_eval_id", source_label
+        if idents["id_hashes"] & probe["id_hashes"] or idents["family_id_hashes"] & probe.get("family_id_hashes", set()):
+            return True, "blocked_eval_id", source_label
+        if idents["family_id_hashes"] & probe["id_hashes"]:
+            return True, "blocked_eval_id", source_label
 
-        row_hashes: set[str] = {h.lower() for h in fw_hashes if h}
-        state = row.get("state")
-        if state is not None:
-            fp = text_fingerprint(state)
-            if fp:
-                row_hashes.add(fp)
-            st_canon = json.dumps(_maybe_json_mapping(state), sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-            if len(st_canon) >= 16:
-                row_hashes.add(hashlib.sha256(normalize_text_for_hash(st_canon).encode("utf-8")).hexdigest())
-        for hk in ("text_hash", "state_hash", "sq_hash", "image_sha256", "image_raw_sha256"):
-            hv = row.get(hk)
-            if isinstance(hv, str) and hv.strip():
-                row_hashes.add(hv.strip().lower())
-        for qk in ("question", "instructions", "prompt"):
-            qv = row.get(qk)
-            if qv is not None:
-                fp = text_fingerprint(qv)
-                if fp:
-                    row_hashes.add(fp)
-                comb = f"{normalize_text_for_hash(state)} || {normalize_text_for_hash(qv)}"
-                fp_c = text_fingerprint(comb)
-                if fp_c:
-                    row_hashes.add(fp_c)
-
-        if row_hashes & (probe["text_hashes"] | probe["state_hashes"] | probe["sq_hashes"]):
+        if idents["state_hashes"] & probe["state_hashes"]:
             return True, "blocked_eval_hash", source_label
-
-        img_b, _, img_bl, _ = _extract_row_image_payloads(row)
-        cand_imgs = list(img_bl) if img_bl else ([img_b] if img_b is not None else [])
-        img_digests = {bytes_sha256(ib).lower() for ib in cand_imgs}
-        for hk in ("image_sha256", "image_raw_sha256"):
-            hv = row.get(hk)
-            if isinstance(hv, str) and hv.strip():
-                img_digests.add(hv.strip().lower())
-        if img_digests & probe["image_hashes"]:
+        if idents["sq_hashes"] & probe["sq_hashes"]:
+            return True, "blocked_eval_hash", source_label
+        if idents["text_hashes"] & (probe["text_hashes"] | probe["state_hashes"] | probe["sq_hashes"]):
+            return True, "blocked_eval_hash", source_label
+        if idents["image_hashes"] & probe["image_hashes"]:
             return True, "blocked_eval_hash", source_label
 
     return False, None, source_label
+
+
+def _per_source_summary_maps(by_source_out: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, int]]:
+    """Return positive-count per-source summary maps aligned to before-cap, after-cap, and cap-drop totals."""
+    return {
+        "admitted_before_cap_by_source": {
+            k: int(v["admitted_before_cap"]) for k, v in by_source_out.items() if int(v["admitted_before_cap"]) > 0
+        },
+        "admitted_after_cap_by_source": {
+            k: int(v["admitted_after_cap"]) for k, v in by_source_out.items() if int(v["admitted_after_cap"]) > 0
+        },
+        "dropped_by_cap_by_source": {
+            k: int(v["dropped_by_cap"]) for k, v in by_source_out.items() if int(v["dropped_by_cap"]) > 0
+        },
+    }
 
 
 def filter_excluded_training_rows(
@@ -609,44 +1012,75 @@ def filter_excluded_training_rows(
     blocked_eval_index: Any | None = None,
     blocked_ids: Iterable[str] | None = None,
     blocked_hashes: Iterable[str] | None = None,
+    max_rows: int = 0,
+    seed: int = 20261204,
+    base_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Filter candidate training/replay rows against mandatory source, split, and eval-identity exclusions."""
+    """Filter candidate training/replay rows against mandatory source, split, and canonical eval-identity exclusions."""
     probe = _compile_blocked_identity_probe(
         blocked_eval_index=blocked_eval_index,
         blocked_ids=blocked_ids,
         blocked_hashes=blocked_hashes,
     )
-    admitted_rows: list[dict[str, Any]] = []
+    admitted_pairs: list[tuple[str, dict[str, Any]]] = []
     dropped_by_reason: collections.Counter[str] = collections.Counter()
-    by_source: dict[str, dict[str, Any]] = {}
+    before_cap_counts: collections.Counter[str] = collections.Counter()
+    by_source_drops: dict[str, collections.Counter[str]] = {}
     total_scanned = 0
 
     for raw in rows:
         total_scanned += 1
-        excluded, reason, src = classify_row_exclusion(raw, _compiled_probe=probe)
-        entry = by_source.setdefault(src, {"admitted": 0, "dropped": 0, "dropped_by_reason": {}})
+        excluded, reason, src = classify_row_exclusion(raw, _compiled_probe=probe, base_dir=base_dir)
+        by_source_drops.setdefault(src, collections.Counter())
         if excluded:
             r_key = str(reason or "excluded")
-            entry["dropped"] += 1
-            entry["dropped_by_reason"][r_key] = int(entry["dropped_by_reason"].get(r_key, 0)) + 1
+            by_source_drops[src][r_key] += 1
             dropped_by_reason[r_key] += 1
             continue
-        entry["admitted"] += 1
-        admitted_rows.append(dict(raw))
+        before_cap_counts[src] += 1
+        admitted_pairs.append((src, dict(raw)))
+
+    pre_cap_total = len(admitted_pairs)
+    if int(max_rows) > 0 and len(admitted_pairs) > int(max_rows):
+        rng = random.Random(int(seed))
+        rng.shuffle(admitted_pairs)
+        admitted_pairs = admitted_pairs[: int(max_rows)]
+
+    after_cap_counts = collections.Counter(src for src, _ in admitted_pairs)
+    admitted_rows = [row for _, row in admitted_pairs]
+
+    by_source_out: dict[str, dict[str, Any]] = {}
+    for src in sorted(by_source_drops):
+        b_cnt = int(before_cap_counts.get(src, 0))
+        a_cnt = int(after_cap_counts.get(src, 0))
+        drops = dict(sorted(by_source_drops[src].items()))
+        by_source_out[src] = {
+            "admitted_before_cap": b_cnt,
+            "admitted_after_cap": a_cnt,
+            "admitted": a_cnt,
+            "dropped_by_cap": b_cnt - a_cnt,
+            "dropped": int(sum(drops.values())),
+            "dropped_by_reason": drops,
+        }
 
     audit = {
         "total_scanned": total_scanned,
+        "admitted_before_cap": pre_cap_total,
+        "admitted_after_cap": len(admitted_rows),
         "admitted": len(admitted_rows),
+        "dropped_by_cap": pre_cap_total - len(admitted_rows),
         "dropped": int(sum(dropped_by_reason.values())),
         "dropped_by_reason": dict(sorted(dropped_by_reason.items())),
-        "by_source": {k: by_source[k] for k in sorted(by_source)},
+        **_per_source_summary_maps(by_source_out),
+        "by_source": by_source_out,
     }
     return admitted_rows, audit
 
 
 def aggregate_exclusion_audits(audits: Mapping[str, Mapping[str, Any] | None]) -> dict[str, Any]:
-    """Aggregate per-stream `(admitted, dropped, dropped_by_reason, by_source)` into a single manifest summary."""
-    total_admitted = 0
+    """Aggregate per-stream `(admitted_before_cap, admitted_after_cap, dropped_by_cap, dropped, dropped_by_reason, by_source)` cleanly."""
+    total_before_cap = 0
+    total_after_cap = 0
     total_dropped = 0
     dropped_by_reason: collections.Counter[str] = collections.Counter()
     by_source: dict[str, dict[str, Any]] = {}
@@ -655,28 +1089,60 @@ def aggregate_exclusion_audits(audits: Mapping[str, Mapping[str, Any] | None]) -
     for stream_name, a in audits.items():
         if not a:
             continue
+        a_after = int(a.get("admitted_after_cap", a.get("admitted", 0)))
+        a_before = int(a.get("admitted_before_cap", a_after))
+        a_cap_drop = int(a.get("dropped_by_cap", max(0, a_before - a_after)))
+        a_drop = int(a.get("dropped", 0))
         streams[stream_name] = {
-            "admitted": int(a.get("admitted", 0)),
-            "dropped": int(a.get("dropped", 0)),
+            "admitted_before_cap": a_before,
+            "admitted_after_cap": a_after,
+            "admitted": a_after,
+            "dropped_by_cap": a_cap_drop,
+            "dropped": a_drop,
             "dropped_by_reason": dict(a.get("dropped_by_reason") or {}),
+            "admitted_before_cap_by_source": dict(a.get("admitted_before_cap_by_source") or {}),
+            "admitted_after_cap_by_source": dict(a.get("admitted_after_cap_by_source") or {}),
+            "dropped_by_cap_by_source": dict(a.get("dropped_by_cap_by_source") or {}),
             "by_source": dict(a.get("by_source") or {}),
         }
-        total_admitted += int(a.get("admitted", 0))
-        total_dropped += int(a.get("dropped", 0))
+        total_before_cap += a_before
+        total_after_cap += a_after
+        total_dropped += a_drop
         for rk, rv in (a.get("dropped_by_reason") or {}).items():
             dropped_by_reason[str(rk)] += int(rv)
         for sk, sv in (a.get("by_source") or {}).items():
-            dst = by_source.setdefault(str(sk), {"admitted": 0, "dropped": 0, "dropped_by_reason": {}})
-            dst["admitted"] += int(sv.get("admitted", 0))
+            s_after = int(sv.get("admitted_after_cap", sv.get("admitted", 0)))
+            s_before = int(sv.get("admitted_before_cap", s_after))
+            s_cap_drop = int(sv.get("dropped_by_cap", max(0, s_before - s_after)))
+            dst = by_source.setdefault(
+                str(sk),
+                {
+                    "admitted_before_cap": 0,
+                    "admitted_after_cap": 0,
+                    "admitted": 0,
+                    "dropped_by_cap": 0,
+                    "dropped": 0,
+                    "dropped_by_reason": {},
+                },
+            )
+            dst["admitted_before_cap"] += s_before
+            dst["admitted_after_cap"] += s_after
+            dst["admitted"] += s_after
+            dst["dropped_by_cap"] += s_cap_drop
             dst["dropped"] += int(sv.get("dropped", 0))
             for rk, rv in (sv.get("dropped_by_reason") or {}).items():
                 dst["dropped_by_reason"][str(rk)] = int(dst["dropped_by_reason"].get(str(rk), 0)) + int(rv)
 
+    by_source_sorted = {k: by_source[k] for k in sorted(by_source)}
     return {
-        "admitted": total_admitted,
+        "admitted_before_cap": total_before_cap,
+        "admitted_after_cap": total_after_cap,
+        "admitted": total_after_cap,
+        "dropped_by_cap": total_before_cap - total_after_cap,
         "dropped": total_dropped,
         "dropped_by_reason": dict(sorted(dropped_by_reason.items())),
-        "by_source": {k: by_source[k] for k in sorted(by_source)},
+        **_per_source_summary_maps(by_source_sorted),
+        "by_source": by_source_sorted,
         "streams": streams,
     }
 
@@ -987,6 +1453,29 @@ def resolve_parquet_files(patterns: Sequence[str | Path]) -> list[Path]:
     return out
 
 
+def _build_capped_by_source(
+    *,
+    by_source_drops: Mapping[str, collections.Counter[str]],
+    before_cap_counts: collections.Counter[str],
+    after_cap_counts: collections.Counter[str],
+) -> dict[str, dict[str, Any]]:
+    all_sources = sorted(set(by_source_drops) | set(before_cap_counts) | set(after_cap_counts))
+    out: dict[str, dict[str, Any]] = {}
+    for src in all_sources:
+        b_cnt = int(before_cap_counts.get(src, 0))
+        a_cnt = int(after_cap_counts.get(src, 0))
+        drops = dict(sorted((by_source_drops.get(src) or {}).items()))
+        out[src] = {
+            "admitted_before_cap": b_cnt,
+            "admitted_after_cap": a_cnt,
+            "admitted": a_cnt,
+            "dropped_by_cap": b_cnt - a_cnt,
+            "dropped": int(sum(drops.values())),
+            "dropped_by_reason": drops,
+        }
+    return out
+
+
 def load_qwen4_kd_parquet_rows(
     parquet_patterns: Sequence[str | Path],
     *,
@@ -1001,7 +1490,7 @@ def load_qwen4_kd_parquet_rows(
     blocked_ids: Iterable[str] | None = None,
     blocked_hashes: Iterable[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Load and audit `qwen4_35b_a3b_50k` Parquet rows with fail-closed source, split, eval-ID, & `cot_trace` isolation."""
+    """Load and audit `qwen4_35b_a3b_50k` Parquet rows with fail-closed source, split, canonical eval-ID, & `cot_trace` isolation."""
     import pyarrow.parquet as pq
 
     files = resolve_parquet_files(parquet_patterns)
@@ -1014,23 +1503,14 @@ def load_qwen4_kd_parquet_rows(
         blocked_ids=blocked_ids,
         blocked_hashes=blocked_hashes,
     )
-    raw_candidates: list[dict[str, Any]] = []
+    candidates_meta: list[tuple[str, bool, bool, dict[str, Any]]] = []
     skipped: collections.Counter[str] = collections.Counter()
     dropped_by_reason: collections.Counter[str] = collections.Counter()
-    by_source: dict[str, dict[str, Any]] = {}
-    by_kind: collections.Counter[str] = collections.Counter()
-    by_kd_mode: collections.Counter[str] = collections.Counter()
-    max_num_options = 0
-    with_logits = 0
-    probs_only = 0
-    disagree_cnt = 0
-    cot_withheld = 0
-    multi_img_rows = 0
+    by_source_drops: dict[str, collections.Counter[str]] = {}
+    before_cap_counts: collections.Counter[str] = collections.Counter()
 
     def _record_drop(src: str, reason: str) -> None:
-        entry = by_source.setdefault(src, {"admitted": 0, "dropped": 0, "dropped_by_reason": {}})
-        entry["dropped"] += 1
-        entry["dropped_by_reason"][reason] = int(entry["dropped_by_reason"].get(reason, 0)) + 1
+        by_source_drops.setdefault(src, collections.Counter())[reason] += 1
         dropped_by_reason[reason] += 1
         skipped[reason] += 1
 
@@ -1041,14 +1521,18 @@ def load_qwen4_kd_parquet_rows(
         pf = pq.ParquetFile(str(fp))
         for batch in pf.iter_batches(batch_size=2048):
             for raw in batch.to_pylist():
-                img_b, _, img_bl, img_pl = _extract_row_image_payloads(raw)
+                img_b, _, img_bl, img_pl = _extract_row_image_payloads(raw, pack_dir=fp.parent)
                 has_media = bool(img_b is not None or img_bl or img_pl)
                 row_mod = str(raw.get("modality") or ("vision" if has_media else "text")).strip().lower()
                 if want_mod is not None and row_mod != want_mod:
                     skipped["modality_filtered"] += 1
                     continue
 
-                excluded, excl_reason, src_label = classify_row_exclusion(raw, _compiled_probe=probe)
+                excluded, excl_reason, src_label = classify_row_exclusion(
+                    raw,
+                    _compiled_probe=probe,
+                    base_dir=fp.parent,
+                )
                 if excluded:
                     _record_drop(src_label, str(excl_reason or "excluded"))
                     continue
@@ -1064,36 +1548,61 @@ def load_qwen4_kd_parquet_rows(
                     _record_drop(src_label, reason)
                     continue
 
-                src_entry = by_source.setdefault(src_label, {"admitted": 0, "dropped": 0, "dropped_by_reason": {}})
-                src_entry["admitted"] += 1
-                if str(raw.get("cot_trace") or "").strip():
-                    cot_withheld += 1
-                if adapted.get("teacher_logits"):
-                    with_logits += 1
-                elif adapted.get("teacher_probs"):
-                    probs_only += 1
-                if adapted.get("teacher_agrees_with_gold") is False:
-                    disagree_cnt += 1
-                by_kind[str(adapted.get("question_type") or "unknown")] += 1
-                by_kd_mode[str(adapted.get("kd_mode") or "unknown")] += 1
-                max_num_options = max(max_num_options, int(adapted.get("num_options") or 0))
-                if len(img_bl) > 1 or len(img_pl) > 1:
-                    multi_img_rows += 1
-                raw_candidates.append(adapted)
+                by_source_drops.setdefault(src_label, collections.Counter())
+                before_cap_counts[src_label] += 1
+                had_cot = bool(str(raw.get("cot_trace") or "").strip())
+                is_multi_img = len(img_bl) > 1 or len(img_pl) > 1
+                candidates_meta.append((src_label, had_cot, is_multi_img, adapted))
 
-    pre_cap_admitted = len(raw_candidates)
-    if int(max_rows) > 0 and len(raw_candidates) > int(max_rows):
+    pre_cap_admitted = len(candidates_meta)
+    if int(max_rows) > 0 and len(candidates_meta) > int(max_rows):
         rng = random.Random(int(seed))
-        rng.shuffle(raw_candidates)
-        raw_candidates = raw_candidates[: int(max_rows)]
+        rng.shuffle(candidates_meta)
+        candidates_meta = candidates_meta[: int(max_rows)]
 
+    after_cap_counts: collections.Counter[str] = collections.Counter()
+    by_kind: collections.Counter[str] = collections.Counter()
+    by_kd_mode: collections.Counter[str] = collections.Counter()
+    max_num_options = 0
+    with_logits = 0
+    probs_only = 0
+    disagree_cnt = 0
+    cot_withheld = 0
+    multi_img_rows = 0
+    raw_candidates: list[dict[str, Any]] = []
+
+    for src_label, had_cot, is_multi_img, adapted in candidates_meta:
+        after_cap_counts[src_label] += 1
+        if had_cot:
+            cot_withheld += 1
+        if adapted.get("teacher_logits"):
+            with_logits += 1
+        elif adapted.get("teacher_probs"):
+            probs_only += 1
+        if adapted.get("teacher_agrees_with_gold") is False:
+            disagree_cnt += 1
+        by_kind[str(adapted.get("question_type") or "unknown")] += 1
+        by_kd_mode[str(adapted.get("kd_mode") or "unknown")] += 1
+        max_num_options = max(max_num_options, int(adapted.get("num_options") or 0))
+        if is_multi_img:
+            multi_img_rows += 1
+        raw_candidates.append(adapted)
+
+    by_source_out = _build_capped_by_source(
+        by_source_drops=by_source_drops,
+        before_cap_counts=before_cap_counts,
+        after_cap_counts=after_cap_counts,
+    )
     stats: dict[str, Any] = {
         "files": [str(f) for f in files],
         "admitted": len(raw_candidates),
         "admitted_before_cap": pre_cap_admitted,
+        "admitted_after_cap": len(raw_candidates),
+        "dropped_by_cap": pre_cap_admitted - len(raw_candidates),
         "dropped": int(sum(dropped_by_reason.values())),
         "dropped_by_reason": dict(sorted(dropped_by_reason.items())),
-        "by_source": {k: by_source[k] for k in sorted(by_source)},
+        **_per_source_summary_maps(by_source_out),
+        "by_source": by_source_out,
         "skipped": dict(skipped),
         "by_kind": dict(by_kind),
         "by_kd_mode": dict(by_kd_mode),
@@ -1116,7 +1625,7 @@ def load_replay_parquet_rows(
     blocked_ids: Iterable[str] | None = None,
     blocked_hashes: Iterable[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Load baseline/High-K replay Parquet rows while enforcing fail-closed path & row-level firewall exclusions."""
+    """Load baseline/High-K replay Parquet rows while enforcing fail-closed path & canonical row-level firewall exclusions."""
     import pyarrow.parquet as pq
 
     files = resolve_parquet_files(parquet_patterns)
@@ -1128,9 +1637,10 @@ def load_replay_parquet_rows(
         blocked_ids=blocked_ids,
         blocked_hashes=blocked_hashes,
     )
-    admitted_rows: list[dict[str, Any]] = []
+    admitted_pairs: list[tuple[str, dict[str, Any]]] = []
     dropped_by_reason: collections.Counter[str] = collections.Counter()
-    by_source: dict[str, dict[str, Any]] = {}
+    by_source_drops: dict[str, collections.Counter[str]] = {}
+    before_cap_counts: collections.Counter[str] = collections.Counter()
     total_scanned = 0
 
     for fp in files:
@@ -1141,36 +1651,197 @@ def load_replay_parquet_rows(
         for batch in pf.iter_batches(batch_size=2048):
             for raw in batch.to_pylist():
                 total_scanned += 1
-                excluded, excl_reason, src_label = classify_row_exclusion(raw, _compiled_probe=probe)
-                entry = by_source.setdefault(src_label, {"admitted": 0, "dropped": 0, "dropped_by_reason": {}})
+                excluded, excl_reason, src_label = classify_row_exclusion(
+                    raw,
+                    _compiled_probe=probe,
+                    base_dir=fp.parent,
+                )
+                by_source_drops.setdefault(src_label, collections.Counter())
                 if excluded:
                     r_key = str(excl_reason or "excluded")
-                    entry["dropped"] += 1
-                    entry["dropped_by_reason"][r_key] = int(entry["dropped_by_reason"].get(r_key, 0)) + 1
+                    by_source_drops[src_label][r_key] += 1
                     dropped_by_reason[r_key] += 1
                     continue
-                entry["admitted"] += 1
+                before_cap_counts[src_label] += 1
                 out_row = dict(raw)
                 if "cot_trace" in out_row:
                     out_row["cot_trace"] = ""
-                admitted_rows.append(out_row)
+                admitted_pairs.append((src_label, out_row))
 
-    pre_cap_admitted = len(admitted_rows)
-    if int(max_rows) > 0 and len(admitted_rows) > int(max_rows):
+    pre_cap_admitted = len(admitted_pairs)
+    if int(max_rows) > 0 and len(admitted_pairs) > int(max_rows):
         rng = random.Random(int(seed))
-        rng.shuffle(admitted_rows)
-        admitted_rows = admitted_rows[: int(max_rows)]
+        rng.shuffle(admitted_pairs)
+        admitted_pairs = admitted_pairs[: int(max_rows)]
 
+    after_cap_counts = collections.Counter(src for src, _ in admitted_pairs)
+    admitted_rows = [row for _, row in admitted_pairs]
+    by_source_out = _build_capped_by_source(
+        by_source_drops=by_source_drops,
+        before_cap_counts=before_cap_counts,
+        after_cap_counts=after_cap_counts,
+    )
     stats: dict[str, Any] = {
         "files": [str(f) for f in files],
         "total_scanned": total_scanned,
         "admitted": len(admitted_rows),
         "admitted_before_cap": pre_cap_admitted,
+        "admitted_after_cap": len(admitted_rows),
+        "dropped_by_cap": pre_cap_admitted - len(admitted_rows),
         "dropped": int(sum(dropped_by_reason.values())),
         "dropped_by_reason": dict(sorted(dropped_by_reason.items())),
-        "by_source": {k: by_source[k] for k in sorted(by_source)},
+        **_per_source_summary_maps(by_source_out),
+        "by_source": by_source_out,
     }
     return admitted_rows, stats
+
+
+def add_holdout_firewall_args(
+    p: argparse.ArgumentParser,
+    *,
+    default_cert_manifests: Sequence[Path] = (DEFAULT_HOLDOUT_MANIFEST_PATHS["cert_suite_v2_needle_32k"],),
+) -> None:
+    """Attach canonical fail-closed holdout firewall and no-compute preflight CLI options."""
+    p.add_argument(
+        "--eval-firewall",
+        type=Path,
+        default=DEFAULT_HOLDOUT_MANIFEST_PATHS["eval_firewall"],
+        help="Path to eval_firewall_v1.json (required unless --allow-unprotected-no-firewall).",
+    )
+    p.add_argument(
+        "--fixed1k",
+        type=Path,
+        default=DEFAULT_HOLDOUT_MANIFEST_PATHS["fixed1k"],
+        help="Path to fixed-1k.jsonl(.gz) holdout manifest (required unless --allow-unprotected-no-firewall).",
+    )
+    p.add_argument(
+        "--sealed-gate",
+        type=Path,
+        default=DEFAULT_HOLDOUT_MANIFEST_PATHS["sealed_gate"],
+        help="Path to sealed_gate.jsonl holdout manifest (required unless --allow-unprotected-no-firewall).",
+    )
+    p.add_argument(
+        "--cert-manifest",
+        type=Path,
+        action="append",
+        default=None,
+        help="Cert suite holdout manifest(s) (defaults to fleet cert_suite_v2 manifests).",
+    )
+    p.add_argument("--blocked-manifest", type=Path, action="append", default=[], help="Extra blocked eval manifest(s).")
+    p.add_argument("--blocked-id", action="append", default=[], help="Explicit blocked eval row IDs.")
+    p.add_argument("--blocked-hash", action="append", default=[], help="Explicit blocked eval text/image hashes.")
+    p.add_argument(
+        "--allow-unprotected-no-firewall",
+        action="store_true",
+        default=False,
+        help="Diagnostic-only override disabling mandatory holdout registries.",
+    )
+    p.add_argument(
+        "--preflight-audit",
+        "--check-firewall-only",
+        dest="preflight_audit",
+        action="store_true",
+        default=False,
+        help="Verify holdout registries, SHA-256 input files, and run full row-level/identity exclusions with zero GPU/torch model load.",
+    )
+    p.set_defaults(_default_cert_manifests=[Path(x) for x in default_cert_manifests])
+
+
+def resolve_configured_holdout_specs(args: argparse.Namespace) -> dict[str, Path]:
+    """Return mapping of ALL configured holdout registries from default or overridden CLI args."""
+    specs: dict[str, Path] = {}
+    if getattr(args, "eval_firewall", None) is not None:
+        specs["eval_firewall"] = Path(args.eval_firewall).expanduser()
+    if getattr(args, "fixed1k", None) is not None:
+        specs["fixed1k"] = Path(args.fixed1k).expanduser()
+    if getattr(args, "sealed_gate", None) is not None:
+        specs["sealed_gate"] = Path(args.sealed_gate).expanduser()
+    cert_list = getattr(args, "cert_manifest", None)
+    if cert_list is None:
+        cert_list = getattr(args, "_default_cert_manifests", [DEFAULT_HOLDOUT_MANIFEST_PATHS["cert_suite_v2_needle_32k"]])
+    for i, cp in enumerate(cert_list or ()):
+        if cp is not None:
+            specs[f"cert_manifest_{i}"] = Path(cp).expanduser()
+    for i, bp in enumerate(getattr(args, "blocked_manifest", None) or ()):
+        if bp is not None:
+            specs[f"blocked_manifest_{i}"] = Path(bp).expanduser()
+    return specs
+
+
+def has_explicit_holdout_override(args: argparse.Namespace) -> bool:
+    """Return True if any non-default holdout CLI flag was explicitly provided."""
+    return bool(
+        getattr(args, "blocked_manifest", None)
+        or getattr(args, "blocked_id", None)
+        or getattr(args, "blocked_hash", None)
+        or getattr(args, "cert_manifest", None) is not None
+        or getattr(args, "eval_firewall", None) != DEFAULT_HOLDOUT_MANIFEST_PATHS["eval_firewall"]
+        or getattr(args, "fixed1k", None) != DEFAULT_HOLDOUT_MANIFEST_PATHS["fixed1k"]
+        or getattr(args, "sealed_gate", None) != DEFAULT_HOLDOUT_MANIFEST_PATHS["sealed_gate"]
+    )
+
+
+def build_mandatory_holdout_probe_from_args(args: argparse.Namespace) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Build and fail-closed validate the mandatory holdout probe across ALL configured holdout registries."""
+    if bool(getattr(args, "allow_unprotected_no_firewall", False)):
+        return None, {"unprotected_override": True}
+    specs = resolve_configured_holdout_specs(args)
+    probe = build_holdout_identity_probe(
+        specs,
+        blocked_ids=getattr(args, "blocked_id", None),
+        blocked_hashes=getattr(args, "blocked_hash", None),
+        allow_unprotected_no_firewall=False,
+    )
+    assert probe is not None
+    return probe, dict(probe.get("registries") or {})
+
+
+def compute_input_files_sha256(paths: Sequence[str | Path]) -> dict[str, str]:
+    """Compute SHA-256 digests for all distinct resolved input files."""
+    out: dict[str, str] = {}
+    seen: set[Path] = set()
+    for raw in paths:
+        p = Path(raw).expanduser()
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out[str(p)] = file_sha256(p)
+    return out
+
+
+def build_preflight_audit_report(
+    *,
+    entry_point: str,
+    input_files: Sequence[str | Path],
+    firewall_registries: Mapping[str, Any],
+    stream_audits: Mapping[str, Mapping[str, Any] | None],
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble uniform JSON report for `--preflight-audit` / `--check-firewall-only` runs."""
+    combined = aggregate_exclusion_audits(stream_audits)
+    report: dict[str, Any] = {
+        "preflight_audit": True,
+        "entry_point": str(entry_point),
+        "input_files_sha256": compute_input_files_sha256(input_files),
+        "firewall_registries": dict(firewall_registries),
+        "admitted_before_cap": combined["admitted_before_cap"],
+        "admitted_after_cap": combined["admitted_after_cap"],
+        "dropped_by_cap": combined["dropped_by_cap"],
+        "dropped": combined["dropped"],
+        "admitted_before_cap_by_source": combined["admitted_before_cap_by_source"],
+        "admitted_after_cap_by_source": combined["admitted_after_cap_by_source"],
+        "dropped_by_cap_by_source": combined["dropped_by_cap_by_source"],
+        "dropped_by_reason": combined["dropped_by_reason"],
+        "by_source": combined["by_source"],
+        "streams": combined["streams"],
+        "exclusion_audit": combined,
+    }
+    if extra:
+        report.update(extra)
+    return report
 
 
 def _find_forbidden_herb380m_paths(obj: Any, prefix: str = "") -> list[str]:
