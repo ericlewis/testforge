@@ -1,0 +1,2138 @@
+{
+  "preflight_audit": true,
+  "gate_pass": true,
+  "gate_failure_reasons": [],
+  "entry_point": "scripts/train_qwen4_clef.py",
+  "registry_digests": {
+    "cert_manifest_0": "a6c531aceead82b7fca4d082ddeb722c918d5e0d4693f0b0c6969edc25a3ac3d",
+    "eval_firewall": "42af626e3db7a3b2228a6d1ab1fd2845699f0a66c94e3cbb0ea04d33e79c23e1",
+    "fixed1k": "387109a29e695a5dc7ac1169dd4acc739712f5cdb0ee4c8775e7e1b35e9a45f5",
+    "sealed_gate": "4d49fc98987bd3502ef29145c445568a806a3ea2793db45d9068f6f95c85f20c"
+  },
+  "input_files_sha256": {
+    "/dev/shm/kd_50k/qwen4_35b_a3b_text_10k_snap.parquet": "bded5c44bad55a313f7bbd4efae98a7d9a838f731db27fdaf013b9bee16ad48a",
+    "/dev/shm/kd_50k/qwen4_35b_a3b_vqa_25k.parquet": "94e18b481ca698a8cb0f7fe840c060d55d830b16da9af221756ced2f4b86dd3f"
+  },
+  "firewall_registries": {
+    "eval_firewall": {
+      "rows": 61787,
+      "id_hashes_added": 23135,
+      "text_hashes_added": 38652,
+      "state_hashes_added": 0,
+      "sq_hashes_added": 0,
+      "image_hashes_added": 0,
+      "total_identities_added": 61787,
+      "path": "/root/bucket/eval_harness/eval_firewall_v1.json",
+      "sha256": "42af626e3db7a3b2228a6d1ab1fd2845699f0a66c94e3cbb0ea04d33e79c23e1"
+    },
+    "fixed1k": {
+      "path": "/root/bucket/eval_harness/eval/fixed-1k.jsonl.gz",
+      "sha256": "387109a29e695a5dc7ac1169dd4acc739712f5cdb0ee4c8775e7e1b35e9a45f5",
+      "rows": 1000,
+      "id_hashes_added": 2239,
+      "text_hashes_added": 15401,
+      "state_hashes_added": 527,
+      "sq_hashes_added": 7546,
+      "image_hashes_added": 0,
+      "total_identities_added": 25713
+    },
+    "sealed_gate": {
+      "path": "/root/bucket/eval_harness/eval_invariance_gate_v1/sealed_gate.jsonl",
+      "sha256": "4d49fc98987bd3502ef29145c445568a806a3ea2793db45d9068f6f95c85f20c",
+      "rows": 2250,
+      "id_hashes_added": 2500,
+      "text_hashes_added": 3737,
+      "state_hashes_added": 800,
+      "sq_hashes_added": 1050,
+      "image_hashes_added": 0,
+      "total_identities_added": 8337
+    },
+    "cert_manifest_0": {
+      "path": "/root/bucket/eval_harness/cert_suite_v2/needle_32k_cert_v2_manifest.jsonl",
+      "sha256": "a6c531aceead82b7fca4d082ddeb722c918d5e0d4693f0b0c6969edc25a3ac3d",
+      "rows": 240,
+      "id_hashes_added": 480,
+      "text_hashes_added": 0,
+      "state_hashes_added": 0,
+      "sq_hashes_added": 0,
+      "image_hashes_added": 0,
+      "total_identities_added": 720
+    }
+  },
+  "admitted_before_cap": 35717,
+  "admitted_after_cap": 35717,
+  "dropped_by_cap": 0,
+  "dropped": 0,
+  "admitted_before_cap_by_source": {
+    "Cloudflare/clairic-flash:causal_dag": 4,
+    "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+    "ai2_arc-challenge_train": 104,
+    "ai2_arc-easy_train": 194,
+    "aokvqa_train_r1": 5720,
+    "aqua_rat_train": 569,
+    "cais/mmlu": 2049,
+    "cauldron_locnar_r1": 1576,
+    "cauldron_tallyqa_r1": 1218,
+    "cauldron_textcaps_r1": 1726,
+    "chartqa_train_r1": 1748,
+    "docvqa_train_r1": 6704,
+    "google-research-datasets/mbpp": 43,
+    "gsm8k_train_synth_mcq": 317,
+    "nvidia/HelpSteer2": 353,
+    "openai/gsm8k": 344,
+    "qasc_train": 458,
+    "qiaojin/PubMedQA": 126,
+    "race_train_fb": 1027,
+    "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+    "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+    "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+    "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+    "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+    "synthetic-internal/causal_counterfactual/energy_grid": 1,
+    "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+    "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+    "synthetic-internal/causal_counterfactual/saas_growth": 3,
+    "synthetic-internal/causal_counterfactual/supply_chain": 4,
+    "synthetic-internal/causal_dag/edtech_learning": 1,
+    "synthetic-internal/causal_scm/agriculture_yield": 64,
+    "synthetic-internal/causal_scm/clinical_operations": 74,
+    "synthetic-internal/causal_scm/distributed_systems": 24,
+    "synthetic-internal/causal_scm/ecommerce_search": 63,
+    "synthetic-internal/causal_scm/edtech_learning": 80,
+    "synthetic-internal/causal_scm/energy_grid": 42,
+    "synthetic-internal/causal_scm/fintech_risk": 35,
+    "synthetic-internal/causal_scm/manufacturing_qa": 59,
+    "synthetic-internal/causal_scm/saas_growth": 98,
+    "synthetic-internal/causal_scm/supply_chain": 73,
+    "synthetic-internal/clinical_trial_nli": 543,
+    "synthetic-internal/python_trace/comprehension_filter": 131,
+    "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+    "synthetic-internal/python_trace/generator_exhaustion": 206,
+    "synthetic-internal/python_trace/list_aliasing_copy": 198,
+    "synthetic-internal/python_trace/mutable_default_arg": 40,
+    "synthetic-internal/python_trace/string_stride_slice": 243,
+    "synthetic-internal/python_trace/try_except_else_finally": 40,
+    "synthetic_math_mcq_v39/age_offset": 269,
+    "synthetic_math_mcq_v39/discount_tax": 231,
+    "synthetic_math_mcq_v39/inventory_flow": 242,
+    "synthetic_math_mcq_v39/overtime_pay": 232,
+    "synthetic_math_mcq_v39/perimeter_cost": 207,
+    "synthetic_math_mcq_v39/ratio_mix": 211,
+    "synthetic_math_mcq_v39/receipt_change": 265,
+    "synthetic_math_mcq_v39/shift_throughput": 244,
+    "synthetic_math_mcq_v39/split_reserve": 243,
+    "synthetic_math_mcq_v39/sum_diff_target": 216,
+    "synthetic_math_mcq_v39/travel_legs": 241,
+    "synthetic_math_mcq_v39/weighted_avg": 230,
+    "textvqa_train_r1": 6307,
+    "vllm-sr/router-signal-suite:k-qa": 31,
+    "vllm-sr/router-signal-suite:webinstruct": 58
+  },
+  "admitted_after_cap_by_source": {
+    "Cloudflare/clairic-flash:causal_dag": 4,
+    "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+    "ai2_arc-challenge_train": 104,
+    "ai2_arc-easy_train": 194,
+    "aokvqa_train_r1": 5720,
+    "aqua_rat_train": 569,
+    "cais/mmlu": 2049,
+    "cauldron_locnar_r1": 1576,
+    "cauldron_tallyqa_r1": 1218,
+    "cauldron_textcaps_r1": 1726,
+    "chartqa_train_r1": 1748,
+    "docvqa_train_r1": 6704,
+    "google-research-datasets/mbpp": 43,
+    "gsm8k_train_synth_mcq": 317,
+    "nvidia/HelpSteer2": 353,
+    "openai/gsm8k": 344,
+    "qasc_train": 458,
+    "qiaojin/PubMedQA": 126,
+    "race_train_fb": 1027,
+    "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+    "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+    "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+    "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+    "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+    "synthetic-internal/causal_counterfactual/energy_grid": 1,
+    "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+    "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+    "synthetic-internal/causal_counterfactual/saas_growth": 3,
+    "synthetic-internal/causal_counterfactual/supply_chain": 4,
+    "synthetic-internal/causal_dag/edtech_learning": 1,
+    "synthetic-internal/causal_scm/agriculture_yield": 64,
+    "synthetic-internal/causal_scm/clinical_operations": 74,
+    "synthetic-internal/causal_scm/distributed_systems": 24,
+    "synthetic-internal/causal_scm/ecommerce_search": 63,
+    "synthetic-internal/causal_scm/edtech_learning": 80,
+    "synthetic-internal/causal_scm/energy_grid": 42,
+    "synthetic-internal/causal_scm/fintech_risk": 35,
+    "synthetic-internal/causal_scm/manufacturing_qa": 59,
+    "synthetic-internal/causal_scm/saas_growth": 98,
+    "synthetic-internal/causal_scm/supply_chain": 73,
+    "synthetic-internal/clinical_trial_nli": 543,
+    "synthetic-internal/python_trace/comprehension_filter": 131,
+    "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+    "synthetic-internal/python_trace/generator_exhaustion": 206,
+    "synthetic-internal/python_trace/list_aliasing_copy": 198,
+    "synthetic-internal/python_trace/mutable_default_arg": 40,
+    "synthetic-internal/python_trace/string_stride_slice": 243,
+    "synthetic-internal/python_trace/try_except_else_finally": 40,
+    "synthetic_math_mcq_v39/age_offset": 269,
+    "synthetic_math_mcq_v39/discount_tax": 231,
+    "synthetic_math_mcq_v39/inventory_flow": 242,
+    "synthetic_math_mcq_v39/overtime_pay": 232,
+    "synthetic_math_mcq_v39/perimeter_cost": 207,
+    "synthetic_math_mcq_v39/ratio_mix": 211,
+    "synthetic_math_mcq_v39/receipt_change": 265,
+    "synthetic_math_mcq_v39/shift_throughput": 244,
+    "synthetic_math_mcq_v39/split_reserve": 243,
+    "synthetic_math_mcq_v39/sum_diff_target": 216,
+    "synthetic_math_mcq_v39/travel_legs": 241,
+    "synthetic_math_mcq_v39/weighted_avg": 230,
+    "textvqa_train_r1": 6307,
+    "vllm-sr/router-signal-suite:k-qa": 31,
+    "vllm-sr/router-signal-suite:webinstruct": 58
+  },
+  "dropped_by_cap_by_source": {},
+  "dropped_by_reason": {},
+  "by_source": {
+    "Cloudflare/clairic-flash:causal_dag": {
+      "admitted_before_cap": 4,
+      "admitted_after_cap": 4,
+      "admitted": 4,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "Cloudflare/clairic-flash:sci_clinical_nli": {
+      "admitted_before_cap": 10,
+      "admitted_after_cap": 10,
+      "admitted": 10,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "ai2_arc-challenge_train": {
+      "admitted_before_cap": 104,
+      "admitted_after_cap": 104,
+      "admitted": 104,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "ai2_arc-easy_train": {
+      "admitted_before_cap": 194,
+      "admitted_after_cap": 194,
+      "admitted": 194,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "aokvqa_train_r1": {
+      "admitted_before_cap": 5720,
+      "admitted_after_cap": 5720,
+      "admitted": 5720,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "aqua_rat_train": {
+      "admitted_before_cap": 569,
+      "admitted_after_cap": 569,
+      "admitted": 569,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "cais/mmlu": {
+      "admitted_before_cap": 2049,
+      "admitted_after_cap": 2049,
+      "admitted": 2049,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "cauldron_locnar_r1": {
+      "admitted_before_cap": 1576,
+      "admitted_after_cap": 1576,
+      "admitted": 1576,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "cauldron_tallyqa_r1": {
+      "admitted_before_cap": 1218,
+      "admitted_after_cap": 1218,
+      "admitted": 1218,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "cauldron_textcaps_r1": {
+      "admitted_before_cap": 1726,
+      "admitted_after_cap": 1726,
+      "admitted": 1726,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "chartqa_train_r1": {
+      "admitted_before_cap": 1748,
+      "admitted_after_cap": 1748,
+      "admitted": 1748,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "docvqa_train_r1": {
+      "admitted_before_cap": 6704,
+      "admitted_after_cap": 6704,
+      "admitted": 6704,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "google-research-datasets/mbpp": {
+      "admitted_before_cap": 43,
+      "admitted_after_cap": 43,
+      "admitted": 43,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "gsm8k_train_synth_mcq": {
+      "admitted_before_cap": 317,
+      "admitted_after_cap": 317,
+      "admitted": 317,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "nvidia/HelpSteer2": {
+      "admitted_before_cap": 353,
+      "admitted_after_cap": 353,
+      "admitted": 353,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "openai/gsm8k": {
+      "admitted_before_cap": 344,
+      "admitted_after_cap": 344,
+      "admitted": 344,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "qasc_train": {
+      "admitted_before_cap": 458,
+      "admitted_after_cap": 458,
+      "admitted": 458,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "qiaojin/PubMedQA": {
+      "admitted_before_cap": 126,
+      "admitted_after_cap": 126,
+      "admitted": 126,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "race_train_fb": {
+      "admitted_before_cap": 1027,
+      "admitted_after_cap": 1027,
+      "admitted": 1027,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/agriculture_yield": {
+      "admitted_before_cap": 1,
+      "admitted_after_cap": 1,
+      "admitted": 1,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/clinical_operations": {
+      "admitted_before_cap": 1,
+      "admitted_after_cap": 1,
+      "admitted": 1,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/distributed_systems": {
+      "admitted_before_cap": 2,
+      "admitted_after_cap": 2,
+      "admitted": 2,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/ecommerce_search": {
+      "admitted_before_cap": 3,
+      "admitted_after_cap": 3,
+      "admitted": 3,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/edtech_learning": {
+      "admitted_before_cap": 3,
+      "admitted_after_cap": 3,
+      "admitted": 3,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/energy_grid": {
+      "admitted_before_cap": 1,
+      "admitted_after_cap": 1,
+      "admitted": 1,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/fintech_risk": {
+      "admitted_before_cap": 3,
+      "admitted_after_cap": 3,
+      "admitted": 3,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/manufacturing_qa": {
+      "admitted_before_cap": 1,
+      "admitted_after_cap": 1,
+      "admitted": 1,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/saas_growth": {
+      "admitted_before_cap": 3,
+      "admitted_after_cap": 3,
+      "admitted": 3,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_counterfactual/supply_chain": {
+      "admitted_before_cap": 4,
+      "admitted_after_cap": 4,
+      "admitted": 4,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_dag/edtech_learning": {
+      "admitted_before_cap": 1,
+      "admitted_after_cap": 1,
+      "admitted": 1,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/agriculture_yield": {
+      "admitted_before_cap": 64,
+      "admitted_after_cap": 64,
+      "admitted": 64,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/clinical_operations": {
+      "admitted_before_cap": 74,
+      "admitted_after_cap": 74,
+      "admitted": 74,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/distributed_systems": {
+      "admitted_before_cap": 24,
+      "admitted_after_cap": 24,
+      "admitted": 24,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/ecommerce_search": {
+      "admitted_before_cap": 63,
+      "admitted_after_cap": 63,
+      "admitted": 63,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/edtech_learning": {
+      "admitted_before_cap": 80,
+      "admitted_after_cap": 80,
+      "admitted": 80,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/energy_grid": {
+      "admitted_before_cap": 42,
+      "admitted_after_cap": 42,
+      "admitted": 42,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/fintech_risk": {
+      "admitted_before_cap": 35,
+      "admitted_after_cap": 35,
+      "admitted": 35,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/manufacturing_qa": {
+      "admitted_before_cap": 59,
+      "admitted_after_cap": 59,
+      "admitted": 59,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/saas_growth": {
+      "admitted_before_cap": 98,
+      "admitted_after_cap": 98,
+      "admitted": 98,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/causal_scm/supply_chain": {
+      "admitted_before_cap": 73,
+      "admitted_after_cap": 73,
+      "admitted": 73,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/clinical_trial_nli": {
+      "admitted_before_cap": 543,
+      "admitted_after_cap": 543,
+      "admitted": 543,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/comprehension_filter": {
+      "admitted_before_cap": 131,
+      "admitted_after_cap": 131,
+      "admitted": 131,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/dict_sort_tiebreak": {
+      "admitted_before_cap": 164,
+      "admitted_after_cap": 164,
+      "admitted": 164,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/generator_exhaustion": {
+      "admitted_before_cap": 206,
+      "admitted_after_cap": 206,
+      "admitted": 206,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/list_aliasing_copy": {
+      "admitted_before_cap": 198,
+      "admitted_after_cap": 198,
+      "admitted": 198,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/mutable_default_arg": {
+      "admitted_before_cap": 40,
+      "admitted_after_cap": 40,
+      "admitted": 40,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/string_stride_slice": {
+      "admitted_before_cap": 243,
+      "admitted_after_cap": 243,
+      "admitted": 243,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic-internal/python_trace/try_except_else_finally": {
+      "admitted_before_cap": 40,
+      "admitted_after_cap": 40,
+      "admitted": 40,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/age_offset": {
+      "admitted_before_cap": 269,
+      "admitted_after_cap": 269,
+      "admitted": 269,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/discount_tax": {
+      "admitted_before_cap": 231,
+      "admitted_after_cap": 231,
+      "admitted": 231,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/inventory_flow": {
+      "admitted_before_cap": 242,
+      "admitted_after_cap": 242,
+      "admitted": 242,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/overtime_pay": {
+      "admitted_before_cap": 232,
+      "admitted_after_cap": 232,
+      "admitted": 232,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/perimeter_cost": {
+      "admitted_before_cap": 207,
+      "admitted_after_cap": 207,
+      "admitted": 207,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/ratio_mix": {
+      "admitted_before_cap": 211,
+      "admitted_after_cap": 211,
+      "admitted": 211,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/receipt_change": {
+      "admitted_before_cap": 265,
+      "admitted_after_cap": 265,
+      "admitted": 265,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/shift_throughput": {
+      "admitted_before_cap": 244,
+      "admitted_after_cap": 244,
+      "admitted": 244,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/split_reserve": {
+      "admitted_before_cap": 243,
+      "admitted_after_cap": 243,
+      "admitted": 243,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/sum_diff_target": {
+      "admitted_before_cap": 216,
+      "admitted_after_cap": 216,
+      "admitted": 216,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/travel_legs": {
+      "admitted_before_cap": 241,
+      "admitted_after_cap": 241,
+      "admitted": 241,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "synthetic_math_mcq_v39/weighted_avg": {
+      "admitted_before_cap": 230,
+      "admitted_after_cap": 230,
+      "admitted": 230,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "textvqa_train_r1": {
+      "admitted_before_cap": 6307,
+      "admitted_after_cap": 6307,
+      "admitted": 6307,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "vllm-sr/router-signal-suite:k-qa": {
+      "admitted_before_cap": 31,
+      "admitted_after_cap": 31,
+      "admitted": 31,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    },
+    "vllm-sr/router-signal-suite:webinstruct": {
+      "admitted_before_cap": 58,
+      "admitted_after_cap": 58,
+      "admitted": 58,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    }
+  },
+  "exclusion_audit": {
+    "admitted_before_cap": 35717,
+    "admitted_after_cap": 35717,
+    "admitted": 35717,
+    "dropped_by_cap": 0,
+    "dropped": 0,
+    "dropped_by_reason": {},
+    "admitted_before_cap_by_source": {
+      "Cloudflare/clairic-flash:causal_dag": 4,
+      "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+      "ai2_arc-challenge_train": 104,
+      "ai2_arc-easy_train": 194,
+      "aokvqa_train_r1": 5720,
+      "aqua_rat_train": 569,
+      "cais/mmlu": 2049,
+      "cauldron_locnar_r1": 1576,
+      "cauldron_tallyqa_r1": 1218,
+      "cauldron_textcaps_r1": 1726,
+      "chartqa_train_r1": 1748,
+      "docvqa_train_r1": 6704,
+      "google-research-datasets/mbpp": 43,
+      "gsm8k_train_synth_mcq": 317,
+      "nvidia/HelpSteer2": 353,
+      "openai/gsm8k": 344,
+      "qasc_train": 458,
+      "qiaojin/PubMedQA": 126,
+      "race_train_fb": 1027,
+      "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+      "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+      "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+      "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+      "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+      "synthetic-internal/causal_counterfactual/energy_grid": 1,
+      "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+      "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+      "synthetic-internal/causal_counterfactual/saas_growth": 3,
+      "synthetic-internal/causal_counterfactual/supply_chain": 4,
+      "synthetic-internal/causal_dag/edtech_learning": 1,
+      "synthetic-internal/causal_scm/agriculture_yield": 64,
+      "synthetic-internal/causal_scm/clinical_operations": 74,
+      "synthetic-internal/causal_scm/distributed_systems": 24,
+      "synthetic-internal/causal_scm/ecommerce_search": 63,
+      "synthetic-internal/causal_scm/edtech_learning": 80,
+      "synthetic-internal/causal_scm/energy_grid": 42,
+      "synthetic-internal/causal_scm/fintech_risk": 35,
+      "synthetic-internal/causal_scm/manufacturing_qa": 59,
+      "synthetic-internal/causal_scm/saas_growth": 98,
+      "synthetic-internal/causal_scm/supply_chain": 73,
+      "synthetic-internal/clinical_trial_nli": 543,
+      "synthetic-internal/python_trace/comprehension_filter": 131,
+      "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+      "synthetic-internal/python_trace/generator_exhaustion": 206,
+      "synthetic-internal/python_trace/list_aliasing_copy": 198,
+      "synthetic-internal/python_trace/mutable_default_arg": 40,
+      "synthetic-internal/python_trace/string_stride_slice": 243,
+      "synthetic-internal/python_trace/try_except_else_finally": 40,
+      "synthetic_math_mcq_v39/age_offset": 269,
+      "synthetic_math_mcq_v39/discount_tax": 231,
+      "synthetic_math_mcq_v39/inventory_flow": 242,
+      "synthetic_math_mcq_v39/overtime_pay": 232,
+      "synthetic_math_mcq_v39/perimeter_cost": 207,
+      "synthetic_math_mcq_v39/ratio_mix": 211,
+      "synthetic_math_mcq_v39/receipt_change": 265,
+      "synthetic_math_mcq_v39/shift_throughput": 244,
+      "synthetic_math_mcq_v39/split_reserve": 243,
+      "synthetic_math_mcq_v39/sum_diff_target": 216,
+      "synthetic_math_mcq_v39/travel_legs": 241,
+      "synthetic_math_mcq_v39/weighted_avg": 230,
+      "textvqa_train_r1": 6307,
+      "vllm-sr/router-signal-suite:k-qa": 31,
+      "vllm-sr/router-signal-suite:webinstruct": 58
+    },
+    "admitted_after_cap_by_source": {
+      "Cloudflare/clairic-flash:causal_dag": 4,
+      "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+      "ai2_arc-challenge_train": 104,
+      "ai2_arc-easy_train": 194,
+      "aokvqa_train_r1": 5720,
+      "aqua_rat_train": 569,
+      "cais/mmlu": 2049,
+      "cauldron_locnar_r1": 1576,
+      "cauldron_tallyqa_r1": 1218,
+      "cauldron_textcaps_r1": 1726,
+      "chartqa_train_r1": 1748,
+      "docvqa_train_r1": 6704,
+      "google-research-datasets/mbpp": 43,
+      "gsm8k_train_synth_mcq": 317,
+      "nvidia/HelpSteer2": 353,
+      "openai/gsm8k": 344,
+      "qasc_train": 458,
+      "qiaojin/PubMedQA": 126,
+      "race_train_fb": 1027,
+      "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+      "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+      "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+      "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+      "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+      "synthetic-internal/causal_counterfactual/energy_grid": 1,
+      "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+      "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+      "synthetic-internal/causal_counterfactual/saas_growth": 3,
+      "synthetic-internal/causal_counterfactual/supply_chain": 4,
+      "synthetic-internal/causal_dag/edtech_learning": 1,
+      "synthetic-internal/causal_scm/agriculture_yield": 64,
+      "synthetic-internal/causal_scm/clinical_operations": 74,
+      "synthetic-internal/causal_scm/distributed_systems": 24,
+      "synthetic-internal/causal_scm/ecommerce_search": 63,
+      "synthetic-internal/causal_scm/edtech_learning": 80,
+      "synthetic-internal/causal_scm/energy_grid": 42,
+      "synthetic-internal/causal_scm/fintech_risk": 35,
+      "synthetic-internal/causal_scm/manufacturing_qa": 59,
+      "synthetic-internal/causal_scm/saas_growth": 98,
+      "synthetic-internal/causal_scm/supply_chain": 73,
+      "synthetic-internal/clinical_trial_nli": 543,
+      "synthetic-internal/python_trace/comprehension_filter": 131,
+      "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+      "synthetic-internal/python_trace/generator_exhaustion": 206,
+      "synthetic-internal/python_trace/list_aliasing_copy": 198,
+      "synthetic-internal/python_trace/mutable_default_arg": 40,
+      "synthetic-internal/python_trace/string_stride_slice": 243,
+      "synthetic-internal/python_trace/try_except_else_finally": 40,
+      "synthetic_math_mcq_v39/age_offset": 269,
+      "synthetic_math_mcq_v39/discount_tax": 231,
+      "synthetic_math_mcq_v39/inventory_flow": 242,
+      "synthetic_math_mcq_v39/overtime_pay": 232,
+      "synthetic_math_mcq_v39/perimeter_cost": 207,
+      "synthetic_math_mcq_v39/ratio_mix": 211,
+      "synthetic_math_mcq_v39/receipt_change": 265,
+      "synthetic_math_mcq_v39/shift_throughput": 244,
+      "synthetic_math_mcq_v39/split_reserve": 243,
+      "synthetic_math_mcq_v39/sum_diff_target": 216,
+      "synthetic_math_mcq_v39/travel_legs": 241,
+      "synthetic_math_mcq_v39/weighted_avg": 230,
+      "textvqa_train_r1": 6307,
+      "vllm-sr/router-signal-suite:k-qa": 31,
+      "vllm-sr/router-signal-suite:webinstruct": 58
+    },
+    "dropped_by_cap_by_source": {},
+    "by_source": {
+      "Cloudflare/clairic-flash:causal_dag": {
+        "admitted_before_cap": 4,
+        "admitted_after_cap": 4,
+        "admitted": 4,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "Cloudflare/clairic-flash:sci_clinical_nli": {
+        "admitted_before_cap": 10,
+        "admitted_after_cap": 10,
+        "admitted": 10,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "ai2_arc-challenge_train": {
+        "admitted_before_cap": 104,
+        "admitted_after_cap": 104,
+        "admitted": 104,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "ai2_arc-easy_train": {
+        "admitted_before_cap": 194,
+        "admitted_after_cap": 194,
+        "admitted": 194,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "aokvqa_train_r1": {
+        "admitted_before_cap": 5720,
+        "admitted_after_cap": 5720,
+        "admitted": 5720,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "aqua_rat_train": {
+        "admitted_before_cap": 569,
+        "admitted_after_cap": 569,
+        "admitted": 569,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "cais/mmlu": {
+        "admitted_before_cap": 2049,
+        "admitted_after_cap": 2049,
+        "admitted": 2049,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "cauldron_locnar_r1": {
+        "admitted_before_cap": 1576,
+        "admitted_after_cap": 1576,
+        "admitted": 1576,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "cauldron_tallyqa_r1": {
+        "admitted_before_cap": 1218,
+        "admitted_after_cap": 1218,
+        "admitted": 1218,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "cauldron_textcaps_r1": {
+        "admitted_before_cap": 1726,
+        "admitted_after_cap": 1726,
+        "admitted": 1726,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "chartqa_train_r1": {
+        "admitted_before_cap": 1748,
+        "admitted_after_cap": 1748,
+        "admitted": 1748,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "docvqa_train_r1": {
+        "admitted_before_cap": 6704,
+        "admitted_after_cap": 6704,
+        "admitted": 6704,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "google-research-datasets/mbpp": {
+        "admitted_before_cap": 43,
+        "admitted_after_cap": 43,
+        "admitted": 43,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "gsm8k_train_synth_mcq": {
+        "admitted_before_cap": 317,
+        "admitted_after_cap": 317,
+        "admitted": 317,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "nvidia/HelpSteer2": {
+        "admitted_before_cap": 353,
+        "admitted_after_cap": 353,
+        "admitted": 353,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "openai/gsm8k": {
+        "admitted_before_cap": 344,
+        "admitted_after_cap": 344,
+        "admitted": 344,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "qasc_train": {
+        "admitted_before_cap": 458,
+        "admitted_after_cap": 458,
+        "admitted": 458,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "qiaojin/PubMedQA": {
+        "admitted_before_cap": 126,
+        "admitted_after_cap": 126,
+        "admitted": 126,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "race_train_fb": {
+        "admitted_before_cap": 1027,
+        "admitted_after_cap": 1027,
+        "admitted": 1027,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/agriculture_yield": {
+        "admitted_before_cap": 1,
+        "admitted_after_cap": 1,
+        "admitted": 1,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/clinical_operations": {
+        "admitted_before_cap": 1,
+        "admitted_after_cap": 1,
+        "admitted": 1,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/distributed_systems": {
+        "admitted_before_cap": 2,
+        "admitted_after_cap": 2,
+        "admitted": 2,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/ecommerce_search": {
+        "admitted_before_cap": 3,
+        "admitted_after_cap": 3,
+        "admitted": 3,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/edtech_learning": {
+        "admitted_before_cap": 3,
+        "admitted_after_cap": 3,
+        "admitted": 3,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/energy_grid": {
+        "admitted_before_cap": 1,
+        "admitted_after_cap": 1,
+        "admitted": 1,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/fintech_risk": {
+        "admitted_before_cap": 3,
+        "admitted_after_cap": 3,
+        "admitted": 3,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/manufacturing_qa": {
+        "admitted_before_cap": 1,
+        "admitted_after_cap": 1,
+        "admitted": 1,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/saas_growth": {
+        "admitted_before_cap": 3,
+        "admitted_after_cap": 3,
+        "admitted": 3,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_counterfactual/supply_chain": {
+        "admitted_before_cap": 4,
+        "admitted_after_cap": 4,
+        "admitted": 4,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_dag/edtech_learning": {
+        "admitted_before_cap": 1,
+        "admitted_after_cap": 1,
+        "admitted": 1,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/agriculture_yield": {
+        "admitted_before_cap": 64,
+        "admitted_after_cap": 64,
+        "admitted": 64,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/clinical_operations": {
+        "admitted_before_cap": 74,
+        "admitted_after_cap": 74,
+        "admitted": 74,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/distributed_systems": {
+        "admitted_before_cap": 24,
+        "admitted_after_cap": 24,
+        "admitted": 24,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/ecommerce_search": {
+        "admitted_before_cap": 63,
+        "admitted_after_cap": 63,
+        "admitted": 63,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/edtech_learning": {
+        "admitted_before_cap": 80,
+        "admitted_after_cap": 80,
+        "admitted": 80,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/energy_grid": {
+        "admitted_before_cap": 42,
+        "admitted_after_cap": 42,
+        "admitted": 42,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/fintech_risk": {
+        "admitted_before_cap": 35,
+        "admitted_after_cap": 35,
+        "admitted": 35,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/manufacturing_qa": {
+        "admitted_before_cap": 59,
+        "admitted_after_cap": 59,
+        "admitted": 59,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/saas_growth": {
+        "admitted_before_cap": 98,
+        "admitted_after_cap": 98,
+        "admitted": 98,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/causal_scm/supply_chain": {
+        "admitted_before_cap": 73,
+        "admitted_after_cap": 73,
+        "admitted": 73,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/clinical_trial_nli": {
+        "admitted_before_cap": 543,
+        "admitted_after_cap": 543,
+        "admitted": 543,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/comprehension_filter": {
+        "admitted_before_cap": 131,
+        "admitted_after_cap": 131,
+        "admitted": 131,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/dict_sort_tiebreak": {
+        "admitted_before_cap": 164,
+        "admitted_after_cap": 164,
+        "admitted": 164,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/generator_exhaustion": {
+        "admitted_before_cap": 206,
+        "admitted_after_cap": 206,
+        "admitted": 206,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/list_aliasing_copy": {
+        "admitted_before_cap": 198,
+        "admitted_after_cap": 198,
+        "admitted": 198,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/mutable_default_arg": {
+        "admitted_before_cap": 40,
+        "admitted_after_cap": 40,
+        "admitted": 40,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/string_stride_slice": {
+        "admitted_before_cap": 243,
+        "admitted_after_cap": 243,
+        "admitted": 243,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic-internal/python_trace/try_except_else_finally": {
+        "admitted_before_cap": 40,
+        "admitted_after_cap": 40,
+        "admitted": 40,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/age_offset": {
+        "admitted_before_cap": 269,
+        "admitted_after_cap": 269,
+        "admitted": 269,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/discount_tax": {
+        "admitted_before_cap": 231,
+        "admitted_after_cap": 231,
+        "admitted": 231,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/inventory_flow": {
+        "admitted_before_cap": 242,
+        "admitted_after_cap": 242,
+        "admitted": 242,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/overtime_pay": {
+        "admitted_before_cap": 232,
+        "admitted_after_cap": 232,
+        "admitted": 232,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/perimeter_cost": {
+        "admitted_before_cap": 207,
+        "admitted_after_cap": 207,
+        "admitted": 207,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/ratio_mix": {
+        "admitted_before_cap": 211,
+        "admitted_after_cap": 211,
+        "admitted": 211,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/receipt_change": {
+        "admitted_before_cap": 265,
+        "admitted_after_cap": 265,
+        "admitted": 265,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/shift_throughput": {
+        "admitted_before_cap": 244,
+        "admitted_after_cap": 244,
+        "admitted": 244,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/split_reserve": {
+        "admitted_before_cap": 243,
+        "admitted_after_cap": 243,
+        "admitted": 243,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/sum_diff_target": {
+        "admitted_before_cap": 216,
+        "admitted_after_cap": 216,
+        "admitted": 216,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/travel_legs": {
+        "admitted_before_cap": 241,
+        "admitted_after_cap": 241,
+        "admitted": 241,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "synthetic_math_mcq_v39/weighted_avg": {
+        "admitted_before_cap": 230,
+        "admitted_after_cap": 230,
+        "admitted": 230,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "textvqa_train_r1": {
+        "admitted_before_cap": 6307,
+        "admitted_after_cap": 6307,
+        "admitted": 6307,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "vllm-sr/router-signal-suite:k-qa": {
+        "admitted_before_cap": 31,
+        "admitted_after_cap": 31,
+        "admitted": 31,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      },
+      "vllm-sr/router-signal-suite:webinstruct": {
+        "admitted_before_cap": 58,
+        "admitted_after_cap": 58,
+        "admitted": 58,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {}
+      }
+    },
+    "streams": {
+      "kd": {
+        "admitted_before_cap": 35717,
+        "admitted_after_cap": 35717,
+        "admitted": 35717,
+        "dropped_by_cap": 0,
+        "dropped": 0,
+        "dropped_by_reason": {},
+        "admitted_before_cap_by_source": {
+          "Cloudflare/clairic-flash:causal_dag": 4,
+          "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+          "ai2_arc-challenge_train": 104,
+          "ai2_arc-easy_train": 194,
+          "aokvqa_train_r1": 5720,
+          "aqua_rat_train": 569,
+          "cais/mmlu": 2049,
+          "cauldron_locnar_r1": 1576,
+          "cauldron_tallyqa_r1": 1218,
+          "cauldron_textcaps_r1": 1726,
+          "chartqa_train_r1": 1748,
+          "docvqa_train_r1": 6704,
+          "google-research-datasets/mbpp": 43,
+          "gsm8k_train_synth_mcq": 317,
+          "nvidia/HelpSteer2": 353,
+          "openai/gsm8k": 344,
+          "qasc_train": 458,
+          "qiaojin/PubMedQA": 126,
+          "race_train_fb": 1027,
+          "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+          "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+          "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+          "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+          "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+          "synthetic-internal/causal_counterfactual/energy_grid": 1,
+          "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+          "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+          "synthetic-internal/causal_counterfactual/saas_growth": 3,
+          "synthetic-internal/causal_counterfactual/supply_chain": 4,
+          "synthetic-internal/causal_dag/edtech_learning": 1,
+          "synthetic-internal/causal_scm/agriculture_yield": 64,
+          "synthetic-internal/causal_scm/clinical_operations": 74,
+          "synthetic-internal/causal_scm/distributed_systems": 24,
+          "synthetic-internal/causal_scm/ecommerce_search": 63,
+          "synthetic-internal/causal_scm/edtech_learning": 80,
+          "synthetic-internal/causal_scm/energy_grid": 42,
+          "synthetic-internal/causal_scm/fintech_risk": 35,
+          "synthetic-internal/causal_scm/manufacturing_qa": 59,
+          "synthetic-internal/causal_scm/saas_growth": 98,
+          "synthetic-internal/causal_scm/supply_chain": 73,
+          "synthetic-internal/clinical_trial_nli": 543,
+          "synthetic-internal/python_trace/comprehension_filter": 131,
+          "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+          "synthetic-internal/python_trace/generator_exhaustion": 206,
+          "synthetic-internal/python_trace/list_aliasing_copy": 198,
+          "synthetic-internal/python_trace/mutable_default_arg": 40,
+          "synthetic-internal/python_trace/string_stride_slice": 243,
+          "synthetic-internal/python_trace/try_except_else_finally": 40,
+          "synthetic_math_mcq_v39/age_offset": 269,
+          "synthetic_math_mcq_v39/discount_tax": 231,
+          "synthetic_math_mcq_v39/inventory_flow": 242,
+          "synthetic_math_mcq_v39/overtime_pay": 232,
+          "synthetic_math_mcq_v39/perimeter_cost": 207,
+          "synthetic_math_mcq_v39/ratio_mix": 211,
+          "synthetic_math_mcq_v39/receipt_change": 265,
+          "synthetic_math_mcq_v39/shift_throughput": 244,
+          "synthetic_math_mcq_v39/split_reserve": 243,
+          "synthetic_math_mcq_v39/sum_diff_target": 216,
+          "synthetic_math_mcq_v39/travel_legs": 241,
+          "synthetic_math_mcq_v39/weighted_avg": 230,
+          "textvqa_train_r1": 6307,
+          "vllm-sr/router-signal-suite:k-qa": 31,
+          "vllm-sr/router-signal-suite:webinstruct": 58
+        },
+        "admitted_after_cap_by_source": {
+          "Cloudflare/clairic-flash:causal_dag": 4,
+          "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+          "ai2_arc-challenge_train": 104,
+          "ai2_arc-easy_train": 194,
+          "aokvqa_train_r1": 5720,
+          "aqua_rat_train": 569,
+          "cais/mmlu": 2049,
+          "cauldron_locnar_r1": 1576,
+          "cauldron_tallyqa_r1": 1218,
+          "cauldron_textcaps_r1": 1726,
+          "chartqa_train_r1": 1748,
+          "docvqa_train_r1": 6704,
+          "google-research-datasets/mbpp": 43,
+          "gsm8k_train_synth_mcq": 317,
+          "nvidia/HelpSteer2": 353,
+          "openai/gsm8k": 344,
+          "qasc_train": 458,
+          "qiaojin/PubMedQA": 126,
+          "race_train_fb": 1027,
+          "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+          "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+          "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+          "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+          "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+          "synthetic-internal/causal_counterfactual/energy_grid": 1,
+          "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+          "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+          "synthetic-internal/causal_counterfactual/saas_growth": 3,
+          "synthetic-internal/causal_counterfactual/supply_chain": 4,
+          "synthetic-internal/causal_dag/edtech_learning": 1,
+          "synthetic-internal/causal_scm/agriculture_yield": 64,
+          "synthetic-internal/causal_scm/clinical_operations": 74,
+          "synthetic-internal/causal_scm/distributed_systems": 24,
+          "synthetic-internal/causal_scm/ecommerce_search": 63,
+          "synthetic-internal/causal_scm/edtech_learning": 80,
+          "synthetic-internal/causal_scm/energy_grid": 42,
+          "synthetic-internal/causal_scm/fintech_risk": 35,
+          "synthetic-internal/causal_scm/manufacturing_qa": 59,
+          "synthetic-internal/causal_scm/saas_growth": 98,
+          "synthetic-internal/causal_scm/supply_chain": 73,
+          "synthetic-internal/clinical_trial_nli": 543,
+          "synthetic-internal/python_trace/comprehension_filter": 131,
+          "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+          "synthetic-internal/python_trace/generator_exhaustion": 206,
+          "synthetic-internal/python_trace/list_aliasing_copy": 198,
+          "synthetic-internal/python_trace/mutable_default_arg": 40,
+          "synthetic-internal/python_trace/string_stride_slice": 243,
+          "synthetic-internal/python_trace/try_except_else_finally": 40,
+          "synthetic_math_mcq_v39/age_offset": 269,
+          "synthetic_math_mcq_v39/discount_tax": 231,
+          "synthetic_math_mcq_v39/inventory_flow": 242,
+          "synthetic_math_mcq_v39/overtime_pay": 232,
+          "synthetic_math_mcq_v39/perimeter_cost": 207,
+          "synthetic_math_mcq_v39/ratio_mix": 211,
+          "synthetic_math_mcq_v39/receipt_change": 265,
+          "synthetic_math_mcq_v39/shift_throughput": 244,
+          "synthetic_math_mcq_v39/split_reserve": 243,
+          "synthetic_math_mcq_v39/sum_diff_target": 216,
+          "synthetic_math_mcq_v39/travel_legs": 241,
+          "synthetic_math_mcq_v39/weighted_avg": 230,
+          "textvqa_train_r1": 6307,
+          "vllm-sr/router-signal-suite:k-qa": 31,
+          "vllm-sr/router-signal-suite:webinstruct": 58
+        },
+        "dropped_by_cap_by_source": {},
+        "by_source": {
+          "Cloudflare/clairic-flash:causal_dag": {
+            "admitted_before_cap": 4,
+            "admitted_after_cap": 4,
+            "admitted": 4,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "Cloudflare/clairic-flash:sci_clinical_nli": {
+            "admitted_before_cap": 10,
+            "admitted_after_cap": 10,
+            "admitted": 10,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "ai2_arc-challenge_train": {
+            "admitted_before_cap": 104,
+            "admitted_after_cap": 104,
+            "admitted": 104,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "ai2_arc-easy_train": {
+            "admitted_before_cap": 194,
+            "admitted_after_cap": 194,
+            "admitted": 194,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "aokvqa_train_r1": {
+            "admitted_before_cap": 5720,
+            "admitted_after_cap": 5720,
+            "admitted": 5720,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "aqua_rat_train": {
+            "admitted_before_cap": 569,
+            "admitted_after_cap": 569,
+            "admitted": 569,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "cais/mmlu": {
+            "admitted_before_cap": 2049,
+            "admitted_after_cap": 2049,
+            "admitted": 2049,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "cauldron_locnar_r1": {
+            "admitted_before_cap": 1576,
+            "admitted_after_cap": 1576,
+            "admitted": 1576,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "cauldron_tallyqa_r1": {
+            "admitted_before_cap": 1218,
+            "admitted_after_cap": 1218,
+            "admitted": 1218,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "cauldron_textcaps_r1": {
+            "admitted_before_cap": 1726,
+            "admitted_after_cap": 1726,
+            "admitted": 1726,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "chartqa_train_r1": {
+            "admitted_before_cap": 1748,
+            "admitted_after_cap": 1748,
+            "admitted": 1748,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "docvqa_train_r1": {
+            "admitted_before_cap": 6704,
+            "admitted_after_cap": 6704,
+            "admitted": 6704,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "google-research-datasets/mbpp": {
+            "admitted_before_cap": 43,
+            "admitted_after_cap": 43,
+            "admitted": 43,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "gsm8k_train_synth_mcq": {
+            "admitted_before_cap": 317,
+            "admitted_after_cap": 317,
+            "admitted": 317,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "nvidia/HelpSteer2": {
+            "admitted_before_cap": 353,
+            "admitted_after_cap": 353,
+            "admitted": 353,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "openai/gsm8k": {
+            "admitted_before_cap": 344,
+            "admitted_after_cap": 344,
+            "admitted": 344,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "qasc_train": {
+            "admitted_before_cap": 458,
+            "admitted_after_cap": 458,
+            "admitted": 458,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "qiaojin/PubMedQA": {
+            "admitted_before_cap": 126,
+            "admitted_after_cap": 126,
+            "admitted": 126,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "race_train_fb": {
+            "admitted_before_cap": 1027,
+            "admitted_after_cap": 1027,
+            "admitted": 1027,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/agriculture_yield": {
+            "admitted_before_cap": 1,
+            "admitted_after_cap": 1,
+            "admitted": 1,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/clinical_operations": {
+            "admitted_before_cap": 1,
+            "admitted_after_cap": 1,
+            "admitted": 1,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/distributed_systems": {
+            "admitted_before_cap": 2,
+            "admitted_after_cap": 2,
+            "admitted": 2,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/ecommerce_search": {
+            "admitted_before_cap": 3,
+            "admitted_after_cap": 3,
+            "admitted": 3,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/edtech_learning": {
+            "admitted_before_cap": 3,
+            "admitted_after_cap": 3,
+            "admitted": 3,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/energy_grid": {
+            "admitted_before_cap": 1,
+            "admitted_after_cap": 1,
+            "admitted": 1,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/fintech_risk": {
+            "admitted_before_cap": 3,
+            "admitted_after_cap": 3,
+            "admitted": 3,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/manufacturing_qa": {
+            "admitted_before_cap": 1,
+            "admitted_after_cap": 1,
+            "admitted": 1,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/saas_growth": {
+            "admitted_before_cap": 3,
+            "admitted_after_cap": 3,
+            "admitted": 3,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_counterfactual/supply_chain": {
+            "admitted_before_cap": 4,
+            "admitted_after_cap": 4,
+            "admitted": 4,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_dag/edtech_learning": {
+            "admitted_before_cap": 1,
+            "admitted_after_cap": 1,
+            "admitted": 1,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/agriculture_yield": {
+            "admitted_before_cap": 64,
+            "admitted_after_cap": 64,
+            "admitted": 64,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/clinical_operations": {
+            "admitted_before_cap": 74,
+            "admitted_after_cap": 74,
+            "admitted": 74,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/distributed_systems": {
+            "admitted_before_cap": 24,
+            "admitted_after_cap": 24,
+            "admitted": 24,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/ecommerce_search": {
+            "admitted_before_cap": 63,
+            "admitted_after_cap": 63,
+            "admitted": 63,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/edtech_learning": {
+            "admitted_before_cap": 80,
+            "admitted_after_cap": 80,
+            "admitted": 80,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/energy_grid": {
+            "admitted_before_cap": 42,
+            "admitted_after_cap": 42,
+            "admitted": 42,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/fintech_risk": {
+            "admitted_before_cap": 35,
+            "admitted_after_cap": 35,
+            "admitted": 35,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/manufacturing_qa": {
+            "admitted_before_cap": 59,
+            "admitted_after_cap": 59,
+            "admitted": 59,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/saas_growth": {
+            "admitted_before_cap": 98,
+            "admitted_after_cap": 98,
+            "admitted": 98,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/causal_scm/supply_chain": {
+            "admitted_before_cap": 73,
+            "admitted_after_cap": 73,
+            "admitted": 73,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/clinical_trial_nli": {
+            "admitted_before_cap": 543,
+            "admitted_after_cap": 543,
+            "admitted": 543,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/comprehension_filter": {
+            "admitted_before_cap": 131,
+            "admitted_after_cap": 131,
+            "admitted": 131,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/dict_sort_tiebreak": {
+            "admitted_before_cap": 164,
+            "admitted_after_cap": 164,
+            "admitted": 164,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/generator_exhaustion": {
+            "admitted_before_cap": 206,
+            "admitted_after_cap": 206,
+            "admitted": 206,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/list_aliasing_copy": {
+            "admitted_before_cap": 198,
+            "admitted_after_cap": 198,
+            "admitted": 198,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/mutable_default_arg": {
+            "admitted_before_cap": 40,
+            "admitted_after_cap": 40,
+            "admitted": 40,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/string_stride_slice": {
+            "admitted_before_cap": 243,
+            "admitted_after_cap": 243,
+            "admitted": 243,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic-internal/python_trace/try_except_else_finally": {
+            "admitted_before_cap": 40,
+            "admitted_after_cap": 40,
+            "admitted": 40,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/age_offset": {
+            "admitted_before_cap": 269,
+            "admitted_after_cap": 269,
+            "admitted": 269,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/discount_tax": {
+            "admitted_before_cap": 231,
+            "admitted_after_cap": 231,
+            "admitted": 231,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/inventory_flow": {
+            "admitted_before_cap": 242,
+            "admitted_after_cap": 242,
+            "admitted": 242,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/overtime_pay": {
+            "admitted_before_cap": 232,
+            "admitted_after_cap": 232,
+            "admitted": 232,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/perimeter_cost": {
+            "admitted_before_cap": 207,
+            "admitted_after_cap": 207,
+            "admitted": 207,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/ratio_mix": {
+            "admitted_before_cap": 211,
+            "admitted_after_cap": 211,
+            "admitted": 211,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/receipt_change": {
+            "admitted_before_cap": 265,
+            "admitted_after_cap": 265,
+            "admitted": 265,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/shift_throughput": {
+            "admitted_before_cap": 244,
+            "admitted_after_cap": 244,
+            "admitted": 244,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/split_reserve": {
+            "admitted_before_cap": 243,
+            "admitted_after_cap": 243,
+            "admitted": 243,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/sum_diff_target": {
+            "admitted_before_cap": 216,
+            "admitted_after_cap": 216,
+            "admitted": 216,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/travel_legs": {
+            "admitted_before_cap": 241,
+            "admitted_after_cap": 241,
+            "admitted": 241,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "synthetic_math_mcq_v39/weighted_avg": {
+            "admitted_before_cap": 230,
+            "admitted_after_cap": 230,
+            "admitted": 230,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "textvqa_train_r1": {
+            "admitted_before_cap": 6307,
+            "admitted_after_cap": 6307,
+            "admitted": 6307,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "vllm-sr/router-signal-suite:k-qa": {
+            "admitted_before_cap": 31,
+            "admitted_after_cap": 31,
+            "admitted": 31,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          },
+          "vllm-sr/router-signal-suite:webinstruct": {
+            "admitted_before_cap": 58,
+            "admitted_after_cap": 58,
+            "admitted": 58,
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {}
+          }
+        }
+      }
+    }
+  },
+  "streams": {
+    "kd": {
+      "admitted_before_cap": 35717,
+      "admitted_after_cap": 35717,
+      "admitted": 35717,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {},
+      "admitted_before_cap_by_source": {
+        "Cloudflare/clairic-flash:causal_dag": 4,
+        "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+        "ai2_arc-challenge_train": 104,
+        "ai2_arc-easy_train": 194,
+        "aokvqa_train_r1": 5720,
+        "aqua_rat_train": 569,
+        "cais/mmlu": 2049,
+        "cauldron_locnar_r1": 1576,
+        "cauldron_tallyqa_r1": 1218,
+        "cauldron_textcaps_r1": 1726,
+        "chartqa_train_r1": 1748,
+        "docvqa_train_r1": 6704,
+        "google-research-datasets/mbpp": 43,
+        "gsm8k_train_synth_mcq": 317,
+        "nvidia/HelpSteer2": 353,
+        "openai/gsm8k": 344,
+        "qasc_train": 458,
+        "qiaojin/PubMedQA": 126,
+        "race_train_fb": 1027,
+        "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+        "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+        "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+        "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+        "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+        "synthetic-internal/causal_counterfactual/energy_grid": 1,
+        "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+        "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+        "synthetic-internal/causal_counterfactual/saas_growth": 3,
+        "synthetic-internal/causal_counterfactual/supply_chain": 4,
+        "synthetic-internal/causal_dag/edtech_learning": 1,
+        "synthetic-internal/causal_scm/agriculture_yield": 64,
+        "synthetic-internal/causal_scm/clinical_operations": 74,
+        "synthetic-internal/causal_scm/distributed_systems": 24,
+        "synthetic-internal/causal_scm/ecommerce_search": 63,
+        "synthetic-internal/causal_scm/edtech_learning": 80,
+        "synthetic-internal/causal_scm/energy_grid": 42,
+        "synthetic-internal/causal_scm/fintech_risk": 35,
+        "synthetic-internal/causal_scm/manufacturing_qa": 59,
+        "synthetic-internal/causal_scm/saas_growth": 98,
+        "synthetic-internal/causal_scm/supply_chain": 73,
+        "synthetic-internal/clinical_trial_nli": 543,
+        "synthetic-internal/python_trace/comprehension_filter": 131,
+        "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+        "synthetic-internal/python_trace/generator_exhaustion": 206,
+        "synthetic-internal/python_trace/list_aliasing_copy": 198,
+        "synthetic-internal/python_trace/mutable_default_arg": 40,
+        "synthetic-internal/python_trace/string_stride_slice": 243,
+        "synthetic-internal/python_trace/try_except_else_finally": 40,
+        "synthetic_math_mcq_v39/age_offset": 269,
+        "synthetic_math_mcq_v39/discount_tax": 231,
+        "synthetic_math_mcq_v39/inventory_flow": 242,
+        "synthetic_math_mcq_v39/overtime_pay": 232,
+        "synthetic_math_mcq_v39/perimeter_cost": 207,
+        "synthetic_math_mcq_v39/ratio_mix": 211,
+        "synthetic_math_mcq_v39/receipt_change": 265,
+        "synthetic_math_mcq_v39/shift_throughput": 244,
+        "synthetic_math_mcq_v39/split_reserve": 243,
+        "synthetic_math_mcq_v39/sum_diff_target": 216,
+        "synthetic_math_mcq_v39/travel_legs": 241,
+        "synthetic_math_mcq_v39/weighted_avg": 230,
+        "textvqa_train_r1": 6307,
+        "vllm-sr/router-signal-suite:k-qa": 31,
+        "vllm-sr/router-signal-suite:webinstruct": 58
+      },
+      "admitted_after_cap_by_source": {
+        "Cloudflare/clairic-flash:causal_dag": 4,
+        "Cloudflare/clairic-flash:sci_clinical_nli": 10,
+        "ai2_arc-challenge_train": 104,
+        "ai2_arc-easy_train": 194,
+        "aokvqa_train_r1": 5720,
+        "aqua_rat_train": 569,
+        "cais/mmlu": 2049,
+        "cauldron_locnar_r1": 1576,
+        "cauldron_tallyqa_r1": 1218,
+        "cauldron_textcaps_r1": 1726,
+        "chartqa_train_r1": 1748,
+        "docvqa_train_r1": 6704,
+        "google-research-datasets/mbpp": 43,
+        "gsm8k_train_synth_mcq": 317,
+        "nvidia/HelpSteer2": 353,
+        "openai/gsm8k": 344,
+        "qasc_train": 458,
+        "qiaojin/PubMedQA": 126,
+        "race_train_fb": 1027,
+        "synthetic-internal/causal_counterfactual/agriculture_yield": 1,
+        "synthetic-internal/causal_counterfactual/clinical_operations": 1,
+        "synthetic-internal/causal_counterfactual/distributed_systems": 2,
+        "synthetic-internal/causal_counterfactual/ecommerce_search": 3,
+        "synthetic-internal/causal_counterfactual/edtech_learning": 3,
+        "synthetic-internal/causal_counterfactual/energy_grid": 1,
+        "synthetic-internal/causal_counterfactual/fintech_risk": 3,
+        "synthetic-internal/causal_counterfactual/manufacturing_qa": 1,
+        "synthetic-internal/causal_counterfactual/saas_growth": 3,
+        "synthetic-internal/causal_counterfactual/supply_chain": 4,
+        "synthetic-internal/causal_dag/edtech_learning": 1,
+        "synthetic-internal/causal_scm/agriculture_yield": 64,
+        "synthetic-internal/causal_scm/clinical_operations": 74,
+        "synthetic-internal/causal_scm/distributed_systems": 24,
+        "synthetic-internal/causal_scm/ecommerce_search": 63,
+        "synthetic-internal/causal_scm/edtech_learning": 80,
+        "synthetic-internal/causal_scm/energy_grid": 42,
+        "synthetic-internal/causal_scm/fintech_risk": 35,
+        "synthetic-internal/causal_scm/manufacturing_qa": 59,
+        "synthetic-internal/causal_scm/saas_growth": 98,
+        "synthetic-internal/causal_scm/supply_chain": 73,
+        "synthetic-internal/clinical_trial_nli": 543,
+        "synthetic-internal/python_trace/comprehension_filter": 131,
+        "synthetic-internal/python_trace/dict_sort_tiebreak": 164,
+        "synthetic-internal/python_trace/generator_exhaustion": 206,
+        "synthetic-internal/python_trace/list_aliasing_copy": 198,
+        "synthetic-internal/python_trace/mutable_default_arg": 40,
+        "synthetic-internal/python_trace/string_stride_slice": 243,
+        "synthetic-internal/python_trace/try_except_else_finally": 40,
+        "synthetic_math_mcq_v39/age_offset": 269,
+        "synthetic_math_mcq_v39/discount_tax": 231,
+        "synthetic_math_mcq_v39/inventory_flow": 242,
+        "synthetic_math_mcq_v39/overtime_pay": 232,
+        "synthetic_math_mcq_v39/perimeter_cost": 207,
+        "synthetic_math_mcq_v39/ratio_mix": 211,
+        "synthetic_math_mcq_v39/receipt_change": 265,
+        "synthetic_math_mcq_v39/shift_throughput": 244,
+        "synthetic_math_mcq_v39/split_reserve": 243,
+        "synthetic_math_mcq_v39/sum_diff_target": 216,
+        "synthetic_math_mcq_v39/travel_legs": 241,
+        "synthetic_math_mcq_v39/weighted_avg": 230,
+        "textvqa_train_r1": 6307,
+        "vllm-sr/router-signal-suite:k-qa": 31,
+        "vllm-sr/router-signal-suite:webinstruct": 58
+      },
+      "dropped_by_cap_by_source": {},
+      "n_sources": 63
+    }
+  }
+}

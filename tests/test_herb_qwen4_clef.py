@@ -23,6 +23,7 @@ from eval_qwen4_clef_fixed1k import (  # noqa: E402
     build_zero_shot_question_prompt,
     classify_fixed1k_row_buckets,
     compute_subquestion_calibration_metrics,
+    evaluate_trained_fork_parity,
     measure_b200_clef_latency,
     predict_qwen4_clef_rows,
     predict_qwen4_clef_rows_detailed,
@@ -35,6 +36,7 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     DEFAULT_QWEN4_QSA_LAYERS,
     HerbQwen4Clef,
     HerbQwen4ClefConfig,
+    _format_qwen4_state_text,
     broadcast_qwen4_cache,
     build_option_token_ids_tensor,
     build_qwen4_clef_param_groups,
@@ -2559,6 +2561,22 @@ def test_herb_pro_v2_invariant_losses_kd_parquet_and_preflight_audit(tmp_path: P
     )
     assert rc_fail == 2
 
+    # Combining unpopulated/missing --data-root alongside valid --kd-parquet must fail closed (exit 2)
+    out_dr_fail = tmp_path / "run_dr_fail"
+    rc_dr_fail = train_qwen4_clef_main(
+        [
+            "--data-root", str(tmp_path / "nonexistent_data_root"),
+            "--kd-parquet", str(kd_pq),
+            "--eval-firewall", str(fw_json),
+            "--fixed1k", str(f1k),
+            "--sealed-gate", str(sealed_jl),
+            "--cert-manifest", str(cert_jl),
+            "--out-dir", str(out_dr_fail),
+            "--preflight-audit",
+        ]
+    )
+    assert rc_dr_fail == 2
+
 
 def test_herb_pro_v2_no_training_gate_exact_zero_diff() -> None:
     torch.manual_seed(43)
@@ -2572,14 +2590,17 @@ def test_herb_pro_v2_no_training_gate_exact_zero_diff() -> None:
         return orig_encode(text, add_special_tokens=add_special_tokens)
 
     proc.tokenizer.encode = _single_tok_space_encode  # type: ignore[method-assign]
+    assert _format_qwen4_state_text({}) == ""
+    assert _format_qwen4_state_text({"k": 1, "b": "x"}) == '{"k":1,"b":"x"}'
+
     rows = [
         {
             "_evaluation": {"run_id": "r0"},
-            "state": "Cluster node telemetry: cpu=18%, mem=42%, status=healthy.",
+            "state": {"cluster": "alpha", "healthy": True},
             "questions": {
                 "q_choice": {
                     "type": "choice",
-                    "instructions": "Select status tier",
+                    "instructions": {"task": "route", "note": "nominal"},
                     "criteria": {"b": "Degraded", "a": "Nominal", "c": "Offline"},
                 },
                 "q_noul": {
@@ -2587,8 +2608,24 @@ def test_herb_pro_v2_no_training_gate_exact_zero_diff() -> None:
                     "instructions": "Is node healthy?",
                     "criteria": {"true": "Yes, healthy", "false": "No, unhealthy"},
                 },
+                "q_highk": {
+                    "type": "choice",
+                    "instructions": "Pick bucket",
+                    "criteria": {f"opt_{i}": f"Bucket {i}" for i in range(30)},
+                },
             },
-        }
+        },
+        {
+            "_evaluation": {"run_id": "r1"},
+            "state": {},
+            "questions": {
+                "q_empty": {
+                    "type": "choice",
+                    "instructions": "Pick lane",
+                    "criteria": {"a": "Fast", "b": "Safe"},
+                }
+            },
+        },
     ]
     gate = run_herb_pro_v2_no_training_gate(
         bb,
@@ -2597,11 +2634,36 @@ def test_herb_pro_v2_no_training_gate_exact_zero_diff() -> None:
         device=torch.device("cpu"),
         max_seq_len=2048,
         prob_tol=1e-5,
-        fork_logit_tol=1e-4,
         cf_delta_tol=1e-4,
     )
     assert gate["gate_pass"] is True, json.dumps(gate, indent=2)
-    assert gate["gate1_zero_residual_before_parity"]["exact_top1_matches"] == 2
+    assert gate["canonical_serving_mode"] == "independent"
+    assert gate["gate1_zero_residual_before_parity"]["exact_top1_matches"] == 3
+    assert gate["gate1_zero_residual_before_parity"]["n_questions_k_le_26"] == 3
+    assert gate["gate1_zero_residual_before_parity"]["n_questions_gt_26_multi_tok_skipped"] == 1
     assert gate["gate1_zero_residual_before_parity"]["max_prob_diff"] < 1e-6
-    assert gate["gate2_batched_prefix_fork_parity"]["max_logit_diff_vs_1q"] < 1e-5
-    assert gate["gate2_batched_prefix_fork_parity"]["counterfactual_state_delta"] > 1e-4
+
+    # Trained nonzero alpha_clef + LoRA fork diagnostic helper
+    cfg_nz = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.5,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=36,
+    )
+    clef_nz = HerbQwen4Clef(backbone=bb, config=cfg_nz).eval()
+    diag = evaluate_trained_fork_parity(
+        clef_nz, proc, device=torch.device("cpu"), max_seq_len=2048, cf_delta_tol=1e-4
+    )
+    assert diag["serving_status"] == "experimental_non_exact_bf16_deltanet_quarantined"
+    assert diag["canonical_serving_mode"] == "independent"
+    assert diag["has_trainable_or_loaded_lora"] is True
+    assert abs(float(diag["alpha_clef"]) - 0.5) < 1e-6
+    assert diag["counterfactual_delta_ok"] is True

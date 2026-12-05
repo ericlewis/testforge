@@ -1,8 +1,8 @@
 # Herb-Pro v2 (`Qwen4-35B-A3B`) Quantized Serving Architecture, Latency & Phased B200 Budget Spec
 
 > **Date:** 2026-12-05  
-> **Scope:** Companion serving, quantization, batching, and validation-budget architecture for `Herb-Pro v2` (`Qwen/Qwen4-35B-A3B`, `~55.96B` total / `~3B` active MoE parameters per token), complementing [`src/testforge/modeling/herb_qwen4_clef.py`](../src/testforge/modeling/herb_qwen4_clef.py) (`#50`, `04207f7`) and the upcoming `Herb-Pro v2` training upgrades (zero-init `lm_head` residual + Clef, upper-layer all-type `ScalarMix` + targeted LoRA + invariance regularizers, and `forward_batched_prefix_fork`).  
-> **Spend Guardrail:** **$0.00 spent today** (`0` live deployments, `0` B200 runs launched). Section 5 is a strictly founder-gated validation budget proposal requiring explicit sign-off after prerequisites finish.
+> **Scope:** Companion serving, quantization, batching, and validation-budget architecture for `Herb-Pro v2` (`Qwen/Qwen4-35B-A3B`, `~55.96B` total / `~3B` active MoE parameters per token), complementing [`src/testforge/modeling/herb_qwen4_clef.py`](../src/testforge/modeling/herb_qwen4_clef.py) (`#50`, `04207f7`) and the [`receipts/herb_pro_v2_gate/README.md`](../receipts/herb_pro_v2_gate/README.md) B200 gate receipt.
+> **Canonical Serving Status:** **`independent` (batched `1q` isolation)** is **canonical exact serving** (`0.000000` cross-question leakage, `1.3e-07` step-0 probability parity on `149/149` `k<=26` questions). **`forward_batched_prefix_fork` (`chunk_size=64`) is quarantined as `EXPERIMENTAL / NON-EXACT ON BF16 GATED-DELTANET`** after B200 verification showed native BF16 `Qwen4Moe` Layer-1 chunk-vs-state splits introduce `~0.897–0.899` mean (`3.75–3.84` max) normalized logit drift (`~0.011–0.012` mean, `0.077–0.086` max probability shift).
 
 ---
 
@@ -58,7 +58,11 @@ From [`train_manifest.json`](../receipts/qwen4_35b_a3b_clef_v1/train_manifest.js
 
 ---
 
-## 3. `forward_batched_prefix_fork` Latency & Parallel Execution Architecture
+## 3. `forward_batched_prefix_fork` [EXPERIMENTAL / QUARANTINED] vs Canonical `independent` Serving
+
+> [!WARNING]
+> **Serving Quarantine Notice (`2026-12-05` B200 Verified, [`receipts/herb_pro_v2_gate/README.md`](../receipts/herb_pro_v2_gate/README.md)):**
+> `forward_batched_prefix_fork` is **quarantined as `EXPERIMENTAL / NON-EXACT ON BF16 GATED-DELTANET`** and **MUST NOT** be used where `< 1e-4` parity against `1q independent` is required. On real `Qwen/Qwen4-35B-A3B` (`transformers==5.26.0`, BF16), `broadcast_qwen4_cache(1)` matches an uncopied HF cache at `0.0`, but vanilla HF `Qwen4Moe` itself diverges by `0.00781` at Layer 1 (`GatedDeltaNet`) across any BF16 prefix/suffix split (`2.38e-6` in FP32), compounding to **`3.75–3.84` max (`0.897–0.899` mean) active-slot normalized logit diff** (`0.077–0.086` max / `0.011–0.012` mean probability diff), though `100%` of paired counterfactual flips remain intact. **`independent` (`forward_independent`, batched `1q` isolation)** is canonical exact serving (`0.000000` cross-question leakage, `1.3e-07` step-0 probability parity with `_format_qwen4_state_text`).
 
 ### 3.1 Resolving `#50` Parity Drift & Serial Suffix Bottlenecks
 
