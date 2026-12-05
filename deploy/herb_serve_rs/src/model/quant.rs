@@ -45,29 +45,46 @@ fn fp8_e4m3fn_lut() -> &'static [f32; 256] {
     })
 }
 
+fn read_safetensors_header(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut rdr = BufReader::new(f);
+    let mut len_buf = [0u8; 8];
+    rdr.read_exact(&mut len_buf)
+        .with_context(|| format!("reading safetensors header len in {}", path.display()))?;
+    let header_len = u64::from_le_bytes(len_buf) as usize;
+    if header_len > 128 * 1024 * 1024 {
+        anyhow::bail!(
+            "Safetensors header length {} bytes exceeds 128 MiB limit in {}",
+            header_len,
+            path.display()
+        );
+    }
+    let mut hdr_bytes = vec![0u8; header_len];
+    rdr.read_exact(&mut hdr_bytes)
+        .with_context(|| format!("reading safetensors header in {}", path.display()))?;
+    serde_json::from_slice(&hdr_bytes)
+        .with_context(|| format!("parsing safetensors JSON header in {}", path.display()))
+}
+
+/// Header-only scan collecting all tensor names across one or more safetensors shards.
+pub fn read_safetensors_tensor_names(paths: &[PathBuf]) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for path in paths {
+        let header = read_safetensors_header(path)?;
+        for key in header.keys() {
+            if key != "__metadata__" {
+                names.push(key.clone());
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// Fast header-only scan (<0.2ms) checking whether any safetensors shard contains
 /// `F8_E4M3` or `I8` tensors (or `*_scale` companion tensors).
 pub fn has_quantized_tensors(paths: &[PathBuf]) -> Result<bool> {
     for path in paths {
-        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let mut rdr = BufReader::new(f);
-        let mut len_buf = [0u8; 8];
-        rdr.read_exact(&mut len_buf)
-            .with_context(|| format!("reading safetensors header len in {}", path.display()))?;
-        let header_len = u64::from_le_bytes(len_buf) as usize;
-        if header_len > 128 * 1024 * 1024 {
-            anyhow::bail!(
-                "Safetensors header length {} bytes exceeds 128 MiB limit in {}",
-                header_len,
-                path.display()
-            );
-        }
-        let mut hdr_bytes = vec![0u8; header_len];
-        rdr.read_exact(&mut hdr_bytes)
-            .with_context(|| format!("reading safetensors header in {}", path.display()))?;
-        let header: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&hdr_bytes)
-                .with_context(|| format!("parsing safetensors JSON header in {}", path.display()))?;
+        let header = read_safetensors_header(path)?;
         for (key, meta) in &header {
             if key == "__metadata__" {
                 continue;

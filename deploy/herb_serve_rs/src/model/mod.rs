@@ -6,6 +6,7 @@ pub mod eg2_omni;
 pub mod eg2_text;
 pub mod eg2_vision;
 pub mod head;
+pub mod herb_150m_ge2_graft;
 pub mod lora;
 pub mod media_cache;
 pub mod nn_ops;
@@ -25,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::config::{
-    DecisionConfig, HerbMultimodalConfig, JointHeadConfig, ModelCapabilities, ModelCatalog,
-    ModelFamily, ModelFiles, TokenizerConfig, UltrabertConfig,
+    DecisionConfig, Herb150mGe2GraftConfig, HerbMultimodalConfig, JointHeadConfig,
+    ModelCapabilities, ModelCatalog, ModelFamily, ModelFiles, TokenizerConfig, UltrabertConfig,
 };
 use crate::media::{
     dasheng_log_mel_single, eg2_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio,
@@ -38,6 +39,7 @@ use crate::model::box_head::{BoxPrediction, SpatialBoxHead};
 use crate::model::eg2_omni::Eg2OmniRuntime;
 use crate::model::eg2_vision::preprocess_eg2_image_bytes;
 use crate::model::head::HybridSetAttentionHead;
+use crate::model::herb_150m_ge2_graft::{Herb150mGe2GraftLoaded, Herb150mGe2GraftMedia};
 #[cfg(feature = "flash-attn")]
 use crate::model::media_cache::{prefix_kv_cache_from_env, prefix_kv_cache_key, PrefixKvCache};
 use crate::model::media_cache::MediaContextCache;
@@ -335,9 +337,11 @@ impl SpanLabelProtoCache {
 }
 
 pub struct HerbEngine {
+    pub model_family: ModelFamily,
     pub backbone: Option<UltrabertBackbone>,
     pub head: Option<HybridSetAttentionHead>,
     pub eg2: Option<Arc<Eg2OmniRuntime>>,
+    pub graft_media: Option<Arc<Herb150mGe2GraftMedia>>,
     pub vision_encoder: Option<Siglip2VisionEncoder>,
     pub vision_projector: Option<NaFlexPixelShuffleProjector>,
     pub vision_fusion: Option<VisionCrossAttnBridge>,
@@ -349,6 +353,7 @@ pub struct HerbEngine {
     pub fusion_mode: FusionMode,
     pub span_registry: TaskLoRARegistry,
     pub text_adapters: HashSet<String>,
+    pub modality_lora_loaded: bool,
     pub box_lora_loaded: bool,
     pub audio_lora_loaded: bool,
     pub vision_lora_loaded: bool,
@@ -558,8 +563,20 @@ impl HerbEngine {
             );
         }
         if files.model_family == ModelFamily::Herb150mGe2Graft {
-            bail!(
-                "herb_150m_ge2_graft checkpoint detected at {model_ref}; full single-checkpoint graft inference loader is gated pending Stage 1-2 training parity"
+            return Self::load_graft_150m_ge2(
+                model_ref,
+                &files,
+                device,
+                dtype,
+                max_pos_override,
+                cli_model_name,
+                cli_model_aliases,
+                cli_model_description,
+                cli_model_release_date,
+                allow_any_model,
+                span_adapters_dir,
+                router_adapter_path,
+                guardrail_tool_adapter_path,
             );
         }
         if files.is_multimodal {
@@ -690,9 +707,11 @@ impl HerbEngine {
         let cal_b = vec_to_cal3(&decision_config.cal_b);
 
         Ok(Self {
+            model_family: ModelFamily::UltrabertText,
             backbone: Some(backbone),
             head: Some(head),
             eg2: None,
+            graft_media: None,
             vision_encoder: None,
             vision_projector: None,
             vision_fusion: None,
@@ -704,6 +723,7 @@ impl HerbEngine {
             fusion_mode: FusionMode::Bridge,
             span_registry,
             text_adapters,
+            modality_lora_loaded: false,
             box_lora_loaded: false,
             audio_lora_loaded: false,
             vision_lora_loaded: false,
@@ -825,9 +845,11 @@ impl HerbEngine {
         );
 
         Ok(Self {
+            model_family: ModelFamily::HerbEmbeddingGemma2,
             backbone: None,
             head: None,
             eg2: Some(Arc::new(runtime)),
+            graft_media: None,
             vision_encoder: None,
             vision_projector: None,
             vision_fusion: None,
@@ -839,6 +861,7 @@ impl HerbEngine {
             fusion_mode: FusionMode::EarlyInline,
             span_registry: TaskLoRARegistry::default(),
             text_adapters: HashSet::new(),
+            modality_lora_loaded: false,
             box_lora_loaded: false,
             audio_lora_loaded: false,
             vision_lora_loaded: false,
@@ -858,6 +881,173 @@ impl HerbEngine {
             audio_cal_b: [0.0; 3],
             omni_cal_a: [0.0; 3],
             omni_cal_b: [0.0; 3],
+            media_cache: MediaContextCache::from_env(),
+            #[cfg(feature = "flash-attn")]
+            prefix_kv_cache: prefix_kv_cache_from_env(),
+            span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
+            device,
+            dtype,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_graft_150m_ge2(
+        model_ref: &str,
+        files: &ModelFiles,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+        span_adapters_dir: Option<&Path>,
+        router_adapter_path: Option<&Path>,
+        guardrail_tool_adapter_path: Option<&Path>,
+    ) -> Result<Self> {
+        let graft_cfg: Herb150mGe2GraftConfig = serde_json::from_str(
+            &std::fs::read_to_string(&files.config_path)
+                .with_context(|| format!("reading {}", files.config_path.display()))?,
+        )
+        .context("parsing Herb150mGe2GraftConfig from config.json")?;
+        graft_cfg.validate()?;
+
+        let tensor_names = quant::read_safetensors_tensor_names(&files.backbone_safetensors)
+            .context("scanning herb_150m_ge2_graft safetensors headers")?;
+        graft_cfg.validate_tensor_inventory(tensor_names.iter().map(String::as_str))?;
+
+        let tok_cfg: TokenizerConfig = match &files.tokenizer_config_path {
+            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default(),
+            None => TokenizerConfig::default(),
+        };
+        let tokenizer =
+            TokenizerAdapter::from_file(&files.tokenizer_path, &graft_cfg.text_config, &tok_cfg)?;
+        let raw_tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer_path).map_err(|e| {
+            anyhow::anyhow!("loading tokenizer {}: {e}", files.tokenizer_path.display())
+        })?;
+
+        let max_pos = max_pos_override
+            .or(graft_cfg.decision_config.max_position_window)
+            .or(graft_cfg.decision_config.max_seq_len)
+            .unwrap_or(32768)
+            .max(1024);
+
+        let (vb, vb_f32, quantized) =
+            quant::load_var_builder_pair(&files.backbone_safetensors, dtype, &device)
+                .context("loading herb_150m_ge2_graft safetensors")?;
+        if quantized {
+            tracing::info!("Loaded quantized (FP8/INT8) herb_150m_ge2_graft safetensors");
+        }
+
+        let fallback_boundary_id = tokenizer.sep_id.or(tokenizer.bos_id).unwrap_or(1);
+        let mut loaded = Herb150mGe2GraftLoaded::load_from_vb(
+            &graft_cfg,
+            vb,
+            vb_f32,
+            max_pos,
+            dtype,
+            &device,
+            fallback_boundary_id,
+        )?;
+
+        let span_registry = load_span_adapters(
+            model_ref,
+            span_adapters_dir,
+            &mut loaded.backbone,
+            &device,
+            dtype,
+        )?;
+        let mut text_adapters = HashSet::new();
+        if load_named_adapter(
+            "router",
+            "router_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            router_adapter_path,
+            &mut loaded.backbone,
+            &device,
+            dtype,
+        )? {
+            text_adapters.insert("router".to_string());
+        }
+        if load_named_adapter(
+            "guardrail_tool",
+            "guardrail_tool_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            guardrail_tool_adapter_path,
+            &mut loaded.backbone,
+            &device,
+            dtype,
+        )? {
+            text_adapters.insert("guardrail_tool".to_string());
+        }
+
+        let k = graft_cfg.vision_config.pooling_kernel_size.max(1);
+        let max_soft = if graft_cfg.vision_config.default_output_length == 0 {
+            graft_cfg.default_image_tokens.max(1)
+        } else {
+            graft_cfg.vision_config.default_output_length
+        };
+        let vision_max_num_patches = max_soft * k * k;
+
+        let capabilities = ModelCapabilities {
+            vision: graft_cfg.has_vision,
+            audio: graft_cfg.has_audio,
+            box_head: loaded.box_head_v3.is_some(),
+            span: !span_registry.is_empty(),
+            router: text_adapters.contains("router"),
+            guardrail_tool: text_adapters.contains("guardrail_tool"),
+        };
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            model_ref,
+            &graft_cfg.decision_config,
+            capabilities,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        );
+
+        Ok(Self {
+            model_family: ModelFamily::Herb150mGe2Graft,
+            backbone: Some(loaded.backbone),
+            head: Some(loaded.head),
+            eg2: None,
+            graft_media: Some(Arc::new(loaded.media)),
+            vision_encoder: None,
+            vision_projector: None,
+            vision_fusion: None,
+            audio_encoder: None,
+            audio_projector: None,
+            audio_fusion: None,
+            box_head: None,
+            box_head_v3: loaded.box_head_v3,
+            fusion_mode: FusionMode::EarlyInline,
+            span_registry,
+            text_adapters,
+            modality_lora_loaded: loaded.modality_lora_loaded,
+            box_lora_loaded: false,
+            audio_lora_loaded: false,
+            vision_lora_loaded: false,
+            vision_max_num_patches,
+            vision_global_prefix: false,
+            vision_fusion_tok_attn: false,
+            capabilities,
+            tokenizer,
+            raw_tokenizer,
+            catalog,
+            decision_config: graft_cfg.decision_config,
+            cal_a: loaded.cal_a,
+            cal_b: loaded.cal_b,
+            vision_cal_a: loaded.vision_cal_a,
+            vision_cal_b: loaded.vision_cal_b,
+            audio_cal_a: loaded.audio_cal_a,
+            audio_cal_b: loaded.audio_cal_b,
+            omni_cal_a: loaded.omni_cal_a,
+            omni_cal_b: loaded.omni_cal_b,
             media_cache: MediaContextCache::from_env(),
             #[cfg(feature = "flash-attn")]
             prefix_kv_cache: prefix_kv_cache_from_env(),
@@ -1217,9 +1407,11 @@ impl HerbEngine {
         let cal_b = vec_to_cal3(&mm_cfg.decision_config.cal_b);
 
         Ok(Self {
+            model_family: ModelFamily::HerbMultimodal,
             backbone: Some(backbone),
             head: Some(head),
             eg2: None,
+            graft_media: None,
             vision_encoder: Some(vision_encoder),
             vision_projector: Some(vision_projector),
             vision_fusion,
@@ -1231,6 +1423,7 @@ impl HerbEngine {
             fusion_mode,
             span_registry,
             text_adapters,
+            modality_lora_loaded: false,
             box_lora_loaded,
             audio_lora_loaded,
             vision_lora_loaded,
@@ -1266,6 +1459,9 @@ impl HerbEngine {
                 .vision_config
                 .patch_size_or_default();
         }
+        if let Some(ref graft) = self.graft_media {
+            return graft.vision_model.config.patch_size_or_default();
+        }
         self.vision_encoder
             .as_ref()
             .map(|v| v.patch_size)
@@ -1273,7 +1469,7 @@ impl HerbEngine {
     }
 
     pub fn resolve_max_patches(&self, high_res: bool, max_patches: Option<usize>) -> usize {
-        if self.eg2.is_some() {
+        if self.eg2.is_some() || self.graft_media.is_some() {
             return max_patches.unwrap_or(self.vision_max_num_patches);
         }
         max_patches.unwrap_or_else(|| {
@@ -1286,8 +1482,13 @@ impl HerbEngine {
     }
 
     pub fn preprocess_raw_image(&self, bytes: &[u8], cap: usize) -> Result<PreprocessedImage> {
-        if let Some(ref eg2) = self.eg2 {
-            let mut vcfg = eg2.backbone_config.vision_config.clone();
+        let eg2_vis_cfg = if let Some(ref eg2) = self.eg2 {
+            Some(&eg2.backbone_config.vision_config)
+        } else {
+            self.graft_media.as_ref().map(|g| &g.vision_model.config)
+        };
+        if let Some(vis_cfg) = eg2_vis_cfg {
+            let mut vcfg = vis_cfg.clone();
             if cap > 0 {
                 let k = vcfg.pooling_kernel_size.max(1);
                 vcfg.default_output_length = (cap / (k * k)).max(1);
@@ -1307,7 +1508,7 @@ impl HerbEngine {
     }
 
     pub fn preprocess_raw_audio(&self, samples_16k: &[f32]) -> Result<(Vec<f32>, usize, usize)> {
-        if self.eg2.is_some() {
+        if self.eg2.is_some() || self.graft_media.is_some() {
             return eg2_log_mel_single(samples_16k);
         }
         dasheng_log_mel_single(samples_16k)
@@ -1335,10 +1536,13 @@ impl HerbEngine {
         if let Some(ref eg2) = self.eg2 {
             return eg2.encode_media_batch(jobs);
         }
+        let bb_dtype = self.ultrabert()?.dtype;
+        if let Some(ref graft) = self.graft_media {
+            return graft.encode_media_batch(jobs, bb_dtype);
+        }
         if jobs.is_empty() {
             return Ok(Vec::new());
         }
-        let bb_dtype = self.ultrabert()?.dtype;
 
         let mut results: Vec<Option<Arc<MediaContext>>> = vec![None; jobs.len()];
         let mut active_indices: Vec<usize> = Vec::new();
@@ -1558,12 +1762,30 @@ impl HerbEngine {
                         Some("audio_decision")
                     } else if self.vision_lora_loaded {
                         Some("vision")
+                    } else if self.modality_lora_loaded {
+                        Some("modality")
                     } else {
                         None
                     }
                 }
-                (true, false) => self.vision_lora_loaded.then_some("vision"),
-                (false, true) => self.audio_lora_loaded.then_some("audio_decision"),
+                (true, false) => {
+                    if self.vision_lora_loaded {
+                        Some("vision")
+                    } else if self.modality_lora_loaded {
+                        Some("modality")
+                    } else {
+                        None
+                    }
+                }
+                (false, true) => {
+                    if self.audio_lora_loaded {
+                        Some("audio_decision")
+                    } else if self.modality_lora_loaded {
+                        Some("modality")
+                    } else {
+                        None
+                    }
+                }
                 (false, false) => None,
             }
         } else {
@@ -2003,7 +2225,7 @@ impl HerbEngine {
             (true, true) => Some("vision_box"),
             (false, true) => Some("box"),
             (true, false) => Some("vision"),
-            (false, false) => None,
+            (false, false) => self.modality_lora_loaded.then_some("modality"),
         };
 
         if self.fusion_mode == FusionMode::EarlyInline {
@@ -2458,7 +2680,7 @@ impl HerbEngine {
             (true, true) => Some("vision_box"),
             (false, true) => Some("box"),
             (true, false) => Some("vision"),
-            (false, false) => None,
+            (false, false) => self.modality_lora_loaded.then_some("modality"),
         };
         let last_h_vec = backbone.forward_last_hidden_with_adapter(
             &[txt_ids.as_slice()],

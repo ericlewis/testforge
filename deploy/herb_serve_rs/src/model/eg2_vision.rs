@@ -16,7 +16,7 @@
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{linear_no_bias, rotary_emb, Linear, Module, VarBuilder};
+use candle_nn::{rotary_emb, Linear, Module, VarBuilder};
 use image::imageops::FilterType;
 use serde_json::Value;
 use std::path::Path;
@@ -597,19 +597,39 @@ pub struct Eg2VisionModel {
 
 impl Eg2VisionModel {
     pub fn load(cfg: &Eg2VisionConfig, text_hidden_size: usize, vb: VarBuilder) -> Result<Self> {
-        let dtype = vb.dtype();
-        let device = vb.device().clone();
-        let vt_vb = vb.pp("vision_tower");
+        Self::load_with_tower_and_proj(
+            cfg,
+            text_hidden_size,
+            vb.pp("vision_tower"),
+            vb.pp("embed_vision"),
+        )
+    }
+
+    /// Load `Eg2VisionModel` from explicit vision-tower and projector `VarBuilder` prefixes
+    /// (supports both EG2 `vision_tower`/`embed_vision` and `herb_150m_ge2_graft` `gemma4_vision`/`vision_proj`).
+    pub fn load_with_tower_and_proj(
+        cfg: &Eg2VisionConfig,
+        text_hidden_size: usize,
+        vt_vb: VarBuilder,
+        proj_root_vb: VarBuilder,
+    ) -> Result<Self> {
+        let dtype = vt_vb.dtype();
+        let device = vt_vb.device().clone();
         let fp8_ws = Eg2Fp8Workspace::try_new_for_eg2(dtype, &device)?;
 
         let patch_embedder =
             Eg2VisionPatchEmbedder::load_with_fp8(cfg, vt_vb.pp("patch_embedder"), fp8_ws.as_ref())?;
+        let enc_vb = if vt_vb.contains_tensor("encoder.layers.0.input_layernorm.weight") {
+            vt_vb.pp("encoder")
+        } else {
+            vt_vb.clone()
+        };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             layers.push(Eg2VisionEncoderLayer::load_with_fp8(
                 cfg,
                 i,
-                vt_vb.pp("encoder").pp(format!("layers.{i}")),
+                enc_vb.pp(format!("layers.{i}")),
                 fp8_ws.as_ref(),
             )?);
         }
@@ -619,12 +639,16 @@ impl Eg2VisionModel {
                 "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on EG2 vision encoder"
             );
         }
-        let embedding_projection = linear_no_bias(
-            cfg.hidden_size,
-            text_hidden_size,
-            vb.pp("embed_vision").pp("embedding_projection"),
-        )
-        .context("loading embed_vision.embedding_projection")?;
+        let proj_vb = if proj_root_vb.contains_tensor("embedding_projection.weight") {
+            proj_root_vb.pp("embedding_projection")
+        } else if proj_root_vb.contains_tensor("proj.weight") {
+            proj_root_vb.pp("proj")
+        } else {
+            proj_root_vb
+        };
+        let embedding_projection =
+            crate::model::nn_ops::linear_optional_bias(cfg.hidden_size, text_hidden_size, proj_vb)
+                .context("loading EG2 vision embedding_projection / vision_proj")?;
 
         let standardize_stats = if cfg.standardize {
             let bias = vt_vb.get(cfg.hidden_size, "std_bias")?.to_dtype(DType::F32)?;

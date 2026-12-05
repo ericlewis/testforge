@@ -105,6 +105,15 @@ pub fn linear_no_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<L
     candle_nn::linear_no_bias(in_dim, out_dim, vb)
 }
 
+/// Load `Linear` with bias when `bias` tensor is present in `vb`, otherwise `linear_no_bias`.
+pub fn linear_optional_bias(in_dim: usize, out_dim: usize, vb: VarBuilder) -> Result<Linear> {
+    if vb.contains_tensor("bias") {
+        candle_nn::linear(in_dim, out_dim, vb)
+    } else {
+        candle_nn::linear_no_bias(in_dim, out_dim, vb)
+    }
+}
+
 /// Dense multi-head scaled dot-product attention with FP32 softmax stability.
 /// `q`: `[B, H, Lq, Dh]`, `k`: `[B, H, Lk, Dh]`, `v`: `[B, H, Lk, Dh]`.
 /// Optional `key_pad_mask`: `[B, Lk]` where `1.0` = valid and `0.0` = masked out (or pass `None`).
