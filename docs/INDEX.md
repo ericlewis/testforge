@@ -46,6 +46,7 @@
 | Document | Owner(s) | Status | Summary |
 | :--- | :--- | :--- | :--- |
 | [HERB_OMNI_V3_NO_BRIDGE_SPEC.md](HERB_OMNI_V3_NO_BRIDGE_SPEC.md) | `@vp-research`, `@vp-serving`, `@vp-training` | **Implemented** | Herb-Omni v3 early-fusion ("No-Bridge") multimodal architecture and serving spec. |
+| [HERB_150M_GE2_GRAFT_SPEC.md](HERB_150M_GE2_GRAFT_SPEC.md) | `@vp-serving`, `@vp-research`, `@vp-training` | **Dev-Only Spec (`HER-69`)** | Unified single-checkpoint `Herb-150M v1.1.4 + EG2` (`gemma4_vision`/`gemma4_audio` + `ModalityLoRA` + `SpatialBoxHeadV3`) graft architecture, `0.000000` pure-text bit-invariance, 2-stage training & System One gates, and Rust `config.rs` contract. |
 | [OMNI_V3_WAVE3_SPEC.md](OMNI_V3_WAVE3_SPEC.md) | `@vp-research`, `@vp-training` | **Active** | Wave 3 Production-GO vision recipe (`3k–5k` InfoNCE `hi256`, `clairic` KD, decoupled Stage-3 `SpatialBoxHeadV3`). |
 | [HERB_380M_SPEC.md](HERB_380M_SPEC.md) | `@vp-research` | **Active** | Herb-380M architecture, Vela3-Fast weight surgery, and super-teacher specification. |
 | [FROM_SCRATCH_PRETRAIN_RFC.md](FROM_SCRATCH_PRETRAIN_RFC.md) | `@svp-pretrain`, `@vp-data`, `@vp-pretrain`, `@vp-scaling` | **RFC Ready** | From-scratch System One foundation encoder RFC (`50M/150M/380M/500M`), firewall-cleared 3-stage mixture, `$0/hr` Spark proofs, and `$250/$1k/$5k` Vast tiers. |
