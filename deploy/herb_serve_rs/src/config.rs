@@ -682,7 +682,6 @@ impl ModelCatalog {
             accepted_names.insert("herb-omni-v4-latest".to_string());
             accepted_names.insert("ericlewis/herb-omni-next".to_string());
             accepted_names.insert("ericlewis/herb-omni-v4".to_string());
-            accepted_names.insert("herb-380m".to_string());
         }
 
         Self {
@@ -1617,15 +1616,39 @@ mod tests {
             "herb-omni-v4-latest",
             "ericlewis/herb-omni-next",
             "ericlewis/herb-omni-v4",
-            "herb-380m",
             "herb-150m",
             "herb-latest",
         ] {
             assert!(catalog.is_accepted(alias), "expected omni alias {alias} to be accepted");
         }
+        assert!(!catalog.is_accepted("herb-380m"));
         assert!(!catalog.is_accepted("nonexistent-model"));
         assert!(!catalog.entries.iter().any(|e| e.name == "herb-380m"));
         assert!(!catalog.entries.iter().any(|e| e.name == "herb-omni-next"));
+
+        // Explicit --model-name herb-omni-next preserves parity across catalog & omni aliases
+        let next_catalog = ModelCatalog::from_config_and_env_with_caps(
+            "ericlewis/herb-omni-next",
+            &dec,
+            caps,
+            Some("herb-omni-next"),
+            Some("herb-omni-v4,herb-omni-v3"),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(next_catalog.model_name, "herb-omni-next");
+        for alias in [
+            "herb-omni-next",
+            "ericlewis/herb-omni-next",
+            "herb-omni-v4",
+            "herb-omni-v3",
+            "herb-omni",
+            "herb-150m",
+        ] {
+            assert!(next_catalog.is_accepted(alias), "expected next_catalog alias {alias}");
+        }
+        assert!(!next_catalog.is_accepted("herb-380m"));
         Ok(())
     }
 }

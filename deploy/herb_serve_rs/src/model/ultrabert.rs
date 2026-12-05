@@ -84,7 +84,7 @@ impl RopeCache {
 #[cfg(feature = "cuda")]
 struct LayerFp8Weights {
     qkv_proj: NativeFp8Linear,
-    /// `None` on wide-head backbones (`head_dim >= 128`, e.g. `herb-380m`) where keeping
+    /// `None` on wide-head backbones (`head_dim >= 128`, e.g. wide-head `UltraBERT`) where keeping
     /// unnormalized FA2 `o_proj` (~8% of layer weights) in BF16 cuts probability drift 2x.
     o_proj: Option<NativeFp8Linear>,
     gate_up_proj: NativeFp8Linear,

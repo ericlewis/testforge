@@ -1994,4 +1994,130 @@ mod tests {
         assert_eq!(q_tok, (2, 3));
         assert_eq!(o_toks, vec![(3, 4), (4, 5)]);
     }
+
+    #[test]
+    fn test_multi_question_shared_state_prompt_rendering_and_span_isolation() {
+        let renderer = Eg2PromptRenderer::default();
+        let shared_state = serde_json::json!({
+            "ticket": "Order #404 on <image> with <audio> clip",
+            "status": "open"
+        });
+
+        // 1. Explicit criteria polarity invariance: {"true": t, "false": f} vs {"false": f, "true": t}
+        //    must render byte-identical prompt, suffix, q_char_span, opt_char_spans, and opt_keys.
+        let mut noul_tf = IndexMap::new();
+        noul_tf.insert("true".into(), Value::String("Ticket is valid.".into()));
+        noul_tf.insert("false".into(), Value::String("Ticket is invalid.".into()));
+
+        let mut noul_ft = IndexMap::new();
+        noul_ft.insert("false".into(), Value::String("Ticket is invalid.".into()));
+        noul_ft.insert("true".into(), Value::String("Ticket is valid.".into()));
+
+        let r_tf = renderer.render_prompt(Some(&shared_state), "Is ticket valid?", &noul_tf, "noul", 1, 1);
+        let r_ft = renderer.render_prompt(Some(&shared_state), "Is ticket valid?", &noul_ft, "noul", 1, 1);
+        assert_eq!(r_tf, r_ft);
+        assert_eq!(r_tf.opt_keys, vec!["false".to_string(), "true".to_string()]);
+        assert_eq!(&r_tf.suffix[r_tf.opt_char_spans[0].0..r_tf.opt_char_spans[0].1], "Ticket is invalid.");
+        assert_eq!(&r_tf.suffix[r_tf.opt_char_spans[1].0..r_tf.opt_char_spans[1].1], "Ticket is valid.");
+
+        // Verify noul answer polarity resolves strictly by key regardless of caller order.
+        let ans_tf = format_eg2_noul_answer(&r_tf.opt_keys, &[0.2_f32, 1.8_f32], 32, false, 0, false).unwrap();
+        let ans_ft = format_eg2_noul_answer(&r_ft.opt_keys, &[0.2_f32, 1.8_f32], 32, false, 0, false).unwrap();
+        assert!((ans_tf["noul"].as_f64().unwrap() - ans_ft["noul"].as_f64().unwrap()).abs() < 1e-12);
+        assert!(ans_tf["noul"].as_f64().unwrap() > 0.8);
+
+        // 2. Multi-question & SideQuestions shared-state prefix + isolated suffix span invariant:
+        //    Adding or reordering sibling questions must never alter any rendered prefix, suffix, or char span.
+        let mut choice_opts = IndexMap::new();
+        choice_opts.insert("billing".into(), Value::String("Billing issue".into()));
+        choice_opts.insert("auth".into(), Value::String("Auth issue".into()));
+
+        let mut score_opts = IndexMap::new();
+        score_opts.insert("0".into(), Value::String("Low".into()));
+        score_opts.insert("1".into(), Value::String("High".into()));
+
+        let mut side_q1 = IndexMap::new();
+        side_q1.insert("true".into(), Value::String("Mentions refund".into()));
+        side_q1.insert("false".into(), Value::String("No refund".into()));
+
+        let mut side_q2 = IndexMap::new();
+        side_q2.insert("true".into(), Value::String("Contains attachment".into()));
+        side_q2.insert("false".into(), Value::String("No attachment".into()));
+
+        let base_set = [
+            ("q_noul", "Is ticket valid?", &noul_tf, "noul"),
+            ("q_choice", "Which team?", &choice_opts, "choice"),
+            ("q_score", "Severity?", &score_opts, "score"),
+        ];
+        let augmented_reordered_set = [
+            ("sq_2", "Attachment present?", &side_q2, "noul"),
+            ("q_score", "Severity?", &score_opts, "score"),
+            ("sq_1", "Refund requested?", &side_q1, "noul"),
+            ("q_noul", "Is ticket valid?", &noul_tf, "noul"),
+            ("q_choice", "Which team?", &choice_opts, "choice"),
+        ];
+
+        let render_set = |items: &[(&str, &str, &IndexMap<String, Value>, &str)]| {
+            items
+                .iter()
+                .map(|&(id, q, opts, kind)| {
+                    (
+                        id.to_string(),
+                        renderer.render_prompt(Some(&shared_state), q, opts, kind, 1, 1),
+                    )
+                })
+                .collect::<IndexMap<String, Eg2RenderedPrompt>>()
+        };
+
+        let m_base = render_set(&base_set);
+        let m_aug = render_set(&augmented_reordered_set);
+
+        let expected_prefix_len = m_base["q_noul"].full_prompt.len() - m_base["q_noul"].suffix.len();
+        let expected_prefix = &m_base["q_noul"].full_prompt[..expected_prefix_len];
+        for (qid, rendered) in m_base.iter().chain(m_aug.iter()) {
+            let p_len = rendered.full_prompt.len() - rendered.suffix.len();
+            assert_eq!(
+                &rendered.full_prompt[..p_len],
+                expected_prefix,
+                "shared prefix drifted for {qid}"
+            );
+            assert!(
+                rendered.q_char_span.1 <= rendered.opt_char_spans[0].0,
+                "question span must precede option spans for {qid}"
+            );
+            for w in rendered.opt_char_spans.windows(2) {
+                assert!(w[0].1 <= w[1].0, "option spans overlapped for {qid}");
+            }
+        }
+        for qid in ["q_noul", "q_choice", "q_score"] {
+            assert_eq!(
+                m_base[qid], m_aug[qid],
+                "adding/reordering sibling/side questions mutated {qid}"
+            );
+        }
+
+        // 3. Media expansion preserves exact isolated spans per question independently.
+        let exp_base = renderer.expand_with_media(
+            &m_base["q_choice"],
+            &[3],
+            &[2],
+            "<|image>",
+            "<image|>",
+            "<|audio>",
+            "<audio|>",
+        );
+        let exp_aug = renderer.expand_with_media(
+            &m_aug["q_choice"],
+            &[3],
+            &[2],
+            "<|image>",
+            "<image|>",
+            "<|audio>",
+            "<audio|>",
+        );
+        assert_eq!(exp_base, exp_aug);
+        assert_eq!(&exp_base.suffix[exp_base.q_char_span.0..exp_base.q_char_span.1], "Which team?");
+        assert_eq!(&exp_base.suffix[exp_base.opt_char_spans[0].0..exp_base.opt_char_spans[0].1], "Auth issue");
+        assert_eq!(&exp_base.suffix[exp_base.opt_char_spans[1].0..exp_base.opt_char_spans[1].1], "Billing issue");
+    }
 }

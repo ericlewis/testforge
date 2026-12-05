@@ -6872,13 +6872,14 @@ mod tests {
         assert_eq!(health["capabilities"]["guardrail_tool"], false);
         assert_eq!(health["prefix_kv_supported"], false);
 
-        // 2. Default unified-omni fleet aliases must ALL return 200 without --model-aliases
+        // 2. Default unified-omni fleet aliases must ALL return 200 and produce identical answers
+        //    without --model-aliases, while delisted herb-380m returns HTTP 400.
+        let mut ref_noul: Option<f64> = None;
         for alias in [
             "herb-omni",
             "herb-omni-v3",
             "herb-omni-next",
             "herb-omni-v4",
-            "herb-380m",
             "herb-150m",
         ] {
             let alias_req = serde_json::json!({
@@ -6899,12 +6900,39 @@ mod tests {
             )
             .await;
             assert_eq!(ast, StatusCode::OK, "alias {alias} rejected: {abody}");
+            assert!(abody["usage"].get("output_tokens").is_none());
+            let p_noul = abody["answers"]["q"]["noul"].as_f64().unwrap();
+            match ref_noul {
+                None => ref_noul = Some(p_noul),
+                Some(r) => assert!(
+                    (p_noul - r).abs() < 1e-12,
+                    "alias {alias} diverged from herb-omni: {p_noul} vs {r}"
+                ),
+            }
         }
+        let delisted_req = serde_json::json!({
+            "model": "herb-380m",
+            "state": "State tok0 tok1",
+            "questions": {
+                "q": { "type": "noul", "instructions": "Healthy?" }
+            }
+        });
+        let (dst, _) = call_json(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/systemone")
+                .header("content-type", "application/json")
+                .body(Body::from(delisted_req.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dst, StatusCode::BAD_REQUEST, "delisted herb-380m should be rejected by default");
 
         // 3. SentencePiece Metaspace span extraction + non-BMP emoji UTF-16 alignment + mixed noul
         let target_log = "Alert 😀 token99 here";
         let span_req = serde_json::json!({
-            "model": "herb-380m",
+            "model": "herb-omni-next",
             "state": {
                 "ctx": "State Extract",
                 "log": target_log
