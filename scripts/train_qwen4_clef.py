@@ -379,6 +379,62 @@ def compute_qwen4_lwf_kl_loss(
     return torch.stack(losses).mean() if losses else logits.sum() * 0.0
 
 
+def _forward_qwen4_items(
+    model: HerbQwen4Clef,
+    processor: Any,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int,
+    prompt_style: str,
+) -> tuple[torch.Tensor, torch.Tensor, list[list[str]]]:
+    """Run forward on `items`, isolating `bs=1` unpadded passes when `use_lora` is enabled.
+
+    Left-padding (`attention_mask == 0`) inside `torch_chunk_gated_delta_rule` backward produces
+    NaN gradients in `Qwen4MoeGatedDeltaNet` (`transformers==5.26.0`); isolating each sequence
+    into an unpadded `bs=1` pass avoids padding zeros completely when LoRA backward is active.
+    """
+    tok = getattr(processor, "tokenizer", processor)
+    use_lora = bool(getattr(model.config, "use_lora", False))
+    sub_groups = [[it] for it in items] if (use_lora and len(items) > 1) else [list(items)]
+    logits_parts: list[torch.Tensor] = []
+    masks_parts: list[torch.Tensor] = []
+    opt_keys_all: list[list[str]] = []
+    for group in sub_groups:
+        batch = prepare_qwen4_decision_batch(processor, group, max_seq_len=max_seq_len, prompt_style=prompt_style)
+        dev_in = move_model_inputs(batch["model_inputs"], device)
+        opt_tids = (
+            build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
+            if model.config.use_lm_head_residual
+            else None
+        )
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            out = model(
+                model_inputs=dev_in,
+                question_spans=batch["question_spans"],
+                option_spans=batch["option_spans"],
+                q_types=batch["q_types"].to(device=device),
+                row_indices=batch["row_indices"],
+                option_token_ids=opt_tids,
+                anchor_positions=batch.get("anchor_positions"),
+            )
+        logits_parts.append(out["logits"].float())
+        masks_parts.append(out["opt_mask"])
+        opt_keys_all.extend(batch["opt_keys"])
+    if len(logits_parts) == 1:
+        return logits_parts[0], masks_parts[0], opt_keys_all
+    max_k = max(int(t.shape[1]) for t in logits_parts)
+    padded_logits = [
+        F.pad(t, (0, max_k - int(t.shape[1])), value=-1e9) if int(t.shape[1]) < max_k else t
+        for t in logits_parts
+    ]
+    padded_masks = [
+        F.pad(m, (0, max_k - int(m.shape[1])), value=False) if int(m.shape[1]) < max_k else m
+        for m in masks_parts
+    ]
+    return torch.cat(padded_logits, dim=0), torch.cat(padded_masks, dim=0), opt_keys_all
+
+
 def compute_qwen4_permutation_consistency_loss(
     model: HerbQwen4Clef,
     processor: Any,
@@ -404,33 +460,16 @@ def compute_qwen4_permutation_consistency_loss(
         view2.append(v2)
 
     prompt_style = str(getattr(model.config, "prompt_style", "clef_legacy") or "clef_legacy")
-    batch = prepare_qwen4_decision_batch(processor, view1 + view2, max_seq_len=max_seq_len, prompt_style=prompt_style)
-    dev_in = move_model_inputs(batch["model_inputs"], device)
-    tok = getattr(processor, "tokenizer", processor)
-    opt_tids = (
-        build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
-        if model.config.use_lm_head_residual
-        else None
+    logits, opt_mask, opt_keys = _forward_qwen4_items(
+        model, processor, view1 + view2, device=device, max_seq_len=max_seq_len, prompt_style=prompt_style
     )
-    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-        out = model(
-            model_inputs=dev_in,
-            question_spans=batch["question_spans"],
-            option_spans=batch["option_spans"],
-            q_types=batch["q_types"].to(device=device),
-            row_indices=batch["row_indices"],
-            option_token_ids=opt_tids,
-            anchor_positions=batch.get("anchor_positions"),
-        )
-    logits = out["logits"].float()
-    opt_mask = out["opt_mask"]
     n = len(choice_items)
     tau_safe = max(float(tau), 1e-4)
 
     vals: list[torch.Tensor] = []
     for i in range(n):
-        keys1 = batch["opt_keys"][i]
-        keys2 = batch["opt_keys"][n + i]
+        keys1 = opt_keys[i]
+        keys2 = opt_keys[n + i]
         k = len(keys1)
         if k < 2:
             continue
@@ -497,26 +536,9 @@ def compute_qwen4_noul_antisymmetry_loss(
         view2.append(v2)
 
     prompt_style = str(getattr(model.config, "prompt_style", "clef_legacy") or "clef_legacy")
-    batch = prepare_qwen4_decision_batch(processor, view1 + view2, max_seq_len=max_seq_len, prompt_style=prompt_style)
-    dev_in = move_model_inputs(batch["model_inputs"], device)
-    tok = getattr(processor, "tokenizer", processor)
-    opt_tids = (
-        build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
-        if model.config.use_lm_head_residual
-        else None
+    logits, opt_mask, _ = _forward_qwen4_items(
+        model, processor, view1 + view2, device=device, max_seq_len=max_seq_len, prompt_style=prompt_style
     )
-    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-        out = model(
-            model_inputs=dev_in,
-            question_spans=batch["question_spans"],
-            option_spans=batch["option_spans"],
-            q_types=batch["q_types"].to(device=device),
-            row_indices=batch["row_indices"],
-            option_token_ids=opt_tids,
-            anchor_positions=batch.get("anchor_positions"),
-        )
-    logits = out["logits"].float()
-    opt_mask = out["opt_mask"]
     n = len(noul_items)
     tau_safe = max(float(tau), 1e-4)
     losses: list[torch.Tensor] = []
@@ -623,6 +645,16 @@ def compute_qwen4_clef_step_loss(
         }
 
     bsz, seq_len = int(batch["model_inputs"]["input_ids"].shape[0]), int(batch["model_inputs"]["input_ids"].shape[1])
+
+    attn_mask = batch["model_inputs"].get("attention_mask")
+    if (
+        bool(getattr(model.config, "use_lora", False))
+        and bsz > 1
+        and attn_mask is not None
+        and not bool(torch.all(attn_mask == 1).item())
+    ):
+        del batch
+        return _split_and_recurse()
 
     if bsz > 1 and (bsz * seq_len) > int(max_fwd_tokens):
         del batch
