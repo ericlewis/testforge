@@ -942,8 +942,25 @@ class HerbQwen4Clef(nn.Module):
             return res
 
         assert self.tau_lm is not None and self.alpha_clef is not None
-        res["lm_logits"] = z_lm
-        res["logits"] = self.tau_lm.float() * z_lm + self.alpha_clef.float() * z_clef
+        opt_mask = res["opt_mask"]
+        q_num_opts = res["q_num_opts"]
+        active_slots = opt_mask.clone()
+        is_noul = q_num_opts == 0
+        if bool(is_noul.any()):
+            active_slots[is_noul, 0] = True
+
+        # Rows with incomplete single-token lm_head coverage (e.g. k > 26 multi-token options)
+        # fall back to z_clef instead of propagating -1e9 sentinels into tau_lm gradients.
+        lm_valid_per_slot = active_slots & torch.isfinite(z_lm) & (z_lm > -1e7)
+        row_has_full_lm = (~active_slots | lm_valid_per_slot).all(dim=-1)
+        use_lm = active_slots & row_has_full_lm.unsqueeze(-1)
+
+        z_lm_safe = torch.where(use_lm, z_lm, torch.zeros_like(z_lm))
+        z_clef_safe = torch.where(active_slots, z_clef, torch.zeros_like(z_clef))
+        fused = self.tau_lm.float() * z_lm_safe + self.alpha_clef.float() * z_clef_safe
+        res["lm_logits"] = z_lm_safe
+        res["lm_residual_active_mask"] = row_has_full_lm
+        res["logits"] = torch.where(active_slots, fused, z_clef)
         return res
 
     def _score_pooled_questions(

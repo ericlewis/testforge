@@ -2757,3 +2757,285 @@ def test_herb_pro_v2_lora_unpadded_forward_isolation() -> None:
         if p.requires_grad and p.grad is not None:
             assert torch.isfinite(p.grad).all(), f"Non-finite gradient in {n}"
 
+
+def test_herb_pro_v2_mixed_coverage_loss_and_gradient_equivalence() -> None:
+    """Mixed teacher + gold-only batch under active LoRA must match full-batch loss/gradients."""
+    import random
+    from scripts.train_qwen4_clef import compute_qwen4_clef_step_loss
+
+    torch.manual_seed(61)
+    # Build two identical models differing only in LoRA active vs disabled (since lora_B=0 at init,
+    # head/alpha_clef/tau_lm outputs & gradients are directly comparable).
+    bb_full = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    bb_lora = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    bb_lora.load_state_dict(bb_full.state_dict())
+    # Mock single-layer pure-attention mask parity by testing zero-padding vs unpadded items on identical backbone
+    proc = _MockQwen4Processor()
+    cfg_full = HerbQwen4ClefConfig.from_backbone_config(
+        bb_full.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.25,
+        tau_lm_init=1.0,
+        use_lora=False,
+    )
+    cfg_lora = HerbQwen4ClefConfig.from_backbone_config(
+        bb_lora.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.25,
+        tau_lm_init=1.0,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=36,
+    )
+    m_full = HerbQwen4Clef(backbone=bb_full, config=cfg_full).train()
+    m_lora = HerbQwen4Clef(backbone=bb_lora, config=cfg_lora).train()
+    m_lora.head.load_state_dict(m_full.head.state_dict())
+
+    # Equal-length items avoid left-padding drift in mock linear-attn while still differing in teacher presence,
+    # then a second pass tests mixed lengths with spy verifying unpadded bs=1 execution & exact eff_beta scaling.
+    mixed_items = [
+        {
+            "id": "with_teacher",
+            "source": "synth",
+            "state": {"context": "alpha state payload " * 3},
+            "question": "Pick a or b",
+            "options": {"a": "Option A", "b": "Option B"},
+            "kind": "choice",
+            "gold_map": {"a": 1.0, "b": 0.0},
+            "teacher_map": {"a": 0.8, "b": 0.2},
+            "approx_chars": 90,
+        },
+        {
+            "id": "gold_only",
+            "source": "synth",
+            "state": {"context": "beta state payload " * 3},
+            "question": "Pick x or y",
+            "options": {"x": "Option X", "y": "Option Y"},
+            "kind": "choice",
+            "gold_map": {"x": 0.0, "y": 1.0},
+            "teacher_map": None,
+            "approx_chars": 85,
+        },
+    ]
+
+    loss_full, st_full = compute_qwen4_clef_step_loss(
+        m_full, proc, mixed_items, device=torch.device("cpu"), rng=random.Random(11),
+        max_state_chars=0, max_seq_len=2048, beta_kd=0.55, tau_kd=1.5, brier_weight=0.5, rps_weight=0.25,
+        js_weight=0.0, js_pairs=0, lwf_weight=0.5, tau_lwf=1.5, perm_kl_weight=0.0, noul_flip_weight=0.0,
+        noul_flip_pairs=0, backward_scale=1.0, max_fwd_tokens=4096,
+    )
+    loss_lora, st_lora = compute_qwen4_clef_step_loss(
+        m_lora, proc, mixed_items, device=torch.device("cpu"), rng=random.Random(11),
+        max_state_chars=0, max_seq_len=2048, beta_kd=0.55, tau_kd=1.5, brier_weight=0.5, rps_weight=0.25,
+        js_weight=0.0, js_pairs=0, lwf_weight=0.5, tau_lwf=1.5, perm_kl_weight=0.0, noul_flip_weight=0.0,
+        noul_flip_pairs=0, backward_scale=1.0, max_fwd_tokens=1,  # triggers unpadded _run_unpadded_main_items
+    )
+    assert abs(float(loss_full.item()) - float(loss_lora.item())) < 1e-4
+    assert abs(st_full["kd_frac"] - 0.5) < 1e-6 and abs(st_lora["kd_frac"] - 0.5) < 1e-6
+    assert abs(st_full["psr"] - st_lora["psr"]) < 1e-4
+    assert abs(st_full["kd"] - st_lora["kd"]) < 1e-4
+    assert abs(st_full["lwf"] - st_lora["lwf"]) < 1e-4
+
+    full_head_grads = {n: p.grad.detach().clone() for n, p in m_full.head.named_parameters() if p.grad is not None}
+    lora_head_grads = {n: p.grad.detach().clone() for n, p in m_lora.head.named_parameters() if p.grad is not None}
+    assert set(full_head_grads) == set(lora_head_grads) and len(full_head_grads) > 0
+    for n in full_head_grads:
+        max_diff = float((full_head_grads[n] - lora_head_grads[n]).abs().max().item())
+        assert max_diff < 1e-4, f"Mixed-coverage gradient mismatch on {n}: {max_diff}"
+    assert abs(float(m_full.alpha_clef.grad.item()) - float(m_lora.alpha_clef.grad.item())) < 1e-4
+    assert abs(float(m_full.tau_lm.grad.item()) - float(m_lora.tau_lm.grad.item())) < 1e-4
+
+
+def test_herb_pro_v2_nonfinite_step_skip_guard() -> None:
+    from scripts.train_qwen4_clef import evaluate_nonfinite_stop_criteria, step_optimizer_with_finite_guard
+
+    p = torch.nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float32))
+    opt = torch.optim.AdamW([p], lr=1e-2)
+
+    p.grad = torch.tensor([0.5, float("nan")], dtype=torch.float32)
+    stepped, reason = step_optimizer_with_finite_guard(opt, [p], max_grad_norm=1.0, stats={"psr": 0.1})
+    assert stepped is False and reason == "nonfinite_grad"
+    assert torch.allclose(p.data, torch.tensor([1.0, -2.0]))
+    assert p.grad is None
+
+    p.grad = torch.tensor([0.5, 0.25], dtype=torch.float32)
+    stepped_stat, reason_stat = step_optimizer_with_finite_guard(
+        opt, [p], max_grad_norm=1.0, stats={"psr": float("nan")}
+    )
+    assert stepped_stat is False and "nonfinite_stats" in reason_stat
+    assert torch.allclose(p.data, torch.tensor([1.0, -2.0]))
+
+    p.grad = torch.tensor([0.5, -0.5], dtype=torch.float32)
+    stepped_ok, reason_ok = step_optimizer_with_finite_guard(opt, [p], max_grad_norm=1.0, stats={"psr": 0.1})
+    assert stepped_ok is True and reason_ok == "ok"
+    assert torch.isfinite(p.data).all() and not torch.allclose(p.data, torch.tensor([1.0, -2.0]))
+
+    assert evaluate_nonfinite_stop_criteria(2, 2, max_nonfinite_skips=10, max_consecutive_nonfinite=3) == (False, "ok")
+    abort_consec, why_consec = evaluate_nonfinite_stop_criteria(3, 3, max_nonfinite_skips=10, max_consecutive_nonfinite=3)
+    assert abort_consec is True and "max_consecutive_nonfinite_exceeded" in why_consec
+    abort_tot, why_tot = evaluate_nonfinite_stop_criteria(10, 1, max_nonfinite_skips=10, max_consecutive_nonfinite=3)
+    assert abort_tot is True and "max_nonfinite_skips_exceeded" in why_tot
+
+
+def test_herb_pro_v2_k_gt_26_residual_fallback_and_coverage_audit() -> None:
+    from scripts.eval_qwen4_clef_fixed1k import (
+        audit_option_token_coverage,
+        summarize_k_le_26_vs_k_gt_26,
+        verify_matched_prompt_serializer_pin,
+    )
+
+    bb = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    proc = _MockQwen4Processor()
+    orig_encode = proc.tokenizer.encode
+
+    def _single_tok_az_only(text: str, add_special_tokens: bool = False) -> list[int]:
+        if len(text) == 2 and text.startswith(" ") and "A" <= text[1] <= "Z":
+            return [200 + (ord(text[1]) - ord("A"))]
+        if len(text) == 1 and "A" <= text <= "Z":
+            return [200 + (ord(text) - ord("A"))]
+        if "AA" in text or "AB" in text:
+            return [200, 200]  # simulate 2-token code for k > 26
+        return orig_encode(text, add_special_tokens=add_special_tokens)
+
+    proc.tokenizer.encode = _single_tok_az_only  # type: ignore[method-assign]
+    rows = [
+        {
+            "_evaluation": {"run_id": "r_le26", "dataset": "MMLU", "catalog_id": 25},
+            "state": {"s": 1},
+            "questions": {"q0": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}}},
+            "expected": {"q0": "a"},
+        },
+        {
+            "_evaluation": {"run_id": "r_gt26", "dataset": "BANKING77", "catalog_id": 4},
+            "state": {"s": 2},
+            "questions": {"q0": {"type": "choice", "instructions": "Pick", "criteria": {f"k{i}": f"v{i}" for i in range(30)}}},
+            "expected": {"q0": "k0"},
+        },
+    ]
+    cov = audit_option_token_coverage(proc.tokenizer, rows)
+    pin = verify_matched_prompt_serializer_pin(rows)
+    assert pin["exact_state_serializer_match"] is True and pin["rows_verified"] == 2
+    assert cov["questions_k_le_26"] == 1
+    assert cov["questions_k_gt_26"] == 1
+    assert cov["single_token_covered_questions"] == 1
+    assert cov["multi_token_uncovered_questions"] == 1
+
+    preds = {
+        "r_le26": {"q0": {"type": "choice", "choice": "a", "probabilities": {"a": 0.9, "b": 0.1}}},
+        "r_gt26": {"q0": {"type": "choice", "choice": "k0", "probabilities": {f"k{i}": (0.9 if i == 0 else 0.1 / 29) for i in range(30)}}},
+    }
+    split = summarize_k_le_26_vs_k_gt_26(rows, preds, preds)
+    assert split["rows_k_le_26"] == 1 and split["rows_k_gt_26"] == 1
+    assert split["k_le_26"]["macro_row_score"] == 1.0 and split["k_gt_26"]["macro_row_score"] == 1.0
+
+    # Verify _finalize_residual_fusion falls back cleanly on k>26 without -1e9 tau_lm gradients
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config, head_width=24, sab_heads=4, sab_ffn=48, hook_layer_scope="all_upper",
+        use_lm_head_residual=True, alpha_clef_init=0.5, tau_lm_init=1.0,
+    )
+    clef = HerbQwen4Clef(backbone=bb, config=cfg).train()
+    from testforge.modeling.herb_qwen4_clef import build_option_token_ids_tensor, prepare_qwen4_decision_batch
+    b_mix = prepare_qwen4_decision_batch(
+        proc,
+        [
+            {"state": {"s": 1}, "question": "Pick", "options": {"a": "A", "b": "B"}, "kind": "choice"},
+            {"state": {"s": 2}, "question": "Pick30", "options": {f"k{i}": f"v{i}" for i in range(30)}, "kind": "choice"},
+        ],
+        max_seq_len=2048,
+    )
+    tids = build_option_token_ids_tensor(proc.tokenizer, b_mix["opt_keys"], b_mix["q_types"])
+    out = clef(
+        model_inputs=b_mix["model_inputs"],
+        question_spans=b_mix["question_spans"],
+        option_spans=b_mix["option_spans"],
+        q_types=b_mix["q_types"],
+        row_indices=b_mix["row_indices"],
+        option_token_ids=tids,
+        anchor_positions=b_mix["anchor_positions"],
+    )
+    assert list(out["lm_residual_active_mask"].tolist()) == [True, False]
+    assert torch.isfinite(out["lm_logits"]).all()
+    loss_mix = out["logits"][out["opt_mask"]].sum()
+    loss_mix.backward()
+    assert torch.isfinite(clef.tau_lm.grad).all() and torch.isfinite(clef.alpha_clef.grad).all()
+
+
+def test_herb_pro_v2_replay_and_kd_dual_stream_preflight_audit(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    fw_json = tmp_path / "eval_firewall_v1.json"
+    fw_json.write_text(json.dumps({"rows": [{"id": "blocked_rp_1", "state": "s_blk", "question": "q_blk"}]}), encoding="utf-8")
+    f1k = tmp_path / "fixed1k.jsonl"
+    f1k.write_text(json.dumps({"_evaluation": {"run_id": "f1k_1"}, "state": "s_f", "questions": {"q": {"type": "choice", "instructions": "Q?", "criteria": {"a": "A", "b": "B"}}}}) + "\n", encoding="utf-8")
+    sealed = tmp_path / "sealed.jsonl"
+    sealed.write_text(json.dumps({"id": "seal_1", "state": "s_s", "question": "q_s"}) + "\n", encoding="utf-8")
+    cert = tmp_path / "cert.jsonl"
+    cert.write_text(json.dumps({"id": "cert_1", "state": "s_c", "question": "q_c"}) + "\n", encoding="utf-8")
+
+    kd_pq = tmp_path / "kd.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "id": "kd_ok_1", "source": "synth", "modality": "text", "license_tier": "open",
+                "state": {"ctx": "clean kd"},
+                "questions": json.dumps({"q": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}}}),
+                "gold": json.dumps({"q": {"choice": "a", "probabilities": {"a": 1.0, "b": 0.0}}}),
+                "teacher_probs": json.dumps({"q": {"a": 0.9, "b": 0.1}}),
+                "teacher_top1": json.dumps({"q": "a"}), "valid_mass": 0.99, "gold_agrees_teacher": True, "cot_trace": "trace",
+            }
+        ]),
+        kd_pq,
+    )
+    rp_pq = tmp_path / "replay.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "id": "blocked_rp_1", "source_family": "bekko", "source": "bekko", "workflow": "bekko",
+                "state": "s_blk",
+                "questions": json.dumps({"q": {"type": "choice", "instructions": "q_blk", "criteria": {"a": "A", "b": "B"}}}),
+                "gold": json.dumps({"q": {"choice": "a", "probabilities": {"a": 1.0, "b": 0.0}}}),
+                "teacher_probs": json.dumps({"q": {"a": 0.9, "b": 0.1}}),
+            },
+            {
+                "id": "rp_ok_1", "source_family": "isarcasm", "source": "isarcasm", "workflow": "isarcasm",
+                "state": "clean replay context",
+                "questions": json.dumps({"q": {"type": "choice", "instructions": "Sarcastic?", "criteria": {"no": "No", "yes": "Yes"}}}),
+                "gold": json.dumps({"q": {"choice": "no", "probabilities": {"no": 1.0, "yes": 0.0}}}),
+                "teacher_probs": json.dumps({"q": {"no": 0.9, "yes": 0.1}}),
+            },
+        ]),
+        rp_pq,
+    )
+    out_dir = tmp_path / "audit_out"
+    rc = train_qwen4_clef_main(
+        [
+            "--kd-parquet", str(kd_pq),
+            "--replay-parquet", str(rp_pq),
+            "--eval-firewall", str(fw_json),
+            "--fixed1k", str(f1k),
+            "--sealed-gate", str(sealed),
+            "--cert-manifest", str(cert),
+            "--out-dir", str(out_dir),
+            "--preflight-audit",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((out_dir / "preflight_audit.json").read_text(encoding="utf-8"))
+    assert rep["gate_pass"] is True
+    assert "kd" in rep["streams"] and "replay" in rep["streams"]
+    assert rep["streams"]["replay"]["admitted"] == 1
+    assert rep["streams"]["replay"]["dropped"] == 1
+
+

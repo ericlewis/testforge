@@ -70,17 +70,30 @@ In [`src/testforge/modeling/herb_qwen4_clef.py`](../src/testforge/modeling/herb_
 - `forward_shared_prefix_fork` prefilled `[STATE]` once (`B=1`), cloned `prefix_cache` `M` times, and ran a Python `for qi in range(q_count):` loop of `B=1` suffix forwards -> `M` kernel-launch cycles (`543.90 ms` p50 on `smoke12_warm.json`) plus Layer-0 `GatedDeltaNet` numerical drift (`max_abs_logit_diff = 1.07–1.48`) whenever `L_prefix` fell mid-chunk (`L_prefix % 64 != 0`).
 - `forward_shared_state_isolated` packed all `M` branches in one `B=1` tensor with a 4D QSA mask, which leaked across the `30` `GatedDeltaNet` layers (`exact_isolation_guaranteed = False`).
 
-`forward_batched_prefix_fork` unifies exact isolation and batched GPU parallelism in three steps:
+By design intent (prior to quarantine on BF16 `GatedDeltaNet`), `forward_batched_prefix_fork` sought to combine shared-state isolation and batched GPU parallelism in three steps:
 
 1. **Chunk-Aligned Shared `[STATE]` Prefill (`B = 1`, `chunk_size = 64`):**
    - Pad or align the common `[STATE]` (+ optional multimodal `pixel_values`) prefix to `L_pref_aligned = ceil(L_prefix / 64) * 64` (left-padding with `attention_mask = 0` inside `[0 .. pad_len)` or aligning split point to `GatedDeltaNet` `chunk_gated_delta_rule` `64`-token chunk boundary) so every `GatedDeltaNet` + `causal_conv1d` layer completes exact integer chunks before snapshotting state.
    - Run **one `B = 1` trunk forward** (`lm_head` NOT computed over prefix tokens), producing `prefix_cache = (qsa_kv[10], gdn_recurrent[30], gdn_conv[30])` and `rope_delta`.
 2. **Batched Cache Fork Expansion (`1 -> M`):**
    - **QSA (`10` layers):** Logical broadcast / shared-prefix read (`PagedAttention` prefix block table in inference engines, or `.expand(M, ...)` + concatenated branch KV `[M, ...]` during Eager suffix attention) — **`0` duplicated prefix KV memory** when using shared prefix attention!
-   - **`GatedDeltaNet` (`30` layers):** Clone/expand the `O(1)` recurrent & `conv1d` state tensors from `[1, ...]` to `[M, ...]` so each branch `i in 0..M-1` mutates its own isolated recurrent state in parallel during the batched suffix pass (`exact_isolation_guaranteed = True`).
+   - **`GatedDeltaNet` (`30` layers):** Clone/expand the `O(1)` recurrent & `conv1d` state tensors from `[1, ...]` to `[M, ...]` so each branch `i in 0..M-1` mutates its own isolated recurrent state in parallel during the batched suffix pass (designed for branch-level state isolation; quarantined on BF16 `GatedDeltaNet` due to Layer-1 chunk-vs-state numerical divergence — see canonical `independent` serving above).
 3. **Single Batched `[M, L_suf_max]` Suffix Forward + Zero-Init `lm_head` Residual + Clef:**
    - Right-pad the `M` question suffixes (`L_suf_i ~ 30–120` tokens) to `[M, L_suf_max]` with per-branch `position_ids = L_pref_aligned + rope_delta + arange(L_suf_i)` and prefix+suffix `attention_mask`.
    - Execute **one batched trunk forward** (`M × ~3B` active MoE tokens processed together, turning `M` serial GEMV-bound small forwards into a single compute-friendly GEMM/MoE step!), gather final/span tokens **only**, compute the zero-init `lm_head` option-logprob residual (`O(M)` rows) + upper-layer all-type `ScalarMix` + `HybridSetAttentionHead` in FP32.
+
+### 3.2 Future Shared-State Recurrence Backend Qualification Gate (A/B/C Offline Spec)
+
+Canonical serving remains **`independent` (`forward_independent`)** until any future shared-state recurrence backend (e.g., FlashInfer indexed GDN or paged partial-tail recurrence) passes the following offline A/B/C qualification suite:
+
+1. **Three-Way Parity Triplet (`A` vs `B` vs `C`):**
+   - **A (Full `1q` Independent Baseline):** Uncached single-question sequence `[STATE + Q_i]`.
+   - **B (Suffix Resumed Alone):** Shared `[STATE]` prefill snapshot resumed for `Q_i` alone with identical token IDs and `position_ids`.
+   - **C (Suffix Resumed Beside Short & Long Siblings):** Shared `[STATE]` prefill snapshot resumed in a single batched pass alongside short and long sibling suffixes (`Q_0..Q_{M-1}`).
+2. **Required Boundary & Dtype Sweep:**
+   - Pin model, input, and cache dtypes separately in **both `FP32` and `BF16`** (noting external Qwen3.5 linear-attention dtype reports such as `transformers#46190` are cited strictly as a diagnostic analogy, not proof for `Qwen4-35B-A3B`).
+   - Test prefix boundary lengths **`63`, `64`, and `65`** tokens under **both padded and unpadded** batches.
+   - Verify **unchanged `[STATE]` prefix cache tensors** after suffix execution, explicit **`causal_conv1d` state isolation**, **PLE / Engram table isolation**, and **QSA KV isolation** (`< 1e-4` active-slot logit diff and `0` top-1 flips across all `A/B/C` triplets).
 
 ---
 

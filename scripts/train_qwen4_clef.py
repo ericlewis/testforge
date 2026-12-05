@@ -16,9 +16,11 @@ Attention (QSA) global layers ``[3, 7, 11, 15, 19, 23, 27, 31, 35, 39]`` of froz
 from __future__ import annotations
 
 import argparse
+import collections
 import gzip
 import hashlib
 import json
+import math
 import os
 import random
 import subprocess
@@ -349,6 +351,7 @@ def compute_qwen4_lwf_kl_loss(
     q_num_opts: torch.Tensor,
     *,
     tau: float = 1.5,
+    lm_active_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Learning without Forgetting (LwF) KL anchor toward frozen `lm_head` logprobs `z_lm`."""
     if lm_logits is None or int(logits.shape[0]) == 0:
@@ -357,11 +360,15 @@ def compute_qwen4_lwf_kl_loss(
     q_count = int(logits.shape[0])
     losses: list[torch.Tensor] = []
     for qi in range(q_count):
+        if lm_active_mask is not None and not bool(lm_active_mask[qi].item()):
+            continue
         k = int(q_num_opts[qi].item())
         if k >= 2:
             m = opt_mask[qi, :k]
-            s_i = logits[qi, :k].float().masked_fill(~m, -1e9) / tau_safe
-            t_i = lm_logits[qi, :k].float().detach().masked_fill(~m, -1e9) / tau_safe
+            if not bool(m.any()):
+                continue
+            s_i = logits[qi, :k][m].float() / tau_safe
+            t_i = lm_logits[qi, :k][m].float().detach() / tau_safe
             log_ps = F.log_softmax(s_i, dim=-1)
             log_pt = F.log_softmax(t_i, dim=-1)
             pt = log_pt.exp()
@@ -377,6 +384,141 @@ def compute_qwen4_lwf_kl_loss(
             ) * (tau_safe * tau_safe)
             losses.append(kl_bin)
     return torch.stack(losses).mean() if losses else logits.sum() * 0.0
+
+
+def load_audited_replay_parquet_items(
+    paths_or_globs: Sequence[str | Path],
+    *,
+    fw_probe: Any | None,
+    sq_hashes: set[str],
+    id_hashes: set[str],
+    max_rows: int = 0,
+    seed: int = 20261204,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load Karpo/legacy replay Parquets and fail-closed audit against all holdout registries."""
+    import pyarrow.parquet as pq
+
+    files = resolve_parquet_files(paths_or_globs)
+    if not files:
+        raise FileNotFoundError(f"No Parquet files matched --replay-parquet: {list(paths_or_globs)}")
+
+    raw_kept: list[dict[str, Any]] = []
+    drop_probe = 0
+    total_scanned = 0
+    by_source: collections.Counter[str] = collections.Counter()
+    for fp in files:
+        pf = pq.ParquetFile(fp)
+        for rg_i in range(pf.num_row_groups):
+            for raw in pf.read_row_group(rg_i).to_pylist():
+                total_scanned += 1
+                excl, _reason, src_lbl = classify_row_exclusion(
+                    raw,
+                    _compiled_probe=fw_probe,
+                    base_dir=fp.parent,
+                )
+                if excl:
+                    drop_probe += 1
+                    continue
+                raw_kept.append(raw)
+                by_source[str(src_lbl or raw.get("source") or fp.stem)] += 1
+
+    if int(max_rows) > 0 and len(raw_kept) > int(max_rows):
+        rng_r = random.Random(int(seed))
+        rng_r.shuffle(raw_kept)
+        raw_kept = raw_kept[: int(max_rows)]
+
+    items = kd_tern_rows_to_clef_items(raw_kept)
+    for it in items:
+        it["pack_tag"] = "replay_parquet"
+    items_kept, drop_sq = filter_items_against_eval_firewall(
+        items, sq_hashes=sq_hashes, id_hashes=id_hashes
+    )
+    by_source_dict = {
+        str(k): {
+            "admitted_before_cap": int(v),
+            "admitted_after_cap": int(v),
+            "admitted": int(v),
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {},
+        }
+        for k, v in by_source.items()
+    }
+    audit = {
+        "files": [str(f) for f in files],
+        "rows_scanned": int(total_scanned),
+        "admitted_before_cap": int(len(items)),
+        "admitted_after_cap": int(len(items_kept)),
+        "admitted": int(len(items_kept)),
+        "dropped": int(drop_probe + drop_sq),
+        "dropped_by_cap": 0,
+        "dropped_by_reason": {"holdout_probe": int(drop_probe), "sq_id_firewall": int(drop_sq)},
+        "by_source": by_source_dict,
+    }
+    return items_kept, audit
+
+
+def audit_and_load_data_root_items(
+    data_root: Path,
+    *,
+    fw_probe: Any | None,
+    sq_hashes: set[str],
+    id_hashes: set[str],
+    args: argparse.Namespace,
+    rng: random.Random,
+) -> tuple[list[dict[str, Any]], dict[str, Any], list[str]]:
+    """Load `--data-root` text-KD corpus and audit every item against all holdout registries."""
+    dr_items, dr_counts = load_english_text_kd_corpus(
+        data_root,
+        rng=rng,
+        rank=0,
+        world_size=1,
+        max_per_source=int(args.max_per_source),
+        max_state_chars=int(args.max_state_chars),
+        filter_english=not bool(args.include_non_english),
+        include_herb380_v2=bool(args.include_herb380_v2),
+        require_kd=not bool(args.allow_non_kd),
+        longctx_repeat=int(args.longctx_repeat),
+        high_k_repeat=int(args.high_k_repeat),
+    )
+    dr_after_hash, drop_hash = filter_items_against_eval_firewall(
+        dr_items, sq_hashes=sq_hashes, id_hashes=id_hashes
+    )
+    dr_admitted: list[dict[str, Any]] = []
+    drop_probe = 0
+    for it in dr_after_hash:
+        excl, _reason, _src = classify_row_exclusion(it, _compiled_probe=fw_probe, base_dir=data_root)
+        if excl:
+            drop_probe += 1
+        else:
+            dr_admitted.append(it)
+    files_found = sorted(
+        str(p)
+        for p in data_root.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".parquet", ".jsonl", ".gz")
+    )
+    dr_by_source = {
+        str(k): {
+            "admitted_before_cap": int(v),
+            "admitted_after_cap": int(v),
+            "admitted": int(v),
+            "dropped_by_cap": 0,
+            "dropped": 0,
+            "dropped_by_reason": {},
+        }
+        for k, v in dr_counts.items()
+    }
+    audit = {
+        "files": files_found,
+        "admitted_before_cap": len(dr_admitted),
+        "admitted_after_cap": len(dr_admitted),
+        "admitted": len(dr_admitted),
+        "dropped": int(drop_hash + drop_probe),
+        "dropped_by_cap": 0,
+        "dropped_by_reason": {"sq_id_firewall": int(drop_hash), "holdout_probe": int(drop_probe)},
+        "by_source": dr_by_source,
+    }
+    return dr_admitted, audit, files_found
 
 
 def _forward_qwen4_items(
@@ -618,7 +760,140 @@ def compute_qwen4_clef_step_loss(
         )
         return (w_l * l_loss + w_r * r_loss), {k: (w_l * st_l[k] + w_r * st_r[k]) for k in st_l}
 
+    def _run_unpadded_main_items() -> tuple[torch.Tensor, dict[str, float]]:
+        """Run unpadded `bs=1` forwards across `prepped` while preserving exact full-batch weights."""
+        tok_local = getattr(processor, "tokenizer", processor)
+        prepared_entries: list[tuple[dict[str, Any], dict[str, Any], torch.Tensor | None, bool]] = []
+        for it in prepped:
+            try:
+                b1 = prepare_qwen4_decision_batch(
+                    processor,
+                    [it],
+                    max_state_chars=max_state_chars,
+                    max_seq_len=max_seq_len,
+                    on_overflow="truncate_state",
+                    prompt_style=prompt_style,
+                )
+            except ValueError as exc:
+                if "exceeds max_seq_len" in str(exc):
+                    print(f"[warn] skipping >max_seq_len item ({it.get('pack_tag', it.get('source', '?'))}): {exc}", flush=True)
+                    continue
+                raise
+            tids_1 = (
+                build_option_token_ids_tensor(tok_local, b1["opt_keys"], b1["q_types"])
+                if model.config.use_lm_head_residual
+                else None
+            )
+            has_t = it.get("teacher_map") is not None
+            prepared_entries.append((it, b1, tids_1, has_t))
+
+        if not prepared_entries:
+            return torch.zeros((), device=device, dtype=torch.float32), {
+                "psr": 0.0,
+                "kd": 0.0,
+                "js": 0.0,
+                "lwf": 0.0,
+                "perm_kl": 0.0,
+                "noul_flip": 0.0,
+                "kd_frac": 0.0,
+            }
+
+        q_total = len(prepared_entries)
+        n_teacher = sum(1 for _, _, _, ht in prepared_entries if ht)
+        kd_frac_full = float(n_teacher) / float(q_total)
+        eff_beta_full = float(beta_kd) * kd_frac_full
+
+        # Count items eligible for LwF denominator identically to full-batch `compute_qwen4_lwf_kl_loss`
+        lwf_eligible_flags: list[bool] = []
+        for it, b1, tids_1, _ in prepared_entries:
+            if not model.config.use_lm_head_residual or tids_1 is None:
+                lwf_eligible_flags.append(False)
+            elif int(b1["q_types"][0].item()) == TYPE_NOUL:
+                lwf_eligible_flags.append(bool((tids_1[0, :2, :] >= 0).any(dim=-1).all().item()))
+            else:
+                kk = len(b1["opt_keys"][0])
+                lwf_eligible_flags.append(kk >= 2 and bool((tids_1[0, :kk, :] >= 0).any(dim=-1).all().item()))
+        n_lwf_full = sum(1 for flag in lwf_eligible_flags if flag)
+
+        psr_acc = 0.0
+        kd_acc = 0.0
+        lwf_acc = 0.0
+        loss_terms: list[torch.Tensor] = []
+        for idx_e, (it, b1, tids_1, has_t) in enumerate(prepared_entries):
+            dev_in_1 = move_model_inputs(b1["model_inputs"], device)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                out_1 = model(
+                    model_inputs=dev_in_1,
+                    question_spans=b1["question_spans"],
+                    option_spans=b1["option_spans"],
+                    q_types=b1["q_types"].to(device=device),
+                    row_indices=b1["row_indices"],
+                    option_token_ids=tids_1,
+                    anchor_positions=b1.get("anchor_positions"),
+                )
+            lg_1 = out_1["logits"].float()
+            om_1 = out_1["opt_mask"]
+            qt_1 = out_1["q_types"]
+            k_1 = len(b1["opt_keys"][0])
+            k_max_1 = int(lg_1.shape[1])
+            g_t = torch.zeros((1, k_max_1), dtype=torch.float32, device=device)
+            g_t[0, :k_1] = torch.tensor(
+                _align_map_to_opt_keys(it["gold_map"], it["kind"], b1["opt_keys"][0]),
+                dtype=torch.float32,
+                device=device,
+            )
+            psr_1, _ = typed_proper_scoring_loss(
+                lg_1, g_t, om_1, qt_1, out_1["q_num_opts"],
+                w_rps=float(rps_weight), w_brier=float(brier_weight), reduction="mean",
+            )
+            item_loss = ((1.0 - eff_beta_full) / float(q_total)) * psr_1
+            psr_acc += float(psr_1.item()) / float(q_total)
+
+            if has_t and n_teacher > 0:
+                t_t = torch.zeros((1, k_max_1), dtype=torch.float32, device=device)
+                t_t[0, :k_1] = torch.tensor(
+                    _align_map_to_opt_keys(it["teacher_map"], it["kind"], b1["opt_keys"][0]),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                has_t_1 = torch.ones((1,), dtype=torch.bool, device=device)
+                kd_1 = compute_kd_kl_loss(lg_1, t_t, om_1, has_t_1, tau=float(tau_kd))
+                item_loss = item_loss + (float(beta_kd) / float(q_total)) * kd_1
+                kd_acc += float(kd_1.item()) / float(n_teacher)
+
+            if float(lwf_weight) > 0.0 and lwf_eligible_flags[idx_e] and n_lwf_full > 0:
+                lwf_1 = compute_qwen4_lwf_kl_loss(
+                    lg_1,
+                    out_1.get("lm_logits"),
+                    om_1,
+                    out_1["q_num_opts"],
+                    tau=float(tau_lwf),
+                    lm_active_mask=out_1.get("lm_residual_active_mask"),
+                )
+                item_loss = item_loss + (float(lwf_weight) / float(n_lwf_full)) * lwf_1
+                lwf_acc += float(lwf_1.item()) / float(n_lwf_full)
+
+            if backward_scale is not None:
+                if torch.isfinite(item_loss):
+                    (item_loss * float(backward_scale)).backward()
+                loss_terms.append(item_loss.detach())
+            else:
+                loss_terms.append(item_loss)
+
+        total_main = torch.stack(loss_terms).sum() if loss_terms else torch.zeros((), device=device, dtype=torch.float32)
+        st_main = {
+            "psr": psr_acc,
+            "kd": kd_acc,
+            "js": 0.0,
+            "lwf": lwf_acc,
+            "perm_kl": 0.0,
+            "noul_flip": 0.0,
+            "kd_frac": kd_frac_full,
+        }
+        return total_main, st_main
+
     prompt_style = str(getattr(model.config, "prompt_style", "clef_legacy") or "clef_legacy")
+    use_lora_flag = bool(getattr(model.config, "use_lora", False))
     try:
         batch = prepare_qwen4_decision_batch(
             processor,
@@ -632,103 +907,123 @@ def compute_qwen4_clef_step_loss(
         if "exceeds max_seq_len" not in str(exc):
             raise
         if len(chunk) > 1:
-            return _split_and_recurse()
-        print(f"[warn] skipping single >max_seq_len item ({chunk[0].get('pack_tag', chunk[0].get('source', '?'))}): {exc}", flush=True)
-        return torch.zeros((), device=device, dtype=torch.float32), {
-            "psr": 0.0,
-            "kd": 0.0,
-            "js": 0.0,
-            "lwf": 0.0,
-            "perm_kl": 0.0,
-            "noul_flip": 0.0,
-            "kd_frac": 0.0,
-        }
+            if use_lora_flag:
+                total, stats = _run_unpadded_main_items()
+                batch = None
+            else:
+                return _split_and_recurse()
+        else:
+            print(f"[warn] skipping single >max_seq_len item ({chunk[0].get('pack_tag', chunk[0].get('source', '?'))}): {exc}", flush=True)
+            return torch.zeros((), device=device, dtype=torch.float32), {
+                "psr": 0.0,
+                "kd": 0.0,
+                "js": 0.0,
+                "lwf": 0.0,
+                "perm_kl": 0.0,
+                "noul_flip": 0.0,
+                "kd_frac": 0.0,
+            }
 
-    bsz, seq_len = int(batch["model_inputs"]["input_ids"].shape[0]), int(batch["model_inputs"]["input_ids"].shape[1])
-
-    attn_mask = batch["model_inputs"].get("attention_mask")
-    if (
-        bool(getattr(model.config, "use_lora", False))
-        and bsz > 1
-        and attn_mask is not None
-        and not bool(torch.all(attn_mask == 1).item())
-    ):
-        del batch
-        return _split_and_recurse()
-
-    if bsz > 1 and (bsz * seq_len) > int(max_fwd_tokens):
-        del batch
-        return _split_and_recurse()
-
-    tok = getattr(processor, "tokenizer", processor)
-    opt_tids = (
-        build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
-        if model.config.use_lm_head_residual
-        else None
-    )
-
-    dev_in = None
-    try:
-        dev_in = move_model_inputs(batch["model_inputs"], device)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-            out = model(
-                model_inputs=dev_in,
-                question_spans=batch["question_spans"],
-                option_spans=batch["option_spans"],
-                q_types=batch["q_types"].to(device=device),
-                row_indices=batch["row_indices"],
-                option_token_ids=opt_tids,
-                anchor_positions=batch.get("anchor_positions"),
+    if batch is not None:
+        bsz, seq_len = int(batch["model_inputs"]["input_ids"].shape[0]), int(batch["model_inputs"]["input_ids"].shape[1])
+        attn_mask = batch["model_inputs"].get("attention_mask")
+        needs_unpadded_lora = (
+            use_lora_flag
+            and bsz > 1
+            and (
+                (attn_mask is not None and not bool(torch.all(attn_mask == 1).item()))
+                or (bsz * seq_len) > int(max_fwd_tokens)
             )
-    except torch.OutOfMemoryError:
-        del batch, dev_in
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        if bsz > 1:
-            return _split_and_recurse()
-        raise
+        )
+        if needs_unpadded_lora:
+            del batch
+            total, stats = _run_unpadded_main_items()
+        else:
+            if bsz > 1 and (bsz * seq_len) > int(max_fwd_tokens):
+                del batch
+                return _split_and_recurse()
 
-    logits = out["logits"].float()
-    opt_mask = out["opt_mask"]
-    q_types = out["q_types"]
-    q_count, k_max = logits.shape
+            tok = getattr(processor, "tokenizer", processor)
+            opt_tids = (
+                build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
+                if model.config.use_lm_head_residual
+                else None
+            )
 
-    gold_t = torch.zeros((q_count, k_max), dtype=torch.float32, device=device)
-    teacher_t = torch.zeros((q_count, k_max), dtype=torch.float32, device=device)
-    has_teacher = torch.zeros((q_count,), dtype=torch.bool, device=device)
-    for bi, (it, keys) in enumerate(zip(prepped, batch["opt_keys"])):
-        k = len(keys)
-        gold_t[bi, :k] = torch.tensor(_align_map_to_opt_keys(it["gold_map"], it["kind"], keys), dtype=torch.float32, device=device)
-        if it.get("teacher_map") is not None:
-            teacher_t[bi, :k] = torch.tensor(_align_map_to_opt_keys(it["teacher_map"], it["kind"], keys), dtype=torch.float32, device=device)
-            has_teacher[bi] = True
+            dev_in = None
+            try:
+                dev_in = move_model_inputs(batch["model_inputs"], device)
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    out = model(
+                        model_inputs=dev_in,
+                        question_spans=batch["question_spans"],
+                        option_spans=batch["option_spans"],
+                        q_types=batch["q_types"].to(device=device),
+                        row_indices=batch["row_indices"],
+                        option_token_ids=opt_tids,
+                        anchor_positions=batch.get("anchor_positions"),
+                    )
+            except torch.OutOfMemoryError:
+                del batch, dev_in
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if bsz > 1:
+                    if use_lora_flag:
+                        total, stats = _run_unpadded_main_items()
+                        out = None
+                    else:
+                        return _split_and_recurse()
+                else:
+                    raise
 
-    psr, _ = typed_proper_scoring_loss(
-        logits, gold_t, opt_mask, q_types, out["q_num_opts"],
-        w_rps=float(rps_weight), w_brier=float(brier_weight), reduction="mean",
-    )
-    kd = compute_kd_kl_loss(logits, teacher_t, opt_mask, has_teacher, tau=float(tau_kd))
-    kd_frac = float(has_teacher.float().mean().item())
-    eff_beta = float(beta_kd) * kd_frac
-    lwf = compute_qwen4_lwf_kl_loss(
-        logits, out.get("lm_logits"), opt_mask, out["q_num_opts"], tau=float(tau_lwf)
-    )
-    main_loss = (1.0 - eff_beta) * psr + eff_beta * kd + float(lwf_weight) * lwf
-    stats = {
-        "psr": float(psr.item()),
-        "kd": float(kd.item()),
-        "js": 0.0,
-        "lwf": float(lwf.item()),
-        "perm_kl": 0.0,
-        "noul_flip": 0.0,
-        "kd_frac": kd_frac,
-    }
+            if out is not None:
+                logits = out["logits"].float()
+                opt_mask = out["opt_mask"]
+                q_types = out["q_types"]
+                q_count, k_max = logits.shape
 
-    if backward_scale is not None:
-        (main_loss * float(backward_scale)).backward()
-        total = main_loss.detach()
-    else:
-        total = main_loss
+                gold_t = torch.zeros((q_count, k_max), dtype=torch.float32, device=device)
+                teacher_t = torch.zeros((q_count, k_max), dtype=torch.float32, device=device)
+                has_teacher = torch.zeros((q_count,), dtype=torch.bool, device=device)
+                for bi, (it, keys) in enumerate(zip(prepped, batch["opt_keys"])):
+                    k = len(keys)
+                    gold_t[bi, :k] = torch.tensor(_align_map_to_opt_keys(it["gold_map"], it["kind"], keys), dtype=torch.float32, device=device)
+                    if it.get("teacher_map") is not None:
+                        teacher_t[bi, :k] = torch.tensor(_align_map_to_opt_keys(it["teacher_map"], it["kind"], keys), dtype=torch.float32, device=device)
+                        has_teacher[bi] = True
+
+                psr, _ = typed_proper_scoring_loss(
+                    logits, gold_t, opt_mask, q_types, out["q_num_opts"],
+                    w_rps=float(rps_weight), w_brier=float(brier_weight), reduction="mean",
+                )
+                kd = compute_kd_kl_loss(logits, teacher_t, opt_mask, has_teacher, tau=float(tau_kd))
+                kd_frac = float(has_teacher.float().mean().item())
+                eff_beta = float(beta_kd) * kd_frac
+                lwf = compute_qwen4_lwf_kl_loss(
+                    logits,
+                    out.get("lm_logits"),
+                    opt_mask,
+                    out["q_num_opts"],
+                    tau=float(tau_lwf),
+                    lm_active_mask=out.get("lm_residual_active_mask"),
+                )
+                main_loss = (1.0 - eff_beta) * psr + eff_beta * kd + float(lwf_weight) * lwf
+                stats = {
+                    "psr": float(psr.item()),
+                    "kd": float(kd.item()),
+                    "js": 0.0,
+                    "lwf": float(lwf.item()),
+                    "perm_kl": 0.0,
+                    "noul_flip": 0.0,
+                    "kd_frac": kd_frac,
+                }
+
+                if backward_scale is not None:
+                    if torch.isfinite(main_loss):
+                        (main_loss * float(backward_scale)).backward()
+                    total = main_loss.detach()
+                else:
+                    total = main_loss
 
     # Option-order permutation consistency (JS or symmetric KL)
     use_perm = (float(js_weight) > 0.0 or float(perm_kl_weight) > 0.0) and int(js_pairs) > 0
@@ -761,7 +1056,8 @@ def compute_qwen4_clef_step_loss(
                 if aux_terms:
                     aux_loss = sum(aux_terms)
                     if backward_scale is not None:
-                        (aux_loss * float(backward_scale)).backward()
+                        if torch.isfinite(aux_loss):
+                            (aux_loss * float(backward_scale)).backward()
                         total = total + aux_loss.detach()
                     else:
                         total = total + aux_loss
@@ -777,7 +1073,8 @@ def compute_qwen4_clef_step_loss(
                 stats["noul_flip"] = float(l_nf.item())
                 scaled_nf = float(noul_flip_weight) * l_nf
                 if backward_scale is not None:
-                    (scaled_nf * float(backward_scale)).backward()
+                    if torch.isfinite(scaled_nf):
+                        (scaled_nf * float(backward_scale)).backward()
                     total = total + scaled_nf.detach()
                 else:
                     total = total + scaled_nf
@@ -820,11 +1117,58 @@ def _record_ckpt_hashes(ckpt_dir: Path) -> dict[str, str]:
     return hashes
 
 
+def step_optimizer_with_finite_guard(
+    optimizer: torch.optim.Optimizer,
+    trainable_params: Sequence[torch.nn.Parameter],
+    *,
+    max_grad_norm: float = 1.0,
+    stats: Mapping[str, float] | None = None,
+    skip_nonfinite: bool = True,
+) -> tuple[bool, str]:
+    """Clip gradients and step optimizer only when all loss stats, gradients, and grad norm are finite."""
+    if skip_nonfinite and stats is not None:
+        bad_stats = [k for k, v in stats.items() if not math.isfinite(float(v))]
+        if bad_stats:
+            optimizer.zero_grad(set_to_none=True)
+            return False, f"nonfinite_stats:{','.join(bad_stats)}"
+
+    if skip_nonfinite:
+        for p in trainable_params:
+            if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+                optimizer.zero_grad(set_to_none=True)
+                return False, "nonfinite_grad"
+
+    total_norm = torch.nn.utils.clip_grad_norm_(trainable_params, float(max_grad_norm))
+    if skip_nonfinite and not math.isfinite(float(total_norm)):
+        optimizer.zero_grad(set_to_none=True)
+        return False, "nonfinite_grad_norm"
+
+    optimizer.step()
+    return True, "ok"
+
+
+def evaluate_nonfinite_stop_criteria(
+    skipped_nonfinite_steps: int,
+    consecutive_nonfinite_steps: int,
+    *,
+    max_nonfinite_skips: int = 10,
+    max_consecutive_nonfinite: int = 3,
+) -> tuple[bool, str]:
+    """Return `(should_abort, reason)` when cumulative or consecutive non-finite skips exceed bounds."""
+    if int(max_consecutive_nonfinite) > 0 and int(consecutive_nonfinite_steps) >= int(max_consecutive_nonfinite):
+        return True, f"max_consecutive_nonfinite_exceeded:{consecutive_nonfinite_steps}>={max_consecutive_nonfinite}"
+    if int(max_nonfinite_skips) > 0 and int(skipped_nonfinite_steps) >= int(max_nonfinite_skips):
+        return True, f"max_nonfinite_skips_exceeded:{skipped_nonfinite_steps}>={max_nonfinite_skips}"
+    return False, "ok"
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-id", type=str, default=DEFAULT_QWEN4_MODEL_ID)
     p.add_argument("--data-root", type=Path, default=None, help="Optional legacy text-KD JSONL/parquet root directory.")
     p.add_argument("--kd-parquet", action="append", default=[], help="PR #46 QWEN4_KD_PARQUET_SCHEMA parquet path/glob (e.g. qwen4_35b_a3b_text_25k.parquet, vqa_25k.parquet).")
+    p.add_argument("--replay-parquet", action="append", default=[], help="Audited Karpo/legacy replay parquet path/glob (e.g. replay_combined_40000.parquet, replay_longctx_48000.parquet).")
+    p.add_argument("--replay-max-rows", type=int, default=0, help="Optional cap (>0) on replay rows kept after firewall exclusion.")
     p.add_argument("--disagreement-policy", type=str, default="wclip", choices=["wclip", "keep_all", "require_agree", "gold_fallback"])
     p.add_argument("--min-valid-mass", type=float, default=0.95)
     add_holdout_firewall_args(p)
@@ -842,12 +1186,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--long-bs", type=int, default=4)
     p.add_argument("--max-batch-tokens", type=int, default=12288)
     p.add_argument("--max-fwd-tokens", type=int, default=16384)
-    p.add_argument("--lr-head", type=float, default=4.0e-4)
-    p.add_argument("--lora-lr", type=float, default=1.0e-4)
+    p.add_argument("--lr-head", type=float, default=2.0e-4)
+    p.add_argument("--lora-lr", type=float, default=5.0e-5)
     p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--min-lr-ratio", type=float, default=0.10)
-    p.add_argument("--warmup-steps", type=int, default=120)
+    p.add_argument("--warmup-steps", type=int, default=80)
     p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--max-grad-norm", type=float, default=1.0)
+    p.add_argument("--skip-nonfinite", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--max-nonfinite-skips", type=int, default=10, help="Hard-abort training if total skipped non-finite steps reaches this cap (<=0 disables).")
+    p.add_argument("--max-consecutive-nonfinite", type=int, default=3, help="Hard-abort training if consecutive non-finite steps reaches this cap (<=0 disables).")
     p.add_argument("--beta-kd", type=float, default=0.55)
     p.add_argument("--tau-kd", type=float, default=1.5)
     p.add_argument("--brier-weight", type=float, default=0.50)
@@ -898,6 +1246,10 @@ def main(argv: list[str] | None = None) -> int:
         gate_failures: list[str] = []
         input_files: list[str] = []
         stream_audits: dict[str, Any] = {}
+        sq_pf, id_pf, _ = collect_qwen4_blocked_sq_hashes(
+            fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
+            blocked_manifests=args.blocked_manifest,
+        )
         if args.data_root is not None:
             dr = Path(args.data_root).expanduser()
             if fw_probe is None:
@@ -906,45 +1258,39 @@ def main(argv: list[str] | None = None) -> int:
                 gate_failures.append("missing_data_root")
             else:
                 dr_rng = random.Random(int(args.seed))
-                dr_items, dr_counts = load_english_text_kd_corpus(
+                dr_admitted, dr_audit, dr_files = audit_and_load_data_root_items(
                     dr,
+                    fw_probe=fw_probe,
+                    sq_hashes=sq_pf,
+                    id_hashes=id_pf,
+                    args=args,
                     rng=dr_rng,
-                    rank=0,
-                    world_size=1,
-                    max_per_source=int(args.max_per_source),
-                    max_state_chars=int(args.max_state_chars),
-                    filter_english=not bool(args.include_non_english),
-                    include_herb380_v2=bool(args.include_herb380_v2),
-                    require_kd=not bool(args.allow_non_kd),
-                    longctx_repeat=int(args.longctx_repeat),
-                    high_k_repeat=int(args.high_k_repeat),
                 )
-                sq_dr, id_dr, _ = collect_qwen4_blocked_sq_hashes(
-                    fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
-                    blocked_manifests=args.blocked_manifest,
-                )
-                dr_after_hash, drop_hash = filter_items_against_eval_firewall(
-                    dr_items, sq_hashes=sq_dr, id_hashes=id_dr
-                )
-                dr_admitted: list[dict[str, Any]] = []
-                drop_probe = 0
-                for it in dr_after_hash:
-                    excl, _reason, _src = classify_row_exclusion(it, _compiled_probe=fw_probe, base_dir=dr)
-                    if excl:
-                        drop_probe += 1
-                    else:
-                        dr_admitted.append(it)
-                stream_audits["data_root"] = {
-                    "admitted_before_cap": len(dr_admitted),
-                    "admitted_after_cap": len(dr_admitted),
-                    "admitted": len(dr_admitted),
-                    "dropped": int(drop_hash + drop_probe),
-                    "dropped_by_cap": 0,
-                    "dropped_by_reason": {"sq_id_firewall": int(drop_hash), "holdout_probe": int(drop_probe)},
-                    "by_source": dict(dr_counts),
-                }
+                input_files.extend(dr_files)
+                stream_audits["data_root"] = dr_audit
                 if not dr_admitted:
                     gate_failures.append("zero_data_root_rows_survived_exclusion")
+
+        if args.replay_parquet:
+            if fw_probe is None:
+                gate_failures.append("unprotected_replay_parquet_disallowed")
+            elif resolve_parquet_files(args.replay_parquet):
+                rp_items, rp_audit = load_audited_replay_parquet_items(
+                    args.replay_parquet,
+                    fw_probe=fw_probe,
+                    sq_hashes=sq_pf,
+                    id_hashes=id_pf,
+                    max_rows=int(args.replay_max_rows),
+                    seed=int(args.seed),
+                )
+                input_files.extend(rp_audit["files"])
+                stream_audits["replay"] = rp_audit
+                if not rp_items:
+                    gate_failures.append("zero_replay_rows_survived_exclusion")
+            elif not unprotected:
+                raise FileNotFoundError(f"No Parquet files matched --replay-parquet: {args.replay_parquet}")
+            else:
+                gate_failures.append("missing_replay_parquet_files")
 
         if args.kd_parquet:
             if resolve_parquet_files(args.kd_parquet):
@@ -965,7 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"No Parquet files matched --kd-parquet: {args.kd_parquet}")
             else:
                 gate_failures.append("missing_kd_parquet_files")
-        elif "data_root" not in stream_audits:
+        elif "data_root" not in stream_audits and "replay" not in stream_audits:
             gate_failures.append("missing_kd_parquet_files")
 
         report = build_preflight_audit_report(
@@ -985,8 +1331,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.out_dir is None:
         raise ValueError("--out-dir is required unless --preflight-audit is set")
-    if args.data_root is None and not args.kd_parquet:
-        raise ValueError("Provide --data-root and/or --kd-parquet")
+    if args.data_root is None and not args.kd_parquet and not args.replay_parquet:
+        raise ValueError("Provide --data-root, --kd-parquet, and/or --replay-parquet")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -996,19 +1342,13 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.allow_unprotected_no_firewall):
         fw_probe = None
         sq_hashes, id_hashes, fw_counts = set(), set(), {"unprotected_override": 1}
-    elif args.kd_parquet:
+    else:
         fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
         sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
             fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
             blocked_manifests=args.blocked_manifest,
         )
         fw_counts["holdout_registries"] = len(fw_registries)
-    else:
-        fw_probe = None
-        sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
-            fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
-            blocked_manifests=args.blocked_manifest,
-        )
 
     from transformers import AutoConfig, AutoProcessor, Qwen4MoeForConditionalGeneration
 
@@ -1073,21 +1413,30 @@ def main(argv: list[str] | None = None) -> int:
     items: list[dict[str, Any]] = []
     source_counts: dict[str, int] = {}
     if args.data_root is not None:
-        d_items, d_counts = load_english_text_kd_corpus(
+        dr_items, dr_audit, _dr_files = audit_and_load_data_root_items(
             args.data_root.expanduser(),
+            fw_probe=fw_probe,
+            sq_hashes=sq_hashes,
+            id_hashes=id_hashes,
+            args=args,
             rng=rng,
-            rank=0,
-            world_size=1,
-            max_per_source=int(args.max_per_source),
-            max_state_chars=int(args.max_state_chars),
-            filter_english=not bool(args.include_non_english),
-            include_herb380_v2=bool(args.include_herb380_v2),
-            require_kd=not bool(args.allow_non_kd),
-            longctx_repeat=int(args.longctx_repeat),
-            high_k_repeat=int(args.high_k_repeat),
         )
-        items.extend(d_items)
-        source_counts.update(d_counts)
+        items.extend(dr_items)
+        source_counts.update(dr_audit.get("by_source") or {})
+        source_counts["data_root_dropped"] = int(dr_audit.get("dropped", 0))
+
+    if args.replay_parquet:
+        rp_items, rp_audit = load_audited_replay_parquet_items(
+            args.replay_parquet,
+            fw_probe=fw_probe,
+            sq_hashes=sq_hashes,
+            id_hashes=id_hashes,
+            max_rows=int(args.replay_max_rows),
+            seed=int(args.seed),
+        )
+        items.extend(rp_items)
+        source_counts["replay_parquet_items"] = len(rp_items)
+        source_counts["replay_parquet_dropped"] = int(rp_audit.get("dropped", 0))
 
     if args.kd_parquet:
         kd_rows, kd_audit = load_qwen4_kd_parquet_rows(
@@ -1131,6 +1480,11 @@ def main(argv: list[str] | None = None) -> int:
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     ckpt_hashes: dict[str, dict[str, str]] = {}
     completed_steps = start_step
+    skipped_nonfinite_steps = 0
+    consecutive_nonfinite_steps = 0
+    aborted_nonfinite = False
+    abort_reason = ""
+    latest_finite_ckpt_dir: Path | None = None
     stopped_early = False
 
     for step in range(start_step + 1, int(args.steps) + 1):
@@ -1166,8 +1520,36 @@ def main(argv: list[str] | None = None) -> int:
             for k in agg:
                 agg[k] += st[k] / float(accum)
 
-        torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-        optimizer.step()
+        stepped, skip_reason = step_optimizer_with_finite_guard(
+            optimizer,
+            trainable_params,
+            max_grad_norm=float(args.max_grad_norm),
+            stats=agg,
+            skip_nonfinite=bool(args.skip_nonfinite),
+        )
+        if stepped:
+            consecutive_nonfinite_steps = 0
+        else:
+            skipped_nonfinite_steps += 1
+            consecutive_nonfinite_steps += 1
+            print(
+                f"[warn] step {step}/{args.steps} skipped non-finite update ({skip_reason}, consec={consecutive_nonfinite_steps}, total_skipped={skipped_nonfinite_steps})",
+                flush=True,
+            )
+            should_abort, stop_why = evaluate_nonfinite_stop_criteria(
+                skipped_nonfinite_steps,
+                consecutive_nonfinite_steps,
+                max_nonfinite_skips=int(args.max_nonfinite_skips),
+                max_consecutive_nonfinite=int(args.max_consecutive_nonfinite),
+            )
+            if should_abort:
+                aborted_nonfinite = True
+                abort_reason = stop_why
+                print(
+                    f"[error] step {step}/{args.steps} hard-aborting training ({stop_why}); preserving latest_finite_ckpt={latest_finite_ckpt_dir}",
+                    flush=True,
+                )
+                break
         completed_steps = step
 
         wall_hit = float(args.max_wall_seconds) > 0.0 and (time.perf_counter() - t0) >= float(args.max_wall_seconds)
@@ -1180,29 +1562,47 @@ def main(argv: list[str] | None = None) -> int:
                 f"[qwen4_clef] step {step}/{args.steps} lr={optimizer.param_groups[0]['lr']:.2e} "
                 f"psr={agg['psr']:.4f} kd={agg['kd']:.4f} js={agg['js']:.4f} "
                 f"lwf={agg['lwf']:.4f} pkl={agg['perm_kl']:.4f} nflip={agg['noul_flip']:.4f} "
-                f"kd_frac={agg['kd_frac']:.2f} ({rate:.3f} step/s, elapsed={elapsed:.0f}s, eta={eta:.0f}s)",
+                f"kd_frac={agg['kd_frac']:.2f} skipped={skipped_nonfinite_steps} ({rate:.3f} step/s, elapsed={elapsed:.0f}s, eta={eta:.0f}s)",
                 flush=True,
             )
 
         if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < int(args.steps) and not wall_hit:
-            cdir = out_dir / f"ckpt_step_{step}"
-            save_qwen4_clef_checkpoint(model, cdir, extra_meta={"step": step, "psr": round(agg["psr"], 5)})
-            ckpt_hashes[cdir.name] = _record_ckpt_hashes(cdir)
-            _sync_dir_to_bucket(cdir, args.bucket_uri)
+            all_params_finite = all(bool(torch.isfinite(p).all().item()) for p in trainable_params)
+            if all_params_finite:
+                cdir = out_dir / f"ckpt_step_{step}"
+                save_qwen4_clef_checkpoint(model, cdir, extra_meta={"step": step, "psr": round(agg["psr"], 5) if math.isfinite(agg["psr"]) else -1.0, "skipped_nonfinite_steps": skipped_nonfinite_steps})
+                ckpt_hashes[cdir.name] = _record_ckpt_hashes(cdir)
+                latest_finite_ckpt_dir = cdir
+                _sync_dir_to_bucket(cdir, args.bucket_uri)
+            else:
+                aborted_nonfinite = True
+                abort_reason = "nonfinite_trainable_params_before_ckpt_save"
+                break
 
         if wall_hit:
             stopped_early = True
             break
 
     final_dir = out_dir / "final"
-    save_qwen4_clef_checkpoint(model, final_dir, extra_meta={"step": completed_steps, "stopped_early": stopped_early})
-    ckpt_hashes["final"] = _record_ckpt_hashes(final_dir)
+    all_params_finite_final = all(bool(torch.isfinite(p).all().item()) for p in trainable_params)
+    if not aborted_nonfinite and all_params_finite_final:
+        save_qwen4_clef_checkpoint(model, final_dir, extra_meta={"step": completed_steps, "stopped_early": stopped_early, "skipped_nonfinite_steps": skipped_nonfinite_steps})
+        ckpt_hashes["final"] = _record_ckpt_hashes(final_dir)
+        latest_finite_ckpt_dir = final_dir
+    elif not all_params_finite_final and not aborted_nonfinite:
+        aborted_nonfinite = True
+        abort_reason = "nonfinite_trainable_params_at_finish"
 
     manifest = {
         "schema_version": "qwen4_clef_train_manifest_v1",
         "model_id": args.model_id,
         "steps_target": int(args.steps),
         "steps_completed": int(completed_steps),
+        "skipped_nonfinite_steps": int(skipped_nonfinite_steps),
+        "consecutive_nonfinite_steps": int(consecutive_nonfinite_steps),
+        "aborted_nonfinite": bool(aborted_nonfinite),
+        "abort_reason": abort_reason,
+        "latest_finite_ckpt_dir": (str(latest_finite_ckpt_dir) if latest_finite_ckpt_dir is not None else None),
         "stopped_early": bool(stopped_early),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "param_counts": p_counts,
@@ -1212,10 +1612,16 @@ def main(argv: list[str] | None = None) -> int:
     }
     manifest_txt = json.dumps(manifest, indent=2) + "\n"
     (out_dir / "train_manifest.json").write_text(manifest_txt, encoding="utf-8")
-    (final_dir / "train_manifest.json").write_text(manifest_txt, encoding="utf-8")
-    _sync_dir_to_bucket(final_dir, args.bucket_uri)
-    print(json.dumps({"steps_completed": completed_steps, "elapsed_sec": manifest["elapsed_sec"], "head_bytes": (final_dir / "herb_qwen4_clef_head.safetensors").stat().st_size}), flush=True)
-    return 0
+    if latest_finite_ckpt_dir is not None and latest_finite_ckpt_dir.is_dir():
+        (latest_finite_ckpt_dir / "train_manifest.json").write_text(manifest_txt, encoding="utf-8")
+        _sync_dir_to_bucket(latest_finite_ckpt_dir, args.bucket_uri)
+    head_bytes = (
+        (latest_finite_ckpt_dir / "herb_qwen4_clef_head.safetensors").stat().st_size
+        if latest_finite_ckpt_dir is not None and (latest_finite_ckpt_dir / "herb_qwen4_clef_head.safetensors").is_file()
+        else 0
+    )
+    print(json.dumps({"steps_completed": completed_steps, "aborted_nonfinite": aborted_nonfinite, "abort_reason": abort_reason, "elapsed_sec": manifest["elapsed_sec"], "head_bytes": head_bytes}), flush=True)
+    return 4 if aborted_nonfinite else 0
 
 
 if __name__ == "__main__":
