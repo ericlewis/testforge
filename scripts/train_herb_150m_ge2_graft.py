@@ -61,6 +61,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--stage", choices=("all", "stage1_projector", "stage2_modality_lora", "stage2_lora"), default="all")
     p.add_argument("--herb150m-dir", type=str, default="ericlewis/herb-150m")
     p.add_argument("--eg2-dir", type=str, default="google/embeddinggemma-2")
+    p.add_argument("--eg2-proc-dir", type=str, default=None, help="Optional dir/repo for EG2 AutoProcessor.")
     p.add_argument("--init-ckpt", type=Path, default=None, help="Optional existing Herb150mGe2Graft checkpoint dir.")
     p.add_argument("--out-dir", type=Path, default=Path("/tmp/herb_150m_ge2_graft_out"))
 
@@ -358,6 +359,7 @@ def _tokenize_decision_sequence(
     question: str,
     options: Sequence[tuple[str, str]],
     max_seq_len: int,
+    known_media_keys: Sequence[str] | None = None,
 ) -> tuple[Any, tuple[int, int], list[tuple[int, int]], list[tuple[str, int, int]]]:
     """Tokenize state/question/options cleanly with exact span indices & `<asset>` placeholder offsets."""
     import torch
@@ -411,11 +413,73 @@ def _tokenize_decision_sequence(
 
     q_span = _char_to_tok(qs_c, qe_c)
     o_spans = [_char_to_tok(a, b) for a, b in opt_char_spans]
-    placeholders = [(sp.key, sp.start, sp.end) for sp in find_asset_placeholder_spans(full_text, offsets)]
+    placeholders = [
+        (sp.key, sp.start, sp.end)
+        for sp in find_asset_placeholder_spans(full_text, offsets, known_keys=known_media_keys)
+    ]
     return enc["input_ids"], q_span, o_spans, placeholders
 
 
+def _canonical_option_pairs(options: Mapping[str, Any] | Sequence[Any], kind: str) -> list[tuple[str, str]]:
+    """Zero-torch canonical ``(slot_key, option_text)`` ordering matching ``ordered_option_pairs``."""
+    if isinstance(options, Mapping):
+        raw = {str(k): str(v) for k, v in options.items()}
+    else:
+        raw = {f"opt_{i}": str(v) for i, v in enumerate(options)}
+    k_norm = str(kind or "choice").strip().lower()
+    if k_norm == "noul":
+        if {k.lower() for k in raw} == {"false", "true"}:
+            low = {k.lower(): k for k in raw}
+            return [(low["false"], raw[low["false"]]), (low["true"], raw[low["true"]])]
+        return [(k, raw[k]) for k in raw.keys()]
+    if k_norm == "score":
+        return [(k, raw[k]) for k in raw.keys()]
+    return [(k, raw[k]) for k in sorted(raw.keys(), key=str)]
+
+
+def resolve_vqa_option_pairs_and_targets(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """Remap ``gold_probs``, ``teacher_probs``, ``teacher_logits``, and ``gold_idx`` to canonical option order by key."""
+    kind = str(rec.get("kind") or "choice").strip().lower()
+    pairs = _canonical_option_pairs(rec["options"], kind)
+    tgt_keys = [k for k, _ in pairs]
+    src_keys = [str(k) for k in (rec.get("opt_keys") or tgt_keys)]
+    key_to_src = {k: i for i, k in enumerate(src_keys)}
+
+    def _remap(vals: Sequence[Any] | None, keyed_map: Mapping[str, Any] | None) -> list[float] | None:
+        if isinstance(keyed_map, Mapping) and all(k in keyed_map for k in tgt_keys):
+            return [float(keyed_map[k]) for k in tgt_keys]
+        if vals is None:
+            return None
+        if len(vals) == len(src_keys) and all(k in key_to_src for k in tgt_keys):
+            return [float(vals[key_to_src[k]]) for k in tgt_keys]
+        return [float(x) for x in vals]
+
+    gold_probs = _remap(rec.get("gold_probs"), None)
+    if gold_probs is None:
+        gold_probs = [1.0 / max(1, len(tgt_keys))] * len(tgt_keys)
+    teacher_probs = _remap(rec.get("teacher_probs"), rec.get("teacher_map"))
+    teacher_logits = _remap(rec.get("teacher_logits"), rec.get("teacher_logits_map"))
+
+    raw_gold_idx = rec.get("gold_idx")
+    if raw_gold_idx is not None and 0 <= int(raw_gold_idx) < len(src_keys):
+        gold_key = src_keys[int(raw_gold_idx)]
+        gold_idx = tgt_keys.index(gold_key) if gold_key in tgt_keys else max(range(len(gold_probs)), key=lambda i: gold_probs[i])
+    else:
+        gold_idx = max(range(len(gold_probs)), key=lambda i: gold_probs[i])
+
+    return {
+        "kind": kind,
+        "pairs": pairs,
+        "opt_keys": tgt_keys,
+        "gold_idx": int(gold_idx),
+        "gold_probs": gold_probs,
+        "teacher_probs": teacher_probs,
+        "teacher_logits": teacher_logits,
+    }
+
+
 def _run_training(args: argparse.Namespace) -> int:
+    import numpy as np
     import torch
     import torch.nn.functional as F
     from transformers import AutoConfig, AutoModel, AutoProcessor, AutoTokenizer
@@ -425,6 +489,7 @@ def _run_training(args: argparse.Namespace) -> int:
         Herb150mGe2Graft,
         Herb150mGe2GraftConfig,
         ModalityLoRAConfig,
+        cast_graft_precision,
         compute_spatial_box_v3_loss,
         graft_weights_from_150m_and_eg2,
         ordered_option_pairs,
@@ -456,7 +521,10 @@ def _run_training(args: argparse.Namespace) -> int:
     if args.init_ckpt is not None:
         model = Herb150mGe2Graft.from_pretrained(args.init_ckpt, device=device, dtype=dtype)
         tokenizer = AutoTokenizer.from_pretrained(str(args.init_ckpt), trust_remote_code=True)
-        eg2_proc = AutoProcessor.from_pretrained(args.eg2_dir)
+        proc_src = args.eg2_proc_dir or (
+            args.eg2_dir if (Path(args.eg2_dir) / "preprocessor_config.json").is_file() else "google/embeddinggemma-2"
+        )
+        eg2_proc = AutoProcessor.from_pretrained(proc_src)
         tok_src_dir: Path | str | None = args.init_ckpt
     else:
         h_cfg = AutoConfig.from_pretrained(args.herb150m_dir, trust_remote_code=True)
@@ -466,7 +534,15 @@ def _run_training(args: argparse.Namespace) -> int:
         e_dir = Path(args.eg2_dir)
         e_bb_dir = str(e_dir / "backbone") if (e_dir / "backbone" / "config.json").is_file() else args.eg2_dir
         e_cfg = AutoConfig.from_pretrained(e_bb_dir)
-        eg2_proc = AutoProcessor.from_pretrained(e_bb_dir)
+        proc_src = args.eg2_proc_dir
+        if proc_src is None:
+            if (Path(e_bb_dir) / "preprocessor_config.json").is_file():
+                proc_src = e_bb_dir
+            elif (e_dir / "preprocessor_config.json").is_file():
+                proc_src = str(e_dir)
+            else:
+                proc_src = "google/embeddinggemma-2"
+        eg2_proc = AutoProcessor.from_pretrained(proc_src)
 
         from transformers.models.gemma4.modeling_gemma4 import Gemma4AudioModel, Gemma4VisionModel
 
@@ -493,19 +569,17 @@ def _run_training(args: argparse.Namespace) -> int:
             attach_lora=True,
         )
         graft_weights_from_150m_and_eg2(model, herb150m_dir=args.herb150m_dir, eg2_dir=args.eg2_dir)
-        model = model.to(device=device, dtype=dtype)
-        model.head.float()
-        if model.box_head is not None:
-            model.box_head.float()
-        model.modality_cal.float()
+        cast_graft_precision(model, device=device, backbone_dtype=dtype)
         tok_src_dir = args.herb150m_dir if Path(args.herb150m_dir).is_dir() else None
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "preflight_audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    # Build lightweight training pools
+    # Build stream training pools (keep photo_box and multi_image balanced independently)
     vqa_pool = audited["stream_rows"]["vqa_kd"]
-    box_pool = audited["stream_rows"]["photo_box"] + audited["stream_rows"]["multi_image"]
+    photo_pool = audited["stream_rows"]["photo_box"]
+    multi_pool = audited["stream_rows"]["multi_image"]
+    box_pool = photo_pool + multi_pool
     aud_pool = audited["stream_rows"]["audio"]
 
     stages = _normalize_stage(args.stage)
@@ -541,183 +615,275 @@ def _run_training(args: argparse.Namespace) -> int:
         running_loss = 0.0
         running_n = 0
         t0 = time.monotonic()
+        warmup_steps = max(1, min(steps // 10, max(10, int(0.05 * steps))))
 
         for step in range(1, steps + 1):
+            if step <= warmup_steps:
+                lr_mult = float(step) / float(warmup_steps)
+            else:
+                prog = float(step - warmup_steps) / float(max(1, steps - warmup_steps))
+                lr_mult = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+            for pg in optim.param_groups:
+                pg["lr"] = float(pg["base_lr"]) * lr_mult
+
             step_loss = torch.zeros((), device=device, dtype=torch.float32)
             for _ in range(int(args.grad_accum)):
-                use_box = bool(box_pool) and (not vqa_pool or rng.random() < 0.25)
-                use_aud = bool(aud_pool) and (not vqa_pool or rng.random() < 0.20)
+                use_box = bool(box_pool) and (not vqa_pool or rng.random() < 0.14)
+                use_aud = bool(aud_pool) and (not vqa_pool or rng.random() < 0.25)
 
-                if use_box and not use_aud:
-                    row = rng.choice(box_pool)
-                    imgs = _decode_pil_images(row)
-                    if not imgs:
-                        continue
-                    img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
-                    pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
-                    ip_ids = img_enc["image_position_ids"].to(device=device)
-                    state_s = json.dumps(row.get("state") or "") if isinstance(row.get("state"), Mapping) else str(row.get("state") or "")
-                    q_txt = str(row.get("question") or row.get("instructions") or "Locate target.")
-                    ids, q_sp, _, ph = _tokenize_decision_sequence(
-                        tokenizer, state_text=state_s, question=q_txt, options=[], max_seq_len=args.max_seq_len
-                    )
-                    keys = [f"img_{i}" for i in range(len(imgs))]
-                    box_out = model.forward_box(
-                        input_ids=ids.to(device=device),
-                        pixel_values=pv,
-                        image_position_ids=ip_ids,
-                        placeholder_spans=ph,
-                        media_keys=keys,
-                        target_box_key=keys[0],
-                        question_span=q_sp,
-                    )
-                    gt_box = row.get("gt_box") or row.get("box")
-                    present = bool(row.get("present", gt_box is not None))
-                    loss_d = compute_spatial_box_v3_loss(box_out, gt_box, present=present)
-                    sub_loss = loss_d["loss"]
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    if use_box and not use_aud:
+                        if photo_pool and multi_pool:
+                            row = rng.choice(multi_pool if rng.random() < 0.40 else photo_pool)
+                        else:
+                            row = rng.choice(box_pool)
+                        imgs = _decode_pil_images(row)
+                        if not imgs:
+                            continue
+                        img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
+                        pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
+                        ip_ids = img_enc["image_position_ids"].to(device=device)
+                        state_s = json.dumps(row.get("state") or "") if isinstance(row.get("state"), Mapping) else str(row.get("state") or "")
+                        q_txt = str(row.get("question") or row.get("instructions") or "Locate target.")
+                        keys = [f"img_{i}" for i in range(len(imgs))]
+                        ids, q_sp, _, ph = _tokenize_decision_sequence(
+                            tokenizer,
+                            state_text=state_s,
+                            question=q_txt,
+                            options=[],
+                            max_seq_len=args.max_seq_len,
+                            known_media_keys=keys,
+                        )
+                        box_out = model.forward_box(
+                            input_ids=ids.to(device=device),
+                            pixel_values=pv,
+                            image_position_ids=ip_ids,
+                            placeholder_spans=ph,
+                            media_keys=keys,
+                            target_box_key=keys[0],
+                            question_span=q_sp,
+                        )
+                        gt_box = row.get("gt_box") or row.get("box")
+                        present = bool(row.get("present", gt_box is not None))
+                        loss_d = compute_spatial_box_v3_loss(box_out, gt_box, present=present)
+                        sub_loss = loss_d["loss"]
 
-                elif use_aud and aud_pool:
-                    row = rng.choice(aud_pool)
-                    qs = _maybe_json_mapping(row.get("questions")) or {}
-                    gs = _maybe_json_mapping(row.get("gold")) or {}
-                    if not isinstance(qs, Mapping) or not qs:
-                        continue
-                    qid = next(iter(qs.keys()))
-                    rq, rg = qs[qid], gs.get(qid, {})
-                    kind = str(rq.get("type") or rq.get("kind") or "choice").lower()
-                    opts_raw = rq.get("criteria") or rq.get("options") or {}
-                    pairs = ordered_option_pairs(opts_raw, kind)
-                    if len(pairs) < 2:
-                        continue
-                    audio_arr = row.get("audio_array") or row.get("audio")
-                    if audio_arr is None:
-                        continue
-                    aud_in = eg2_proc.feature_extractor(audio_arr, sampling_rate=16000, return_tensors="pt")
-                    in_feat = aud_in["input_features"].to(device=device, dtype=dtype)
-                    in_mask = aud_in.get("input_features_mask")
-                    if in_mask is not None:
-                        in_mask = in_mask.to(device=device)
-                    ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
-                        tokenizer,
-                        state_text=str(row.get("state") or ""),
-                        question=str(rq.get("instructions") or rq.get("question") or ""),
-                        options=pairs,
-                        max_seq_len=args.max_seq_len,
-                    )
-                    out = model.forward_decisions(
-                        input_ids=ids.to(device=device),
-                        question_spans=[q_sp],
-                        option_spans=[o_sps],
-                        q_types=torch.tensor([KIND_TO_TYPE_ID.get(kind, 0)], device=device),
-                        input_features=in_feat,
-                        input_features_mask=in_mask,
-                        placeholder_spans=ph,
-                    )
-                    lbl = str(rg.get("label", rg.get("choice", pairs[0][0])))
-                    keys_l = [k for k, _ in pairs]
-                    g_idx = keys_l.index(lbl) if lbl in keys_l else 0
-                    t_dist = torch.zeros((1, len(pairs)), device=device, dtype=torch.float32)
-                    t_dist[0, g_idx] = 1.0
-                    sub_loss = typed_proper_scoring_loss(
-                        out["logits"], out["opt_mask"], t_dist, out["q_types"], brier_weight=float(args.brier_weight)
-                    )
+                    elif use_aud and aud_pool:
+                        row = rng.choice(aud_pool)
+                        qs = _maybe_json_mapping(row.get("questions")) or {}
+                        gs = _maybe_json_mapping(row.get("gold")) or {}
+                        if not isinstance(qs, Mapping) or not qs:
+                            continue
+                        qid = next(iter(qs.keys()))
+                        rq, rg = qs[qid], gs.get(qid, {})
+                        kind = str(rq.get("type") or rq.get("kind") or "choice").lower()
+                        opts_raw = rq.get("criteria") or rq.get("options") or {}
+                        pairs = ordered_option_pairs(opts_raw, kind)
+                        if len(pairs) < 2:
+                            continue
+                        audio_arr = row.get("audio_array") or row.get("audio")
+                        if audio_arr is None:
+                            continue
+                        wav_np = np.asarray(audio_arr, dtype=np.float32).reshape(-1)
+                        aud_in = eg2_proc.feature_extractor([wav_np], sampling_rate=16000, return_tensors="pt")
+                        in_feat = aud_in["input_features"].to(device=device, dtype=dtype)
+                        in_mask = aud_in.get("input_features_mask")
+                        if in_mask is not None:
+                            in_mask = in_mask.to(device=device)
 
-                elif vqa_pool:
-                    row = rng.choice(vqa_pool)
-                    from testforge.training.qwen4_kd_recipe import qwen4_kd_row_to_vision_record
+                        av_imgs = _decode_pil_images(row)
+                        pv_av = None
+                        ip_av = None
+                        m_keys = ["aud_0"]
+                        if av_imgs:
+                            img_enc = eg2_proc.image_processor(images=av_imgs, return_tensors="pt")
+                            pv_av = img_enc["pixel_values"].to(device=device, dtype=dtype)
+                            ip_av = img_enc["image_position_ids"].to(device=device)
+                            m_keys = [f"img_{i}" for i in range(len(av_imgs))] + ["aud_0"]
 
-                    rec = qwen4_kd_row_to_vision_record(
-                        row,
-                        pack_dir=Path(row["_pack_dir"]) if row.get("_pack_dir") else None,
-                        disagreement_policy=args.disagreement_policy,
-                        min_valid_mass=args.min_valid_mass,
-                    )
-                    if rec is None:
-                        continue
-                    imgs = _decode_pil_images(row)
-                    if not imgs:
-                        continue
-                    img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
-                    pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
-                    ip_ids = img_enc["image_position_ids"].to(device=device)
-
-                    kind = rec["kind"]
-                    pairs = ordered_option_pairs(rec["options"], kind)
-                    state_s = json.dumps(rec.get("raw_state") or "") if isinstance(rec.get("raw_state"), Mapping) else str(rec.get("raw_state") or "")
-                    ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
-                        tokenizer, state_text=state_s, question=rec["question"], options=pairs, max_seq_len=args.max_seq_len
-                    )
-                    qt = torch.tensor([KIND_TO_TYPE_ID.get(kind, 0)], device=device)
-                    out = model.forward_decisions(
-                        input_ids=ids.to(device=device),
-                        question_spans=[q_sp],
-                        option_spans=[o_sps],
-                        q_types=qt,
-                        pixel_values=pv,
-                        image_position_ids=ip_ids,
-                        placeholder_spans=ph,
-                    )
-                    gold_vec = torch.tensor([rec["gold_probs"]], device=device, dtype=torch.float32)
-                    sup_loss = typed_proper_scoring_loss(
-                        out["logits"], out["opt_mask"], gold_vec, qt, brier_weight=float(args.brier_weight)
-                    )
-                    sub_loss = sup_loss
-                    if rec.get("teacher_probs") is not None and float(args.kd_weight) > 0.0:
-                        t_probs = torch.tensor([rec["teacher_probs"]], device=device, dtype=torch.float32)
-                        kd_l, _ = logit_distillation_loss(
+                        ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
+                            tokenizer,
+                            state_text=str(row.get("state") or ""),
+                            question=str(rq.get("instructions") or rq.get("question") or ""),
+                            options=pairs,
+                            max_seq_len=args.max_seq_len,
+                            known_media_keys=m_keys,
+                        )
+                        out = model.forward_decisions(
+                            input_ids=ids.to(device=device),
+                            question_spans=[q_sp],
+                            option_spans=[o_sps],
+                            q_types=torch.tensor([KIND_TO_TYPE_ID.get(kind, 0)], device=device),
+                            pixel_values=pv_av,
+                            image_position_ids=ip_av,
+                            input_features=in_feat,
+                            input_features_mask=in_mask,
+                            placeholder_spans=ph,
+                            media_keys=m_keys,
+                        )
+                        lbl = str(rg.get("label", rg.get("choice", pairs[0][0])))
+                        keys_l = [k for k, _ in pairs]
+                        g_idx = keys_l.index(lbl) if lbl in keys_l else 0
+                        t_dist = torch.zeros((1, len(pairs)), device=device, dtype=torch.float32)
+                        t_dist[0, g_idx] = 1.0
+                        sub_loss, _ = typed_proper_scoring_loss(
                             out["logits"],
+                            t_dist,
                             out["opt_mask"],
-                            gold_targets=torch.tensor([rec["gold_idx"]], device=device, dtype=torch.long),
-                            teacher_probs=t_probs,
-                            tau=float(args.kd_tau),
-                            wclip=True,
+                            out["q_types"],
+                            out["q_num_opts"],
+                            w_brier=float(args.brier_weight),
+                            reduction="mean",
                         )
-                        sub_loss = sub_loss + float(args.kd_weight) * kd_l
 
-                    # Option permutation / noul polarity-key flip consistency regularizers
-                    if kind == "noul" and float(args.noul_polarity_weight) > 0.0 and len(pairs) == 2:
-                        flipped_pairs = [pairs[1], pairs[0]]
-                        f_ids, f_q, f_o, f_ph = _tokenize_decision_sequence(
-                            tokenizer, state_text=state_s, question=rec["question"], options=flipped_pairs, max_seq_len=args.max_seq_len
+                    elif vqa_pool:
+                        row = rng.choice(vqa_pool)
+                        from testforge.training.qwen4_kd_recipe import qwen4_kd_row_to_vision_record
+
+                        rec = qwen4_kd_row_to_vision_record(
+                            row,
+                            pack_dir=Path(row["_pack_dir"]) if row.get("_pack_dir") else None,
+                            disagreement_policy=args.disagreement_policy,
+                            min_valid_mass=args.min_valid_mass,
                         )
-                        f_out = model.forward_decisions(
-                            input_ids=f_ids.to(device=device),
-                            question_spans=[f_q],
-                            option_spans=[f_o],
+                        if rec is None:
+                            continue
+                        imgs = _decode_pil_images(row)
+                        if not imgs:
+                            continue
+                        img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
+                        pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
+                        ip_ids = img_enc["image_position_ids"].to(device=device)
+
+                        aligned = resolve_vqa_option_pairs_and_targets(rec)
+                        kind = aligned["kind"]
+                        pairs = aligned["pairs"]
+                        state_s = json.dumps(rec.get("raw_state") or "") if isinstance(rec.get("raw_state"), Mapping) else str(rec.get("raw_state") or "")
+                        v_keys = [f"img_{i}" for i in range(len(imgs))]
+                        ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
+                            tokenizer,
+                            state_text=state_s,
+                            question=rec["question"],
+                            options=pairs,
+                            max_seq_len=args.max_seq_len,
+                            known_media_keys=v_keys,
+                        )
+                        qt = torch.tensor([KIND_TO_TYPE_ID.get(kind, 0)], device=device)
+                        out = model.forward_decisions(
+                            input_ids=ids.to(device=device),
+                            question_spans=[q_sp],
+                            option_spans=[o_sps],
                             q_types=qt,
                             pixel_values=pv,
                             image_position_ids=ip_ids,
-                            placeholder_spans=f_ph,
+                            placeholder_spans=ph,
+                            media_keys=v_keys,
                         )
-                        unflipped = torch.stack([f_out["logits"][:, 1], f_out["logits"][:, 0]], dim=-1)
-                        pol_kl, _ = perm_consistency_kl_loss(
-                            out["logits"], unflipped, out["opt_mask"], tau=1.0
-                        )
-                        sub_loss = sub_loss + float(args.noul_polarity_weight) * pol_kl
-                    elif kind == "choice" and float(args.option_perm_weight) > 0.0 and len(pairs) >= 2:
-                        perm_idx = list(range(len(pairs)))
-                        rng.shuffle(perm_idx)
-                        perm_pairs = [pairs[i] for i in perm_idx]
-                        p_ids, p_q, p_o, p_ph = _tokenize_decision_sequence(
-                            tokenizer, state_text=state_s, question=rec["question"], options=perm_pairs, max_seq_len=args.max_seq_len
-                        )
-                        p_out = model.forward_decisions(
-                            input_ids=p_ids.to(device=device),
-                            question_spans=[p_q],
-                            option_spans=[p_o],
-                            q_types=qt,
-                            pixel_values=pv,
-                            image_position_ids=ip_ids,
-                            placeholder_spans=p_ph,
-                        )
-                        inv_perm = [0] * len(perm_idx)
-                        for pos, orig in enumerate(perm_idx):
-                            inv_perm[orig] = pos
-                        unperm = p_out["logits"][:, inv_perm]
-                        p_kl, _ = perm_consistency_kl_loss(out["logits"], unperm, out["opt_mask"], tau=1.0)
-                        sub_loss = sub_loss + float(args.option_perm_weight) * p_kl
-                else:
-                    continue
+                        gold_vec = torch.tensor([aligned["gold_probs"]], device=device, dtype=torch.float32)
+                        has_tp = aligned.get("teacher_probs") is not None
+                        has_tl = aligned.get("teacher_logits") is not None
+                        if (has_tp or has_tl) and float(args.kd_weight) > 0.0:
+                            t_probs = (
+                                torch.tensor([aligned["teacher_probs"]], device=device, dtype=torch.float32)
+                                if has_tp
+                                else None
+                            )
+                            t_logits = (
+                                torch.tensor([aligned["teacher_logits"]], device=device, dtype=torch.float32)
+                                if has_tl
+                                else None
+                            )
+                            sub_loss, _ = logit_distillation_loss(
+                                out["logits"],
+                                gold_vec,
+                                out["opt_mask"],
+                                out["q_types"],
+                                out["q_num_opts"],
+                                teacher_probs=t_probs,
+                                has_teacher_probs=(torch.tensor([True], device=device) if has_tp else None),
+                                teacher_logits=t_logits,
+                                has_teacher_logits=(torch.tensor([True], device=device) if has_tl else None),
+                                mode=("wclip_kd" if args.disagreement_policy == "wclip" else "temp_kl"),
+                                alpha_kd=float(args.kd_weight),
+                                tau=float(args.kd_tau),
+                                use_wclip=(args.disagreement_policy == "wclip"),
+                                w_brier=float(args.brier_weight),
+                                reduction="mean",
+                            )
+                        else:
+                            sub_loss, _ = typed_proper_scoring_loss(
+                                out["logits"],
+                                gold_vec,
+                                out["opt_mask"],
+                                out["q_types"],
+                                out["q_num_opts"],
+                                w_brier=float(args.brier_weight),
+                                reduction="mean",
+                            )
+
+                        # Option permutation / noul polarity-key flip consistency regularizers
+                        if kind == "noul" and float(args.noul_polarity_weight) > 0.0 and len(pairs) == 2:
+                            flipped_pairs = [pairs[1], pairs[0]]
+                            f_ids, f_q, f_o, f_ph = _tokenize_decision_sequence(
+                                tokenizer,
+                                state_text=state_s,
+                                question=rec["question"],
+                                options=flipped_pairs,
+                                max_seq_len=args.max_seq_len,
+                                known_media_keys=v_keys,
+                            )
+                            f_out = model.forward_decisions(
+                                input_ids=f_ids.to(device=device),
+                                question_spans=[f_q],
+                                option_spans=[f_o],
+                                q_types=qt,
+                                pixel_values=pv,
+                                image_position_ids=ip_ids,
+                                placeholder_spans=f_ph,
+                                media_keys=v_keys,
+                            )
+                            pol_kl, _ = perm_consistency_kl_loss(
+                                torch.cat([out["logits"], f_out["logits"]], dim=0),
+                                out["q_num_opts"].repeat(2),
+                                torch.tensor([0, 0], device=device, dtype=torch.long),
+                                torch.tensor([[0, 1], [1, 0]], device=device, dtype=torch.long),
+                                tau=1.0,
+                            )
+                            sub_loss = sub_loss + float(args.noul_polarity_weight) * pol_kl
+                        elif kind == "choice" and float(args.option_perm_weight) > 0.0 and len(pairs) >= 2:
+                            perm_idx = list(range(len(pairs)))
+                            rng.shuffle(perm_idx)
+                            perm_pairs = [pairs[i] for i in perm_idx]
+                            p_ids, p_q, p_o, p_ph = _tokenize_decision_sequence(
+                                tokenizer,
+                                state_text=state_s,
+                                question=rec["question"],
+                                options=perm_pairs,
+                                max_seq_len=args.max_seq_len,
+                                known_media_keys=v_keys,
+                            )
+                            p_out = model.forward_decisions(
+                                input_ids=p_ids.to(device=device),
+                                question_spans=[p_q],
+                                option_spans=[p_o],
+                                q_types=qt,
+                                pixel_values=pv,
+                                image_position_ids=ip_ids,
+                                placeholder_spans=p_ph,
+                                media_keys=v_keys,
+                            )
+                            k_len = len(pairs)
+                            orig_row = list(range(k_len))
+                            p_kl, _ = perm_consistency_kl_loss(
+                                torch.cat([out["logits"], p_out["logits"]], dim=0),
+                                out["q_num_opts"].repeat(2),
+                                torch.tensor([0, 0], device=device, dtype=torch.long),
+                                torch.tensor([orig_row, perm_idx], device=device, dtype=torch.long),
+                                tau=1.0,
+                            )
+                            sub_loss = sub_loss + float(args.option_perm_weight) * p_kl
+                    else:
+                        continue
 
                 (sub_loss / float(args.grad_accum)).backward()
                 step_loss = step_loss + sub_loss.detach() / float(args.grad_accum)

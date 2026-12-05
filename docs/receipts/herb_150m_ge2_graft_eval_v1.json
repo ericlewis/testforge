@@ -1,0 +1,5415 @@
+{
+  "schema_version": "herb_150m_ge2_graft_cert_v1",
+  "timestamp_utc": "2026-12-05T13:34:29Z",
+  "model_label": "herb_150m_ge2_graft_v2",
+  "checkpoint_dir": "/root/work/out_v2/final",
+  "safetensors_inventory": {
+    "single_safetensors_file": "/root/work/out_v2/final/model.safetensors",
+    "size_mb": 1251.25,
+    "total_tensors": 1656,
+    "prefix_counts": {
+      "aud_end_embed": 1,
+      "aud_start_embed": 1,
+      "audio_proj": 5,
+      "backbone": 554,
+      "box_head": 85,
+      "gemma4_audio": 751,
+      "gemma4_vision": 210,
+      "head": 34,
+      "img_end_embed": 1,
+      "img_start_embed": 1,
+      "modality_cal": 8,
+      "vision_proj": 5
+    },
+    "missing_required_prefixes": [],
+    "inventory_ok": true
+  },
+  "modality_calibration": {
+    "vision_cal": {
+      "n": 400,
+      "a": [
+        -0.64308,
+        0.0,
+        0.49375
+      ],
+      "b": [
+        -0.44575,
+        0.0,
+        0.0
+      ],
+      "nll_before": 1.01131,
+      "nll_after": 1.0079
+    },
+    "audio_cal": {
+      "n": 240,
+      "a": [
+        -0.25187,
+        0.16279,
+        0.68149
+      ],
+      "b": [
+        -0.17459,
+        0.14916,
+        0.0
+      ],
+      "nll_before": 0.40052,
+      "nll_after": 0.35686
+    },
+    "text_cal_preserved_exact": true,
+    "fitted": true
+  },
+  "fixed1k_pure_text_invariance": {
+    "rows_total": 1000,
+    "rows_checked": 1000,
+    "questions_checked": 7649,
+    "max_abs_diff_raw_logits": 0.0,
+    "max_abs_diff_calibrated_logits": 0.0,
+    "max_abs_diff_probs": 0.0,
+    "cobatched_pure_text_max_abs_diff_probs": 0.0,
+    "exact_top1_agreement": 1.0,
+    "elapsed_s": 296.23,
+    "parity_pass": true
+  },
+  "dev_cal_v2": {
+    "errors": 0,
+    "median_e2e_ms": 69.93,
+    "raw_metrics": {
+      "n_present": 120,
+      "n_absent": 30,
+      "acc50": 0.975,
+      "acc75": 0.7417,
+      "point_acc": 0.9833,
+      "miou": 0.7823,
+      "distractor_confusion_rate": 0.0167,
+      "conf_mae": 0.0235,
+      "absent_fp_rate": 0.0333,
+      "by_difficulty": {
+        "easy": {
+          "n": 40,
+          "acc50": 1.0,
+          "point_acc": 1.0,
+          "miou": 0.8592
+        },
+        "hard_distractor": {
+          "n": 40,
+          "acc50": 0.925,
+          "point_acc": 0.95,
+          "miou": 0.7239
+        },
+        "small_scale": {
+          "n": 40,
+          "acc50": 1.0,
+          "point_acc": 1.0,
+          "miou": 0.764
+        }
+      }
+    },
+    "auroc": 0.99861,
+    "raw_acc50_ci95": [
+      0.9291,
+      0.9915
+    ],
+    "absent_fp_050_k": 1,
+    "absent_fp_050_n": 30,
+    "absent_fp_050_cp95_upper": 0.1486,
+    "threshold_audit": {
+      "auroc_pos_vs_neg": 0.99861,
+      "auroc_by_difficulty_vs_neg": {
+        "easy": 1.0,
+        "hard_distractor": 0.99583,
+        "small_scale": 1.0
+      },
+      "pos_conf_logit": {
+        "n": 120,
+        "mean": 8.2495,
+        "std": 1.8408,
+        "min": 0.4824,
+        "p10": 6.7906,
+        "p25": 7.625,
+        "p50": 8.6562,
+        "p75": 9.25,
+        "p90": 10.0063,
+        "max": 11.9375
+      },
+      "neg_conf_logit": {
+        "n": 30,
+        "mean": -6.3109,
+        "std": 2.57,
+        "min": -9.5625,
+        "p10": -8.5687,
+        "p25": -7.6797,
+        "p50": -7.1719,
+        "p75": -5.5781,
+        "p90": -2.4594,
+        "max": 3.0625
+      },
+      "pos_conf_prob": {
+        "n": 120,
+        "mean": 0.9939,
+        "std": 0.037,
+        "min": 0.6172,
+        "p10": 1.0,
+        "p25": 1.0,
+        "p50": 1.0,
+        "p75": 1.0,
+        "p90": 1.0,
+        "max": 1.0
+      },
+      "neg_conf_prob": {
+        "n": 30,
+        "mean": 0.0449,
+        "std": 0.1731,
+        "min": 0.0001,
+        "p10": 0.0002,
+        "p25": 0.0005,
+        "p50": 0.0008,
+        "p75": 0.0038,
+        "p90": 0.0796,
+        "max": 0.957
+      },
+      "difficulty_conf_logit": {
+        "easy": {
+          "n": 40,
+          "mean": 8.9414,
+          "std": 0.9566,
+          "min": 7.1875,
+          "p10": 7.8594,
+          "p25": 8.3594,
+          "p50": 8.8125,
+          "p75": 9.3906,
+          "p90": 10.3125,
+          "max": 11.125
+        },
+        "hard_distractor": {
+          "n": 40,
+          "mean": 6.714,
+          "std": 2.182,
+          "min": 0.4824,
+          "p10": 2.9266,
+          "p25": 5.2734,
+          "p50": 7.4844,
+          "p75": 8.1562,
+          "p90": 8.75,
+          "max": 10.1875
+        },
+        "small_scale": {
+          "n": 40,
+          "mean": 9.093,
+          "std": 0.97,
+          "min": 6.9688,
+          "p10": 7.6813,
+          "p25": 8.5625,
+          "p50": 9.0938,
+          "p75": 9.7188,
+          "p90": 10.0062,
+          "max": 11.9375
+        }
+      },
+      "mask_max_stats": {
+        "pos": {
+          "n": 120,
+          "mean": 0.9716,
+          "std": 0.0228,
+          "min": 0.8359,
+          "p10": 0.9449,
+          "p25": 0.9648,
+          "p50": 0.9805,
+          "p75": 0.9883,
+          "p90": 0.9922,
+          "max": 0.9961
+        },
+        "neg": {
+          "n": 30,
+          "mean": 0.6547,
+          "std": 0.1459,
+          "min": 0.4082,
+          "p10": 0.4449,
+          "p25": 0.5176,
+          "p50": 0.666,
+          "p75": 0.7666,
+          "p90": 0.8172,
+          "max": 0.9141
+        }
+      },
+      "before_default_p05": {
+        "threshold_logit": 0.0,
+        "threshold_prob": 0.5,
+        "recommended_cal_b_shift": -0.0,
+        "absent_fp_rate": 0.0333,
+        "absent_fp_count": "1/30",
+        "raw_acc50": 0.975,
+        "gated_acc50": 0.975,
+        "pos_abstain_rate": 0.0,
+        "raw_acc75": 0.7417,
+        "raw_point_acc": 0.9833,
+        "gated_point_acc": 0.9833,
+        "raw_miou": 0.7823,
+        "by_difficulty": {
+          "easy": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8592,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.9414
+          },
+          "hard_distractor": {
+            "n": 40,
+            "raw_acc50": 0.925,
+            "gated_acc50": 0.925,
+            "point_acc": 0.95,
+            "miou": 0.7239,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 6.714
+          },
+          "small_scale": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.764,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 9.093
+          }
+        }
+      },
+      "after_absent_fp_0pct": {
+        "threshold_logit": 3.0626,
+        "threshold_prob": 0.95532,
+        "recommended_cal_b_shift": -3.0626,
+        "absent_fp_rate": 0.0,
+        "absent_fp_count": "0/30",
+        "raw_acc50": 0.975,
+        "gated_acc50": 0.95,
+        "pos_abstain_rate": 0.0417,
+        "raw_acc75": 0.7417,
+        "raw_point_acc": 0.9833,
+        "gated_point_acc": 0.95,
+        "raw_miou": 0.7823,
+        "by_difficulty": {
+          "easy": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8592,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.9414
+          },
+          "hard_distractor": {
+            "n": 40,
+            "raw_acc50": 0.925,
+            "gated_acc50": 0.85,
+            "point_acc": 0.95,
+            "miou": 0.7239,
+            "pos_abstain_rate": 0.125,
+            "mean_conf_logit": 6.714
+          },
+          "small_scale": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.764,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 9.093
+          }
+        }
+      },
+      "after_absent_fp_1of30": {
+        "threshold_logit": 0.66406,
+        "threshold_prob": 0.66017,
+        "recommended_cal_b_shift": -0.66406,
+        "absent_fp_rate": 0.0333,
+        "absent_fp_count": "1/30",
+        "raw_acc50": 0.975,
+        "gated_acc50": 0.975,
+        "pos_abstain_rate": 0.0083,
+        "raw_acc75": 0.7417,
+        "raw_point_acc": 0.9833,
+        "gated_point_acc": 0.9833,
+        "raw_miou": 0.7823,
+        "by_difficulty": {
+          "easy": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8592,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.9414
+          },
+          "hard_distractor": {
+            "n": 40,
+            "raw_acc50": 0.925,
+            "gated_acc50": 0.925,
+            "point_acc": 0.95,
+            "miou": 0.7239,
+            "pos_abstain_rate": 0.025,
+            "mean_conf_logit": 6.714
+          },
+          "small_scale": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.764,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 9.093
+          }
+        }
+      },
+      "after_youden_j": {
+        "threshold_logit": -1.73428,
+        "threshold_prob": 0.15004,
+        "recommended_cal_b_shift": 1.73428,
+        "absent_fp_rate": 0.0333,
+        "absent_fp_count": "1/30",
+        "raw_acc50": 0.975,
+        "gated_acc50": 0.975,
+        "pos_abstain_rate": 0.0,
+        "raw_acc75": 0.7417,
+        "raw_point_acc": 0.9833,
+        "gated_point_acc": 0.9833,
+        "raw_miou": 0.7823,
+        "by_difficulty": {
+          "easy": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8592,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.9414
+          },
+          "hard_distractor": {
+            "n": 40,
+            "raw_acc50": 0.925,
+            "gated_acc50": 0.925,
+            "point_acc": 0.95,
+            "miou": 0.7239,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 6.714
+          },
+          "small_scale": {
+            "n": 40,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.764,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 9.093
+          }
+        }
+      },
+      "sweep_grid": [
+        {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.0,
+          "absent_fp_count": "0/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.95,
+          "pos_abstain_rate": 0.0417,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.95,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.85,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.125,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -1.83271,
+          "threshold_prob": 0.13792,
+          "recommended_cal_b_shift": 1.83271,
+          "absent_fp_rate": 0.0667,
+          "absent_fp_count": "2/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -2.45927,
+          "threshold_prob": 0.07876,
+          "recommended_cal_b_shift": 2.45927,
+          "absent_fp_rate": 0.1,
+          "absent_fp_count": "3/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -5.28115,
+          "threshold_prob": 0.00506,
+          "recommended_cal_b_shift": 5.28115,
+          "absent_fp_rate": 0.2,
+          "absent_fp_count": "6/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -5.7624,
+          "threshold_prob": 0.00313,
+          "recommended_cal_b_shift": 5.7624,
+          "absent_fp_rate": 0.3,
+          "absent_fp_count": "9/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -7.17178,
+          "threshold_prob": 0.00077,
+          "recommended_cal_b_shift": 7.17178,
+          "absent_fp_rate": 0.5,
+          "absent_fp_count": "15/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -7.59053,
+          "threshold_prob": 0.0005,
+          "recommended_cal_b_shift": 7.59053,
+          "absent_fp_rate": 0.7,
+          "absent_fp_count": "21/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        {
+          "threshold_logit": -8.56865,
+          "threshold_prob": 0.00019,
+          "recommended_cal_b_shift": 8.56865,
+          "absent_fp_rate": 0.9,
+          "absent_fp_count": "27/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        }
+      ]
+    }
+  },
+  "real_box_cert_v2": {
+    "errors": 0,
+    "median_e2e_ms": 69.81,
+    "raw_metrics": {
+      "n_present": 160,
+      "n_absent": 320,
+      "acc50": 0.8688,
+      "acc75": 0.5,
+      "point_acc": 0.975,
+      "miou": 0.7118,
+      "distractor_confusion_rate": 0.0,
+      "conf_mae": 0.122,
+      "absent_fp_rate": 0.1437,
+      "by_difficulty": {
+        "unknown": {
+          "n": 160,
+          "acc50": 0.8688,
+          "point_acc": 0.975,
+          "miou": 0.7118
+        }
+      }
+    },
+    "auroc": 0.97595,
+    "raw_acc50_ci95": [
+      0.8077,
+      0.9125
+    ],
+    "absent_fp_050_k": 46,
+    "absent_fp_050_n": 320,
+    "absent_fp_050_cp95_upper": 0.18004,
+    "threshold_audit": {
+      "auroc_pos_vs_neg": 0.97595,
+      "auroc_by_difficulty_vs_neg": {
+        "easy": 0.5,
+        "hard_distractor": 0.5,
+        "small_scale": 0.5
+      },
+      "pos_conf_logit": {
+        "n": 160,
+        "mean": 6.6205,
+        "std": 2.1043,
+        "min": -1.5234,
+        "p10": 4.2469,
+        "p25": 5.6484,
+        "p50": 6.8438,
+        "p75": 7.6875,
+        "p90": 9.0062,
+        "max": 12.75
+      },
+      "neg_conf_logit": {
+        "n": 320,
+        "mean": -4.7531,
+        "std": 4.3905,
+        "min": -13.5,
+        "p10": -9.3375,
+        "p25": -7.8438,
+        "p50": -5.75,
+        "p75": -2.7266,
+        "p90": 1.7609,
+        "max": 10.4375
+      },
+      "pos_conf_prob": {
+        "n": 160,
+        "mean": 0.9767,
+        "std": 0.1038,
+        "min": 0.1787,
+        "p10": 0.9844,
+        "p25": 0.9961,
+        "p50": 1.0,
+        "p75": 1.0,
+        "p90": 1.0,
+        "max": 1.0
+      },
+      "neg_conf_prob": {
+        "n": 320,
+        "mean": 0.1547,
+        "std": 0.3147,
+        "min": 0.0,
+        "p10": 0.0001,
+        "p25": 0.0004,
+        "p50": 0.0032,
+        "p75": 0.0615,
+        "p90": 0.8543,
+        "max": 1.0
+      },
+      "difficulty_conf_logit": {
+        "easy": {
+          "n": 0
+        },
+        "hard_distractor": {
+          "n": 0
+        },
+        "small_scale": {
+          "n": 0
+        }
+      },
+      "mask_max_stats": {
+        "pos": {
+          "n": 160,
+          "mean": 0.9955,
+          "std": 0.0059,
+          "min": 0.9453,
+          "p10": 0.9883,
+          "p25": 0.9961,
+          "p50": 0.9961,
+          "p75": 1.0,
+          "p90": 1.0,
+          "max": 1.0
+        },
+        "neg": {
+          "n": 320,
+          "mean": 0.9456,
+          "std": 0.1118,
+          "min": 0.1504,
+          "p10": 0.875,
+          "p25": 0.9492,
+          "p50": 0.9805,
+          "p75": 0.9922,
+          "p90": 0.9961,
+          "max": 1.0
+        }
+      },
+      "before_default_p05": {
+        "threshold_logit": 0.0,
+        "threshold_prob": 0.5,
+        "recommended_cal_b_shift": -0.0,
+        "absent_fp_rate": 0.1437,
+        "absent_fp_count": "46/320",
+        "raw_acc50": 0.8688,
+        "gated_acc50": 0.8688,
+        "pos_abstain_rate": 0.0187,
+        "raw_acc75": 0.5,
+        "raw_point_acc": 0.975,
+        "gated_point_acc": 0.9563,
+        "raw_miou": 0.7118,
+        "by_difficulty": {}
+      },
+      "after_absent_fp_0pct": {
+        "threshold_logit": 10.4376,
+        "threshold_prob": 0.99997,
+        "recommended_cal_b_shift": -10.4376,
+        "absent_fp_rate": 0.0,
+        "absent_fp_count": "0/320",
+        "raw_acc50": 0.8688,
+        "gated_acc50": 0.0125,
+        "pos_abstain_rate": 0.9875,
+        "raw_acc75": 0.5,
+        "raw_point_acc": 0.975,
+        "gated_point_acc": 0.0125,
+        "raw_miou": 0.7118,
+        "by_difficulty": {}
+      },
+      "after_absent_fp_1of30": {
+        "threshold_logit": 10.15625,
+        "threshold_prob": 0.99996,
+        "recommended_cal_b_shift": -10.15625,
+        "absent_fp_rate": 0.0031,
+        "absent_fp_count": "1/320",
+        "raw_acc50": 0.8688,
+        "gated_acc50": 0.0187,
+        "pos_abstain_rate": 0.9812,
+        "raw_acc75": 0.5,
+        "raw_point_acc": 0.975,
+        "gated_point_acc": 0.0187,
+        "raw_miou": 0.7118,
+        "by_difficulty": {}
+      },
+      "after_youden_j": {
+        "threshold_logit": 3.73448,
+        "threshold_prob": 0.97667,
+        "recommended_cal_b_shift": -3.73448,
+        "absent_fp_rate": 0.0594,
+        "absent_fp_count": "19/320",
+        "raw_acc50": 0.8688,
+        "gated_acc50": 0.8375,
+        "pos_abstain_rate": 0.0625,
+        "raw_acc75": 0.5,
+        "raw_point_acc": 0.975,
+        "gated_point_acc": 0.9187,
+        "raw_miou": 0.7118,
+        "by_difficulty": {}
+      },
+      "sweep_grid": [
+        {
+          "threshold_logit": 10.4376,
+          "threshold_prob": 0.99997,
+          "recommended_cal_b_shift": -10.4376,
+          "absent_fp_rate": 0.0,
+          "absent_fp_count": "0/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.0125,
+          "pos_abstain_rate": 0.9875,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.0125,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": 4.00166,
+          "threshold_prob": 0.98204,
+          "recommended_cal_b_shift": -4.00166,
+          "absent_fp_rate": 0.05,
+          "absent_fp_count": "16/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8125,
+          "pos_abstain_rate": 0.0875,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.8938,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": 1.76104,
+          "threshold_prob": 0.85334,
+          "recommended_cal_b_shift": -1.76104,
+          "absent_fp_rate": 0.1,
+          "absent_fp_count": "32/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8562,
+          "pos_abstain_rate": 0.0375,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.9437,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": -1.82021,
+          "threshold_prob": 0.13941,
+          "recommended_cal_b_shift": 1.82021,
+          "absent_fp_rate": 0.1969,
+          "absent_fp_count": "63/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8688,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": -3.22646,
+          "threshold_prob": 0.03818,
+          "recommended_cal_b_shift": 3.22646,
+          "absent_fp_rate": 0.3,
+          "absent_fp_count": "96/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8688,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": -5.7499,
+          "threshold_prob": 0.00317,
+          "recommended_cal_b_shift": 5.7499,
+          "absent_fp_rate": 0.5,
+          "absent_fp_count": "160/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8688,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": -7.50928,
+          "threshold_prob": 0.00055,
+          "recommended_cal_b_shift": 7.50928,
+          "absent_fp_rate": 0.7,
+          "absent_fp_count": "224/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8688,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        },
+        {
+          "threshold_logit": -9.3374,
+          "threshold_prob": 9e-05,
+          "recommended_cal_b_shift": 9.3374,
+          "absent_fp_rate": 0.9,
+          "absent_fp_count": "288/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8688,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7118,
+          "by_difficulty": {}
+        }
+      ]
+    },
+    "disjoint_dev_transfer": {
+      "dev_split_n": {
+        "present": 120,
+        "absent": 30
+      },
+      "platt_params_fit_on_dev": {
+        "a": 1.004721,
+        "b": -0.569055,
+        "platt_p05_equiv_logit": 0.56638
+      },
+      "calibration_metrics_dev": {
+        "raw": {
+          "ece": 0.01065,
+          "brier": 0.00753
+        },
+        "platt_dev_in_sample": {
+          "ece": 0.01075,
+          "brier": 0.00802
+        }
+      },
+      "calibration_metrics_sealed_frozen": {
+        "raw": {
+          "ece": 0.09535,
+          "brier": 0.08575
+        },
+        "platt_frozen_transfer": {
+          "ece": 0.0817,
+          "brier": 0.07891
+        }
+      },
+      "dev_summary": {
+        "auroc_pos_vs_neg": 0.99861,
+        "pos_conf_logit": {
+          "n": 120,
+          "mean": 8.2495,
+          "std": 1.8408,
+          "min": 0.4824,
+          "p10": 6.7906,
+          "p25": 7.625,
+          "p50": 8.6562,
+          "p75": 9.25,
+          "p90": 10.0063,
+          "max": 11.9375
+        },
+        "neg_conf_logit": {
+          "n": 30,
+          "mean": -6.3109,
+          "std": 2.57,
+          "min": -9.5625,
+          "p10": -8.5687,
+          "p25": -7.6797,
+          "p50": -7.1719,
+          "p75": -5.5781,
+          "p90": -2.4594,
+          "max": 3.0625
+        },
+        "before_default_p05": {
+          "threshold_logit": 0.0,
+          "threshold_prob": 0.5,
+          "recommended_cal_b_shift": -0.0,
+          "absent_fp_rate": 0.0333,
+          "absent_fp_count": "1/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        "after_absent_fp_0pct": {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.0,
+          "absent_fp_count": "0/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.95,
+          "pos_abstain_rate": 0.0417,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.95,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.85,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.125,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        "after_youden_j": {
+          "threshold_logit": -1.73428,
+          "threshold_prob": 0.15004,
+          "recommended_cal_b_shift": 1.73428,
+          "absent_fp_rate": 0.0333,
+          "absent_fp_count": "1/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        }
+      },
+      "sealed_zero_leak_transfer": {
+        "platt_p05_frozen": {
+          "threshold_logit": 0.56638,
+          "threshold_prob": 0.63793,
+          "recommended_cal_b_shift": -0.56638,
+          "absent_fp_rate": 0.1313,
+          "absent_fp_count": "42/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8625,
+          "pos_abstain_rate": 0.0312,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.95,
+          "raw_miou": 0.7118,
+          "by_difficulty": {},
+          "calibrated_prob_threshold": 0.5,
+          "absent_fp_cp95_upper": 0.16643,
+          "gated_acc50_ci95": [
+            0.8006,
+            0.9074
+          ]
+        },
+        "tau_dev_0fp_frozen": {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.0813,
+          "absent_fp_count": "26/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8375,
+          "pos_abstain_rate": 0.0625,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.9187,
+          "raw_miou": 0.7118,
+          "by_difficulty": {},
+          "calibrated_prob_threshold": 0.9247,
+          "absent_fp_cp95_upper": 0.11095,
+          "gated_acc50_ci95": [
+            0.7725,
+            0.8866
+          ]
+        },
+        "tau_dev_1of30_frozen": {
+          "threshold_logit": 0.66406,
+          "threshold_prob": 0.66017,
+          "recommended_cal_b_shift": -0.66406,
+          "absent_fp_rate": 0.125,
+          "absent_fp_count": "40/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8625,
+          "pos_abstain_rate": 0.0312,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.95,
+          "raw_miou": 0.7118,
+          "by_difficulty": {},
+          "calibrated_prob_threshold": 0.52452,
+          "absent_fp_cp95_upper": 0.15959,
+          "gated_acc50_ci95": [
+            0.8006,
+            0.9074
+          ]
+        },
+        "tau_dev_youden_frozen": {
+          "threshold_logit": -1.73428,
+          "threshold_prob": 0.15004,
+          "recommended_cal_b_shift": 1.73428,
+          "absent_fp_rate": 0.1875,
+          "absent_fp_count": "60/320",
+          "raw_acc50": 0.8688,
+          "gated_acc50": 0.8688,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5,
+          "raw_point_acc": 0.975,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7118,
+          "by_difficulty": {},
+          "calibrated_prob_threshold": 0.09017,
+          "absent_fp_cp95_upper": 0.22707,
+          "gated_acc50_ci95": [
+            0.8077,
+            0.9125
+          ]
+        }
+      }
+    }
+  },
+  "multi_image_box_cert_v2": {
+    "errors": 0,
+    "median_e2e_ms": 69.82,
+    "raw_metrics": {
+      "n_present": 200,
+      "n_absent": 200,
+      "acc50": 0.96,
+      "acc75": 0.655,
+      "point_acc": 0.98,
+      "miou": 0.7653,
+      "distractor_confusion_rate": 0.02,
+      "conf_mae": 0.0453,
+      "absent_fp_rate": 0.055,
+      "by_difficulty": {
+        "easy": {
+          "n": 67,
+          "acc50": 1.0,
+          "point_acc": 1.0,
+          "miou": 0.8412
+        },
+        "hard_distractor": {
+          "n": 67,
+          "acc50": 0.8955,
+          "point_acc": 0.9403,
+          "miou": 0.701
+        },
+        "small_scale": {
+          "n": 66,
+          "acc50": 0.9848,
+          "point_acc": 1.0,
+          "miou": 0.7537
+        }
+      }
+    },
+    "auroc": 0.9987,
+    "raw_acc50_ci95": [
+      0.9231,
+      0.9796
+    ],
+    "absent_fp_050_k": 11,
+    "absent_fp_050_n": 200,
+    "absent_fp_050_cp95_upper": 0.0894,
+    "threshold_audit": {
+      "auroc_pos_vs_neg": 0.9987,
+      "auroc_by_difficulty_vs_neg": {
+        "easy": 0.99993,
+        "hard_distractor": 0.99709,
+        "small_scale": 0.99909
+      },
+      "pos_conf_logit": {
+        "n": 200,
+        "mean": 8.0537,
+        "std": 1.8341,
+        "min": 0.2578,
+        "p10": 6.0344,
+        "p25": 7.1875,
+        "p50": 8.375,
+        "p75": 9.25,
+        "p90": 9.875,
+        "max": 11.5
+      },
+      "neg_conf_logit": {
+        "n": 200,
+        "mean": -6.4425,
+        "std": 2.9982,
+        "min": -11.75,
+        "p10": -9.3812,
+        "p25": -8.3125,
+        "p50": -7.2344,
+        "p75": -5.3047,
+        "p90": -2.5344,
+        "max": 5.5
+      },
+      "pos_conf_prob": {
+        "n": 200,
+        "mean": 0.9934,
+        "std": 0.0444,
+        "min": 0.5625,
+        "p10": 0.9961,
+        "p25": 1.0,
+        "p50": 1.0,
+        "p75": 1.0,
+        "p90": 1.0,
+        "max": 1.0
+      },
+      "neg_conf_prob": {
+        "n": 200,
+        "mean": 0.0592,
+        "std": 0.1929,
+        "min": 0.0,
+        "p10": 0.0001,
+        "p25": 0.0002,
+        "p50": 0.0007,
+        "p75": 0.005,
+        "p90": 0.0736,
+        "max": 0.9961
+      },
+      "difficulty_conf_logit": {
+        "easy": {
+          "n": 67,
+          "mean": 8.7477,
+          "std": 1.1022,
+          "min": 5.2188,
+          "p10": 7.225,
+          "p25": 8.1875,
+          "p50": 8.8125,
+          "p75": 9.2812,
+          "p90": 10.2,
+          "max": 11.5
+        },
+        "hard_distractor": {
+          "n": 67,
+          "mean": 6.8886,
+          "std": 2.0317,
+          "min": 0.2578,
+          "p10": 4.0938,
+          "p25": 6.1406,
+          "p50": 7.125,
+          "p75": 8.125,
+          "p90": 9.2125,
+          "max": 10.375
+        },
+        "small_scale": {
+          "n": 66,
+          "mean": 8.532,
+          "std": 1.6354,
+          "min": 0.2969,
+          "p10": 6.9844,
+          "p25": 7.8438,
+          "p50": 8.8125,
+          "p75": 9.5469,
+          "p90": 9.9062,
+          "max": 11.0
+        }
+      },
+      "mask_max_stats": {
+        "pos": {
+          "n": 200,
+          "mean": 0.9659,
+          "std": 0.0263,
+          "min": 0.8242,
+          "p10": 0.9332,
+          "p25": 0.957,
+          "p50": 0.9727,
+          "p75": 0.9844,
+          "p90": 0.9922,
+          "max": 0.9961
+        },
+        "neg": {
+          "n": 200,
+          "mean": 0.6356,
+          "std": 0.1501,
+          "min": 0.3066,
+          "p10": 0.4219,
+          "p25": 0.5312,
+          "p50": 0.6387,
+          "p75": 0.7539,
+          "p90": 0.8324,
+          "max": 0.9258
+        }
+      },
+      "before_default_p05": {
+        "threshold_logit": 0.0,
+        "threshold_prob": 0.5,
+        "recommended_cal_b_shift": -0.0,
+        "absent_fp_rate": 0.055,
+        "absent_fp_count": "11/200",
+        "raw_acc50": 0.96,
+        "gated_acc50": 0.96,
+        "pos_abstain_rate": 0.0,
+        "raw_acc75": 0.655,
+        "raw_point_acc": 0.98,
+        "gated_point_acc": 0.98,
+        "raw_miou": 0.7653,
+        "by_difficulty": {
+          "easy": {
+            "n": 67,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8412,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.7477
+          },
+          "hard_distractor": {
+            "n": 67,
+            "raw_acc50": 0.8955,
+            "gated_acc50": 0.8955,
+            "point_acc": 0.9403,
+            "miou": 0.701,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 6.8886
+          },
+          "small_scale": {
+            "n": 66,
+            "raw_acc50": 0.9848,
+            "gated_acc50": 0.9848,
+            "point_acc": 1.0,
+            "miou": 0.7537,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.532
+          }
+        }
+      },
+      "after_absent_fp_0pct": {
+        "threshold_logit": 5.5001,
+        "threshold_prob": 0.99593,
+        "recommended_cal_b_shift": -5.5001,
+        "absent_fp_rate": 0.0,
+        "absent_fp_count": "0/200",
+        "raw_acc50": 0.96,
+        "gated_acc50": 0.895,
+        "pos_abstain_rate": 0.085,
+        "raw_acc75": 0.655,
+        "raw_point_acc": 0.98,
+        "gated_point_acc": 0.905,
+        "raw_miou": 0.7653,
+        "by_difficulty": {
+          "easy": {
+            "n": 67,
+            "raw_acc50": 1.0,
+            "gated_acc50": 0.9851,
+            "point_acc": 1.0,
+            "miou": 0.8412,
+            "pos_abstain_rate": 0.0149,
+            "mean_conf_logit": 8.7477
+          },
+          "hard_distractor": {
+            "n": 67,
+            "raw_acc50": 0.8955,
+            "gated_acc50": 0.7463,
+            "point_acc": 0.9403,
+            "miou": 0.701,
+            "pos_abstain_rate": 0.209,
+            "mean_conf_logit": 6.8886
+          },
+          "small_scale": {
+            "n": 66,
+            "raw_acc50": 0.9848,
+            "gated_acc50": 0.9545,
+            "point_acc": 1.0,
+            "miou": 0.7537,
+            "pos_abstain_rate": 0.0303,
+            "mean_conf_logit": 8.532
+          }
+        }
+      },
+      "after_absent_fp_1of30": {
+        "threshold_logit": 4.96875,
+        "threshold_prob": 0.9931,
+        "recommended_cal_b_shift": -4.96875,
+        "absent_fp_rate": 0.005,
+        "absent_fp_count": "1/200",
+        "raw_acc50": 0.96,
+        "gated_acc50": 0.91,
+        "pos_abstain_rate": 0.065,
+        "raw_acc75": 0.655,
+        "raw_point_acc": 0.98,
+        "gated_point_acc": 0.925,
+        "raw_miou": 0.7653,
+        "by_difficulty": {
+          "easy": {
+            "n": 67,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8412,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.7477
+          },
+          "hard_distractor": {
+            "n": 67,
+            "raw_acc50": 0.8955,
+            "gated_acc50": 0.7761,
+            "point_acc": 0.9403,
+            "miou": 0.701,
+            "pos_abstain_rate": 0.1642,
+            "mean_conf_logit": 6.8886
+          },
+          "small_scale": {
+            "n": 66,
+            "raw_acc50": 0.9848,
+            "gated_acc50": 0.9545,
+            "point_acc": 1.0,
+            "miou": 0.7537,
+            "pos_abstain_rate": 0.0303,
+            "mean_conf_logit": 8.532
+          }
+        }
+      },
+      "after_youden_j": {
+        "threshold_logit": 1.57041,
+        "threshold_prob": 0.82784,
+        "recommended_cal_b_shift": -1.57041,
+        "absent_fp_rate": 0.025,
+        "absent_fp_count": "5/200",
+        "raw_acc50": 0.96,
+        "gated_acc50": 0.95,
+        "pos_abstain_rate": 0.01,
+        "raw_acc75": 0.655,
+        "raw_point_acc": 0.98,
+        "gated_point_acc": 0.97,
+        "raw_miou": 0.7653,
+        "by_difficulty": {
+          "easy": {
+            "n": 67,
+            "raw_acc50": 1.0,
+            "gated_acc50": 1.0,
+            "point_acc": 1.0,
+            "miou": 0.8412,
+            "pos_abstain_rate": 0.0,
+            "mean_conf_logit": 8.7477
+          },
+          "hard_distractor": {
+            "n": 67,
+            "raw_acc50": 0.8955,
+            "gated_acc50": 0.8806,
+            "point_acc": 0.9403,
+            "miou": 0.701,
+            "pos_abstain_rate": 0.0149,
+            "mean_conf_logit": 6.8886
+          },
+          "small_scale": {
+            "n": 66,
+            "raw_acc50": 0.9848,
+            "gated_acc50": 0.9697,
+            "point_acc": 1.0,
+            "miou": 0.7537,
+            "pos_abstain_rate": 0.0152,
+            "mean_conf_logit": 8.532
+          }
+        }
+      },
+      "sweep_grid": [
+        {
+          "threshold_logit": 5.5001,
+          "threshold_prob": 0.99593,
+          "recommended_cal_b_shift": -5.5001,
+          "absent_fp_rate": 0.0,
+          "absent_fp_count": "0/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.895,
+          "pos_abstain_rate": 0.085,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.905,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 0.9851,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0149,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.7463,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.209,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9545,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0303,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": 0.26446,
+          "threshold_prob": 0.56573,
+          "recommended_cal_b_shift": -0.26446,
+          "absent_fp_rate": 0.05,
+          "absent_fp_count": "10/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.955,
+          "pos_abstain_rate": 0.005,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.975,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8806,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0149,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": -2.53428,
+          "threshold_prob": 0.07349,
+          "recommended_cal_b_shift": 2.53428,
+          "absent_fp_rate": 0.1,
+          "absent_fp_count": "20/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": -4.6874,
+          "threshold_prob": 0.00913,
+          "recommended_cal_b_shift": 4.6874,
+          "absent_fp_rate": 0.195,
+          "absent_fp_count": "39/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": -5.8124,
+          "threshold_prob": 0.00298,
+          "recommended_cal_b_shift": 5.8124,
+          "absent_fp_rate": 0.295,
+          "absent_fp_count": "59/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": -7.23428,
+          "threshold_prob": 0.00072,
+          "recommended_cal_b_shift": 7.23428,
+          "absent_fp_rate": 0.5,
+          "absent_fp_count": "100/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": -8.1249,
+          "threshold_prob": 0.0003,
+          "recommended_cal_b_shift": 8.1249,
+          "absent_fp_rate": 0.68,
+          "absent_fp_count": "136/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        },
+        {
+          "threshold_logit": -9.38115,
+          "threshold_prob": 8e-05,
+          "recommended_cal_b_shift": 9.38115,
+          "absent_fp_rate": 0.9,
+          "absent_fp_count": "180/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          }
+        }
+      ]
+    },
+    "disjoint_dev_transfer": {
+      "dev_split_n": {
+        "present": 120,
+        "absent": 30
+      },
+      "platt_params_fit_on_dev": {
+        "a": 1.004721,
+        "b": -0.569055,
+        "platt_p05_equiv_logit": 0.56638
+      },
+      "calibration_metrics_dev": {
+        "raw": {
+          "ece": 0.01065,
+          "brier": 0.00753
+        },
+        "platt_dev_in_sample": {
+          "ece": 0.01075,
+          "brier": 0.00802
+        }
+      },
+      "calibration_metrics_sealed_frozen": {
+        "raw": {
+          "ece": 0.02631,
+          "brier": 0.02136
+        },
+        "platt_frozen_transfer": {
+          "ece": 0.01961,
+          "brier": 0.01813
+        }
+      },
+      "dev_summary": {
+        "auroc_pos_vs_neg": 0.99861,
+        "pos_conf_logit": {
+          "n": 120,
+          "mean": 8.2495,
+          "std": 1.8408,
+          "min": 0.4824,
+          "p10": 6.7906,
+          "p25": 7.625,
+          "p50": 8.6562,
+          "p75": 9.25,
+          "p90": 10.0063,
+          "max": 11.9375
+        },
+        "neg_conf_logit": {
+          "n": 30,
+          "mean": -6.3109,
+          "std": 2.57,
+          "min": -9.5625,
+          "p10": -8.5687,
+          "p25": -7.6797,
+          "p50": -7.1719,
+          "p75": -5.5781,
+          "p90": -2.4594,
+          "max": 3.0625
+        },
+        "before_default_p05": {
+          "threshold_logit": 0.0,
+          "threshold_prob": 0.5,
+          "recommended_cal_b_shift": -0.0,
+          "absent_fp_rate": 0.0333,
+          "absent_fp_count": "1/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        "after_absent_fp_0pct": {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.0,
+          "absent_fp_count": "0/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.95,
+          "pos_abstain_rate": 0.0417,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.95,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.85,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.125,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        "after_youden_j": {
+          "threshold_logit": -1.73428,
+          "threshold_prob": 0.15004,
+          "recommended_cal_b_shift": 1.73428,
+          "absent_fp_rate": 0.0333,
+          "absent_fp_count": "1/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        }
+      },
+      "sealed_zero_leak_transfer": {
+        "platt_p05_frozen": {
+          "threshold_logit": 0.56638,
+          "threshold_prob": 0.63793,
+          "recommended_cal_b_shift": -0.56638,
+          "absent_fp_rate": 0.035,
+          "absent_fp_count": "7/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.95,
+          "pos_abstain_rate": 0.01,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.97,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8806,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0149,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9697,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0152,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.5,
+          "absent_fp_cp95_upper": 0.06473,
+          "gated_acc50_ci95": [
+            0.9104,
+            0.9726
+          ]
+        },
+        "tau_dev_0fp_frozen": {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.015,
+          "absent_fp_count": "3/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.94,
+          "pos_abstain_rate": 0.03,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.96,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8507,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0746,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9697,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0152,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.9247,
+          "absent_fp_cp95_upper": 0.03831,
+          "gated_acc50_ci95": [
+            0.8981,
+            0.9653
+          ]
+        },
+        "tau_dev_1of30_frozen": {
+          "threshold_logit": 0.66406,
+          "threshold_prob": 0.66017,
+          "recommended_cal_b_shift": -0.66406,
+          "absent_fp_rate": 0.035,
+          "absent_fp_count": "7/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.95,
+          "pos_abstain_rate": 0.01,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.97,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8806,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0149,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9697,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0152,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.52452,
+          "absent_fp_cp95_upper": 0.06473,
+          "gated_acc50_ci95": [
+            0.9104,
+            0.9726
+          ]
+        },
+        "tau_dev_youden_frozen": {
+          "threshold_logit": -1.73428,
+          "threshold_prob": 0.15004,
+          "recommended_cal_b_shift": 1.73428,
+          "absent_fp_rate": 0.08,
+          "absent_fp_count": "16/200",
+          "raw_acc50": 0.96,
+          "gated_acc50": 0.96,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.655,
+          "raw_point_acc": 0.98,
+          "gated_point_acc": 0.98,
+          "raw_miou": 0.7653,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.09017,
+          "absent_fp_cp95_upper": 0.11897,
+          "gated_acc50_ci95": [
+            0.9231,
+            0.9796
+          ]
+        }
+      }
+    }
+  },
+  "combined_box_cert_v2": {
+    "disjoint_dev_transfer": {
+      "dev_split_n": {
+        "present": 120,
+        "absent": 30
+      },
+      "platt_params_fit_on_dev": {
+        "a": 1.004721,
+        "b": -0.569055,
+        "platt_p05_equiv_logit": 0.56638
+      },
+      "calibration_metrics_dev": {
+        "raw": {
+          "ece": 0.01065,
+          "brier": 0.00753
+        },
+        "platt_dev_in_sample": {
+          "ece": 0.01075,
+          "brier": 0.00802
+        }
+      },
+      "calibration_metrics_sealed_frozen": {
+        "raw": {
+          "ece": 0.06397,
+          "brier": 0.05648
+        },
+        "platt_frozen_transfer": {
+          "ece": 0.05335,
+          "brier": 0.05128
+        }
+      },
+      "dev_summary": {
+        "auroc_pos_vs_neg": 0.99861,
+        "pos_conf_logit": {
+          "n": 120,
+          "mean": 8.2495,
+          "std": 1.8408,
+          "min": 0.4824,
+          "p10": 6.7906,
+          "p25": 7.625,
+          "p50": 8.6562,
+          "p75": 9.25,
+          "p90": 10.0063,
+          "max": 11.9375
+        },
+        "neg_conf_logit": {
+          "n": 30,
+          "mean": -6.3109,
+          "std": 2.57,
+          "min": -9.5625,
+          "p10": -8.5687,
+          "p25": -7.6797,
+          "p50": -7.1719,
+          "p75": -5.5781,
+          "p90": -2.4594,
+          "max": 3.0625
+        },
+        "before_default_p05": {
+          "threshold_logit": 0.0,
+          "threshold_prob": 0.5,
+          "recommended_cal_b_shift": -0.0,
+          "absent_fp_rate": 0.0333,
+          "absent_fp_count": "1/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        "after_absent_fp_0pct": {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.0,
+          "absent_fp_count": "0/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.95,
+          "pos_abstain_rate": 0.0417,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.95,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.85,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.125,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        },
+        "after_youden_j": {
+          "threshold_logit": -1.73428,
+          "threshold_prob": 0.15004,
+          "recommended_cal_b_shift": 1.73428,
+          "absent_fp_rate": 0.0333,
+          "absent_fp_count": "1/30",
+          "raw_acc50": 0.975,
+          "gated_acc50": 0.975,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.7417,
+          "raw_point_acc": 0.9833,
+          "gated_point_acc": 0.9833,
+          "raw_miou": 0.7823,
+          "by_difficulty": {
+            "easy": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8592,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.9414
+            },
+            "hard_distractor": {
+              "n": 40,
+              "raw_acc50": 0.925,
+              "gated_acc50": 0.925,
+              "point_acc": 0.95,
+              "miou": 0.7239,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.714
+            },
+            "small_scale": {
+              "n": 40,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.764,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 9.093
+            }
+          }
+        }
+      },
+      "sealed_zero_leak_transfer": {
+        "platt_p05_frozen": {
+          "threshold_logit": 0.56638,
+          "threshold_prob": 0.63793,
+          "recommended_cal_b_shift": -0.56638,
+          "absent_fp_rate": 0.0942,
+          "absent_fp_count": "49/520",
+          "raw_acc50": 0.9194,
+          "gated_acc50": 0.9111,
+          "pos_abstain_rate": 0.0194,
+          "raw_acc75": 0.5861,
+          "raw_point_acc": 0.9778,
+          "gated_point_acc": 0.9611,
+          "raw_miou": 0.7415,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8806,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0149,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9697,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0152,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.5,
+          "absent_fp_cp95_upper": 0.11802,
+          "gated_acc50_ci95": [
+            0.8772,
+            0.9363
+          ]
+        },
+        "tau_dev_0fp_frozen": {
+          "threshold_logit": 3.0626,
+          "threshold_prob": 0.95532,
+          "recommended_cal_b_shift": -3.0626,
+          "absent_fp_rate": 0.0558,
+          "absent_fp_count": "29/520",
+          "raw_acc50": 0.9194,
+          "gated_acc50": 0.8944,
+          "pos_abstain_rate": 0.0444,
+          "raw_acc75": 0.5861,
+          "raw_point_acc": 0.9778,
+          "gated_point_acc": 0.9417,
+          "raw_miou": 0.7415,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8507,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0746,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9697,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0152,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.9247,
+          "absent_fp_cp95_upper": 0.07526,
+          "gated_acc50_ci95": [
+            0.8584,
+            0.9221
+          ]
+        },
+        "tau_dev_1of30_frozen": {
+          "threshold_logit": 0.66406,
+          "threshold_prob": 0.66017,
+          "recommended_cal_b_shift": -0.66406,
+          "absent_fp_rate": 0.0904,
+          "absent_fp_count": "47/520",
+          "raw_acc50": 0.9194,
+          "gated_acc50": 0.9111,
+          "pos_abstain_rate": 0.0194,
+          "raw_acc75": 0.5861,
+          "raw_point_acc": 0.9778,
+          "gated_point_acc": 0.9611,
+          "raw_miou": 0.7415,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8806,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0149,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9697,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0152,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.52452,
+          "absent_fp_cp95_upper": 0.11381,
+          "gated_acc50_ci95": [
+            0.8772,
+            0.9363
+          ]
+        },
+        "tau_dev_youden_frozen": {
+          "threshold_logit": -1.73428,
+          "threshold_prob": 0.15004,
+          "recommended_cal_b_shift": 1.73428,
+          "absent_fp_rate": 0.1462,
+          "absent_fp_count": "76/520",
+          "raw_acc50": 0.9194,
+          "gated_acc50": 0.9194,
+          "pos_abstain_rate": 0.0,
+          "raw_acc75": 0.5861,
+          "raw_point_acc": 0.9778,
+          "gated_point_acc": 0.9778,
+          "raw_miou": 0.7415,
+          "by_difficulty": {
+            "easy": {
+              "n": 67,
+              "raw_acc50": 1.0,
+              "gated_acc50": 1.0,
+              "point_acc": 1.0,
+              "miou": 0.8412,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.7477
+            },
+            "hard_distractor": {
+              "n": 67,
+              "raw_acc50": 0.8955,
+              "gated_acc50": 0.8955,
+              "point_acc": 0.9403,
+              "miou": 0.701,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 6.8886
+            },
+            "small_scale": {
+              "n": 66,
+              "raw_acc50": 0.9848,
+              "gated_acc50": 0.9848,
+              "point_acc": 1.0,
+              "miou": 0.7537,
+              "pos_abstain_rate": 0.0,
+              "mean_conf_logit": 8.532
+            }
+          },
+          "calibrated_prob_threshold": 0.09017,
+          "absent_fp_cp95_upper": 0.17409,
+          "gated_acc50_ci95": [
+            0.8867,
+            0.9433
+          ]
+        }
+      }
+    }
+  },
+  "audio_decision_sealed_v1": {
+    "n": 240,
+    "correct": 171,
+    "accuracy": 0.7125,
+    "brier": 0.42988,
+    "median_ms": 60.12,
+    "by_family": {
+      "acoustic_signal": {
+        "n": 60,
+        "correct": 42,
+        "accuracy": 0.7
+      },
+      "av_congruence": {
+        "n": 60,
+        "correct": 25,
+        "accuracy": 0.4167
+      },
+      "prosody_intent": {
+        "n": 60,
+        "correct": 47,
+        "accuracy": 0.7833
+      },
+      "temporal_order": {
+        "n": 60,
+        "correct": 57,
+        "accuracy": 0.95
+      }
+    }
+  },
+  "realworld_multimodal_v2": {
+    "schema_version": "omni_realworld_demo_v1",
+    "label": "herb_150m_ge2_graft_v2",
+    "verdict": "NO-GO",
+    "n": 160,
+    "real_acc": 0.2812,
+    "blank_acc": 0.325,
+    "real_minus_blank_lift_pp": -4.38,
+    "flip_rate": 0.5312,
+    "by_subtask": {
+      "artwork": {
+        "n": 6,
+        "real_acc": 0.5,
+        "blank_acc": 0.5,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "celebrity": {
+        "n": 9,
+        "real_acc": 0.2222,
+        "blank_acc": 0.2222,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "chart_ocr": {
+        "n": 40,
+        "real_acc": 0.175,
+        "blank_acc": 0.25,
+        "lift_pp": -7.5,
+        "flip_rate": 0.65
+      },
+      "coarse perception": {
+        "n": 10,
+        "real_acc": 0.2,
+        "blank_acc": 0.3,
+        "lift_pp": -10.0,
+        "flip_rate": 0.6
+      },
+      "code_reasoning": {
+        "n": 2,
+        "real_acc": 1.0,
+        "blank_acc": 0.0,
+        "lift_pp": 100.0,
+        "flip_rate": 1.0
+      },
+      "commonsense_reasoning": {
+        "n": 2,
+        "real_acc": 0.5,
+        "blank_acc": 1.0,
+        "lift_pp": -50.0,
+        "flip_rate": 0.5
+      },
+      "count": {
+        "n": 2,
+        "real_acc": 1.0,
+        "blank_acc": 1.0,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "fine-grained perception": {
+        "n": 4,
+        "real_acc": 0.0,
+        "blank_acc": 0.0,
+        "lift_pp": 0.0,
+        "flip_rate": 0.5
+      },
+      "instance reasoning": {
+        "n": 8,
+        "real_acc": 0.5,
+        "blank_acc": 0.125,
+        "lift_pp": 37.5,
+        "flip_rate": 0.875
+      },
+      "landmark": {
+        "n": 5,
+        "real_acc": 0.4,
+        "blank_acc": 0.4,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "logical reasoning": {
+        "n": 9,
+        "real_acc": 0.2222,
+        "blank_acc": 0.3333,
+        "lift_pp": -11.11,
+        "flip_rate": 0.6667
+      },
+      "math": {
+        "n": 4,
+        "real_acc": 0.25,
+        "blank_acc": 0.5,
+        "lift_pp": -25.0,
+        "flip_rate": 1.0
+      },
+      "numerical_calculation": {
+        "n": 1,
+        "real_acc": 0.0,
+        "blank_acc": 0.0,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "position": {
+        "n": 1,
+        "real_acc": 0.0,
+        "blank_acc": 0.0,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "posters": {
+        "n": 5,
+        "real_acc": 0.6,
+        "blank_acc": 0.6,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "scene": {
+        "n": 5,
+        "real_acc": 0.4,
+        "blank_acc": 0.4,
+        "lift_pp": 0.0,
+        "flip_rate": 0.0
+      },
+      "scene_text_ocr": {
+        "n": 40,
+        "real_acc": 0.3,
+        "blank_acc": 0.375,
+        "lift_pp": -7.5,
+        "flip_rate": 0.65
+      },
+      "science & technology": {
+        "n": 5,
+        "real_acc": 0.0,
+        "blank_acc": 0.2,
+        "lift_pp": -20.0,
+        "flip_rate": 0.8
+      },
+      "text_translation": {
+        "n": 2,
+        "real_acc": 0.0,
+        "blank_acc": 0.5,
+        "lift_pp": -50.0,
+        "flip_rate": 0.5
+      }
+    },
+    "examples": [
+      {
+        "item_id": "rwv2_chartqa_val_0315",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the sum of the least and highest value in the graph?",
+        "gold": "C",
+        "real_pred": "A",
+        "real_gold_prob": 0.2471,
+        "real_pred_prob": 0.2521,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2556,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0914",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Identify what is referred  61% and 55%?",
+        "gold": "B",
+        "real_pred": "D",
+        "real_gold_prob": 0.2619,
+        "real_pred_prob": 0.2747,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2581,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0007",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the median value of favourable line in the graph?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2195,
+        "real_pred_prob": 0.3149,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2439,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0280",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "46, 43, 41 which data is missed?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2198,
+        "real_pred_prob": 0.2622,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2443,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0726",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "The two data lines intersect after which year",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2336,
+        "real_pred_prob": 0.2631,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2341,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0626",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What color does Green indicate?",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2502,
+        "real_pred_prob": 0.264,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2467,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0906",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the biggest value among all the bars?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.2654,
+        "real_pred_prob": 0.2741,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.248,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0534",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which repsone has the biggest slice of the graph?",
+        "gold": "C",
+        "real_pred": "A",
+        "real_gold_prob": 0.226,
+        "real_pred_prob": 0.2663,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2626,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0455",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which four countries data is compared in this graph?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2242,
+        "real_pred_prob": 0.2764,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2341,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0638",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "How many years has the metric tons surpassed 125,000?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2109,
+        "real_pred_prob": 0.2695,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2557,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0788",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What year was the price of germanium metal the highest?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2511,
+        "real_pred_prob": 0.2548,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2499,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0587",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the sum of net sales of General Mills when it was highest and lowest?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2213,
+        "real_pred_prob": 0.2721,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2566,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0477",
+        "subtask": "chart_ocr",
+        "kind": "noul",
+        "question": "Are the sum of NSW Technology and TFK Group segment greater than 50%?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.491,
+        "real_pred_prob": 0.509,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4967,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0705",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What was the combined number for Manchester United players?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.2561,
+        "real_pred_prob": 0.2561,
+        "real_ok": true,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2573,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0107",
+        "subtask": "chart_ocr",
+        "kind": "noul",
+        "question": "Does the sum of smallest two bar is greater then the largest bar?",
+        "gold": "false",
+        "real_pred": "true",
+        "real_gold_prob": 0.4976,
+        "real_pred_prob": 0.5024,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5011,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0734",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the highest number of respondents in Hazardous waste?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2407,
+        "real_pred_prob": 0.2767,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.247,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0097",
+        "subtask": "chart_ocr",
+        "kind": "noul",
+        "question": "Is the sum of Senegal and Central African Republic more then Chad?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5004,
+        "real_pred_prob": 0.5004,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5028,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0485",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "How much percentage is the Retail sales?",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.2371,
+        "real_pred_prob": 0.2647,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2503,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0197",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "In how many years has the mortality rate is greater than 10% in the Caribbean?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2284,
+        "real_pred_prob": 0.2581,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2851,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0762",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "which year  has the highest single",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2424,
+        "real_pred_prob": 0.2574,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.242,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0559",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the ratio of Videos and Carousel?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.2384,
+        "real_pred_prob": 0.271,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2569,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0204",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "How many drugs are shown in the graph?",
+        "gold": "B",
+        "real_pred": "A",
+        "real_gold_prob": 0.228,
+        "real_pred_prob": 0.2681,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2444,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0544",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What year is represented in the graph?",
+        "gold": "D",
+        "real_pred": "D",
+        "real_gold_prob": 0.2682,
+        "real_pred_prob": 0.2682,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2624,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0364",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which country is represented by longest bar?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2166,
+        "real_pred_prob": 0.2995,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2488,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0860",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which device has the least traffic?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2433,
+        "real_pred_prob": 0.2576,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2537,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0439",
+        "subtask": "chart_ocr",
+        "kind": "noul",
+        "question": "Is the median value of Slovenia data points greater than 40?",
+        "gold": "true",
+        "real_pred": "true",
+        "real_gold_prob": 0.5012,
+        "real_pred_prob": 0.5012,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4976,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0072",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which year mentioned in the heading of the chart?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2399,
+        "real_pred_prob": 0.2713,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2378,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0773",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the average growth in Aviation between 2012 and 2013?",
+        "gold": "B",
+        "real_pred": "D",
+        "real_gold_prob": 0.2394,
+        "real_pred_prob": 0.271,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2448,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0398",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which country has the highest interest rate?",
+        "gold": "C",
+        "real_pred": "A",
+        "real_gold_prob": 0.2514,
+        "real_pred_prob": 0.2694,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2553,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0057",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the difference in the value between Incidence and Prevalence?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.2669,
+        "real_pred_prob": 0.2751,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2484,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0675",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What's the percentage value of purchases by people over 55 years old?",
+        "gold": "C",
+        "real_pred": "C",
+        "real_gold_prob": 0.2695,
+        "real_pred_prob": 0.2695,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2469,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0085",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Find the ratio of highest value and average of two lowest values?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.261,
+        "real_pred_prob": 0.2674,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.253,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0464",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Who has the most oscars out of the the actors listed",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.2753,
+        "real_pred_prob": 0.2774,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2632,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0471",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What percentage we get , if we add red and grey color?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2451,
+        "real_pred_prob": 0.2642,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2517,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0310",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What's the value of the 1st Longest bar in the graph?",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2501,
+        "real_pred_prob": 0.2556,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.241,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0668",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the ratio of the navy blue bar over the gray bar?",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.2571,
+        "real_pred_prob": 0.2571,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2417,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0847",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the sum of all blue bars?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2312,
+        "real_pred_prob": 0.2619,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2391,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0431",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "How many countries have more than 40k enterprises over the given years?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2835,
+        "real_pred_prob": 0.2996,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2464,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0164",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "Which country has the highest value in 1979?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.2747,
+        "real_pred_prob": 0.2747,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2451,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_chartqa_val_0159",
+        "subtask": "chart_ocr",
+        "kind": "choice",
+        "question": "What is the value of the United Kingdom?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.249,
+        "real_pred_prob": 0.259,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2474,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36019",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what box is checked?",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2475,
+        "real_pred_prob": 0.2563,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2484,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_38085",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what are the 3 letters at the top on the left side of the board?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.2731,
+        "real_pred_prob": 0.2731,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2509,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35206",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the name of the team?",
+        "gold": "D",
+        "real_pred": "D",
+        "real_gold_prob": 0.264,
+        "real_pred_prob": 0.264,
+        "real_ok": true,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2541,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_38968",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "who is the author of altered carbon?",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2572,
+        "real_pred_prob": 0.2643,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2452,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37582",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is this game optimized for?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.2473,
+        "real_pred_prob": 0.2644,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2496,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_38937",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "on the bottom bottle what does the label say?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.2567,
+        "real_pred_prob": 0.2567,
+        "real_ok": true,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2617,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35741",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the last name of the player whose number is 20?",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2717,
+        "real_pred_prob": 0.2749,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2703,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35027",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what kind of cider is it?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2566,
+        "real_pred_prob": 0.2635,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2538,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35578",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what can be seen written on the bags?",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.2627,
+        "real_pred_prob": 0.2627,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2425,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36048",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what postbox number is it?",
+        "gold": "B",
+        "real_pred": "A",
+        "real_gold_prob": 0.2539,
+        "real_pred_prob": 0.2603,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.24,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_34697",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the brand of the bass drum?",
+        "gold": "C",
+        "real_pred": "C",
+        "real_gold_prob": 0.2753,
+        "real_pred_prob": 0.2753,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2531,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37385",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what brand is the yellow boat?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2513,
+        "real_pred_prob": 0.2611,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2606,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_34986",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what kind of liquer?",
+        "gold": "C",
+        "real_pred": "C",
+        "real_gold_prob": 0.2543,
+        "real_pred_prob": 0.2543,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2564,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37879",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what brand is the laptop?",
+        "gold": "D",
+        "real_pred": "D",
+        "real_gold_prob": 0.2684,
+        "real_pred_prob": 0.2684,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2617,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37773",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what war did he serve in?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2501,
+        "real_pred_prob": 0.2698,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2514,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_34715",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what are the last three words on this page?",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.2345,
+        "real_pred_prob": 0.2628,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2582,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35567",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what name is shown in the top of the book's page?",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.179,
+        "real_pred_prob": 0.2828,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2692,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37046",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what color is the letter d on her jersey?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2246,
+        "real_pred_prob": 0.2695,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.256,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35512",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the title of the power point?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.2644,
+        "real_pred_prob": 0.2644,
+        "real_ok": true,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2587,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37518",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is inside the bod?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.265,
+        "real_pred_prob": 0.2731,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2371,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37028",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "how much of this product is natural?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2386,
+        "real_pred_prob": 0.2802,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2552,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35123",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "who makes the tv?",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2346,
+        "real_pred_prob": 0.2781,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2478,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35209",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what word is in quotes?",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2572,
+        "real_pred_prob": 0.2677,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2485,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_34994",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what time is it?",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2187,
+        "real_pred_prob": 0.2704,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2466,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36225",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what does the sign say to do?",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2478,
+        "real_pred_prob": 0.2543,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2403,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37978",
+        "subtask": "scene_text_ocr",
+        "kind": "noul",
+        "question": "does the novel has two authors?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4976,
+        "real_pred_prob": 0.5024,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4964,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36483",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "how many wheels does this van have?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2307,
+        "real_pred_prob": 0.2614,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2424,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35293",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what color is the bike?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2379,
+        "real_pred_prob": 0.2561,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2436,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36029",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what name of person is displayed?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2318,
+        "real_pred_prob": 0.2828,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2421,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36904",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what time is it on the black and gold watch?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2457,
+        "real_pred_prob": 0.2637,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2561,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36581",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what team name is on the front of the jerseys?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.2593,
+        "real_pred_prob": 0.2672,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2454,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_34733",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the first word of the phrase right below the cockpit?",
+        "gold": "C",
+        "real_pred": "C",
+        "real_gold_prob": 0.2725,
+        "real_pred_prob": 0.2725,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2601,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_39329",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "how much time is on the clock?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2338,
+        "real_pred_prob": 0.2605,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.248,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_39501",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the name of the blue cd?",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.2701,
+        "real_pred_prob": 0.2701,
+        "real_ok": true,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2571,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37481",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what brand of energy drink is in this vending machine?",
+        "gold": "C",
+        "real_pred": "C",
+        "real_gold_prob": 0.2597,
+        "real_pred_prob": 0.2597,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2666,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_textvqa_val_37815",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the jersey number of the player in white?",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.231,
+        "real_pred_prob": 0.2577,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2597,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_35046",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "when did john witherspoon die?",
+        "gold": "B",
+        "real_pred": "D",
+        "real_gold_prob": 0.2314,
+        "real_pred_prob": 0.2747,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2486,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_39208",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what is the title of the book on the bottom?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2541,
+        "real_pred_prob": 0.2567,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2432,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36959",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what does the box say in the back?",
+        "gold": "D",
+        "real_pred": "D",
+        "real_gold_prob": 0.2657,
+        "real_pred_prob": 0.2657,
+        "real_ok": true,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2501,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_textvqa_val_36071",
+        "subtask": "scene_text_ocr",
+        "kind": "choice",
+        "question": "what word is next to 5?",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2615,
+        "real_pred_prob": 0.2952,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2488,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0905",
+        "subtask": "count",
+        "kind": "noul",
+        "question": "Is there only one dogs in the image?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5096,
+        "real_pred_prob": 0.5096,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5033,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0917",
+        "subtask": "count",
+        "kind": "noul",
+        "question": "Is there only one toilet in the picture?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5075,
+        "real_pred_prob": 0.5075,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5038,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1778",
+        "subtask": "scene",
+        "kind": "noul",
+        "question": "Is this photo taken in a place of nursing home?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4968,
+        "real_pred_prob": 0.5032,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.497,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1122",
+        "subtask": "position",
+        "kind": "noul",
+        "question": "Is the dog above the pool in the image?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4945,
+        "real_pred_prob": 0.5055,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4988,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0688",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the actor inside the red bounding box called Audrey Hepburn?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4952,
+        "real_pred_prob": 0.5048,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.496,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0304",
+        "subtask": "artwork",
+        "kind": "noul",
+        "question": "Is this artwork created by raffaello sanzio?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4952,
+        "real_pred_prob": 0.5048,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4968,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0567",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box named Candice Azzara?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5032,
+        "real_pred_prob": 0.5032,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5031,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0150",
+        "subtask": "artwork",
+        "kind": "noul",
+        "question": "Does this artwork belong to the type of religious?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4935,
+        "real_pred_prob": 0.5065,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4973,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1270",
+        "subtask": "landmark",
+        "kind": "noul",
+        "question": "Is this a picture of Harding Tomb?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4958,
+        "real_pred_prob": 0.5042,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4979,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1881",
+        "subtask": "scene",
+        "kind": "noul",
+        "question": "Does this image describe a place of golf course?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5096,
+        "real_pred_prob": 0.5096,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5028,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0711",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box named Stu Smith?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5084,
+        "real_pred_prob": 0.5084,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.503,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0018",
+        "subtask": "code_reasoning",
+        "kind": "noul",
+        "question": "The image shows a python code. Is the output of the code 'working hard'?",
+        "gold": "true",
+        "real_pred": "true",
+        "real_gold_prob": 0.5154,
+        "real_pred_prob": 0.5154,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4977,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mme_1293",
+        "subtask": "landmark",
+        "kind": "noul",
+        "question": "Is this a picture of Mount Wilhelm?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5068,
+        "real_pred_prob": 0.5068,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5015,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_2315",
+        "subtask": "posters",
+        "kind": "noul",
+        "question": "Is this movie titled east of eden (1955)?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5043,
+        "real_pred_prob": 0.5043,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5042,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1484",
+        "subtask": "landmark",
+        "kind": "noul",
+        "question": "Is this a photo of Andronikov Monastery?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4943,
+        "real_pred_prob": 0.5057,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.498,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1993",
+        "subtask": "scene",
+        "kind": "noul",
+        "question": "Is this picture captured in a place of kindergarden classroom?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5035,
+        "real_pred_prob": 0.5035,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5047,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1245",
+        "subtask": "landmark",
+        "kind": "noul",
+        "question": "Is this a picture of Aletsch Arena?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5084,
+        "real_pred_prob": 0.5084,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5029,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0524",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box called Tom Hanks?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4961,
+        "real_pred_prob": 0.5039,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4973,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0760",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box named Tim Roth?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.486,
+        "real_pred_prob": 0.514,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4979,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0718",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box called Anna Massey?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4943,
+        "real_pred_prob": 0.5057,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4975,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1115",
+        "subtask": "commonsense_reasoning",
+        "kind": "noul",
+        "question": "This is a picture from a real scene. Is there only two real apples in this picture?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5053,
+        "real_pred_prob": 0.5053,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5003,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0331",
+        "subtask": "artwork",
+        "kind": "noul",
+        "question": "Does this artwork belong to the type of portrait?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5083,
+        "real_pred_prob": 0.5083,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5027,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0156",
+        "subtask": "artwork",
+        "kind": "noul",
+        "question": "Is this artwork created by tiepolo, giovanni battista?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4958,
+        "real_pred_prob": 0.5042,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4975,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0022",
+        "subtask": "code_reasoning",
+        "kind": "noul",
+        "question": "The image shows a python code. Is the output of the code '12'?",
+        "gold": "true",
+        "real_pred": "true",
+        "real_gold_prob": 0.5063,
+        "real_pred_prob": 0.5063,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4979,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mme_1508",
+        "subtask": "landmark",
+        "kind": "noul",
+        "question": "Is this a photo of Adare Manor?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4902,
+        "real_pred_prob": 0.5098,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4966,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0289",
+        "subtask": "artwork",
+        "kind": "noul",
+        "question": "Is this artwork titled legend of st francis: 18. apparition at arles (detail)?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5082,
+        "real_pred_prob": 0.5082,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5016,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1812",
+        "subtask": "scene",
+        "kind": "noul",
+        "question": "Does this image describe a place of chemistry lab?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4894,
+        "real_pred_prob": 0.5106,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4979,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_2202",
+        "subtask": "posters",
+        "kind": "noul",
+        "question": "Is this movie originated from the country or region of usa?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4971,
+        "real_pred_prob": 0.5029,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4963,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0269",
+        "subtask": "artwork",
+        "kind": "noul",
+        "question": "Does this artwork exist in the form of architecture?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.5056,
+        "real_pred_prob": 0.5056,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5018,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0584",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box called Brad Renfro?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4942,
+        "real_pred_prob": 0.5058,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4964,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0856",
+        "subtask": "text_translation",
+        "kind": "noul",
+        "question": "Is it appropriate to translate the Chinese in the image into English 'very unforgettable' in the picture?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4939,
+        "real_pred_prob": 0.5061,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4979,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_2207",
+        "subtask": "posters",
+        "kind": "noul",
+        "question": "Is this movie titled home alone 3 (1997)?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.505,
+        "real_pred_prob": 0.505,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5036,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0816",
+        "subtask": "numerical_calculation",
+        "kind": "noul",
+        "question": "Should the value of \"a\" in the picture equal 3?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4968,
+        "real_pred_prob": 0.5032,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4957,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0476",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the person inside the red bounding box called Tippi Hedren?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4986,
+        "real_pred_prob": 0.5014,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4974,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_1007",
+        "subtask": "commonsense_reasoning",
+        "kind": "noul",
+        "question": "Will red be obtained by mixing the above two colors?",
+        "gold": "false",
+        "real_pred": "true",
+        "real_gold_prob": 0.4994,
+        "real_pred_prob": 0.5006,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5034,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mme_2217",
+        "subtask": "posters",
+        "kind": "noul",
+        "question": "Is this movie titled a good day to die hard (2013)?",
+        "gold": "false",
+        "real_pred": "false",
+        "real_gold_prob": 0.507,
+        "real_pred_prob": 0.507,
+        "real_ok": true,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.5026,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0852",
+        "subtask": "text_translation",
+        "kind": "noul",
+        "question": "Is it appropriate to translate the Chinese in the image into English 'run very fast' in the picture?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4885,
+        "real_pred_prob": 0.5115,
+        "real_ok": false,
+        "blank_pred": "true",
+        "blank_gold_prob": 0.5003,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mme_1894",
+        "subtask": "scene",
+        "kind": "noul",
+        "question": "Does this image describe a place of army base?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4933,
+        "real_pred_prob": 0.5067,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4964,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_2322",
+        "subtask": "posters",
+        "kind": "noul",
+        "question": "Is this movie originated from the country or region of usa?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.496,
+        "real_pred_prob": 0.504,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4963,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mme_0662",
+        "subtask": "celebrity",
+        "kind": "noul",
+        "question": "Is the actor inside the red bounding box named Gates McFadden?",
+        "gold": "true",
+        "real_pred": "false",
+        "real_gold_prob": 0.4938,
+        "real_pred_prob": 0.5062,
+        "real_ok": false,
+        "blank_pred": "false",
+        "blank_gold_prob": 0.4951,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_1240",
+        "subtask": "math",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: Find $m \\angle N C L$\nChoices:\n(A) 60\n(B) 120\n(C) 240\n(D) 360",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2325,
+        "real_pred_prob": 0.2719,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2473,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_297",
+        "subtask": "fine-grained perception",
+        "kind": "choice",
+        "question": "How many bananas are there in the image?",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.2341,
+        "real_pred_prob": 0.2626,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2556,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_358",
+        "subtask": "fine-grained perception",
+        "kind": "choice",
+        "question": "Which term matches the picture?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.247,
+        "real_pred_prob": 0.2595,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2505,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_569",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "How is the model's leg positioned in the image?",
+        "gold": "D",
+        "real_pred": "D",
+        "real_gold_prob": 0.2574,
+        "real_pred_prob": 0.2574,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.256,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_1254",
+        "subtask": "science & technology",
+        "kind": "choice",
+        "question": "Find the amplitude (in terms of V) of the phasor voltage $V_C$ in the circuit of <image 1>.",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2645,
+        "real_pred_prob": 0.282,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2417,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_1488",
+        "subtask": "science & technology",
+        "kind": "choice",
+        "question": "<image 1>E is .. ?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2376,
+        "real_pred_prob": 0.2623,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2497,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_1344",
+        "subtask": "science & technology",
+        "kind": "choice",
+        "question": "Think about the magnetic force between the magnets in each pair. Which of the following statements is true?",
+        "gold": "B",
+        "real_pred": "A",
+        "real_gold_prob": 0.257,
+        "real_pred_prob": 0.2789,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2464,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_364",
+        "subtask": "fine-grained perception",
+        "kind": "choice",
+        "question": "Name the topmost opening of a volcano",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2533,
+        "real_pred_prob": 0.2614,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2493,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_638",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "Which action is performed in this image?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.232,
+        "real_pred_prob": 0.2631,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2476,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_1221",
+        "subtask": "math",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: What is the value of the smallest bar?\nChoices:\n(A) 1\n(B) 2\n(C) -1\n(D) 0",
+        "gold": "A",
+        "real_pred": "D",
+        "real_gold_prob": 0.2569,
+        "real_pred_prob": 0.2977,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2543,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_188",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "Which mood does this image convey?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.259,
+        "real_pred_prob": 0.2596,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.259,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_439",
+        "subtask": "fine-grained perception",
+        "kind": "choice",
+        "question": "How many guitars are being played in the image?",
+        "gold": "C",
+        "real_pred": "D",
+        "real_gold_prob": 0.2412,
+        "real_pred_prob": 0.266,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2456,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_244",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "Which category does this image belong to?",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.2638,
+        "real_pred_prob": 0.2638,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2501,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_994",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: What is the value of the smallest individual bar in the whole chart?\nChoices:\n(A) 0\n(B) 10\n(C) 20\n(D) 4",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2821,
+        "real_pred_prob": 0.2987,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2531,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_202",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "what emotion does this emoji express?",
+        "gold": "B",
+        "real_pred": "A",
+        "real_gold_prob": 0.2458,
+        "real_pred_prob": 0.2578,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2369,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_885",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "What is the man in the suit doing on the soccer field?",
+        "gold": "C",
+        "real_pred": "A",
+        "real_gold_prob": 0.2378,
+        "real_pred_prob": 0.2635,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2443,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_864",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: Subtract all brown things. Subtract all tiny blue metallic objects. How many objects are left?\nChoices:\n(A) 0\n(B) 4\n(C) 3\n(D) 2",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2368,
+        "real_pred_prob": 0.2627,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2545,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_1033",
+        "subtask": "math",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: Move the ruler to measure the length of the pencil to the nearest inch. The pencil is about (_) inches long.\nChoices:\n(A) 1\n(B) 1.5\n(C) 2\n(D) 3",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.241,
+        "real_pred_prob": 0.256,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.255,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_627",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "Which solution has a higher concentration of yellow particles?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2028,
+        "real_pred_prob": 0.2815,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2421,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_1034",
+        "subtask": "math",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: \u5982\u56fe\uff0c\u4e24\u76f4\u7ebfa\uff0cb\u88ab\u76f4\u7ebfc\u6240\u622a\uff0c\u5df2\u77e5a\u2225b\uff0c\u22201\uff1d62\u00b0\uff0c\u5219\u22202\u7684\u5ea6\u6570\u4e3a\uff08\uff09\nChoices:\n(A) 118\u00b0\n(B) 108\u00b0\n(C) 62\u00b0\n(D) 128\u00b0",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.2661,
+        "real_pred_prob": 0.2661,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.0488,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_112",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "What is the primary focus of the image?",
+        "gold": "D",
+        "real_pred": "C",
+        "real_gold_prob": 0.2268,
+        "real_pred_prob": 0.2724,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2498,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_965",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Which state is highlighted?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.2947,
+        "real_pred_prob": 0.2947,
+        "real_ok": true,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.244,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_68",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "What is the overall mood or atmosphere of the image?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2493,
+        "real_pred_prob": 0.2533,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2447,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_0",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "Which option describe the object relationship in the image correctly?",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2456,
+        "real_pred_prob": 0.2523,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2432,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_862",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Which solution has a higher concentration of green particles?",
+        "gold": "B",
+        "real_pred": "C",
+        "real_gold_prob": 0.2545,
+        "real_pred_prob": 0.2671,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2339,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_514",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "What direction is Canada in the Atlantic Ocean?",
+        "gold": "C",
+        "real_pred": "B",
+        "real_gold_prob": 0.2441,
+        "real_pred_prob": 0.2532,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2448,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_127",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "What is the predominant feature of the image?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2468,
+        "real_pred_prob": 0.2567,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2766,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_683",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "Which of the following statements match the image?",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.2856,
+        "real_pred_prob": 0.2856,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2379,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_945",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: Is the number of big objects that are in front of the metal fighter less than the number of things that are behind the big metallic bus?\nChoices:\n(A) Yes\n(B) No\n(C) nan\n(D) nan",
+        "gold": "A",
+        "real_pred": "A",
+        "real_gold_prob": 0.3996,
+        "real_pred_prob": 0.3996,
+        "real_ok": true,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.253,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_58",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "Based on the image, what could be an appropriate title for this scene?",
+        "gold": "B",
+        "real_pred": "B",
+        "real_gold_prob": 0.256,
+        "real_pred_prob": 0.256,
+        "real_ok": true,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2536,
+        "blank_ok": true,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_125",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "Which is the main topic of the image",
+        "gold": "B",
+        "real_pred": "D",
+        "real_gold_prob": 0.2441,
+        "real_pred_prob": 0.2564,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2448,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_1267",
+        "subtask": "science & technology",
+        "kind": "choice",
+        "question": "What is the object labeled E?",
+        "gold": "D",
+        "real_pred": "B",
+        "real_gold_prob": 0.168,
+        "real_pred_prob": 0.2879,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2595,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_968",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: Choose the answer for the missing picture.\nChoices:\n(A) A\n(B) B\n(C) C\n(D) D",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2345,
+        "real_pred_prob": 0.3257,
+        "real_ok": false,
+        "blank_pred": "B",
+        "blank_gold_prob": 0.2467,
+        "blank_ok": false,
+        "flipped": false
+      },
+      {
+        "item_id": "rwv2_mmstar_69",
+        "subtask": "coarse perception",
+        "kind": "choice",
+        "question": "Which mood does this image convey?",
+        "gold": "D",
+        "real_pred": "A",
+        "real_gold_prob": 0.2575,
+        "real_pred_prob": 0.2756,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2625,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_1442",
+        "subtask": "science & technology",
+        "kind": "choice",
+        "question": "How many arcs connect at node 12 in Figure 3.10? <image 1>",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.238,
+        "real_pred_prob": 0.269,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2566,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_635",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "Which solution has a higher concentration of purple particles?",
+        "gold": "C",
+        "real_pred": "C",
+        "real_gold_prob": 0.2667,
+        "real_pred_prob": 0.2667,
+        "real_ok": true,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2518,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_962",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "Hint: Please answer the question and provide the correct option letter, e.g., A, B, C, D, at the end.\nQuestion: What is the sum of maximum employment rate and minimum employment?\nChoices:\n(A) 31.3\n(B) 30.3\n(C) 32\n(D) 33",
+        "gold": "A",
+        "real_pred": "B",
+        "real_gold_prob": 0.2093,
+        "real_pred_prob": 0.4713,
+        "real_ok": false,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.2469,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_611",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "Which object is closest to the crowd in the image?",
+        "gold": "A",
+        "real_pred": "C",
+        "real_gold_prob": 0.2591,
+        "real_pred_prob": 0.2633,
+        "real_ok": false,
+        "blank_pred": "A",
+        "blank_gold_prob": 0.2729,
+        "blank_ok": true,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_751",
+        "subtask": "logical reasoning",
+        "kind": "choice",
+        "question": "<image 1> is the HRM Roles, David Ulrich (1997) model. According to Ulrich, if HR is to become and remain relevant in the current business environment, what is not something HR professionals must learn?",
+        "gold": "C",
+        "real_pred": "A",
+        "real_gold_prob": 0.2405,
+        "real_pred_prob": 0.2878,
+        "real_ok": false,
+        "blank_pred": "D",
+        "blank_gold_prob": 0.2531,
+        "blank_ok": false,
+        "flipped": true
+      },
+      {
+        "item_id": "rwv2_mmstar_614",
+        "subtask": "instance reasoning",
+        "kind": "choice",
+        "question": "Where is the rug in the living room located?",
+        "gold": "D",
+        "real_pred": "D",
+        "real_gold_prob": 0.2663,
+        "real_pred_prob": 0.2663,
+        "real_ok": true,
+        "blank_pred": "C",
+        "blank_gold_prob": 0.242,
+        "blank_ok": false,
+        "flipped": true
+      }
+    ],
+    "real_acc_ci95": [
+      0.2173,
+      0.3554
+    ],
+    "by_benchmark": {
+      "chartqa_val": {
+        "n": 40,
+        "real_acc": 0.175,
+        "real_acc_ci95": [
+          0.0875,
+          0.3195
+        ],
+        "blank_acc": 0.25,
+        "lift_pp": -7.5,
+        "flip_rate": 0.65
+      },
+      "mme_tail": {
+        "n": 40,
+        "real_acc": 0.425,
+        "real_acc_ci95": [
+          0.2851,
+          0.578
+        ],
+        "blank_acc": 0.425,
+        "lift_pp": 0.0,
+        "flip_rate": 0.1
+      },
+      "mmstar_tail": {
+        "n": 40,
+        "real_acc": 0.225,
+        "real_acc_ci95": [
+          0.1232,
+          0.375
+        ],
+        "blank_acc": 0.25,
+        "lift_pp": -2.5,
+        "flip_rate": 0.725
+      },
+      "textvqa_val": {
+        "n": 40,
+        "real_acc": 0.3,
+        "real_acc_ci95": [
+          0.1807,
+          0.4543
+        ],
+        "blank_acc": 0.375,
+        "lift_pp": -7.5,
+        "flip_rate": 0.65
+      }
+    },
+    "swap_acc": 0.3,
+    "real_minus_swap_lift_pp": -1.88,
+    "swap_flip_rate": 0.5312
+  }
+}

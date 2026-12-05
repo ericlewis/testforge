@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""Comprehensive Held-Out Evaluation, Modality Calibration & Pure-Text Bit-Invariance Certifier.
+
+Evaluates a unified ``Herb150mGe2Graft`` checkpoint (single ``config.json`` + ``model.safetensors``)
+across all 5 required gates:
+  1. Pure-text ``fixed-1k`` (``1,000`` rows) bit-invariance vs independent unwrapped ``Herb-150M v1.1.4``
+     (``max_abs_diff == 0.000000`` on raw logits, calibrated logits, and probs) + co-batched pure-text
+     interleaved with vision/audio invariance (``0.000000``).
+  2. Single-image Photo Box Localization (``real_box_cert_v2`` ``160+320``) with disjoint-dev
+     ``dev_cal_v2`` (``120+30``, ``seed=20261209``) Platt & ``tau_dev_0fp`` transfer.
+  3. Multi-image Cross-Reference Localization (``multi_image_box_cert_v2`` ``200+200``) + Combined Box.
+  4. Audio Decision Sealed (``audio_decision_sealed_v1`` ``240`` items).
+  5. Real-World VQA Paired Real/Blank/Swap (``realworld_multimodal_v2`` ``160`` items).
+
+Optionally fits ``vision_cal_{a,b}`` and ``audio_cal_{a,b}`` on held-aside dev slices BEFORE scoring
+held-out decision benchmarks while strictly asserting pure-text ``cal_a/cal_b`` remain untouched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import gzip
+import json
+import math
+import random
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from safetensors import safe_open
+from safetensors.torch import load_file
+from transformers import AutoModel, AutoProcessor, AutoTokenizer
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from build_realworld_multimodal_v2 import load_realworld_v2_as_ood_items  # noqa: E402
+from diag_eg2_stage2_ab import fit_dev_and_transfer_to_sealed  # noqa: E402
+from eval_cert_v2_eg2 import (  # noqa: E402
+    _augment_transfer_cp95,
+    _resolve_case_image,
+    score_box_records_at_threshold,
+)
+from eval_cert_v2_prod_baseline import summarize_box_eval_outputs, summarize_realworld_v2_report  # noqa: E402
+from eval_omni_realworld_demo import evaluate_realworld_demo  # noqa: E402
+from testforge.core.types import KIND_TO_TYPE_ID  # noqa: E402
+from testforge.eval.multi_image_box_bench import (  # noqa: E402
+    compute_box_iou,
+    generate_multi_image_box_suite,
+    point_in_box,
+)
+from testforge.eval.vision_ood_gate import VisionOODItem, make_blank_control_image  # noqa: E402
+from testforge.modeling.herb_150m_ge2_graft import (  # noqa: E402
+    Herb150mGe2Graft,
+    ordered_option_pairs,
+)
+from testforge.modeling.heads import HybridSetAttentionHead  # noqa: E402
+from testforge.training.qwen4_kd_recipe import _maybe_json_mapping, qwen4_kd_row_to_vision_record  # noqa: E402
+from train_herb_150m_ge2_graft import (  # noqa: E402
+    _decode_pil_images,
+    _tokenize_decision_sequence,
+)
+
+
+def _load_independent_herb150m_ref(
+    herb150m_dir: Path,
+    *,
+    device: torch.device,
+) -> tuple[Any, HybridSetAttentionHead, torch.Tensor, torch.Tensor]:
+    """Load unwrapped ``Herb-150M`` trunk, FP32 ``HybridSetAttentionHead``, and ``cal_a/b`` from disk."""
+    bb = AutoModel.from_pretrained(str(herb150m_dir), trust_remote_code=True, dtype=torch.bfloat16).to(device).eval()
+    dec_cfg = json.loads((herb150m_dir / "decision_config.json").read_text(encoding="utf-8"))
+    tc = bb.config
+    head = HybridSetAttentionHead(
+        hidden_size=int(getattr(tc, "hidden_size", 768)),
+        num_layers=int(getattr(tc, "num_hidden_layers", 24)),
+        width=int(dec_cfg.get("head_width", 384)),
+        sab_heads=int(dec_cfg.get("sab_heads", 6)),
+        sab_ffn=int(dec_cfg.get("sab_ffn", 768)),
+        scalar_mix_stride=int(dec_cfg.get("scalar_mix_stride", 2)),
+        use_scalar_mix=bool(dec_cfg.get("use_scalar_mix", True)),
+        per_type_scalar_mix=bool(dec_cfg.get("per_type_scalar_mix", True)),
+        init_scale=float(dec_cfg.get("init_scale", 1.0)),
+    )
+    raw_head = load_file(str(herb150m_dir / "joint_head.safetensors"), device="cpu")
+    clean_head = {k[len("head.") :] if k.startswith("head.") else k: v for k, v in raw_head.items()}
+    head.load_state_dict(clean_head, strict=True)
+    head = head.to(device=device, dtype=torch.float32).eval()
+    cal_a = torch.tensor(dec_cfg["cal_a"], device=device, dtype=torch.float32)
+    cal_b = torch.tensor(dec_cfg["cal_b"], device=device, dtype=torch.float32)
+    return bb, head, cal_a, cal_b
+
+
+@torch.inference_mode()
+def _score_unwrapped_ref(
+    bb: Any,
+    head: HybridSetAttentionHead,
+    cal_a: torch.Tensor,
+    cal_b: torch.Tensor,
+    *,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    question_span: tuple[int, int],
+    option_spans: Sequence[tuple[int, int]],
+    q_type: int,
+    scalar_mix_stride: int = 2,
+) -> dict[str, torch.Tensor]:
+    """Run independent unwrapped ``Herb-150M`` trunk + FP32 head + ``cal_a/b``."""
+    out = bb(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
+    hs_tuple = out.hidden_states
+    qt = torch.tensor([q_type], dtype=torch.long, device=input_ids.device)
+    if head.scalar_mix is not None:
+        captured = {int(i): hs_tuple[int(i) + 1] for i in head.scalar_mix.selected_indices}
+        if not getattr(head.scalar_mix, "per_type", False):
+            seq_h = head.scalar_mix(captured).float()[0]
+        else:
+            seq_h = head.scalar_mix(captured, q_types=qt).float()[0]
+    else:
+        seq_h = out.last_hidden_state.float()[0]
+
+    q_vec = head.span_pool.pool_spans(seq_h, [question_span], role="question")[0].unsqueeze(0)
+    k = len(option_spans)
+    o_vecs = head.span_pool.pool_spans(seq_h, list(option_spans), role="option").unsqueeze(0)
+    opt_mask = torch.ones((1, k), dtype=torch.bool, device=input_ids.device)
+    qn = torch.tensor([k], dtype=torch.long, device=input_ids.device)
+
+    raw_logits = head.score_pooled(q_vec, o_vecs, opt_mask, qt, qn)
+    k_clamp = qn.float().clamp_min(2.0)
+    log_t = (cal_a[qt] + cal_b[qt] * torch.log(k_clamp / 2.0)).clamp(-2.5, 2.5)
+    cal_logits = raw_logits.float() / torch.exp(log_t).view(-1, 1)
+    probs = F.softmax(cal_logits, dim=-1)
+    return {"raw_logits": raw_logits, "calibrated_logits": cal_logits, "probs": probs}
+
+
+def verify_safetensors_inventory(ckpt_dir: Path) -> dict[str, Any]:
+    sf_path = ckpt_dir / "model.safetensors"
+    with safe_open(str(sf_path), framework="pt") as fh:
+        keys = list(fh.keys())
+    counts = collections.Counter(k.split(".")[0] for k in keys)
+    required = ("backbone", "gemma4_vision", "gemma4_audio", "vision_proj", "audio_proj", "box_head", "modality_cal", "head")
+    missing = [p for p in required if counts.get(p, 0) == 0]
+    return {
+        "single_safetensors_file": str(sf_path),
+        "size_mb": round(sf_path.stat().st_size / (1024 * 1024), 2),
+        "total_tensors": len(keys),
+        "prefix_counts": dict(sorted(counts.items())),
+        "missing_required_prefixes": missing,
+        "inventory_ok": len(missing) == 0,
+    }
+
+
+@torch.inference_mode()
+def verify_fixed1k_pure_text_invariance(
+    graft: Herb150mGe2Graft,
+    tokenizer: Any,
+    *,
+    herb150m_dir: Path,
+    fixed1k_path: Path,
+    device: torch.device,
+    max_seq_len: int = 2048,
+    eg2_proc: Any | None = None,
+) -> dict[str, Any]:
+    """Prove 0.000000 max abs diff across all 1,000 ``fixed-1k`` rows + co-batched invariance."""
+    ref_bb, ref_head, ref_ca, ref_cb = _load_independent_herb150m_ref(herb150m_dir, device=device)
+
+    rows: list[dict[str, Any]] = []
+    with gzip.open(fixed1k_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rows.append(json.loads(line))
+
+    max_raw_diff = 0.0
+    max_cal_diff = 0.0
+    max_prob_diff = 0.0
+    exact_top1_matches = 0
+    total_questions = 0
+    rows_checked = 0
+    cobatch_sample_items: list[dict[str, Any]] = []
+    cobatch_ref_probs: list[torch.Tensor] = []
+
+    t0 = time.perf_counter()
+    for r in rows:
+        qs = r.get("questions") or {}
+        if not isinstance(qs, Mapping) or not qs:
+            continue
+        state_val = r.get("state")
+        state_s = json.dumps(state_val, ensure_ascii=False, sort_keys=True) if isinstance(state_val, (dict, list)) else str(state_val or "")
+        rows_checked += 1
+
+        for qid, qspec in qs.items():
+            kind = str(qspec.get("type") or "choice").strip().lower()
+            crit = qspec.get("criteria")
+            if kind == "noul" and not isinstance(crit, Mapping):
+                crit = {"false": "No / False", "true": "Yes / True"}
+            pairs = ordered_option_pairs(crit or {}, kind)
+            if len(pairs) < 2:
+                continue
+            q_txt = str(qspec.get("instructions") or qid)
+            ids, q_sp, o_sps, _ = _tokenize_decision_sequence(
+                tokenizer,
+                state_text=state_s,
+                question=q_txt,
+                options=pairs,
+                max_seq_len=max_seq_len,
+                known_media_keys=(),
+            )
+            ids_dev = ids.to(device=device)
+            mask_dev = torch.ones_like(ids_dev)
+            qt_int = KIND_TO_TYPE_ID.get(kind, 0)
+            qt_t = torch.tensor([qt_int], dtype=torch.long, device=device)
+
+            g_out = graft.forward_decisions(
+                input_ids=ids_dev,
+                attention_mask=mask_dev,
+                question_spans=[q_sp],
+                option_spans=[o_sps],
+                q_types=qt_t,
+                apply_calibration=True,
+            )
+            r_out = _score_unwrapped_ref(
+                ref_bb,
+                ref_head,
+                ref_ca,
+                ref_cb,
+                input_ids=ids_dev,
+                attention_mask=mask_dev,
+                question_span=q_sp,
+                option_spans=o_sps,
+                q_type=qt_int,
+            )
+
+            d_raw = float((g_out["raw_logits"].float() - r_out["raw_logits"].float()).abs().max().item())
+            d_cal = float((g_out["calibrated_logits"].float() - r_out["calibrated_logits"].float()).abs().max().item())
+            d_prob = float((g_out["probs"].float() - r_out["probs"].float()).abs().max().item())
+            max_raw_diff = max(max_raw_diff, d_raw)
+            max_cal_diff = max(max_cal_diff, d_cal)
+            max_prob_diff = max(max_prob_diff, d_prob)
+            if int(g_out["probs"][0].argmax().item()) == int(r_out["probs"][0].argmax().item()):
+                exact_top1_matches += 1
+            total_questions += 1
+
+            if len(cobatch_sample_items) < 4:
+                cobatch_sample_items.append(
+                    {
+                        "input_ids": ids_dev,
+                        "attention_mask": mask_dev,
+                        "question_span": q_sp,
+                        "option_spans": o_sps,
+                        "q_type": qt_int,
+                    }
+                )
+                cobatch_ref_probs.append(r_out["probs"][0].detach().clone())
+
+        if rows_checked % 200 == 0 or rows_checked == len(rows):
+            print(
+                f"[fixed1k] {rows_checked}/{len(rows)} qs={total_questions} max_raw_diff={max_raw_diff} max_prob_diff={max_prob_diff}",
+                flush=True,
+            )
+
+    elapsed = time.perf_counter() - t0
+
+    # Mixed co-batch invariance: interleave pure-text items with real vision & audio payloads!
+    cobatch_max_diff = 0.0
+    if eg2_proc is not None and len(cobatch_sample_items) >= 2:
+        dummy_img = Image.new("RGB", (224, 224), color=(120, 140, 160))
+        img_enc = eg2_proc.image_processor(images=[dummy_img], return_tensors="pt")
+        aud_enc = eg2_proc.feature_extractor([np.zeros(16000, dtype=np.float32)], sampling_rate=16000, return_tensors="pt")
+        mixed_items: list[dict[str, Any]] = [
+            cobatch_sample_items[0],
+            {
+                "input_ids": cobatch_sample_items[1]["input_ids"],
+                "question_span": cobatch_sample_items[1]["question_span"],
+                "option_spans": cobatch_sample_items[1]["option_spans"],
+                "q_type": cobatch_sample_items[1]["q_type"],
+                "pixel_values": img_enc["pixel_values"].to(device=device, dtype=torch.bfloat16),
+                "image_position_ids": img_enc["image_position_ids"].to(device=device),
+            },
+            cobatch_sample_items[1],
+            {
+                "input_ids": cobatch_sample_items[0]["input_ids"],
+                "question_span": cobatch_sample_items[0]["question_span"],
+                "option_spans": cobatch_sample_items[0]["option_spans"],
+                "q_type": cobatch_sample_items[0]["q_type"],
+                "input_features": aud_enc["input_features"].to(device=device, dtype=torch.bfloat16),
+                "input_features_mask": aud_enc["input_features_mask"].to(device=device),
+            },
+        ]
+        cb_out = graft.forward_cobatched_decisions(mixed_items, apply_calibration=True)
+        pure_alone = graft.forward_cobatched_decisions([cobatch_sample_items[0], cobatch_sample_items[1]], apply_calibration=True)
+        for pure_pos, standalone_pos in ((0, 0), (2, 1)):
+            k_opt = cobatch_ref_probs[standalone_pos].shape[-1]
+            diff = float((cb_out["probs"][pure_pos, :k_opt].float() - pure_alone["probs"][standalone_pos, :k_opt].float()).abs().max().item())
+            cobatch_max_diff = max(cobatch_max_diff, diff)
+
+    del ref_bb, ref_head
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return {
+        "rows_total": len(rows),
+        "rows_checked": rows_checked,
+        "questions_checked": total_questions,
+        "max_abs_diff_raw_logits": max_raw_diff,
+        "max_abs_diff_calibrated_logits": max_cal_diff,
+        "max_abs_diff_probs": max_prob_diff,
+        "cobatched_pure_text_max_abs_diff_probs": cobatch_max_diff,
+        "exact_top1_agreement": round(exact_top1_matches / max(1, total_questions), 6),
+        "elapsed_s": round(elapsed, 2),
+        "parity_pass": (max_raw_diff == 0.0 and max_cal_diff == 0.0 and max_prob_diff == 0.0 and cobatch_max_diff == 0.0),
+    }
+
+
+def fit_modality_calibrator_on_dev(
+    graft: Herb150mGe2Graft,
+    tokenizer: Any,
+    eg2_proc: Any,
+    *,
+    vqa_kd_parquet: Path | None,
+    audio_train_parquet: Path | None,
+    device: torch.device,
+    n_vqa: int = 400,
+    n_audio: int = 240,
+) -> dict[str, Any]:
+    """Fit ONLY ``vision_cal_{a,b}`` & ``audio_cal_{a,b}`` on held-aside dev slices; text ``cal_a/b`` untouched."""
+    import pyarrow.parquet as pq
+
+    cal_a_before = graft.modality_cal.cal_a.detach().cpu().clone()
+    cal_b_before = graft.modality_cal.cal_b.detach().cpu().clone()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    rng = random.Random(20261299)
+    summary: dict[str, Any] = {}
+
+    def _fit_ab(logits_list: list[torch.Tensor], targets_list: list[torch.Tensor], qt_list: list[int], qn_list: list[int]) -> tuple[list[float], list[float], float, float]:
+        max_k = max(int(t.shape[-1]) for t in logits_list)
+        n = len(logits_list)
+        z = torch.full((n, max_k), -1e9, device=device, dtype=torch.float32)
+        y = torch.zeros((n, max_k), device=device, dtype=torch.float32)
+        m = torch.zeros((n, max_k), device=device, dtype=torch.bool)
+        for i, (lg, tg) in enumerate(zip(logits_list, targets_list)):
+            k = int(lg.shape[-1])
+            z[i, :k] = lg.float()
+            y[i, :k] = tg.float()
+            m[i, :k] = True
+        qt_t = torch.tensor(qt_list, device=device, dtype=torch.long)
+        kn_t = torch.tensor(qn_list, device=device, dtype=torch.float32).clamp_min(2.0)
+
+        def _nll(a_v: torch.Tensor, b_v: torch.Tensor) -> torch.Tensor:
+            log_t = (a_v[qt_t] + b_v[qt_t] * torch.log(kn_t / 2.0)).clamp(-2.5, 2.5)
+            scaled = (z / torch.exp(log_t).view(-1, 1)).masked_fill(~m, -1e9)
+            lp = F.log_softmax(scaled, dim=-1)
+            return -torch.where(m, y * lp, torch.zeros_like(lp)).sum(dim=-1).mean()
+
+        with torch.no_grad():
+            nll_before = float(_nll(torch.zeros(3, device=device), torch.zeros(3, device=device)).item())
+
+        a_p = torch.nn.Parameter(torch.zeros(3, device=device, dtype=torch.float32))
+        b_p = torch.nn.Parameter(torch.zeros(3, device=device, dtype=torch.float32))
+        opt = torch.optim.LBFGS([a_p, b_p], lr=0.5, max_iter=50)
+
+        def _closure() -> torch.Tensor:
+            opt.zero_grad()
+            loss = _nll(a_p, b_p) + 1e-3 * (a_p.pow(2).sum() + b_p.pow(2).sum())
+            loss.backward()
+            return loss
+
+        opt.step(_closure)
+        with torch.no_grad():
+            nll_after = float(_nll(a_p, b_p).item())
+        return [round(float(x), 5) for x in a_p.detach().cpu().tolist()], [round(float(x), 5) for x in b_p.detach().cpu().tolist()], round(nll_before, 5), round(nll_after, 5)
+
+    graft.eval()
+    if vqa_kd_parquet is not None and vqa_kd_parquet.is_file():
+        t_v = pq.read_table(str(vqa_kd_parquet))
+        idxs = list(range(len(t_v)))
+        rng.shuffle(idxs)
+        logits_l, tg_l, qt_l, qn_l = [], [], [], []
+        with torch.inference_mode():
+            for idx in idxs:
+                if len(logits_l) >= n_vqa:
+                    break
+                row = {c: t_v[c][idx].as_py() for c in t_v.column_names}
+                row["_pack_dir"] = str(vqa_kd_parquet.parent)
+                rec = qwen4_kd_row_to_vision_record(row, pack_dir=vqa_kd_parquet.parent)
+                if rec is None:
+                    continue
+                imgs = _decode_pil_images(row)
+                if not imgs:
+                    continue
+                kind = rec["kind"]
+                pairs = ordered_option_pairs(rec["options"], kind)
+                src_keys = [str(k) for k in (rec.get("opt_keys") or [k for k, _ in pairs])]
+                key_idx = {k: i for i, k in enumerate(src_keys)}
+                gold_probs = [float(rec["gold_probs"][key_idx[k]]) for k, _ in pairs]
+                img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
+                pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
+                ip = img_enc["image_position_ids"].to(device=device)
+                st = json.dumps(rec.get("raw_state") or "") if isinstance(rec.get("raw_state"), Mapping) else str(rec.get("raw_state") or "")
+                v_keys = [f"img_{i}" for i in range(len(imgs))]
+                ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
+                    tokenizer, state_text=st, question=rec["question"], options=pairs, max_seq_len=1536, known_media_keys=v_keys
+                )
+                qt = KIND_TO_TYPE_ID.get(kind, 0)
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    out = graft.forward_decisions(
+                        input_ids=ids.to(device=device),
+                        question_spans=[q_sp],
+                        option_spans=[o_sps],
+                        q_types=torch.tensor([qt], device=device),
+                        pixel_values=pv,
+                        image_position_ids=ip,
+                        placeholder_spans=ph,
+                        media_keys=v_keys,
+                        apply_calibration=False,
+                    )
+                logits_l.append(out["raw_logits"][0].detach())
+                tg_l.append(torch.tensor(gold_probs, device=device, dtype=torch.float32))
+                qt_l.append(qt)
+                qn_l.append(len(pairs))
+        va, vb, nb, na = _fit_ab(logits_l, tg_l, qt_l, qn_l)
+        with torch.no_grad():
+            graft.modality_cal.vision_cal_a.copy_(torch.tensor(va, device=device, dtype=torch.float32))
+            graft.modality_cal.vision_cal_b.copy_(torch.tensor(vb, device=device, dtype=torch.float32))
+            graft.modality_cal.sync_to_config(graft.config)
+        summary["vision_cal"] = {"n": len(logits_l), "a": va, "b": vb, "nll_before": nb, "nll_after": na}
+
+    if audio_train_parquet is not None and audio_train_parquet.is_file():
+        t_a = pq.read_table(str(audio_train_parquet))
+        idxs = list(range(len(t_a)))
+        rng.shuffle(idxs)
+        logits_l, tg_l, qt_l, qn_l = [], [], [], []
+        with torch.inference_mode():
+            for idx in idxs:
+                if len(logits_l) >= n_audio:
+                    break
+                row = {c: t_a[c][idx].as_py() for c in t_a.column_names}
+                qs = _maybe_json_mapping(row.get("questions")) or {}
+                gs = _maybe_json_mapping(row.get("gold")) or {}
+                if not qs:
+                    continue
+                qid = next(iter(qs.keys()))
+                rq, rg = qs[qid], gs.get(qid, {})
+                kind = str(rq.get("type") or rq.get("kind") or "choice").lower()
+                pairs = ordered_option_pairs(rq.get("criteria") or rq.get("options") or {}, kind)
+                if len(pairs) < 2:
+                    continue
+                arr = row.get("audio_array")
+                if arr is None:
+                    continue
+                wav_np = np.asarray(arr, dtype=np.float32).reshape(-1)
+                a_in = eg2_proc.feature_extractor([wav_np], sampling_rate=16000, return_tensors="pt")
+                av_imgs = _decode_pil_images(row)
+                pv_av, ip_av = None, None
+                m_keys = ["aud_0"]
+                if av_imgs:
+                    i_enc = eg2_proc.image_processor(images=av_imgs, return_tensors="pt")
+                    pv_av = i_enc["pixel_values"].to(device=device, dtype=dtype)
+                    ip_av = i_enc["image_position_ids"].to(device=device)
+                    m_keys = [f"img_{i}" for i in range(len(av_imgs))] + ["aud_0"]
+                ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
+                    tokenizer,
+                    state_text=str(row.get("state") or ""),
+                    question=str(rq.get("instructions") or rq.get("question") or ""),
+                    options=pairs,
+                    max_seq_len=1536,
+                    known_media_keys=m_keys,
+                )
+                qt = KIND_TO_TYPE_ID.get(kind, 0)
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    out = graft.forward_decisions(
+                        input_ids=ids.to(device=device),
+                        question_spans=[q_sp],
+                        option_spans=[o_sps],
+                        q_types=torch.tensor([qt], device=device),
+                        pixel_values=pv_av,
+                        image_position_ids=ip_av,
+                        input_features=a_in["input_features"].to(device=device, dtype=dtype),
+                        input_features_mask=(a_in["input_features_mask"].to(device=device) if "input_features_mask" in a_in else None),
+                        placeholder_spans=ph,
+                        media_keys=m_keys,
+                        apply_calibration=False,
+                    )
+                lbl = str(rg.get("label", rg.get("choice", pairs[0][0])))
+                kl = [k for k, _ in pairs]
+                gi = kl.index(lbl) if lbl in kl else 0
+                td = torch.zeros(len(pairs), device=device, dtype=torch.float32)
+                td[gi] = 1.0
+                logits_l.append(out["raw_logits"][0].detach())
+                tg_l.append(td)
+                qt_l.append(qt)
+                qn_l.append(len(pairs))
+        aa, ab, nb, na = _fit_ab(logits_l, tg_l, qt_l, qn_l)
+        with torch.no_grad():
+            graft.modality_cal.audio_cal_a.copy_(torch.tensor(aa, device=device, dtype=torch.float32))
+            graft.modality_cal.audio_cal_b.copy_(torch.tensor(ab, device=device, dtype=torch.float32))
+            graft.modality_cal.sync_to_config(graft.config)
+        summary["audio_cal"] = {"n": len(logits_l), "a": aa, "b": ab, "nll_before": nb, "nll_after": na}
+
+    assert torch.equal(cal_a_before, graft.modality_cal.cal_a.detach().cpu()), "Text cal_a mutated!"
+    assert torch.equal(cal_b_before, graft.modality_cal.cal_b.detach().cpu()), "Text cal_b mutated!"
+    summary["text_cal_preserved_exact"] = True
+    return summary
+
+
+@torch.inference_mode()
+def score_graft_box_cases(
+    graft: Herb150mGe2Graft,
+    tokenizer: Any,
+    eg2_proc: Any,
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    base_dir: Path,
+    device: torch.device,
+    log_every: int = 100,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    graft.eval()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    preds: dict[str, dict[str, Any]] = {}
+    records: list[dict[str, Any]] = []
+    latencies: list[float] = []
+
+    for idx, c in enumerate(cases, 1):
+        cid = str(c["case_id"])
+        sc = _resolve_case_image(str(c["scene_path"]), c.get("scene_rel"), base_dir)
+        ex = _resolve_case_image(str(c["exemplar_path"]), c.get("exemplar_rel"), base_dir)
+        imgs = [sc, ex]
+        keys = ["img_0", "img_1"]
+
+        t0 = time.perf_counter()
+        img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
+        pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
+        ip_ids = img_enc["image_position_ids"].to(device=device)
+        state_s = str(c.get("state") or "<scene_image>")
+        q_txt = str(c.get("instructions") or c.get("question") or "Locate the item matching <ref_exemplar> inside <scene_image>.")
+        ids, q_sp, _, ph = _tokenize_decision_sequence(
+            tokenizer, state_text=state_s, question=q_txt, options=[], max_seq_len=1024, known_media_keys=keys
+        )
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            out = graft.forward_box(
+                input_ids=ids.to(device=device),
+                pixel_values=pv,
+                image_position_ids=ip_ids,
+                placeholder_spans=ph,
+                media_keys=keys,
+                target_box_key="img_0",
+                question_span=q_sp,
+            )
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+
+        pbox = [float(v) for v in out["box"].detach().cpu().tolist()]
+        conf = float(out["confidence"].detach().cpu().item())
+        conf_logit = float(out["conf_logit"].detach().cpu().item())
+        mask_prob = out.get("mask_prob")
+        mask_max = float(mask_prob.detach().cpu().max().item()) if mask_prob is not None else conf
+        mask_mean = float(mask_prob.detach().cpu().mean().item()) if mask_prob is not None else conf
+
+        preds[cid] = {"box": pbox, "confidence": conf}
+        present = bool(c["present"])
+        gt = c.get("gt_box")
+        iou = compute_box_iou(pbox, gt) if (present and gt is not None) else 0.0
+        pt_in = point_in_box(pbox, gt) if (present and gt is not None) else False
+        records.append(
+            {
+                "case_id": cid,
+                "present": present,
+                "difficulty": str(c.get("difficulty") or c.get("regime") or ("present" if present else "absent")),
+                "iou": round(float(iou), 6),
+                "point_in": bool(pt_in),
+                "confidence": conf,
+                "conf_logit": conf_logit,
+                "mask_max": mask_max,
+                "mask_mean": mask_mean,
+            }
+        )
+        if log_every > 0 and (idx % log_every == 0 or idx == len(cases)):
+            print(f"[graft_eval] box {idx}/{len(cases)} (median_ms={sorted(latencies)[len(latencies)//2]:.1f})", flush=True)
+
+    return preds, records, summarize_box_eval_outputs(cases, preds, records, latencies, errors=0, log_prefix="[graft_eval]")
+
+
+@torch.inference_mode()
+def score_realworld_v2_graft(
+    graft: Herb150mGe2Graft,
+    tokenizer: Any,
+    eg2_proc: Any,
+    manifest_path: Path,
+    *,
+    device: torch.device,
+    label: str,
+) -> dict[str, Any]:
+    graft.eval()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    items = load_realworld_v2_as_ood_items(manifest_path)
+    n = len(items)
+
+    def _run_imgs(imgs_list: Sequence[Image.Image]) -> list[dict[str, float]]:
+        maps: list[dict[str, float]] = []
+        for it, im in zip(items, imgs_list):
+            opts = it.options if it.options is not None else {"false": "No / False", "true": "Yes / True"}
+            pairs = ordered_option_pairs(opts, it.kind)
+            img_enc = eg2_proc.image_processor(images=[im], return_tensors="pt")
+            pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
+            ip = img_enc["image_position_ids"].to(device=device)
+            ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
+                tokenizer, state_text=str(it.state or ""), question=str(it.question or ""), options=pairs, max_seq_len=1536, known_media_keys=["img_0"]
+            )
+            qt = torch.tensor([KIND_TO_TYPE_ID.get(it.kind, 0)], device=device)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                out = graft.forward_decisions(
+                    input_ids=ids.to(device=device),
+                    question_spans=[q_sp],
+                    option_spans=[o_sps],
+                    q_types=qt,
+                    pixel_values=pv,
+                    image_position_ids=ip,
+                    placeholder_spans=ph,
+                    media_keys=["img_0"],
+                    apply_calibration=True,
+                )
+            probs = out["probs"][0].detach().float().cpu().tolist()
+            maps.append({k: float(p) for (k, _), p in zip(pairs, probs)})
+        return maps
+
+    real_maps = _run_imgs([it.image for it in items])
+    blank_maps = _run_imgs([make_blank_control_image(it.image) for it in items])
+    swap_maps = _run_imgs([items[(i + max(1, n // 3)) % n].image for i in range(n)])
+
+    def _vec(it: VisionOODItem, pm: Mapping[str, float]) -> list[float]:
+        return [float(pm.get(k, 0.0)) for k in it.option_keys]
+
+    item_idx = {it.item_id: i for i, it in enumerate(items)}
+
+    def _score_cached(it: VisionOODItem, img: Image.Image) -> list[float]:
+        idx = item_idx[it.item_id]
+        return _vec(it, real_maps[idx] if img is it.image else blank_maps[idx])
+
+    rw_res = evaluate_realworld_demo(items, _score_cached, label=label)
+    summarize_realworld_v2_report(rw_res, manifest_path)
+    swap_hits = 0
+    swap_flips = 0
+    for it, rm, sm in zip(items, real_maps, swap_maps):
+        rp, sp = _vec(it, rm), _vec(it, sm)
+        ri = max(range(len(rp)), key=lambda i: rp[i])
+        si = max(range(len(sp)), key=lambda i: sp[i])
+        swap_hits += int(it.option_keys[si] == it.gold_label)
+        swap_flips += int(ri != si)
+    swap_acc = swap_hits / max(1, n)
+    rw_res["swap_acc"] = round(swap_acc, 4)
+    rw_res["real_minus_swap_lift_pp"] = round((float(rw_res["real_acc"]) - swap_acc) * 100.0, 2)
+    rw_res["swap_flip_rate"] = round(swap_flips / max(1, n), 4)
+    return rw_res
+
+
+@torch.inference_mode()
+def score_audio_sealed_graft(
+    graft: Herb150mGe2Graft,
+    tokenizer: Any,
+    eg2_proc: Any,
+    audio_sealed_dir: Path,
+    *,
+    device: torch.device,
+) -> dict[str, Any]:
+    import pyarrow.parquet as pq
+
+    graft.eval()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    tbl = pq.read_table(str(audio_sealed_dir / "eval_sealed.parquet"))
+    n = len(tbl)
+    by_family: dict[str, dict[str, int]] = {}
+    hits = 0
+    brier_sum = 0.0
+    latencies: list[float] = []
+
+    for i in range(n):
+        row = {c: tbl[c][i].as_py() for c in tbl.column_names}
+        fam = str(row.get("family") or row.get("source") or "audio")
+        kind = str(row.get("task_type") or "choice").lower()
+        opts = json.loads(row["options_json"]) if isinstance(row.get("options_json"), str) else row["options_json"]
+        pairs = ordered_option_pairs(opts, kind)
+        gold_key = str(row["gold_key"])
+        wav_path = audio_sealed_dir / str(row["audio_path"])
+        wav_np, _sr = sf.read(str(wav_path), dtype="float32")
+        wav_np = np.asarray(wav_np, dtype=np.float32).reshape(-1)
+
+        t0 = time.perf_counter()
+        a_in = eg2_proc.feature_extractor([wav_np], sampling_rate=16000, return_tensors="pt")
+        in_feat = a_in["input_features"].to(device=device, dtype=dtype)
+        in_mask = a_in["input_features_mask"].to(device=device) if "input_features_mask" in a_in else None
+
+        pv_av, ip_av = None, None
+        m_keys = ["aud_0"]
+        if row.get("image_path"):
+            img_p = audio_sealed_dir / str(row["image_path"])
+            if img_p.is_file():
+                with Image.open(img_p) as im:
+                    i_enc = eg2_proc.image_processor(images=[im.convert("RGB")], return_tensors="pt")
+                pv_av = i_enc["pixel_values"].to(device=device, dtype=dtype)
+                ip_av = i_enc["image_position_ids"].to(device=device)
+                m_keys = ["img_0", "aud_0"]
+
+        st_aud = "<image> <audio>" if pv_av is not None else "<audio>"
+        ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
+            tokenizer,
+            state_text=st_aud,
+            question=str(row["question"]),
+            options=pairs,
+            max_seq_len=1536,
+            known_media_keys=m_keys,
+        )
+        qt = torch.tensor([KIND_TO_TYPE_ID.get(kind, 0)], device=device)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            out = graft.forward_decisions(
+                input_ids=ids.to(device=device),
+                question_spans=[q_sp],
+                option_spans=[o_sps],
+                q_types=qt,
+                pixel_values=pv_av,
+                image_position_ids=ip_av,
+                input_features=in_feat,
+                input_features_mask=in_mask,
+                placeholder_spans=ph,
+                media_keys=m_keys,
+                apply_calibration=True,
+            )
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+        probs = out["probs"][0].detach().float().cpu().tolist()
+        keys_l = [k for k, _ in pairs]
+        pred_key = keys_l[max(range(len(probs)), key=lambda idx: probs[idx])]
+        ok = int(pred_key == gold_key)
+        hits += ok
+        gi = keys_l.index(gold_key) if gold_key in keys_l else 0
+        brier_sum += sum((p - (1.0 if j == gi else 0.0)) ** 2 for j, p in enumerate(probs))
+        grp = by_family.setdefault(fam, {"n": 0, "correct": 0})
+        grp["n"] += 1
+        grp["correct"] += ok
+
+    return {
+        "n": n,
+        "correct": hits,
+        "accuracy": round(hits / max(1, n), 4),
+        "brier": round(brier_sum / max(1, n), 5),
+        "median_ms": round(sorted(latencies)[len(latencies) // 2], 2) if latencies else 0.0,
+        "by_family": {k: {**v, "accuracy": round(v["correct"] / max(1, v["n"]), 4)} for k, v in sorted(by_family.items())},
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt-dir", type=Path, required=True)
+    ap.add_argument("--herb150m-dir", type=Path, required=True)
+    ap.add_argument("--eg2-proc-dir", type=str, required=True)
+    ap.add_argument("--fixed1k", type=Path, required=True)
+    ap.add_argument("--cert-dir", type=Path, required=True)
+    ap.add_argument("--audio-sealed-dir", type=Path, required=True)
+    ap.add_argument("--vqa-kd-parquet", type=Path, default=None)
+    ap.add_argument("--audio-train-parquet", type=Path, default=None)
+    ap.add_argument("--fit-calibrators", action="store_true", default=False)
+    ap.add_argument("--out-json", type=Path, required=True)
+    ap.add_argument("--out-md", type=Path, required=True)
+    ap.add_argument("--model-label", type=str, default="herb_150m_ge2_graft")
+    args = ap.parse_args()
+
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+
+    inv = verify_safetensors_inventory(args.ckpt_dir)
+    graft = Herb150mGe2Graft.from_pretrained(args.ckpt_dir, device=dev, dtype=dtype).eval()
+    tokenizer = AutoTokenizer.from_pretrained(str(args.ckpt_dir), trust_remote_code=True)
+    eg2_proc = AutoProcessor.from_pretrained(args.eg2_proc_dir)
+
+    cal_summary: dict[str, Any] = {"fitted": False}
+    if args.fit_calibrators:
+        cal_summary = fit_modality_calibrator_on_dev(
+            graft,
+            tokenizer,
+            eg2_proc,
+            vqa_kd_parquet=args.vqa_kd_parquet,
+            audio_train_parquet=args.audio_train_parquet,
+            device=dev,
+        )
+        cal_summary["fitted"] = True
+        graft.save_pretrained(args.ckpt_dir, tokenizer_dir=args.herb150m_dir)
+        inv = verify_safetensors_inventory(args.ckpt_dir)
+
+    fixed1k_res = verify_fixed1k_pure_text_invariance(
+        graft,
+        tokenizer,
+        herb150m_dir=args.herb150m_dir,
+        fixed1k_path=args.fixed1k,
+        device=dev,
+        eg2_proc=eg2_proc,
+    )
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        dev_dir = Path(tmpd) / "dev_cal_v2"
+        dev_cases = [
+            c.to_dict()
+            for c in generate_multi_image_box_suite(dev_dir, n_present=120, n_absent=30, seed=20261209, split="dev_cal_v2")
+        ]
+        _, dev_recs, dev_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, dev_cases, base_dir=dev_dir, device=dev, log_every=150)
+
+    real_dir = args.cert_dir / "real_box_cert_v2"
+    real_cases = [json.loads(ln) for ln in (real_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    _, real_recs, real_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev)
+    real_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(dev_recs, real_recs))
+
+    proc_dir = args.cert_dir / "multi_image_box_cert_v2"
+    proc_cases = [json.loads(ln) for ln in (proc_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    _, proc_recs, proc_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev)
+    proc_xfer = _augment_transfer_cp95(proc_recs, fit_dev_and_transfer_to_sealed(dev_recs, proc_recs))
+
+    comb_recs = real_recs + proc_recs
+    comb_xfer = _augment_transfer_cp95(comb_recs, fit_dev_and_transfer_to_sealed(dev_recs, comb_recs))
+
+    audio_res = score_audio_sealed_graft(graft, tokenizer, eg2_proc, args.audio_sealed_dir, device=dev)
+    rw_res = score_realworld_v2_graft(
+        graft, tokenizer, eg2_proc, args.cert_dir / "realworld_multimodal_v2" / "manifest.jsonl", device=dev, label=args.model_label
+    )
+
+    report = {
+        "schema_version": "herb_150m_ge2_graft_cert_v1",
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "model_label": args.model_label,
+        "checkpoint_dir": str(args.ckpt_dir),
+        "safetensors_inventory": inv,
+        "modality_calibration": cal_summary,
+        "fixed1k_pure_text_invariance": fixed1k_res,
+        "dev_cal_v2": dev_meta,
+        "real_box_cert_v2": {**real_meta, "disjoint_dev_transfer": real_xfer},
+        "multi_image_box_cert_v2": {**proc_meta, "disjoint_dev_transfer": proc_xfer},
+        "combined_box_cert_v2": {"disjoint_dev_transfer": comb_xfer},
+        "audio_decision_sealed_v1": audio_res,
+        "realworld_multimodal_v2": rw_res,
+    }
+
+    rb = real_meta["raw_metrics"]
+    rx = real_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    pb = proc_meta["raw_metrics"]
+    px = proc_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    cx = comb_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    md_lines = [
+        f"# Single-Checkpoint Graft Eval Receipt — `{args.model_label}`",
+        "",
+        f"- **Timestamp:** `{report['timestamp_utc']}` | **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`)",
+        f"- **`fixed-1k` Pure-Text Bit-Invariance (`{fixed1k_res['rows_checked']}` rows, `{fixed1k_res['questions_checked']}` Qs):** `max_raw_diff={fixed1k_res['max_abs_diff_raw_logits']}`, `max_cal_diff={fixed1k_res['max_abs_diff_calibrated_logits']}`, `max_prob_diff={fixed1k_res['max_abs_diff_probs']}`, `cobatch_max_diff={fixed1k_res['cobatched_pure_text_max_abs_diff_probs']}`, `top1_agree={fixed1k_res['exact_top1_agreement']*100:.2f}%` (`parity_pass={fixed1k_res['parity_pass']}`)",
+        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{px['gated_acc50']*100:.2f}%`, Absent FP `{px['absent_fp_count']}` (`CP95 UB={px['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **Combined Box (`tau_dev_0fp`):** Gated Acc@50 `{cx['gated_acc50']*100:.2f}%`, Absent FP `{cx['absent_fp_count']}` (`CP95 UB={cx['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **`audio_decision_sealed_v1` (`{audio_res['n']}`):** Accuracy `{audio_res['accuracy']*100:.2f}%`, Brier `{audio_res['brier']:.5f}`, Families `{audio_res['by_family']}`",
+        f"- **`realworld_multimodal_v2` (`{rw_res['n']}` paired):** Real `{rw_res['real_acc']*100:.2f}%` vs Blank `{rw_res['blank_acc']*100:.2f}%` (Lift `{rw_res['real_minus_blank_lift_pp']:+.2f}pp`, Flip `{rw_res['flip_rate']*100:.1f}%`) vs Swap `{rw_res['swap_acc']*100:.2f}%` (Lift `{rw_res['real_minus_swap_lift_pp']:+.2f}pp`)",
+    ]
+    md_text = "\n".join(md_lines) + "\n"
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_md.parent.mkdir(parents=True, exist_ok=True)
+    args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    args.out_md.write_text(md_text, encoding="utf-8")
+    print(md_text, flush=True)
+    return 0 if (inv["inventory_ok"] and fixed1k_res["parity_pass"]) else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
