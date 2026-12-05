@@ -6,6 +6,7 @@ pub mod eg2_omni;
 pub mod eg2_text;
 pub mod eg2_vision;
 pub mod head;
+pub mod lora;
 pub mod media_cache;
 pub mod nn_ops;
 pub mod omni_v3;
@@ -554,6 +555,11 @@ impl HerbEngine {
                 cli_model_description,
                 cli_model_release_date,
                 allow_any_model,
+            );
+        }
+        if files.model_family == ModelFamily::Herb150mGe2Graft {
+            bail!(
+                "herb_150m_ge2_graft checkpoint detected at {model_ref}; full single-checkpoint graft inference loader is gated pending Stage 1-2 training parity"
             );
         }
         if files.is_multimodal {

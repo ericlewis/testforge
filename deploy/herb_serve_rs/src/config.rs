@@ -678,9 +678,12 @@ impl ModelCatalog {
             accepted_names.insert("herb-omni-v3-latest".to_string());
             accepted_names.insert("ericlewis/herb-omni-v3".to_string());
             accepted_names.insert("herb-omni-next".to_string());
+            accepted_names.insert("herb-omni-graft".to_string());
+            accepted_names.insert("herb-omni-graft-latest".to_string());
             accepted_names.insert("herb-omni-v4".to_string());
             accepted_names.insert("herb-omni-v4-latest".to_string());
             accepted_names.insert("ericlewis/herb-omni-next".to_string());
+            accepted_names.insert("ericlewis/herb-omni-graft".to_string());
             accepted_names.insert("ericlewis/herb-omni-v4".to_string());
         }
 
@@ -709,6 +712,7 @@ pub enum ModelFamily {
     UltrabertText,
     HerbMultimodal,
     HerbEmbeddingGemma2,
+    Herb150mGe2Graft,
 }
 
 fn default_eg2_text_hidden_size() -> usize {
@@ -1103,6 +1107,204 @@ pub struct Eg2BackboneConfig {
     pub audio_token_id: Option<u32>,
 }
 
+/// Canonical HuggingFace `model_type` for single-checkpoint `Herb-150M + GE2` grafts.
+pub const HERB_150M_GE2_GRAFT_MODEL_TYPE: &str = "herb_150m_ge2_graft";
+
+/// Required subsystem tensor prefix groups inside a single-checkpoint `herb_150m_ge2_graft` archive.
+///
+/// Each entry is `(canonical_group_label, accepted_prefixes)`. The text trunk accepts either
+/// `ultrabase` or `backbone` prefixes; all modal encoders, projectors, `SpatialBoxHeadV3`,
+/// and `modality_cal` groups are mandatory.
+pub const HERB_GRAFT_REQUIRED_TENSOR_PREFIX_GROUPS: &[(&str, &[&str])] = &[
+    ("ultrabase/backbone", &["ultrabase", "backbone"]),
+    ("gemma4_vision", &["gemma4_vision"]),
+    ("gemma4_audio", &["gemma4_audio"]),
+    ("vision_proj", &["vision_proj"]),
+    ("audio_proj", &["audio_proj"]),
+    ("box_head", &["box_head"]),
+    ("modality_cal", &["modality_cal"]),
+];
+
+fn tensor_key_matches_prefix(key: &str, prefix: &str) -> bool {
+    if key == prefix {
+        return true;
+    }
+    key.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Validate that a safetensors header key inventory contains every required subsystem
+/// for a single-checkpoint `herb_150m_ge2_graft` release.
+pub fn validate_graft_tensor_inventory<'a, I>(tensor_names: I) -> Result<()>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let keys: Vec<&'a str> = tensor_names.into_iter().collect();
+    if keys.is_empty() {
+        bail!("herb_150m_ge2_graft tensor inventory is empty");
+    }
+    let mut missing: Vec<&'static str> = Vec::new();
+    for &(label, aliases) in HERB_GRAFT_REQUIRED_TENSOR_PREFIX_GROUPS {
+        let present = keys
+            .iter()
+            .any(|k| aliases.iter().any(|p| tensor_key_matches_prefix(k, p)));
+        if !present {
+            missing.push(label);
+        }
+    }
+    if !missing.is_empty() {
+        bail!(
+            "herb_150m_ge2_graft missing required tensor prefix groups: {}",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn default_graft_audio_proj_in() -> usize {
+    1536
+}
+
+fn default_graft_image_tokens() -> usize {
+    280
+}
+
+fn default_graft_box_head_version() -> usize {
+    3
+}
+
+/// Single-checkpoint `Herb-150M + EG2 Modal Encoders` graft configuration (`HER-69`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Herb150mGe2GraftConfig {
+    pub model_type: String,
+    #[serde(default)]
+    pub architectures: Vec<String>,
+    pub text_config: UltrabertConfig,
+    pub vision_config: Eg2VisionConfig,
+    pub audio_config: Eg2AudioConfig,
+    pub head_config: JointHeadConfig,
+    #[serde(default)]
+    pub decision_config: DecisionConfig,
+    #[serde(default)]
+    pub modality_lora: Option<crate::model::lora::ModalityLoRAConfig>,
+    #[serde(default = "default_true")]
+    pub text_pure_bit_invariant: bool,
+    #[serde(default = "default_true")]
+    pub has_vision: bool,
+    #[serde(default = "default_true")]
+    pub has_audio: bool,
+    #[serde(default = "default_true")]
+    pub has_box_head: bool,
+    #[serde(default = "default_graft_box_head_version")]
+    pub box_head_version: usize,
+    #[serde(default = "default_eg2_box_head_dim")]
+    pub box_head_dim: usize,
+    #[serde(default = "default_siglip_hidden")]
+    pub vision_projector_in_dim: usize,
+    #[serde(default = "default_siglip_hidden")]
+    pub vision_projector_out_dim: usize,
+    #[serde(default = "default_graft_audio_proj_in")]
+    pub audio_projector_in_dim: usize,
+    #[serde(default = "default_siglip_hidden")]
+    pub audio_projector_out_dim: usize,
+    #[serde(default = "default_graft_image_tokens")]
+    pub default_image_tokens: usize,
+    #[serde(default = "default_cal")]
+    pub vision_cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub vision_cal_b: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub audio_cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub audio_cal_b: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub omni_cal_a: Vec<f32>,
+    #[serde(default = "default_cal")]
+    pub omni_cal_b: Vec<f32>,
+}
+
+impl Herb150mGe2GraftConfig {
+    /// Returns `true` when `has_media == false` requests must bypass modal encoders
+    /// and disable `ModalityLoRA` to guarantee `0.000000` bit-invariance vs `Herb-150M`.
+    pub fn requires_text_bypass_on_no_media(&self) -> bool {
+        self.text_pure_bit_invariant
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.model_type != HERB_150M_GE2_GRAFT_MODEL_TYPE {
+            bail!(
+                "expected model_type={HERB_150M_GE2_GRAFT_MODEL_TYPE}, got {}",
+                self.model_type
+            );
+        }
+        if !self.text_pure_bit_invariant {
+            bail!("herb_150m_ge2_graft requires text_pure_bit_invariant=true");
+        }
+        if !self.has_vision || !self.has_audio {
+            bail!("herb_150m_ge2_graft requires has_vision=true and has_audio=true");
+        }
+        if self.text_config.num_hidden_layers == 0 || self.text_config.hidden_size == 0 {
+            bail!("herb_150m_ge2_graft requires non-zero text_config dimensions");
+        }
+        if self.vision_projector_in_dim != self.vision_config.hidden_size
+            || self.vision_projector_out_dim != self.text_config.hidden_size
+        {
+            bail!(
+                "vision_proj dims ({} -> {}) must match vision hidden {} and text hidden {}",
+                self.vision_projector_in_dim,
+                self.vision_projector_out_dim,
+                self.vision_config.hidden_size,
+                self.text_config.hidden_size
+            );
+        }
+        if self.audio_projector_in_dim != self.audio_config.output_proj_dims
+            || self.audio_projector_out_dim != self.text_config.hidden_size
+        {
+            bail!(
+                "audio_proj dims ({} -> {}) must match audio output_proj {} and text hidden {}",
+                self.audio_projector_in_dim,
+                self.audio_projector_out_dim,
+                self.audio_config.output_proj_dims,
+                self.text_config.hidden_size
+            );
+        }
+        if self.head_config.hidden_size != self.text_config.hidden_size
+            || self.head_config.num_layers != self.text_config.num_hidden_layers
+        {
+            bail!("head_config hidden_size/num_layers must match text_config");
+        }
+        if self.has_box_head && self.box_head_version != 3 {
+            bail!(
+                "herb_150m_ge2_graft SpatialBoxHeadV3 requires box_head_version=3, got {}",
+                self.box_head_version
+            );
+        }
+        for (name, vec) in [
+            ("decision_config.cal_a", &self.decision_config.cal_a),
+            ("decision_config.cal_b", &self.decision_config.cal_b),
+            ("vision_cal_a", &self.vision_cal_a),
+            ("vision_cal_b", &self.vision_cal_b),
+            ("audio_cal_a", &self.audio_cal_a),
+            ("audio_cal_b", &self.audio_cal_b),
+            ("omni_cal_a", &self.omni_cal_a),
+            ("omni_cal_b", &self.omni_cal_b),
+        ] {
+            if vec.len() != 3 {
+                bail!("{name} must have length 3, got {}", vec.len());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_tensor_inventory<'a, I>(&self, tensor_names: I) -> Result<()>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        self.validate()?;
+        validate_graft_tensor_inventory(tensor_names)
+    }
+}
+
 /// Resolved file handles for a two-tier `HerbEmbeddingGemma2` bundle
 /// (`herb_eg2_config.json` + `herb_eg2_heads.safetensors` + `backbone/`).
 #[derive(Debug, Clone)]
@@ -1128,11 +1330,15 @@ pub struct ModelFiles {
     pub eg2_bundle: Option<Eg2BundleFiles>,
 }
 
-fn detect_multimodal_config(config_path: &Path) -> Result<bool> {
+fn detect_config_family(config_path: &Path) -> Result<(bool, ModelFamily)> {
     let raw = std::fs::read_to_string(config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
     let val: Value = serde_json::from_str(&raw).context("parsing config.json")?;
-    Ok(val.get("model_type").and_then(|v| v.as_str()) == Some("herb_multimodal"))
+    match val.get("model_type").and_then(|v| v.as_str()) {
+        Some("herb_multimodal") => Ok((true, ModelFamily::HerbMultimodal)),
+        Some(HERB_150M_GE2_GRAFT_MODEL_TYPE) => Ok((true, ModelFamily::Herb150mGe2Graft)),
+        _ => Ok((false, ModelFamily::UltrabertText)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1247,12 +1453,7 @@ impl ModelFiles {
             }
         }
 
-        let is_multimodal = detect_multimodal_config(&config_path)?;
-        let model_family = if is_multimodal {
-            ModelFamily::HerbMultimodal
-        } else {
-            ModelFamily::UltrabertText
-        };
+        let (is_multimodal, model_family) = detect_config_family(&config_path)?;
         let (joint_head_config_path, joint_head_safetensors) = if is_multimodal {
             (None, None)
         } else {
@@ -1365,12 +1566,7 @@ impl ModelFiles {
         }
 
         let config_path = repo.get("config.json").context("downloading config.json")?;
-        let is_multimodal = detect_multimodal_config(&config_path)?;
-        let model_family = if is_multimodal {
-            ModelFamily::HerbMultimodal
-        } else {
-            ModelFamily::UltrabertText
-        };
+        let (is_multimodal, model_family) = detect_config_family(&config_path)?;
         let tokenizer_path = repo
             .get("tokenizer.json")
             .context("downloading tokenizer.json")?;
@@ -1649,6 +1845,260 @@ mod tests {
             assert!(next_catalog.is_accepted(alias), "expected next_catalog alias {alias}");
         }
         assert!(!next_catalog.is_accepted("herb-380m"));
+        Ok(())
+    }
+
+    fn sample_herb_150m_ge2_graft_config_json() -> &'static str {
+        r#"{
+          "model_type": "herb_150m_ge2_graft",
+          "architectures": ["Herb150mGe2GraftForDecisions"],
+          "text_pure_bit_invariant": true,
+          "has_vision": true,
+          "has_audio": true,
+          "has_box_head": true,
+          "box_head_version": 3,
+          "box_head_dim": 256,
+          "vision_projector_in_dim": 768,
+          "vision_projector_out_dim": 768,
+          "audio_projector_in_dim": 1536,
+          "audio_projector_out_dim": 768,
+          "default_image_tokens": 280,
+          "text_config": {
+            "vocab_size": 50368,
+            "hidden_size": 768,
+            "intermediate_size": 1024,
+            "num_hidden_layers": 24,
+            "num_attention_heads": 6,
+            "head_dim": 128
+          },
+          "vision_config": {
+            "hidden_size": 768,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 16,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 12,
+            "head_dim": 64,
+            "pooling_kernel_size": 3,
+            "default_output_length": 280,
+            "patch_size": 16,
+            "position_embedding_size": 10240
+          },
+          "audio_config": {
+            "hidden_size": 1024,
+            "num_hidden_layers": 12,
+            "num_attention_heads": 8,
+            "output_proj_dims": 1536,
+            "conv_kernel_size": 5,
+            "attention_chunk_size": 12,
+            "attention_context_left": 13,
+            "attention_context_right": 0,
+            "attention_logit_cap": 50.0,
+            "use_clipped_linears": true
+          },
+          "head_config": {
+            "kind": "hybrid_sab",
+            "hidden_size": 768,
+            "num_layers": 24,
+            "width": 384,
+            "sab_heads": 6,
+            "sab_ffn": 768,
+            "scalar_mix_stride": 2
+          },
+          "decision_config": {
+            "backbone_id": "ericlewis/herb-150m",
+            "release_date": "2026-12-05",
+            "cal_a": [0.05, 0.0, 0.0],
+            "cal_b": [0.0, 0.0, 0.0]
+          },
+          "modality_lora": {
+            "rank": 16,
+            "alpha": 16.0
+          },
+          "vision_cal_a": [0.0, 0.02, 0.0],
+          "vision_cal_b": [0.0, 0.0, 0.0],
+          "audio_cal_a": [0.0, 0.04, 0.0],
+          "audio_cal_b": [0.0, 0.0, 0.0],
+          "omni_cal_a": [0.0, 0.06, 0.0],
+          "omni_cal_b": [0.0, 0.0, 0.0]
+        }"#
+    }
+
+    #[test]
+    fn test_herb_150m_ge2_graft_config_validation_and_prefix_inventory() -> Result<()> {
+        let cfg: Herb150mGe2GraftConfig =
+            serde_json::from_str(sample_herb_150m_ge2_graft_config_json())?;
+        cfg.validate()?;
+        assert!(cfg.requires_text_bypass_on_no_media());
+
+        let base_prefixes = [
+            "gemma4_vision.layers.0.self_attn.q_proj.weight",
+            "gemma4_audio.layers.0.feed_forward1.linear.weight",
+            "vision_proj.weight",
+            "audio_proj.weight",
+            "box_head.mask_head.0.weight",
+            "modality_cal.vision_cal_a",
+            "head.lin_readout.weight",
+        ];
+
+        // Accepts both ultrabase.* and backbone.* text trunk prefix variants.
+        for trunk_key in [
+            "ultrabase.layers.0.self_attn.q_proj.weight",
+            "backbone.layers.0.self_attn.q_proj.weight",
+        ] {
+            let mut keys = vec![trunk_key];
+            keys.extend_from_slice(&base_prefixes);
+            cfg.validate_tensor_inventory(keys)?;
+        }
+
+        // Dropping any one required prefix group must fail closed and report the missing group.
+        let full_keys = [
+            ("ultrabase/backbone", "backbone.layers.0.self_attn.q_proj.weight"),
+            ("gemma4_vision", "gemma4_vision.layers.0.self_attn.q_proj.weight"),
+            ("gemma4_audio", "gemma4_audio.layers.0.feed_forward1.linear.weight"),
+            ("vision_proj", "vision_proj.weight"),
+            ("audio_proj", "audio_proj.weight"),
+            ("box_head", "box_head.mask_head.0.weight"),
+            ("modality_cal", "modality_cal.vision_cal_a"),
+        ];
+        for &(omitted_group, _) in &full_keys {
+            let subset = full_keys
+                .iter()
+                .filter(|&&(group, _)| group != omitted_group)
+                .map(|&(_, key)| key);
+            let err = validate_graft_tensor_inventory(subset)
+                .expect_err("missing prefix group should fail validation");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(omitted_group),
+                "expected missing group '{omitted_group}' in error, got: {msg}"
+            );
+        }
+
+        // Invalid text_pure_bit_invariant or mismatched projector dimensions fail validation.
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.text_pure_bit_invariant = false;
+        assert!(bad_cfg.validate().is_err());
+
+        let mut bad_proj = cfg.clone();
+        bad_proj.vision_projector_out_dim = 512;
+        assert!(bad_proj.validate().is_err());
+
+        let mut bad_cal = cfg;
+        bad_cal.omni_cal_a = vec![0.0, 0.0];
+        assert!(bad_cal.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_herb_150m_ge2_graft_model_files_catalog_and_zero_lora_text_invariance() -> Result<()> {
+        use crate::model::lora::{ModalityLoRALinear, ModalityLoRAWeights};
+        use candle_core::{Device, Tensor};
+        use candle_nn::{Linear, Module};
+
+        // 1. ModelFiles single-checkpoint resolution (no separate joint_head files required).
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::write(
+            root.join("config.json"),
+            sample_herb_150m_ge2_graft_config_json(),
+        )?;
+        std::fs::write(root.join("tokenizer.json"), b"{}")?;
+        std::fs::write(root.join("model.safetensors"), b"stub-graft-single")?;
+
+        let files = ModelFiles::resolve(&root.to_string_lossy())?;
+        assert_eq!(files.model_family, ModelFamily::Herb150mGe2Graft);
+        assert!(files.is_multimodal);
+        assert!(files.joint_head_config_path.is_none());
+        assert!(files.joint_head_safetensors.is_none());
+        assert_eq!(files.backbone_safetensors, vec![root.join("model.safetensors")]);
+
+        // 2. Sharded model.safetensors.index.json resolution for single-checkpoint graft.
+        std::fs::remove_file(root.join("model.safetensors"))?;
+        std::fs::write(root.join("model-00001-of-00002.safetensors"), b"s1")?;
+        std::fs::write(root.join("model-00002-of-00002.safetensors"), b"s2")?;
+        std::fs::write(
+            root.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"backbone.layers.0.weight":"model-00001-of-00002.safetensors","gemma4_vision.layers.0.weight":"model-00002-of-00002.safetensors"}}"#,
+        )?;
+        let sharded = ModelFiles::resolve(&root.to_string_lossy())?;
+        assert_eq!(sharded.model_family, ModelFamily::Herb150mGe2Graft);
+        assert_eq!(
+            sharded.backbone_safetensors,
+            vec![
+                root.join("model-00001-of-00002.safetensors"),
+                root.join("model-00002-of-00002.safetensors"),
+            ]
+        );
+
+        // 3. Catalog resolution parity for herb-omni-graft and herb-omni-next.
+        let cfg: Herb150mGe2GraftConfig =
+            serde_json::from_str(sample_herb_150m_ge2_graft_config_json())?;
+        let caps = ModelCapabilities {
+            vision: cfg.has_vision,
+            audio: cfg.has_audio,
+            box_head: cfg.has_box_head,
+            span: false,
+            router: false,
+            guardrail_tool: false,
+        };
+        let graft_catalog = ModelCatalog::from_config_and_env_with_caps(
+            "ericlewis/herb-omni-graft",
+            &cfg.decision_config,
+            caps,
+            Some("herb-omni-graft"),
+            Some("herb-omni-next"),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(graft_catalog.model_name, "herb-omni-graft");
+        for alias in [
+            "herb-omni-graft",
+            "herb-omni-graft-latest",
+            "ericlewis/herb-omni-graft",
+            "herb-omni-next",
+            "ericlewis/herb-omni-next",
+            "herb-omni-v3",
+            "herb-omni",
+            "herb-150m",
+        ] {
+            assert!(graft_catalog.is_accepted(alias), "expected alias {alias}");
+        }
+        assert!(!graft_catalog.is_accepted("herb-380m"));
+
+        // 4. Pure-text zero-LoRA fast-path invariance (0.000000 max abs diff vs Herb-150M linear).
+        assert!(cfg.requires_text_bypass_on_no_media());
+        let lora_cfg = cfg
+            .modality_lora
+            .as_ref()
+            .expect("expected graft modality_lora config");
+        let dev = Device::Cpu;
+        let h = 16usize;
+        let w = Tensor::randn(0.0f32, 0.5, (h, h), &dev)?;
+        let a = Tensor::randn(0.0f32, 0.25, (lora_cfg.rank, h), &dev)?;
+        let lb = Tensor::randn(0.0f32, 0.25, (h, lora_cfg.rank), &dev)?;
+        let base = Linear::new(w, None);
+        let lora = ModalityLoRAWeights::new(a, lb, h, h, lora_cfg.rank, lora_cfg.alpha)?;
+        let mod_lin = ModalityLoRALinear::from_parts(base.clone(), Some(lora), false)?;
+
+        let x = Tensor::randn(0.0f32, 1.0, (2, 6, h), &dev)?;
+        let base_out = base.forward(&x)?;
+        let pure_text_out = mod_lin.forward(&x, !cfg.requires_text_bypass_on_no_media())?;
+        let text_diff = (&pure_text_out - &base_out)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert_eq!(
+            text_diff, 0.0,
+            "has_media=false pure-text graft bypass must yield exact 0.000000 diff"
+        );
+
+        let mm_out = mod_lin.forward(&x, true)?;
+        let mm_diff = (&mm_out - &base_out)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(mm_diff > 1e-4, "has_media=true must engage ModalityLoRA");
         Ok(())
     }
 }
