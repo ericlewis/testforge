@@ -1,0 +1,996 @@
+"""First-class invariant & zero-torch contract tests for ``Herb-150M + EG2`` Single-Checkpoint Graft (``HER-69``)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_ROOT / "src"), str(_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import train_herb_150m_ge2_graft as graft_cli  # noqa: E402
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    _HAS_TORCH = True
+except ImportError:  # pragma: no cover - exercised on zero-torch hub CI
+    _HAS_TORCH = False
+
+if _HAS_TORCH:
+    from testforge.core.types import TYPE_CHOICE, TYPE_NOUL, TYPE_SCORE
+    from testforge.modeling.heads import HybridSetAttentionHead
+    from testforge.modeling.herb_150m_ge2_graft import (
+        Herb150mGe2Graft,
+        Herb150mGe2GraftConfig,
+        ModalityLoRAConfig,
+        compute_spatial_box_v3_loss,
+        graft_weights_from_150m_and_eg2,
+    )
+    from testforge.training.losses import audit_zero_wd_names
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Synthetic UltraBERT-150M + EG2 Vision/Audio Test Doubles
+# ---------------------------------------------------------------------------
+
+if _HAS_TORCH:
+
+    def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+    class _MiniRotary(nn.Module):
+        def __init__(self, theta: float, head_dim: int) -> None:
+            super().__init__()
+            inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+            self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+        def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            freqs = position_ids.float().unsqueeze(-1) * self.inv_freq.to(x.device).view(1, 1, -1)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            return emb.cos().to(dtype=x.dtype), emb.sin().to(dtype=x.dtype)
+
+    class _MiniUltrabertConfig:
+        def __init__(
+            self,
+            *,
+            vocab_size: int = 256,
+            hidden_size: int = 32,
+            intermediate_size: int = 64,
+            num_hidden_layers: int = 4,
+            num_attention_heads: int = 4,
+        ) -> None:
+            self.model_type = "ultrabert"
+            self.vocab_size = vocab_size
+            self.hidden_size = hidden_size
+            self.intermediate_size = intermediate_size
+            self.num_hidden_layers = num_hidden_layers
+            self.num_attention_heads = num_attention_heads
+            self.num_key_value_heads = num_attention_heads
+            self.head_dim = hidden_size // num_attention_heads
+            self.attention_windows = [16, 16, None, 16][:num_hidden_layers]
+            self.rope_theta = [10000.0, 10000.0, 2560000.0, 10000.0][:num_hidden_layers]
+
+        def to_dict(self) -> dict[str, Any]:
+            return {
+                "model_type": self.model_type,
+                "vocab_size": self.vocab_size,
+                "hidden_size": self.hidden_size,
+                "intermediate_size": self.intermediate_size,
+                "num_hidden_layers": self.num_hidden_layers,
+                "num_attention_heads": self.num_attention_heads,
+                "num_key_value_heads": self.num_key_value_heads,
+                "head_dim": self.head_dim,
+                "attention_windows": list(self.attention_windows),
+                "rope_theta": list(self.rope_theta),
+            }
+
+    class _MiniSelfAttn(nn.Module):
+        def __init__(self, hidden: int, heads: int) -> None:
+            super().__init__()
+            self.heads = heads
+            self.hd = hidden // heads
+            self.q_proj = nn.Linear(hidden, hidden, bias=False)
+            self.k_proj = nn.Linear(hidden, hidden, bias=False)
+            self.v_proj = nn.Linear(hidden, hidden, bias=False)
+            self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            attention_mask: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        ) -> torch.Tensor:
+            b, l, _ = x.shape
+            q = self.q_proj(x).view(b, l, self.heads, self.hd).transpose(1, 2)
+            k = self.k_proj(x).view(b, l, self.heads, self.hd).transpose(1, 2)
+            v = self.v_proj(x).view(b, l, self.heads, self.hd).transpose(1, 2)
+            cos, sin = position_embeddings
+            cos_u = cos.unsqueeze(1)
+            sin_u = sin.unsqueeze(1)
+            q = (q * cos_u) + (_rotate_half(q) * sin_u)
+            k = (k * cos_u) + (_rotate_half(k) * sin_u)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)
+            return self.o_proj(out.transpose(1, 2).contiguous().view(b, l, self.heads * self.hd))
+
+    class _MiniMLP(nn.Module):
+        def __init__(self, hidden: int, inter: int) -> None:
+            super().__init__()
+            self.gate_proj = nn.Linear(hidden, inter, bias=False)
+            self.up_proj = nn.Linear(hidden, inter, bias=False)
+            self.down_proj = nn.Linear(inter, hidden, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _MiniUltrabertLayer(nn.Module):
+        def __init__(self, cfg: _MiniUltrabertConfig) -> None:
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(cfg.hidden_size, eps=1e-6)
+            self.self_attn = _MiniSelfAttn(cfg.hidden_size, cfg.num_attention_heads)
+            self.post_attention_layernorm = nn.RMSNorm(cfg.hidden_size, eps=1e-6)
+            self.mlp = _MiniMLP(cfg.hidden_size, cfg.intermediate_size)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            *,
+            attention_mask: torch.Tensor,
+            position_ids: torch.Tensor,
+            position_embeddings: tuple[torch.Tensor, torch.Tensor],
+            sliding_window: int | None = None,
+        ) -> torch.Tensor:
+            del position_ids, sliding_window
+            h = x + self.self_attn(self.input_layernorm(x), attention_mask, position_embeddings)
+            return h + self.mlp(self.post_attention_layernorm(h))
+
+    class _MiniUltrabertModel(nn.Module):
+        def __init__(self, cfg: _MiniUltrabertConfig) -> None:
+            super().__init__()
+            self.config = cfg
+            self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+            self.layers = nn.ModuleList([_MiniUltrabertLayer(cfg) for _ in range(cfg.num_hidden_layers)])
+            self.norm = nn.RMSNorm(cfg.hidden_size, eps=1e-6)
+            self.rotary_emb = nn.ModuleDict(
+                {str(base).replace(".", "_"): _MiniRotary(base, cfg.head_dim) for base in set(cfg.rope_theta)}
+            )
+
+    class _MiniVisionEncoder(nn.Module):
+        """Pre-pool 768-d style patch encoder (tiny dim=24 in unit tests)."""
+
+        def __init__(self, vis_dim: int = 24, in_dim: int = 12) -> None:
+            super().__init__()
+            self.proj = nn.Linear(in_dim, vis_dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.gelu(self.proj(x))
+
+    class _MiniGemma4Vision(nn.Module):
+        """Mimics Gemma4VisionModel: ``encoder`` -> pre-pool patches, then kxk average pooler."""
+
+        def __init__(self, vis_dim: int = 24, in_dim: int = 12, pooling_k: int = 3) -> None:
+            super().__init__()
+            self.pooling_k = pooling_k
+            self.calls = 0
+            self.config = type(
+                "VisCfg",
+                (),
+                {
+                    "model_type": "gemma4_vision",
+                    "hidden_size": vis_dim,
+                    "pooling_kernel_size": pooling_k,
+                    "default_output_length": 4,
+                    "to_dict": lambda self_: {
+                        "model_type": "gemma4_vision",
+                        "hidden_size": vis_dim,
+                        "pooling_kernel_size": pooling_k,
+                        "default_output_length": 4,
+                    },
+                },
+            )()
+            self.encoder = _MiniVisionEncoder(vis_dim=vis_dim, in_dim=in_dim)
+
+        def forward(self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor) -> Any:
+            self.calls += 1
+            pre = self.encoder(pixel_values)  # [B_img, P, vis_dim]
+            k = self.pooling_k
+            pooled_chunks: list[torch.Tensor] = []
+            for bi in range(pre.shape[0]):
+                valid = (pixel_position_ids[bi] != -1).all(dim=-1)
+                vp = pixel_position_ids[bi][valid]
+                wp = int(vp[:, 0].max().item()) + 1
+                hp = int(vp[:, 1].max().item()) + 1
+                hg, wg = max(1, hp // k), max(1, wp // k)
+                g = pre[bi, : hp * wp].view(hp, wp, -1)
+                p2 = g[: hg * k, : wg * k].view(hg, k, wg, k, -1).mean(dim=(1, 3)).reshape(hg * wg, -1)
+                pooled_chunks.append(p2)
+            out_hs = torch.cat(pooled_chunks, dim=0)
+            return type("VisOut", (), {"last_hidden_state": out_hs})()
+
+    class _MiniGemma4Audio(nn.Module):
+        """Mimics Gemma4AudioModel: outputs ``last_hidden_state`` [B, T, 48] + bool ``attention_mask``."""
+
+        def __init__(self, in_dim: int = 16, hidden_dim: int = 32, output_proj_dims: int = 48) -> None:
+            super().__init__()
+            self.calls = 0
+            self.config = type(
+                "AudCfg",
+                (),
+                {
+                    "model_type": "gemma4_audio",
+                    "hidden_size": hidden_dim,
+                    "output_proj_dims": output_proj_dims,
+                    "to_dict": lambda self_: {
+                        "model_type": "gemma4_audio",
+                        "hidden_size": hidden_dim,
+                        "output_proj_dims": output_proj_dims,
+                    },
+                },
+            )()
+            self.conformer = nn.Linear(in_dim, hidden_dim)
+            self.output_proj = nn.Linear(hidden_dim, output_proj_dims)
+
+        def forward(self, input_features: torch.Tensor, input_features_mask: torch.Tensor | None = None) -> Any:
+            self.calls += 1
+            hs = self.output_proj(F.silu(self.conformer(input_features)))
+            mask = input_features_mask if input_features_mask is not None else torch.ones(hs.shape[:2], dtype=torch.bool, device=hs.device)
+            return type("AudOut", (), {"last_hidden_state": hs, "attention_mask": mask})()
+
+    def _build_tiny_graft(seed: int = 17, *, rank: int = 4) -> tuple[Herb150mGe2Graft, _MiniUltrabertModel, HybridSetAttentionHead]:
+        torch.manual_seed(seed)
+        t_cfg = _MiniUltrabertConfig(vocab_size=256, hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4)
+        bb = _MiniUltrabertModel(t_cfg)
+        ref_bb = copy.deepcopy(bb)
+
+        head = HybridSetAttentionHead(
+            hidden_size=32,
+            num_layers=4,
+            width=16,
+            sab_heads=2,
+            sab_ffn=32,
+            scalar_mix_stride=2,
+            use_scalar_mix=True,
+            per_type_scalar_mix=True,
+        ).float()
+        ref_head = copy.deepcopy(head)
+
+        vis = _MiniGemma4Vision(vis_dim=24, in_dim=12, pooling_k=3)
+        aud = _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=48)
+        g_cfg = Herb150mGe2GraftConfig.from_component_configs(
+            t_cfg,
+            vis.config,
+            aud.config,
+            {
+                "head_width": 16,
+                "sab_heads": 2,
+                "sab_ffn": 32,
+                "scalar_mix_stride": 2,
+                "use_scalar_mix": True,
+                "per_type_scalar_mix": True,
+                "cal_a": [0.2, -0.1, 0.3],
+                "cal_b": [-0.04, 0.25, 0.0],
+            },
+            box_head_dim=16,
+            modality_lora=ModalityLoRAConfig(rank=rank, alpha=float(rank)),
+        )
+        graft = Herb150mGe2Graft(
+            g_cfg,
+            backbone=bb,
+            gemma4_vision=vis,
+            gemma4_audio=aud,
+            decision_head=head,
+            attach_lora=True,
+        )
+        # Set non-zero LoRA A AND non-zero LoRA B to prove active=False is strictly bypassed!
+        with torch.no_grad():
+            for lm in graft.lora_modules:
+                lm.lora_A.normal_(std=0.25)
+                lm.lora_B.normal_(std=0.25)
+        return graft, ref_bb, ref_head
+
+    def _make_grid_pos(hp: int = 6, wp: int = 6) -> torch.Tensor:
+        coords = [[x, y] for y in range(hp) for x in range(wp)]
+        return torch.tensor(coords, dtype=torch.long)
+
+
+# ---------------------------------------------------------------------------
+# PyTorch Architecture & Invariant Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_pure_text_bit_invariance_and_zero_media_calls() -> None:
+    graft, ref_bb, ref_head = _build_tiny_graft(seed=101)
+    graft.eval()
+    ref_bb.eval()
+    ref_head.eval()
+
+    # Build unwrapped Herb-150M reference sharing identical backbone + head weights
+    ref_cfg = copy.deepcopy(graft.config)
+    ref_cfg.has_vision = False
+    ref_cfg.has_audio = False
+    ref_cfg.has_box_head = False
+    ref_cfg.modality_lora = ModalityLoRAConfig(rank=0, alpha=0.0)
+    ref_model = Herb150mGe2Graft(ref_cfg, backbone=ref_bb, decision_head=ref_head, attach_lora=False)
+    ref_model.eval()
+
+    input_ids = torch.randint(1, 250, (2, 18), dtype=torch.long)
+    attn_mask = torch.ones((2, 18), dtype=torch.long)
+    attn_mask[1, 15:] = 0
+    q_spans = [(2, 6), (1, 5)]
+    o_spans = [[(7, 10), (11, 14), (14, 17)], [(6, 9), (10, 14)]]
+    q_types = torch.tensor([TYPE_CHOICE, TYPE_NOUL], dtype=torch.long)
+
+    with torch.no_grad():
+        out_graft = graft.forward_decisions(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=q_types,
+        )
+        out_ref = ref_model.forward_decisions(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=q_types,
+        )
+
+    assert out_graft["has_media"] is False
+    assert graft.gemma4_vision.calls == 0
+    assert graft.gemma4_audio.calls == 0
+    max_diff = float((out_graft["logits"] - out_ref["logits"]).abs().max().item())
+    assert max_diff == 0.0, f"Pure-text diff vs unwrapped Herb-150M was {max_diff} != 0.0"
+
+    # Also prove calibrated text logits match 0.000000 max abs diff
+    with torch.no_grad():
+        cal_g = graft.forward_decisions(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=q_types,
+            apply_calibration=True,
+        )["logits"]
+        cal_r = ref_model.forward_decisions(
+            input_ids=input_ids,
+            attention_mask=attn_mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=q_types,
+            apply_calibration=True,
+        )["logits"]
+    assert float((cal_g - cal_r).abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_zero_gradient_on_frozen_herb150m_across_stage1_and_stage2() -> None:
+    graft, _, _ = _build_tiny_graft(seed=202)
+
+    input_ids = torch.randint(1, 250, (1, 16), dtype=torch.long)
+    pos_grid = _make_grid_pos(6, 6)
+    pv_1 = torch.randn(1, 36, 12)
+    pv_2 = torch.randn(2, 36, 12)
+    pos_2 = torch.stack([pos_grid, pos_grid], dim=0)
+    aud_feat = torch.randn(1, 10, 16)
+    aud_mask = torch.ones((1, 10), dtype=torch.bool)
+    aud_mask[0, 8:] = False
+
+    def _assert_base_frozen(stage_name: str, expect_lora_grads: bool) -> None:
+        graft.configure_training_stage(stage_name)  # type: ignore[arg-type]
+        assert audit_zero_wd_names(graft.build_optimizer_param_groups()) == []
+        base_snapshot = {
+            n: p.detach().clone()
+            for n, p in graft.named_parameters()
+            if n.startswith("head.") or (n.startswith("backbone.") and not n.endswith((".lora_A", ".lora_B")))
+        }
+        optim = torch.optim.AdamW(graft.build_optimizer_param_groups(lr_proj=1e-2, lr_box=1e-2, lr_lora=1e-2))
+        optim.zero_grad(set_to_none=True)
+
+        # Single-image VQA + Multi-image VQA + Audio + Joint Omni + Spatial Box
+        l_v1 = graft.forward_decisions(
+            input_ids=input_ids,
+            question_spans=[(1, 5)],
+            option_spans=[[(6, 9), (10, 14)]],
+            q_types=torch.tensor([TYPE_NOUL]),
+            pixel_values=pv_1,
+            image_position_ids=pos_grid.unsqueeze(0),
+        )["logits"].sum()
+        l_v2 = graft.forward_decisions(
+            input_ids=input_ids,
+            question_spans=[(1, 5)],
+            option_spans=[[(6, 9), (10, 14)]],
+            q_types=torch.tensor([TYPE_CHOICE]),
+            pixel_values=pv_2,
+            image_position_ids=pos_2,
+        )["logits"].sum()
+        l_aud = graft.forward_decisions(
+            input_ids=input_ids,
+            question_spans=[(1, 5)],
+            option_spans=[[(6, 9), (10, 14)]],
+            q_types=torch.tensor([TYPE_SCORE]),
+            input_features=aud_feat,
+            input_features_mask=aud_mask,
+        )["logits"].sum()
+        l_omni = graft.forward_decisions(
+            input_ids=input_ids,
+            question_spans=[(1, 5)],
+            option_spans=[[(6, 9), (10, 14)]],
+            q_types=torch.tensor([TYPE_CHOICE]),
+            pixel_values=pv_1,
+            image_position_ids=pos_grid.unsqueeze(0),
+            input_features=aud_feat,
+            input_features_mask=aud_mask,
+        )["logits"].sum()
+        box_out = graft.forward_box(
+            input_ids=input_ids,
+            pixel_values=pv_2,
+            image_position_ids=pos_2,
+            media_keys=["scene", "exemplar"],
+            target_box_key="scene",
+            question_span=(1, 5),
+        )
+        l_box = compute_spatial_box_v3_loss(box_out, [0.1, 0.2, 0.7, 0.8], present=True)["loss"]
+
+        (l_v1 + l_v2 + l_aud + l_omni + l_box).backward()
+
+        # Every frozen Herb-150M base parameter & decision head MUST have grad is None!
+        for n, p in graft.named_parameters():
+            if n in base_snapshot:
+                assert p.grad is None, f"Frozen parameter {n} received unexpected gradient in {stage_name}"
+
+        assert graft.vision_proj is not None and any(p.grad is not None and p.grad.abs().sum() > 0 for p in graft.vision_proj.parameters())
+        assert graft.audio_proj is not None and any(p.grad is not None and p.grad.abs().sum() > 0 for p in graft.audio_proj.parameters())
+        assert graft.box_head is not None and any(p.grad is not None and p.grad.abs().sum() > 0 for p in graft.box_head.parameters())
+
+        lora_grads = [p.grad for n, p in graft.backbone.named_parameters() if n.endswith((".lora_A", ".lora_B"))]
+        if expect_lora_grads:
+            assert any(g is not None and g.abs().sum() > 0 for g in lora_grads)
+        else:
+            assert all(g is None for g in lora_grads)
+
+        optim.step()
+        for n, prev in base_snapshot.items():
+            cur = dict(graft.named_parameters())[n]
+            assert torch.equal(cur.detach(), prev), f"Frozen Herb-150M weight {n} mutated after step in {stage_name}!"
+
+    _assert_base_frozen("stage1_projector", expect_lora_grads=False)
+    _assert_base_frozen("stage2_modality_lora", expect_lora_grads=True)
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_single_checkpoint_save_and_reload_exact_parity(tmp_path: Path) -> None:
+    graft, _, _ = _build_tiny_graft(seed=303)
+    graft.eval()
+
+    ckpt_dir = tmp_path / "unified_graft"
+    graft.save_pretrained(ckpt_dir)
+
+    assert (ckpt_dir / "config.json").is_file()
+    assert (ckpt_dir / "model.safetensors").is_file()
+    assert not (ckpt_dir / "joint_head.safetensors").exists()
+
+    # Verify all 7 Rust config.rs required prefix groups exist in flat model.safetensors
+    with safe_open(str(ckpt_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+    for required_prefix in ("backbone.", "gemma4_vision.", "gemma4_audio.", "vision_proj.", "audio_proj.", "box_head.", "modality_cal.", "head."):
+        assert any(k.startswith(required_prefix) for k in keys), f"Missing {required_prefix} in unified model.safetensors"
+
+    def _bb_factory(cfg: Herb150mGe2GraftConfig) -> nn.Module:
+        return _MiniUltrabertModel(
+            _MiniUltrabertConfig(
+                vocab_size=cfg.vocab_size,
+                hidden_size=cfg.text_hidden_size,
+                intermediate_size=cfg.intermediate_size,
+                num_hidden_layers=cfg.num_hidden_layers,
+                num_attention_heads=cfg.num_attention_heads,
+            )
+        )
+
+    reloaded = Herb150mGe2Graft.from_pretrained(
+        ckpt_dir,
+        backbone_factory=_bb_factory,
+        vision_factory=lambda cfg: _MiniGemma4Vision(vis_dim=cfg.vision_hidden_size, in_dim=12, pooling_k=3),
+        audio_factory=lambda cfg: _MiniGemma4Audio(in_dim=16, hidden_dim=cfg.audio_hidden_size, output_proj_dims=cfg.audio_output_dim),
+    )
+    reloaded.eval()
+
+    input_ids = torch.randint(1, 250, (1, 16), dtype=torch.long)
+    pos_grid = _make_grid_pos(6, 6).unsqueeze(0)
+    pv = torch.randn(1, 36, 12)
+    aud_feat = torch.randn(1, 8, 16)
+    aud_mask = torch.ones((1, 8), dtype=torch.bool)
+    q_s = [(1, 5)]
+    o_s = [[(6, 9), (10, 14)]]
+    qt = torch.tensor([TYPE_CHOICE])
+
+    with torch.no_grad():
+        # Pure-text parity
+        t1 = graft.forward_decisions(input_ids=input_ids, question_spans=q_s, option_spans=o_s, q_types=qt)["logits"]
+        t2 = reloaded.forward_decisions(input_ids=input_ids, question_spans=q_s, option_spans=o_s, q_types=qt)["logits"]
+        assert float((t1 - t2).abs().max().item()) == 0.0
+
+        # Vision parity
+        v1 = graft.forward_decisions(input_ids=input_ids, question_spans=q_s, option_spans=o_s, q_types=qt, pixel_values=pv, image_position_ids=pos_grid)["logits"]
+        v2 = reloaded.forward_decisions(input_ids=input_ids, question_spans=q_s, option_spans=o_s, q_types=qt, pixel_values=pv, image_position_ids=pos_grid)["logits"]
+        assert float((v1 - v2).abs().max().item()) == 0.0
+
+        # Audio parity
+        a1 = graft.forward_decisions(input_ids=input_ids, question_spans=q_s, option_spans=o_s, q_types=qt, input_features=aud_feat, input_features_mask=aud_mask)["logits"]
+        a2 = reloaded.forward_decisions(input_ids=input_ids, question_spans=q_s, option_spans=o_s, q_types=qt, input_features=aud_feat, input_features_mask=aud_mask)["logits"]
+        assert float((a1 - a2).abs().max().item()) == 0.0
+
+        # Box parity
+        b1 = graft.forward_box(input_ids=input_ids, pixel_values=pv, image_position_ids=pos_grid, target_box_key="img_0", question_span=(1, 5))["box"]
+        b2 = reloaded.forward_box(input_ids=input_ids, pixel_values=pv, image_position_ids=pos_grid, target_box_key="img_0", question_span=(1, 5))["box"]
+        assert float((b1 - b2).abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_shared_state_block_diagonal_add_and_reorder_invariance() -> None:
+    graft, _, _ = _build_tiny_graft(seed=404)
+    graft.eval()
+
+    prefix_ids = torch.randint(1, 250, (1, 10), dtype=torch.long)
+    q0 = torch.randint(1, 250, (1, 12), dtype=torch.long)
+    q1 = torch.randint(1, 250, (1, 14), dtype=torch.long)
+    q2 = torch.randint(1, 250, (1, 11), dtype=torch.long)
+
+    q_meta = [
+        (q0, (0, 4), [(4, 8), (8, 12)], TYPE_NOUL),
+        (q1, (1, 5), [(5, 9), (9, 12), (12, 14)], TYPE_CHOICE),
+        (q2, (0, 3), [(3, 6), (6, 9), (9, 11)], TYPE_SCORE),
+    ]
+    pv = torch.randn(1, 36, 12)
+    pos_grid = _make_grid_pos(6, 6).unsqueeze(0)
+    aud_feat = torch.randn(1, 6, 16)
+    aud_mask = torch.ones((1, 6), dtype=torch.bool)
+
+    for use_media in (False, True):
+        media_kw = (
+            {"pixel_values": pv, "image_position_ids": pos_grid, "input_features": aud_feat, "input_features_mask": aud_mask}
+            if use_media
+            else {}
+        )
+        with torch.no_grad():
+            # 1q independent baselines
+            indep_logits = []
+            for q_ids, qs, os_, qt in q_meta:
+                out_1 = graft.forward_shared_state_decisions(
+                    prefix_input_ids=prefix_ids,
+                    q_input_ids_list=[q_ids],
+                    question_spans=[qs],
+                    option_spans=[os_],
+                    q_types=torch.tensor([qt]),
+                    **media_kw,
+                )
+                indep_logits.append(out_1["logits"][0, : len(os_)])
+
+            # Add invariance: packed 2q vs 3q
+            out_2q = graft.forward_shared_state_decisions(
+                prefix_input_ids=prefix_ids,
+                q_input_ids_list=[q_meta[0][0], q_meta[1][0]],
+                question_spans=[q_meta[0][1], q_meta[1][1]],
+                option_spans=[q_meta[0][2], q_meta[1][2]],
+                q_types=torch.tensor([q_meta[0][3], q_meta[1][3]]),
+                **media_kw,
+            )
+            out_3q = graft.forward_shared_state_decisions(
+                prefix_input_ids=prefix_ids,
+                q_input_ids_list=[m[0] for m in q_meta],
+                question_spans=[m[1] for m in q_meta],
+                option_spans=[m[2] for m in q_meta],
+                q_types=torch.tensor([m[3] for m in q_meta]),
+                **media_kw,
+            )
+            # Reorder invariance: [q2, q0, q1]
+            perm = [2, 0, 1]
+            out_reord = graft.forward_shared_state_decisions(
+                prefix_input_ids=prefix_ids,
+                q_input_ids_list=[q_meta[i][0] for i in perm],
+                question_spans=[q_meta[i][1] for i in perm],
+                option_spans=[q_meta[i][2] for i in perm],
+                q_types=torch.tensor([q_meta[i][3] for i in perm]),
+                **media_kw,
+            )
+
+        for qi in range(2):
+            k_i = len(q_meta[qi][2])
+            assert float((out_2q["logits"][qi, :k_i] - indep_logits[qi]).abs().max().item()) < 1e-5
+        for qi in range(3):
+            k_i = len(q_meta[qi][2])
+            assert float((out_3q["logits"][qi, :k_i] - indep_logits[qi]).abs().max().item()) < 1e-5
+        for new_idx, orig_idx in enumerate(perm):
+            k_i = len(q_meta[orig_idx][2])
+            assert float((out_reord["logits"][new_idx, :k_i] - indep_logits[orig_idx]).abs().max().item()) < 1e-5
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_graft_weights_from_herb150m_and_eg2_bundles(tmp_path: Path) -> None:
+    donor, _, _ = _build_tiny_graft(seed=505)
+    target, _, _ = _build_tiny_graft(seed=606)
+
+    h_dir = tmp_path / "herb150m"
+    h_dir.mkdir()
+    bb_sd = {k: v.detach().cpu() for k, v in donor.backbone.state_dict().items() if not k.endswith((".lora_A", ".lora_B"))}
+    save_file(bb_sd, str(h_dir / "model.safetensors"))
+    save_file({k: v.detach().cpu() for k, v in donor.head.state_dict().items()}, str(h_dir / "joint_head.safetensors"))
+    (h_dir / "decision_config.json").write_text(json.dumps({"cal_a": [0.27, -0.14, 0.34], "cal_b": [-0.04, 0.31, 0.0]}))
+
+    eg2_dir = tmp_path / "eg2" / "backbone"
+    eg2_dir.mkdir(parents=True)
+    eg2_sd = {}
+    for k, v in donor.gemma4_vision.state_dict().items():
+        eg2_sd[f"vision_tower.{k}"] = v.detach().cpu()
+    for k, v in donor.gemma4_audio.state_dict().items():
+        eg2_sd[f"audio_tower.{k}"] = v.detach().cpu()
+    save_file(eg2_sd, str(eg2_dir / "model.safetensors"))
+
+    stats = graft_weights_from_150m_and_eg2(target, herb150m_dir=h_dir, eg2_dir=tmp_path / "eg2")
+    assert stats["backbone_tensors_loaded"] == len(bb_sd)
+    assert stats["vision_tensors_loaded"] > 0
+    assert stats["audio_tensors_loaded"] > 0
+    assert target.config.cal_a == [0.27, -0.14, 0.34]
+    for k, dv in bb_sd.items():
+        assert torch.equal(target.backbone.state_dict()[k], dv)
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_cobatched_pure_text_and_multimodal_save_reload_bit_invariance(tmp_path: Path) -> None:
+    """Prove pure-text readout + ScalarMix + cal_a/b stay 0.000000 invariant even when co-batched after Stage 1+2."""
+    graft, ref_bb, ref_head = _build_tiny_graft(seed=707)
+    ref_cfg = copy.deepcopy(graft.config)
+    ref_cfg.has_vision = False
+    ref_cfg.has_audio = False
+    ref_cfg.has_box_head = False
+    ref_cfg.modality_lora = ModalityLoRAConfig(rank=0, alpha=0.0)
+    ref_model = Herb150mGe2Graft(ref_cfg, backbone=ref_bb, decision_head=ref_head, attach_lora=False)
+    ref_model.eval()
+
+    pos_grid = _make_grid_pos(6, 6).unsqueeze(0)
+    pv = torch.randn(1, 36, 12)
+    aud_feat = torch.randn(1, 8, 16)
+    aud_mask = torch.ones((1, 8), dtype=torch.bool)
+    train_ids = torch.randint(1, 250, (1, 14), dtype=torch.long)
+
+    # Train BOTH Stage 1 (projectors + box_head) AND Stage 2 (ModalityLoRALinear + projectors)
+    for stage_name in ("stage1_projector", "stage2_modality_lora"):
+        graft.configure_training_stage(stage_name)  # type: ignore[arg-type]
+        assert not any(p.requires_grad for p in graft.head.parameters())
+        assert not graft.modality_cal.cal_a.requires_grad
+        assert not graft.modality_cal.cal_b.requires_grad
+        opt = torch.optim.AdamW(graft.build_optimizer_param_groups(lr_proj=5e-3, lr_box=5e-3, lr_lora=5e-3))
+        opt.zero_grad(set_to_none=True)
+        out_m = graft.forward_decisions(
+            input_ids=train_ids,
+            question_spans=[(1, 5)],
+            option_spans=[[(6, 9), (10, 13)]],
+            q_types=torch.tensor([TYPE_CHOICE]),
+            pixel_values=pv,
+            image_position_ids=pos_grid,
+            input_features=aud_feat,
+            input_features_mask=aud_mask,
+        )
+        loss = F.cross_entropy(out_m["logits"], torch.tensor([1], dtype=torch.long))
+        loss.backward()
+        opt.step()
+
+    # Mutate multimodal calibrators independently while leaving pure-text cal_a/cal_b untouched
+    with torch.no_grad():
+        graft.modality_cal.vision_cal_a.copy_(torch.tensor([0.6, 0.2, -0.3]))
+        graft.modality_cal.audio_cal_a.copy_(torch.tensor([0.4, 0.1, 0.5]))
+        graft.modality_cal.omni_cal_a.copy_(torch.tensor([0.5, 0.3, 0.1]))
+    graft.eval()
+
+    ckpt_dir = tmp_path / "trained_single_ckpt"
+    graft.save_pretrained(ckpt_dir)
+
+    reloaded = Herb150mGe2Graft.from_pretrained(
+        ckpt_dir,
+        backbone_factory=lambda cfg: _MiniUltrabertModel(
+            _MiniUltrabertConfig(
+                vocab_size=cfg.vocab_size,
+                hidden_size=cfg.text_hidden_size,
+                intermediate_size=cfg.intermediate_size,
+                num_hidden_layers=cfg.num_hidden_layers,
+                num_attention_heads=cfg.num_attention_heads,
+            )
+        ),
+        vision_factory=lambda cfg: _MiniGemma4Vision(vis_dim=cfg.vision_hidden_size, in_dim=12, pooling_k=3),
+        audio_factory=lambda cfg: _MiniGemma4Audio(in_dim=16, hidden_dim=cfg.audio_hidden_size, output_proj_dims=cfg.audio_output_dim),
+    )
+    reloaded.eval()
+
+    # Co-batched mixed request batch: has_media_mask = [False, True, False, True]
+    t0_ids = torch.randint(1, 250, (1, 16), dtype=torch.long)
+    t2_ids = torch.randint(1, 250, (1, 16), dtype=torch.long)
+    v1_ids = torch.randint(1, 250, (1, 14), dtype=torch.long)
+    a3_ids = torch.randint(1, 250, (1, 14), dtype=torch.long)
+
+    mixed_items = [
+        {"input_ids": t0_ids, "question_span": (1, 5), "option_spans": [(6, 9), (10, 14)], "q_type": TYPE_CHOICE},
+        {
+            "input_ids": v1_ids,
+            "question_span": (1, 5),
+            "option_spans": [(6, 9), (10, 13)],
+            "q_type": TYPE_NOUL,
+            "pixel_values": pv,
+            "image_position_ids": pos_grid,
+        },
+        {"input_ids": t2_ids, "question_span": (2, 6), "option_spans": [(7, 10), (11, 15)], "q_type": TYPE_NOUL},
+        {
+            "input_ids": a3_ids,
+            "question_span": (1, 4),
+            "option_spans": [(5, 8), (9, 12)],
+            "q_type": TYPE_SCORE,
+            "input_features": aud_feat,
+            "input_features_mask": aud_mask,
+        },
+    ]
+
+    reloaded.gemma4_vision.calls = 0
+    reloaded.gemma4_audio.calls = 0
+    with torch.no_grad():
+        cobatch_out = reloaded.forward_cobatched_decisions(mixed_items, apply_calibration=True)
+        # Pure-text pinned reference on items [0, 2]
+        ref_pure = ref_model.forward_decisions(
+            input_ids=torch.cat([t0_ids, t2_ids], dim=0),
+            attention_mask=torch.ones((2, 16), dtype=torch.long),
+            question_spans=[(1, 5), (2, 6)],
+            option_spans=[[(6, 9), (10, 14)], [(7, 10), (11, 15)]],
+            q_types=torch.tensor([TYPE_CHOICE, TYPE_NOUL]),
+            apply_calibration=True,
+        )
+
+    assert cobatch_out["has_media_mask"].tolist() == [False, True, False, True]
+    assert reloaded.gemma4_vision.calls == 1
+    assert reloaded.gemma4_audio.calls == 1
+
+    # Pure-text items [0, 2] in mixed batch MUST match unwrapped Herb-150M 0.000000 on BOTH logits & probs!
+    for pure_batch_i, mixed_i in enumerate((0, 2)):
+        assert float((cobatch_out["raw_logits"][mixed_i] - ref_pure["raw_logits"][pure_batch_i]).abs().max().item()) == 0.0
+        assert float((cobatch_out["calibrated_logits"][mixed_i] - ref_pure["calibrated_logits"][pure_batch_i]).abs().max().item()) == 0.0
+        assert float((cobatch_out["probs"][mixed_i] - ref_pure["probs"][pure_batch_i]).abs().max().item()) == 0.0
+
+    # Pure-text-only batch triggers ZERO modal encoder calls
+    reloaded.gemma4_vision.calls = 0
+    reloaded.gemma4_audio.calls = 0
+    with torch.no_grad():
+        _ = reloaded.forward_cobatched_decisions([mixed_items[0], mixed_items[2]], apply_calibration=True)
+    assert reloaded.gemma4_vision.calls == 0
+    assert reloaded.gemma4_audio.calls == 0
+
+
+# ---------------------------------------------------------------------------
+# Zero-Torch CLI Contract Tests (`--plan-only` and `--preflight-audit`)
+# ---------------------------------------------------------------------------
+
+
+def _write_min_holdouts(tmp_path: Path) -> dict[str, Path]:
+    ef = tmp_path / "eval_firewall_v1.json"
+    f1k = tmp_path / "fixed-1k.jsonl"
+    sg = tmp_path / "sealed_gate.jsonl"
+    cm = tmp_path / "cert_manifest.jsonl"
+    ef.write_text(json.dumps([{"id": "blocked_ef_1", "state": "sealed ef state", "question": "Blocked q?"}]) + "\n")
+    f1k.write_text(json.dumps({"id": "blocked_f1k_1", "state": "fixed1k state", "question": "Fixed1k q?"}) + "\n")
+    sg.write_text(json.dumps({"id": "blocked_sg_1", "state": "sealed gate state", "question": "Sealed gate q?"}) + "\n")
+    cm.write_text(json.dumps({"id": "blocked_cm_1", "state": "cert v2 state", "question": "Cert q?"}) + "\n")
+    return {"eval_firewall": ef, "fixed1k": f1k, "sealed_gate": sg, "cert_manifest": cm}
+
+
+def test_cli_plan_only_zero_torch(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    rc = graft_cli.main(["--plan-only", "--out-dir", str(tmp_path / "out")])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["schema_version"] == "herb.herb150m_ge2_graft_plan.v1"
+    assert out["stages"] == ["stage1_projector", "stage2_modality_lora"]
+    assert out["pure_text_invariant"]["expected_max_abs_diff_vs_herb150m"] == 0.0
+
+
+def test_cli_preflight_audit_pass_and_fail_closed_zero_torch(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    h = _write_min_holdouts(tmp_path)
+    fake_vqa = tmp_path / "qwen4_vqa_clean.parquet"
+    fake_vqa.write_bytes(b"PAR1_SYNTHETIC_PARQUET_STUB")
+
+    fake_audit = {
+        "files": [str(fake_vqa)],
+        "admitted": 42,
+        "admitted_before_cap": 43,
+        "admitted_after_cap": 42,
+        "dropped_by_cap": 0,
+        "dropped": 1,
+        "dropped_by_reason": {"eval_firewall_match": 1},
+        "admitted_before_cap_by_source": {"the_cauldron": 43},
+        "admitted_after_cap_by_source": {"the_cauldron": 42},
+        "dropped_by_cap_by_source": {"the_cauldron": 0},
+        "by_source": {"the_cauldron": {"admitted_after_cap": 42}},
+    }
+    fake_rows = [{"id": "clean_1", "source": "the_cauldron"}]
+
+    with (
+        mock.patch.object(graft_cli, "resolve_parquet_files", return_value=[fake_vqa]),
+        mock.patch.object(graft_cli, "load_qwen4_kd_parquet_rows", return_value=(fake_rows, fake_audit)),
+    ):
+        rc_ok = graft_cli.main(
+            [
+                "--preflight-audit",
+                "--vqa-kd-parquet",
+                str(fake_vqa),
+                "--eval-firewall",
+                str(h["eval_firewall"]),
+                "--fixed1k",
+                str(h["fixed1k"]),
+                "--sealed-gate",
+                str(h["sealed_gate"]),
+                "--cert-manifest",
+                str(h["cert_manifest"]),
+            ]
+        )
+        assert rc_ok == 0
+        rep_ok = json.loads(capsys.readouterr().out)
+        assert rep_ok["gate_pass"] is True
+        assert len(rep_ok["registry_digests"]) == 4
+        assert str(fake_vqa) in rep_ok["input_files_sha256"]
+        assert rep_ok["admitted_after_cap_by_source"] == {"the_cauldron": 42}
+
+        rc_bad = graft_cli.main(
+            [
+                "--preflight-audit",
+                "--allow-unprotected-no-firewall",
+                "--vqa-kd-parquet",
+                str(fake_vqa),
+            ]
+        )
+        assert rc_bad == 2
+        rep_bad = json.loads(capsys.readouterr().out)
+        assert rep_bad["gate_pass"] is False
+        assert "unprotected_no_firewall_override_forbidden" in rep_bad["gate_failure_reasons"]
+
+
+def test_cli_preflight_audit_real_parquet_when_pyarrow_present(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    h = _write_min_holdouts(tmp_path)
+    vqa_p = tmp_path / "real_vqa_sample.parquet"
+    rows = [
+        {
+            "id": "blocked_f1k_1",
+            "source": "the_cauldron",
+            "modality": "vision",
+            "kd_mode": "1tok_logprob",
+            "valid_mass": 0.99,
+            "state": "fixed1k state",
+            "questions": json.dumps({"q1": {"type": "noul", "instructions": "Blocked?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q1": {"label": "true"}}),
+            "image_bytes": b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+        },
+        {
+            "id": "clean_vqa_99",
+            "source": "the_cauldron",
+            "modality": "vision",
+            "kd_mode": "1tok_logprob",
+            "valid_mass": 0.99,
+            "state": "clean state",
+            "questions": json.dumps({"q1": {"type": "noul", "instructions": "Clean?", "criteria": {"false": "No", "true": "Yes"}}}),
+            "gold": json.dumps({"q1": {"label": "true"}}),
+            "image_bytes": b"\x89PNG\r\n\x1a\n" + b"\x11" * 32,
+        },
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), str(vqa_p))
+
+    rc = graft_cli.main(
+        [
+            "--preflight-audit",
+            "--vqa-kd-parquet",
+            str(vqa_p),
+            "--eval-firewall",
+            str(h["eval_firewall"]),
+            "--fixed1k",
+            str(h["fixed1k"]),
+            "--sealed-gate",
+            str(h["sealed_gate"]),
+            "--cert-manifest",
+            str(h["cert_manifest"]),
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(capsys.readouterr().out)
+    assert rep["gate_pass"] is True
+    assert rep["admitted_after_cap"] == 1
+    assert rep["dropped"] == 1
+    assert rep["admitted_after_cap_by_source"] == {"the_cauldron": 1}
+
+
+def test_real_gemma4_vision_and_audio_shape_smoke() -> None:
+    if not _HAS_TORCH:
+        pytest.skip("torch not installed")
+    try:
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4AudioConfig, Gemma4VisionConfig
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4AudioModel, Gemma4VisionModel
+    except ImportError:
+        pytest.skip("transformers without Gemma4 modules")
+
+    t_cfg = _MiniUltrabertConfig(vocab_size=128, hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4)
+    vis_cfg = Gemma4VisionConfig(
+        hidden_size=48,
+        intermediate_size=96,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=12,
+        patch_size=4,
+        pooling_kernel_size=3,
+        default_output_length=4,
+        position_embedding_size=128,
+    )
+    aud_cfg = Gemma4AudioConfig(
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        output_proj_dims=64,
+        subsampling_conv_channels=[16, 8],
+        conv_kernel_size=3,
+        attention_chunk_size=4,
+        attention_context_left=4,
+        attention_context_right=0,
+    )
+    graft_cfg = Herb150mGe2GraftConfig.from_component_configs(
+        t_cfg,
+        vis_cfg,
+        aud_cfg,
+        {"head_width": 16, "sab_heads": 2, "sab_ffn": 32, "scalar_mix_stride": 1},
+        box_head_dim=16,
+        modality_lora=ModalityLoRAConfig(rank=4, alpha=4.0),
+    )
+    graft = Herb150mGe2Graft(
+        graft_cfg,
+        backbone=_MiniUltrabertModel(t_cfg),
+        gemma4_vision=Gemma4VisionModel(vis_cfg),
+        gemma4_audio=Gemma4AudioModel(aud_cfg),
+        attach_lora=True,
+    )
+    graft.eval()
+
+    pv = torch.randn(1, 36, 3 * 4 * 4)
+    pos = _make_grid_pos(6, 6).unsqueeze(0)
+    aud_in = torch.randn(1, 16, 16)
+    aud_m = torch.ones((1, 16), dtype=torch.bool)
+    ids = torch.randint(1, 120, (1, 12), dtype=torch.long)
+
+    with torch.no_grad():
+        box_res = graft.forward_box(
+            input_ids=ids,
+            pixel_values=pv,
+            image_position_ids=pos,
+            target_box_key="img_0",
+            question_span=(1, 4),
+        )
+        dec_res = graft.forward_decisions(
+            input_ids=ids,
+            question_spans=[(1, 4)],
+            option_spans=[[(5, 8), (8, 11)]],
+            q_types=torch.tensor([TYPE_CHOICE]),
+            pixel_values=pv,
+            image_position_ids=pos,
+            input_features=aud_in,
+            input_features_mask=aud_m,
+        )
+    assert box_res["box"].shape == (4,)
+    assert dec_res["logits"].shape == (1, 2)
