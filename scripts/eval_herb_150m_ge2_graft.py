@@ -67,9 +67,12 @@ from testforge.modeling.herb_150m_ge2_graft import (  # noqa: E402
 from testforge.modeling.heads import HybridSetAttentionHead  # noqa: E402
 from testforge.training.qwen4_kd_recipe import _maybe_json_mapping, qwen4_kd_row_to_vision_record  # noqa: E402
 from train_herb_150m_ge2_graft import (  # noqa: E402
+    _checkpoint_binding_digests,
     _decode_pil_images,
     _tokenize_decision_sequence,
+    compute_split_receipt_sha256,
     partition_photo_box_train_dev_disjoint,
+    verify_checkpoint_photo_box_split_receipt,
     verify_photo_split_disjointness,
 )
 
@@ -927,6 +930,19 @@ def score_audio_sealed_graft(
     }
 
 
+def _rebind_split_receipt_for_calibrated_ckpt(ckpt_dir: Path) -> None:
+    """Refresh checkpoint binding hashes on ``photo_box_split_receipt.json`` after calibration save."""
+    receipt_path = ckpt_dir / "photo_box_split_receipt.json"
+    if not receipt_path.is_file():
+        return
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    cfg_sha, sd_sha = _checkpoint_binding_digests(ckpt_dir)
+    receipt["checkpoint_config_sha256"] = cfg_sha
+    receipt["checkpoint_safetensors_sha256"] = sd_sha
+    receipt["split_receipt_sha256"] = compute_split_receipt_sha256(receipt)
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
 def evaluate_photo_box_dev_transfer(
     *,
     photo_box_dev_parquet: Path | None,
@@ -935,60 +951,112 @@ def evaluate_photo_box_dev_transfer(
     real_dir: Path,
     real_recs: Sequence[Mapping[str, Any]],
     scorer_fn: Any,
+    ckpt_dir: Path | None = None,
+    certification_mode: bool = True,
     dev_pos: int = 120,
     dev_neg: int = 80,
     seed: int = 20261219,
 ) -> dict[str, Any] | None:
-    """Evaluate strictly disjoint ``photo_box_dev`` -> frozen ``tau_photo_dev_0fp`` -> ``real_box_cert_v2`` transfer."""
+    """Evaluate strictly disjoint ``photo_box_dev`` -> frozen ``tau_photo_dev_0fp`` -> ``real_box_cert_v2`` transfer.
+
+    In ``certification_mode=True``, requires ``photo_box_dev_parquet`` backed by the
+    checkpoint's training-produced ``photo_box_split_receipt.json`` (matching checkpoint
+    binding, dev/train Parquet SHA-256s, and zero overlap with ``effective_train_family_hashes``),
+    failing closed otherwise. Local re-carves or unreceipted dev splits are allowed ONLY
+    when ``certification_mode=False`` and are flagged ``diagnostic_only_unverified_split=True``
+    with ``cert_valid=False``.
+    """
     import pyarrow.parquet as pq
+
+    if photo_box_dev_parquet is None and photo_box_parquet is None:
+        return None
 
     train_audit: dict[str, Any] | None = None
     dev_rows: list[dict[str, Any]] = []
-    if photo_box_dev_parquet is not None and photo_box_dev_parquet.is_file():
+    if certification_mode:
+        if photo_box_dev_parquet is None or not photo_box_dev_parquet.is_file():
+            raise ValueError(
+                "Certification mode requires --photo-box-dev-parquet backed by checkpoint photo_box_split_receipt.json; "
+                "local re-carving from --photo-box-parquet is diagnostic-only."
+            )
+        if ckpt_dir is None:
+            raise ValueError(
+                "Certification mode requires ckpt_dir containing training-produced photo_box_split_receipt.json."
+            )
         t_dev = pq.read_table(str(photo_box_dev_parquet))
         for ridx in range(len(t_dev)):
             r = {c: t_dev[c][ridx].as_py() for c in t_dev.column_names}
             r["_pack_dir"] = str(photo_box_dev_parquet.parent)
             dev_rows.append(r)
-        dev_source = str(photo_box_dev_parquet)
         base_dir = photo_box_dev_parquet.parent
-        if photo_box_parquet is not None and photo_box_parquet.is_file():
-            t_tr = pq.read_table(str(photo_box_parquet))
-            train_rows = []
-            for ridx in range(len(t_tr)):
-                r = {c: t_tr[c][ridx].as_py() for c in t_tr.column_names}
-                r["_pack_dir"] = str(photo_box_parquet.parent)
-                train_rows.append(r)
-            train_audit = verify_photo_split_disjointness(
-                train_rows,
-                dev_rows,
-                name_a="photo_box_train",
-                name_b="photo_box_dev",
-                base_dir_a=photo_box_parquet.parent,
-                base_dir_b=base_dir,
-                raise_on_overlap=True,
-            )
-    elif photo_box_parquet is not None and photo_box_parquet.is_file():
-        t_all = pq.read_table(str(photo_box_parquet))
-        all_rows = []
-        for ridx in range(len(t_all)):
-            r = {c: t_all[c][ridx].as_py() for c in t_all.column_names}
-            r["_pack_dir"] = str(photo_box_parquet.parent)
-            all_rows.append(r)
-        train_rows, dev_rows, split_audit = partition_photo_box_train_dev_disjoint(
-            all_rows,
-            dev_pos=int(dev_pos),
-            dev_neg=int(dev_neg),
-            seed=int(seed),
-            base_dir=photo_box_parquet.parent,
-            blocked_rows=real_cases,
-            blocked_base_dir=real_dir,
+        dev_source = str(photo_box_dev_parquet)
+        provenance = verify_checkpoint_photo_box_split_receipt(
+            ckpt_dir=ckpt_dir,
+            dev_parquet=photo_box_dev_parquet,
+            dev_rows=dev_rows,
+            dev_base_dir=base_dir,
+            train_parquet=photo_box_parquet,
         )
-        train_audit = split_audit
-        dev_source = f"partitioned:{photo_box_parquet}"
-        base_dir = photo_box_parquet.parent
+        train_audit = {"mode": "checkpoint_split_receipt_verified", **provenance}
+        cert_valid = True
+        diagnostic_only = False
     else:
-        return None
+        cert_valid = False
+        diagnostic_only = True
+        if photo_box_dev_parquet is not None and photo_box_dev_parquet.is_file():
+            t_dev = pq.read_table(str(photo_box_dev_parquet))
+            for ridx in range(len(t_dev)):
+                r = {c: t_dev[c][ridx].as_py() for c in t_dev.column_names}
+                r["_pack_dir"] = str(photo_box_dev_parquet.parent)
+                dev_rows.append(r)
+            dev_source = str(photo_box_dev_parquet)
+            base_dir = photo_box_dev_parquet.parent
+            if photo_box_parquet is not None and photo_box_parquet.is_file():
+                t_tr = pq.read_table(str(photo_box_parquet))
+                train_rows = []
+                for ridx in range(len(t_tr)):
+                    r = {c: t_tr[c][ridx].as_py() for c in t_tr.column_names}
+                    r["_pack_dir"] = str(photo_box_parquet.parent)
+                    train_rows.append(r)
+                train_audit = verify_photo_split_disjointness(
+                    train_rows,
+                    dev_rows,
+                    name_a="photo_box_train",
+                    name_b="photo_box_dev",
+                    base_dir_a=photo_box_parquet.parent,
+                    base_dir_b=base_dir,
+                    raise_on_overlap=True,
+                )
+            reason = "unverified_standalone_dev_parquet_without_checkpoint_receipt"
+        elif photo_box_parquet is not None and photo_box_parquet.is_file():
+            t_all = pq.read_table(str(photo_box_parquet))
+            all_rows = []
+            for ridx in range(len(t_all)):
+                r = {c: t_all[c][ridx].as_py() for c in t_all.column_names}
+                r["_pack_dir"] = str(photo_box_parquet.parent)
+                all_rows.append(r)
+            _train_rows, dev_rows, split_audit = partition_photo_box_train_dev_disjoint(
+                all_rows,
+                dev_pos=int(dev_pos),
+                dev_neg=int(dev_neg),
+                seed=int(seed),
+                base_dir=photo_box_parquet.parent,
+                blocked_rows=real_cases,
+                blocked_base_dir=real_dir,
+            )
+            train_audit = split_audit
+            dev_source = f"diagnostic_recarve:{photo_box_parquet}"
+            base_dir = photo_box_parquet.parent
+            reason = "local_recarve_diagnostic_only_unverified_against_checkpoint_training"
+        else:
+            raise FileNotFoundError(
+                f"Neither photo_box_dev_parquet ({photo_box_dev_parquet}) nor photo_box_parquet ({photo_box_parquet}) exists."
+            )
+        provenance = {
+            "cert_valid": False,
+            "diagnostic_only_unverified_split": True,
+            "reason": reason,
+        }
 
     cert_audit = verify_photo_split_disjointness(
         dev_rows,
@@ -1048,12 +1116,17 @@ def evaluate_photo_box_dev_transfer(
             blk["present_recall_iou50"] = blk["gated_acc50"]
             blk["present_accept_rate"] = round(1.0 - float(blk.get("pos_abstain_rate", 0.0)), 4)
     rxp = xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    xfer["cert_valid"] = cert_valid
+    xfer["diagnostic_only_unverified_split"] = diagnostic_only
+    xfer["provenance"] = provenance
     xfer["disjointness_audit"] = {
         "dev_source": dev_source,
         "vs_real_box_cert_v2": cert_audit,
         "vs_photo_box_train": train_audit,
     }
     xfer["tau_photo_dev_0fp_summary"] = {
+        "cert_valid": cert_valid,
+        "diagnostic_only_unverified_split": diagnostic_only,
         "threshold_logit": rxp["threshold_logit"],
         "present_recall_iou50": rxp["gated_acc50"],
         "present_accept_rate": rxp["present_accept_rate"],
@@ -1076,6 +1149,12 @@ def main() -> int:
     ap.add_argument("--audio-train-parquet", type=Path, default=None)
     ap.add_argument("--photo-box-parquet", type=Path, default=None)
     ap.add_argument("--photo-box-dev-parquet", type=Path, default=None)
+    ap.add_argument(
+        "--allow-diagnostic-recarve",
+        action="store_true",
+        default=False,
+        help="Allow unverified diagnostic Photo Box dev split/re-carve (marks cert_valid=False; certification still fails closed).",
+    )
     ap.add_argument("--fit-calibrators", action="store_true", default=False)
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--out-md", type=Path, required=True)
@@ -1092,6 +1171,21 @@ def main() -> int:
 
     cal_summary: dict[str, Any] = {"fitted": False}
     if args.fit_calibrators:
+        # Verify any Photo Box split receipt against the pre-calibration checkpoint BEFORE mutating config.json / model.safetensors
+        if (args.photo_box_dev_parquet is not None) and (not args.allow_diagnostic_recarve):
+            import pyarrow.parquet as pq
+
+            t_dev_pre = pq.read_table(str(args.photo_box_dev_parquet))
+            dev_rows_pre = [{c: t_dev_pre[c][i].as_py() for c in t_dev_pre.column_names} for i in range(len(t_dev_pre))]
+            for r in dev_rows_pre:
+                r["_pack_dir"] = str(args.photo_box_dev_parquet.parent)
+            verify_checkpoint_photo_box_split_receipt(
+                ckpt_dir=args.ckpt_dir,
+                dev_parquet=args.photo_box_dev_parquet,
+                dev_rows=dev_rows_pre,
+                dev_base_dir=args.photo_box_dev_parquet.parent,
+                train_parquet=args.photo_box_parquet,
+            )
         cal_summary = fit_modality_calibrator_on_dev(
             graft,
             tokenizer,
@@ -1102,6 +1196,7 @@ def main() -> int:
         )
         cal_summary["fitted"] = True
         graft.save_pretrained(args.ckpt_dir, tokenizer_dir=args.herb150m_dir)
+        _rebind_split_receipt_for_calibrated_ckpt(args.ckpt_dir)
         inv = verify_safetensors_inventory(args.ckpt_dir)
 
     fixed1k_res = verify_fixed1k_pure_text_invariance(
@@ -1132,6 +1227,8 @@ def main() -> int:
         real_cases=real_cases,
         real_dir=real_dir,
         real_recs=real_recs,
+        ckpt_dir=args.ckpt_dir,
+        certification_mode=not bool(args.allow_diagnostic_recarve),
         scorer_fn=lambda cases, bdir: score_graft_box_cases(
             graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200
         )[1],
@@ -1150,9 +1247,15 @@ def main() -> int:
         graft, tokenizer, eg2_proc, args.cert_dir / "realworld_multimodal_v2" / "manifest.jsonl", device=dev, label=args.model_label
     )
 
+    photo_cert_ok = True if photo_dev_xfer is None else (
+        bool(photo_dev_xfer.get("cert_valid", False))
+        and not bool(photo_dev_xfer.get("diagnostic_only_unverified_split", True))
+    )
+    cert_pass = bool(inv["inventory_ok"] and fixed1k_res["parity_pass"] and photo_cert_ok)
     report = {
         "schema_version": "herb_150m_ge2_graft_cert_v1",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cert_pass": cert_pass,
         "model_label": args.model_label,
         "checkpoint_dir": str(args.ckpt_dir),
         "safetensors_inventory": inv,
@@ -1175,8 +1278,9 @@ def main() -> int:
     rx_p_str = ""
     if photo_dev_xfer is not None:
         rxp = photo_dev_xfer["tau_photo_dev_0fp_summary"]
+        prov_tag = "CERTIFIED" if photo_cert_ok else "DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT"
         rx_p_str = (
-            f" | `tau_photo_dev_0fp` (`{rxp['threshold_logit']:.3f}`) "
+            f" | `tau_photo_dev_0fp` [{prov_tag}] (`{rxp['threshold_logit']:.3f}`) "
             f"PresentRecall@IoU50 `{rxp['present_recall_iou50']*100:.2f}%`, "
             f"PresentAccept `{rxp['present_accept_rate']*100:.2f}%`, "
             f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
@@ -1187,7 +1291,7 @@ def main() -> int:
     md_lines = [
         f"# Single-Checkpoint Graft Eval Receipt — `{args.model_label}`",
         "",
-        f"- **Timestamp:** `{report['timestamp_utc']}` | **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`, `has_mm_head={inv['has_mm_head']}`)",
+        f"- **Timestamp:** `{report['timestamp_utc']}` | **Cert Pass:** `{cert_pass}` | **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`, `has_mm_head={inv['has_mm_head']}`)",
         f"- **`fixed-1k` Pure-Text Bit-Invariance (`{fixed1k_res['rows_checked']}` rows, `{fixed1k_res['questions_checked']}` Qs):** `max_raw_diff={fixed1k_res['max_abs_diff_raw_logits']}`, `max_cal_diff={fixed1k_res['max_abs_diff_calibrated_logits']}`, `max_prob_diff={fixed1k_res['max_abs_diff_probs']}`, `cobatch_max_diff={fixed1k_res['cobatched_pure_text_max_abs_diff_probs']}`, `top1_agree={fixed1k_res['exact_top1_agreement']*100:.2f}%` (`parity_pass={fixed1k_res['parity_pass']}`)",
         f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`){rx_p_str}",
         f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{px['gated_acc50']*100:.2f}%`, Absent FP `{px['absent_fp_count']}` (`CP95 UB={px['absent_fp_cp95_upper']*100:.2f}%`)",
@@ -1201,7 +1305,7 @@ def main() -> int:
     args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     args.out_md.write_text(md_text, encoding="utf-8")
     print(md_text, flush=True)
-    return 0 if (inv["inventory_ok"] and fixed1k_res["parity_pass"]) else 2
+    return 0 if cert_pass else 2
 
 
 if __name__ == "__main__":

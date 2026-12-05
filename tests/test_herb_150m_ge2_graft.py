@@ -1584,10 +1584,23 @@ def test_eval_photo_box_dev_transfer_frozen_threshold_and_cp95(tmp_path: Path) -
             )
         return out
 
+    train_rows = _mk_rows("tr", 4, 4)
+    dev_rows = _mk_rows("dev", 10, 10)
     train_pq = tmp_path / "photo_train.parquet"
     dev_pq = tmp_path / "photo_dev.parquet"
-    pq.write_table(pa.Table.from_pylist(_mk_rows("tr", 4, 4)), str(train_pq))
-    pq.write_table(pa.Table.from_pylist(_mk_rows("dev", 10, 10)), str(dev_pq))
+    pq.write_table(pa.Table.from_pylist(train_rows), str(train_pq))
+    pq.write_table(pa.Table.from_pylist(dev_rows), str(dev_pq))
+
+    graft, _, _ = _build_tiny_graft(seed=919)
+    ckpt_dir = graft.save_pretrained(tmp_path / "certified_ckpt")
+    graft_cli.write_checkpoint_photo_box_split_receipt(
+        ckpt_dir=ckpt_dir,
+        train_rows=train_rows,
+        dev_rows=dev_rows,
+        train_parquet_paths=[train_pq],
+        dev_parquet=dev_pq,
+        split_audit={"disjoint_ok": True},
+    )
 
     cert_dir = tmp_path / "real_box_cert_v2"
     cert_dir.mkdir()
@@ -1647,21 +1660,28 @@ def test_eval_photo_box_dev_transfer_frozen_threshold_and_cp95(tmp_path: Path) -
         real_cases=real_cases,
         real_dir=cert_dir,
         real_recs=real_recs,
+        ckpt_dir=ckpt_dir,
+        certification_mode=True,
         scorer_fn=_mock_dev_scorer,
         dev_pos=10,
         dev_neg=10,
     )
     assert xfer is not None
+    assert xfer["cert_valid"] is True
+    assert xfer["diagnostic_only_unverified_split"] is False
+    assert xfer["provenance"]["effective_train_overlap_count"] == 0
     assert xfer["disjointness_audit"]["vs_real_box_cert_v2"]["disjoint_ok"] is True
-    assert xfer["disjointness_audit"]["vs_photo_box_train"]["disjoint_ok"] is True
+    assert xfer["disjointness_audit"]["vs_photo_box_train"]["cert_valid"] is True
     summ = xfer["tau_photo_dev_0fp_summary"]
+    assert summ["cert_valid"] is True
+    assert summ["diagnostic_only_unverified_split"] is False
     assert summ["threshold_logit"] > 1.0
     assert summ["absent_fp_count"] == "0/320"
     assert summ["absent_fp_cp95_upper"] < 0.01
     assert summ["present_recall_iou50"] == pytest.approx(0.9, abs=1e-4)
     assert summ["present_accept_rate"] == pytest.approx(0.9, abs=1e-4)
 
-    # Inject cert leakage into dev parquet -> must fail closed!
+    # Inject cert leakage into dev parquet -> must fail closed even in diagnostic mode!
     bad_dev = _mk_rows("dev", 5, 5)
     bad_dev[0]["coco_image_id"] = "cert_0"
     bad_dev_pq = tmp_path / "bad_photo_dev.parquet"
@@ -1673,7 +1693,211 @@ def test_eval_photo_box_dev_transfer_frozen_threshold_and_cp95(tmp_path: Path) -
             real_cases=real_cases,
             real_dir=cert_dir,
             real_recs=real_recs,
+            ckpt_dir=ckpt_dir,
+            certification_mode=False,
             scorer_fn=_mock_dev_scorer,
             dev_pos=5,
             dev_neg=5,
+        )
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_photo_box_split_receipt_certification_fails_closed_on_train_leak_tamper_or_diagnostic_recarve(
+    tmp_path: Path,
+) -> None:
+    """Prove certification rejects missing/tampered receipts, checkpoint train overlaps, and local re-carves."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    def _mk_rows(prefix: str, n_pos: int, n_neg: int) -> list[dict[str, Any]]:
+        out = []
+        for idx in range(n_pos + n_neg):
+            sc = tmp_path / f"{prefix}_sc_{idx}.bin"
+            ex = tmp_path / f"{prefix}_ex_{idx}.bin"
+            sc.write_bytes(f"{prefix}_SC_{idx}".encode())
+            ex.write_bytes(f"{prefix}_EX_{idx}".encode())
+            pres = idx < n_pos
+            out.append(
+                {
+                    "id": f"{prefix}_{idx}",
+                    "coco_image_id": f"{prefix}_coco_{idx}",
+                    "present": pres,
+                    "gt_box": [0.1, 0.1, 0.5, 0.5] if pres else None,
+                    "image_paths": [str(sc), str(ex)],
+                    "state": "<image> <image>",
+                    "question": "Locate target.",
+                }
+            )
+        return out
+
+    # Checkpoint trained on BOTH `ckpt_train_rows` + `secret_overlap_row` (simulating a dev row actually in training pool)
+    ckpt_train_rows = _mk_rows("tr", 4, 4)
+    local_dev_rows = _mk_rows("dev", 4, 4)
+    raw_all_rows = ckpt_train_rows + local_dev_rows
+
+    train_pq = tmp_path / "train.parquet"
+    dev_pq = tmp_path / "dev.parquet"
+    raw_all_pq = tmp_path / "raw_all.parquet"
+    pq.write_table(pa.Table.from_pylist(ckpt_train_rows), str(train_pq))
+    pq.write_table(pa.Table.from_pylist(local_dev_rows), str(dev_pq))
+    pq.write_table(pa.Table.from_pylist(raw_all_rows), str(raw_all_pq))
+
+    cert_dir = tmp_path / "real_box_cert_v2"
+    cert_dir.mkdir()
+    real_cases = []
+    real_recs = []
+    for i in range(6):
+        pres = i < 3
+        sc = cert_dir / f"c_sc_{i}.bin"
+        ex = cert_dir / f"c_ex_{i}.bin"
+        sc.write_bytes(f"C_SC_{i}".encode())
+        ex.write_bytes(f"C_EX_{i}".encode())
+        real_cases.append({"case_id": f"c_{i}", "coco_image_id": f"c_coco_{i}", "scene_path": str(sc), "exemplar_path": str(ex), "present": pres})
+        real_recs.append(
+            {
+                "case_id": f"c_{i}",
+                "present": pres,
+                "difficulty": "easy" if pres else "absent",
+                "iou": 0.8 if pres else 0.0,
+                "point_in": pres,
+                "conf_logit": 2.0 if pres else 0.1,
+                "confidence": 0.88 if pres else 0.52,
+                "mask_max": 0.9 if pres else 0.1,
+                "mask_mean": 0.5 if pres else 0.05,
+            }
+        )
+
+    def _scorer(cases: list[dict[str, Any]], _bdir: Path) -> list[dict[str, Any]]:
+        return [
+            {
+                "case_id": c["case_id"],
+                "present": bool(c["present"]),
+                "difficulty": "photo_dev",
+                "iou": 0.85 if c["present"] else 0.0,
+                "point_in": bool(c["present"]),
+                "conf_logit": 2.5 if c["present"] else 1.0,
+                "confidence": 0.92 if c["present"] else 0.73,
+                "mask_max": 0.9,
+                "mask_mean": 0.5,
+            }
+            for c in cases
+        ]
+
+    graft, _, _ = _build_tiny_graft(seed=929)
+    ckpt_no_receipt = graft.save_pretrained(tmp_path / "ckpt_no_receipt")
+
+    # 1. Certification rejects local re-carve without training receipt!
+    with pytest.raises(ValueError, match="diagnostic-only"):
+        eval_cli.evaluate_photo_box_dev_transfer(
+            photo_box_dev_parquet=None,
+            photo_box_parquet=raw_all_pq,
+            real_cases=real_cases,
+            real_dir=cert_dir,
+            real_recs=real_recs,
+            ckpt_dir=ckpt_no_receipt,
+            certification_mode=True,
+            scorer_fn=_scorer,
+            dev_pos=3,
+            dev_neg=3,
+        )
+
+    # 2. Explicit diagnostic re-carve IS allowed ONLY with diagnostic_only_unverified_split=True & cert_valid=False!
+    diag_xfer = eval_cli.evaluate_photo_box_dev_transfer(
+        photo_box_dev_parquet=None,
+        photo_box_parquet=raw_all_pq,
+        real_cases=real_cases,
+        real_dir=cert_dir,
+        real_recs=real_recs,
+        ckpt_dir=ckpt_no_receipt,
+        certification_mode=False,
+        scorer_fn=_scorer,
+        dev_pos=3,
+        dev_neg=3,
+    )
+    assert diag_xfer is not None
+    assert diag_xfer["cert_valid"] is False
+    assert diag_xfer["diagnostic_only_unverified_split"] is True
+    assert diag_xfer["tau_photo_dev_0fp_summary"]["cert_valid"] is False
+
+    # 3. Certification rejects standalone dev_parquet when checkpoint lacks photo_box_split_receipt.json
+    with pytest.raises(ValueError, match="requires training-produced photo_box_split_receipt.json"):
+        eval_cli.evaluate_photo_box_dev_transfer(
+            photo_box_dev_parquet=dev_pq,
+            photo_box_parquet=train_pq,
+            real_cases=real_cases,
+            real_dir=cert_dir,
+            real_recs=real_recs,
+            ckpt_dir=ckpt_no_receipt,
+            certification_mode=True,
+            scorer_fn=_scorer,
+            dev_pos=4,
+            dev_neg=4,
+        )
+
+    # 4. Issue valid receipt bound to `ckpt_with_receipt`, then tamper receipt / dev Parquet / copy to another checkpoint
+    ckpt_with_receipt = graft.save_pretrained(tmp_path / "ckpt_with_receipt")
+    graft_cli.write_checkpoint_photo_box_split_receipt(
+        ckpt_dir=ckpt_with_receipt,
+        train_rows=ckpt_train_rows,
+        dev_rows=local_dev_rows,
+        train_parquet_paths=[train_pq],
+        dev_parquet=dev_pq,
+        split_audit={"disjoint_ok": True},
+    )
+
+    # 4a. Copied receipt on a DIFFERENT checkpoint fails config/safetensors binding check!
+    graft_other, _, _ = _build_tiny_graft(seed=930)
+    ckpt_other = graft_other.save_pretrained(tmp_path / "ckpt_other")
+    (ckpt_other / "photo_box_split_receipt.json").write_text(
+        (ckpt_with_receipt / "photo_box_split_receipt.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        eval_cli.evaluate_photo_box_dev_transfer(
+            photo_box_dev_parquet=dev_pq,
+            photo_box_parquet=train_pq,
+            real_cases=real_cases,
+            real_dir=cert_dir,
+            real_recs=real_recs,
+            ckpt_dir=ckpt_other,
+            certification_mode=True,
+            scorer_fn=_scorer,
+            dev_pos=4,
+            dev_neg=4,
+        )
+
+    # 4b. Simulating a dev row that WAS actually inside the checkpoint's training pool (via extra_train_family_hashes),
+    # even though `train_pq` and `dev_pq` look disjoint locally!
+    ckpt_leaked_hist = graft.save_pretrained(tmp_path / "ckpt_leaked_hist")
+    leaked_hashes = graft_cli.photo_identity_token_hashes(local_dev_rows[0], base_dir=tmp_path)
+    # Build receipt with leaked hash in `effective_train_family_hashes` (bypassing build guard to simulate legacy/forged or cross-stage pool)
+    clean_receipt_p = graft_cli.write_checkpoint_photo_box_split_receipt(
+        ckpt_dir=ckpt_leaked_hist,
+        train_rows=ckpt_train_rows,
+        dev_rows=local_dev_rows,
+        train_parquet_paths=[train_pq],
+        dev_parquet=dev_pq,
+        split_audit={"disjoint_ok": True},
+    )
+    rec_obj = json.loads(clean_receipt_p.read_text(encoding="utf-8"))
+    rec_obj["effective_train_family_hashes"] = sorted(set(rec_obj["effective_train_family_hashes"]) | set(leaked_hashes))
+    rec_obj["effective_train_family_hashes_digest"] = __import__("hashlib").sha256(
+        json.dumps(rec_obj["effective_train_family_hashes"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    rec_obj["split_receipt_sha256"] = graft_cli.compute_split_receipt_sha256(rec_obj)
+    clean_receipt_p.write_text(json.dumps(rec_obj, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="overlap checkpoint's effective training pool"):
+        eval_cli.evaluate_photo_box_dev_transfer(
+            photo_box_dev_parquet=dev_pq,
+            photo_box_parquet=train_pq,
+            real_cases=real_cases,
+            real_dir=cert_dir,
+            real_recs=real_recs,
+            ckpt_dir=ckpt_leaked_hist,
+            certification_mode=True,
+            scorer_fn=_scorer,
+            dev_pos=4,
+            dev_neg=4,
         )

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import collections
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -658,6 +659,231 @@ def partition_photo_box_train_dev_disjoint(
     return train_rows, dev_rows, audit
 
 
+def photo_identity_token_hashes(
+    row: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> list[str]:
+    """Return sorted SHA-256 digests of canonical identity tokens (`F:`, `M:`, `P:`, `I:`) for a Photo Box row."""
+    ident = extract_photo_scene_identity(row, base_dir=base_dir)
+    raw_tokens: set[str] = {f"F:{k}" for k in ident["family_keys"]}
+    raw_tokens.update(f"M:{s}" for s in ident["media_sha256s"])
+    raw_tokens.update(f"P:{p}" for p in ident["resolved_scene_paths"])
+    if ident["row_id"]:
+        raw_tokens.add(f"I:{ident['row_id']}")
+    return sorted(hashlib.sha256(tok.encode("utf-8")).hexdigest() for tok in raw_tokens)
+
+
+def compute_files_manifest_sha256(paths: Sequence[Path]) -> str:
+    """Compute a deterministic SHA-256 digest over one or more existing Parquet files."""
+    resolved = sorted({Path(p).resolve() for p in paths if Path(p).is_file()}, key=lambda x: str(x))
+    if not resolved:
+        return ""
+    if len(resolved) == 1:
+        return hashlib.sha256(resolved[0].read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    for fp in resolved:
+        fsha = hashlib.sha256(fp.read_bytes()).hexdigest()
+        h.update(f"{fp.name}:{fsha}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _sha256_file_streaming(path: Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _checkpoint_binding_digests(ckpt_dir: Path) -> tuple[str, str]:
+    """Return ``(config_json_sha256, model_safetensors_sha256)`` binding a receipt to exact checkpoint weights."""
+    cfg_path = ckpt_dir / "config.json"
+    sd_path = ckpt_dir / "model.safetensors"
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Missing checkpoint config.json for split receipt binding: {cfg_path}")
+    if not sd_path.is_file():
+        raise FileNotFoundError(f"Missing checkpoint model.safetensors for split receipt binding: {sd_path}")
+    cfg_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+    sd_sha = _sha256_file_streaming(sd_path)
+    return cfg_sha, sd_sha
+
+
+def compute_split_receipt_sha256(receipt: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 digest over the split receipt payload (excluding `split_receipt_sha256`)."""
+    body = {k: v for k, v in receipt.items() if k != "split_receipt_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def build_photo_box_split_receipt(
+    *,
+    ckpt_dir: Path,
+    train_rows: Sequence[Mapping[str, Any]],
+    dev_rows: Sequence[Mapping[str, Any]],
+    train_parquet_paths: Sequence[Path],
+    dev_parquet: Path | None,
+    split_audit: Mapping[str, Any] | None = None,
+    extra_train_family_hashes: Iterable[str] = (),
+    train_base_dir: Path | None = None,
+    dev_base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build a checkpoint-bound Photo Box split provenance receipt."""
+    fam_hashes: set[str] = {str(x) for x in extra_train_family_hashes if str(x)}
+    for r in train_rows:
+        fam_hashes.update(photo_identity_token_hashes(r, base_dir=train_base_dir))
+    sorted_fam_hashes = sorted(fam_hashes)
+    fam_digest = hashlib.sha256(
+        json.dumps(sorted_fam_hashes, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+    dev_sha = hashlib.sha256(dev_parquet.read_bytes()).hexdigest() if (dev_parquet is not None and dev_parquet.is_file()) else None
+    dev_hashes: set[str] = set()
+    for dr in dev_rows:
+        dev_hashes.update(photo_identity_token_hashes(dr, base_dir=dev_base_dir))
+    overlap = sorted(dev_hashes & fam_hashes)
+    if overlap:
+        raise ValueError(
+            f"Cannot issue Photo Box split receipt: {len(overlap)} dev identity token(s) appear in effective train pool"
+        )
+
+    cfg_sha, sd_sha = _checkpoint_binding_digests(ckpt_dir)
+    resolved_train_files = sorted({str(Path(p).resolve()) for p in train_parquet_paths if Path(p).is_file()})
+    receipt: dict[str, Any] = {
+        "schema_version": "herb.photo_box_split_receipt.v2",
+        "checkpoint_dir": str(ckpt_dir.resolve()),
+        "checkpoint_config_sha256": cfg_sha,
+        "checkpoint_safetensors_sha256": sd_sha,
+        "train_parquet_paths": resolved_train_files,
+        "train_parquet_sha256": compute_files_manifest_sha256(train_parquet_paths),
+        "dev_parquet": str(dev_parquet.resolve()) if dev_parquet is not None else None,
+        "dev_parquet_sha256": dev_sha,
+        "train_row_count": len(train_rows),
+        "dev_row_count": len(dev_rows),
+        "effective_train_family_hashes_count": len(sorted_fam_hashes),
+        "effective_train_family_hashes_digest": fam_digest,
+        "effective_train_family_hashes": sorted_fam_hashes,
+        "split_audit": dict(split_audit or {}),
+    }
+    receipt["split_receipt_sha256"] = compute_split_receipt_sha256(receipt)
+    return receipt
+
+
+def write_checkpoint_photo_box_split_receipt(
+    *,
+    ckpt_dir: Path,
+    train_rows: Sequence[Mapping[str, Any]],
+    dev_rows: Sequence[Mapping[str, Any]],
+    train_parquet_paths: Sequence[Path],
+    dev_parquet: Path | None,
+    split_audit: Mapping[str, Any] | None = None,
+    extra_train_family_hashes: Iterable[str] = (),
+    train_base_dir: Path | None = None,
+    dev_base_dir: Path | None = None,
+) -> Path:
+    """Write ``photo_box_split_receipt.json`` alongside a checkpoint and return its path."""
+    receipt = build_photo_box_split_receipt(
+        ckpt_dir=ckpt_dir,
+        train_rows=train_rows,
+        dev_rows=dev_rows,
+        train_parquet_paths=train_parquet_paths,
+        dev_parquet=dev_parquet,
+        split_audit=split_audit,
+        extra_train_family_hashes=extra_train_family_hashes,
+        train_base_dir=train_base_dir,
+        dev_base_dir=dev_base_dir,
+    )
+    out_p = ckpt_dir / "photo_box_split_receipt.json"
+    out_p.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    return out_p
+
+
+def verify_checkpoint_photo_box_split_receipt(
+    *,
+    ckpt_dir: Path,
+    dev_parquet: Path,
+    dev_rows: Sequence[Mapping[str, Any]],
+    dev_base_dir: Path | None = None,
+    train_parquet: Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed verifier proving ``dev_parquet`` matches the checkpoint's training split receipt."""
+    receipt_path = ckpt_dir / "photo_box_split_receipt.json"
+    if not receipt_path.is_file():
+        raise ValueError(
+            f"Certification requires training-produced photo_box_split_receipt.json in checkpoint dir {ckpt_dir}"
+        )
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if receipt.get("schema_version") != "herb.photo_box_split_receipt.v2":
+        raise ValueError(f"Unsupported photo_box_split_receipt schema_version: {receipt.get('schema_version')!r}")
+
+    expected_sha = str(receipt.get("split_receipt_sha256") or "")
+    actual_sha = compute_split_receipt_sha256(receipt)
+    if not expected_sha or not hmac.compare_digest(expected_sha, actual_sha):
+        raise ValueError(f"photo_box_split_receipt.json failed digest integrity check in {receipt_path}")
+
+    cfg_sha, sd_sha = _checkpoint_binding_digests(ckpt_dir)
+    if not hmac.compare_digest(str(receipt.get("checkpoint_config_sha256") or ""), cfg_sha):
+        raise ValueError(f"Checkpoint config.json SHA-256 mismatch vs {receipt_path}")
+    if not hmac.compare_digest(str(receipt.get("checkpoint_safetensors_sha256") or ""), sd_sha):
+        raise ValueError(f"Checkpoint model.safetensors SHA-256 mismatch vs {receipt_path}")
+
+    fam_list = [str(x) for x in (receipt.get("effective_train_family_hashes") or [])]
+    fam_digest_expected = str(receipt.get("effective_train_family_hashes_digest") or "")
+    fam_digest_actual = hashlib.sha256(
+        json.dumps(sorted(fam_list), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if not fam_digest_expected or not hmac.compare_digest(fam_digest_expected, fam_digest_actual):
+        raise ValueError(f"effective_train_family_hashes failed digest verification in {receipt_path}")
+
+    if not dev_parquet.is_file():
+        raise ValueError(f"Missing Photo Box dev Parquet for receipt verification: {dev_parquet}")
+    expected_dev_sha = str(receipt.get("dev_parquet_sha256") or "")
+    actual_dev_sha = hashlib.sha256(dev_parquet.read_bytes()).hexdigest()
+    if not expected_dev_sha or not hmac.compare_digest(expected_dev_sha, actual_dev_sha):
+        raise ValueError(
+            f"Photo Box dev Parquet SHA-256 mismatch: eval={actual_dev_sha[:12]} vs receipt={expected_dev_sha[:12] or 'None'}"
+        )
+    if len(dev_rows) != int(receipt.get("dev_row_count", -1)):
+        raise ValueError(
+            f"Photo Box dev row count mismatch: eval={len(dev_rows)} vs receipt={receipt.get('dev_row_count')}"
+        )
+
+    if train_parquet is not None and train_parquet.is_file():
+        rec_tr_sha = str(receipt.get("train_parquet_sha256") or "")
+        act_tr_sha = compute_files_manifest_sha256([train_parquet])
+        if rec_tr_sha and not hmac.compare_digest(rec_tr_sha, act_tr_sha):
+            raise ValueError(
+                f"Photo Box train Parquet SHA-256 mismatch: eval={act_tr_sha[:12]} vs receipt={rec_tr_sha[:12]}"
+            )
+
+    train_fam_set = set(fam_list)
+    overlap_rows: list[str] = []
+    for idx, dr in enumerate(dev_rows):
+        d_hashes = set(photo_identity_token_hashes(dr, base_dir=dev_base_dir))
+        if d_hashes & train_fam_set:
+            overlap_rows.append(str(dr.get("id") or f"row_{idx}"))
+    if overlap_rows:
+        raise ValueError(
+            f"Photo Box certification failure: {len(overlap_rows)} dev row(s) overlap checkpoint's effective training pool ({overlap_rows[:5]})"
+        )
+
+    return {
+        "cert_valid": True,
+        "diagnostic_only_unverified_split": False,
+        "receipt_path": str(receipt_path),
+        "split_receipt_sha256": expected_sha,
+        "train_parquet_sha256": str(receipt.get("train_parquet_sha256") or ""),
+        "dev_parquet_sha256": actual_dev_sha,
+        "train_row_count": int(receipt.get("train_row_count", 0)),
+        "dev_row_count": int(receipt.get("dev_row_count", 0)),
+        "effective_train_family_hashes_count": len(train_fam_set),
+        "effective_train_overlap_count": 0,
+    }
+
+
 def _write_photo_box_dev_parquet(
     dev_rows: Sequence[Mapping[str, Any]],
     out_path: Path,
@@ -956,9 +1182,21 @@ def _run_training(args: argparse.Namespace) -> int:
     # Build stream training pools (keep photo_box and multi_image balanced independently)
     vqa_pool = audited["stream_rows"]["vqa_kd"]
     photo_pool = audited["stream_rows"]["photo_box"]
+    photo_train_files = [Path(p) for p in ((audited["stream_audits"].get("photo_box") or {}).get("files") or [])]
+    photo_dev_path: Path | None = None
+    photo_dev_rows: list[dict[str, Any]] = []
+    photo_split_audit: dict[str, Any] = {}
+    inherited_train_hashes: set[str] = set()
+    if args.init_ckpt is not None:
+        init_receipt_p = Path(args.init_ckpt) / "photo_box_split_receipt.json"
+        if init_receipt_p.is_file():
+            init_receipt = json.loads(init_receipt_p.read_text(encoding="utf-8"))
+            inherited_train_hashes.update(str(x) for x in (init_receipt.get("effective_train_family_hashes") or []))
+
     if args.photo_box_dev_parquet is not None:
+        photo_dev_path = Path(args.photo_box_dev_parquet)
         photo_dev_rows, _ = audit_generic_multimodal_parquet(
-            [args.photo_box_dev_parquet],
+            [photo_dev_path],
             stream_name="photo_box_dev",
             max_rows=0,
             seed=args.seed,
@@ -967,27 +1205,41 @@ def _run_training(args: argparse.Namespace) -> int:
             blocked_hashes=args.blocked_hash,
         )
         if photo_pool:
-            dev_split_audit = verify_photo_split_disjointness(
+            photo_split_audit = verify_photo_split_disjointness(
                 photo_pool,
                 photo_dev_rows,
                 name_a="photo_box_train",
                 name_b="photo_box_dev",
                 raise_on_overlap=True,
             )
-            print(json.dumps({"event": "photo_box_dev_verified", **dev_split_audit}), flush=True)
+            print(json.dumps({"event": "photo_box_dev_verified", **photo_split_audit}), flush=True)
     elif photo_pool and (
         args.photo_box_dev_out is not None
         or len(photo_pool) >= int(args.photo_box_dev_pos) + int(args.photo_box_dev_neg) + 50
     ):
-        photo_pool, photo_dev_rows, split_audit = partition_photo_box_train_dev_disjoint(
+        photo_pool, photo_dev_rows, photo_split_audit = partition_photo_box_train_dev_disjoint(
             photo_pool,
             dev_pos=int(args.photo_box_dev_pos),
             dev_neg=int(args.photo_box_dev_neg),
             seed=20261219,
         )
-        dev_out = args.photo_box_dev_out or (args.out_dir / "photo_box_dev.parquet")
-        dev_receipt = _write_photo_box_dev_parquet(photo_dev_rows, dev_out, split_audit)
+        photo_dev_path = args.photo_box_dev_out or (args.out_dir / "photo_box_dev.parquet")
+        dev_receipt = _write_photo_box_dev_parquet(photo_dev_rows, photo_dev_path, photo_split_audit)
         print(json.dumps({"event": "photo_box_dev_carved", **dev_receipt}), flush=True)
+
+    def _emit_split_receipt_for_ckpt(ckpt_dir: Path) -> None:
+        if not (photo_pool or photo_dev_rows or inherited_train_hashes):
+            return
+        receipt_p = write_checkpoint_photo_box_split_receipt(
+            ckpt_dir=ckpt_dir,
+            train_rows=photo_pool,
+            dev_rows=photo_dev_rows,
+            train_parquet_paths=photo_train_files,
+            dev_parquet=photo_dev_path,
+            split_audit=photo_split_audit,
+            extra_train_family_hashes=inherited_train_hashes,
+        )
+        print(json.dumps({"event": "photo_box_split_receipt_written", "path": str(receipt_p)}), flush=True)
 
     multi_pool = audited["stream_rows"]["multi_image"]
     box_pool = photo_pool + multi_pool
@@ -1371,9 +1623,11 @@ def _run_training(args: argparse.Namespace) -> int:
                 mm_grad_norm_sum = 0.0
 
             if step % max(1, int(args.save_every)) == 0 or step == steps:
-                model.save_pretrained(args.out_dir / f"{st}_step{step}", tokenizer_dir=tok_src_dir)
+                saved_ckpt = model.save_pretrained(args.out_dir / f"{st}_step{step}", tokenizer_dir=tok_src_dir)
+                _emit_split_receipt_for_ckpt(saved_ckpt)
 
     final_dir = model.save_pretrained(args.out_dir / "final", tokenizer_dir=tok_src_dir)
+    _emit_split_receipt_for_ckpt(final_dir)
     print(json.dumps({"status": "completed", "final_checkpoint": str(final_dir)}), flush=True)
     return 0
 
