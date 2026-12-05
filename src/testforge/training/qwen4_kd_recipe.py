@@ -1812,20 +1812,65 @@ def compute_input_files_sha256(paths: Sequence[str | Path]) -> dict[str, str]:
     return out
 
 
+def extract_registry_digests(firewall_registries: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
+    """Extract validated 64-hex SHA-256 digests and identity-coverage errors for holdout registries."""
+    digests: dict[str, str] = {}
+    errors: list[str] = []
+    for raw_name, meta in sorted(firewall_registries.items()):
+        name = str(raw_name)
+        if name == "unprotected_override":
+            continue
+        if not isinstance(meta, Mapping):
+            errors.append(f"{name}:invalid_metadata")
+            continue
+        sha = str(meta.get("sha256") or "").strip().lower()
+        if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            errors.append(f"{name}:missing_or_invalid_sha256")
+        else:
+            digests[name] = sha
+        if int(meta.get("total_identities_added") or 0) <= 0:
+            errors.append(f"{name}:zero_identities")
+    return digests, errors
+
+
 def build_preflight_audit_report(
     *,
     entry_point: str,
     input_files: Sequence[str | Path],
     firewall_registries: Mapping[str, Any],
     stream_audits: Mapping[str, Mapping[str, Any] | None],
+    allow_unprotected_no_firewall: bool = False,
+    gate_failure_reasons: Sequence[str] | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble uniform JSON report for `--preflight-audit` / `--check-firewall-only` runs."""
+    """Assemble uniform release-gate JSON report for `--preflight-audit` / `--check-firewall-only` runs."""
     combined = aggregate_exclusion_audits(stream_audits)
+    input_sha_map = compute_input_files_sha256(input_files)
+    registry_digests, reg_errors = extract_registry_digests(firewall_registries)
+
+    failures: list[str] = []
+    if bool(allow_unprotected_no_firewall) or bool(firewall_registries.get("unprotected_override")):
+        failures.append("unprotected_no_firewall_override_forbidden")
+    if not registry_digests:
+        failures.append("missing_populated_holdout_registries")
+    failures.extend(reg_errors)
+    if not input_sha_map:
+        failures.append("missing_input_files_sha256")
+    if int(combined["admitted_after_cap"]) <= 0:
+        failures.append("zero_admitted_rows_after_exclusion")
+    for r in gate_failure_reasons or ():
+        rs = str(r).strip()
+        if rs and rs not in failures:
+            failures.append(rs)
+
+    gate_pass = len(failures) == 0
     report: dict[str, Any] = {
         "preflight_audit": True,
+        "gate_pass": gate_pass,
+        "gate_failure_reasons": failures,
         "entry_point": str(entry_point),
-        "input_files_sha256": compute_input_files_sha256(input_files),
+        "registry_digests": registry_digests,
+        "input_files_sha256": input_sha_map,
         "firewall_registries": dict(firewall_registries),
         "admitted_before_cap": combined["admitted_before_cap"],
         "admitted_after_cap": combined["admitted_after_cap"],

@@ -1579,6 +1579,22 @@ def test_cli_preflight_audit_no_compute_both_entrypoints(
     monkeypatch.setattr(h150_mod, "train_lwf_arm", lambda *a, **kw: pytest.fail("train_lwf_arm must NOT run in preflight!"))
     monkeypatch.setattr(eg2_mod, "_train_and_certify", lambda *a, **kw: pytest.fail("_train_and_certify must NOT run in preflight!"))
 
+    def _assert_registry_digests_pinned(doc: Mapping[str, Any]) -> None:
+        expected_shas = {
+            "eval_firewall": file_sha256(fw_paths["eval_firewall"]),
+            "fixed1k": file_sha256(fw_paths["fixed1k"]),
+            "sealed_gate": file_sha256(fw_paths["sealed_gate"]),
+            "cert_manifest_0": file_sha256(fw_paths["cert_manifest"]),
+        }
+        assert doc["preflight_audit"] is True
+        assert doc["gate_pass"] is True
+        assert doc["gate_failure_reasons"] == []
+        assert doc["registry_digests"] == expected_shas
+        for reg_k, reg_sha in expected_shas.items():
+            assert len(reg_sha) == 64
+            assert doc["firewall_registries"][reg_k]["sha256"] == reg_sha
+            assert doc["firewall_registries"][reg_k]["total_identities_added"] > 0
+
     # 1. 150M preflight audit (exercising `--check-firewall-only` alias + capped replay)
     rc_h = herb150m_kd_main(
         [
@@ -1596,10 +1612,9 @@ def test_cli_preflight_audit_no_compute_both_entrypoints(
     )
     assert rc_h == 0
     out_h = json.loads(capsys.readouterr().out)
-    assert out_h["preflight_audit"] is True
+    _assert_registry_digests_pinned(out_h)
     assert out_h["input_files_sha256"][str(kd_pq)] == file_sha256(kd_pq)
     assert out_h["input_files_sha256"][str(rep_pq)] == file_sha256(rep_pq)
-    assert out_h["firewall_registries"]["fixed1k"]["total_identities_added"] > 0
     assert out_h["admitted_before_cap_by_source"] == {"src_rep": 5, "src_text": 4}
     assert out_h["admitted_after_cap_by_source"] == {"src_rep": 2, "src_text": 4}
     assert out_h["dropped_by_cap_by_source"]["src_rep"] == 3
@@ -1620,10 +1635,9 @@ def test_cli_preflight_audit_no_compute_both_entrypoints(
     )
     assert rc_e == 0
     out_e = json.loads(capsys.readouterr().out)
-    assert out_e["preflight_audit"] is True
+    _assert_registry_digests_pinned(out_e)
     assert out_e["input_files_sha256"][str(vqa_pq)] == file_sha256(vqa_pq)
     assert out_e["input_files_sha256"][str(kd_pq)] == file_sha256(kd_pq)
-    assert out_e["firewall_registries"]["fixed1k"]["total_identities_added"] > 0
     assert out_e["admitted_before_cap_by_source"]["src_text"] == 4
     assert out_e["admitted_after_cap_by_source"]["src_text"] == 2
     assert out_e["admitted_after_cap_by_source"]["chartqa_train"] == 1
@@ -1647,7 +1661,23 @@ def test_cli_preflight_audit_no_compute_both_entrypoints(
     )
     assert rc_t == 0
     out_t = json.loads(capsys.readouterr().out)
-    assert out_t["preflight_audit"] is True
+    _assert_registry_digests_pinned(out_t)
     assert out_t["input_files_sha256"][str(kd_pq)] == file_sha256(kd_pq)
     assert out_t["admitted_before_cap_by_source"] == {"src_text": 4}
     assert out_t["admitted_after_cap_by_source"] == {"src_text": 3}
+
+    # 4. Release gate MUST reject `--preflight-audit --allow-unprotected-no-firewall` with non-zero exit & gate_pass=False
+    for entry_fn, argv in (
+        (herb150m_kd_main, ["--preflight-audit", "--allow-unprotected-no-firewall", "--kd-parquet", str(kd_pq), "--replay-parquet", str(rep_pq), "--val-parquet", str(val_pq)]),
+        (herb150m_kd_main, ["--check-firewall-only", "--allow-unprotected-no-firewall"]),
+        (eg2_omni_main, ["--preflight-audit", "--allow-unprotected-no-firewall", "--qwen4-vqa-parquet", str(vqa_pq)]),
+        (eg2_omni_main, ["--preflight-audit", "--allow-unprotected-no-firewall"]),
+        (eg2_text_main, ["--init-ckpt", str(tmp_path / "unused_ckpt"), "--out-dir", str(tmp_path / "unused_out"), "--preflight-audit", "--allow-unprotected-no-firewall", "--kd-parquet", str(kd_pq)]),
+        (eg2_text_main, ["--init-ckpt", str(tmp_path / "unused_ckpt"), "--out-dir", str(tmp_path / "unused_out"), "--preflight-audit", "--allow-unprotected-no-firewall"]),
+    ):
+        rc_fail = entry_fn(argv)
+        assert rc_fail != 0
+        fail_doc = json.loads(capsys.readouterr().out)
+        assert fail_doc["preflight_audit"] is True
+        assert fail_doc["gate_pass"] is False
+        assert "unprotected_no_firewall_override_forbidden" in fail_doc["gate_failure_reasons"]

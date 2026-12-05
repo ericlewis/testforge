@@ -32,7 +32,6 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("TORCH_DISABLE_NATIVE_JIT", "1")
 
 import numpy as np
-import soundfile as sf
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -1490,6 +1489,8 @@ def _train_and_certify(args: argparse.Namespace) -> int:
                 loss_vis.backward()
 
         # 3. Audio / AV batch (single item safely supports optional image + wav)
+        import soundfile as sf
+
         aud_r = rng.choice(pools["audio"])
         wav, _sr = sf.read(str(aud_r["audio_path"]), dtype="float32")
         if wav.ndim > 1:
@@ -1769,10 +1770,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.preflight_audit:
         fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        unprotected = bool(args.allow_unprotected_no_firewall)
         max_vis = int(args.max_vision_per_bucket) * 4 if int(args.max_vision_per_bucket) > 0 else 0
         vqa_stats: dict[str, Any] | None = None
         txt_stats: dict[str, Any] | None = None
         input_files: list[str] = []
+        gate_failures: list[str] = []
 
         if args.qwen4_vqa_parquet:
             vqa_items, vqa_stats = load_qwen4_vqa_vision_items(
@@ -1785,9 +1788,9 @@ def main(argv: list[str] | None = None) -> int:
                 blocked_ids=args.blocked_id,
                 blocked_hashes=args.blocked_hash,
             )
-            if not vqa_items:
-                raise ValueError("Fail-closed: 0 Qwen4 VQA vision rows survived firewall exclusion.")
             input_files.extend(vqa_stats["files"])
+            if not vqa_items:
+                gate_failures.append("zero_qwen4_vqa_rows_survived_exclusion")
 
         if args.qwen4_text_parquet:
             txt_items, txt_stats = load_qwen4_text_kd_items(
@@ -1800,25 +1803,30 @@ def main(argv: list[str] | None = None) -> int:
                 blocked_ids=args.blocked_id,
                 blocked_hashes=args.blocked_hash,
             )
-            if not txt_items:
-                raise ValueError("Fail-closed: 0 Qwen4 text rows survived firewall exclusion.")
             input_files.extend(txt_stats["files"])
+            if not txt_items:
+                gate_failures.append("zero_qwen4_text_rows_survived_exclusion")
 
         if not args.qwen4_vqa_parquet and not args.qwen4_text_parquet:
-            data_root = Path(args.data_root).expanduser()
-            vis_dirs = [d for d in (data_root / "real_vision_vqa_ocr_v1", data_root / "omniv3_vision_wave2", data_root / "omniv3_vision_wave3") if d.exists()]
-            if not vis_dirs and not (data_root / "herb_380m_v3_pack").exists():
-                raise FileNotFoundError(
-                    f"Preflight requires --qwen4-vqa-parquet / --qwen4-text-parquet or existing packs under {data_root}"
-                )
-            req = [data_root / "herb_380m_v3_pack", data_root / "failure_family_no_teacher_v1", data_root / "audio_decision_v1", data_root / "real_box_grounding_v1", *vis_dirs]
-            verify_pack_firewalls(req)
+            if not unprotected:
+                data_root = Path(args.data_root).expanduser()
+                vis_dirs = [d for d in (data_root / "real_vision_vqa_ocr_v1", data_root / "omniv3_vision_wave2", data_root / "omniv3_vision_wave3") if d.exists()]
+                if not vis_dirs and not (data_root / "herb_380m_v3_pack").exists():
+                    raise FileNotFoundError(
+                        f"Preflight requires --qwen4-vqa-parquet / --qwen4-text-parquet or existing packs under {data_root}"
+                    )
+                req = [data_root / "herb_380m_v3_pack", data_root / "failure_family_no_teacher_v1", data_root / "audio_decision_v1", data_root / "real_box_grounding_v1", *vis_dirs]
+                verify_pack_firewalls(req)
+            else:
+                gate_failures.append("missing_preflight_input_parquets")
 
         report = build_preflight_audit_report(
             entry_point="scripts/train_embeddinggemma2_omni.py",
             input_files=input_files,
             firewall_registries=fw_registries,
             stream_audits={"qwen4_vqa": vqa_stats, "qwen4_text": txt_stats},
+            allow_unprotected_no_firewall=unprotected,
+            gate_failure_reasons=gate_failures,
             extra={
                 "arm": args.arm,
                 "kd_beta": float(args.kd_beta),
@@ -1831,7 +1839,7 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         print(json.dumps(report, indent=2))
-        return 0
+        return 0 if report["gate_pass"] else 2
 
     if args.dry_run_config:
         specs = resolve_configured_holdout_specs(args)

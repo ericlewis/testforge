@@ -25,7 +25,9 @@ from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     HERB150M_PROD_BASELINES,
     build_holdout_identity_probe,
     build_mandatory_holdout_probe_from_args,
+    build_preflight_audit_report,
     estimate_single_gpu_vast_cost,
+    file_sha256,
     filter_excluded_training_rows,
     validate_qwen4_50k_recipe,
 )
@@ -314,3 +316,39 @@ class Qwen450kRecipeContractTests(unittest.TestCase):
             self.assertEqual(sum(audit["dropped_by_cap_by_source"].values()), 2)
             self.assertEqual(audit["by_source"]["src_a"]["dropped"], 1)
             self.assertEqual(audit["by_source"]["vqa_clean"]["dropped"], 2)
+
+            # Release-gate preflight report contract: pinned sha256 registry_digests + fail-closed gate_pass
+            cand_file = tmp / "cand.jsonl"
+            cand_file.write_text('{"id":"ok"}\n', encoding="utf-8")
+            pass_rep = build_preflight_audit_report(
+                entry_point="unit_test",
+                input_files=[cand_file],
+                firewall_registries=probe["registries"],
+                stream_audits={"kd": audit},
+            )
+            self.assertTrue(pass_rep["gate_pass"])
+            self.assertEqual(pass_rep["gate_failure_reasons"], [])
+            fx_digest = file_sha256(fx_gz)
+            self.assertEqual(len(fx_digest), 64)
+            self.assertEqual(pass_rep["registry_digests"]["fixed1k"], fx_digest)
+            self.assertEqual(pass_rep["firewall_registries"]["fixed1k"]["sha256"], fx_digest)
+            self.assertEqual(pass_rep["input_files_sha256"][str(cand_file)], file_sha256(cand_file))
+
+            unprotected_rep = build_preflight_audit_report(
+                entry_point="unit_test",
+                input_files=[cand_file],
+                firewall_registries={"unprotected_override": True},
+                stream_audits={"kd": audit},
+                allow_unprotected_no_firewall=True,
+            )
+            self.assertFalse(unprotected_rep["gate_pass"])
+            self.assertIn("unprotected_no_firewall_override_forbidden", unprotected_rep["gate_failure_reasons"])
+
+            missing_sha_rep = build_preflight_audit_report(
+                entry_point="unit_test",
+                input_files=[cand_file],
+                firewall_registries={"fixed1k": {"total_identities_added": 5}},
+                stream_audits={"kd": audit},
+            )
+            self.assertFalse(missing_sha_rep["gate_pass"])
+            self.assertIn("fixed1k:missing_or_invalid_sha256", missing_sha_rep["gate_failure_reasons"])

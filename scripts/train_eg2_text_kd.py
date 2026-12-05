@@ -1057,27 +1057,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.preflight_audit:
-        if not args.kd_parquet:
-            raise FileNotFoundError("Preflight audit on train_eg2_text_kd.py requires --kd-parquet.")
         fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
-        q4_rows, q4_audit = load_qwen4_kd_parquet_rows(
-            args.kd_parquet,
-            modality="text",
-            disagreement_policy=args.kd_disagreement_policy,
-            min_valid_mass=args.kd_min_valid_mass,
-            max_rows=int(args.max_per_source) if int(args.max_per_source) > 0 else 0,
-            seed=20261204,
-            blocked_eval_index=fw_probe,
-            blocked_ids=args.blocked_id,
-            blocked_hashes=args.blocked_hash,
-        )
-        if not q4_rows:
-            raise ValueError("Fail-closed: 0 Qwen4 text KD rows survived firewall exclusion.")
+        unprotected = bool(args.allow_unprotected_no_firewall)
+        if not args.kd_parquet and not unprotected:
+            raise FileNotFoundError("Preflight audit on train_eg2_text_kd.py requires --kd-parquet.")
+        q4_audit: dict[str, Any] | None = None
+        input_files: list[str] = []
+        gate_failures: list[str] = []
+        if args.kd_parquet:
+            q4_rows, q4_audit = load_qwen4_kd_parquet_rows(
+                args.kd_parquet,
+                modality="text",
+                disagreement_policy=args.kd_disagreement_policy,
+                min_valid_mass=args.kd_min_valid_mass,
+                max_rows=int(args.max_per_source) if int(args.max_per_source) > 0 else 0,
+                seed=20261204,
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
+            )
+            input_files.extend(q4_audit["files"])
+            if not q4_rows:
+                gate_failures.append("zero_qwen4_text_rows_survived_exclusion")
+        else:
+            gate_failures.append("missing_kd_parquet_files")
         report = build_preflight_audit_report(
             entry_point="scripts/train_eg2_text_kd.py",
-            input_files=q4_audit["files"],
+            input_files=input_files,
             firewall_registries=fw_registries,
             stream_audits={"qwen4_text": q4_audit},
+            allow_unprotected_no_firewall=unprotected,
+            gate_failure_reasons=gate_failures,
             extra={
                 "beta_kd": float(args.beta_kd),
                 "tau_kd": float(args.tau_kd),
@@ -1086,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
         print(json.dumps(report, indent=2))
-        return 0
+        return 0 if report["gate_pass"] else 2
 
     if args.dry_run_config:
         specs = resolve_configured_holdout_specs(args)
