@@ -663,6 +663,98 @@ class HerbQwen4Clef(nn.Module):
         qt_all = torch.cat(qt_chunks, dim=0) if qt_chunks else torch.zeros((0,), dtype=torch.long, device=head_dev)
         return self._score_pooled_questions(q_vecs_list, o_vecs_list, qt_all)
 
+    def _validate_shared_prefix_call(
+        self,
+        *,
+        prefix_inputs: Mapping[str, Any],
+        suffix_inputs_list: Sequence[Mapping[str, Any]],
+        question_spans: Sequence[tuple[int, int]],
+        option_spans: Sequence[Sequence[tuple[int, int]]],
+        q_types: torch.Tensor,
+        independent_batches: Sequence[Mapping[str, Any]] | None,
+    ) -> tuple[int, int, torch.Tensor, torch.device]:
+        """Validate shared-prefix arguments and return `(q_count, l_prefix, qt_on_head, head_dev)`."""
+        q_count = len(question_spans)
+        if len(option_spans) != q_count:
+            raise ValueError("Mismatch between question_spans and option_spans lengths")
+
+        head_dev = next(self.head.parameters()).device
+        qt = q_types.to(device=head_dev, dtype=torch.long).view(-1)
+        if int(qt.shape[0]) != q_count:
+            raise ValueError(f"q_types length {int(qt.shape[0])} != q_count={q_count}")
+
+        pref_ids = prefix_inputs.get("input_ids")
+        l_prefix = int(pref_ids.shape[1]) if pref_ids is not None else 0
+        if q_count > 0:
+            if l_prefix > 0 and len(suffix_inputs_list) != q_count:
+                raise ValueError("Mismatch between suffix_inputs_list, question_spans, and option_spans lengths")
+            if l_prefix == 0 and independent_batches is None and len(suffix_inputs_list) != q_count:
+                raise ValueError(
+                    "Zero shared prefix requires either independent_batches or suffix_inputs_list matching question_spans"
+                )
+            if independent_batches is not None and len(independent_batches) != q_count:
+                raise ValueError("Mismatch between independent_batches and question_spans lengths")
+        return q_count, l_prefix, qt, head_dev
+
+    def _run_shared_prefix_independent_fallback(
+        self,
+        *,
+        reason: str,
+        prefix_inputs: Mapping[str, Any],
+        suffix_inputs_list: Sequence[Mapping[str, Any]],
+        question_spans: Sequence[tuple[int, int]],
+        option_spans: Sequence[Sequence[tuple[int, int]]],
+        qt: torch.Tensor,
+        independent_batches: Sequence[Mapping[str, Any]] | None,
+    ) -> dict[str, Any]:
+        """Evaluate each question independently when shared-prefix execution cannot be used."""
+        q_count = len(question_spans)
+        pref_ids = prefix_inputs.get("input_ids")
+        l_prefix = int(pref_ids.shape[1]) if pref_ids is not None else 0
+        if independent_batches is not None:
+            res_fb = self.forward_independent(independent_batches)
+        else:
+            built: list[dict[str, Any]] = []
+            for qi in range(q_count):
+                suf_in = dict(suffix_inputs_list[qi])
+                if l_prefix > 0 and pref_ids is not None:
+                    s_ids = suf_in["input_ids"]
+                    p_mask = prefix_inputs.get("attention_mask")
+                    if p_mask is None:
+                        p_mask = torch.ones_like(pref_ids)
+                    s_mask = suf_in.get("attention_mask")
+                    if s_mask is None:
+                        s_mask = torch.ones_like(s_ids)
+                    merged_in = dict(prefix_inputs)
+                    merged_in["input_ids"] = torch.cat([pref_ids, s_ids], dim=1)
+                    merged_in["attention_mask"] = torch.cat([p_mask.to(s_mask.device), s_mask], dim=1)
+                    if "mm_token_type_ids" in merged_in and merged_in["mm_token_type_ids"] is not None:
+                        p_mm = merged_in["mm_token_type_ids"]
+                        s_mm = suf_in.get("mm_token_type_ids")
+                        if s_mm is None:
+                            s_mm = torch.zeros_like(s_ids, dtype=p_mm.dtype)
+                        merged_in["mm_token_type_ids"] = torch.cat([p_mm, s_mm.to(p_mm.device)], dim=1)
+                    qs_abs = (question_spans[qi][0] + l_prefix, question_spans[qi][1] + l_prefix)
+                    os_abs = [(os_[0] + l_prefix, os_[1] + l_prefix) for os_ in option_spans[qi]]
+                else:
+                    merged_in = suf_in
+                    qs_abs = question_spans[qi]
+                    os_abs = list(option_spans[qi])
+                built.append(
+                    {
+                        "model_inputs": merged_in,
+                        "question_spans": [qs_abs],
+                        "option_spans": [os_abs],
+                        "q_types": qt[qi : qi + 1],
+                        "row_indices": [0],
+                    }
+                )
+            res_fb = self.forward_independent(built)
+        res_fb["prefix_tokens"] = 0
+        res_fb["cache_fallback"] = True
+        res_fb["cache_fallback_reason"] = reason
+        return res_fb
+
     def forward_shared_prefix_fork(
         self,
         *,
@@ -675,76 +767,31 @@ class HerbQwen4Clef(nn.Module):
         independent_batches: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Prefill `[STATE]` once with `use_cache=True`, then fork each question off a verified cache clone."""
-        q_count = len(question_spans)
-        if len(option_spans) != q_count:
-            raise ValueError("Mismatch between question_spans and option_spans lengths")
-
-        head_dev = next(self.head.parameters()).device
-        qt = q_types.to(device=head_dev, dtype=torch.long).view(-1)
-        if int(qt.shape[0]) != q_count:
-            raise ValueError(f"q_types length {int(qt.shape[0])} != q_count={q_count}")
-
+        q_count, l_prefix, qt, head_dev = self._validate_shared_prefix_call(
+            prefix_inputs=prefix_inputs,
+            suffix_inputs_list=suffix_inputs_list,
+            question_spans=question_spans,
+            option_spans=option_spans,
+            q_types=q_types,
+            independent_batches=independent_batches,
+        )
         if q_count == 0:
             res = self._score_pooled_questions([], [], qt)
             res.update({"prefix_tokens": 0, "cache_fallback": False, "cache_fallback_reason": ""})
             return res
 
-        pref_ids = prefix_inputs.get("input_ids")
-        l_prefix = int(pref_ids.shape[1]) if pref_ids is not None else 0
-        if l_prefix > 0 and len(suffix_inputs_list) != q_count:
-            raise ValueError("Mismatch between suffix_inputs_list, question_spans, and option_spans lengths")
-        if l_prefix == 0 and independent_batches is None and len(suffix_inputs_list) != q_count:
-            raise ValueError(
-                "Zero shared prefix requires either independent_batches or suffix_inputs_list matching question_spans"
-            )
-        if independent_batches is not None and len(independent_batches) != q_count:
-            raise ValueError("Mismatch between independent_batches and question_spans lengths")
-
         def _run_independent_fallback(reason: str) -> dict[str, Any]:
-            if independent_batches is not None:
-                res_fb = self.forward_independent(independent_batches)
-            else:
-                built: list[dict[str, Any]] = []
-                for qi in range(q_count):
-                    suf_in = dict(suffix_inputs_list[qi])
-                    if l_prefix > 0 and pref_ids is not None:
-                        s_ids = suf_in["input_ids"]
-                        p_mask = prefix_inputs.get("attention_mask")
-                        if p_mask is None:
-                            p_mask = torch.ones_like(pref_ids)
-                        s_mask = suf_in.get("attention_mask")
-                        if s_mask is None:
-                            s_mask = torch.ones_like(s_ids)
-                        merged_in = dict(prefix_inputs)
-                        merged_in["input_ids"] = torch.cat([pref_ids, s_ids], dim=1)
-                        merged_in["attention_mask"] = torch.cat([p_mask.to(s_mask.device), s_mask], dim=1)
-                        if "mm_token_type_ids" in merged_in and merged_in["mm_token_type_ids"] is not None:
-                            p_mm = merged_in["mm_token_type_ids"]
-                            s_mm = suf_in.get("mm_token_type_ids")
-                            if s_mm is None:
-                                s_mm = torch.zeros_like(s_ids, dtype=p_mm.dtype)
-                            merged_in["mm_token_type_ids"] = torch.cat([p_mm, s_mm.to(p_mm.device)], dim=1)
-                        qs_abs = (question_spans[qi][0] + l_prefix, question_spans[qi][1] + l_prefix)
-                        os_abs = [(os_[0] + l_prefix, os_[1] + l_prefix) for os_ in option_spans[qi]]
-                    else:
-                        merged_in = suf_in
-                        qs_abs = question_spans[qi]
-                        os_abs = list(option_spans[qi])
-                    built.append(
-                        {
-                            "model_inputs": merged_in,
-                            "question_spans": [qs_abs],
-                            "option_spans": [os_abs],
-                            "q_types": qt[qi : qi + 1],
-                            "row_indices": [0],
-                        }
-                    )
-                res_fb = self.forward_independent(built)
-            res_fb["prefix_tokens"] = 0
-            res_fb["cache_fallback"] = True
-            res_fb["cache_fallback_reason"] = reason
-            return res_fb
+            return self._run_shared_prefix_independent_fallback(
+                reason=reason,
+                prefix_inputs=prefix_inputs,
+                suffix_inputs_list=suffix_inputs_list,
+                question_spans=question_spans,
+                option_spans=option_spans,
+                qt=qt,
+                independent_batches=independent_batches,
+            )
 
+        pref_ids = prefix_inputs.get("input_ids")
         if l_prefix == 0 or q_count == 1:
             if l_prefix == 0:
                 if not fallback_to_independent and independent_batches is None and len(suffix_inputs_list) == 0:
@@ -809,6 +856,122 @@ class HerbQwen4Clef(nn.Module):
         res["prefix_tokens"] = l_prefix
         res["cache_fallback"] = False
         res["cache_fallback_reason"] = ""
+        return res
+
+    def forward_shared_state_isolated(
+        self,
+        *,
+        prefix_inputs: Mapping[str, Any],
+        suffix_inputs_list: Sequence[Mapping[str, Any]],
+        question_spans: Sequence[tuple[int, int]],
+        option_spans: Sequence[Sequence[tuple[int, int]]],
+        q_types: torch.Tensor,
+        fallback_to_independent: bool = False,
+        independent_batches: Sequence[Mapping[str, Any]] | None = None,
+        rope_delta: int = 0,
+        mask_dtype: torch.dtype = torch.float32,
+    ) -> dict[str, Any]:
+        """Evaluate `[STATE] + [branch_0] + ... + [branch_{M-1}]` in ONE pass with question isolation.
+
+        Builds an explicit 4D additive causal-prefix + block-diagonal suffix attention mask and
+        resets per-branch ``position_ids`` to ``[L_prefix .. L_prefix + L_branch_i) + rope_delta``.
+
+        Architectural caveat (hybrid linear-attention backbones vs pure causal full attention):
+            * On **pure full self-attention** backbones (every layer consumes the 4D additive
+              attention mask and RoPE ``position_ids``), each branch ``i`` receives the exact
+              mathematical inputs of an isolated ``[STATE] + [branch_i]`` pass, yielding
+              add/reorder invariance within FP tolerance and identical counterfactual flips.
+            * On **hybrid ``Qwen4`` (``GatedDeltaNet`` + ``causal_conv1d`` + ``QSA``)** backbones,
+              linear-attention / depthwise-conv layers only consume a 1D validity mask and advance
+              a single sequential recurrent/conv state along the concatenated sequence. Without a
+              segmented/tree linear-state reset at ``L_prefix``, ``GatedDeltaNet`` state still
+              leaks sequentially across concatenated branches; ``exact_isolation_guaranteed`` is
+              therefore ``False`` whenever ``layer_types`` contains linear/recurrent layers.
+        """
+        q_count, l_prefix, qt, head_dev = self._validate_shared_prefix_call(
+            prefix_inputs=prefix_inputs,
+            suffix_inputs_list=suffix_inputs_list,
+            question_spans=question_spans,
+            option_spans=option_spans,
+            q_types=q_types,
+            independent_batches=independent_batches,
+        )
+        has_linear = _backbone_has_linear_attention(self.backbone)
+        guarantee_note = (
+            "Hybrid linear-attention (GatedDeltaNet/conv1d) layers detected: 4D mask and per-branch "
+            "position_ids isolate full-attention QSA layers, whereas linear-attention recurrence still "
+            "advances sequentially across concatenated branches unless segmented/reset at L_prefix."
+            if has_linear
+            else "Pure full-attention layers detected: 4D causal-prefix + block-diagonal mask and "
+            "per-branch RoPE position_ids provide exact single-pass question isolation."
+        )
+
+        if q_count == 0:
+            res = self._score_pooled_questions([], [], qt)
+            res.update(
+                {
+                    "prefix_tokens": 0,
+                    "total_tokens": 0,
+                    "isolated_single_pass": False,
+                    "cache_fallback": False,
+                    "cache_fallback_reason": "",
+                    "has_linear_attention_layers": has_linear,
+                    "exact_isolation_guaranteed": not has_linear,
+                    "isolation_guarantee_note": guarantee_note,
+                }
+            )
+            return res
+
+        if l_prefix == 0:
+            if not fallback_to_independent and independent_batches is None and len(suffix_inputs_list) == 0:
+                raise ValueError("Zero shared prefix tokens; cannot run single-pass isolated forward without independent inputs.")
+            res_fb = self._run_shared_prefix_independent_fallback(
+                reason="zero_common_prefix",
+                prefix_inputs=prefix_inputs,
+                suffix_inputs_list=suffix_inputs_list,
+                question_spans=question_spans,
+                option_spans=option_spans,
+                qt=qt,
+                independent_batches=independent_batches,
+            )
+            res_fb.update(
+                {
+                    "total_tokens": 0,
+                    "isolated_single_pass": False,
+                    "has_linear_attention_layers": has_linear,
+                    "exact_isolation_guaranteed": True,
+                    "isolation_guarantee_note": "Zero shared prefix; evaluated via exact isolated 1q fallback.",
+                }
+            )
+            return res_fb
+
+        built = build_shared_state_isolated_inputs(
+            prefix_inputs=prefix_inputs,
+            suffix_inputs_list=suffix_inputs_list,
+            question_spans=question_spans,
+            option_spans=option_spans,
+            rope_delta=int(rope_delta),
+            mask_dtype=mask_dtype,
+        )
+        res = self.forward_decisions(
+            built["model_inputs"],
+            built["question_spans"],
+            built["option_spans"],
+            qt,
+            row_indices=[0] * q_count,
+        )
+        res.update(
+            {
+                "prefix_tokens": int(l_prefix),
+                "total_tokens": int(built["total_tokens"]),
+                "isolated_single_pass": True,
+                "cache_fallback": False,
+                "cache_fallback_reason": "",
+                "has_linear_attention_layers": has_linear,
+                "exact_isolation_guaranteed": not has_linear,
+                "isolation_guarantee_note": guarantee_note,
+            }
+        )
         return res
 
     def forward(
@@ -1392,6 +1555,267 @@ def prepare_qwen4_shared_prefix_row(
     }
 
 
+def _backbone_has_linear_attention(backbone: nn.Module) -> bool:
+    """Return True if backbone config declares linear/DeltaNet/recurrent layers."""
+    cfg = getattr(backbone, "config", None)
+    if cfg is None:
+        return False
+    text_cfg = getattr(cfg, "text_config", cfg)
+    layer_types = getattr(text_cfg, "layer_types", None)
+    if layer_types is None:
+        layer_types = getattr(cfg, "layer_types", None)
+    if not layer_types:
+        return False
+    return any(
+        any(tok in str(lt).lower() for tok in ("linear", "delta", "mamba", "recurrent"))
+        for lt in layer_types
+    )
+
+
+def build_shared_state_isolated_attention_mask(
+    prefix_len: int,
+    branch_lengths: Sequence[int],
+    *,
+    prefix_attention_mask: torch.Tensor | None = None,
+    branch_attention_masks: Sequence[torch.Tensor | None] | None = None,
+    dtype: torch.dtype = torch.float32,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Build 4D `[1, 1, L_total, L_total]` additive causal-prefix + block-diagonal suffix mask.
+
+    Allowed entries hold ``0.0`` and disallowed entries hold ``torch.finfo(dtype).min``:
+      * Prefix tokens ``[0..prefix_len)`` attend causally within ``[0..prefix_len)``.
+      * Each branch ``i`` attends to all valid prefix tokens ``[0..prefix_len)`` AND causally
+        within branch ``i`` ``[offset_i..offset_i + len_i)``.
+      * Cross-branch attention (branch ``i`` to branch ``j != i``) is masked out (``min``).
+    """
+    if int(prefix_len) < 0:
+        raise ValueError(f"prefix_len must be >= 0, got {prefix_len}")
+    b_lens = [int(bl) for bl in branch_lengths]
+    if any(bl < 0 for bl in b_lens):
+        raise ValueError(f"branch_lengths must be >= 0, got {b_lens}")
+    if not dtype.is_floating_point:
+        raise ValueError(f"Additive attention mask requires floating dtype, got {dtype}")
+    if branch_attention_masks is not None and len(branch_attention_masks) != len(b_lens):
+        raise ValueError(
+            f"branch_attention_masks length {len(branch_attention_masks)} != len(branch_lengths)={len(b_lens)}"
+        )
+
+    p_len = int(prefix_len)
+    total_len = p_len + sum(b_lens)
+    if total_len == 0:
+        return torch.zeros((1, 1, 0, 0), dtype=dtype, device=device)
+
+    allowed = torch.zeros((total_len, total_len), dtype=torch.bool, device=device)
+    if p_len > 0:
+        allowed[:p_len, :p_len] = torch.tril(torch.ones((p_len, p_len), dtype=torch.bool, device=device))
+
+    offset = p_len
+    for b_len in b_lens:
+        if b_len > 0:
+            if p_len > 0:
+                allowed[offset : offset + b_len, :p_len] = True
+            allowed[offset : offset + b_len, offset : offset + b_len] = torch.tril(
+                torch.ones((b_len, b_len), dtype=torch.bool, device=device)
+            )
+        offset += b_len
+
+    valid_chunks: list[torch.Tensor] = []
+    if p_len > 0:
+        if prefix_attention_mask is not None:
+            valid_chunks.append(prefix_attention_mask.to(device=device, dtype=torch.bool).reshape(-1)[:p_len])
+        else:
+            valid_chunks.append(torch.ones((p_len,), dtype=torch.bool, device=device))
+    for i, b_len in enumerate(b_lens):
+        if b_len == 0:
+            continue
+        b_mask = branch_attention_masks[i] if branch_attention_masks is not None else None
+        if b_mask is not None:
+            valid_chunks.append(b_mask.to(device=device, dtype=torch.bool).reshape(-1)[:b_len])
+        else:
+            valid_chunks.append(torch.ones((b_len,), dtype=torch.bool, device=device))
+
+    key_valid = torch.cat(valid_chunks, dim=0)
+    allowed = allowed & key_valid.unsqueeze(0)
+    # Keep self-attention on masked query positions so softmax never produces NaNs.
+    diag = torch.eye(total_len, dtype=torch.bool, device=device)
+    allowed = allowed | (diag & (~key_valid).unsqueeze(1))
+
+    masked_val = float(torch.finfo(dtype).min)
+    zeros = torch.zeros((1, 1, total_len, total_len), dtype=dtype, device=device)
+    negs = torch.full((1, 1, total_len, total_len), masked_val, dtype=dtype, device=device)
+    return torch.where(allowed.unsqueeze(0).unsqueeze(0), zeros, negs)
+
+
+def build_shared_state_isolated_position_ids(
+    prefix_len: int,
+    branch_lengths: Sequence[int],
+    *,
+    rope_delta: int = 0,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Build `[1, L_total]` RoPE `position_ids` resetting every branch to `[prefix_len .. prefix_len + L_i)`.
+
+    Prefix positions span ``0 .. prefix_len - 1``, and every branch ``i`` restarts at
+    ``prefix_len + rope_delta`` so its RoPE coordinates match isolated ``[STATE] + [branch_i]``.
+    """
+    if int(prefix_len) < 0:
+        raise ValueError(f"prefix_len must be >= 0, got {prefix_len}")
+    b_lens = [int(bl) for bl in branch_lengths]
+    if any(bl < 0 for bl in b_lens):
+        raise ValueError(f"branch_lengths must be >= 0, got {b_lens}")
+
+    p_len = int(prefix_len)
+    parts: list[torch.Tensor] = []
+    if p_len > 0:
+        parts.append(torch.arange(0, p_len, dtype=torch.long, device=device))
+    for b_len in b_lens:
+        if b_len > 0:
+            parts.append(torch.arange(p_len, p_len + b_len, dtype=torch.long, device=device) + int(rope_delta))
+    if not parts:
+        return torch.zeros((1, 0), dtype=torch.long, device=device)
+    return torch.cat(parts, dim=0).unsqueeze(0)
+
+
+def build_shared_state_isolated_inputs(
+    *,
+    prefix_inputs: Mapping[str, Any],
+    suffix_inputs_list: Sequence[Mapping[str, Any]],
+    question_spans: Sequence[tuple[int, int]],
+    option_spans: Sequence[Sequence[tuple[int, int]]],
+    rope_delta: int = 0,
+    mask_dtype: torch.dtype = torch.float32,
+) -> dict[str, Any]:
+    """Assemble concatenated single-pass isolated `model_inputs` and global spans from prefix + branches."""
+    pref_ids = prefix_inputs.get("input_ids")
+    if pref_ids is None or int(pref_ids.shape[1]) == 0:
+        raise ValueError("build_shared_state_isolated_inputs requires non-empty prefix_inputs['input_ids']")
+    if int(pref_ids.shape[0]) != 1:
+        raise ValueError(f"Expected unbatched prefix batch size 1, got {int(pref_ids.shape[0])}")
+    q_count = len(question_spans)
+    if len(suffix_inputs_list) != q_count or len(option_spans) != q_count:
+        raise ValueError("Mismatch among suffix_inputs_list, question_spans, and option_spans lengths")
+
+    dev = pref_ids.device
+    p_len = int(pref_ids.shape[1])
+    suf_ids_list: list[torch.Tensor] = []
+    suf_masks_list: list[torch.Tensor | None] = []
+    branch_lengths: list[int] = []
+    for suf_in in suffix_inputs_list:
+        s_ids = suf_in["input_ids"].to(device=dev)
+        if int(s_ids.shape[0]) != 1:
+            raise ValueError(f"Expected unbatched suffix batch size 1, got {int(s_ids.shape[0])}")
+        suf_ids_list.append(s_ids)
+        s_mask = suf_in.get("attention_mask")
+        suf_masks_list.append(s_mask.to(device=dev) if s_mask is not None else None)
+        branch_lengths.append(int(s_ids.shape[1]))
+
+    all_ids = torch.cat([pref_ids, *suf_ids_list], dim=1)
+    p_mask = prefix_inputs.get("attention_mask")
+    mask_4d = build_shared_state_isolated_attention_mask(
+        p_len,
+        branch_lengths,
+        prefix_attention_mask=(p_mask.to(device=dev) if p_mask is not None else None),
+        branch_attention_masks=suf_masks_list,
+        dtype=mask_dtype,
+        device=dev,
+    )
+    pos_ids = build_shared_state_isolated_position_ids(
+        p_len,
+        branch_lengths,
+        rope_delta=int(rope_delta),
+        device=dev,
+    )
+
+    model_inputs: dict[str, Any] = {
+        "input_ids": all_ids,
+        "attention_mask": mask_4d,
+        "position_ids": pos_ids,
+    }
+    if prefix_inputs.get("mm_token_type_ids") is not None:
+        p_mm = prefix_inputs["mm_token_type_ids"].to(device=dev)
+        mm_parts = [p_mm]
+        for suf_in, s_ids in zip(suffix_inputs_list, suf_ids_list):
+            s_mm = suf_in.get("mm_token_type_ids")
+            if s_mm is None:
+                s_mm = torch.zeros_like(s_ids, dtype=p_mm.dtype)
+            mm_parts.append(s_mm.to(device=dev, dtype=p_mm.dtype))
+        model_inputs["mm_token_type_ids"] = torch.cat(mm_parts, dim=1)
+
+    for mm_key in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"):
+        if prefix_inputs.get(mm_key) is not None:
+            model_inputs[mm_key] = prefix_inputs[mm_key]
+
+    abs_q_spans: list[tuple[int, int]] = []
+    abs_o_spans: list[list[tuple[int, int]]] = []
+    offset = p_len
+    for b_len, qs, olist in zip(branch_lengths, question_spans, option_spans):
+        abs_q_spans.append((int(qs[0]) + offset, int(qs[1]) + offset))
+        abs_o_spans.append([(int(os_[0]) + offset, int(os_[1]) + offset) for os_ in olist])
+        offset += b_len
+
+    return {
+        "model_inputs": model_inputs,
+        "question_spans": abs_q_spans,
+        "option_spans": abs_o_spans,
+        "prefix_len": p_len,
+        "branch_lengths": branch_lengths,
+        "total_tokens": int(all_ids.shape[1]),
+    }
+
+
+def prepare_qwen4_shared_state_isolated_row(
+    processor: Any,
+    row: Mapping[str, Any],
+    *,
+    max_state_chars: int = 0,
+    max_seq_len: int | None = None,
+    on_overflow: str = "error",
+    rope_delta: int = 0,
+    mask_dtype: torch.dtype = torch.float32,
+) -> dict[str, Any]:
+    """Prepare a multi-question row for a single-pass shared-state isolated forward."""
+    prep = prepare_qwen4_shared_prefix_row(
+        processor,
+        row,
+        max_state_chars=max_state_chars,
+        max_seq_len=max_seq_len,
+        on_overflow=on_overflow,
+    )
+    l_common = int(prep["l_common"])
+    if l_common <= 0 or not prep["question_spans"]:
+        return {
+            **prep,
+            "isolated_inputs": None,
+            "isolated_question_spans": [],
+            "isolated_option_spans": [],
+            "branch_lengths": [],
+            "total_tokens": 0,
+        }
+
+    built = build_shared_state_isolated_inputs(
+        prefix_inputs=prep["prefix_inputs"],
+        suffix_inputs_list=prep["suffix_inputs_list"],
+        question_spans=prep["question_spans"],
+        option_spans=prep["option_spans"],
+        rope_delta=int(rope_delta),
+        mask_dtype=mask_dtype,
+    )
+    if max_seq_len is not None and int(max_seq_len) > 0 and built["total_tokens"] > int(max_seq_len):
+        if on_overflow == "error":
+            raise ValueError(
+                f"Isolated concatenated length {built['total_tokens']} exceeds max_seq_len={int(max_seq_len)}"
+            )
+    return {
+        **prep,
+        "isolated_inputs": built["model_inputs"],
+        "isolated_question_spans": built["question_spans"],
+        "isolated_option_spans": built["option_spans"],
+        "branch_lengths": built["branch_lengths"],
+        "total_tokens": built["total_tokens"],
+    }
+
+
 __all__ = [
     "CacheCloneError",
     "DEFAULT_QWEN4_MODEL_ID",
@@ -1401,10 +1825,14 @@ __all__ = [
     "QWEN4_CLEF_CONFIG_FILENAME",
     "QWEN4_CLEF_HEAD_FILENAME",
     "build_qwen4_clef_param_groups",
+    "build_shared_state_isolated_attention_mask",
+    "build_shared_state_isolated_inputs",
+    "build_shared_state_isolated_position_ids",
     "clone_qwen4_cache",
     "load_qwen4_clef_checkpoint",
     "prepare_qwen4_decision_batch",
     "prepare_qwen4_shared_prefix_row",
+    "prepare_qwen4_shared_state_isolated_row",
     "resolve_qwen4_model_trunk",
     "resolve_qwen4_text_layers",
     "save_qwen4_clef_checkpoint",

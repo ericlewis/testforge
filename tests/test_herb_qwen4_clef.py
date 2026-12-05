@@ -23,6 +23,7 @@ from eval_qwen4_clef_fixed1k import (  # noqa: E402
     build_zero_shot_question_prompt,
     classify_fixed1k_row_buckets,
     compute_subquestion_calibration_metrics,
+    measure_b200_clef_latency,
     predict_qwen4_clef_rows,
     predict_qwen4_clef_rows_detailed,
     run_qwen4_clef_packing_comparison,
@@ -34,10 +35,13 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     HerbQwen4Clef,
     HerbQwen4ClefConfig,
     build_qwen4_clef_param_groups,
+    build_shared_state_isolated_attention_mask,
+    build_shared_state_isolated_position_ids,
     clone_qwen4_cache,
     load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
     prepare_qwen4_shared_prefix_row,
+    prepare_qwen4_shared_state_isolated_row,
     save_qwen4_clef_checkpoint,
     split_row_into_independent_questions,
     verify_cache_clone_isolation,
@@ -52,14 +56,24 @@ from train_qwen4_clef import (  # noqa: E402
 
 
 class _ToyTextConfig:
-    def __init__(self, hidden_size: int = 32, num_hidden_layers: int = 40, hc_count: int = 4) -> None:
+    def __init__(
+        self,
+        hidden_size: int = 32,
+        num_hidden_layers: int = 40,
+        hc_count: int = 4,
+        layer_types: list[str] | None = None,
+    ) -> None:
         self.hidden_size = hidden_size
         self.num_hidden_layers = num_hidden_layers
         self.hc_count = hc_count
-        self.layer_types = [
-            "full_attention" if (i % 4 == 3) else "linear_attention"
-            for i in range(num_hidden_layers)
-        ]
+        self.layer_types = (
+            list(layer_types)
+            if layer_types is not None
+            else [
+                "full_attention" if (i % 4 == 3) else "linear_attention"
+                for i in range(num_hidden_layers)
+            ]
+        )
 
 
 class _ToyVisionConfig:
@@ -70,8 +84,14 @@ class _ToyQwen4Config:
     _name_or_path = "Qwen/Qwen4-35B-A3B"
     model_type = "qwen4_moe"
 
-    def __init__(self, hidden_size: int = 32, num_hidden_layers: int = 40, hc_count: int = 4) -> None:
-        self.text_config = _ToyTextConfig(hidden_size, num_hidden_layers, hc_count)
+    def __init__(
+        self,
+        hidden_size: int = 32,
+        num_hidden_layers: int = 40,
+        hc_count: int = 4,
+        layer_types: list[str] | None = None,
+    ) -> None:
+        self.text_config = _ToyTextConfig(hidden_size, num_hidden_layers, hc_count, layer_types=layer_types)
         self.vision_config = _ToyVisionConfig()
 
 
@@ -691,7 +711,11 @@ class _HybridLinearDeltaNetLayer(nn.Module):
     ) -> torch.Tensor:
         bsz, seq_len, _ = h_hc.shape
         x = h_hc.unflatten(-1, (self.hc_count, self.hidden_size)).mean(dim=-2)
-        valid = attention_mask[:, -seq_len:].unsqueeze(-1).to(dtype=x.dtype)
+        if attention_mask.ndim == 4:
+            # Linear/DeltaNet recurrence only accepts 1D validity; it cannot mask cross-branch tokens in 4D.
+            valid = torch.ones((bsz, seq_len, 1), dtype=x.dtype, device=x.device)
+        else:
+            valid = attention_mask[:, -seq_len:].unsqueeze(-1).to(dtype=x.dtype)
         x = x * valid
 
         # Causal width-2 conv mixing with mutable conv_state
@@ -787,14 +811,17 @@ class _HybridFullAttentionQSALayer(nn.Module):
         kv_len = int(k_all.shape[1])
         scores = torch.matmul(q, k_all.transpose(-1, -2)) / (self.hidden_size ** 0.5)
 
-        q_pos = torch.arange(past_len, past_len + q_len, device=x.device).unsqueeze(1)
-        k_pos = torch.arange(kv_len, device=x.device).unsqueeze(0)
-        causal_ok = (k_pos <= q_pos).unsqueeze(0)  # [1, q_len, kv_len]
-        if attention_mask.shape[1] >= kv_len:
-            key_ok = attention_mask[:, -kv_len:].bool().unsqueeze(1)
+        if attention_mask.ndim == 4 and attention_mask.shape[-2:] == (q_len, kv_len):
+            scores = scores + attention_mask.to(dtype=scores.dtype, device=scores.device).squeeze(1)
         else:
-            key_ok = torch.ones((bsz, 1, kv_len), dtype=torch.bool, device=x.device)
-        scores = scores.masked_fill(~(causal_ok & key_ok), -1e9)
+            q_pos = torch.arange(past_len, past_len + q_len, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(kv_len, device=x.device).unsqueeze(0)
+            causal_ok = (k_pos <= q_pos).unsqueeze(0)  # [1, q_len, kv_len]
+            if attention_mask.shape[1] >= kv_len:
+                key_ok = attention_mask[:, -kv_len:].bool().unsqueeze(1)
+            else:
+                key_ok = torch.ones((bsz, 1, kv_len), dtype=torch.bool, device=x.device)
+            scores = scores.masked_fill(~(causal_ok & key_ok), -1e9)
         attn = torch.softmax(scores, dim=-1)
         ctx = torch.matmul(attn, v_all)
         out = self.o_proj(ctx)
@@ -1759,3 +1786,279 @@ def test_qwen4_compare_separates_actual_fork_vs_fallback_and_single_q_metrics(
         "single_row_1": "single_q",
     }
     _ = orig_fwd_fork
+
+
+def test_shared_state_isolated_mask_and_position_ids() -> None:
+    mask = build_shared_state_isolated_attention_mask(3, [2, 4], dtype=torch.float32)
+    assert mask.shape == (1, 1, 9, 9)
+    allowed = (mask[0, 0] == 0.0)
+    disallowed_val = float(torch.finfo(torch.float32).min)
+    assert torch.all(mask[0, 0][~allowed] == disallowed_val)
+
+    # Prefix [0..3) is strictly causal
+    assert torch.equal(allowed[:3, :3], torch.tril(torch.ones((3, 3), dtype=torch.bool)))
+    assert not torch.any(allowed[:3, 3:])
+
+    # Branch 0 [3..5) sees prefix [0..3) and causal self, zero attention to branch 1 [5..9)
+    assert torch.all(allowed[3:5, :3])
+    assert torch.equal(allowed[3:5, 3:5], torch.tril(torch.ones((2, 2), dtype=torch.bool)))
+    assert not torch.any(allowed[3:5, 5:9])
+
+    # Branch 1 [5..9) sees prefix [0..3) and causal self, zero attention to branch 0 [3..5)
+    assert torch.all(allowed[5:9, :3])
+    assert not torch.any(allowed[5:9, 3:5])
+    assert torch.equal(allowed[5:9, 5:9], torch.tril(torch.ones((4, 4), dtype=torch.bool)))
+
+    # Key padding mask hides padded prefix token 0 without breaking causal/branch isolation
+    p_mask = torch.tensor([[0, 1, 1]], dtype=torch.long)
+    mask_pad = build_shared_state_isolated_attention_mask(
+        3, [2, 2], prefix_attention_mask=p_mask, dtype=torch.float32
+    )
+    assert not bool((mask_pad[0, 0, 3:, 0] == 0.0).any())
+    assert torch.all(mask_pad[0, 0, 3:, 1:3] == 0.0)
+
+    # RoPE position_ids reset cleanly per branch (+ rope_delta for multimodal)
+    pos = build_shared_state_isolated_position_ids(3, [2, 4], rope_delta=5)
+    assert pos.shape == (1, 9)
+    assert pos[0].tolist() == [0, 1, 2, 8, 9, 8, 9, 10, 11]
+
+
+def test_shared_state_isolated_pure_attention_add_reorder_and_counterfactual() -> None:
+    torch.manual_seed(77)
+    pure_layers = ["full_attention"] * 40
+    cfg_pure = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4, layer_types=pure_layers)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_pure)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    q_a = {"qid": "qa", "question": "Routing lane?", "options": {"a": "Alpha", "b": "Beta"}, "kind": "choice"}
+    q_b = {"qid": "qb", "question": "Severity?", "options": {"low": "Low", "high": "High"}, "kind": "choice"}
+    q_c = {"qid": "qc", "question": "Requires escalation?", "kind": "noul"}
+
+    state_primary = "Evidence block: sensor readings show stable baseline voltage and nominal temperature."
+    row_1q = {"state": state_primary, "questions": [q_a]}
+    row_3q = {"state": state_primary, "questions": [q_a, q_b, q_c]}
+    row_3q_reordered = {"state": state_primary, "questions": [q_c, q_a, q_b]}
+
+    prep_1q = prepare_qwen4_shared_prefix_row(proc, row_1q)
+    prep_3q = prepare_qwen4_shared_prefix_row(proc, row_3q)
+    prep_re = prepare_qwen4_shared_prefix_row(proc, row_3q_reordered)
+
+    # Independent 1q ground truth for each question
+    ind_ref = clef.forward_independent(prep_3q["independent_batches"])
+    ind_probs = torch.softmax(ind_ref["logits"].masked_fill(~ind_ref["opt_mask"], -1e4), dim=-1)
+
+    bb.lm_head_calls = 0
+    bb.model.language_model.call_log.clear()
+    res_1q = clef.forward_shared_state_isolated(
+        prefix_inputs=prep_1q["prefix_inputs"],
+        suffix_inputs_list=prep_1q["suffix_inputs_list"],
+        question_spans=prep_1q["question_spans"],
+        option_spans=prep_1q["option_spans"],
+        q_types=prep_1q["q_types"],
+    )
+    res_3q = clef.forward_shared_state_isolated(
+        prefix_inputs=prep_3q["prefix_inputs"],
+        suffix_inputs_list=prep_3q["suffix_inputs_list"],
+        question_spans=prep_3q["question_spans"],
+        option_spans=prep_3q["option_spans"],
+        q_types=prep_3q["q_types"],
+    )
+    res_re = clef.forward_shared_state_isolated(
+        prefix_inputs=prep_re["prefix_inputs"],
+        suffix_inputs_list=prep_re["suffix_inputs_list"],
+        question_spans=prep_re["question_spans"],
+        option_spans=prep_re["option_spans"],
+        q_types=prep_re["q_types"],
+    )
+
+    assert bb.lm_head_calls == 0
+    # Exactly 1 backbone forward per isolated row call
+    assert len(bb.model.language_model.call_log) == 3
+    for out in (res_1q, res_3q, res_re):
+        assert out["isolated_single_pass"] is True
+        assert out["cache_fallback"] is False
+        assert out["has_linear_attention_layers"] is False
+        assert out["exact_isolation_guaranteed"] is True
+
+    # 1. Question add invariance ([Q_a] vs [Q_a, Q_b, Q_c]) + exact match to independent 1q
+    diff_1q_vs_ind = (res_1q["logits"][0, :2] - ind_ref["logits"][0, :2]).abs().max().item()
+    diff_3q_vs_ind = (res_3q["logits"] - ind_ref["logits"]).abs().max().item()
+    assert diff_1q_vs_ind < 1e-4
+    assert diff_3q_vs_ind < 1e-4
+
+    probs_3q = torch.softmax(res_3q["logits"].masked_fill(~res_3q["opt_mask"], -1e4), dim=-1)
+    assert (probs_3q - ind_probs).abs().max().item() < 1e-4
+
+    # 2. Question reorder invariance ([Q_a, Q_b, Q_c] vs [Q_c, Q_a, Q_b])
+    reordered_to_orig = [1, 2, 0]  # [q_c, q_a, q_b] -> [q_a, q_b, q_c]
+    for orig_i, re_i in enumerate(reordered_to_orig):
+        k_opts = int(ind_ref["q_num_opts"][orig_i].item())
+        n_eff = max(1, k_opts)  # noul stores its single binary logit at column 0 with k_opts == 0
+        d_re = (res_re["logits"][re_i, :n_eff] - ind_ref["logits"][orig_i, :n_eff]).abs().max().item()
+        assert d_re < 1e-4
+        if k_opts > 0:
+            p_re = torch.softmax(res_re["logits"][re_i, :k_opts], dim=-1)
+            assert (p_re - ind_probs[orig_i, :k_opts]).abs().max().item() < 1e-4
+        else:
+            p_re_noul = torch.sigmoid(res_re["logits"][re_i, 0])
+            p_ind_noul = torch.sigmoid(ind_ref["logits"][orig_i, 0])
+            assert abs(float(p_re_noul.item()) - float(p_ind_noul.item())) < 1e-4
+
+    # 3. Counterfactual evidence sensitivity: perturbing [STATE] shifts/flips identically to 1q independent
+    state_cf = "Evidence block: CRITICAL thermal overload detected! Emergency shutdown required immediately!"
+    prep_cf = prepare_qwen4_shared_prefix_row(proc, {"state": state_cf, "questions": [q_a, q_b, q_c]})
+    ind_cf = clef.forward_independent(prep_cf["independent_batches"])
+    iso_cf = clef.forward_shared_state_isolated(
+        prefix_inputs=prep_cf["prefix_inputs"],
+        suffix_inputs_list=prep_cf["suffix_inputs_list"],
+        question_spans=prep_cf["question_spans"],
+        option_spans=prep_cf["option_spans"],
+        q_types=prep_cf["q_types"],
+    )
+    assert (iso_cf["logits"] - ind_cf["logits"]).abs().max().item() < 1e-4
+    delta_ind = (ind_cf["logits"] - ind_ref["logits"]).abs().max().item()
+    delta_iso = (iso_cf["logits"] - res_3q["logits"]).abs().max().item()
+    assert delta_ind > 1e-3 and abs(delta_iso - delta_ind) < 1e-4
+
+    # 4. Zero-prefix fallback dispatches cleanly to independent
+    empty_pref = {"input_ids": prep_3q["prefix_inputs"]["input_ids"][:, :0]}
+    fb_res = clef.forward_shared_state_isolated(
+        prefix_inputs=empty_pref,
+        suffix_inputs_list=[b["model_inputs"] for b in prep_3q["independent_batches"]],
+        question_spans=[b["question_spans"][0] for b in prep_3q["independent_batches"]],
+        option_spans=[list(b["option_spans"][0]) for b in prep_3q["independent_batches"]],
+        q_types=prep_3q["q_types"],
+        fallback_to_independent=True,
+        independent_batches=prep_3q["independent_batches"],
+    )
+    assert fb_res["cache_fallback"] is True
+    assert fb_res["isolated_single_pass"] is False
+    assert (fb_res["logits"] - ind_ref["logits"]).abs().max().item() < 1e-6
+
+
+def test_shared_state_isolated_hybrid_deltanet_recurrence_caveat() -> None:
+    torch.manual_seed(91)
+    # Hybrid Qwen4 config: 30 linear_attention (DeltaNet) + 10 full_attention (QSA)
+    cfg_hyb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_hyb)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    q0 = {"qid": "q0", "question": "Aspect A?", "options": {"neg": "Neg", "pos": "Pos"}, "kind": "choice"}
+    q1 = {"qid": "q1", "question": "Aspect B?", "options": {"neg": "Neg", "pos": "Pos"}, "kind": "choice"}
+    row_2q = {"state": "Review: fast delivery and clear docs.", "questions": [q0, q1]}
+    row_rev = {"state": "Review: fast delivery and clear docs.", "questions": [q1, q0]}
+
+    prep_2q = prepare_qwen4_shared_prefix_row(proc, row_2q)
+    prep_rev = prepare_qwen4_shared_prefix_row(proc, row_rev)
+    ind_ref = clef.forward_independent(prep_2q["independent_batches"])
+
+    res_2q = clef.forward_shared_state_isolated(
+        prefix_inputs=prep_2q["prefix_inputs"],
+        suffix_inputs_list=prep_2q["suffix_inputs_list"],
+        question_spans=prep_2q["question_spans"],
+        option_spans=prep_2q["option_spans"],
+        q_types=prep_2q["q_types"],
+    )
+    res_rev = clef.forward_shared_state_isolated(
+        prefix_inputs=prep_rev["prefix_inputs"],
+        suffix_inputs_list=prep_rev["suffix_inputs_list"],
+        question_spans=prep_rev["question_spans"],
+        option_spans=prep_rev["option_spans"],
+        q_types=prep_rev["q_types"],
+    )
+
+    assert res_2q["isolated_single_pass"] is True
+    assert res_2q["has_linear_attention_layers"] is True
+    assert res_2q["exact_isolation_guaranteed"] is False
+    assert "gateddeltanet" in res_2q["isolation_guarantee_note"].lower()
+
+    # Branch 0 sees only [STATE], so it matches independent even on hybrid DeltaNet
+    assert (res_2q["logits"][0] - ind_ref["logits"][0]).abs().max().item() < 1e-4
+    # Branch 1 follows Branch 0 through sequential DeltaNet conv/recurrent state -> measurable leak!
+    branch1_leak = (res_2q["logits"][1] - ind_ref["logits"][1]).abs().max().item()
+    reorder_leak = (res_rev["logits"][1] - ind_ref["logits"][0]).abs().max().item()
+    assert branch1_leak > 1e-4
+    assert reorder_leak > 1e-4
+
+
+def test_eval_shared_state_isolated_mode_and_latency_harness(tmp_path: Path) -> None:
+    torch.manual_seed(55)
+    pure_layers = ["full_attention"] * 40
+    cfg_pure = _ToyQwen4Config(hidden_size=24, num_hidden_layers=40, hc_count=4, layer_types=pure_layers)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_pure)
+    clef = HerbQwen4Clef(
+        bb,
+        HerbQwen4ClefConfig.from_backbone_config(bb.config, head_width=24, sab_heads=4, sab_ffn=48),
+    ).eval()
+    proc = _MockQwen4Processor()
+
+    parsed = build_eval_arg_parser().parse_args(
+        [
+            "--fixed1k", str(tmp_path / "f1k.jsonl.gz"),
+            "--out-dir", str(tmp_path / "out"),
+            "--out-json", str(tmp_path / "out.json"),
+            "--eval-packing-mode", "shared_state_isolated",
+        ]
+    )
+    assert parsed.eval_packing_mode == "shared_state_isolated"
+
+    rows = [
+        {
+            "state": "Shared telemetry: CPU 42%, disk healthy, network nominal.",
+            "questions": [
+                {"qid": "q0", "question": "CPU okay?", "options": {"a": "Yes", "b": "No"}, "kind": "choice"},
+                {"qid": "q1", "question": "Disk okay?", "options": {"a": "Yes", "b": "No"}, "kind": "choice"},
+            ],
+        },
+        {
+            "state": "Single question control row.",
+            "questions": [
+                {"qid": "q0", "question": "Valid?", "options": {"a": "Yes", "b": "No"}, "kind": "choice"},
+            ],
+        },
+    ]
+
+    prep_iso_0 = prepare_qwen4_shared_state_isolated_row(proc, rows[0])
+    assert prep_iso_0["isolated_inputs"] is not None
+    assert prep_iso_0["total_tokens"] == (
+        prep_iso_0["l_common"] + sum(prep_iso_0["branch_lengths"])
+    )
+
+    det_ind = predict_qwen4_clef_rows_detailed(
+        clef, proc, rows, device=torch.device("cpu"), max_seq_len=2048, batch_size=1,
+        apply_calibration=False, eval_packing_mode="independent",
+    )
+    det_iso = predict_qwen4_clef_rows_detailed(
+        clef, proc, rows, device=torch.device("cpu"), max_seq_len=2048, batch_size=4,
+        apply_calibration=False, eval_packing_mode="shared_state_isolated",
+    )
+    assert det_iso["eval_packing_mode"] == "shared_state_isolated"
+    assert det_iso["actual_isolated_rows"] == 1
+    assert det_iso["single_q_rows"] == 1
+    assert det_iso["cache_fallback_rows"] == 0
+    assert det_iso["row_paths"] == ["shared_state_isolated_actual", "single_q"]
+    for r_ind, r_iso in zip(det_ind["logits"], det_iso["logits"]):
+        for l_ind, l_iso in zip(r_ind, r_iso):
+            assert max(abs(a - b) for a, b in zip(l_ind, l_iso)) < 1e-4
+
+    lat_report = measure_b200_clef_latency(
+        clef, proc, device=torch.device("cpu"), reps=2, include_before_baseline=False
+    )
+    assert "clef_1q" in lat_report
+    assert "clef_1p9q_single_pass" in lat_report
+    iso_lat = lat_report["clef_1p9q_shared_state_isolated"]
+    assert iso_lat["n_questions"] == 10
+    assert iso_lat["batch_size"] == 1
+    assert iso_lat["isolated_single_pass"] is True
+    assert iso_lat["exact_isolation_guaranteed"] is True
+    assert iso_lat["prefix_tokens"] > 0
+    assert iso_lat["actual_tokens"] > lat_report["clef_1q"]["actual_tokens"]
+    assert iso_lat["p50_ms"] > 0.0 and iso_lat["p95_ms"] >= iso_lat["p50_ms"]
