@@ -21,6 +21,8 @@ from __future__ import annotations
 import argparse
 import collections
 import gzip
+import hashlib
+import hmac
 import json
 import math
 import random
@@ -214,6 +216,55 @@ def _score_unwrapped_ref_batch(
     return {"raw_logits": raw_logits, "calibrated_logits": cal_logits, "probs": probs, "opt_mask": opt_mask}
 
 
+def _case_ids_sha256(case_ids: Sequence[str]) -> str:
+    canonical = json.dumps(sorted(str(x) for x in case_ids), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def audit_panel_manifest_coverage(
+    evaluated_ids: Sequence[str],
+    *,
+    expected_ids: Sequence[str],
+    panel_name: str,
+    manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Audit evaluated IDs against a pinned manifest's exact case-ID set and digest."""
+    exp_list = [str(x).strip() for x in expected_ids if str(x).strip()]
+    eval_list = [str(x).strip() for x in evaluated_ids if str(x).strip()]
+    exp_set = set(exp_list)
+    eval_set = set(eval_list)
+    dup_eval = len(eval_list) - len(eval_set)
+    dup_exp = len(exp_list) - len(exp_set)
+    missing = sorted(exp_set - eval_set)
+    extra = sorted(eval_set - exp_set)
+    exp_sha = _case_ids_sha256(exp_list)
+    eval_sha = _case_ids_sha256(eval_list)
+    complete = bool(
+        len(exp_list) > 0
+        and len(eval_list) == len(exp_list)
+        and dup_eval == 0
+        and dup_exp == 0
+        and not missing
+        and not extra
+        and hmac.compare_digest(exp_sha, eval_sha)
+    )
+    return {
+        "panel_name": panel_name,
+        "manifest_path": str(manifest_path) if manifest_path is not None else None,
+        "expected_count": len(exp_list),
+        "evaluated_count": len(eval_list),
+        "unique_evaluated_count": len(eval_set),
+        "duplicate_count": dup_eval,
+        "missing_count": len(missing),
+        "extra_count": len(extra),
+        "missing_sample": missing[:10],
+        "extra_sample": extra[:10],
+        "expected_case_ids_sha256": exp_sha,
+        "evaluated_case_ids_sha256": eval_sha,
+        "coverage_complete": complete,
+    }
+
+
 def verify_safetensors_inventory(ckpt_dir: Path) -> dict[str, Any]:
     sf_path = ckpt_dir / "model.safetensors"
     cfg_path = ckpt_dir / "config.json"
@@ -269,8 +320,12 @@ def verify_fixed1k_pure_text_invariance(
     non_finite_count = 0
     cobatch_sample_items: list[dict[str, Any]] = []
 
+    expected_ids = [str(r.get("id") or r.get("case_id") or f"row_{idx}") for idx, r in enumerate(rows)]
+    evaluated_ids: list[str] = []
+
     t0 = time.perf_counter()
-    for r in rows:
+    for idx_r, r in enumerate(rows):
+        row_id = expected_ids[idx_r]
         qs = r.get("questions") or {}
         if not isinstance(qs, Mapping) or not qs:
             rows_skipped += 1
@@ -278,6 +333,7 @@ def verify_fixed1k_pure_text_invariance(
         state_val = r.get("state")
         state_s = json.dumps(state_val, ensure_ascii=False, sort_keys=True) if isinstance(state_val, (dict, list)) else str(state_val or "")
         rows_checked += 1
+        row_all_ok = True
 
         for qid, qspec in qs.items():
             kind = str(qspec.get("type") or "choice").strip().lower()
@@ -287,6 +343,7 @@ def verify_fixed1k_pure_text_invariance(
             pairs = ordered_option_pairs(crit or {}, kind)
             if len(pairs) < 2:
                 questions_skipped += 1
+                row_all_ok = False
                 continue
             q_txt = str(qspec.get("instructions") or qid)
             ids, q_sp, o_sps, _ = _tokenize_decision_sequence(
@@ -334,6 +391,7 @@ def verify_fixed1k_pure_text_invariance(
             if not finite_ok:
                 non_finite_count += 1
                 total_questions += 1
+                row_all_ok = False
                 continue
 
             d_raw = float((g_out["raw_logits"][0, :k_opt].float() - r_out["raw_logits"][0, :k_opt].float()).abs().max().item())
@@ -356,6 +414,9 @@ def verify_fixed1k_pure_text_invariance(
                         "q_type": qt_int,
                     }
                 )
+
+        if row_all_ok:
+            evaluated_ids.append(row_id)
 
         if rows_checked % 200 == 0 or rows_checked == len(rows):
             print(
@@ -474,6 +535,12 @@ def verify_fixed1k_pure_text_invariance(
         and max_prob_diff == 0.0
     )
 
+    manifest_cov = audit_panel_manifest_coverage(
+        evaluated_ids,
+        expected_ids=expected_ids,
+        panel_name="fixed1k",
+        manifest_path=fixed1k_path,
+    )
     return {
         "rows_total": len(rows),
         "rows_checked": rows_checked,
@@ -482,7 +549,8 @@ def verify_fixed1k_pure_text_invariance(
         "questions_skipped": questions_skipped,
         "non_finite_count": non_finite_count,
         "cobatch_non_finite_count": cobatch_non_finite,
-        "coverage_ok": coverage_ok,
+        "coverage_ok": bool(coverage_ok and manifest_cov["coverage_complete"]),
+        "manifest_coverage": manifest_cov,
         "cobatch_checked": cobatch_checked,
         "max_abs_diff_raw_logits": max_raw_diff,
         "max_abs_diff_calibrated_logits": max_cal_diff,
@@ -698,12 +766,17 @@ def score_graft_box_cases(
     base_dir: Path,
     device: torch.device,
     log_every: int = 100,
+    panel_name: str = "box_eval",
+    manifest_path: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     graft.eval()
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     preds: dict[str, dict[str, Any]] = {}
     records: list[dict[str, Any]] = []
     latencies: list[float] = []
+    expected_ids = [str(c.get("case_id") or c.get("id") or f"case_{i}") for i, c in enumerate(cases)]
+    evaluated_ids: list[str] = []
+    non_finite_count = 0
 
     for idx, c in enumerate(cases, 1):
         cid = str(c["case_id"])
@@ -739,12 +812,24 @@ def score_graft_box_cases(
         mask_prob = out.get("mask_prob")
         mask_max = float(mask_prob.detach().cpu().max().item()) if mask_prob is not None else conf
         mask_mean = float(mask_prob.detach().cpu().mean().item()) if mask_prob is not None else conf
+        row_finite = (
+            len(pbox) == 4
+            and all(math.isfinite(v) for v in pbox)
+            and math.isfinite(conf)
+            and math.isfinite(conf_logit)
+            and math.isfinite(mask_max)
+            and math.isfinite(mask_mean)
+        )
+        if row_finite:
+            evaluated_ids.append(cid)
+        else:
+            non_finite_count += 1
 
         preds[cid] = {"box": pbox, "confidence": conf}
         present = bool(c["present"])
         gt = c.get("gt_box")
-        iou = compute_box_iou(pbox, gt) if (present and gt is not None) else 0.0
-        pt_in = point_in_box(pbox, gt) if (present and gt is not None) else False
+        iou = compute_box_iou(pbox, gt) if (present and gt is not None and row_finite) else 0.0
+        pt_in = point_in_box(pbox, gt) if (present and gt is not None and row_finite) else False
         records.append(
             {
                 "case_id": cid,
@@ -761,7 +846,15 @@ def score_graft_box_cases(
         if log_every > 0 and (idx % log_every == 0 or idx == len(cases)):
             print(f"[graft_eval] box {idx}/{len(cases)} (median_ms={sorted(latencies)[len(latencies)//2]:.1f})", flush=True)
 
-    return preds, records, summarize_box_eval_outputs(cases, preds, records, latencies, errors=0, log_prefix="[graft_eval]")
+    summary = summarize_box_eval_outputs(cases, preds, records, latencies, errors=non_finite_count, log_prefix="[graft_eval]")
+    summary["non_finite_count"] = non_finite_count
+    summary["manifest_coverage"] = audit_panel_manifest_coverage(
+        evaluated_ids,
+        expected_ids=expected_ids,
+        panel_name=panel_name,
+        manifest_path=manifest_path,
+    )
+    return preds, records, summary
 
 
 @torch.inference_mode()
@@ -776,6 +869,11 @@ def score_realworld_v2_graft(
 ) -> dict[str, Any]:
     graft.eval()
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    raw_manifest_rows = [json.loads(ln) for ln in Path(manifest_path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    expected_ids = [
+        str(r.get("item_id") or r.get("id") or r.get("case_id") or f"rw_{idx}")
+        for idx, r in enumerate(raw_manifest_rows)
+    ]
     items = load_realworld_v2_as_ood_items(manifest_path)
     n = len(items)
 
@@ -824,8 +922,14 @@ def score_realworld_v2_graft(
     summarize_realworld_v2_report(rw_res, manifest_path)
     swap_hits = 0
     swap_flips = 0
-    for it, rm, sm in zip(items, real_maps, swap_maps):
-        rp, sp = _vec(it, rm), _vec(it, sm)
+    evaluated_ids: list[str] = []
+    non_finite_count = 0
+    for it, rm, bm, sm in zip(items, real_maps, blank_maps, swap_maps):
+        rp, bp, sp = _vec(it, rm), _vec(it, bm), _vec(it, sm)
+        if all(math.isfinite(v) for v in (*rp, *bp, *sp)):
+            evaluated_ids.append(str(it.item_id))
+        else:
+            non_finite_count += 1
         ri = max(range(len(rp)), key=lambda i: rp[i])
         si = max(range(len(sp)), key=lambda i: sp[i])
         swap_hits += int(it.option_keys[si] == it.gold_label)
@@ -834,6 +938,13 @@ def score_realworld_v2_graft(
     rw_res["swap_acc"] = round(swap_acc, 4)
     rw_res["real_minus_swap_lift_pp"] = round((float(rw_res["real_acc"]) - swap_acc) * 100.0, 2)
     rw_res["swap_flip_rate"] = round(swap_flips / max(1, n), 4)
+    rw_res["non_finite_count"] = non_finite_count
+    rw_res["manifest_coverage"] = audit_panel_manifest_coverage(
+        evaluated_ids,
+        expected_ids=expected_ids,
+        panel_name="realworld_multimodal_v2",
+        manifest_path=manifest_path,
+    )
     return rw_res
 
 
@@ -856,9 +967,14 @@ def score_audio_sealed_graft(
     hits = 0
     brier_sum = 0.0
     latencies: list[float] = []
+    expected_ids: list[str] = []
+    evaluated_ids: list[str] = []
+    non_finite_count = 0
 
     for i in range(n):
         row = {c: tbl[c][i].as_py() for c in tbl.column_names}
+        rid = str(row.get("id") or row.get("case_id") or row.get("item_id") or f"aud_{i}")
+        expected_ids.append(rid)
         fam = str(row.get("family") or row.get("source") or "audio")
         kind = str(row.get("task_type") or "choice").lower()
         opts = json.loads(row["options_json"]) if isinstance(row.get("options_json"), str) else row["options_json"]
@@ -910,6 +1026,10 @@ def score_audio_sealed_graft(
             )
         latencies.append((time.perf_counter() - t0) * 1000.0)
         probs = out["probs"][0].detach().float().cpu().tolist()
+        if all(math.isfinite(p) for p in probs):
+            evaluated_ids.append(rid)
+        else:
+            non_finite_count += 1
         keys_l = [k for k, _ in pairs]
         pred_key = keys_l[max(range(len(probs)), key=lambda idx: probs[idx])]
         ok = int(pred_key == gold_key)
@@ -926,6 +1046,13 @@ def score_audio_sealed_graft(
         "accuracy": round(hits / max(1, n), 4),
         "brier": round(brier_sum / max(1, n), 5),
         "median_ms": round(sorted(latencies)[len(latencies) // 2], 2) if latencies else 0.0,
+        "non_finite_count": non_finite_count,
+        "manifest_coverage": audit_panel_manifest_coverage(
+            evaluated_ids,
+            expected_ids=expected_ids,
+            panel_name="audio_decision_sealed_v1",
+            manifest_path=audio_sealed_dir / "eval_sealed.parquet",
+        ),
         "by_family": {k: {**v, "accuracy": round(v["correct"] / max(1, v["n"]), 4)} for k, v in sorted(by_family.items())},
     }
 
@@ -1150,15 +1277,110 @@ DEFAULT_GRAFT_PROMOTION_GATES: dict[str, float] = {
     "min_realworld_swap_lift_pp": 0.0,
 }
 
+DEFAULT_PINNED_PANEL_MANIFEST_SPECS: dict[str, dict[str, Any]] = {
+    "fixed1k": {"expected_count": 1000},
+    "real_box_cert_v2": {"expected_count": 480, "expected_n_present": 160, "expected_n_absent": 320},
+    "multi_image_box_cert_v2": {"expected_count": 400, "expected_n_present": 200, "expected_n_absent": 200},
+    "audio_decision_sealed_v1": {"expected_count": 240},
+    "realworld_multimodal_v2": {"expected_count": 160},
+}
 
-def _parse_ratio_pair(val: Any) -> tuple[int, int] | None:
+
+def _check_finite_range(
+    val: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> tuple[float | None, str | None]:
+    if val is None or isinstance(val, bool):
+        return None, f"nonfinite_or_out_of_range:{name}={val!r}"
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None, f"nonfinite_or_out_of_range:{name}={val!r}"
+    if not math.isfinite(fval):
+        return None, f"nonfinite_or_out_of_range:{name}={val!r}"
+    if (min_val is not None and fval < min_val) or (max_val is not None and fval > max_val):
+        return None, f"nonfinite_or_out_of_range:{name}={fval}"
+    return fval, None
+
+
+def _check_ratio_pair(val: Any, name: str) -> tuple[tuple[int, int] | None, str | None]:
     if not isinstance(val, str) or "/" not in val:
-        return None
+        return None, f"invalid_ratio_pair:{name}={val!r}"
     parts = val.split("/", 1)
     try:
-        return int(parts[0].strip()), int(parts[1].strip())
+        num = int(parts[0].strip())
+        den = int(parts[1].strip())
     except ValueError:
-        return None
+        return None, f"invalid_ratio_pair:{name}={val!r}"
+    if den <= 0 or num < 0 or num > den:
+        return None, f"invalid_ratio_pair:{name}={num}/{den}"
+    return (num, den), None
+
+
+def _check_panel_manifest_coverage(
+    panel: Mapping[str, Any],
+    panel_name: str,
+    *,
+    spec: Mapping[str, Any] | None,
+    reported_n: int | None = None,
+) -> list[str]:
+    issues: list[str] = []
+    nf_val = panel.get("non_finite_count", 0)
+    nf_chk, nf_err = _check_finite_range(nf_val, f"{panel_name}.non_finite_count", min_val=0.0, max_val=0.0)
+    if nf_err is not None or (nf_chk is not None and int(nf_chk) != 0):
+        issues.append(nf_err or f"nonfinite_or_out_of_range:{panel_name}.non_finite_count={nf_val!r}")
+
+    cov = panel.get("manifest_coverage")
+    if not isinstance(cov, Mapping):
+        issues.append(f"coverage_missing:{panel_name}.manifest_coverage")
+        return issues
+
+    exp_cnt_raw = cov.get("expected_count")
+    eval_cnt_raw = cov.get("evaluated_count")
+    exp_cnt, exp_err = _check_finite_range(exp_cnt_raw, f"{panel_name}.expected_count", min_val=1.0)
+    eval_cnt, eval_err = _check_finite_range(eval_cnt_raw, f"{panel_name}.evaluated_count", min_val=1.0)
+    if exp_err is not None or eval_err is not None:
+        if exp_err:
+            issues.append(exp_err)
+        if eval_err:
+            issues.append(eval_err)
+        return issues
+
+    assert exp_cnt is not None and eval_cnt is not None
+    exp_i = int(exp_cnt)
+    eval_i = int(eval_cnt)
+    if exp_i != exp_cnt or eval_i != eval_cnt:
+        issues.append(f"coverage_non_integer:{panel_name}")
+    if eval_i != exp_i:
+        issues.append(f"coverage_truncated:{panel_name}:evaluated={eval_i}/expected={exp_i}")
+    if reported_n is not None and (reported_n != exp_i or reported_n != eval_i):
+        issues.append(f"coverage_count_mismatch:{panel_name}:reported={reported_n}/evaluated={eval_i}/expected={exp_i}")
+
+    if int(cov.get("missing_count", 0)) != 0:
+        issues.append(f"coverage_missing_cases:{panel_name}:missing={cov.get('missing_count')}")
+    if int(cov.get("extra_count", 0)) != 0:
+        issues.append(f"coverage_extra_cases:{panel_name}:extra={cov.get('extra_count')}")
+    if int(cov.get("duplicate_count", 0)) != 0:
+        issues.append(f"coverage_duplicate_cases:{panel_name}:dup={cov.get('duplicate_count')}")
+
+    exp_sha = str(cov.get("expected_case_ids_sha256") or "")
+    eval_sha = str(cov.get("evaluated_case_ids_sha256") or "")
+    if len(exp_sha) != 64 or len(eval_sha) != 64 or not hmac.compare_digest(exp_sha, eval_sha):
+        issues.append(f"coverage_digest_mismatch:{panel_name}")
+    if not bool(cov.get("coverage_complete", False)):
+        issues.append(f"coverage_incomplete:{panel_name}")
+
+    if spec:
+        pinned_n = spec.get("expected_count")
+        if pinned_n is not None and (exp_i != int(pinned_n) or eval_i != int(pinned_n)):
+            issues.append(f"coverage_pinned_count_mismatch:{panel_name}:got={eval_i}/pinned={int(pinned_n)}")
+        pinned_sha = spec.get("expected_case_ids_sha256")
+        if pinned_sha and (not eval_sha or not hmac.compare_digest(eval_sha, str(pinned_sha))):
+            issues.append(f"coverage_pinned_sha_mismatch:{panel_name}")
+    return issues
 
 
 def build_graft_eval_verdicts(
@@ -1171,22 +1393,58 @@ def build_graft_eval_verdicts(
     proc_xfer: Mapping[str, Any] | None,
     audio_res: Mapping[str, Any] | None,
     rw_res: Mapping[str, Any] | None,
+    real_xfer: Mapping[str, Any] | None = None,
     gates: Mapping[str, float] | None = None,
+    pinned_manifest_specs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute strictly separated structural, provenance, and promotion verdicts.
 
     Structural invariants and split provenance can never emit ``PROMOTE_ELIGIBLE`` when
-    any required evaluation panel is omitted or fails its quality threshold.
+    any required evaluation panel is missing, truncated, non-finite/out-of-range, or
+    below its quality threshold.
     """
     g = {**DEFAULT_GRAFT_PROMOTION_GATES, **(dict(gates) if gates is not None else {})}
+    specs = DEFAULT_PINNED_PANEL_MANIFEST_SPECS if pinned_manifest_specs is None else dict(pinned_manifest_specs)
     blockers: list[str] = []
 
     inv_ok = bool(inv.get("inventory_ok", False))
     parity_ok = bool(fixed1k_res.get("parity_pass", False))
     cobatch_ok = bool(fixed1k_res.get("cobatch_checked", False))
     coverage_ok = bool(fixed1k_res.get("coverage_ok", False))
-    finite_ok = int(fixed1k_res.get("non_finite_count", 0)) == 0
-    structural_checks_pass = bool(inv_ok and parity_ok and cobatch_ok and coverage_ok and finite_ok)
+    finite_ok = int(fixed1k_res.get("non_finite_count", 0)) == 0 and int(fixed1k_res.get("cobatch_non_finite_count", 0)) == 0
+    rows_tot = int(fixed1k_res.get("rows_total", fixed1k_res.get("rows_checked", 0)))
+    rows_chk = int(fixed1k_res.get("rows_checked", 0))
+    rows_skip = int(fixed1k_res.get("rows_skipped", 0))
+    qs_skip = int(fixed1k_res.get("questions_skipped", 0))
+
+    f1k_metric_errs: list[str] = []
+    for k in (
+        "max_abs_diff_raw_logits",
+        "max_abs_diff_calibrated_logits",
+        "max_abs_diff_probs",
+        "cobatched_pure_text_max_abs_diff_probs",
+    ):
+        if k in fixed1k_res:
+            fv, fe = _check_finite_range(fixed1k_res.get(k), f"fixed1k.{k}", min_val=0.0, max_val=0.0)
+            if fe is not None or fv != 0.0:
+                f1k_metric_errs.append(fe or f"nonfinite_or_out_of_range:fixed1k.{k}={fixed1k_res.get(k)!r}")
+    if "exact_top1_agreement" in fixed1k_res:
+        _, te = _check_finite_range(fixed1k_res.get("exact_top1_agreement"), "fixed1k.exact_top1_agreement", min_val=0.0, max_val=1.0)
+        if te is not None:
+            f1k_metric_errs.append(te)
+
+    f1k_cov_errs = _check_panel_manifest_coverage(
+        fixed1k_res,
+        "fixed1k",
+        spec=specs.get("fixed1k"),
+        reported_n=rows_chk,
+    )
+    if rows_tot <= 0 or rows_chk != rows_tot or rows_skip != 0 or qs_skip != 0:
+        f1k_cov_errs.append(f"fixed1k:incomplete_rows(checked={rows_chk}/total={rows_tot},skipped_r={rows_skip},skipped_q={qs_skip})")
+
+    structural_checks_pass = bool(
+        inv_ok and parity_ok and cobatch_ok and coverage_ok and finite_ok and (not f1k_metric_errs) and (not f1k_cov_errs)
+    )
 
     if not inv_ok:
         blockers.append("structural:inventory_not_ok")
@@ -1198,6 +1456,8 @@ def build_graft_eval_verdicts(
         blockers.append("structural:fixed1k_incomplete_coverage")
     if not finite_ok:
         blockers.append("structural:fixed1k_non_finite_outputs")
+    blockers.extend(f1k_metric_errs)
+    blockers.extend(f1k_cov_errs)
 
     # Provenance status for Photo Box dev transfer
     if photo_dev_xfer is None:
@@ -1214,47 +1474,143 @@ def build_graft_eval_verdicts(
 
     if photo_dev_xfer is not None:
         rxp = photo_dev_xfer.get("tau_photo_dev_0fp_summary") or {}
-        recall_raw = rxp.get("present_recall_iou50")
-        if recall_raw is None or not math.isfinite(float(recall_raw)) or float(recall_raw) < g["min_photo_present_recall_iou50"]:
-            blockers.append(
-                f"photo_box:present_recall_iou50={recall_raw}<{g['min_photo_present_recall_iou50']}"
-            )
-        fp_pair = _parse_ratio_pair(rxp.get("absent_fp_count"))
-        if fp_pair is None or fp_pair[1] <= 0:
-            blockers.append(f"photo_box:invalid_absent_fp_count={rxp.get('absent_fp_count')!r}")
+        _, tau_err = _check_finite_range(rxp.get("threshold_logit"), "photo_box.threshold_logit", min_val=-1e6, max_val=1e6)
+        if tau_err:
+            blockers.append(tau_err)
+
+        recall_v, recall_err = _check_finite_range(
+            rxp.get("present_recall_iou50"), "photo_box.present_recall_iou50", min_val=0.0, max_val=1.0
+        )
+        if recall_err is not None:
+            blockers.append(recall_err)
+        elif recall_v < g["min_photo_present_recall_iou50"]:
+            blockers.append(f"photo_box:present_recall_iou50={recall_v:.4f}<{g['min_photo_present_recall_iou50']}")
+
+        _, accept_err = _check_finite_range(
+            rxp.get("present_accept_rate"), "photo_box.present_accept_rate", min_val=0.0, max_val=1.0
+        )
+        if accept_err is not None:
+            blockers.append(accept_err)
+
+        fp_pair, fp_err = _check_ratio_pair(rxp.get("absent_fp_count"), "photo_box.absent_fp_count")
+        if fp_err is not None:
+            blockers.append(fp_err)
         elif fp_pair[0] > int(g["max_photo_absent_fp_count"]):
             blockers.append(
                 f"photo_box:absent_fp_count={fp_pair[0]}/{fp_pair[1]}>{int(g['max_photo_absent_fp_count'])}"
             )
-        cp95_raw = rxp.get("absent_fp_cp95_upper")
-        if cp95_raw is None or not math.isfinite(float(cp95_raw)) or float(cp95_raw) > g["max_photo_absent_fp_cp95_upper"]:
-            blockers.append(
-                f"photo_box:absent_fp_cp95_upper={cp95_raw}>{g['max_photo_absent_fp_cp95_upper']}"
-            )
+
+        fp_rate_v, fp_rate_err = _check_finite_range(rxp.get("absent_fp_rate"), "photo_box.absent_fp_rate", min_val=0.0, max_val=1.0)
+        if fp_rate_err is not None:
+            blockers.append(fp_rate_err)
+        elif fp_pair is not None and abs(fp_rate_v - (fp_pair[0] / fp_pair[1])) > 0.005:
+            blockers.append(f"nonfinite_or_out_of_range:photo_box.absent_fp_rate={fp_rate_v}_vs_{fp_pair[0]}/{fp_pair[1]}")
+
+        cp95_v, cp95_err = _check_finite_range(
+            rxp.get("absent_fp_cp95_upper"), "photo_box.absent_fp_cp95_upper", min_val=0.0, max_val=1.0
+        )
+        if cp95_err is not None:
+            blockers.append(cp95_err)
+        elif cp95_v > g["max_photo_absent_fp_cp95_upper"]:
+            blockers.append(f"photo_box:absent_fp_cp95_upper={cp95_v:.4f}>{g['max_photo_absent_fp_cp95_upper']}")
 
     if real_meta is None:
         blockers.append("missing_panel:real_box_cert_v2")
     else:
         rm = real_meta.get("raw_metrics") or {}
-        if int(rm.get("n_present", 0)) <= 0 or int(rm.get("n_absent", 0)) <= 0:
+        rp_i = int(rm.get("n_present", 0))
+        ra_i = int(rm.get("n_absent", 0))
+        rb_spec = specs.get("real_box_cert_v2") or {}
+        if rp_i <= 0 or ra_i <= 0:
             blockers.append("real_box_cert_v2:incomplete_counts")
-        elif float(rm.get("acc50", 0.0)) < g["min_real_box_raw_acc50"]:
-            blockers.append(f"real_box_cert_v2:raw_acc50={float(rm.get('acc50', 0.0)):.4f}<{g['min_real_box_raw_acc50']}")
+        elif (
+            (rb_spec.get("expected_n_present") is not None and rp_i != int(rb_spec["expected_n_present"]))
+            or (rb_spec.get("expected_n_absent") is not None and ra_i != int(rb_spec["expected_n_absent"]))
+        ):
+            blockers.append(
+                f"real_box_cert_v2:split_count_mismatch({rp_i}+{ra_i} vs {rb_spec.get('expected_n_present')}+{rb_spec.get('expected_n_absent')})"
+            )
+        if int(real_meta.get("errors", 0)) != 0:
+            blockers.append(f"real_box_cert_v2:errors={real_meta.get('errors')}")
+        blockers.extend(
+            _check_panel_manifest_coverage(
+                real_meta,
+                "real_box_cert_v2",
+                spec=specs.get("real_box_cert_v2"),
+                reported_n=rp_i + ra_i,
+            )
+        )
+        r_acc50, r_acc_err = _check_finite_range(rm.get("acc50"), "real_box_cert_v2.raw_acc50", min_val=0.0, max_val=1.0)
+        if r_acc_err is not None:
+            blockers.append(r_acc_err)
+        elif r_acc50 < g["min_real_box_raw_acc50"]:
+            blockers.append(f"real_box_cert_v2:raw_acc50={r_acc50:.4f}<{g['min_real_box_raw_acc50']}")
+        for mkey in ("point_acc", "miou"):
+            if mkey in rm:
+                _, me = _check_finite_range(rm.get(mkey), f"real_box_cert_v2.{mkey}", min_val=0.0, max_val=1.0)
+                if me is not None:
+                    blockers.append(me)
+        if "auroc" in real_meta:
+            _, ae = _check_finite_range(real_meta.get("auroc"), "real_box_cert_v2.auroc", min_val=0.0, max_val=1.0)
+            if ae is not None:
+                blockers.append(ae)
+        if real_xfer is not None:
+            rx = (real_xfer.get("sealed_zero_leak_transfer") or {}).get("tau_dev_0fp_frozen") or {}
+            _, rxg_err = _check_finite_range(rx.get("gated_acc50"), "real_box_cert_v2.tau_dev_0fp.gated_acc50", min_val=0.0, max_val=1.0)
+            if rxg_err is not None:
+                blockers.append(rxg_err)
+            _, rxf_err = _check_ratio_pair(rx.get("absent_fp_count"), "real_box_cert_v2.tau_dev_0fp.absent_fp_count")
+            if rxf_err is not None:
+                blockers.append(rxf_err)
 
     if proc_meta is None or proc_xfer is None:
         blockers.append("missing_panel:multi_image_box_cert_v2")
     else:
         pm = proc_meta.get("raw_metrics") or {}
-        if int(pm.get("n_present", 0)) <= 0 or int(pm.get("n_absent", 0)) <= 0:
+        pp_i = int(pm.get("n_present", 0))
+        pa_i = int(pm.get("n_absent", 0))
+        mb_spec = specs.get("multi_image_box_cert_v2") or {}
+        if pp_i <= 0 or pa_i <= 0:
             blockers.append("multi_image_box_cert_v2:incomplete_counts")
-        elif float(pm.get("acc50", 0.0)) < g["min_multi_image_raw_acc50"]:
+        elif (
+            (mb_spec.get("expected_n_present") is not None and pp_i != int(mb_spec["expected_n_present"]))
+            or (mb_spec.get("expected_n_absent") is not None and pa_i != int(mb_spec["expected_n_absent"]))
+        ):
             blockers.append(
-                f"multi_image_box_cert_v2:raw_acc50={float(pm.get('acc50', 0.0)):.4f}<{g['min_multi_image_raw_acc50']}"
+                f"multi_image_box_cert_v2:split_count_mismatch({pp_i}+{pa_i} vs {mb_spec.get('expected_n_present')}+{mb_spec.get('expected_n_absent')})"
             )
+        if int(proc_meta.get("errors", 0)) != 0:
+            blockers.append(f"multi_image_box_cert_v2:errors={proc_meta.get('errors')}")
+        blockers.extend(
+            _check_panel_manifest_coverage(
+                proc_meta,
+                "multi_image_box_cert_v2",
+                spec=specs.get("multi_image_box_cert_v2"),
+                reported_n=pp_i + pa_i,
+            )
+        )
+        m_acc50, m_acc_err = _check_finite_range(pm.get("acc50"), "multi_image_box_cert_v2.raw_acc50", min_val=0.0, max_val=1.0)
+        if m_acc_err is not None:
+            blockers.append(m_acc_err)
+        elif m_acc50 < g["min_multi_image_raw_acc50"]:
+            blockers.append(f"multi_image_box_cert_v2:raw_acc50={m_acc50:.4f}<{g['min_multi_image_raw_acc50']}")
+        for mkey in ("point_acc", "miou"):
+            if mkey in pm:
+                _, me = _check_finite_range(pm.get(mkey), f"multi_image_box_cert_v2.{mkey}", min_val=0.0, max_val=1.0)
+                if me is not None:
+                    blockers.append(me)
+        if "auroc" in proc_meta:
+            _, ae = _check_finite_range(proc_meta.get("auroc"), "multi_image_box_cert_v2.auroc", min_val=0.0, max_val=1.0)
+            if ae is not None:
+                blockers.append(ae)
+
         px = (proc_xfer.get("sealed_zero_leak_transfer") or {}).get("tau_dev_0fp_frozen") or {}
-        m_fp = _parse_ratio_pair(px.get("absent_fp_count"))
-        if m_fp is None or m_fp[1] <= 0:
-            blockers.append(f"multi_image_box_cert_v2:invalid_absent_fp_count={px.get('absent_fp_count')!r}")
+        _, pxg_err = _check_finite_range(px.get("gated_acc50"), "multi_image_box_cert_v2.tau_dev_0fp.gated_acc50", min_val=0.0, max_val=1.0)
+        if pxg_err is not None:
+            blockers.append(pxg_err)
+        m_fp, m_fp_err = _check_ratio_pair(px.get("absent_fp_count"), "multi_image_box_cert_v2.absent_fp_count")
+        if m_fp_err is not None:
+            blockers.append(m_fp_err)
         elif m_fp[0] > int(g["max_multi_image_absent_fp_count"]):
             blockers.append(
                 f"multi_image_box_cert_v2:absent_fp_count={m_fp[0]}/{m_fp[1]}>{int(g['max_multi_image_absent_fp_count'])}"
@@ -1262,27 +1618,91 @@ def build_graft_eval_verdicts(
 
     if audio_res is None:
         blockers.append("missing_panel:audio_decision_sealed_v1")
-    elif int(audio_res.get("n", 0)) <= 0:
-        blockers.append("audio_decision_sealed_v1:empty_panel")
-    elif float(audio_res.get("accuracy", 0.0)) < g["min_audio_sealed_acc"]:
-        blockers.append(
-            f"audio_decision_sealed_v1:accuracy={float(audio_res.get('accuracy', 0.0)):.4f}<{g['min_audio_sealed_acc']}"
-        )
+    else:
+        aud_n, aud_n_err = _check_finite_range(audio_res.get("n"), "audio_decision_sealed_v1.n", min_val=1.0)
+        if aud_n_err is not None:
+            blockers.append(aud_n_err)
+        else:
+            aud_n_i = int(aud_n)
+            if "correct" in audio_res:
+                _, corr_err = _check_finite_range(
+                    audio_res.get("correct"), "audio_decision_sealed_v1.correct", min_val=0.0, max_val=float(aud_n_i)
+                )
+                if corr_err is not None:
+                    blockers.append(corr_err)
+            blockers.extend(
+                _check_panel_manifest_coverage(
+                    audio_res,
+                    "audio_decision_sealed_v1",
+                    spec=specs.get("audio_decision_sealed_v1"),
+                    reported_n=aud_n_i,
+                )
+            )
+            aud_acc, aud_acc_err = _check_finite_range(
+                audio_res.get("accuracy"), "audio_decision_sealed_v1.accuracy", min_val=0.0, max_val=1.0
+            )
+            if aud_acc_err is not None:
+                blockers.append(aud_acc_err)
+            elif aud_acc < g["min_audio_sealed_acc"]:
+                blockers.append(f"audio_decision_sealed_v1:accuracy={aud_acc:.4f}<{g['min_audio_sealed_acc']}")
+            if "brier" in audio_res:
+                _, br_err = _check_finite_range(audio_res.get("brier"), "audio_decision_sealed_v1.brier", min_val=0.0, max_val=2.0)
+                if br_err is not None:
+                    blockers.append(br_err)
 
     if rw_res is None:
         blockers.append("missing_panel:realworld_multimodal_v2")
-    elif int(rw_res.get("n", 0)) <= 0:
-        blockers.append("realworld_multimodal_v2:empty_panel")
     else:
-        rw_acc = float(rw_res.get("real_acc", 0.0))
-        if rw_acc < g["min_realworld_vqa_acc"]:
-            blockers.append(f"realworld_multimodal_v2:real_acc={rw_acc:.4f}<{g['min_realworld_vqa_acc']}")
-        bl_lift = float(rw_res.get("real_minus_blank_lift_pp", 0.0))
-        if bl_lift <= g["min_realworld_blank_lift_pp"]:
-            blockers.append(f"realworld_multimodal_v2:blank_lift_pp={bl_lift}<={g['min_realworld_blank_lift_pp']}")
-        sw_lift = float(rw_res.get("real_minus_swap_lift_pp", 0.0))
-        if sw_lift <= g["min_realworld_swap_lift_pp"]:
-            blockers.append(f"realworld_multimodal_v2:swap_lift_pp={sw_lift}<={g['min_realworld_swap_lift_pp']}")
+        rw_n, rw_n_err = _check_finite_range(rw_res.get("n"), "realworld_multimodal_v2.n", min_val=1.0)
+        if rw_n_err is not None:
+            blockers.append(rw_n_err)
+        else:
+            rw_n_i = int(rw_n)
+            blockers.extend(
+                _check_panel_manifest_coverage(
+                    rw_res,
+                    "realworld_multimodal_v2",
+                    spec=specs.get("realworld_multimodal_v2"),
+                    reported_n=rw_n_i,
+                )
+            )
+            rw_acc, rw_acc_err = _check_finite_range(
+                rw_res.get("real_acc"), "realworld_multimodal_v2.real_acc", min_val=0.0, max_val=1.0
+            )
+            if rw_acc_err is not None:
+                blockers.append(rw_acc_err)
+            elif rw_acc < g["min_realworld_vqa_acc"]:
+                blockers.append(f"realworld_multimodal_v2:real_acc={rw_acc:.4f}<{g['min_realworld_vqa_acc']}")
+
+            for opt_rate in ("blank_acc", "swap_acc", "flip_rate"):
+                if opt_rate in rw_res:
+                    _, rate_err = _check_finite_range(
+                        rw_res.get(opt_rate), f"realworld_multimodal_v2.{opt_rate}", min_val=0.0, max_val=1.0
+                    )
+                    if rate_err is not None:
+                        blockers.append(rate_err)
+
+            bl_lift, bl_err = _check_finite_range(
+                rw_res.get("real_minus_blank_lift_pp"),
+                "realworld_multimodal_v2.real_minus_blank_lift_pp",
+                min_val=-100.0,
+                max_val=100.0,
+            )
+            if bl_err is not None:
+                blockers.append(bl_err)
+            elif bl_lift <= g["min_realworld_blank_lift_pp"]:
+                blockers.append(f"realworld_multimodal_v2:blank_lift_pp={bl_lift}<={g['min_realworld_blank_lift_pp']}")
+
+            sw_lift, sw_err = _check_finite_range(
+                rw_res.get("real_minus_swap_lift_pp"),
+                "realworld_multimodal_v2.real_minus_swap_lift_pp",
+                min_val=-100.0,
+                max_val=100.0,
+            )
+            if sw_err is not None:
+                blockers.append(sw_err)
+            elif sw_lift <= g["min_realworld_swap_lift_pp"]:
+                blockers.append(f"realworld_multimodal_v2:swap_lift_pp={sw_lift}<={g['min_realworld_swap_lift_pp']}")
 
     promotion_eligible = len(blockers) == 0
     promotion_verdict = "PROMOTE_ELIGIBLE" if promotion_eligible else "HOLD_DO_NOT_PROMOTE"
@@ -1293,6 +1713,7 @@ def build_graft_eval_verdicts(
         "promotion_eligible": promotion_eligible,
         "promotion_blockers": blockers,
         "promotion_gates": g,
+        "pinned_manifest_specs": specs,
     }
 
 
@@ -1431,8 +1852,11 @@ def main() -> int:
         _, dev_recs, dev_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, dev_cases, base_dir=dev_dir, device=dev, log_every=150)
 
     real_dir = args.cert_dir / "real_box_cert_v2"
-    real_cases = [json.loads(ln) for ln in (real_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-    _, real_recs, real_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev)
+    real_manifest = real_dir / "manifest_cert_v2.jsonl"
+    real_cases = [json.loads(ln) for ln in real_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    _, real_recs, real_meta = score_graft_box_cases(
+        graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev, panel_name="real_box_cert_v2", manifest_path=real_manifest
+    )
     real_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(dev_recs, real_recs))
 
     photo_dev_xfer = evaluate_photo_box_dev_transfer(
@@ -1444,13 +1868,16 @@ def main() -> int:
         ckpt_dir=args.ckpt_dir,
         certification_mode=not bool(args.allow_diagnostic_recarve),
         scorer_fn=lambda cases, bdir: score_graft_box_cases(
-            graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200
+            graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200, panel_name="photo_box_dev"
         )[1],
     )
 
     proc_dir = args.cert_dir / "multi_image_box_cert_v2"
-    proc_cases = [json.loads(ln) for ln in (proc_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
-    _, proc_recs, proc_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev)
+    proc_manifest = proc_dir / "manifest_cert_v2.jsonl"
+    proc_cases = [json.loads(ln) for ln in proc_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    _, proc_recs, proc_meta = score_graft_box_cases(
+        graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev, panel_name="multi_image_box_cert_v2", manifest_path=proc_manifest
+    )
     proc_xfer = _augment_transfer_cp95(proc_recs, fit_dev_and_transfer_to_sealed(dev_recs, proc_recs))
 
     comb_recs = real_recs + proc_recs
@@ -1470,6 +1897,7 @@ def main() -> int:
         proc_xfer=proc_xfer,
         audio_res=audio_res,
         rw_res=rw_res,
+        real_xfer=real_xfer,
     )
     report = {
         "schema_version": "herb_150m_ge2_graft_cert_v2",

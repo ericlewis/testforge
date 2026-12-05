@@ -1909,11 +1909,19 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
     import eval_herb_150m_ge2_graft as eval_cli
 
     def _base_inputs() -> dict[str, Any]:
+        f1k_ids = [f"f1k_{i}" for i in range(1000)]
+        rb_ids = [f"rb_{i}" for i in range(480)]
+        mb_ids = [f"mb_{i}" for i in range(400)]
+        aud_ids = [f"aud_{i}" for i in range(240)]
+        rw_ids = [f"rw_{i}" for i in range(160)]
         return {
             "inv": {"inventory_ok": True, "size_mb": 1200.0, "total_tensors": 100, "has_mm_head": True},
             "fixed1k_res": {
+                "rows_total": 1000,
                 "rows_checked": 1000,
+                "rows_skipped": 0,
                 "questions_checked": 2500,
+                "questions_skipped": 0,
                 "max_abs_diff_raw_logits": 0.0,
                 "max_abs_diff_calibrated_logits": 0.0,
                 "max_abs_diff_probs": 0.0,
@@ -1923,10 +1931,15 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 "cobatch_checked": True,
                 "coverage_ok": True,
                 "non_finite_count": 0,
+                "cobatch_non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k"),
             },
             "real_meta": {
+                "errors": 0,
+                "non_finite_count": 0,
                 "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
                 "auroc": 0.985,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rb_ids, expected_ids=rb_ids, panel_name="real_box_cert_v2"),
             },
             "photo_dev_xfer": {
                 "cert_valid": True,
@@ -1941,15 +1954,26 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 },
             },
             "proc_meta": {
+                "errors": 0,
+                "non_finite_count": 0,
                 "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
                 "auroc": 0.995,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2"),
             },
             "proc_xfer": {
                 "sealed_zero_leak_transfer": {
                     "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
                 }
             },
-            "audio_res": {"n": 240, "accuracy": 0.90, "brier": 0.05, "by_family": {}},
+            "audio_res": {
+                "n": 240,
+                "correct": 216,
+                "accuracy": 0.90,
+                "brier": 0.05,
+                "non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(aud_ids, expected_ids=aud_ids, panel_name="audio_decision_sealed_v1"),
+                "by_family": {},
+            },
             "rw_res": {
                 "n": 160,
                 "real_acc": 0.71,
@@ -1958,6 +1982,8 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 "real_minus_blank_lift_pp": 21.0,
                 "real_minus_swap_lift_pp": 22.0,
                 "flip_rate": 0.45,
+                "non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2"),
             },
         }
 
@@ -2053,3 +2079,168 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
     assert v_3["photo_provenance_status"] == "DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT"
     assert v_3["promotion_eligible"] is False
     assert v_3["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() -> None:
+    """Prove NaN/Inf, out-of-bounds metrics, bad ratios, and truncated/mismatched manifests always fail closed."""
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    def _clean_green() -> dict[str, Any]:
+        f1k_ids = [f"f1k_{i}" for i in range(1000)]
+        rb_ids = [f"rb_{i}" for i in range(480)]
+        mb_ids = [f"mb_{i}" for i in range(400)]
+        aud_ids = [f"aud_{i}" for i in range(240)]
+        rw_ids = [f"rw_{i}" for i in range(160)]
+        return {
+            "inv": {"inventory_ok": True, "size_mb": 1200.0, "total_tensors": 100, "has_mm_head": True},
+            "fixed1k_res": {
+                "rows_total": 1000,
+                "rows_checked": 1000,
+                "rows_skipped": 0,
+                "questions_checked": 2500,
+                "questions_skipped": 0,
+                "max_abs_diff_raw_logits": 0.0,
+                "max_abs_diff_calibrated_logits": 0.0,
+                "max_abs_diff_probs": 0.0,
+                "cobatched_pure_text_max_abs_diff_probs": 0.0,
+                "exact_top1_agreement": 1.0,
+                "parity_pass": True,
+                "cobatch_checked": True,
+                "coverage_ok": True,
+                "non_finite_count": 0,
+                "cobatch_non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k"),
+            },
+            "real_meta": {
+                "errors": 0,
+                "non_finite_count": 0,
+                "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
+                "auroc": 0.985,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rb_ids, expected_ids=rb_ids, panel_name="real_box_cert_v2"),
+            },
+            "photo_dev_xfer": {
+                "cert_valid": True,
+                "diagnostic_only_unverified_split": False,
+                "tau_photo_dev_0fp_summary": {
+                    "threshold_logit": 1.25,
+                    "present_recall_iou50": 0.89,
+                    "present_accept_rate": 0.91,
+                    "absent_fp_count": "0/320",
+                    "absent_fp_rate": 0.0,
+                    "absent_fp_cp95_upper": 0.0093,
+                },
+            },
+            "proc_meta": {
+                "errors": 0,
+                "non_finite_count": 0,
+                "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
+                "auroc": 0.995,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2"),
+            },
+            "proc_xfer": {
+                "sealed_zero_leak_transfer": {
+                    "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
+                }
+            },
+            "audio_res": {
+                "n": 240,
+                "correct": 216,
+                "accuracy": 0.90,
+                "brier": 0.05,
+                "non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(aud_ids, expected_ids=aud_ids, panel_name="audio_decision_sealed_v1"),
+                "by_family": {},
+            },
+            "rw_res": {
+                "n": 160,
+                "real_acc": 0.71,
+                "blank_acc": 0.50,
+                "swap_acc": 0.49,
+                "real_minus_blank_lift_pp": 21.0,
+                "real_minus_swap_lift_pp": 22.0,
+                "flip_rate": 0.45,
+                "non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2"),
+            },
+        }
+
+    # Baseline sanity
+    base_v = eval_cli.build_graft_eval_verdicts(**_clean_green())
+    assert base_v["promotion_eligible"] is True and base_v["promotion_verdict"] == "PROMOTE_ELIGIBLE"
+
+    # Fixture 1a: NaN in RW-V2 lifts (otherwise completely green) MUST fail closed!
+    nan_rw = _clean_green()
+    nan_rw["rw_res"]["real_minus_blank_lift_pp"] = float("nan")
+    nan_rw["rw_res"]["real_minus_swap_lift_pp"] = float("inf")
+    v_nan_rw = eval_cli.build_graft_eval_verdicts(**nan_rw)
+    assert v_nan_rw["promotion_eligible"] is False
+    assert v_nan_rw["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("nonfinite_or_out_of_range:realworld_multimodal_v2.real_minus_blank_lift_pp" in b for b in v_nan_rw["promotion_blockers"])
+    assert any("nonfinite_or_out_of_range:realworld_multimodal_v2.real_minus_swap_lift_pp" in b for b in v_nan_rw["promotion_blockers"])
+
+    # Fixture 1b: NaN across Real Box acc50, MIB acc50, Audio acc, and Photo threshold/ratio bounds
+    for mut_fn, expect_substr in (
+        (lambda d: d["real_meta"]["raw_metrics"].__setitem__("acc50", float("nan")), "real_box_cert_v2.raw_acc50"),
+        (lambda d: d["proc_meta"]["raw_metrics"].__setitem__("acc50", float("nan")), "multi_image_box_cert_v2.raw_acc50"),
+        (lambda d: d["audio_res"].__setitem__("accuracy", float("nan")), "audio_decision_sealed_v1.accuracy"),
+        (lambda d: d["rw_res"].__setitem__("real_acc", 1.25), "realworld_multimodal_v2.real_acc"),
+        (lambda d: d["photo_dev_xfer"]["tau_photo_dev_0fp_summary"].__setitem__("threshold_logit", float("nan")), "photo_box.threshold_logit"),
+        (lambda d: d["photo_dev_xfer"]["tau_photo_dev_0fp_summary"].__setitem__("absent_fp_count", "330/320"), "invalid_ratio_pair:photo_box.absent_fp_count"),
+    ):
+        cand = _clean_green()
+        mut_fn(cand)
+        vv = eval_cli.build_graft_eval_verdicts(**cand)
+        assert vv["promotion_eligible"] is False and vv["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+        assert any(expect_substr in b for b in vv["promotion_blockers"]), f"Expected {expect_substr} in {vv['promotion_blockers']}"
+
+    # Fixture 2a: Truncated panel evaluation (479/480 cases evaluated vs 480 manifest) -> HOLD_DO_NOT_PROMOTE
+    trunc_eval = _clean_green()
+    exp_rb = [f"rb_{i}" for i in range(480)]
+    trunc_eval["real_meta"]["manifest_coverage"] = eval_cli.audit_panel_manifest_coverage(
+        exp_rb[:-1], expected_ids=exp_rb, panel_name="real_box_cert_v2"
+    )
+    v_tr_eval = eval_cli.build_graft_eval_verdicts(**trunc_eval)
+    assert v_tr_eval["promotion_eligible"] is False
+    assert v_tr_eval["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("coverage_truncated:real_box_cert_v2" in b for b in v_tr_eval["promotion_blockers"])
+
+    # Fixture 2b: Truncated manifest file on disk (e.g. 120/120 audio rows < pinned 240) -> HOLD_DO_NOT_PROMOTE
+    trunc_manifest = _clean_green()
+    short_aud = [f"aud_{i}" for i in range(120)]
+    trunc_manifest["audio_res"]["n"] = 120
+    trunc_manifest["audio_res"]["correct"] = 120
+    trunc_manifest["audio_res"]["accuracy"] = 1.0
+    trunc_manifest["audio_res"]["manifest_coverage"] = eval_cli.audit_panel_manifest_coverage(
+        short_aud, expected_ids=short_aud, panel_name="audio_decision_sealed_v1"
+    )
+    v_tr_man = eval_cli.build_graft_eval_verdicts(**trunc_manifest)
+    assert v_tr_man["promotion_eligible"] is False
+    assert v_tr_man["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("coverage_pinned_count_mismatch:audio_decision_sealed_v1" in b for b in v_tr_man["promotion_blockers"])
+
+    # Fixture 2c: Evaluated case-ID digest mismatch (wrong case IDs vs pinned manifest) -> HOLD_DO_NOT_PROMOTE
+    bad_ids = _clean_green()
+    exp_rw = [f"rw_{i}" for i in range(160)]
+    wrong_rw = [f"wrong_{i}" for i in range(160)]
+    bad_ids["rw_res"]["manifest_coverage"] = eval_cli.audit_panel_manifest_coverage(
+        wrong_rw, expected_ids=exp_rw, panel_name="realworld_multimodal_v2"
+    )
+    v_bad_ids = eval_cli.build_graft_eval_verdicts(**bad_ids)
+    assert v_bad_ids["promotion_eligible"] is False
+    assert v_bad_ids["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("coverage_digest_mismatch:realworld_multimodal_v2" in b for b in v_bad_ids["promotion_blockers"])
+
+    # Fixture 2d: Pinned manifest SHA-256 mismatch caught even if local expected_ids was tampered to match wrong_rw
+    tampered_local = _clean_green()
+    tampered_local["rw_res"]["manifest_coverage"] = eval_cli.audit_panel_manifest_coverage(
+        wrong_rw, expected_ids=wrong_rw, panel_name="realworld_multimodal_v2"
+    )
+    pinned_specs = {
+        **eval_cli.DEFAULT_PINNED_PANEL_MANIFEST_SPECS,
+        "realworld_multimodal_v2": {"expected_count": 160, "expected_case_ids_sha256": eval_cli._case_ids_sha256(exp_rw)},
+    }
+    v_pinned_sha = eval_cli.build_graft_eval_verdicts(**tampered_local, pinned_manifest_specs=pinned_specs)
+    assert v_pinned_sha["promotion_eligible"] is False
+    assert v_pinned_sha["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("coverage_pinned_sha_mismatch:realworld_multimodal_v2" in b for b in v_pinned_sha["promotion_blockers"])
