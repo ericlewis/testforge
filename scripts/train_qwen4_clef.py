@@ -1147,6 +1147,21 @@ def step_optimizer_with_finite_guard(
     return True, "ok"
 
 
+def evaluate_nonfinite_stop_criteria(
+    skipped_nonfinite_steps: int,
+    consecutive_nonfinite_steps: int,
+    *,
+    max_nonfinite_skips: int = 10,
+    max_consecutive_nonfinite: int = 3,
+) -> tuple[bool, str]:
+    """Return `(should_abort, reason)` when cumulative or consecutive non-finite skips exceed bounds."""
+    if int(max_consecutive_nonfinite) > 0 and int(consecutive_nonfinite_steps) >= int(max_consecutive_nonfinite):
+        return True, f"max_consecutive_nonfinite_exceeded:{consecutive_nonfinite_steps}>={max_consecutive_nonfinite}"
+    if int(max_nonfinite_skips) > 0 and int(skipped_nonfinite_steps) >= int(max_nonfinite_skips):
+        return True, f"max_nonfinite_skips_exceeded:{skipped_nonfinite_steps}>={max_nonfinite_skips}"
+    return False, "ok"
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-id", type=str, default=DEFAULT_QWEN4_MODEL_ID)
@@ -1179,6 +1194,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--skip-nonfinite", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--max-nonfinite-skips", type=int, default=10, help="Hard-abort training if total skipped non-finite steps reaches this cap (<=0 disables).")
+    p.add_argument("--max-consecutive-nonfinite", type=int, default=3, help="Hard-abort training if consecutive non-finite steps reaches this cap (<=0 disables).")
     p.add_argument("--beta-kd", type=float, default=0.55)
     p.add_argument("--tau-kd", type=float, default=1.5)
     p.add_argument("--brier-weight", type=float, default=0.50)
@@ -1464,6 +1481,10 @@ def main(argv: list[str] | None = None) -> int:
     ckpt_hashes: dict[str, dict[str, str]] = {}
     completed_steps = start_step
     skipped_nonfinite_steps = 0
+    consecutive_nonfinite_steps = 0
+    aborted_nonfinite = False
+    abort_reason = ""
+    latest_finite_ckpt_dir: Path | None = None
     stopped_early = False
 
     for step in range(start_step + 1, int(args.steps) + 1):
@@ -1506,12 +1527,29 @@ def main(argv: list[str] | None = None) -> int:
             stats=agg,
             skip_nonfinite=bool(args.skip_nonfinite),
         )
-        if not stepped:
+        if stepped:
+            consecutive_nonfinite_steps = 0
+        else:
             skipped_nonfinite_steps += 1
+            consecutive_nonfinite_steps += 1
             print(
-                f"[warn] step {step}/{args.steps} skipped non-finite update ({skip_reason}, total_skipped={skipped_nonfinite_steps})",
+                f"[warn] step {step}/{args.steps} skipped non-finite update ({skip_reason}, consec={consecutive_nonfinite_steps}, total_skipped={skipped_nonfinite_steps})",
                 flush=True,
             )
+            should_abort, stop_why = evaluate_nonfinite_stop_criteria(
+                skipped_nonfinite_steps,
+                consecutive_nonfinite_steps,
+                max_nonfinite_skips=int(args.max_nonfinite_skips),
+                max_consecutive_nonfinite=int(args.max_consecutive_nonfinite),
+            )
+            if should_abort:
+                aborted_nonfinite = True
+                abort_reason = stop_why
+                print(
+                    f"[error] step {step}/{args.steps} hard-aborting training ({stop_why}); preserving latest_finite_ckpt={latest_finite_ckpt_dir}",
+                    flush=True,
+                )
+                break
         completed_steps = step
 
         wall_hit = float(args.max_wall_seconds) > 0.0 and (time.perf_counter() - t0) >= float(args.max_wall_seconds)
@@ -1529,18 +1567,31 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if int(args.save_every) > 0 and step % int(args.save_every) == 0 and step < int(args.steps) and not wall_hit:
-            cdir = out_dir / f"ckpt_step_{step}"
-            save_qwen4_clef_checkpoint(model, cdir, extra_meta={"step": step, "psr": round(agg["psr"], 5) if math.isfinite(agg["psr"]) else -1.0, "skipped_nonfinite_steps": skipped_nonfinite_steps})
-            ckpt_hashes[cdir.name] = _record_ckpt_hashes(cdir)
-            _sync_dir_to_bucket(cdir, args.bucket_uri)
+            all_params_finite = all(bool(torch.isfinite(p).all().item()) for p in trainable_params)
+            if all_params_finite:
+                cdir = out_dir / f"ckpt_step_{step}"
+                save_qwen4_clef_checkpoint(model, cdir, extra_meta={"step": step, "psr": round(agg["psr"], 5) if math.isfinite(agg["psr"]) else -1.0, "skipped_nonfinite_steps": skipped_nonfinite_steps})
+                ckpt_hashes[cdir.name] = _record_ckpt_hashes(cdir)
+                latest_finite_ckpt_dir = cdir
+                _sync_dir_to_bucket(cdir, args.bucket_uri)
+            else:
+                aborted_nonfinite = True
+                abort_reason = "nonfinite_trainable_params_before_ckpt_save"
+                break
 
         if wall_hit:
             stopped_early = True
             break
 
     final_dir = out_dir / "final"
-    save_qwen4_clef_checkpoint(model, final_dir, extra_meta={"step": completed_steps, "stopped_early": stopped_early, "skipped_nonfinite_steps": skipped_nonfinite_steps})
-    ckpt_hashes["final"] = _record_ckpt_hashes(final_dir)
+    all_params_finite_final = all(bool(torch.isfinite(p).all().item()) for p in trainable_params)
+    if not aborted_nonfinite and all_params_finite_final:
+        save_qwen4_clef_checkpoint(model, final_dir, extra_meta={"step": completed_steps, "stopped_early": stopped_early, "skipped_nonfinite_steps": skipped_nonfinite_steps})
+        ckpt_hashes["final"] = _record_ckpt_hashes(final_dir)
+        latest_finite_ckpt_dir = final_dir
+    elif not all_params_finite_final and not aborted_nonfinite:
+        aborted_nonfinite = True
+        abort_reason = "nonfinite_trainable_params_at_finish"
 
     manifest = {
         "schema_version": "qwen4_clef_train_manifest_v1",
@@ -1548,6 +1599,10 @@ def main(argv: list[str] | None = None) -> int:
         "steps_target": int(args.steps),
         "steps_completed": int(completed_steps),
         "skipped_nonfinite_steps": int(skipped_nonfinite_steps),
+        "consecutive_nonfinite_steps": int(consecutive_nonfinite_steps),
+        "aborted_nonfinite": bool(aborted_nonfinite),
+        "abort_reason": abort_reason,
+        "latest_finite_ckpt_dir": (str(latest_finite_ckpt_dir) if latest_finite_ckpt_dir is not None else None),
         "stopped_early": bool(stopped_early),
         "elapsed_sec": round(time.perf_counter() - t0, 2),
         "param_counts": p_counts,
@@ -1557,10 +1612,16 @@ def main(argv: list[str] | None = None) -> int:
     }
     manifest_txt = json.dumps(manifest, indent=2) + "\n"
     (out_dir / "train_manifest.json").write_text(manifest_txt, encoding="utf-8")
-    (final_dir / "train_manifest.json").write_text(manifest_txt, encoding="utf-8")
-    _sync_dir_to_bucket(final_dir, args.bucket_uri)
-    print(json.dumps({"steps_completed": completed_steps, "elapsed_sec": manifest["elapsed_sec"], "head_bytes": (final_dir / "herb_qwen4_clef_head.safetensors").stat().st_size}), flush=True)
-    return 0
+    if latest_finite_ckpt_dir is not None and latest_finite_ckpt_dir.is_dir():
+        (latest_finite_ckpt_dir / "train_manifest.json").write_text(manifest_txt, encoding="utf-8")
+        _sync_dir_to_bucket(latest_finite_ckpt_dir, args.bucket_uri)
+    head_bytes = (
+        (latest_finite_ckpt_dir / "herb_qwen4_clef_head.safetensors").stat().st_size
+        if latest_finite_ckpt_dir is not None and (latest_finite_ckpt_dir / "herb_qwen4_clef_head.safetensors").is_file()
+        else 0
+    )
+    print(json.dumps({"steps_completed": completed_steps, "aborted_nonfinite": aborted_nonfinite, "abort_reason": abort_reason, "elapsed_sec": manifest["elapsed_sec"], "head_bytes": head_bytes}), flush=True)
+    return 4 if aborted_nonfinite else 0
 
 
 if __name__ == "__main__":

@@ -201,6 +201,28 @@ def _extract_di_benchmark_slices(slice_metrics: Mapping[str, Any]) -> dict[str, 
     return out
 
 
+def verify_matched_prompt_serializer_pin(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Fail-closed verify exact Before (`format_state_text`) vs After (`_format_qwen4_state_text`) serializer parity."""
+    from testforge.modeling.herb_qwen4_clef import _format_qwen4_state_text
+
+    mismatches = 0
+    for row in rows:
+        st = row.get("state")
+        if _format_qwen4_state_text(st) != format_state_text(st):
+            mismatches += 1
+    if mismatches:
+        raise AssertionError(f"Prompt state serializer mismatch on {mismatches}/{len(rows)} fixed-1k rows")
+    return {
+        "before_state_serializer": "format_state_text",
+        "after_state_serializer": "_format_qwen4_state_text",
+        "rows_verified": len(rows),
+        "serializer_mismatches": 0,
+        "exact_state_serializer_match": True,
+        "denominators_isolated": ["k_le_26", "k_gt_26"],
+        "canonical_serving_mode": "independent",
+    }
+
+
 def audit_option_token_coverage(tokenizer: Any, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Audit single-token `lm_head` option-code coverage across `k <= 26` vs `k > 26` questions."""
     from testforge.modeling.herb_qwen4_clef import _option_codes_for_count
@@ -2356,6 +2378,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out_json.write_text(json.dumps(gate_rep, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(gate_rep, indent=2), flush=True)
         return 0 if gate_rep["gate_pass"] else 3
+    prompt_pin = verify_matched_prompt_serializer_pin(rows)
     report: dict[str, Any] = {
         "schema_version": "qwen4_clef_before_after_scorecard_v1",
         "model_id": args.model_id,
@@ -2363,6 +2386,7 @@ def main(argv: list[str] | None = None) -> int:
         "n_rwv2_items": len(rwv2_items),
         "rwv2_unavailable_reason": rwv2_unavailable_reason,
         "eval_packing_mode": args.eval_packing_mode,
+        "prompt_comparator_pin": prompt_pin,
         "panel_scope": "incomplete_screen_not_official_di" if len(rows) < 109759 else "complete_official_suite",
     }
 

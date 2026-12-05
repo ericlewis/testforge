@@ -2858,7 +2858,7 @@ def test_herb_pro_v2_mixed_coverage_loss_and_gradient_equivalence() -> None:
 
 
 def test_herb_pro_v2_nonfinite_step_skip_guard() -> None:
-    from scripts.train_qwen4_clef import step_optimizer_with_finite_guard
+    from scripts.train_qwen4_clef import evaluate_nonfinite_stop_criteria, step_optimizer_with_finite_guard
 
     p = torch.nn.Parameter(torch.tensor([1.0, -2.0], dtype=torch.float32))
     opt = torch.optim.AdamW([p], lr=1e-2)
@@ -2881,9 +2881,19 @@ def test_herb_pro_v2_nonfinite_step_skip_guard() -> None:
     assert stepped_ok is True and reason_ok == "ok"
     assert torch.isfinite(p.data).all() and not torch.allclose(p.data, torch.tensor([1.0, -2.0]))
 
+    assert evaluate_nonfinite_stop_criteria(2, 2, max_nonfinite_skips=10, max_consecutive_nonfinite=3) == (False, "ok")
+    abort_consec, why_consec = evaluate_nonfinite_stop_criteria(3, 3, max_nonfinite_skips=10, max_consecutive_nonfinite=3)
+    assert abort_consec is True and "max_consecutive_nonfinite_exceeded" in why_consec
+    abort_tot, why_tot = evaluate_nonfinite_stop_criteria(10, 1, max_nonfinite_skips=10, max_consecutive_nonfinite=3)
+    assert abort_tot is True and "max_nonfinite_skips_exceeded" in why_tot
+
 
 def test_herb_pro_v2_k_gt_26_residual_fallback_and_coverage_audit() -> None:
-    from scripts.eval_qwen4_clef_fixed1k import audit_option_token_coverage, summarize_k_le_26_vs_k_gt_26
+    from scripts.eval_qwen4_clef_fixed1k import (
+        audit_option_token_coverage,
+        summarize_k_le_26_vs_k_gt_26,
+        verify_matched_prompt_serializer_pin,
+    )
 
     bb = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
     proc = _MockQwen4Processor()
@@ -2914,6 +2924,8 @@ def test_herb_pro_v2_k_gt_26_residual_fallback_and_coverage_audit() -> None:
         },
     ]
     cov = audit_option_token_coverage(proc.tokenizer, rows)
+    pin = verify_matched_prompt_serializer_pin(rows)
+    assert pin["exact_state_serializer_match"] is True and pin["rows_verified"] == 2
     assert cov["questions_k_le_26"] == 1
     assert cov["questions_k_gt_26"] == 1
     assert cov["single_token_covered_questions"] == 1
