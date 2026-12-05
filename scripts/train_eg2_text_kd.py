@@ -67,7 +67,15 @@ from testforge.training.losses import (  # noqa: E402
     typed_proper_scoring_loss,
     wsd_lr_multiplier,
 )
-from testforge.training.qwen4_kd_recipe import load_qwen4_kd_parquet_rows  # noqa: E402
+from testforge.training.qwen4_kd_recipe import (  # noqa: E402
+    DEFAULT_HOLDOUT_MANIFEST_PATHS,
+    add_holdout_firewall_args,
+    build_mandatory_holdout_probe_from_args,
+    build_preflight_audit_report,
+    has_explicit_holdout_override,
+    load_qwen4_kd_parquet_rows,
+    resolve_configured_holdout_specs,
+)
 from testforge.training.train_from_scratch import parse_tern_parquet_row  # noqa: E402
 
 
@@ -532,6 +540,9 @@ def load_english_text_kd_corpus(
     kd_parquets: Sequence[Path | str] = (),
     disagreement_policy: str = "wclip",
     min_valid_mass: float = 0.95,
+    blocked_eval_index: Any | None = None,
+    blocked_ids: Sequence[str] | None = None,
+    blocked_hashes: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Load English-primary Stage 1/2/3/allow380/h380v2/Qwen4-KD + Entity + FailureFamily sharded per rank."""
     items: list[dict[str, Any]] = []
@@ -693,6 +704,9 @@ def load_english_text_kd_corpus(
             min_valid_mass=min_valid_mass,
             max_rows=max_per_source if int(max_per_source) > 0 else 0,
             seed=20261204,
+            blocked_eval_index=blocked_eval_index,
+            blocked_ids=blocked_ids,
+            blocked_hashes=blocked_hashes,
         )
         seen_q4 = 0
         for raw in q4_rows:
@@ -1033,18 +1047,68 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--per-type-scalar-mix", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--longctx-repeat", type=int, default=1)
     p.add_argument("--high-k-repeat", type=int, default=1)
+    add_holdout_firewall_args(
+        p,
+        default_cert_manifests=(DEFAULT_HOLDOUT_MANIFEST_PATHS["cert_suite_v2_needle_32k"],),
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.preflight_audit:
+        if not args.kd_parquet:
+            raise FileNotFoundError("Preflight audit on train_eg2_text_kd.py requires --kd-parquet.")
+        fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        q4_rows, q4_audit = load_qwen4_kd_parquet_rows(
+            args.kd_parquet,
+            modality="text",
+            disagreement_policy=args.kd_disagreement_policy,
+            min_valid_mass=args.kd_min_valid_mass,
+            max_rows=int(args.max_per_source) if int(args.max_per_source) > 0 else 0,
+            seed=20261204,
+            blocked_eval_index=fw_probe,
+            blocked_ids=args.blocked_id,
+            blocked_hashes=args.blocked_hash,
+        )
+        if not q4_rows:
+            raise ValueError("Fail-closed: 0 Qwen4 text KD rows survived firewall exclusion.")
+        report = build_preflight_audit_report(
+            entry_point="scripts/train_eg2_text_kd.py",
+            input_files=q4_audit["files"],
+            firewall_registries=fw_registries,
+            stream_audits={"qwen4_text": q4_audit},
+            extra={
+                "beta_kd": float(args.beta_kd),
+                "tau_kd": float(args.tau_kd),
+                "wclip": bool(args.wclip),
+                "qwen4_text_audit": q4_audit,
+            },
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
     if args.dry_run_config:
+        specs = resolve_configured_holdout_specs(args)
+        if has_explicit_holdout_override(args):
+            fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        else:
+            fw_probe = None
+            fw_registries = {
+                "status": "dry_run_default_holdouts_skipped_use_preflight_audit",
+                "configured_paths": {k: str(v) for k, v in specs.items()},
+            }
         audit = (
             load_qwen4_kd_parquet_rows(
                 args.kd_parquet,
                 modality="text",
                 disagreement_policy=args.kd_disagreement_policy,
                 min_valid_mass=args.kd_min_valid_mass,
+                max_rows=int(args.max_per_source) if int(args.max_per_source) > 0 else 0,
+                seed=20261204,
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
             )[1]
             if args.kd_parquet
             else None
@@ -1056,6 +1120,7 @@ def main(argv: list[str] | None = None) -> int:
                     "beta_kd": float(args.beta_kd),
                     "tau_kd": float(args.tau_kd),
                     "wclip": bool(args.wclip),
+                    "firewall_registries": fw_registries,
                     "qwen4_text_audit": audit,
                 },
                 indent=2,
@@ -1064,6 +1129,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.data_root is None and not args.kd_parquet:
         raise ValueError("Provide --data-root and/or at least one --kd-parquet")
+
+    fw_probe_live = None
+    if args.kd_parquet:
+        fw_probe_live, _ = build_mandatory_holdout_probe_from_args(args)
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     is_dist = world_size > 1
@@ -1148,6 +1217,9 @@ def main(argv: list[str] | None = None) -> int:
         kd_parquets=[Path(p).expanduser() for p in (args.kd_parquet or [])],
         disagreement_policy=str(args.kd_disagreement_policy),
         min_valid_mass=float(args.kd_min_valid_mass),
+        blocked_eval_index=fw_probe_live,
+        blocked_ids=args.blocked_id,
+        blocked_hashes=args.blocked_hash,
     )
     if not items:
         raise RuntimeError(f"Rank {rank}: loaded zero English training items from {args.data_root}")

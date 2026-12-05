@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import gzip
 import io
 import json
 import random
@@ -24,15 +25,17 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
         sys.path.insert(0, _p)
 
 from generate_qwen4_kd_pack import QWEN4_KD_PARQUET_SCHEMA, write_parquet_atomic  # noqa: E402
-from testforge.eval.eval_firewall import EvalFirewallIndex, bytes_sha256, text_fingerprint  # noqa: E402
+from testforge.eval.eval_firewall import EvalFirewallIndex, bytes_sha256, file_sha256, text_fingerprint  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import HerbEmbeddingGemma2, HerbEmbeddingGemma2Config  # noqa: E402
 from testforge.training.losses import logit_distillation_loss  # noqa: E402
 from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     ARM2G_OMNI_BASELINES,
     HERB150M_PROD_BASELINES,
+    build_holdout_identity_probe,
     estimate_single_gpu_vast_cost,
     load_qwen4_kd_parquet_rows,
     load_replay_parquet_rows,
+    resolve_configured_holdout_specs,
     validate_qwen4_50k_recipe,
 )
 from testforge.training.train_from_scratch import (  # noqa: E402
@@ -53,10 +56,15 @@ from train_embeddinggemma2_omni import (  # noqa: E402
     _compute_contrastive_vision_loss,
     _compute_decision_batch_loss,
     _open_vision_images,
+    build_arg_parser as build_eg2_omni_arg_parser,
+    load_qwen4_text_kd_items,
     load_qwen4_vqa_vision_items,
     main as eg2_omni_main,
 )
-from train_herb150m_qwen4_kd import main as herb150m_kd_main  # noqa: E402
+from train_herb150m_qwen4_kd import (  # noqa: E402
+    build_arg_parser as build_herb150m_arg_parser,
+    main as herb150m_kd_main,
+)
 from train_omni_v3_wave2 import normalize_wave2_record  # noqa: E402
 
 RECIPE_YAML_PATH = _REPO_ROOT / "configs" / "recipes" / "qwen4_50k_kd_wave1.yaml"
@@ -745,6 +753,71 @@ def _stub_herb150m_pipeline(
     return state
 
 
+def _write_holdout_suite_fixtures(
+    fw_dir: Path,
+    *,
+    extra_fx_rows: Sequence[dict[str, Any]] = (),
+    extra_sealed_rows: Sequence[dict[str, Any]] = (),
+    extra_cert_rows: Sequence[dict[str, Any]] = (),
+    extra_fw_index_ids: set[str] | None = None,
+    extra_fw_index_hashes: set[str] | None = None,
+) -> dict[str, Path]:
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    fw_idx = EvalFirewallIndex(
+        case_ids=set(extra_fw_index_ids or {"fw_seed_id_0"}),
+        text_hashes=set(extra_fw_index_hashes or {text_fingerprint("Baseline seeded eval firewall string >= 16 chars.")}),
+    )
+    fw_json = fw_dir / "eval_firewall_v1.json"
+    fw_idx.save(fw_json)
+
+    fx_gz = fw_dir / "fixed-1k.jsonl.gz"
+    fx_rows = [
+        {
+            "id": "fx1k_base_0",
+            "state": {"context": "Baseline fixed1k holdout state text."},
+            "questions": {"q0": {"type": "noul", "instructions": "Verify fixed1k row.", "criteria": {"false": "No", "true": "Yes"}}},
+        },
+        *extra_fx_rows,
+    ]
+    with gzip.open(fx_gz, "wt", encoding="utf-8") as fh:
+        for r in fx_rows:
+            fh.write(json.dumps(r) + "\n")
+
+    sg_jsonl = fw_dir / "sealed_gate.jsonl"
+    sg_rows = [
+        {"id": "sg_base_0", "family_id": "sg_fam_0", "state": {"msg": "Sealed invariance base row."}, "question": "Check invariance?"},
+        *extra_sealed_rows,
+    ]
+    sg_jsonl.write_text("\n".join(json.dumps(r) for r in sg_rows) + "\n", encoding="utf-8")
+
+    cert_jsonl = fw_dir / "needle_32k_cert_v2_manifest.jsonl"
+    cert_rows = [
+        {"id": "cert_n32_base_0", "state": {"doc": "Needle 32K cert base manifest state."}, "question": "Find needle?"},
+        *extra_cert_rows,
+    ]
+    cert_jsonl.write_text("\n".join(json.dumps(r) for r in cert_rows) + "\n", encoding="utf-8")
+
+    return {
+        "eval_firewall": fw_json,
+        "fixed1k": fx_gz,
+        "sealed_gate": sg_jsonl,
+        "cert_manifest": cert_jsonl,
+    }
+
+
+def _holdout_cli_args(fw_paths: Mapping[str, Path]) -> list[str]:
+    return [
+        "--eval-firewall",
+        str(fw_paths["eval_firewall"]),
+        "--fixed1k",
+        str(fw_paths["fixed1k"]),
+        "--sealed-gate",
+        str(fw_paths["sealed_gate"]),
+        "--cert-manifest",
+        str(fw_paths["cert_manifest"]),
+    ]
+
+
 def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -756,6 +829,8 @@ def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
     write_parquet_atomic([_make_qwen4_text_row("val_0", source="val_unit")], val_pq)
     empty_val_pq = tmp_path / "empty_val.parquet"
     pq.write_table(pa.Table.from_pylist([], schema=QWEN4_KD_PARQUET_SCHEMA), str(empty_val_pq))
+    fw_paths = _write_holdout_suite_fixtures(tmp_path / "holdouts")
+    fw_cli = _holdout_cli_args(fw_paths)
 
     # 1. Positive path: evaluator writes top-level `balanced_skill >= 42.61` -> exit 0, cal executed, survivor recorded
     pos_state = _stub_herb150m_pipeline(
@@ -785,6 +860,7 @@ def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
             str(out_pos),
             "--wise-alphas",
             "0.25,0.60",
+            *fw_cli,
         ]
     )
     assert rc_pos == 0
@@ -795,6 +871,7 @@ def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
     assert sum_pos["promoted_survivors"][0]["alpha"] == pytest.approx(0.25)
     assert sum_pos["promoted_survivors"][0]["measured_fixed1k_di"] == pytest.approx(43.15)
     assert sum_pos["best_survivor"]["alpha"] == pytest.approx(0.25)
+    assert sum_pos["firewall_registries"]["fixed1k"]["total_identities_added"] > 0
 
     # 2. Negative zero-survivor path (including exact `0.0` balanced_skill): MUST exit non-zero (!= 0)
     neg_state = _stub_herb150m_pipeline(
@@ -824,6 +901,7 @@ def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
             str(out_neg),
             "--wise-alphas",
             "0.25,0.60",
+            *fw_cli,
         ]
     )
     assert rc_neg != 0
@@ -848,6 +926,7 @@ def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
                 str(tmp_path / "does_not_exist.parquet"),
                 "--out-dir",
                 str(tmp_path / "out_missing_val"),
+                *fw_cli,
             ]
         )
 
@@ -864,6 +943,7 @@ def test_herb150m_trainer_evaluator_parity_gate_and_fail_closed_cal(
                 str(empty_val_pq),
                 "--out-dir",
                 str(tmp_path / "out_empty_val"),
+                *fw_cli,
             ]
         )
 
@@ -874,12 +954,13 @@ def test_mandatory_row_level_exclusions_across_kd_and_replay_streams(
 ) -> None:
     leak_state = json.dumps({"context": "Confidential sealed gate prompt that must never train."})
     leak_id = "eval_sealed_id_999"
-    fw_idx = EvalFirewallIndex(
-        case_ids={leak_id},
-        text_hashes={text_fingerprint(leak_state)},
+    fw_paths = _write_holdout_suite_fixtures(
+        tmp_path / "holdouts",
+        extra_fw_index_ids={leak_id},
+        extra_fw_index_hashes={text_fingerprint(leak_state)},
     )
-    fw_json = tmp_path / "eval_firewall_v1.json"
-    fw_idx.save(fw_json)
+    fw_cli = _holdout_cli_args(fw_paths)
+    fw_probe = build_holdout_identity_probe(fw_paths)
 
     # Allowed filenames containing embedded blocked source/split/eval-identity rows
     kd_pq = tmp_path / "allowed_teacher_kd_shard.parquet"
@@ -911,17 +992,25 @@ def test_mandatory_row_level_exclusions_across_kd_and_replay_streams(
     write_parquet_atomic([_make_qwen4_text_row("val_0", source="val_clean")], val_pq)
 
     # Direct loader verification
-    rep_rows, rep_stats = load_replay_parquet_rows([rep_pq], blocked_eval_index=fw_idx)
+    rep_rows, rep_stats = load_replay_parquet_rows([rep_pq], blocked_eval_index=fw_probe)
     assert [r["id"] for r in rep_rows] == ["rep_clean_0", "rep_clean_1"]
     assert rep_stats["admitted"] == 2
+    assert rep_stats["admitted_before_cap"] == 2
+    assert rep_stats["admitted_after_cap"] == 2
     assert rep_stats["dropped"] == 4
     assert rep_stats["by_source"]["replay_clean"] == {
+        "admitted_before_cap": 2,
+        "admitted_after_cap": 2,
         "admitted": 2,
+        "dropped_by_cap": 0,
         "dropped": 3,
         "dropped_by_reason": {"blocked_eval_hash": 1, "blocked_eval_id": 1, "blocked_split": 1},
     }
     assert rep_stats["by_source"]["fixed1k"] == {
+        "admitted_before_cap": 0,
+        "admitted_after_cap": 0,
         "admitted": 0,
+        "dropped_by_cap": 0,
         "dropped": 1,
         "dropped_by_reason": {"blocked_source": 1},
     }
@@ -945,8 +1034,6 @@ def test_mandatory_row_level_exclusions_across_kd_and_replay_streams(
             str(rep_pq),
             "--val-parquet",
             str(val_pq),
-            "--eval-firewall",
-            str(fw_json),
             "--eval-dir",
             str(st["eval_dir"]),
             "--kit-dir",
@@ -955,6 +1042,7 @@ def test_mandatory_row_level_exclusions_across_kd_and_replay_streams(
             str(out_dir),
             "--wise-alphas",
             "0.25",
+            *fw_cli,
         ]
     )
     assert rc == 0
@@ -969,14 +1057,21 @@ def test_mandatory_row_level_exclusions_across_kd_and_replay_streams(
     assert manifest["replay_audit"]["admitted"] == 2
     assert manifest["replay_audit"]["dropped"] == 4
     assert manifest["exclusion_audit"]["admitted"] == 5
+    assert manifest["exclusion_audit"]["admitted_after_cap"] == 5
     assert manifest["exclusion_audit"]["dropped"] == 11
     assert manifest["exclusion_audit"]["by_source"]["clean_synth"] == {
+        "admitted_before_cap": 2,
+        "admitted_after_cap": 2,
         "admitted": 2,
+        "dropped_by_cap": 0,
         "dropped": 3,
         "dropped_by_reason": {"blocked_eval_hash": 1, "blocked_eval_id": 1, "blocked_split": 1},
     }
     assert manifest["exclusion_audit"]["by_source"]["cert_suite_v2"] == {
+        "admitted_before_cap": 0,
+        "admitted_after_cap": 0,
         "admitted": 0,
+        "dropped_by_cap": 0,
         "dropped": 1,
         "dropped_by_reason": {"blocked_source": 1},
     }
@@ -1111,3 +1206,448 @@ def test_real_qwen4_schema_multi_image_eg2_loader_and_contrastive_roundtrip(tmp_
     assert "cos_rb" in con_stats
     (loss_vis + 0.35 * loss_con).backward()
     assert any(p.grad is not None for p in model.head.parameters())
+
+
+def test_holdout_registries_jsonl_gz_absent_unsupported_empty_fail_closed_both_entrypoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import testforge.training.qwen4_kd_recipe as q4r
+
+    # 1. Default CLI parsers on BOTH entry points configure non-None mandatory holdout specs
+    h_args = build_herb150m_arg_parser().parse_args([])
+    e_args = build_eg2_omni_arg_parser().parse_args([])
+    h_specs = resolve_configured_holdout_specs(h_args)
+    e_specs = resolve_configured_holdout_specs(e_args)
+    assert set(h_specs.keys()) >= {"eval_firewall", "fixed1k", "sealed_gate", "cert_manifest_0"}
+    assert set(e_specs.keys()) >= {"eval_firewall", "fixed1k", "sealed_gate", "cert_manifest_0"}
+    assert str(h_specs["fixed1k"]).endswith("fixed-1k.jsonl.gz")
+
+    kd_pq = _write_qwen4_text_parquet(tmp_path / "kd.parquet")
+    rep_pq = tmp_path / "rep.parquet"
+    write_parquet_atomic([_make_qwen4_text_row("rep_0", source="replay_unit")], rep_pq)
+    val_pq = tmp_path / "val.parquet"
+    write_parquet_atomic([_make_qwen4_text_row("val_0", source="val_unit")], val_pq)
+    vqa_pq = _write_qwen4_vqa_parquet(tmp_path / "vqa.parquet")
+
+    fw_paths = _write_holdout_suite_fixtures(tmp_path / "holdouts")
+    fw_cli = _holdout_cli_args(fw_paths)
+
+    bad_ext = tmp_path / "bad_manifest.csv"
+    bad_ext.write_text("id,state\n1,2\n", encoding="utf-8")
+    empty_gz = tmp_path / "empty_fixed1k.jsonl.gz"
+    with gzip.open(empty_gz, "wt", encoding="utf-8") as fh:
+        fh.write("")
+
+    # Fail closed on missing, unsupported extension, or zero-identity registry at BOTH entry points (0 model loads!)
+    for bad_flag in (str(tmp_path / "absent.jsonl.gz"), str(bad_ext), str(empty_gz)):
+        with pytest.raises((FileNotFoundError, ValueError)):
+            herb150m_kd_main(
+                [
+                    "--preflight-audit",
+                    "--kd-parquet",
+                    str(kd_pq),
+                    "--replay-parquet",
+                    str(rep_pq),
+                    "--val-parquet",
+                    str(val_pq),
+                    "--eval-firewall",
+                    str(fw_paths["eval_firewall"]),
+                    "--fixed1k",
+                    bad_flag,
+                    "--sealed-gate",
+                    str(fw_paths["sealed_gate"]),
+                    "--cert-manifest",
+                    str(fw_paths["cert_manifest"]),
+                ]
+            )
+
+        with pytest.raises((FileNotFoundError, ValueError)):
+            eg2_omni_main(
+                [
+                    "--preflight-audit",
+                    "--qwen4-vqa-parquet",
+                    str(vqa_pq),
+                    "--eval-firewall",
+                    str(fw_paths["eval_firewall"]),
+                    "--fixed1k",
+                    bad_flag,
+                    "--sealed-gate",
+                    str(fw_paths["sealed_gate"]),
+                    "--cert-manifest",
+                    str(fw_paths["cert_manifest"]),
+                ]
+            )
+
+    # Also verify default args fail closed BEFORE training/model-load when default holdouts do not exist (hermetic)
+    monkeypatch.setitem(q4r.DEFAULT_HOLDOUT_MANIFEST_PATHS, "eval_firewall", fw_paths["eval_firewall"])
+    monkeypatch.setitem(q4r.DEFAULT_HOLDOUT_MANIFEST_PATHS, "sealed_gate", fw_paths["sealed_gate"])
+    monkeypatch.setitem(q4r.DEFAULT_HOLDOUT_MANIFEST_PATHS, "cert_suite_v2_needle_32k", fw_paths["cert_manifest"])
+    monkeypatch.setitem(q4r.DEFAULT_HOLDOUT_MANIFEST_PATHS, "fixed1k", tmp_path / "missing_default_fixed1k.jsonl.gz")
+    with pytest.raises(FileNotFoundError):
+        herb150m_kd_main(["--kd-parquet", str(kd_pq), "--replay-parquet", str(rep_pq), "--val-parquet", str(val_pq)])
+    with pytest.raises(FileNotFoundError):
+        eg2_omni_main(["--qwen4-vqa-parquet", str(vqa_pq)])
+
+    # Confirm valid .jsonl.gz fixed-1k CLI run succeeds cleanly
+    st = _stub_herb150m_pipeline(
+        monkeypatch,
+        tmp_path / "run_ok",
+        alpha_to_summary={"a025": {"name": "wise_a025", "mode": "fixed1k", "balanced_skill": 42.90}},
+    )
+    rc = herb150m_kd_main(
+        [
+            "--base-dir",
+            str(st["base_dir"]),
+            "--kd-parquet",
+            str(kd_pq),
+            "--replay-parquet",
+            str(rep_pq),
+            "--val-parquet",
+            str(val_pq),
+            "--out-dir",
+            str(tmp_path / "out_ok"),
+            "--wise-alphas",
+            "0.25",
+            *fw_cli,
+        ]
+    )
+    assert rc == 0
+
+
+def test_equivalent_nested_sq_and_path_vs_embedded_image_identity_match(tmp_path: Path) -> None:
+    sealed_png = _make_png_bytes((180, 20, 200))
+    clean_png = _make_png_bytes((20, 180, 40))
+
+    # Manifest image A stored ONLY by file path; Manifest image B stored ONLY as embedded image_bytes
+    sealed_path_a = tmp_path / "holdout_dir" / "sealed_a.png"
+    sealed_path_a.parent.mkdir(parents=True, exist_ok=True)
+    sealed_path_a.write_bytes(sealed_png)
+
+    holdout_sq = {
+        "id": "fx_nested_original",
+        "state": {"beta": "sealed-marker-xyz", "alpha": 99},
+        "questions": {
+            "q0": {
+                "type": "choice",
+                "instructions": "Pick the exact sealed option label.",
+                "criteria": {"opt_a": "First", "opt_b": "Second"},
+            }
+        },
+    }
+    holdout_img_from_path = {
+        "id": "fx_img_path_orig",
+        "state": "Holdout visual state path only",
+        "question": "Identify object in path image?",
+        "image_path": "sealed_a.png",
+    }
+    clean_img_b = _make_png_bytes((200, 140, 10))
+    holdout_img_from_bytes = {
+        "id": "fx_img_bytes_orig",
+        "state": "Holdout visual state bytes only",
+        "question": "Check embedded seal?",
+        "image_bytes": clean_img_b,
+    }
+
+    fx_gz = tmp_path / "holdout_dir" / "fixed-1k.jsonl.gz"
+    with gzip.open(fx_gz, "wt", encoding="utf-8") as fh:
+        for r in (holdout_sq, holdout_img_from_path):
+            fh.write(json.dumps(r) + "\n")
+    vqa_manifest = tmp_path / "holdout_dir" / "vqa_holdout.parquet"
+    write_parquet_atomic(
+        [
+            {
+                **{k: None for k in QWEN4_KD_PARQUET_SCHEMA.names},
+                "id": holdout_img_from_bytes["id"],
+                "source_family": "sealed_vqa",
+                "source": "sealed_vqa",
+                "state": json.dumps({"note": holdout_img_from_bytes["state"]}),
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": holdout_img_from_bytes["question"], "criteria": {"false": "No", "true": "Yes"}}}),
+                "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+                "modality": "vision",
+                "split": "eval",
+                "image_bytes": clean_img_b,
+                "image_sha256": bytes_sha256(clean_img_b),
+            }
+        ],
+        vqa_manifest,
+    )
+
+    probe = build_holdout_identity_probe({"fixed1k": fx_gz, "vqa_holdout": vqa_manifest})
+
+    # Rewritten ID + reordered JSON keys + normalized whitespace + renamed qid MUST still match fixed-1k.jsonl.gz
+    text_kd_pq = tmp_path / "cand_text.parquet"
+    write_parquet_atomic(
+        [
+            _make_qwen4_text_row("safe_txt_0", source="clean_src", split="train"),
+            {
+                **_make_qwen4_text_row("rewritten_changed_id_001", source="clean_src", split="train"),
+                "state": '{"alpha":99,"beta":"sealed-marker-xyz"}',
+                "questions": json.dumps(
+                    {
+                        "q_renamed": {
+                            "type": "choice",
+                            "instructions": "Pick   the exact  sealed   option label.",
+                            "criteria": {"opt_b": "Second", "opt_a": "First"},
+                        }
+                    }
+                ),
+            },
+        ],
+        text_kd_pq,
+    )
+    txt_rows, txt_stats = load_qwen4_kd_parquet_rows([text_kd_pq], modality="text", blocked_eval_index=probe)
+    assert [r["id"] for r in txt_rows] == ["safe_txt_0"]
+    assert txt_stats["dropped"] == 1
+    assert txt_stats["dropped_by_reason"] == {"blocked_eval_hash": 1}
+
+    # Replay row with identical equivalent nested state+questions MUST also be excluded
+    rep_pq = tmp_path / "cand_replay.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "id": "rep_safe_0",
+                    "source": "replay_clean",
+                    "split": "train",
+                    "state": json.dumps({"ok": "safe replay"}),
+                    "questions": json.dumps({"q0": {"instructions": "Safe replay question?"}}),
+                },
+                {
+                    "id": "rep_renamed_equivalent_leak",
+                    "source": "replay_clean",
+                    "split": "train",
+                    "state": '{"alpha":99,"beta":"sealed-marker-xyz"}',
+                    "questions": json.dumps({"q_alt": {"instructions": "Pick the exact sealed option label."}}),
+                },
+            ]
+        ),
+        str(rep_pq),
+    )
+    rep_rows, rep_stats = load_replay_parquet_rows([rep_pq], blocked_eval_index=probe)
+    assert [r["id"] for r in rep_rows] == ["rep_safe_0"]
+    assert rep_stats["dropped_by_reason"] == {"blocked_eval_hash": 1}
+
+    # Image cross-match:
+    # - Candidate 1 has ONLY embedded `image_bytes` matching holdout path-backed image `sealed_a.png`
+    # - Candidate 2 has ONLY `image_path` pointing to copy of holdout embedded image `clean_img_b` (with safe fallback bytes/path)
+    # - Candidate 3 is genuinely disjoint clean image
+    cand_copy_b = tmp_path / "cand_dir" / "copy_of_b.png"
+    cand_copy_b.parent.mkdir(parents=True, exist_ok=True)
+    cand_copy_b.write_bytes(clean_img_b)
+    cand_vis_pq = tmp_path / "cand_dir" / "cand_vqa.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "id": "vis_safe_clean",
+                    "source_family": "vqa_clean",
+                    "source": "vqa_clean",
+                    "state": json.dumps({"image": "<image>"}),
+                    "questions": json.dumps({"q0": {"type": "noul", "instructions": "Is the clean panel green?", "criteria": {"false": "No", "true": "Yes"}}}),
+                    "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 0.0, "true": 1.0}}}),
+                    "teacher_probs": json.dumps({"q0": {"false": 0.05, "true": 0.95}}),
+                    "teacher_logits": None,
+                    "modality": "vision",
+                    "split": "train",
+                    "kd_mode": "1tok_logprob",
+                    "valid_mass": 0.99,
+                    "teacher_agrees_with_gold": True,
+                    "question_type": "noul",
+                    "num_options": 2,
+                    "image_bytes": clean_png,
+                    "image_path": None,
+                },
+                {
+                    "id": "vis_dup_embedded_matches_path_holdout",
+                    "source_family": "vqa_clean",
+                    "source": "vqa_clean",
+                    "state": json.dumps({"image": "<image>"}),
+                    "questions": json.dumps({"q0": {"type": "noul", "instructions": "Disjoint caption phrasing.", "criteria": {"false": "No", "true": "Yes"}}}),
+                    "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+                    "teacher_probs": json.dumps({"q0": {"false": 0.9, "true": 0.1}}),
+                    "teacher_logits": None,
+                    "modality": "vision",
+                    "split": "train",
+                    "kd_mode": "1tok_logprob",
+                    "valid_mass": 0.99,
+                    "teacher_agrees_with_gold": True,
+                    "question_type": "noul",
+                    "num_options": 2,
+                    "image_bytes": sealed_png,
+                    "image_path": None,
+                },
+                {
+                    "id": "vis_dup_path_matches_embedded_holdout",
+                    "source_family": "vqa_clean",
+                    "source": "vqa_clean",
+                    "state": json.dumps({"image": "<image>"}),
+                    "questions": json.dumps({"q0": {"type": "noul", "instructions": "Another disjoint phrasing.", "criteria": {"false": "No", "true": "Yes"}}}),
+                    "gold": json.dumps({"q0": {"type": "noul", "probabilities": {"false": 1.0, "true": 0.0}}}),
+                    "teacher_probs": json.dumps({"q0": {"false": 0.9, "true": 0.1}}),
+                    "teacher_logits": None,
+                    "modality": "vision",
+                    "split": "train",
+                    "kd_mode": "1tok_logprob",
+                    "valid_mass": 0.99,
+                    "teacher_agrees_with_gold": True,
+                    "question_type": "noul",
+                    "num_options": 2,
+                    "image_bytes": None,
+                    "image_path": "copy_of_b.png",
+                },
+            ]
+        ),
+        str(cand_vis_pq),
+    )
+
+    vis_items, vis_stats = load_qwen4_vqa_vision_items([cand_vis_pq], blocked_eval_index=probe)
+    assert len(vis_items) == 1
+    assert vis_stats["admitted"] == 1
+    assert vis_stats["dropped"] == 2
+    assert vis_stats["dropped_by_reason"] == {"blocked_eval_hash": 2}
+
+
+def test_capped_stream_before_vs_after_cap_per_source_counts(tmp_path: Path) -> None:
+    kd_pq = tmp_path / "capped_kd.parquet"
+    rows = [
+        *[_make_qwen4_text_row(f"a_{i}", source="src_a", split="train") for i in range(4)],
+        _make_qwen4_text_row("a_bad", source="src_a", split="eval"),
+        *[_make_qwen4_text_row(f"b_{i}", source="src_b", split="train") for i in range(4)],
+        _make_qwen4_text_row("b_bad", source="src_b", split="test"),
+    ]
+    write_parquet_atomic(rows, kd_pq)
+
+    admitted_kd, kd_stats = load_qwen4_kd_parquet_rows([kd_pq], modality="text", max_rows=5, seed=17)
+    assert len(admitted_kd) == 5
+    assert kd_stats["admitted_before_cap"] == 8
+    assert kd_stats["admitted_after_cap"] == 5
+    assert kd_stats["admitted"] == 5
+    assert kd_stats["dropped_by_cap"] == 3
+    assert kd_stats["dropped"] == 2
+    assert sum(kd_stats["admitted_before_cap_by_source"].values()) == 8
+    assert sum(kd_stats["admitted_after_cap_by_source"].values()) == 5
+    assert sum(kd_stats["dropped_by_cap_by_source"].values()) == 3
+    for s in ("src_a", "src_b"):
+        entry = kd_stats["by_source"][s]
+        assert entry["admitted_before_cap"] == 4
+        assert entry["admitted"] == entry["admitted_after_cap"]
+        assert entry["admitted_before_cap"] - entry["admitted_after_cap"] == entry["dropped_by_cap"]
+        assert entry["dropped"] == 1
+
+    rep_rows, rep_stats = load_replay_parquet_rows([kd_pq], max_rows=3, seed=9)
+    assert len(rep_rows) == 3
+    assert rep_stats["admitted_before_cap"] == 8
+    assert rep_stats["admitted_after_cap"] == 3
+    assert rep_stats["dropped_by_cap"] == 5
+    assert sum(rep_stats["admitted_after_cap_by_source"].values()) == 3
+    assert sum(rep_stats["admitted_before_cap_by_source"].values()) == 8
+
+
+def test_cli_preflight_audit_no_compute_both_entrypoints(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fw_paths = _write_holdout_suite_fixtures(tmp_path / "holdouts")
+    fw_cli = _holdout_cli_args(fw_paths)
+
+    kd_pq = tmp_path / "preflight_kd.parquet"
+    write_parquet_atomic(
+        [
+            *[_make_qwen4_text_row(f"t_{i}", source="src_text", split="train") for i in range(4)],
+            _make_qwen4_text_row("t_bad", source="fixed1k", split="train"),
+        ],
+        kd_pq,
+    )
+    rep_pq = tmp_path / "preflight_rep.parquet"
+    write_parquet_atomic(
+        [
+            *[_make_qwen4_text_row(f"r_{i}", source="src_rep", split="train") for i in range(5)],
+            _make_qwen4_text_row("r_bad", source="src_rep", split="eval"),
+        ],
+        rep_pq,
+    )
+    val_pq = tmp_path / "preflight_val.parquet"
+    write_parquet_atomic([_make_qwen4_text_row("v_0", source="val_clean", split="train")], val_pq)
+    vqa_pq = _write_qwen4_vqa_parquet(tmp_path / "preflight_vqa.parquet")
+
+    # Guard against ANY heavy model training/loading during preflight
+    import train_embeddinggemma2_omni as eg2_mod
+    import train_herb150m_qwen4_kd as h150_mod
+
+    monkeypatch.setattr(h150_mod, "train_lwf_arm", lambda *a, **kw: pytest.fail("train_lwf_arm must NOT run in preflight!"))
+    monkeypatch.setattr(eg2_mod, "_train_and_certify", lambda *a, **kw: pytest.fail("_train_and_certify must NOT run in preflight!"))
+
+    # 1. 150M preflight audit (exercising `--check-firewall-only` alias + capped replay)
+    rc_h = herb150m_kd_main(
+        [
+            "--check-firewall-only",
+            "--kd-parquet",
+            str(kd_pq),
+            "--replay-parquet",
+            str(rep_pq),
+            "--replay-rows",
+            "2",
+            "--val-parquet",
+            str(val_pq),
+            *fw_cli,
+        ]
+    )
+    assert rc_h == 0
+    out_h = json.loads(capsys.readouterr().out)
+    assert out_h["preflight_audit"] is True
+    assert out_h["input_files_sha256"][str(kd_pq)] == file_sha256(kd_pq)
+    assert out_h["input_files_sha256"][str(rep_pq)] == file_sha256(rep_pq)
+    assert out_h["firewall_registries"]["fixed1k"]["total_identities_added"] > 0
+    assert out_h["admitted_before_cap_by_source"] == {"src_rep": 5, "src_text": 4}
+    assert out_h["admitted_after_cap_by_source"] == {"src_rep": 2, "src_text": 4}
+    assert out_h["dropped_by_cap_by_source"]["src_rep"] == 3
+    assert out_h["dropped_by_reason"] == {"blocked_source": 1, "blocked_split": 1}
+
+    # 2. EG2-Omni preflight audit (`--preflight-audit` with VQA + capped text)
+    rc_e = eg2_omni_main(
+        [
+            "--preflight-audit",
+            "--qwen4-vqa-parquet",
+            str(vqa_pq),
+            "--qwen4-text-parquet",
+            str(kd_pq),
+            "--max-text-rows",
+            "2",
+            *fw_cli,
+        ]
+    )
+    assert rc_e == 0
+    out_e = json.loads(capsys.readouterr().out)
+    assert out_e["preflight_audit"] is True
+    assert out_e["input_files_sha256"][str(vqa_pq)] == file_sha256(vqa_pq)
+    assert out_e["input_files_sha256"][str(kd_pq)] == file_sha256(kd_pq)
+    assert out_e["firewall_registries"]["fixed1k"]["total_identities_added"] > 0
+    assert out_e["admitted_before_cap_by_source"]["src_text"] == 4
+    assert out_e["admitted_after_cap_by_source"]["src_text"] == 2
+    assert out_e["admitted_after_cap_by_source"]["chartqa_train"] == 1
+    assert out_e["admitted_after_cap_by_source"]["gqa_train"] == 1
+    assert out_e["dropped_by_reason"] == {"blocked_source": 1}
+
+    # 3. EG2 Text KD preflight audit
+    rc_t = eg2_text_main(
+        [
+            "--init-ckpt",
+            str(tmp_path / "unused_ckpt"),
+            "--out-dir",
+            str(tmp_path / "unused_out"),
+            "--kd-parquet",
+            str(kd_pq),
+            "--max-per-source",
+            "3",
+            "--preflight-audit",
+            *fw_cli,
+        ]
+    )
+    assert rc_t == 0
+    out_t = json.loads(capsys.readouterr().out)
+    assert out_t["preflight_audit"] is True
+    assert out_t["input_files_sha256"][str(kd_pq)] == file_sha256(kd_pq)
+    assert out_t["admitted_before_cap_by_source"] == {"src_text": 4}
+    assert out_t["admitted_after_cap_by_source"] == {"src_text": 3}

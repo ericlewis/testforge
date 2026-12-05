@@ -32,12 +32,18 @@ for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
 
 from testforge.training.lwf_lab import LwFTrainConfig, fit_bundle_calibrator_on_val, train_lwf_arm  # noqa: E402
 from testforge.training.qwen4_kd_recipe import (  # noqa: E402
+    DEFAULT_HOLDOUT_MANIFEST_PATHS,
     DEFAULT_QWEN4_50K_DIR,
     HERB150M_PROD_BASELINES,
+    add_holdout_firewall_args,
     aggregate_exclusion_audits,
+    build_mandatory_holdout_probe_from_args,
+    build_preflight_audit_report,
     estimate_single_gpu_vast_cost,
+    has_explicit_holdout_override,
     load_qwen4_kd_parquet_rows,
     load_replay_parquet_rows,
+    resolve_configured_holdout_specs,
     validate_qwen4_50k_recipe,
 )
 
@@ -181,42 +187,6 @@ def _validate_calibration_parquet(val_p: Path) -> int:
     return n_rows
 
 
-def _build_optional_firewall_probe(args: argparse.Namespace) -> Any | None:
-    has_fw = any(
-        (
-            args.eval_firewall is not None,
-            args.fixed1k is not None,
-            args.sealed_gate is not None,
-            bool(args.blocked_manifest),
-        )
-    )
-    if not has_fw and not args.blocked_id and not args.blocked_hash:
-        return None
-
-    registry = None
-    if has_fw:
-        from generate_qwen4_kd_pack import build_blocked_registry
-
-        registry = build_blocked_registry(
-            eval_firewall_path=args.eval_firewall,
-            fixed1k_path=args.fixed1k,
-            sealed_gate_path=args.sealed_gate,
-            blocked_manifests=args.blocked_manifest,
-            allow_unprotected_no_firewall=False,
-        )
-    if not args.blocked_id and not args.blocked_hash:
-        return registry
-
-    from testforge.training.qwen4_kd_recipe import _compile_blocked_identity_probe
-
-    probe = _compile_blocked_identity_probe(
-        blocked_eval_index=registry,
-        blocked_ids=args.blocked_id,
-        blocked_hashes=args.blocked_hash,
-    )
-    return probe
-
-
 def _copy_herb_companion_files(base_dir: Path, dst_dir: Path) -> None:
     companion_names = (
         "modeling_herb.py",
@@ -248,12 +218,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--val-parquet", type=Path, default=Path("~/bucket/eval_cal/v11_val_balanced.parquet"))
     p.add_argument("--eval-dir", type=Path, default=Path("~/bucket/eval_harness/eval"))
     p.add_argument("--kit-dir", type=Path, default=Path("~/bucket/eval_harness/kit"))
-    p.add_argument("--eval-firewall", type=Path, default=None, help="Optional eval_firewall_v1.json for additional ID/text/image exclusion.")
-    p.add_argument("--fixed1k", type=Path, default=None, help="Optional fixed-1k.jsonl(.gz) manifest for row-level firewall exclusion.")
-    p.add_argument("--sealed-gate", type=Path, default=None, help="Optional sealed_gate.jsonl manifest for row-level firewall exclusion.")
-    p.add_argument("--blocked-manifest", type=Path, action="append", default=[], help="Optional extra blocked eval manifest(s).")
-    p.add_argument("--blocked-id", action="append", default=[], help="Optional explicit blocked eval row IDs.")
-    p.add_argument("--blocked-hash", action="append", default=[], help="Optional explicit blocked eval text/image hashes.")
+    add_holdout_firewall_args(
+        p,
+        default_cert_manifests=(DEFAULT_HOLDOUT_MANIFEST_PATHS["cert_suite_v2_needle_32k"],),
+    )
     p.add_argument("--out-dir", type=Path, default=Path("/dev/shm/runs/herb150m_qwen4_50k_kd"))
     p.add_argument("--max-steps", type=int, default=2400)
     p.add_argument("--batch-size", type=int, default=16)
@@ -290,7 +258,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if violations:
         raise ValueError(f"Recipe validation failed for {args.recipe}: {violations}")
 
-    fw_probe = _build_optional_firewall_probe(args)
     kd_patterns = args.kd_parquet if args.kd_parquet else [DEFAULT_QWEN4_50K_DIR]
 
     cfg = LwFTrainConfig(
@@ -315,7 +282,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=int(args.seed),
     )
 
-    if args.plan_only:
+    if args.plan_only and not args.preflight_audit:
+        specs = resolve_configured_holdout_specs(args)
+        if has_explicit_holdout_override(args):
+            fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        else:
+            fw_probe = None
+            fw_registries = {
+                "status": "plan_only_default_holdouts_skipped_use_preflight_audit",
+                "configured_paths": {k: str(v) for k, v in specs.items()},
+            }
+
         kd_audit: dict[str, Any] | None = None
         if args.kd_parquet:
             _, kd_audit = load_qwen4_kd_parquet_rows(
@@ -324,6 +301,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 disagreement_policy=args.disagreement_policy,
                 min_valid_mass=args.min_valid_mass,
                 blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
             )
 
         hk_audit: dict[str, Any] | None = None
@@ -336,6 +315,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_rows=args.high_k_replay_rows,
                 seed=args.seed,
                 blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
             )
 
         rep_audit_plan: dict[str, Any] | None = None
@@ -345,6 +326,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_rows=int(args.replay_rows),
                 seed=int(args.seed),
                 blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
             )
 
         plan = {
@@ -356,6 +339,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "disagreement_policy": args.disagreement_policy,
             "min_valid_mass": float(args.min_valid_mass),
             "wise_alphas": [float(x) for x in args.wise_alphas.split(",") if x.strip()],
+            "firewall_registries": fw_registries,
             "qwen4_text_audit": kd_audit,
             "high_k_replay_audit": hk_audit,
             "replay_audit": rep_audit_plan,
@@ -370,6 +354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
+    fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
     val_p = args.val_parquet.expanduser()
     if args.calibration:
         _validate_calibration_parquet(val_p)
@@ -380,6 +365,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         disagreement_policy=args.disagreement_policy,
         min_valid_mass=args.min_valid_mass,
         blocked_eval_index=fw_probe,
+        blocked_ids=args.blocked_id,
+        blocked_hashes=args.blocked_hash,
     )
     hk_audit_live: dict[str, Any] | None = None
     if args.high_k_replay_parquet:
@@ -391,6 +378,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_rows=args.high_k_replay_rows,
             seed=args.seed,
             blocked_eval_index=fw_probe,
+            blocked_ids=args.blocked_id,
+            blocked_hashes=args.blocked_hash,
         )
         target_rows.extend(hk_rows)
     if not target_rows:
@@ -405,9 +394,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_rows=int(args.replay_rows),
             seed=int(args.seed),
             blocked_eval_index=fw_probe,
+            blocked_ids=args.blocked_id,
+            blocked_hashes=args.blocked_hash,
         )
         if not replay_rows:
             raise ValueError("Fail-closed: 0 replay rows survived row-level exclusion filters.")
+
+    if args.preflight_audit:
+        input_files: list[str] = list(kd_audit_live["files"])
+        if hk_audit_live:
+            input_files.extend(hk_audit_live["files"])
+        if replay_audit_live:
+            input_files.extend(replay_audit_live["files"])
+        if val_p.is_file():
+            input_files.append(str(val_p))
+        report = build_preflight_audit_report(
+            entry_point="scripts/train_herb150m_qwen4_kd.py",
+            input_files=input_files,
+            firewall_registries=fw_registries,
+            stream_audits={"kd": kd_audit_live, "high_k_replay": hk_audit_live, "replay": replay_audit_live},
+            extra={"recipe": str(args.recipe), "recipe_violations": violations},
+        )
+        print(json.dumps(report, indent=2))
+        return 0
 
     exclusion_audit = aggregate_exclusion_audits(
         {"kd": kd_audit_live, "high_k_replay": hk_audit_live, "replay": replay_audit_live}
@@ -480,6 +489,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary = {
         "recipe": str(args.recipe),
         "prod_baselines": HERB150M_PROD_BASELINES,
+        "firewall_registries": fw_registries,
         "kd_audit": kd_audit_live,
         "high_k_replay_audit": hk_audit_live,
         "replay_audit": replay_audit_live,

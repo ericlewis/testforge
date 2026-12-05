@@ -81,8 +81,14 @@ from testforge.training.invariance_losses import (  # noqa: E402
 from testforge.training.losses import logit_distillation_loss, typed_proper_scoring_loss  # noqa: E402
 from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     ARM2G_OMNI_BASELINES,
+    DEFAULT_EG2_VQA_CERT_MANIFEST_PATHS,
+    add_holdout_firewall_args,
+    build_mandatory_holdout_probe_from_args,
+    build_preflight_audit_report,
+    has_explicit_holdout_override,
     load_qwen4_kd_parquet_rows,
     qwen4_kd_row_to_vision_record,
+    resolve_configured_holdout_specs,
 )
 
 ARMS: tuple[str, ...] = (
@@ -317,6 +323,9 @@ def load_qwen4_vqa_vision_items(
     min_valid_mass: float = 0.95,
     max_rows: int = 0,
     seed: int = 20261202,
+    blocked_eval_index: Any | None = None,
+    blocked_ids: Sequence[str] | None = None,
+    blocked_hashes: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load `qwen4_35b_a3b_50k` vision VQA & multi-image KD rows with firewall & quality checks."""
     raw_rows, stats = load_qwen4_kd_parquet_rows(
@@ -326,6 +335,9 @@ def load_qwen4_vqa_vision_items(
         min_valid_mass=min_valid_mass,
         max_rows=max_rows,
         seed=seed,
+        blocked_eval_index=blocked_eval_index,
+        blocked_ids=blocked_ids,
+        blocked_hashes=blocked_hashes,
     )
     rng = random.Random(seed)
     vis_items: list[dict[str, Any]] = []
@@ -334,6 +346,9 @@ def load_qwen4_vqa_vision_items(
             raw,
             disagreement_policy=disagreement_policy,
             min_valid_mass=min_valid_mass,
+            blocked_eval_index=blocked_eval_index,
+            blocked_ids=blocked_ids,
+            blocked_hashes=blocked_hashes,
         )
         if rec is None:
             continue
@@ -350,6 +365,9 @@ def load_qwen4_text_kd_items(
     min_valid_mass: float = 0.95,
     max_rows: int = 0,
     seed: int = 20261202,
+    blocked_eval_index: Any | None = None,
+    blocked_ids: Sequence[str] | None = None,
+    blocked_hashes: Sequence[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load `qwen4_35b_a3b_50k` text high-K/CoT KD rows for unified EG2-Omni batches."""
     from testforge.training.train_from_scratch import parse_tern_parquet_row
@@ -361,6 +379,9 @@ def load_qwen4_text_kd_items(
         min_valid_mass=min_valid_mass,
         max_rows=max_rows,
         seed=seed,
+        blocked_eval_index=blocked_eval_index,
+        blocked_ids=blocked_ids,
+        blocked_hashes=blocked_hashes,
     )
     items: list[dict[str, Any]] = []
     for raw in raw_rows:
@@ -398,6 +419,9 @@ def load_multimodal_pools(
     qwen4_text_parquets: Sequence[Path | str] = (),
     disagreement_policy: str = "wclip",
     min_valid_mass: float = 0.95,
+    blocked_eval_index: Any | None = None,
+    blocked_ids: Sequence[str] | None = None,
+    blocked_hashes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Verify receipts and load text, failure-family, vision (single+multi-image/Qwen4 KD), audio, and box pools."""
     from train_omni_v3_audio_lora import load_audio_decision_rows, normalize_audio_row
@@ -426,6 +450,9 @@ def load_multimodal_pools(
             min_valid_mass=min_valid_mass,
             max_rows=max_text_rows,
             seed=seed,
+            blocked_eval_index=blocked_eval_index,
+            blocked_ids=blocked_ids,
+            blocked_hashes=blocked_hashes,
         )
         text_rows.extend(q4_txt)
         random.Random(seed).shuffle(text_rows)
@@ -448,6 +475,9 @@ def load_multimodal_pools(
             min_valid_mass=min_valid_mass,
             max_rows=max_vision_per_bucket * 4 if max_vision_per_bucket > 0 else 0,
             seed=seed,
+            blocked_eval_index=blocked_eval_index,
+            blocked_ids=blocked_ids,
+            blocked_hashes=blocked_hashes,
         )
         vis_rows.extend(q4_vis)
     rng.shuffle(vis_rows)
@@ -1263,6 +1293,7 @@ def run_synthetic_smoke(arm: str = "full_unified", *, steps: int = 3) -> dict[st
 
 
 def _train_and_certify(args: argparse.Namespace) -> int:
+    fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
     _apply_spark_triton_guard()
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -1357,6 +1388,9 @@ def _train_and_certify(args: argparse.Namespace) -> int:
         qwen4_text_parquets=[Path(p).expanduser() for p in (getattr(args, "qwen4_text_parquet", []) or [])],
         disagreement_policy=str(getattr(args, "kd_disagreement_policy", "wclip")),
         min_valid_mass=float(getattr(args, "kd_min_valid_mass", 0.95)),
+        blocked_eval_index=fw_probe,
+        blocked_ids=getattr(args, "blocked_id", None),
+        blocked_hashes=getattr(args, "blocked_hash", None),
     )
     if rank == 0:
         print(
@@ -1722,6 +1756,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--kd-min-valid-mass", type=float, default=0.95)
     p.add_argument("--freeze-box-and-audio", action=argparse.BooleanOptionalAction, default=False, help="Freeze box_head and audio tower during VQA KD pass.")
     p.add_argument("--dry-run-config", action="store_true", help="Audit Qwen4 VQA/text KD compatibility and print baseline preservation summary without GPU training.")
+    add_holdout_firewall_args(p, default_cert_manifests=DEFAULT_EG2_VQA_CERT_MANIFEST_PATHS)
     return p
 
 
@@ -1731,13 +1766,96 @@ def main(argv: list[str] | None = None) -> int:
         res = run_synthetic_smoke(arm=args.arm, steps=3)
         print(json.dumps(res, indent=2))
         return 0
+
+    if args.preflight_audit:
+        fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        max_vis = int(args.max_vision_per_bucket) * 4 if int(args.max_vision_per_bucket) > 0 else 0
+        vqa_stats: dict[str, Any] | None = None
+        txt_stats: dict[str, Any] | None = None
+        input_files: list[str] = []
+
+        if args.qwen4_vqa_parquet:
+            vqa_items, vqa_stats = load_qwen4_vqa_vision_items(
+                args.qwen4_vqa_parquet,
+                disagreement_policy=args.kd_disagreement_policy,
+                min_valid_mass=args.kd_min_valid_mass,
+                max_rows=max_vis,
+                seed=int(args.seed),
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
+            )
+            if not vqa_items:
+                raise ValueError("Fail-closed: 0 Qwen4 VQA vision rows survived firewall exclusion.")
+            input_files.extend(vqa_stats["files"])
+
+        if args.qwen4_text_parquet:
+            txt_items, txt_stats = load_qwen4_text_kd_items(
+                args.qwen4_text_parquet,
+                disagreement_policy=args.kd_disagreement_policy,
+                min_valid_mass=args.kd_min_valid_mass,
+                max_rows=int(args.max_text_rows),
+                seed=int(args.seed),
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
+            )
+            if not txt_items:
+                raise ValueError("Fail-closed: 0 Qwen4 text rows survived firewall exclusion.")
+            input_files.extend(txt_stats["files"])
+
+        if not args.qwen4_vqa_parquet and not args.qwen4_text_parquet:
+            data_root = Path(args.data_root).expanduser()
+            vis_dirs = [d for d in (data_root / "real_vision_vqa_ocr_v1", data_root / "omniv3_vision_wave2", data_root / "omniv3_vision_wave3") if d.exists()]
+            if not vis_dirs and not (data_root / "herb_380m_v3_pack").exists():
+                raise FileNotFoundError(
+                    f"Preflight requires --qwen4-vqa-parquet / --qwen4-text-parquet or existing packs under {data_root}"
+                )
+            req = [data_root / "herb_380m_v3_pack", data_root / "failure_family_no_teacher_v1", data_root / "audio_decision_v1", data_root / "real_box_grounding_v1", *vis_dirs]
+            verify_pack_firewalls(req)
+
+        report = build_preflight_audit_report(
+            entry_point="scripts/train_embeddinggemma2_omni.py",
+            input_files=input_files,
+            firewall_registries=fw_registries,
+            stream_audits={"qwen4_vqa": vqa_stats, "qwen4_text": txt_stats},
+            extra={
+                "arm": args.arm,
+                "kd_beta": float(args.kd_beta),
+                "kd_tau": float(args.kd_tau),
+                "wclip": bool(args.wclip),
+                "freeze_box_and_audio": bool(args.freeze_box_and_audio),
+                "arm2g_baselines": ARM2G_OMNI_BASELINES,
+                "qwen4_vqa_audit": vqa_stats,
+                "qwen4_text_audit": txt_stats,
+            },
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
     if args.dry_run_config:
+        specs = resolve_configured_holdout_specs(args)
+        if has_explicit_holdout_override(args):
+            fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        else:
+            fw_probe = None
+            fw_registries = {
+                "status": "dry_run_default_holdouts_skipped_use_preflight_audit",
+                "configured_paths": {k: str(v) for k, v in specs.items()},
+            }
+
+        max_vis = int(args.max_vision_per_bucket) * 4 if int(args.max_vision_per_bucket) > 0 else 0
         vqa_stats = (
             load_qwen4_kd_parquet_rows(
                 args.qwen4_vqa_parquet,
                 modality="vision",
                 disagreement_policy=args.kd_disagreement_policy,
                 min_valid_mass=args.kd_min_valid_mass,
+                max_rows=max_vis,
+                seed=int(args.seed),
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
             )[1]
             if args.qwen4_vqa_parquet
             else None
@@ -1748,6 +1866,11 @@ def main(argv: list[str] | None = None) -> int:
                 modality="text",
                 disagreement_policy=args.kd_disagreement_policy,
                 min_valid_mass=args.kd_min_valid_mass,
+                max_rows=int(args.max_text_rows),
+                seed=int(args.seed),
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
             )[1]
             if args.qwen4_text_parquet
             else None
@@ -1762,6 +1885,7 @@ def main(argv: list[str] | None = None) -> int:
                     "wclip": bool(args.wclip),
                     "freeze_box_and_audio": bool(args.freeze_box_and_audio),
                     "arm2g_baselines": ARM2G_OMNI_BASELINES,
+                    "firewall_registries": fw_registries,
                     "qwen4_vqa_audit": vqa_stats,
                     "qwen4_text_audit": txt_stats,
                 },
