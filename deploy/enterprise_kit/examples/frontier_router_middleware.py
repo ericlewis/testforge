@@ -351,7 +351,7 @@ class FrontierRouterMiddleware:
 class _MockHerbClient:
     """Zero-network deterministic mock client for `--mock` smoke demos."""
 
-    default_model = "herb-380m"
+    default_model = "herb-150m"
 
     def evaluate(
         self,

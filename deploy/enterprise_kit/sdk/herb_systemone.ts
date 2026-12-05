@@ -266,7 +266,7 @@ export class OpenAISystemOneGuard {
     options: { model?: string; injectionThreshold?: number; failOnTruncation?: boolean } = {},
   ) {
     this.client = client;
-    this.model = options.model ?? "herb-380m";
+    this.model = options.model ?? "herb-150m";
     this.injectionThreshold = options.injectionThreshold ?? 0.65;
     this.failOnTruncation = options.failOnTruncation ?? false;
   }

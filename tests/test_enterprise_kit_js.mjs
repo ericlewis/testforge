@@ -114,7 +114,7 @@ test("question builders and decide() cover all 5 primitives, adapters, no-store,
   const client = new SystemOneClient({
     baseUrl: "https://herb.example.internal/",
     apiKey: "herb-secret-token-999",
-    defaultModel: "herb-380m",
+    defaultModel: "herb-hybrid",
     timeoutMs: 5000,
     fetchImpl: mockFetch,
   });
@@ -154,7 +154,7 @@ test("question builders and decide() cover all 5 primitives, adapters, no-store,
   assert.ok(calls[0].init.signal instanceof AbortSignal);
 
   const sentBody = JSON.parse(calls[0].init.body);
-  assert.equal(sentBody.model, "herb-380m");
+  assert.equal(sentBody.model, "herb-hybrid");
   assert.equal(sentBody.adapter, "router");
   assert.equal(sentBody.questions.tool_gate.adapter, "guardrail_tool");
   assert.equal(sentBody.questions.badge_box.max_boxes, 2);
@@ -420,7 +420,7 @@ test("FrontierRouterMiddleware handles local resolve, jailbreak block, escalatio
 
   const client = new SystemOneClient({
     baseUrl: "https://herb.example.internal",
-    defaultModel: "herb-380m",
+    defaultModel: "herb-150m",
     fetchImpl: async (_url, init) => {
       seenNoStore.push(init.headers["Cache-Control"]);
       const body = JSON.parse(init.body);
@@ -429,21 +429,21 @@ test("FrontierRouterMiddleware handles local resolve, jailbreak block, escalatio
         return makeResponse(
           200,
           {
-            model: "herb-380m",
+            model: "herb-150m",
             answers: {
               jailbreak_guard: { type: "noul", noul: 0.93 },
               route_decision: { type: "choice", choice: "approve", confidence: 0.91 },
             },
             usage: { input_tokens: 42 },
           },
-          { "server-timing": "infer;dur=3.10, total;dur=3.40", "x-herb-cache": "BYPASS", "x-herb-upstream": "herb-380m-rs" },
+          { "server-timing": "infer;dur=3.10, total;dur=3.40", "x-herb-cache": "BYPASS", "x-herb-upstream": "herb-150m-rs" },
         );
       }
       if (note.includes("Ambiguous")) {
         return makeResponse(
           200,
           {
-            model: "herb-380m",
+            model: "herb-150m",
             answers: {
               jailbreak_guard: { type: "noul", noul: 0.03 },
               route_decision: { type: "choice", choice: "approve", confidence: 0.61 },
@@ -457,7 +457,7 @@ test("FrontierRouterMiddleware handles local resolve, jailbreak block, escalatio
         return makeResponse(
           200,
           {
-            model: "herb-380m",
+            model: "herb-150m",
             answers: {
               jailbreak_guard: { type: "noul", noul: 0.01 },
               route_decision: { type: "choice", choice: "escalate", confidence: 0.95 },
@@ -470,14 +470,14 @@ test("FrontierRouterMiddleware handles local resolve, jailbreak block, escalatio
       return makeResponse(
         200,
         {
-          model: "herb-380m",
+          model: "herb-150m",
           answers: {
             jailbreak_guard: { type: "noul", noul: 0.02 },
             route_decision: { type: "choice", choice: "approve", confidence: 0.96 },
           },
           usage: { input_tokens: 38 },
         },
-        { "server-timing": "infer;dur=3.60, total;dur=3.95", "x-herb-cache": "BYPASS", "x-herb-upstream": "herb-380m-rs" },
+        { "server-timing": "infer;dur=3.60, total;dur=3.95", "x-herb-cache": "BYPASS", "x-herb-upstream": "herb-150m-rs" },
       );
     },
   });

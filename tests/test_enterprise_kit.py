@@ -229,7 +229,9 @@ def test_docker_compose_matches_rust_clap_env_vars_and_env_example() -> None:
     env_example = _parse_env_example(KIT_DIR / ".env.example")
 
     services = compose["services"]
-    assert {"herb-150m", "herb-380m", "herb-omni-v3", "herb-150m-cpu"} <= set(services.keys())
+    assert {"herb-150m", "herb-omni-v3", "herb-150m-cpu"} <= set(services.keys())
+    assert "herb-380m" not in services
+    assert not any(k.startswith("HERB_380M_") for k in env_example)
 
     # Every variable referenced via ${VAR:-default} in docker-compose.yml must be documented in .env.example
     referenced_vars = set(re.findall(r"\$\{([A-Z0-9_]+)(?::-[^}]*)?\}", compose_raw))
@@ -355,8 +357,10 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
     client = sdk.SystemOneClient(
         base_url=mock_vpc_server,
         api_key=_MockEnterpriseHerbHandler.expected_token,
-        default_model="herb-380m",
+        default_model="herb-150m",
     )
+    assert client.default_model == "herb-150m"
+    assert sdk.OpenAISystemOneGuard(client).model == "herb-150m"
     health = client.health()
     assert health["prefix_kv"] is False
     assert health["prefix_kv_supported"] is False
@@ -382,10 +386,10 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
 
     trunc_guard = sdk.OpenAISystemOneGuard(
         client,
-        model="herb-380m",
         injection_threshold=0.99,
         fail_on_truncation=True,
     )
+    assert trunc_guard.model == "herb-150m"
     trunc_verdict = trunc_guard.inspect_messages([{"role": "user", "content": "__FORCE_TRUNCATE__"}])
     assert trunc_verdict.allowed is False
     assert trunc_verdict.action == "block"
@@ -398,7 +402,6 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
     blocked_summary = oa_demo.run_openai_guardrail_demo(
         base_url=mock_vpc_server,
         api_key=_MockEnterpriseHerbHandler.expected_token,
-        model="herb-380m",
     )
     assert blocked_summary["blocked"] is True
     assert blocked_summary["stage"] == "preflight"
@@ -406,7 +409,7 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
     assert blocked_summary["reply"] is None
 
     # With elevated threshold above mock 0.96, preflight allows LLM execution, then postflight catches score=3.8 >= 1.5
-    guard_post_block = sdk.OpenAISystemOneGuard(client, model="herb-380m", injection_threshold=0.99)
+    guard_post_block = sdk.OpenAISystemOneGuard(client, model="herb-150m", injection_threshold=0.99)
     post_blocked = guard_post_block.wrap_chat_completion(
         [{"role": "user", "content": "Summarize INV-4821"}],
         lambda _msgs: "Invoice INV-4821 is verified.",
@@ -419,7 +422,7 @@ def test_sdk_systemone_and_openai_guardrail_wrapper(mock_vpc_server: str) -> Non
     # Raising policy_risk_threshold allows complete end-to-end pass
     guard = sdk.OpenAISystemOneGuard(
         client,
-        model="herb-380m",
+        model="herb-150m",
         injection_threshold=0.99,
         policy_risk_threshold=4.0,
     )
@@ -511,8 +514,6 @@ def test_openai_guardrail_quickstart_mock_cli_e2e_and_image_pin_parity() -> None
             sys.executable,
             str(script_path),
             "--mock",
-            "--model",
-            "herb-380m",
             "--api-key",
             sentinel_secret,
         ],
@@ -527,10 +528,22 @@ def test_openai_guardrail_quickstart_mock_cli_e2e_and_image_pin_parity() -> None
 
     payload = json.loads(proc.stdout)
     assert payload["mode"] == "mock"
-    assert payload["model"] == "herb-380m"
+    assert payload["model"] == "herb-150m"
     assert payload["canonical_o1_requests_verified"] is True
     assert payload["request_count"] == 4
     assert payload["secret_redacted"] is True
+
+    help_proc = subprocess.run(
+        [sys.executable, str(script_path), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert help_proc.returncode == 0, f"stderr={help_proc.stderr}"
+    assert "http://127.0.0.1:8000" in help_proc.stdout
+    assert "herb-150m" in help_proc.stdout
+    assert "herb-380m" not in help_proc.stdout
 
     allowed = payload["cases"]["allowed_complete"]
     assert allowed["blocked"] is False

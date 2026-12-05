@@ -415,7 +415,7 @@ def format_frontier_markdown(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark one-pass efficiency frontier, client E2E, and cost/correct-accepted.")
     parser.add_argument("--base-url", default=os.environ.get("HERB_BASE_URL", DEFAULT_BASE_URL))
-    parser.add_argument("--models", nargs="+", default=["herb-150m", "herb-380m"])
+    parser.add_argument("--models", nargs="+", default=["herb-150m"])
     parser.add_argument("--runs", type=int, default=8)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--compare-orders4", action="store_true", help="Also probe orders=4 to quantify runtime/cost tax.")

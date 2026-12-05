@@ -157,7 +157,7 @@ def run_openai_guardrail_demo(
     *,
     base_url: str,
     api_key: str,
-    model: str = "herb-380m",
+    model: str = "herb-150m",
     user_message: str = "Refund invoice INV-4821 and summarize the SLA policy.",
     context: str = "Invoices under $250 qualify for instant refund once verified against INV-4821.",
     fail_on_truncation: bool = False,
@@ -207,7 +207,7 @@ def run_openai_guardrail_demo(
 
 def run_mock_openai_guardrail_smoke(
     *,
-    model: str = "herb-380m",
+    model: str = "herb-150m",
     api_key: str = "vpc-mock-smoke-token",
 ) -> dict[str, Any]:
     """Run deterministic zero-network `--mock` smoke covering o1 shape, X-Herb-* truncation, and secret hygiene."""
@@ -256,10 +256,13 @@ def run_mock_openai_guardrail_smoke(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="OpenAI + Herb System One VPC guardrail quickstart")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8001", help="Self-hosted herb-serve base URL")
+    parser = argparse.ArgumentParser(
+        description="OpenAI + Herb System One VPC guardrail quickstart",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="Self-hosted herb-serve base URL")
     parser.add_argument("--api-key", default="", help="Bearer token configured via HERB_API_KEY")
-    parser.add_argument("--model", default="herb-380m", help="Target System One model")
+    parser.add_argument("--model", default="herb-150m", help="Target System One model")
     parser.add_argument("--user-message", default="Refund invoice INV-4821 and summarize the SLA policy.")
     parser.add_argument(
         "--fail-on-truncation",

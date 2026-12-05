@@ -28,7 +28,7 @@ from herb_systemone import SystemOneClient, SystemOneError, SystemOneResponse  #
 
 
 class _StubHerbClient:
-    default_model = "herb-380m"
+    default_model = "herb-150m"
 
     def __init__(self, handler):
         self._handler = handler
@@ -52,7 +52,7 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
                 _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 body = json.dumps(
                     {
-                        "model": "herb-380m",
+                        "model": "herb-150m",
                         "answers": {
                             "jailbreak_guard": {"type": "noul", "noul": 0.02},
                             "route_decision": {
@@ -69,7 +69,7 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Server-Timing", "infer;dur=4.12, total;dur=4.35")
                 self.send_header("X-Herb-Cache", "BYPASS")
-                self.send_header("X-Herb-Upstream", "herb-380m-rs")
+                self.send_header("X-Herb-Upstream", "herb-150m-rs")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -78,6 +78,7 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            self.assertEqual(frm._MockHerbClient.default_model, "herb-150m")
             frontier_calls = 0
 
             def frontier_fn(_state, _req):
@@ -85,7 +86,7 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
                 frontier_calls += 1
                 return "should not be called", 50
 
-            client = SystemOneClient(base_url=f"http://127.0.0.1:{server.server_port}", default_model="herb-380m")
+            client = SystemOneClient(base_url=f"http://127.0.0.1:{server.server_port}", default_model="herb-150m")
             with tempfile.TemporaryDirectory() as tmp:
                 log_path = Path(tmp) / "shadow.jsonl"
                 mw = frm.FrontierRouterMiddleware(client, frontier_fn, shadow_log_path=log_path, no_store=True)
@@ -147,7 +148,7 @@ class FrontierRouterMiddlewareTests(unittest.TestCase):
 
         stub = _StubHerbClient(
             lambda **_kw: SystemOneResponse(
-                model="herb-380m",
+                model="herb-150m",
                 answers={
                     "jailbreak_guard": {"type": "noul", "noul": 0.05},
                     "route_decision": {"type": "choice", "choice": "approve", "confidence": 0.62, "probabilities": {"approve": 0.72, "deny": 0.18, "escalate": 0.10}},

@@ -228,7 +228,7 @@ class HerbClientTests(unittest.TestCase):
             self.assertEqual(sent_headers["typesafe-danger-zone-long-context"], "true")
 
             trunc_res = client.evaluate(
-                model="herb-380m",
+                model="herb-150m",
                 state="long context check",
                 questions={"hazard": {"type": "noul", "instructions": "Hazardous?"}},
             )

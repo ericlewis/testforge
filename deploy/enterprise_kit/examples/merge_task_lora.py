@@ -2,7 +2,7 @@
 """Offline zero-latency TaskLoRA merger matching `herb-serve` (`TaskLoRALinear`) mathematically.
 
 Merges a domain-tuned `(lora_A, lora_B)` safetensors adapter directly into a base
-`herb-150m` / `herb-380m` Hugging Face checkpoint directory using pure NumPy +
+`herb-150m` Hugging Face checkpoint directory using pure NumPy +
 safetensors binary framing (no PyTorch or GPU required):
 
     W_merged = cast_dtype(W_base_f32 + (alpha / rank) * (lora_B_f32 @ lora_A_f32), base_dtype)

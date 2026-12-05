@@ -9,9 +9,9 @@ Turnkey, **zero-Python**, single-binary deployment of **`herb-serve`** (Rust/Can
 | Capability | Herb Self-Host (`herb-serve`) | Typical 9B–27B Autoregressive Guardrail |
 | :--- | :--- | :--- |
 | **Runtime Footprint** | Single Rust binary (`~325 MB` image, zero Python / zero PyTorch) | `6–15 GB` Python/vLLM/SGLang image |
-| **GPU VRAM (`herb-150m` / `herb-380m`)** | **`~0.6 GiB`** (`150M`) / **`1.01 GiB`** (`380M`) — fits on a single `$0.80/hr` NVIDIA L4 | `18–54 GiB` (`1–4×` A100/H100) |
-| **Live AWS L4 Latency (`p50`)** | **`2.32 ms`** router · **`2.49–2.51 ms`** base · **`3.37–3.72 ms`** span · **`4.34 ms`** `herb-380m` | `360 ms – 23,218 ms` (decode-bound) |
-| **Effective Cost per 1M Decisions** | **`<= $0.37 / 1M`** (`150M` L4) · **`$1.78 / 1M`** (`380M` Workflow Replay) | `$44 – $3,732+ / 1M` |
+| **GPU VRAM (`herb-150m` / `herb-omni-v3`)** | **`~0.6 GiB`** (`150M`) / **`0.84 GiB`** (`Omni v3`) — fits on a single `$0.80/hr` NVIDIA L4 | `18–54 GiB` (`1–4×` A100/H100) |
+| **Live AWS L4 Latency (`p50`)** | **`2.32 ms`** router · **`2.49–2.51 ms`** `150M` · **`3.37–3.72 ms`** span · **`4.30 ms`** `Omni v3` text | `360 ms – 23,218 ms` (decode-bound) |
+| **Effective Cost per 1M Decisions** | **`<= $0.37 / 1M`** (`150M` L4) · `$576/mo` per L4 replica | `$44 – $3,732+ / 1M` |
 | **Data Residency & Egress** | `100%` inside your VPC (`HF_HUB_OFFLINE=1` air-gapped ready, read-only model mount) | External API egress / token logging |
 | **Wire Determinism** | `usage: {"input_tokens": N}` only, `Server-Timing`, `X-Herb-Truncated`, exact UTF-16 span offsets | Variable decode lengths & offset drift |
 
@@ -30,11 +30,8 @@ cp .env.example .env
 ### 2. Launch Inside Your VPC
 
 ```bash
-# Default tier: Herb-150M (all 6 adapters auto-discovered: router, guardrail_tool, span_{pii,ner,hallucination,evidence})
+# Default tier: Herb-150M on :8000 (all 6 adapters auto-discovered: router, guardrail_tool, span_{pii,ner,hallucination,evidence})
 docker compose up -d
-
-# Optional: add Herb-380M flagship tier (47.92 o1 / 48.64 o4 Official DI 0.3, 4.34 ms L4) on :8001
-docker compose --profile flagship up -d
 
 # Optional: add Herb-Omni v3 multimodal tier (vision, audio, cross-ref 2D box) on :8002
 docker compose --profile multimodal up -d
@@ -43,12 +40,14 @@ docker compose --profile multimodal up -d
 docker compose --profile cpu up -d --build
 ```
 
+> **Migration Note (`herb-380m` Delisted):** Explicit `herb-380m` requests return `410 Gone` on the hosted edge gateway (`https://herb.ericlewis.ai`) and `--profile flagship` has been removed from this compose stack. Use **`herb-150m`** (`http://localhost:8000`) for fast pure text, and **`herb-hybrid`** (hosted automatic text/multimodal routing) or **`--profile multimodal`** (`herb-omni-v3` on `:8002`) for multimodal traffic.
+
 ### 3. Verify Health, Run Smoke Test, & Wire OpenAI System One Guardrails
 
 ```bash
 curl -sS http://localhost:8000/health
 python3 examples/quickstart_systemone.py --base-url http://localhost:8000 --api-key "$HERB_API_KEY"
-python3 examples/openai_guardrail_quickstart.py --base-url http://localhost:8001 --api-key "$HERB_API_KEY"
+python3 examples/openai_guardrail_quickstart.py --base-url http://localhost:8000 --api-key "$HERB_API_KEY"
 ```
 
 Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_systemone.py`](sdk/herb_systemone.py) and [`sdk/herb_systemone.ts`](sdk/herb_systemone.ts) with zero external package dependencies.
@@ -57,7 +56,7 @@ Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_syst
 
 ## Air-Gapped / Zero-Internet Enclave Mode
 
-1. Pre-fetch the Apache-2.0 weights on a staging bastion into `./models/herb-150m` (or `./models/herb-380m`, `./models/herb-omni-v3`):
+1. Pre-fetch the Apache-2.0 weights on a staging bastion into `./models/herb-150m` (or `./models/herb-omni-v3`):
    ```bash
    hf download ericlewis/herb-150m --local-dir ./models/herb-150m
    ```
@@ -75,8 +74,8 @@ Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_syst
 
 | GPU Class | Recommended Flags | Verified Single-Question `infer p50` | Notes |
 | :--- | :--- | ---: | :--- |
-| **AWS NVIDIA L4 (`sm_89`, `24 GiB`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `HERB_WARMUP=true` | **`2.32–2.51 ms`** (`150M`) · **`4.34 ms`** (`380M`) | Exact `0.000000` CUDA-Graph parity vs eager BF16; `32K` context (`HERB_MAX_SEQ_LEN=32768`) |
-| **NVIDIA Blackwell GB10 / RTX 5090 / PRO 6000 (`sm_120`/`sm_121`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=true`, `HERB_WARMUP=true` | **`1.96 ms`** (`150M`) · **`3.30 ms`** (`380M`) | Native cuBLASLt FP8 E4M3FN Tensor Cores (`<= 0.0107` / `0.0210` max diff) |
+| **AWS NVIDIA L4 (`sm_89`, `24 GiB`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=false`, `HERB_WARMUP=true` | **`2.32–2.51 ms`** (`150M`) · **`4.30 ms`** text / **`5.98 ms`** `box` (`Omni v3`) | Exact `0.000000` CUDA-Graph parity vs eager BF16; `32K` context (`HERB_MAX_SEQ_LEN=32768`) |
+| **NVIDIA Blackwell GB10 / RTX 5090 / PRO 6000 (`sm_120`/`sm_121`)** | `HERB_CUDA_GRAPH=true`, `HERB_NATIVE_FP8_GEMM=true`, `HERB_WARMUP=true` | **`1.96 ms`** (`150M`) | Native cuBLASLt FP8 E4M3FN Tensor Cores (`<= 0.0107` max diff) |
 | **CPU-Only Dev / CI** | `--profile cpu` (`HERB_DEVICE=cpu`, `HERB_DTYPE=fp32`) | — *(benchmark locally via [`efficiency_frontier_harness.py`](../../examples/efficiency_frontier_harness.py))* | Zero-GPU `/v1/systemone` parity on `:8003`; run `python3 examples/efficiency_frontier_harness.py --base-url http://127.0.0.1:8003 --device-label cpu-docker` |
 
 ---
@@ -93,7 +92,7 @@ Drop-in TypeSafe `/v1/systemone` + OpenAI guardrail SDKs live in [`sdk/herb_syst
 
 ## Included Files & Verification
 
-- [`docker-compose.yml`](docker-compose.yml) — Multi-profile VPC Compose stack (`herb-150m`, `flagship`, `multimodal`, `cpu`)
+- [`docker-compose.yml`](docker-compose.yml) — Multi-profile VPC Compose stack (`herb-150m`, `multimodal`, `cpu`)
 - [`Dockerfile.cpu`](Dockerfile.cpu) — Pure-CPU Ubuntu 24.04 build (`--no-default-features`) with zero CUDA dependencies
 - [`.env.example`](.env.example) — Documented environment template
 - [`sdk/herb_systemone.py`](sdk/herb_systemone.py) & [`sdk/herb_systemone.ts`](sdk/herb_systemone.ts) — Zero-dependency `/v1/systemone` + `OpenAISystemOneGuard` SDKs
@@ -124,7 +123,7 @@ from sdk.herb_systemone import SystemOneClient
 from examples.frontier_router_middleware import FrontierRouterMiddleware
 
 mw = FrontierRouterMiddleware(
-    SystemOneClient(base_url="http://127.0.0.1:8001"),
+    SystemOneClient(base_url="http://127.0.0.1:8000"),
     frontier_fn=lambda state, _req: call_frontier_llm(state),
     confidence_threshold=0.85,
     shadow_log_path="/tmp/pilot_shadow.jsonl",
