@@ -1,5 +1,5 @@
 //! CUDA Graph capture/replay bucket cache and persistent scratch arena for sub-2ms
-//! `herb-150m` and sub-3.5ms `herb-380m` serving in native Rust + Candle.
+//! `herb-150m` and fast `herb-omni-v3` / `herb-omni-next` (`arm_2g_modulewise`) serving in native Rust + Candle.
 //!
 //! Why this matters (empirical `bubbles` GB10 `sm_121` profile):
 //! - Eager 24-layer `UltraBERT` launches ~500 small CUDA kernels + per-tensor event/metadata

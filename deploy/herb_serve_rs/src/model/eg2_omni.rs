@@ -2512,4 +2512,224 @@ mod tests {
         assert_eq!(rt.resolve_modality_calibrator(true, true), ([0.25, 0.0, 0.1], [0.0, 0.0, 0.0]));
         Ok(())
     }
+
+    #[test]
+    fn test_shared_state_packed_multi_question_isolation_and_modality_calibrators() -> Result<()> {
+        let tmp = tempdir()?;
+        let dir = tmp.path();
+        write_synthetic_eg2_full_bundle_custom(
+            dir,
+            false,
+            false,
+            SyntheticEg2TextShape {
+                num_layers: 2,
+                head_width: 32,
+                sab_heads: 2,
+                sab_ffn: 64,
+                scalar_mix_stride: 1,
+                per_type_scalar_mix: false,
+                sliding_window: 512,
+                full_from_layer: None,
+                post_norm_scale: 0.15,
+            },
+        )?;
+        let cfg_path = dir.join("herb_eg2_config.json");
+        let mut cfg_val: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path)?)?;
+        cfg_val["cal_a"] = serde_json::json!([0.3, -0.2, 0.4]);
+        cfg_val["cal_b"] = serde_json::json!([0.05, 0.0, 0.0]);
+        cfg_val["vision_cal_a"] = serde_json::json!([0.7, 0.1, -0.3]);
+        cfg_val["vision_cal_b"] = serde_json::json!([0.1, 0.05, 0.0]);
+        cfg_val["audio_cal_a"] = serde_json::json!([-0.4, 0.25, 0.6]);
+        cfg_val["audio_cal_b"] = serde_json::json!([0.0, -0.05, 0.0]);
+        cfg_val["omni_cal_a"] = serde_json::json!([0.9, 0.5, 0.8]);
+        cfg_val["omni_cal_b"] = serde_json::json!([0.15, 0.0, 0.0]);
+        std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_val)?)?;
+
+        let bundle = crate::config::ModelFiles::resolve(&dir.to_string_lossy())?
+            .eg2_bundle
+            .expect("eg2 bundle");
+        let rt = Eg2OmniRuntime::load_from_bundle(&bundle, &dir.join("tokenizer.json"), DType::F32, &Device::Cpu)?;
+
+        // >= 16-token shared state prefix using synthetic vocab tokens
+        let state = Value::String(
+            "State Check Healthy Passed Failed Check Healthy Passed Failed Check Healthy Passed Failed Check Healthy Passed Failed".into(),
+        );
+        let q_noul_instr = Value::String("Healthy".into());
+        let crit_t = Value::String("Passed".into());
+        let crit_f = Value::String("Failed".into());
+
+        let (_, mut noul_tf_passes) = rt.prepare_noul_passes(
+            &state,
+            Some(&q_noul_instr),
+            Some(&crit_t),
+            Some(&crit_f),
+            256,
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let (_, mut noul_ft_passes) = rt.prepare_noul_passes(
+            &state,
+            Some(&q_noul_instr),
+            Some(&crit_t),
+            Some(&crit_f),
+            256,
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let noul_tf = noul_tf_passes.remove(0);
+        let noul_ft = noul_ft_passes.remove(0);
+
+        let mut choice_crit = IndexMap::new();
+        choice_crit.insert("angry".into(), Some(Value::String("Failed".into())));
+        choice_crit.insert("calm".into(), Some(Value::String("Passed".into())));
+        let (_, mut choice_passes) = rt.prepare_choice_passes(
+            &state,
+            Some(&Value::String("Check".into())),
+            &choice_crit,
+            1,
+            256,
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let choice_p = choice_passes.remove(0);
+
+        let (_, mut score_passes) = rt.prepare_score_passes(
+            &state,
+            Some(&Value::String("Locate".into())),
+            &[Value::String("low".into()), Value::String("high".into())],
+            256,
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let score_p = score_passes.remove(0);
+
+        // SideQuestions added to stress isolation under shared-state packing
+        let (_, mut side1_passes) = rt.prepare_noul_passes(
+            &state,
+            Some(&Value::String("Broken".into())),
+            Some(&Value::String("yes".into())),
+            Some(&Value::String("no".into())),
+            256,
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let side1 = side1_passes.remove(0);
+        let (_, mut side2_passes) = rt.prepare_noul_passes(
+            &state,
+            Some(&Value::String("Audio".into())),
+            Some(&Value::String("true".into())),
+            Some(&Value::String("false".into())),
+            256,
+            OverflowPolicy::Truncate,
+            None,
+        )?;
+        let side2 = side2_passes.remove(0);
+
+        let run_shared = |group: &[SequencePass]| -> Result<Vec<Vec<f32>>> {
+            let earliest_span = group
+                .iter()
+                .map(|p| p.q_span.0)
+                .chain(group.iter().flat_map(|p| p.o_spans.iter().map(|&(s, _)| s)))
+                .min()
+                .unwrap_or(0);
+            let min_len = group
+                .iter()
+                .map(|p| p.input_ids.len().saturating_sub(1))
+                .min()
+                .unwrap_or(0)
+                .min(earliest_span);
+            let mut lcp = 0usize;
+            while lcp < min_len && group.iter().all(|p| p.input_ids[lcp] == group[0].input_ids[lcp]) {
+                lcp += 1;
+            }
+            assert!(lcp >= 16, "expected shared prefix >= 16 tokens, got {lcp}");
+            let prefix = &group[0].input_ids[..lcp];
+            let suffixes: Vec<&[u32]> = group.iter().map(|p| &p.input_ids[lcp..]).collect();
+            let packed = rt
+                .text_model
+                .forward_shared_state_packed(prefix, &suffixes, &rt.selected_indices)?;
+            let q_spans: Vec<(usize, usize)> = group.iter().map(|p| p.q_span).collect();
+            let o_spans: Vec<Vec<(usize, usize)>> = group.iter().map(|p| p.o_spans.clone()).collect();
+            let q_types: Vec<usize> = group.iter().map(|p| p.q_type_id).collect();
+            rt.head.score_packed_batch(&packed, &q_spans, &o_spans, &q_types)
+        };
+
+        let standalone_noul = rt.score_batch(&[noul_tf.clone()], false)?.remove(0);
+        let standalone_choice = rt.score_batch(&[choice_p.clone()], false)?.remove(0);
+        let standalone_score = rt.score_batch(&[score_p.clone()], false)?.remove(0);
+
+        let base_logits = run_shared(&[noul_tf.clone(), noul_ft.clone(), choice_p.clone(), score_p.clone()])?;
+        let side_logits = run_shared(&[
+            noul_tf.clone(),
+            choice_p.clone(),
+            score_p.clone(),
+            side1,
+            side2,
+        ])?;
+        let reordered_logits = run_shared(&[score_p.clone(), noul_tf.clone(), choice_p.clone()])?;
+
+        let assert_close = |a: &[f32], b: &[f32], label: &str| {
+            assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+            for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                // Synthetic model runs in BF16, so packed vs single GEMM accumulation differs by up to ~3e-3 (matching eg2_text's 5e-3 bound).
+                assert!(
+                    (x - y).abs() < 5e-3,
+                    "{label}[{i}] shared-state isolation drift: {x} vs {y}"
+                );
+            }
+        };
+
+        assert_close(&base_logits[0], &standalone_noul, "base_noul_tf_vs_standalone");
+        assert_close(&base_logits[1], &standalone_noul, "base_noul_ft_vs_noul_tf");
+        assert_close(&base_logits[2], &standalone_choice, "base_choice_vs_standalone");
+        assert_close(&base_logits[3], &standalone_score, "base_score_vs_standalone");
+
+        assert_close(&side_logits[0], &standalone_noul, "with_side_noul_vs_standalone");
+        assert_close(&side_logits[1], &standalone_choice, "with_side_choice_vs_standalone");
+        assert_close(&side_logits[2], &standalone_score, "with_side_score_vs_standalone");
+
+        assert_close(&reordered_logits[0], &standalone_score, "reordered_score_vs_standalone");
+        assert_close(&reordered_logits[1], &standalone_noul, "reordered_noul_vs_standalone");
+        assert_close(&reordered_logits[2], &standalone_choice, "reordered_choice_vs_standalone");
+
+        // Modality-aware calibration parity across score_batch(calibrate=true vs false)
+        let make_media = |use_vision: bool, use_audio: bool| -> Option<Arc<MediaContext>> {
+            if !use_vision && !use_audio {
+                return None;
+            }
+            Some(Arc::new(MediaContext {
+                prefix: None,
+                prefix_len: 0,
+                vis_grids: None,
+                vis_proj_shapes: None,
+                vis_pooled: None,
+                box_static_feats: std::sync::Arc::new(std::sync::OnceLock::new()),
+                aud_seq: None,
+                eg2_image_embeds: Vec::new(),
+                eg2_audio_embeds: Vec::new(),
+                use_vision,
+                use_audio,
+            }))
+        };
+
+        for (use_vision, use_audio, exp_a, exp_b) in [
+            (false, false, [0.3_f32, -0.2, 0.4], [0.05_f32, 0.0, 0.0]),
+            (true, false, [0.7_f32, 0.1, -0.3], [0.1_f32, 0.05, 0.0]),
+            (false, true, [-0.4_f32, 0.25, 0.6], [0.0_f32, -0.05, 0.0]),
+            (true, true, [0.9_f32, 0.5, 0.8], [0.15_f32, 0.0, 0.0]),
+        ] {
+            let mut p = noul_tf.clone();
+            p.media = make_media(use_vision, use_audio);
+            let raw = rt.score_batch(std::slice::from_ref(&p), false)?.remove(0);
+            let cal = rt.score_batch(std::slice::from_ref(&p), true)?.remove(0);
+            let mut expected = raw.clone();
+            crate::model::apply_type_calibrator(&mut expected, p.q_type_id, &exp_a, &exp_b);
+            assert_close(
+                &cal,
+                &expected,
+                &format!("modality_calibrator(v={use_vision},a={use_audio})"),
+            );
+        }
+        Ok(())
+    }
 }
