@@ -185,6 +185,7 @@ test("enterprise_kit herb_systemone.ts parses /health prefix_kv and X-Herb-* tru
   assert.equal(okRes.droppedStateTokens, 0);
 
   const guard = new OpenAISystemOneGuard(client, { failOnTruncation: true });
+  assert.equal(guard.model, "herb-150m");
   const blocked = await guard.inspectMessages([{ role: "user", content: "TRUNC" }]);
   assert.equal(blocked.allowed, false);
   assert.equal(blocked.action, "block");

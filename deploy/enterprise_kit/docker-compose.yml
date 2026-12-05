@@ -5,9 +5,14 @@
 #   docker compose up -d
 #
 # Optional profiles:
-#   docker compose --profile flagship up -d     # + Herb-380M (47.92 o1 / 48.64 o4 DI 0.3) on :8001
 #   docker compose --profile multimodal up -d   # + Herb-Omni v3 (EarlyInline vision/audio/box) on :8002
 #   docker compose --profile cpu up -d          # CPU-only local dev/CI (no NVIDIA GPU required) on :8003
+#
+# Migration note:
+#   Explicit `herb-380m` has been delisted on the hosted edge gateway (HTTP 410 Gone)
+#   and removed from active default compose profiles. Use `herb-150m` (`:8000`) for fast
+#   pure text, or `herb-hybrid` (managed gateway) / `--profile multimodal` (`herb-omni-v3`
+#   on `:8002`) for multimodal / automatic routing.
 #
 # Air-gapped VPC mode:
 #   Pre-download weights to ./models/<repo> and set HF_MODEL_DIR=/repository
@@ -58,52 +63,6 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
-
-  herb-380m:
-    image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-b016597}
-    container_name: herb-380m-vpc
-    profiles: ["flagship"]
-    restart: unless-stopped
-    ports:
-      - "${HERB_380M_PORT:-8001}:8000"
-    environment:
-      HF_MODEL_DIR: ${HERB_380M_MODEL_DIR:-ericlewis/herb-380m}
-      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
-      HOST: "0.0.0.0"
-      PORT: "8000"
-      HERB_DEVICE: ${HERB_DEVICE:-cuda}
-      HERB_DTYPE: ${HERB_DTYPE:-auto}
-      HERB_CUDA_GRAPH: ${HERB_CUDA_GRAPH:-true}
-      HERB_NATIVE_FP8_GEMM: ${HERB_NATIVE_FP8_GEMM:-false}
-      HERB_WARMUP: ${HERB_WARMUP:-true}
-      HERB_MAX_SEQ_LEN: ${HERB_MAX_SEQ_LEN:-32768}
-      HERB_MAX_BATCH_TOKENS: ${HERB_MAX_BATCH_TOKENS:-32768}
-      HERB_MAX_BATCH_SIZE: ${HERB_MAX_BATCH_SIZE:-32}
-      HERB_BATCH_WAIT_US: ${HERB_BATCH_WAIT_US:-500}
-      HERB_ON_OVERFLOW: ${HERB_ON_OVERFLOW:-truncate}
-      HERB_API_KEY: ${HERB_API_KEY:-}
-      HERB_MODEL_NAME: ${HERB_380M_MODEL_NAME:-herb-380m}
-      HERB_MODEL_ALIASES: ${HERB_380M_MODEL_ALIASES:-herb-380m,herb-380m-latest,ericlewis/herb-380m}
-    volumes:
-      - ${HERB_380M_LOCAL_PATH:-./models/herb-380m}:/repository:ro
-      - herb-hf-cache:/root/.cache/huggingface
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"\\\"status\\\":\\\"ok\\\"\" <&3'",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 45s
 
   herb-omni-v3:
     image: ${HERB_SERVE_IMAGE:-ghcr.io/ericlewis/herb-serve:rust-sha-b016597}

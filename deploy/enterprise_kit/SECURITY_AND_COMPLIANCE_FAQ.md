@@ -26,7 +26,7 @@
 - **How are network boundaries, credentials, and GPU memory isolated?**
   - **Private VPC / Enclave Self-Hosting:** Deploy [`docker-compose.yml`](docker-compose.yml) behind your internal TLS ingress / service mesh on private subnets with zero public internet exposure.
   - **Bearer Auth & Zero-Downtime Rotation:** Enable `HERB_API_KEY` (or comma-separated `HERB_API_KEYS`) so `/v1/systemone` and `/v1/models` reject unauthenticated callers while keeping `/health` open for load-balancer readiness probes.
-  - **Dedicated Hosted Isolation:** Production hosted deployments run on dedicated single-tenant NVIDIA L4 endpoints (`herb-150m-rs`, `herb-380m-rs`, `herb-omni-v3-rs`) over TLS — never sharing GPU memory across customers.
+  - **Dedicated Hosted Isolation:** Production hosted deployments run on dedicated single-tenant NVIDIA L4 endpoints (`herb-150m-rs`, `herb-omni-v3-rs`) over TLS — never sharing GPU memory across customers.
 
 ---
 
@@ -41,5 +41,5 @@
 ## 5. Production SLA, Observability & Instant Rollback
 
 - **What latency guarantees, telemetry, and rollback controls are available?**
-  - **Predictable Sub-10ms Inline Latency:** Always-on single-tenant L4 replicas (`min_replica >= 1`) prevent cold-start stalls (`2.32–2.51 ms` `150M`, `4.34 ms` `380M` p50 `infer`). Every response includes a W3C `Server-Timing` header (`parse`, `decode`, `media_pre`, `media_enc`, `queue`, `infer`, `total`) for Prometheus/OpenTelemetry monitoring.
+  - **Predictable Sub-10ms Inline Latency:** Always-on single-tenant L4 replicas (`min_replica >= 1`) prevent cold-start stalls (`2.32–2.51 ms` `150M`, `4.30 ms` `Omni v3` text p50 `infer`). Every response includes a W3C `Server-Timing` header (`parse`, `decode`, `media_pre`, `media_enc`, `queue`, `infer`, `total`) for Prometheus/OpenTelemetry monitoring.
   - **Instantaneous Shadow & Rollback Posture:** Pilots start read-only in shadow mode (`no_store=True`) with zero impact on production responses. Container image digests are pinned immutably, allowing sub-minute load-balancer traffic drain, `HERB_API_KEYS` revocation, or image-tag rollback with zero API schema change.

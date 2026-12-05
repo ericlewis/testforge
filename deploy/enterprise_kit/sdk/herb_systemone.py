@@ -358,7 +358,7 @@ class OpenAISystemOneGuard:
         self,
         client: SystemOneClient,
         *,
-        model: str = "herb-380m",
+        model: str = "herb-150m",
         injection_threshold: float = 0.65,
         grounding_threshold: float = 0.50,
         policy_risk_threshold: float = 1.50,
