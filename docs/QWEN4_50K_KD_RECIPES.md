@@ -57,3 +57,9 @@ Estimates anchor EG2 throughput to [`receipts/c1_v4_full_kd/train_summary.json`]
 ## 5. `10k_snap` Causal KD vs. Gold-Only Comparator Receipt (`2026-12-05`)
 
 - **Matched `fixed-1k` (`1× A100 SXM4`, `2,400` steps):** See [`receipts/her67_150m_qwen4_kd/README.md`](../receipts/her67_150m_qwen4_kd/README.md) — **PR #46 `--preflight-audit`** passed (`34,718` admitted, `1,924` excluded); **Arm B (`Qwen4-CoT` KD + W-Clip, `alpha=1.00`)** scored **`43.05`** (`+0.44` vs `42.61` gate, **`+0.59` DI** vs best Gold-Only `Arm A` `alpha=0.25` `42.46`, **`+1.14` DI** vs `Arm A` `alpha=1.00` `41.91`, parity `-0.03` vs matched `v1.1.4` `43.08`; `breadth_skill=39.75`, `non-ACOS` `0.5548` row / `0.4274` field, `ECE=0.02641`). Full `text_25k` promotion remains gated on completing the remaining `text_25k` shard + `Official 140K DI 0.3` + `sealed_gate`.
+
+---
+
+## 6. `EG2-Omni` Wave 1 `Qwen4-25K` VQA KD vs. Gold-Only Comparator Receipt (`2026-12-05`)
+
+- **Matched 2-Arm Ablation (`1× A100 SXM4`, `600` steps from `arm_2g_modulewise`):** See [`receipts/her68_eg2_vqa_kd/README.md`](../receipts/her68_eg2_vqa_kd/README.md) — **PR #46 `--preflight-audit`** passed (`gate_pass: true`, `24,999 / 24,999` Qwen4 VQA rows admitted, `0` excluded). Relative to matched **Gold-Only `Arm A`** (`--kd-beta 0.0 --no-wclip`), bundled **Qwen4 KD + W-Clip `Arm B`** (`--kd-beta 0.70 --kd-tau 1.6 --wclip`) gains **`+5.00 pp`** on `realworld_multimodal_v2` (`0.6000` vs `0.5500`; gains across all 4 splits including `chartqa_val` `0.6250 -> 0.6750`), **`+1.08 DI`** on `fixed-1k` (`10.73` vs `9.65`), **`+0.83 pp`** on `audio_decision_sealed_v1` (`0.88750` vs `0.87917`), and **`+1.50 pp`** on Multi-Image Box raw `Acc@50` (`0.9850` vs `0.9700`). However, both 600-step runs regress vs untrained `Base arm_2g_modulewise` (`RW-V2` `0.6250`, `fixed-1k` DI `15.54`, `MIB Box` frozen `tau_dev_0fp` FP `0/200 -> 7/200`); hold promotion pending replay/text rebalancing or WiSE-FT souping.
