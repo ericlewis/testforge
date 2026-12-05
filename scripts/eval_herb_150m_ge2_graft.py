@@ -1137,6 +1137,214 @@ def evaluate_photo_box_dev_transfer(
     return xfer
 
 
+DEFAULT_GRAFT_PROMOTION_GATES: dict[str, float] = {
+    "min_photo_present_recall_iou50": 0.85,
+    "max_photo_absent_fp_count": 0.0,
+    "max_photo_absent_fp_cp95_upper": 0.01,
+    "min_real_box_raw_acc50": 0.85,
+    "min_multi_image_raw_acc50": 0.95,
+    "max_multi_image_absent_fp_count": 0.0,
+    "min_audio_sealed_acc": 0.88,
+    "min_realworld_vqa_acc": 0.6251,
+    "min_realworld_blank_lift_pp": 0.0,
+    "min_realworld_swap_lift_pp": 0.0,
+}
+
+
+def _parse_ratio_pair(val: Any) -> tuple[int, int] | None:
+    if not isinstance(val, str) or "/" not in val:
+        return None
+    parts = val.split("/", 1)
+    try:
+        return int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        return None
+
+
+def build_graft_eval_verdicts(
+    *,
+    inv: Mapping[str, Any],
+    fixed1k_res: Mapping[str, Any],
+    real_meta: Mapping[str, Any] | None,
+    photo_dev_xfer: Mapping[str, Any] | None,
+    proc_meta: Mapping[str, Any] | None,
+    proc_xfer: Mapping[str, Any] | None,
+    audio_res: Mapping[str, Any] | None,
+    rw_res: Mapping[str, Any] | None,
+    gates: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Compute strictly separated structural, provenance, and promotion verdicts.
+
+    Structural invariants and split provenance can never emit ``PROMOTE_ELIGIBLE`` when
+    any required evaluation panel is omitted or fails its quality threshold.
+    """
+    g = {**DEFAULT_GRAFT_PROMOTION_GATES, **(dict(gates) if gates is not None else {})}
+    blockers: list[str] = []
+
+    inv_ok = bool(inv.get("inventory_ok", False))
+    parity_ok = bool(fixed1k_res.get("parity_pass", False))
+    cobatch_ok = bool(fixed1k_res.get("cobatch_checked", False))
+    coverage_ok = bool(fixed1k_res.get("coverage_ok", False))
+    finite_ok = int(fixed1k_res.get("non_finite_count", 0)) == 0
+    structural_checks_pass = bool(inv_ok and parity_ok and cobatch_ok and coverage_ok and finite_ok)
+
+    if not inv_ok:
+        blockers.append("structural:inventory_not_ok")
+    if not parity_ok:
+        blockers.append("structural:fixed1k_parity_failed")
+    if not cobatch_ok:
+        blockers.append("structural:fixed1k_cobatch_not_checked")
+    if not coverage_ok:
+        blockers.append("structural:fixed1k_incomplete_coverage")
+    if not finite_ok:
+        blockers.append("structural:fixed1k_non_finite_outputs")
+
+    # Provenance status for Photo Box dev transfer
+    if photo_dev_xfer is None:
+        photo_provenance_status = "MISSING_OR_NOT_RUN"
+        blockers.append("missing_panel:photo_box_dev_transfer")
+    elif bool(photo_dev_xfer.get("diagnostic_only_unverified_split", False)):
+        photo_provenance_status = "DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT"
+        blockers.append("photo_provenance:DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT")
+    elif bool(photo_dev_xfer.get("cert_valid", False)):
+        photo_provenance_status = "VERIFIED"
+    else:
+        photo_provenance_status = "FAILED"
+        blockers.append("photo_provenance:FAILED")
+
+    if photo_dev_xfer is not None:
+        rxp = photo_dev_xfer.get("tau_photo_dev_0fp_summary") or {}
+        recall_raw = rxp.get("present_recall_iou50")
+        if recall_raw is None or not math.isfinite(float(recall_raw)) or float(recall_raw) < g["min_photo_present_recall_iou50"]:
+            blockers.append(
+                f"photo_box:present_recall_iou50={recall_raw}<{g['min_photo_present_recall_iou50']}"
+            )
+        fp_pair = _parse_ratio_pair(rxp.get("absent_fp_count"))
+        if fp_pair is None or fp_pair[1] <= 0:
+            blockers.append(f"photo_box:invalid_absent_fp_count={rxp.get('absent_fp_count')!r}")
+        elif fp_pair[0] > int(g["max_photo_absent_fp_count"]):
+            blockers.append(
+                f"photo_box:absent_fp_count={fp_pair[0]}/{fp_pair[1]}>{int(g['max_photo_absent_fp_count'])}"
+            )
+        cp95_raw = rxp.get("absent_fp_cp95_upper")
+        if cp95_raw is None or not math.isfinite(float(cp95_raw)) or float(cp95_raw) > g["max_photo_absent_fp_cp95_upper"]:
+            blockers.append(
+                f"photo_box:absent_fp_cp95_upper={cp95_raw}>{g['max_photo_absent_fp_cp95_upper']}"
+            )
+
+    if real_meta is None:
+        blockers.append("missing_panel:real_box_cert_v2")
+    else:
+        rm = real_meta.get("raw_metrics") or {}
+        if int(rm.get("n_present", 0)) <= 0 or int(rm.get("n_absent", 0)) <= 0:
+            blockers.append("real_box_cert_v2:incomplete_counts")
+        elif float(rm.get("acc50", 0.0)) < g["min_real_box_raw_acc50"]:
+            blockers.append(f"real_box_cert_v2:raw_acc50={float(rm.get('acc50', 0.0)):.4f}<{g['min_real_box_raw_acc50']}")
+
+    if proc_meta is None or proc_xfer is None:
+        blockers.append("missing_panel:multi_image_box_cert_v2")
+    else:
+        pm = proc_meta.get("raw_metrics") or {}
+        if int(pm.get("n_present", 0)) <= 0 or int(pm.get("n_absent", 0)) <= 0:
+            blockers.append("multi_image_box_cert_v2:incomplete_counts")
+        elif float(pm.get("acc50", 0.0)) < g["min_multi_image_raw_acc50"]:
+            blockers.append(
+                f"multi_image_box_cert_v2:raw_acc50={float(pm.get('acc50', 0.0)):.4f}<{g['min_multi_image_raw_acc50']}"
+            )
+        px = (proc_xfer.get("sealed_zero_leak_transfer") or {}).get("tau_dev_0fp_frozen") or {}
+        m_fp = _parse_ratio_pair(px.get("absent_fp_count"))
+        if m_fp is None or m_fp[1] <= 0:
+            blockers.append(f"multi_image_box_cert_v2:invalid_absent_fp_count={px.get('absent_fp_count')!r}")
+        elif m_fp[0] > int(g["max_multi_image_absent_fp_count"]):
+            blockers.append(
+                f"multi_image_box_cert_v2:absent_fp_count={m_fp[0]}/{m_fp[1]}>{int(g['max_multi_image_absent_fp_count'])}"
+            )
+
+    if audio_res is None:
+        blockers.append("missing_panel:audio_decision_sealed_v1")
+    elif int(audio_res.get("n", 0)) <= 0:
+        blockers.append("audio_decision_sealed_v1:empty_panel")
+    elif float(audio_res.get("accuracy", 0.0)) < g["min_audio_sealed_acc"]:
+        blockers.append(
+            f"audio_decision_sealed_v1:accuracy={float(audio_res.get('accuracy', 0.0)):.4f}<{g['min_audio_sealed_acc']}"
+        )
+
+    if rw_res is None:
+        blockers.append("missing_panel:realworld_multimodal_v2")
+    elif int(rw_res.get("n", 0)) <= 0:
+        blockers.append("realworld_multimodal_v2:empty_panel")
+    else:
+        rw_acc = float(rw_res.get("real_acc", 0.0))
+        if rw_acc < g["min_realworld_vqa_acc"]:
+            blockers.append(f"realworld_multimodal_v2:real_acc={rw_acc:.4f}<{g['min_realworld_vqa_acc']}")
+        bl_lift = float(rw_res.get("real_minus_blank_lift_pp", 0.0))
+        if bl_lift <= g["min_realworld_blank_lift_pp"]:
+            blockers.append(f"realworld_multimodal_v2:blank_lift_pp={bl_lift}<={g['min_realworld_blank_lift_pp']}")
+        sw_lift = float(rw_res.get("real_minus_swap_lift_pp", 0.0))
+        if sw_lift <= g["min_realworld_swap_lift_pp"]:
+            blockers.append(f"realworld_multimodal_v2:swap_lift_pp={sw_lift}<={g['min_realworld_swap_lift_pp']}")
+
+    promotion_eligible = len(blockers) == 0
+    promotion_verdict = "PROMOTE_ELIGIBLE" if promotion_eligible else "HOLD_DO_NOT_PROMOTE"
+    return {
+        "structural_checks_pass": structural_checks_pass,
+        "photo_provenance_status": photo_provenance_status,
+        "promotion_verdict": promotion_verdict,
+        "promotion_eligible": promotion_eligible,
+        "promotion_blockers": blockers,
+        "promotion_gates": g,
+    }
+
+
+def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
+    """Format a human-readable Markdown receipt from a structured graft eval report."""
+    inv = report["safetensors_inventory"]
+    fixed1k_res = report["fixed1k_pure_text_invariance"]
+    real_meta = report["real_box_cert_v2"]
+    real_xfer = real_meta["disjoint_dev_transfer"]
+    photo_dev_xfer = real_meta.get("disjoint_photo_dev_transfer")
+    proc_meta = report["multi_image_box_cert_v2"]
+    proc_xfer = proc_meta["disjoint_dev_transfer"]
+    comb_xfer = report["combined_box_cert_v2"]["disjoint_dev_transfer"]
+    audio_res = report["audio_decision_sealed_v1"]
+    rw_res = report["realworld_multimodal_v2"]
+
+    rb = real_meta["raw_metrics"]
+    rx = real_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    rx_p_str = ""
+    if photo_dev_xfer is not None:
+        rxp = photo_dev_xfer["tau_photo_dev_0fp_summary"]
+        prov_status = str(report.get("photo_provenance_status") or "UNKNOWN")
+        rx_p_str = (
+            f" | `tau_photo_dev_0fp` [PROVENANCE_{prov_status}] (`{rxp['threshold_logit']:.3f}`) "
+            f"PresentRecall@IoU50 `{rxp['present_recall_iou50']*100:.2f}%`, "
+            f"PresentAccept `{rxp['present_accept_rate']*100:.2f}%`, "
+            f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
+        )
+    pb = proc_meta["raw_metrics"]
+    px = proc_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    cx = comb_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    blockers = list(report.get("promotion_blockers") or [])
+    md_lines = [
+        f"# Single-Checkpoint Graft Eval Receipt — `{report['model_label']}`",
+        "",
+        f"- **Timestamp:** `{report['timestamp_utc']}` | **Structural Pass:** `{report['structural_checks_pass']}` | **Photo Provenance:** `{report['photo_provenance_status']}` | **Promotion Verdict:** `{report['promotion_verdict']}` (`promotion_eligible={report['promotion_eligible']}`)",
+        *(
+            [f"- **Promotion Blockers ({len(blockers)}):** `{'`, `'.join(blockers)}`"]
+            if blockers
+            else []
+        ),
+        f"- **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`, `has_mm_head={inv['has_mm_head']}`)",
+        f"- **`fixed-1k` Pure-Text Bit-Invariance (`{fixed1k_res['rows_checked']}` rows, `{fixed1k_res['questions_checked']}` Qs):** `max_raw_diff={fixed1k_res['max_abs_diff_raw_logits']}`, `max_cal_diff={fixed1k_res['max_abs_diff_calibrated_logits']}`, `max_prob_diff={fixed1k_res['max_abs_diff_probs']}`, `cobatch_max_diff={fixed1k_res['cobatched_pure_text_max_abs_diff_probs']}`, `top1_agree={fixed1k_res['exact_top1_agreement']*100:.2f}%` (`parity_pass={fixed1k_res['parity_pass']}`)",
+        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`){rx_p_str}",
+        f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{px['gated_acc50']*100:.2f}%`, Absent FP `{px['absent_fp_count']}` (`CP95 UB={px['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **Combined Box (`tau_dev_0fp`):** Gated Acc@50 `{cx['gated_acc50']*100:.2f}%`, Absent FP `{cx['absent_fp_count']}` (`CP95 UB={cx['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **`audio_decision_sealed_v1` (`{audio_res['n']}`):** Accuracy `{audio_res['accuracy']*100:.2f}%`, Brier `{audio_res['brier']:.5f}`, Families `{audio_res['by_family']}`",
+        f"- **`realworld_multimodal_v2` (`{rw_res['n']}` paired):** Real `{rw_res['real_acc']*100:.2f}%` vs Blank `{rw_res['blank_acc']*100:.2f}%` (Lift `{rw_res['real_minus_blank_lift_pp']:+.2f}pp`, Flip `{rw_res['flip_rate']*100:.1f}%`) vs Swap `{rw_res['swap_acc']*100:.2f}%` (Lift `{rw_res['real_minus_swap_lift_pp']:+.2f}pp`)",
+    ]
+    return "\n".join(md_lines) + "\n"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt-dir", type=Path, required=True)
@@ -1153,7 +1361,13 @@ def main() -> int:
         "--allow-diagnostic-recarve",
         action="store_true",
         default=False,
-        help="Allow unverified diagnostic Photo Box dev split/re-carve (marks cert_valid=False; certification still fails closed).",
+        help="Allow unverified diagnostic Photo Box dev split/re-carve (photo_provenance_status=DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT; HOLD_DO_NOT_PROMOTE).",
+    )
+    ap.add_argument(
+        "--require-promotion-eligible",
+        action="store_true",
+        default=False,
+        help="Exit with code 2 unless promotion_verdict == PROMOTE_ELIGIBLE.",
     )
     ap.add_argument("--fit-calibrators", action="store_true", default=False)
     ap.add_argument("--out-json", type=Path, required=True)
@@ -1247,15 +1461,25 @@ def main() -> int:
         graft, tokenizer, eg2_proc, args.cert_dir / "realworld_multimodal_v2" / "manifest.jsonl", device=dev, label=args.model_label
     )
 
-    photo_cert_ok = True if photo_dev_xfer is None else (
-        bool(photo_dev_xfer.get("cert_valid", False))
-        and not bool(photo_dev_xfer.get("diagnostic_only_unverified_split", True))
+    verdicts = build_graft_eval_verdicts(
+        inv=inv,
+        fixed1k_res=fixed1k_res,
+        real_meta=real_meta,
+        photo_dev_xfer=photo_dev_xfer,
+        proc_meta=proc_meta,
+        proc_xfer=proc_xfer,
+        audio_res=audio_res,
+        rw_res=rw_res,
     )
-    cert_pass = bool(inv["inventory_ok"] and fixed1k_res["parity_pass"] and photo_cert_ok)
     report = {
-        "schema_version": "herb_150m_ge2_graft_cert_v1",
+        "schema_version": "herb_150m_ge2_graft_cert_v2",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "cert_pass": cert_pass,
+        "structural_checks_pass": verdicts["structural_checks_pass"],
+        "photo_provenance_status": verdicts["photo_provenance_status"],
+        "promotion_verdict": verdicts["promotion_verdict"],
+        "promotion_eligible": verdicts["promotion_eligible"],
+        "promotion_blockers": verdicts["promotion_blockers"],
+        "promotion_gates": verdicts["promotion_gates"],
         "model_label": args.model_label,
         "checkpoint_dir": str(args.ckpt_dir),
         "safetensors_inventory": inv,
@@ -1273,39 +1497,16 @@ def main() -> int:
         "realworld_multimodal_v2": rw_res,
     }
 
-    rb = real_meta["raw_metrics"]
-    rx = real_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
-    rx_p_str = ""
-    if photo_dev_xfer is not None:
-        rxp = photo_dev_xfer["tau_photo_dev_0fp_summary"]
-        prov_tag = "CERTIFIED" if photo_cert_ok else "DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT"
-        rx_p_str = (
-            f" | `tau_photo_dev_0fp` [{prov_tag}] (`{rxp['threshold_logit']:.3f}`) "
-            f"PresentRecall@IoU50 `{rxp['present_recall_iou50']*100:.2f}%`, "
-            f"PresentAccept `{rxp['present_accept_rate']*100:.2f}%`, "
-            f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
-        )
-    pb = proc_meta["raw_metrics"]
-    px = proc_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
-    cx = comb_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
-    md_lines = [
-        f"# Single-Checkpoint Graft Eval Receipt — `{args.model_label}`",
-        "",
-        f"- **Timestamp:** `{report['timestamp_utc']}` | **Cert Pass:** `{cert_pass}` | **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`, `has_mm_head={inv['has_mm_head']}`)",
-        f"- **`fixed-1k` Pure-Text Bit-Invariance (`{fixed1k_res['rows_checked']}` rows, `{fixed1k_res['questions_checked']}` Qs):** `max_raw_diff={fixed1k_res['max_abs_diff_raw_logits']}`, `max_cal_diff={fixed1k_res['max_abs_diff_calibrated_logits']}`, `max_prob_diff={fixed1k_res['max_abs_diff_probs']}`, `cobatch_max_diff={fixed1k_res['cobatched_pure_text_max_abs_diff_probs']}`, `top1_agree={fixed1k_res['exact_top1_agreement']*100:.2f}%` (`parity_pass={fixed1k_res['parity_pass']}`)",
-        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`){rx_p_str}",
-        f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{px['gated_acc50']*100:.2f}%`, Absent FP `{px['absent_fp_count']}` (`CP95 UB={px['absent_fp_cp95_upper']*100:.2f}%`)",
-        f"- **Combined Box (`tau_dev_0fp`):** Gated Acc@50 `{cx['gated_acc50']*100:.2f}%`, Absent FP `{cx['absent_fp_count']}` (`CP95 UB={cx['absent_fp_cp95_upper']*100:.2f}%`)",
-        f"- **`audio_decision_sealed_v1` (`{audio_res['n']}`):** Accuracy `{audio_res['accuracy']*100:.2f}%`, Brier `{audio_res['brier']:.5f}`, Families `{audio_res['by_family']}`",
-        f"- **`realworld_multimodal_v2` (`{rw_res['n']}` paired):** Real `{rw_res['real_acc']*100:.2f}%` vs Blank `{rw_res['blank_acc']*100:.2f}%` (Lift `{rw_res['real_minus_blank_lift_pp']:+.2f}pp`, Flip `{rw_res['flip_rate']*100:.1f}%`) vs Swap `{rw_res['swap_acc']*100:.2f}%` (Lift `{rw_res['real_minus_swap_lift_pp']:+.2f}pp`)",
-    ]
-    md_text = "\n".join(md_lines) + "\n"
+    md_text = format_graft_eval_markdown(report)
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_md.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     args.out_md.write_text(md_text, encoding="utf-8")
     print(md_text, flush=True)
-    return 0 if cert_pass else 2
+
+    prov_ok = verdicts["photo_provenance_status"] in ("VERIFIED", "MISSING_OR_NOT_RUN")
+    gate_ok = (not args.require_promotion_eligible) or bool(verdicts["promotion_eligible"])
+    return 0 if (verdicts["structural_checks_pass"] and prov_ok and gate_ok) else 2
 
 
 if __name__ == "__main__":
