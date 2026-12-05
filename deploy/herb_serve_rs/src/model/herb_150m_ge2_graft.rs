@@ -331,6 +331,7 @@ impl Herb150mGe2GraftMedia {
 pub struct Herb150mGe2GraftLoaded {
     pub backbone: UltrabertBackbone,
     pub head: HybridSetAttentionHead,
+    pub mm_head: Option<HybridSetAttentionHead>,
     pub media: Herb150mGe2GraftMedia,
     pub box_head_v3: Option<SpatialBoxHeadV3>,
     pub modality_lora_loaded: bool,
@@ -420,6 +421,21 @@ impl Herb150mGe2GraftLoaded {
         let head = HybridSetAttentionHead::load(&cfg.head_config, head_vb, device)
             .context("loading graft HybridSetAttentionHead")?;
 
+        let has_mm_weights = vb_f32.contains_tensor("mm_head.lin_readout.weight");
+        if cfg.has_mm_head && !has_mm_weights {
+            anyhow::bail!(
+                "herb_150m_ge2_graft config has_mm_head=true but mm_head.lin_readout.weight is missing"
+            );
+        }
+        let mm_head = if has_mm_weights {
+            Some(
+                HybridSetAttentionHead::load(&cfg.head_config, vb_f32.pp("mm_head"), device)
+                    .context("loading graft multimodal mm_head")?,
+            )
+        } else {
+            None
+        };
+
         let vision_model = Eg2VisionModel::load_tower_only(&cfg.vision_config, vb.pp("gemma4_vision"))
             .context("loading graft gemma4_vision")?;
         let vision_proj = GraftProjector::load(
@@ -501,6 +517,7 @@ impl Herb150mGe2GraftLoaded {
         Ok(Self {
             backbone,
             head,
+            mm_head,
             media: Herb150mGe2GraftMedia {
                 vision_model,
                 audio_model,
@@ -1195,15 +1212,13 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_python_save_pretrained_cross_language_load_and_numeric_parity() -> Result<()> {
-        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/herb_150m_ge2_graft_py_export");
-        let text_dir = fixture_root.join("text_ref");
-        let graft_dir = fixture_root.join("graft");
-        let ref_json: Value = serde_json::from_str(&std::fs::read_to_string(
-            fixture_root.join("reference_outputs.json"),
-        )?)?;
+    fn assert_python_save_pretrained_parity(
+        text_dir: &Path,
+        graft_dir: &Path,
+        ref_json_path: &Path,
+        expect_mm_head: bool,
+    ) -> Result<()> {
+        let ref_json: Value = serde_json::from_str(&std::fs::read_to_string(ref_json_path)?)?;
 
         let text_engine = HerbEngine::load(
             text_dir.to_str().unwrap(),
@@ -1230,6 +1245,7 @@ mod tests {
             false,
         )?;
         assert_eq!(graft_engine.model_family, ModelFamily::Herb150mGe2Graft);
+        assert_eq!(graft_engine.mm_head.is_some(), expect_mm_head);
         let graft_media = graft_engine
             .graft_media
             .as_ref()
@@ -1444,5 +1460,31 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_python_save_pretrained_cross_language_load_and_numeric_parity() -> Result<()> {
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/herb_150m_ge2_graft_py_export");
+        assert_python_save_pretrained_parity(
+            &fixture_root.join("text_ref"),
+            &fixture_root.join("graft"),
+            &fixture_root.join("reference_outputs.json"),
+            false,
+        )
+    }
+
+    #[test]
+    fn test_python_v2_mm_head_save_pretrained_load_and_numeric_parity() -> Result<()> {
+        let v1_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/herb_150m_ge2_graft_py_export");
+        let v2_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/herb_150m_ge2_graft_v2_py_export");
+        assert_python_save_pretrained_parity(
+            &v1_root.join("text_ref"),
+            &v2_root.join("graft"),
+            &v2_root.join("reference_outputs.json"),
+            true,
+        )
     }
 }
