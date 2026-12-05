@@ -1677,11 +1677,20 @@ class Herb150mGe2Graft(nn.Module):
         device: torch.device | str = "cpu",
         dtype: torch.dtype | None = None,
         strict: bool = True,
+        has_mm_head: bool | None = None,
         backbone_factory: Callable[[Herb150mGe2GraftConfig], nn.Module] | None = None,
         vision_factory: Callable[[Herb150mGe2GraftConfig], nn.Module] | None = None,
         audio_factory: Callable[[Herb150mGe2GraftConfig], nn.Module] | None = None,
     ) -> "Herb150mGe2Graft":
-        """Reconstruct unified ``Herb150mGe2Graft`` offline from ONE checkpoint directory."""
+        """Reconstruct unified ``Herb150mGe2Graft`` offline from ONE checkpoint directory.
+
+        When ``has_mm_head=True`` is passed while loading a v1 checkpoint lacking
+        ``mm_head.*`` weights, instantiates ``mm_head`` and initializes it cleanly
+        from the loaded pure-text ``head`` (while failing closed on any other strict
+        missing/unexpected state-dict mismatch). When ``has_mm_head=False`` and the
+        checkpoint already contains ``mm_head.*`` weights under ``strict=True``, raises
+        ``ValueError`` instead of silently ignoring active weights.
+        """
         ckpt = Path(ckpt_dir)
         cfg_path = ckpt / "config.json"
         if not cfg_path.is_file():
@@ -1724,10 +1733,22 @@ class Herb150mGe2Graft(nn.Module):
             raise FileNotFoundError(f"Missing unified model.safetensors in {ckpt}")
         sd = load_file(str(sd_path), device="cpu")
         has_mm_weights = any(k.startswith("mm_head.") for k in sd)
-        if not has_mm_weights:
+
+        upgrade_v1_to_mm_head = False
+        if has_mm_head is False:
+            if has_mm_weights and strict:
+                raise ValueError(
+                    f"Checkpoint {ckpt} contains mm_head.* weights; cannot load strictly with has_mm_head=False"
+                )
             cfg.has_mm_head = False
-        elif has_mm_weights and not cfg.has_mm_head:
+        elif has_mm_head is True:
             cfg.has_mm_head = True
+            upgrade_v1_to_mm_head = not has_mm_weights
+        else:
+            if not has_mm_weights:
+                cfg.has_mm_head = False
+            elif has_mm_weights and not cfg.has_mm_head:
+                cfg.has_mm_head = True
 
         model = cls(
             cfg,
@@ -1736,7 +1757,18 @@ class Herb150mGe2Graft(nn.Module):
             gemma4_audio=aud_enc,
             attach_lora=True,
         )
-        model.load_state_dict(sd, strict=strict)
+        if upgrade_v1_to_mm_head:
+            incompat = model.load_state_dict(sd, strict=False)
+            if strict:
+                non_mm_missing = [k for k in incompat.missing_keys if not k.startswith("mm_head.")]
+                if non_mm_missing or incompat.unexpected_keys:
+                    raise RuntimeError(
+                        "v1->v2 mm_head upgrade failed strict state_dict verification: "
+                        f"missing={non_mm_missing}, unexpected={incompat.unexpected_keys}"
+                    )
+            model.init_mm_head_from_text_head()
+        else:
+            model.load_state_dict(sd, strict=strict)
         model.modality_cal.sync_to_config(model.config)
         return cast_graft_precision(model, device=device, backbone_dtype=dtype)
 

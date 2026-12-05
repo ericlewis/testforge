@@ -1421,3 +1421,259 @@ def test_fixed1k_parity_verifier_fails_closed_on_nan_empty_and_missing_cobatch(
         graft, tok, herb150m_dir=tmp_path, fixed1k_path=valid_path, device=torch.device("cpu"), cobatch_media_payloads=media_payloads
     )
     assert nan_rep["non_finite_count"] >= 1 and nan_rep["parity_pass"] is False
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_v1_init_ckpt_upgrades_cleanly_to_mm_head_and_rejects_mismatch(tmp_path: Path) -> None:
+    """Verify `--init-ckpt` v1 -> `--has-mm-head` upgrades cleanly from `self.head` and fails closed on mismatch."""
+    from safetensors.torch import load_file, save_file
+
+    graft, _, _ = _build_tiny_graft(seed=909)
+    ckpt_v1 = graft.save_pretrained(tmp_path / "v1_ckpt")
+    cfg = json.loads((ckpt_v1 / "config.json").read_text(encoding="utf-8"))
+    cfg["has_mm_head"] = False
+    (ckpt_v1 / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    sd_raw = load_file(str(ckpt_v1 / "model.safetensors"))
+    sd_v1 = {k: v for k, v in sd_raw.items() if not k.startswith("mm_head.")}
+    save_file(sd_v1, str(ckpt_v1 / "model.safetensors"))
+
+    re_up = Herb150mGe2Graft.from_pretrained(
+        ckpt_v1,
+        device="cpu",
+        has_mm_head=True,
+        backbone_factory=lambda _c: _MiniUltrabertModel(_MiniUltrabertConfig()),
+        vision_factory=lambda c: _MiniGemma4Vision(vis_dim=c.vision_hidden_size, in_dim=12, pooling_k=c.vision_pooling_kernel_size),
+        audio_factory=lambda c: _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=c.audio_output_dim),
+    )
+    assert re_up.config.has_mm_head is True
+    assert re_up.mm_head is not None
+    head_sd = re_up.head.state_dict()
+    mm_sd = re_up.mm_head.state_dict()
+    assert set(head_sd.keys()) == set(mm_sd.keys()) and len(mm_sd) > 0
+    for k, hv in head_sd.items():
+        assert torch.equal(mm_sd[k], hv), f"mm_head.{k} was not initialized from self.head.{k}"
+
+    for st in ("stage1_projector", "stage2_modality_lora"):
+        re_up.configure_training_stage(st)
+        pgs = re_up.build_optimizer_param_groups(lr_mm_head=1e-3)
+        opt_ids = {id(p) for g in pgs for p in g["params"]}
+        assert all(id(p) in opt_ids and p.requires_grad for p in re_up.mm_head.parameters())
+        assert all((id(p) not in opt_ids) and (not p.requires_grad) for p in re_up.head.parameters())
+
+    # Strict failure when v2 checkpoint with mm_head.* is loaded with has_mm_head=False
+    ckpt_v2 = graft.save_pretrained(tmp_path / "v2_ckpt")
+    with pytest.raises(ValueError, match="contains mm_head"):
+        Herb150mGe2Graft.from_pretrained(
+            ckpt_v2,
+            device="cpu",
+            has_mm_head=False,
+            strict=True,
+            backbone_factory=lambda _c: _MiniUltrabertModel(_MiniUltrabertConfig()),
+            vision_factory=lambda c: _MiniGemma4Vision(vis_dim=c.vision_hidden_size, in_dim=12, pooling_k=c.vision_pooling_kernel_size),
+            audio_factory=lambda c: _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=c.audio_output_dim),
+        )
+
+    # Strict failure on corrupt v1 checkpoint missing unrelated keys even when upgrading mm_head
+    bad_v1_dir = tmp_path / "bad_v1_ckpt"
+    bad_v1_dir.mkdir()
+    (bad_v1_dir / "config.json").write_text((ckpt_v1 / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    save_file({k: v for k, v in sd_v1.items() if not k.startswith("vision_proj.")}, str(bad_v1_dir / "model.safetensors"))
+    with pytest.raises(RuntimeError, match="strict state_dict verification"):
+        Herb150mGe2Graft.from_pretrained(
+            bad_v1_dir,
+            device="cpu",
+            has_mm_head=True,
+            strict=True,
+            backbone_factory=lambda _c: _MiniUltrabertModel(_MiniUltrabertConfig()),
+            vision_factory=lambda c: _MiniGemma4Vision(vis_dim=c.vision_hidden_size, in_dim=12, pooling_k=c.vision_pooling_kernel_size),
+            audio_factory=lambda c: _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=c.audio_output_dim),
+        )
+
+
+def test_box_hard_neg_swap_removed_from_cli_and_plan() -> None:
+    """Verify invalid cross-row ID-only Photo Box donor swap flag is permanently removed."""
+    parser = graft_cli.build_arg_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--box-hard-neg-swap-prob", "0.15"])
+    args = parser.parse_args(["--plan-only"])
+    plan = graft_cli._build_plan_dict(args)
+    assert plan["regularizers"]["box_donor_swap_enabled"] is False
+    assert "box_hard_neg_swap_prob" not in json.dumps(plan)
+
+
+def test_photo_box_disjoint_partition_groups_by_scene_coco_and_media_sha(tmp_path: Path) -> None:
+    """Verify scene/COCO family and byte-identical media never straddle Photo Box train and dev splits."""
+    rows: list[dict[str, Any]] = []
+    # Family 101 has both present and absent sharing coco_image_id -> MUST stay together
+    sc_101_a = tmp_path / "sc_101_a.bin"
+    sc_101_b = tmp_path / "sc_101_b.bin"
+    sc_101_a.write_bytes(b"SCENE_101_A_BYTES")
+    sc_101_b.write_bytes(b"SCENE_101_B_BYTES")
+    ex_101_pos = tmp_path / "ex_101_pos.bin"
+    ex_101_neg = tmp_path / "ex_101_neg.bin"
+    ex_101_pos.write_bytes(b"EX_101_POS")
+    ex_101_neg.write_bytes(b"EX_101_NEG")
+    rows.append({"id": "r_101_pos", "coco_image_id": 101, "present": True, "gt_box": [0.1, 0.1, 0.4, 0.4], "image_paths": [str(sc_101_a), str(ex_101_pos)]})
+    rows.append({"id": "r_101_neg", "coco_image_id": 101, "present": False, "gt_box": None, "image_paths": [str(sc_101_b), str(ex_101_neg)]})
+
+    # Two distinct filenames sharing IDENTICAL scene bytes -> MUST stay together
+    dup_bytes = b"IDENTICAL_SCENE_PAYLOAD_999"
+    for tag, pres in (("dup0", True), ("dup1", False)):
+        sp = tmp_path / f"{tag}_scene.bin"
+        ep = tmp_path / f"{tag}_ex.bin"
+        sp.write_bytes(dup_bytes)
+        ep.write_bytes(f"EX_{tag}".encode())
+        rows.append({"id": f"r_{tag}", "present": pres, "gt_box": [0.2, 0.2, 0.5, 0.5] if pres else None, "image_paths": [str(sp), str(ep)]})
+
+    # 8 additional distinct scenes (4 pos, 4 neg)
+    for k in range(8):
+        sp = tmp_path / f"uniq_sc_{k}.bin"
+        ep = tmp_path / f"uniq_ex_{k}.bin"
+        sp.write_bytes(f"UNIQ_SC_{k}".encode())
+        ep.write_bytes(f"UNIQ_EX_{k}".encode())
+        pres = (k % 2 == 0)
+        rows.append({"id": f"r_uniq_{k}", "coco_image_id": 1000 + k, "present": pres, "gt_box": [0.1, 0.1, 0.3, 0.3] if pres else None, "image_paths": [str(sp), str(ep)]})
+
+    train_rows, dev_rows, audit = graft_cli.partition_photo_box_train_dev_disjoint(
+        rows, dev_pos=2, dev_neg=2, seed=20261219, base_dir=tmp_path
+    )
+    assert audit["disjoint_ok"] is True
+    assert audit["overlap_family_key_count"] == 0
+    assert audit["overlap_media_sha256_count"] == 0
+    assert len(train_rows) + len(dev_rows) == len(rows)
+
+    train_ids = {r["id"] for r in train_rows}
+    dev_ids = {r["id"] for r in dev_rows}
+    assert ("r_101_pos" in dev_ids) == ("r_101_neg" in dev_ids)
+    assert ("r_dup0" in dev_ids) == ("r_dup1" in dev_ids)
+    assert train_ids.isdisjoint(dev_ids)
+
+    # Leakage verification raises cleanly when shared scene bytes cross splits
+    cert_leak = [{"case_id": "cert_leak_0", "scene_path": str(tmp_path / "leak_copy.bin"), "exemplar_path": str(tmp_path / "uniq_ex_0.bin")}]
+    first_dev_sc = Path(dev_rows[0]["image_paths"][0]).read_bytes()
+    (tmp_path / "leak_copy.bin").write_bytes(first_dev_sc)
+    with pytest.raises(ValueError, match="Photo Box split leakage"):
+        graft_cli.verify_photo_split_disjointness(dev_rows, cert_leak, name_a="dev", name_b="cert", raise_on_overlap=True)
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_eval_photo_box_dev_transfer_frozen_threshold_and_cp95(tmp_path: Path) -> None:
+    """Verify disjoint dev -> frozen `tau_photo_dev_0fp` -> `real_box_cert_v2` recall & CP95 UCB."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    def _mk_rows(prefix: str, n_pos: int, n_neg: int) -> list[dict[str, Any]]:
+        out = []
+        for idx in range(n_pos + n_neg):
+            sc = tmp_path / f"{prefix}_sc_{idx}.bin"
+            ex = tmp_path / f"{prefix}_ex_{idx}.bin"
+            sc.write_bytes(f"{prefix}_SCENE_{idx}".encode())
+            ex.write_bytes(f"{prefix}_EXEMPLAR_{idx}".encode())
+            pres = idx < n_pos
+            out.append(
+                {
+                    "id": f"{prefix}_{idx}",
+                    "coco_image_id": f"{prefix}_{idx}",
+                    "present": pres,
+                    "gt_box": [0.1, 0.1, 0.6, 0.6] if pres else None,
+                    "image_paths": [str(sc), str(ex)],
+                    "state": "<image> <image>",
+                    "question": "Locate target.",
+                }
+            )
+        return out
+
+    train_pq = tmp_path / "photo_train.parquet"
+    dev_pq = tmp_path / "photo_dev.parquet"
+    pq.write_table(pa.Table.from_pylist(_mk_rows("tr", 4, 4)), str(train_pq))
+    pq.write_table(pa.Table.from_pylist(_mk_rows("dev", 10, 10)), str(dev_pq))
+
+    cert_dir = tmp_path / "real_box_cert_v2"
+    cert_dir.mkdir()
+    real_cases = []
+    real_recs = []
+    # 160 present (144 well-calibrated above tau, 16 below) + 320 absent (all strictly below tau -> 0/320 FP)
+    for i in range(480):
+        pres = i < 160
+        sc = cert_dir / f"cert_sc_{i}.bin"
+        ex = cert_dir / f"cert_ex_{i}.bin"
+        sc.write_bytes(f"CERT_SCENE_{i}".encode())
+        ex.write_bytes(f"CERT_EXEMPLAR_{i}".encode())
+        real_cases.append({"case_id": f"cert_{i}", "coco_image_id": f"cert_{i}", "scene_path": str(sc), "exemplar_path": str(ex), "present": pres})
+        if pres:
+            logit = 2.0 if i < 144 else -1.0
+            iou = 0.8 if i < 144 else 0.7
+        else:
+            logit = 0.2
+            iou = 0.0
+        real_recs.append(
+            {
+                "case_id": f"cert_{i}",
+                "present": pres,
+                "difficulty": "easy" if pres else "absent",
+                "iou": iou,
+                "point_in": True if pres else False,
+                "conf_logit": logit,
+                "confidence": 1.0 / (1.0 + math.exp(-logit)),
+                "mask_max": 0.9 if pres else 0.1,
+                "mask_mean": 0.5 if pres else 0.05,
+            }
+        )
+
+    def _mock_dev_scorer(cases: list[dict[str, Any]], _bdir: Path) -> list[dict[str, Any]]:
+        recs = []
+        for c in cases:
+            pres = bool(c["present"])
+            logit = 2.5 if pres else 1.0
+            recs.append(
+                {
+                    "case_id": c["case_id"],
+                    "present": pres,
+                    "difficulty": "photo_dev",
+                    "iou": 0.85 if pres else 0.0,
+                    "point_in": pres,
+                    "conf_logit": logit,
+                    "confidence": 1.0 / (1.0 + math.exp(-logit)),
+                    "mask_max": 0.9 if pres else 0.1,
+                    "mask_mean": 0.5 if pres else 0.05,
+                }
+            )
+        return recs
+
+    xfer = eval_cli.evaluate_photo_box_dev_transfer(
+        photo_box_dev_parquet=dev_pq,
+        photo_box_parquet=train_pq,
+        real_cases=real_cases,
+        real_dir=cert_dir,
+        real_recs=real_recs,
+        scorer_fn=_mock_dev_scorer,
+        dev_pos=10,
+        dev_neg=10,
+    )
+    assert xfer is not None
+    assert xfer["disjointness_audit"]["vs_real_box_cert_v2"]["disjoint_ok"] is True
+    assert xfer["disjointness_audit"]["vs_photo_box_train"]["disjoint_ok"] is True
+    summ = xfer["tau_photo_dev_0fp_summary"]
+    assert summ["threshold_logit"] > 1.0
+    assert summ["absent_fp_count"] == "0/320"
+    assert summ["absent_fp_cp95_upper"] < 0.01
+    assert summ["present_recall_iou50"] == pytest.approx(0.9, abs=1e-4)
+    assert summ["present_accept_rate"] == pytest.approx(0.9, abs=1e-4)
+
+    # Inject cert leakage into dev parquet -> must fail closed!
+    bad_dev = _mk_rows("dev", 5, 5)
+    bad_dev[0]["coco_image_id"] = "cert_0"
+    bad_dev_pq = tmp_path / "bad_photo_dev.parquet"
+    pq.write_table(pa.Table.from_pylist(bad_dev), str(bad_dev_pq))
+    with pytest.raises(ValueError, match="Photo Box split leakage"):
+        eval_cli.evaluate_photo_box_dev_transfer(
+            photo_box_dev_parquet=bad_dev_pq,
+            photo_box_parquet=train_pq,
+            real_cases=real_cases,
+            real_dir=cert_dir,
+            real_recs=real_recs,
+            scorer_fn=_mock_dev_scorer,
+            dev_pos=5,
+            dev_neg=5,
+        )
