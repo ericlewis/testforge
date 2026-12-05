@@ -142,12 +142,83 @@ def _score_unwrapped_ref(
     return {"raw_logits": raw_logits, "calibrated_logits": cal_logits, "probs": probs}
 
 
+@torch.inference_mode()
+def _score_unwrapped_ref_batch(
+    bb: Any,
+    head: HybridSetAttentionHead,
+    cal_a: torch.Tensor,
+    cal_b: torch.Tensor,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    pad_token_id: int = 0,
+) -> dict[str, torch.Tensor]:
+    """Run independent unwrapped ``Herb-150M`` trunk + FP32 head on padded batch ``items``."""
+    dev = next(head.parameters()).device
+    lens = [int(it["input_ids"].shape[-1]) for it in items]
+    max_l = max(lens)
+    bsz = len(items)
+    ids_b = torch.full((bsz, max_l), int(pad_token_id), dtype=torch.long, device=dev)
+    mask_b = torch.zeros((bsz, max_l), dtype=torch.long, device=dev)
+    for bi, it in enumerate(items):
+        l_i = lens[bi]
+        t_id = it["input_ids"][0] if it["input_ids"].ndim == 2 else it["input_ids"]
+        ids_b[bi, :l_i] = t_id.to(device=dev)
+        am = it.get("attention_mask")
+        if am is not None:
+            am_1d = am[0] if am.ndim == 2 else am
+            mask_b[bi, :l_i] = am_1d.to(device=dev)
+        else:
+            mask_b[bi, :l_i] = 1
+
+    out = bb(input_ids=ids_b, attention_mask=mask_b, output_hidden_states=True)
+    hs_tuple = out.hidden_states
+    qt = torch.tensor([int(it["q_type"]) for it in items], dtype=torch.long, device=dev)
+    if head.scalar_mix is not None:
+        captured = {int(i): hs_tuple[int(i) + 1] for i in head.scalar_mix.selected_indices}
+        if not getattr(head.scalar_mix, "per_type", False):
+            mixed = head.scalar_mix(captured).float()
+            seq_for_q = [mixed[bi] for bi in range(bsz)]
+        else:
+            seq_for_q = []
+            for bi in range(bsz):
+                row_cap = {idx: t[bi : bi + 1] for idx, t in captured.items()}
+                seq_for_q.append(head.scalar_mix(row_cap, q_types=qt[bi : bi + 1]).float()[0])
+    else:
+        lf = out.last_hidden_state.float()
+        seq_for_q = [lf[bi] for bi in range(bsz)]
+
+    h_dim = int(seq_for_q[0].shape[-1])
+    max_k = max(len(it["option_spans"]) for it in items)
+    q_vecs = torch.zeros((bsz, h_dim), dtype=torch.float32, device=dev)
+    o_vecs = torch.zeros((bsz, max_k, h_dim), dtype=torch.float32, device=dev)
+    opt_mask = torch.zeros((bsz, max_k), dtype=torch.bool, device=dev)
+    q_num_opts = torch.zeros((bsz,), dtype=torch.long, device=dev)
+    for bi, it in enumerate(items):
+        q_vecs[bi] = head.span_pool.pool_spans(seq_for_q[bi], [it["question_span"]], role="question")[0]
+        o_s = list(it["option_spans"])
+        k_i = len(o_s)
+        q_num_opts[bi] = k_i
+        o_vecs[bi, :k_i] = head.span_pool.pool_spans(seq_for_q[bi], o_s, role="option")
+        opt_mask[bi, :k_i] = True
+
+    raw_logits = head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
+    k_clamp = q_num_opts.float().clamp_min(2.0)
+    log_t = (cal_a[qt] + cal_b[qt] * torch.log(k_clamp / 2.0)).clamp(-2.5, 2.5)
+    cal_logits = (raw_logits.float() / torch.exp(log_t).view(-1, 1)).masked_fill(~opt_mask, -1e9)
+    probs = F.softmax(cal_logits, dim=-1) * opt_mask.float()
+    return {"raw_logits": raw_logits, "calibrated_logits": cal_logits, "probs": probs, "opt_mask": opt_mask}
+
+
 def verify_safetensors_inventory(ckpt_dir: Path) -> dict[str, Any]:
     sf_path = ckpt_dir / "model.safetensors"
+    cfg_path = ckpt_dir / "config.json"
+    cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
     with safe_open(str(sf_path), framework="pt") as fh:
         keys = list(fh.keys())
     counts = collections.Counter(k.split(".")[0] for k in keys)
-    required = ("backbone", "gemma4_vision", "gemma4_audio", "vision_proj", "audio_proj", "box_head", "modality_cal", "head")
+    required = ["backbone", "gemma4_vision", "gemma4_audio", "vision_proj", "audio_proj", "box_head", "modality_cal", "head"]
+    if bool(cfg_raw.get("has_mm_head")):
+        required.append("mm_head")
     missing = [p for p in required if counts.get(p, 0) == 0]
     return {
         "single_safetensors_file": str(sf_path),
@@ -155,6 +226,7 @@ def verify_safetensors_inventory(ckpt_dir: Path) -> dict[str, Any]:
         "total_tensors": len(keys),
         "prefix_counts": dict(sorted(counts.items())),
         "missing_required_prefixes": missing,
+        "has_mm_head": bool(cfg_raw.get("has_mm_head")),
         "inventory_ok": len(missing) == 0,
     }
 
@@ -169,12 +241,14 @@ def verify_fixed1k_pure_text_invariance(
     device: torch.device,
     max_seq_len: int = 2048,
     eg2_proc: Any | None = None,
+    cobatch_media_payloads: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Prove 0.000000 max abs diff across all 1,000 ``fixed-1k`` rows + co-batched invariance."""
+    """Fail-closed verifier: 0.000000 max abs diff across all rows + co-batched isolation & ref parity."""
     ref_bb, ref_head, ref_ca, ref_cb = _load_independent_herb150m_ref(herb150m_dir, device=device)
 
     rows: list[dict[str, Any]] = []
-    with gzip.open(fixed1k_path, "rt", encoding="utf-8") as fh:
+    opener = gzip.open if str(fixed1k_path).endswith(".gz") else open
+    with opener(fixed1k_path, "rt", encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
                 rows.append(json.loads(line))
@@ -185,13 +259,16 @@ def verify_fixed1k_pure_text_invariance(
     exact_top1_matches = 0
     total_questions = 0
     rows_checked = 0
+    rows_skipped = 0
+    questions_skipped = 0
+    non_finite_count = 0
     cobatch_sample_items: list[dict[str, Any]] = []
-    cobatch_ref_probs: list[torch.Tensor] = []
 
     t0 = time.perf_counter()
     for r in rows:
         qs = r.get("questions") or {}
         if not isinstance(qs, Mapping) or not qs:
+            rows_skipped += 1
             continue
         state_val = r.get("state")
         state_s = json.dumps(state_val, ensure_ascii=False, sort_keys=True) if isinstance(state_val, (dict, list)) else str(state_val or "")
@@ -204,6 +281,7 @@ def verify_fixed1k_pure_text_invariance(
                 crit = {"false": "No / False", "true": "Yes / True"}
             pairs = ordered_option_pairs(crit or {}, kind)
             if len(pairs) < 2:
+                questions_skipped += 1
                 continue
             q_txt = str(qspec.get("instructions") or qid)
             ids, q_sp, o_sps, _ = _tokenize_decision_sequence(
@@ -239,13 +317,27 @@ def verify_fixed1k_pure_text_invariance(
                 q_type=qt_int,
             )
 
-            d_raw = float((g_out["raw_logits"].float() - r_out["raw_logits"].float()).abs().max().item())
-            d_cal = float((g_out["calibrated_logits"].float() - r_out["calibrated_logits"].float()).abs().max().item())
-            d_prob = float((g_out["probs"].float() - r_out["probs"].float()).abs().max().item())
+            k_opt = len(pairs)
+            finite_ok = (
+                bool(torch.isfinite(g_out["raw_logits"][0, :k_opt]).all().item())
+                and bool(torch.isfinite(g_out["calibrated_logits"][0, :k_opt]).all().item())
+                and bool(torch.isfinite(g_out["probs"][0, :k_opt]).all().item())
+                and bool(torch.isfinite(r_out["raw_logits"][0, :k_opt]).all().item())
+                and bool(torch.isfinite(r_out["calibrated_logits"][0, :k_opt]).all().item())
+                and bool(torch.isfinite(r_out["probs"][0, :k_opt]).all().item())
+            )
+            if not finite_ok:
+                non_finite_count += 1
+                total_questions += 1
+                continue
+
+            d_raw = float((g_out["raw_logits"][0, :k_opt].float() - r_out["raw_logits"][0, :k_opt].float()).abs().max().item())
+            d_cal = float((g_out["calibrated_logits"][0, :k_opt].float() - r_out["calibrated_logits"][0, :k_opt].float()).abs().max().item())
+            d_prob = float((g_out["probs"][0, :k_opt].float() - r_out["probs"][0, :k_opt].float()).abs().max().item())
             max_raw_diff = max(max_raw_diff, d_raw)
             max_cal_diff = max(max_cal_diff, d_cal)
             max_prob_diff = max(max_prob_diff, d_prob)
-            if int(g_out["probs"][0].argmax().item()) == int(r_out["probs"][0].argmax().item()):
+            if int(g_out["probs"][0, :k_opt].argmax().item()) == int(r_out["probs"][0, :k_opt].argmax().item()):
                 exact_top1_matches += 1
             total_questions += 1
 
@@ -259,7 +351,6 @@ def verify_fixed1k_pure_text_invariance(
                         "q_type": qt_int,
                     }
                 )
-                cobatch_ref_probs.append(r_out["probs"][0].detach().clone())
 
         if rows_checked % 200 == 0 or rows_checked == len(rows):
             print(
@@ -270,11 +361,33 @@ def verify_fixed1k_pure_text_invariance(
     elapsed = time.perf_counter() - t0
 
     # Mixed co-batch invariance: interleave pure-text items with real vision & audio payloads!
-    cobatch_max_diff = 0.0
-    if eg2_proc is not None and len(cobatch_sample_items) >= 2:
+    cobatch_checked = False
+    cobatch_max_diff = float("inf")
+    cobatch_ref_raw_diff = float("inf")
+    cobatch_ref_cal_diff = float("inf")
+    cobatch_ref_prob_diff = float("inf")
+    cobatch_non_finite = 0
+
+    media_vis: dict[str, Any] | None = None
+    media_aud: dict[str, Any] | None = None
+    if cobatch_media_payloads is not None:
+        media_vis, media_aud = cobatch_media_payloads
+    elif eg2_proc is not None:
         dummy_img = Image.new("RGB", (224, 224), color=(120, 140, 160))
         img_enc = eg2_proc.image_processor(images=[dummy_img], return_tensors="pt")
         aud_enc = eg2_proc.feature_extractor([np.zeros(16000, dtype=np.float32)], sampling_rate=16000, return_tensors="pt")
+        m_dtype = next(graft.backbone.parameters()).dtype
+        media_vis = {
+            "pixel_values": img_enc["pixel_values"].to(device=device, dtype=m_dtype),
+            "image_position_ids": img_enc["image_position_ids"].to(device=device),
+        }
+        media_aud = {
+            "input_features": aud_enc["input_features"].to(device=device, dtype=m_dtype),
+            "input_features_mask": aud_enc["input_features_mask"].to(device=device),
+        }
+
+    if media_vis is not None and media_aud is not None and len(cobatch_sample_items) >= 2:
+        cobatch_checked = True
         mixed_items: list[dict[str, Any]] = [
             cobatch_sample_items[0],
             {
@@ -282,8 +395,7 @@ def verify_fixed1k_pure_text_invariance(
                 "question_span": cobatch_sample_items[1]["question_span"],
                 "option_spans": cobatch_sample_items[1]["option_spans"],
                 "q_type": cobatch_sample_items[1]["q_type"],
-                "pixel_values": img_enc["pixel_values"].to(device=device, dtype=torch.bfloat16),
-                "image_position_ids": img_enc["image_position_ids"].to(device=device),
+                **media_vis,
             },
             cobatch_sample_items[1],
             {
@@ -291,32 +403,92 @@ def verify_fixed1k_pure_text_invariance(
                 "question_span": cobatch_sample_items[0]["question_span"],
                 "option_spans": cobatch_sample_items[0]["option_spans"],
                 "q_type": cobatch_sample_items[0]["q_type"],
-                "input_features": aud_enc["input_features"].to(device=device, dtype=torch.bfloat16),
-                "input_features_mask": aud_enc["input_features_mask"].to(device=device),
+                **media_aud,
             },
         ]
         cb_out = graft.forward_cobatched_decisions(mixed_items, apply_calibration=True)
         pure_alone = graft.forward_cobatched_decisions([cobatch_sample_items[0], cobatch_sample_items[1]], apply_calibration=True)
+        pad_id = int(getattr(getattr(graft.backbone, "config", None), "pad_token_id", 0) or 0)
+        ref_batch = _score_unwrapped_ref_batch(
+            ref_bb, ref_head, ref_ca, ref_cb, [cobatch_sample_items[0], cobatch_sample_items[1]], pad_token_id=pad_id
+        )
+
+        cobatch_max_diff = 0.0
+        cobatch_ref_raw_diff = 0.0
+        cobatch_ref_cal_diff = 0.0
+        cobatch_ref_prob_diff = 0.0
         for pure_pos, standalone_pos in ((0, 0), (2, 1)):
-            k_opt = cobatch_ref_probs[standalone_pos].shape[-1]
-            diff = float((cb_out["probs"][pure_pos, :k_opt].float() - pure_alone["probs"][standalone_pos, :k_opt].float()).abs().max().item())
-            cobatch_max_diff = max(cobatch_max_diff, diff)
+            k_opt = len(cobatch_sample_items[standalone_pos]["option_spans"])
+            cb_finite = (
+                bool(torch.isfinite(cb_out["raw_logits"][pure_pos, :k_opt]).all().item())
+                and bool(torch.isfinite(cb_out["calibrated_logits"][pure_pos, :k_opt]).all().item())
+                and bool(torch.isfinite(cb_out["probs"][pure_pos, :k_opt]).all().item())
+                and bool(torch.isfinite(ref_batch["raw_logits"][standalone_pos, :k_opt]).all().item())
+                and bool(torch.isfinite(ref_batch["calibrated_logits"][standalone_pos, :k_opt]).all().item())
+                and bool(torch.isfinite(ref_batch["probs"][standalone_pos, :k_opt]).all().item())
+            )
+            if not cb_finite:
+                cobatch_non_finite += 1
+                continue
+            cobatch_max_diff = max(
+                cobatch_max_diff,
+                float((cb_out["probs"][pure_pos, :k_opt].float() - pure_alone["probs"][standalone_pos, :k_opt].float()).abs().max().item()),
+            )
+            cobatch_ref_raw_diff = max(
+                cobatch_ref_raw_diff,
+                float((cb_out["raw_logits"][pure_pos, :k_opt].float() - ref_batch["raw_logits"][standalone_pos, :k_opt].float()).abs().max().item()),
+            )
+            cobatch_ref_cal_diff = max(
+                cobatch_ref_cal_diff,
+                float((cb_out["calibrated_logits"][pure_pos, :k_opt].float() - ref_batch["calibrated_logits"][standalone_pos, :k_opt].float()).abs().max().item()),
+            )
+            cobatch_ref_prob_diff = max(
+                cobatch_ref_prob_diff,
+                float((cb_out["probs"][pure_pos, :k_opt].float() - ref_batch["probs"][standalone_pos, :k_opt].float()).abs().max().item()),
+            )
 
     del ref_bb, ref_head
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
+    coverage_ok = (len(rows) > 0 and rows_checked == len(rows) and rows_skipped == 0 and total_questions > 0 and questions_skipped == 0)
+    finite_pass = (non_finite_count == 0 and cobatch_non_finite == 0)
+    cobatch_ok = (
+        cobatch_checked
+        and cobatch_max_diff == 0.0
+        and cobatch_ref_raw_diff == 0.0
+        and cobatch_ref_cal_diff == 0.0
+        and cobatch_ref_prob_diff == 0.0
+    )
+    parity_pass = bool(
+        coverage_ok
+        and finite_pass
+        and cobatch_ok
+        and max_raw_diff == 0.0
+        and max_cal_diff == 0.0
+        and max_prob_diff == 0.0
+    )
+
     return {
         "rows_total": len(rows),
         "rows_checked": rows_checked,
+        "rows_skipped": rows_skipped,
         "questions_checked": total_questions,
+        "questions_skipped": questions_skipped,
+        "non_finite_count": non_finite_count,
+        "cobatch_non_finite_count": cobatch_non_finite,
+        "coverage_ok": coverage_ok,
+        "cobatch_checked": cobatch_checked,
         "max_abs_diff_raw_logits": max_raw_diff,
         "max_abs_diff_calibrated_logits": max_cal_diff,
         "max_abs_diff_probs": max_prob_diff,
         "cobatched_pure_text_max_abs_diff_probs": cobatch_max_diff,
-        "exact_top1_agreement": round(exact_top1_matches / max(1, total_questions), 6),
+        "cobatched_ref_max_diff_raw_logits": cobatch_ref_raw_diff,
+        "cobatched_ref_max_diff_calibrated_logits": cobatch_ref_cal_diff,
+        "cobatched_ref_max_diff_probs": cobatch_ref_prob_diff,
+        "exact_top1_agreement": round(exact_top1_matches / max(1, total_questions), 6) if total_questions > 0 else 0.0,
         "elapsed_s": round(elapsed, 2),
-        "parity_pass": (max_raw_diff == 0.0 and max_cal_diff == 0.0 and max_prob_diff == 0.0 and cobatch_max_diff == 0.0),
+        "parity_pass": parity_pass,
     }
 
 
@@ -763,6 +935,7 @@ def main() -> int:
     ap.add_argument("--audio-sealed-dir", type=Path, required=True)
     ap.add_argument("--vqa-kd-parquet", type=Path, default=None)
     ap.add_argument("--audio-train-parquet", type=Path, default=None)
+    ap.add_argument("--photo-box-parquet", type=Path, default=None)
     ap.add_argument("--fit-calibrators", action="store_true", default=False)
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--out-md", type=Path, required=True)
@@ -813,6 +986,42 @@ def main() -> int:
     _, real_recs, real_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev)
     real_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(dev_recs, real_recs))
 
+    photo_dev_xfer: dict[str, Any] | None = None
+    if args.photo_box_parquet is not None and args.photo_box_parquet.is_file():
+        import pyarrow.parquet as pq
+
+        tp = pq.read_table(str(args.photo_box_parquet))
+        p_pos: list[dict[str, Any]] = []
+        p_neg: list[dict[str, Any]] = []
+        p_idxs = list(range(len(tp)))
+        random.Random(20261219).shuffle(p_idxs)
+        for ridx in p_idxs:
+            if len(p_pos) >= 120 and len(p_neg) >= 80:
+                break
+            r = {c: tp[c][ridx].as_py() for c in tp.column_names}
+            imgs_p = r.get("image_paths") or []
+            if len(imgs_p) < 2:
+                continue
+            pres = bool(r.get("present", r.get("gt_box") is not None))
+            case_d = {
+                "case_id": str(r.get("id") or f"pdev_{ridx}"),
+                "scene_path": str(imgs_p[0]),
+                "exemplar_path": str(imgs_p[1]),
+                "state": str(r.get("state") or "<image> <image>"),
+                "instructions": str(r.get("question") or "Locate target."),
+                "present": pres,
+                "gt_box": r.get("gt_box"),
+                "difficulty": "photo_dev",
+            }
+            if pres and len(p_pos) < 120:
+                p_pos.append(case_d)
+            elif (not pres) and len(p_neg) < 80:
+                p_neg.append(case_d)
+        _, pdev_recs, _ = score_graft_box_cases(
+            graft, tokenizer, eg2_proc, p_pos + p_neg, base_dir=args.photo_box_parquet.parent, device=dev, log_every=200
+        )
+        photo_dev_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(pdev_recs, real_recs))
+
     proc_dir = args.cert_dir / "multi_image_box_cert_v2"
     proc_cases = [json.loads(ln) for ln in (proc_dir / "manifest_cert_v2.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
     _, proc_recs, proc_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev)
@@ -835,7 +1044,11 @@ def main() -> int:
         "modality_calibration": cal_summary,
         "fixed1k_pure_text_invariance": fixed1k_res,
         "dev_cal_v2": dev_meta,
-        "real_box_cert_v2": {**real_meta, "disjoint_dev_transfer": real_xfer},
+        "real_box_cert_v2": {
+            **real_meta,
+            "disjoint_dev_transfer": real_xfer,
+            **({"disjoint_photo_dev_transfer": photo_dev_xfer} if photo_dev_xfer is not None else {}),
+        },
         "multi_image_box_cert_v2": {**proc_meta, "disjoint_dev_transfer": proc_xfer},
         "combined_box_cert_v2": {"disjoint_dev_transfer": comb_xfer},
         "audio_decision_sealed_v1": audio_res,
@@ -844,15 +1057,22 @@ def main() -> int:
 
     rb = real_meta["raw_metrics"]
     rx = real_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    rx_p_str = ""
+    if photo_dev_xfer is not None:
+        rxp = photo_dev_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+        rx_p_str = (
+            f" | `tau_photo_dev_0fp` (`{rxp['threshold_logit']:.3f}`) Gated Acc@50 `{rxp['gated_acc50']*100:.2f}%`, "
+            f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
+        )
     pb = proc_meta["raw_metrics"]
     px = proc_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
     cx = comb_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
     md_lines = [
         f"# Single-Checkpoint Graft Eval Receipt — `{args.model_label}`",
         "",
-        f"- **Timestamp:** `{report['timestamp_utc']}` | **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`)",
+        f"- **Timestamp:** `{report['timestamp_utc']}` | **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`, `has_mm_head={inv['has_mm_head']}`)",
         f"- **`fixed-1k` Pure-Text Bit-Invariance (`{fixed1k_res['rows_checked']}` rows, `{fixed1k_res['questions_checked']}` Qs):** `max_raw_diff={fixed1k_res['max_abs_diff_raw_logits']}`, `max_cal_diff={fixed1k_res['max_abs_diff_calibrated_logits']}`, `max_prob_diff={fixed1k_res['max_abs_diff_probs']}`, `cobatch_max_diff={fixed1k_res['cobatched_pure_text_max_abs_diff_probs']}`, `top1_agree={fixed1k_res['exact_top1_agreement']*100:.2f}%` (`parity_pass={fixed1k_res['parity_pass']}`)",
-        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`){rx_p_str}",
         f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{px['gated_acc50']*100:.2f}%`, Absent FP `{px['absent_fp_count']}` (`CP95 UB={px['absent_fp_cp95_upper']*100:.2f}%`)",
         f"- **Combined Box (`tau_dev_0fp`):** Gated Acc@50 `{cx['gated_acc50']*100:.2f}%`, Absent FP `{cx['absent_fp_count']}` (`CP95 UB={cx['absent_fp_cp95_upper']*100:.2f}%`)",
         f"- **`audio_decision_sealed_v1` (`{audio_res['n']}`):** Accuracy `{audio_res['accuracy']*100:.2f}%`, Brier `{audio_res['brier']:.5f}`, Families `{audio_res['by_family']}`",

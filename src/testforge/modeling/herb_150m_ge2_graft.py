@@ -111,6 +111,7 @@ class Herb150mGe2GraftConfig:
     use_scalar_mix: bool = True
     per_type_scalar_mix: bool = True
     init_scale: float = 12.0
+    has_mm_head: bool = True
 
     # EG2 gemma4_vision (167M, 768-d pre/post-pool)
     has_vision: bool = True
@@ -334,6 +335,12 @@ class Herb150mGe2GraftConfig:
             raw["cal_a"] = dc["cal_a"]
         if "cal_b" not in raw and "cal_b" in dc:
             raw["cal_b"] = dc["cal_b"]
+        if "has_mm_head" not in raw:
+            if "use_mm_head" in raw:
+                raw["has_mm_head"] = bool(raw["use_mm_head"])
+            else:
+                # Preserve v1 checkpoint backwards-compatibility when field is absent.
+                raw["has_mm_head"] = False
 
         valid = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in raw.items() if k in valid})
@@ -365,7 +372,7 @@ class ModalityRMSMLPProjector(nn.Module):
         out_dim: int,
         *,
         pool_stride: int = 1,
-        init_out_scale: float = 0.10,
+        init_out_scale: float = 0.02,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -568,6 +575,7 @@ class Herb150mGe2Graft(nn.Module):
         gemma4_vision: nn.Module | None = None,
         gemma4_audio: nn.Module | None = None,
         decision_head: HybridSetAttentionHead | None = None,
+        mm_decision_head: HybridSetAttentionHead | None = None,
         box_head: SpatialBoxHeadV3 | None = None,
         attach_lora: bool = True,
     ) -> None:
@@ -624,6 +632,24 @@ class Herb150mGe2Graft(nn.Module):
                 per_type_scalar_mix=config.per_type_scalar_mix,
                 init_scale=config.init_scale,
             ).float()
+
+        if mm_decision_head is not None:
+            self.mm_head: HybridSetAttentionHead | None = mm_decision_head.float()
+        elif config.has_mm_head:
+            self.mm_head = HybridSetAttentionHead(
+                hidden_size=h_dim,
+                num_layers=config.num_hidden_layers,
+                width=config.head_width,
+                sab_heads=config.sab_heads,
+                sab_ffn=config.sab_ffn,
+                scalar_mix_stride=config.scalar_mix_stride,
+                use_scalar_mix=config.use_scalar_mix,
+                per_type_scalar_mix=config.per_type_scalar_mix,
+                init_scale=config.init_scale,
+            ).float()
+            self.init_mm_head_from_text_head()
+        else:
+            self.mm_head = None
 
         if box_head is not None:
             self.box_head: SpatialBoxHeadV3 | None = box_head.float()
@@ -685,11 +711,17 @@ class Herb150mGe2Graft(nn.Module):
     def modality_lora_state_dict(self) -> dict[str, torch.Tensor]:
         return extract_modality_lora_state_dict(self)
 
+    def init_mm_head_from_text_head(self) -> None:
+        """Warm-initialize multimodal-only ``mm_head`` from frozen pure-text ``self.head``."""
+        if self.mm_head is not None:
+            self.mm_head.load_state_dict(copy.deepcopy(self.head.state_dict()), strict=True)
+
     def _wanted_layer_indices(self, num_layers: int) -> set[int]:
+        wanted: set[int] = set()
         if self.head.scalar_mix is not None:
-            wanted = {int(i) for i in self.head.scalar_mix.selected_indices if 0 <= int(i) < num_layers}
-        else:
-            wanted = set()
+            wanted.update(int(i) for i in self.head.scalar_mix.selected_indices if 0 <= int(i) < num_layers)
+        if self.mm_head is not None and self.mm_head.scalar_mix is not None:
+            wanted.update(int(i) for i in self.mm_head.scalar_mix.selected_indices if 0 <= int(i) < num_layers)
         if num_layers > 0:
             wanted.add(num_layers - 1)
         return wanted
@@ -969,16 +1001,19 @@ class Herb150mGe2Graft(nn.Module):
         qt = q_types.to(device=dev, dtype=torch.long).view(-1)
         bsz = len(question_spans)
         r_indices = list(range(bsz)) if row_indices is None else [int(i) for i in row_indices]
+        use_mm = bool((has_vision or has_audio) and self.mm_head is not None)
+        active_head = self.mm_head if use_mm else self.head
+        assert active_head is not None
 
-        if self.head.scalar_mix is not None:
-            if not getattr(self.head.scalar_mix, "per_type", False):
-                mixed = self.head.scalar_mix(captured).float()
+        if active_head.scalar_mix is not None:
+            if not getattr(active_head.scalar_mix, "per_type", False):
+                mixed = active_head.scalar_mix(captured).float()
                 seq_for_q = [mixed[ri] for ri in r_indices]
             else:
                 seq_for_q = []
                 for qi, ri in enumerate(r_indices):
                     row_cap = {idx: t[ri : ri + 1] for idx, t in captured.items()}
-                    seq_for_q.append(self.head.scalar_mix(row_cap, q_types=qt[qi : qi + 1]).float()[0])
+                    seq_for_q.append(active_head.scalar_mix(row_cap, q_types=qt[qi : qi + 1]).float()[0])
         else:
             lf = last_hidden_state.float()
             seq_for_q = [lf[ri] for ri in r_indices]
@@ -992,15 +1027,15 @@ class Herb150mGe2Graft(nn.Module):
 
         for qi in range(bsz):
             seq_h = seq_for_q[qi]
-            q_vecs[qi] = self.head.span_pool.pool_spans(seq_h, [question_spans[qi]], role="question")[0]
+            q_vecs[qi] = active_head.span_pool.pool_spans(seq_h, [question_spans[qi]], role="question")[0]
             o_s = list(option_spans[qi])
             k_i = len(o_s)
             q_num_opts[qi] = k_i
             if k_i > 0:
-                o_vecs[qi, :k_i] = self.head.span_pool.pool_spans(seq_h, o_s, role="option")
+                o_vecs[qi, :k_i] = active_head.span_pool.pool_spans(seq_h, o_s, role="option")
                 opt_mask[qi, :k_i] = True
 
-        raw_logits = self.head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
+        raw_logits = active_head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
         cal_logits = self.modality_cal.calibrate_logits(
             raw_logits, qt, q_num_opts, has_vision=has_vision, has_audio=has_audio
         ).masked_fill(~opt_mask, -1e9)
@@ -1508,7 +1543,7 @@ class Herb150mGe2Graft(nn.Module):
         for p in self.parameters():
             p.requires_grad_(False)
 
-        for mod in (self.vision_proj, self.audio_proj, self.box_head):
+        for mod in (self.vision_proj, self.audio_proj, self.box_head, self.mm_head):
             if mod is not None:
                 for p in mod.parameters():
                     p.requires_grad_(True)
@@ -1543,6 +1578,7 @@ class Herb150mGe2Graft(nn.Module):
         *,
         lr_proj: float = 1e-3,
         lr_box: float = 5e-4,
+        lr_mm_head: float = 2e-4,
         lr_lora: float = 2e-4,
         lr_encoder: float = 1e-5,
         weight_decay: float = 0.01,
@@ -1554,6 +1590,8 @@ class Herb150mGe2Graft(nn.Module):
                 continue
             if name.startswith("box_head."):
                 lr_base, prefix = float(lr_box), "box"
+            elif name.startswith("mm_head."):
+                lr_base, prefix = float(lr_mm_head), "mm_head"
             elif name.endswith((".lora_A", ".lora_B")):
                 lr_base, prefix = float(lr_lora), "lora"
             elif name.startswith(("gemma4_vision.", "gemma4_audio.")):
@@ -1681,6 +1719,16 @@ class Herb150mGe2Graft(nn.Module):
                 ac = {k: v for k, v in (cfg.audio_config or {}).items() if k != "model_type"}
                 aud_enc = Gemma4AudioModel(Gemma4AudioConfig(**ac))
 
+        sd_path = ckpt / "model.safetensors"
+        if not sd_path.is_file():
+            raise FileNotFoundError(f"Missing unified model.safetensors in {ckpt}")
+        sd = load_file(str(sd_path), device="cpu")
+        has_mm_weights = any(k.startswith("mm_head.") for k in sd)
+        if not has_mm_weights:
+            cfg.has_mm_head = False
+        elif has_mm_weights and not cfg.has_mm_head:
+            cfg.has_mm_head = True
+
         model = cls(
             cfg,
             backbone=backbone,
@@ -1688,10 +1736,6 @@ class Herb150mGe2Graft(nn.Module):
             gemma4_audio=aud_enc,
             attach_lora=True,
         )
-        sd_path = ckpt / "model.safetensors"
-        if not sd_path.is_file():
-            raise FileNotFoundError(f"Missing unified model.safetensors in {ckpt}")
-        sd = load_file(str(sd_path), device="cpu")
         model.load_state_dict(sd, strict=strict)
         model.modality_cal.sync_to_config(model.config)
         return cast_graft_precision(model, device=device, backbone_dtype=dtype)
@@ -1705,9 +1749,10 @@ def cast_graft_precision(
 ) -> "Herb150mGe2Graft":
     """Move graft to ``device`` and cast ONLY trunk + modal encoders to ``backbone_dtype``.
 
-    Pure-text ``head`` (``HybridSetAttentionHead`` + ``ScalarMix``), ``modality_cal``,
-    ``box_head``, modal projectors, boundary embeddings, and ``ModalityLoRALinear`` adapters
-    stay strictly in FP32 so pure-text ``has_media=False`` guarantees ``0.000000`` parity.
+    Pure-text ``head``, multimodal ``mm_head`` (``HybridSetAttentionHead`` + ``ScalarMix``),
+    ``modality_cal``, ``box_head``, modal projectors, boundary embeddings, and
+    ``ModalityLoRALinear`` adapters stay strictly in FP32 so pure-text ``has_media=False``
+    guarantees ``0.000000`` parity.
     """
     if device is not None:
         model = model.to(device=device)
@@ -1814,6 +1859,7 @@ def graft_weights_from_150m_and_eg2(
         raw_head = load_file(str(head_sd_path), device="cpu")
         clean_head = {k[len("head.") :] if k.startswith("head.") else k: v for k, v in raw_head.items()}
         model.head.load_state_dict(clean_head, strict=True)
+        model.init_mm_head_from_text_head()
     elif strict_backbone:
         raise FileNotFoundError(f"Missing Herb-150M joint_head.safetensors: {head_sd_path}")
 
@@ -1875,6 +1921,7 @@ __all__ = [
     "ModalityCalibratorModule",
     "Herb150mGe2Graft",
     "Herb150mGe2GraftForDecisions",
+    "cast_graft_precision",
     "graft_weights_from_150m_and_eg2",
     # Re-export shared-state & ModalityLoRA utilities
     "ModalityLoRAConfig",
