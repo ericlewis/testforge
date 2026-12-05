@@ -1901,3 +1901,155 @@ def test_photo_box_split_receipt_certification_fails_closed_on_train_leak_tamper
             dev_pos=4,
             dev_neg=4,
         )
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> None:
+    """Prove structural & provenance pass never imply promotion when panels are missing or fail quality gates."""
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    def _base_inputs() -> dict[str, Any]:
+        return {
+            "inv": {"inventory_ok": True, "size_mb": 1200.0, "total_tensors": 100, "has_mm_head": True},
+            "fixed1k_res": {
+                "rows_checked": 1000,
+                "questions_checked": 2500,
+                "max_abs_diff_raw_logits": 0.0,
+                "max_abs_diff_calibrated_logits": 0.0,
+                "max_abs_diff_probs": 0.0,
+                "cobatched_pure_text_max_abs_diff_probs": 0.0,
+                "exact_top1_agreement": 1.0,
+                "parity_pass": True,
+                "cobatch_checked": True,
+                "coverage_ok": True,
+                "non_finite_count": 0,
+            },
+            "real_meta": {
+                "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
+                "auroc": 0.985,
+            },
+            "photo_dev_xfer": {
+                "cert_valid": True,
+                "diagnostic_only_unverified_split": False,
+                "tau_photo_dev_0fp_summary": {
+                    "threshold_logit": 1.25,
+                    "present_recall_iou50": 0.89,
+                    "present_accept_rate": 0.91,
+                    "absent_fp_count": "0/320",
+                    "absent_fp_rate": 0.0,
+                    "absent_fp_cp95_upper": 0.0093,
+                },
+            },
+            "proc_meta": {
+                "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
+                "auroc": 0.995,
+            },
+            "proc_xfer": {
+                "sealed_zero_leak_transfer": {
+                    "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
+                }
+            },
+            "audio_res": {"n": 240, "accuracy": 0.90, "brier": 0.05, "by_family": {}},
+            "rw_res": {
+                "n": 160,
+                "real_acc": 0.71,
+                "blank_acc": 0.50,
+                "swap_acc": 0.49,
+                "real_minus_blank_lift_pp": 21.0,
+                "real_minus_swap_lift_pp": 22.0,
+                "flip_rate": 0.45,
+            },
+        }
+
+    def _to_report(verdicts: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "timestamp_utc": "2026-12-05T21:15:00Z",
+            "model_label": "fixture",
+            **verdicts,
+            "safetensors_inventory": inp["inv"],
+            "fixed1k_pure_text_invariance": inp["fixed1k_res"],
+            "real_box_cert_v2": {
+                **inp["real_meta"],
+                "disjoint_dev_transfer": {
+                    "sealed_zero_leak_transfer": {
+                        "tau_dev_0fp_frozen": {"gated_acc50": 0.85, "absent_fp_count": "0/320", "absent_fp_cp95_upper": 0.0093}
+                    }
+                },
+                **({"disjoint_photo_dev_transfer": inp["photo_dev_xfer"]} if inp["photo_dev_xfer"] is not None else {}),
+            },
+            "multi_image_box_cert_v2": {**inp["proc_meta"], "disjoint_dev_transfer": inp["proc_xfer"]},
+            "combined_box_cert_v2": {
+                "disjoint_dev_transfer": {
+                    "sealed_zero_leak_transfer": {
+                        "tau_dev_0fp_frozen": {"gated_acc50": 0.88, "absent_fp_count": "0/520", "absent_fp_cp95_upper": 0.0057}
+                    }
+                }
+            },
+            "audio_decision_sealed_v1": inp["audio_res"],
+            "realworld_multimodal_v2": inp["rw_res"],
+        }
+
+    # Baseline all gates pass
+    ok_inp = _base_inputs()
+    ok_v = eval_cli.build_graft_eval_verdicts(**ok_inp)
+    assert ok_v["structural_checks_pass"] is True
+    assert ok_v["photo_provenance_status"] == "VERIFIED"
+    assert ok_v["promotion_eligible"] is True
+    assert ok_v["promotion_verdict"] == "PROMOTE_ELIGIBLE"
+    assert ok_v["promotion_blockers"] == []
+    assert "CERTIFIED" not in eval_cli.format_graft_eval_markdown(_to_report(ok_v, ok_inp))
+
+    # Fixture 1a: structural + provenance VERIFIED, but zero Photo present recall -> HOLD_DO_NOT_PROMOTE
+    bad_rec = _base_inputs()
+    bad_rec["photo_dev_xfer"]["tau_photo_dev_0fp_summary"]["present_recall_iou50"] = 0.0
+    v_1a = eval_cli.build_graft_eval_verdicts(**bad_rec)
+    assert v_1a["structural_checks_pass"] is True
+    assert v_1a["photo_provenance_status"] == "VERIFIED"
+    assert v_1a["promotion_eligible"] is False
+    assert v_1a["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("present_recall_iou50" in b for b in v_1a["promotion_blockers"])
+    md_1a = eval_cli.format_graft_eval_markdown(_to_report(v_1a, bad_rec))
+    assert "HOLD_DO_NOT_PROMOTE" in md_1a and "CERTIFIED" not in md_1a
+
+    # Fixture 1b: structural + provenance VERIFIED, but high Photo absent FP / CP95 UB -> HOLD_DO_NOT_PROMOTE
+    bad_fp = _base_inputs()
+    bad_fp["photo_dev_xfer"]["tau_photo_dev_0fp_summary"]["absent_fp_count"] = "5/320"
+    bad_fp["photo_dev_xfer"]["tau_photo_dev_0fp_summary"]["absent_fp_cp95_upper"] = 0.032
+    v_1b = eval_cli.build_graft_eval_verdicts(**bad_fp)
+    assert v_1b["structural_checks_pass"] is True
+    assert v_1b["photo_provenance_status"] == "VERIFIED"
+    assert v_1b["promotion_eligible"] is False
+    assert v_1b["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+
+    # Fixture 1c: structural + provenance VERIFIED, but VQA fails counterfactual/accuracy gate -> HOLD_DO_NOT_PROMOTE
+    bad_vqa = _base_inputs()
+    bad_vqa["rw_res"]["real_acc"] = 0.55
+    bad_vqa["rw_res"]["real_minus_swap_lift_pp"] = -1.0
+    v_1c = eval_cli.build_graft_eval_verdicts(**bad_vqa)
+    assert v_1c["structural_checks_pass"] is True
+    assert v_1c["photo_provenance_status"] == "VERIFIED"
+    assert v_1c["promotion_eligible"] is False
+    assert v_1c["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+
+    # Fixture 2: structural checks pass, required Photo Box dev transfer omitted -> MISSING_OR_NOT_RUN & HOLD_DO_NOT_PROMOTE
+    missing_photo = _base_inputs()
+    missing_photo["photo_dev_xfer"] = None
+    v_2 = eval_cli.build_graft_eval_verdicts(**missing_photo)
+    assert v_2["structural_checks_pass"] is True
+    assert v_2["photo_provenance_status"] == "MISSING_OR_NOT_RUN"
+    assert v_2["photo_provenance_status"] != "VERIFIED"
+    assert v_2["promotion_eligible"] is False
+    assert v_2["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert "missing_panel:photo_box_dev_transfer" in v_2["promotion_blockers"]
+    md_2 = eval_cli.format_graft_eval_markdown(_to_report(v_2, missing_photo))
+    assert "HOLD_DO_NOT_PROMOTE" in md_2 and "CERTIFIED" not in md_2
+
+    # Fixture 3: diagnostic re-carve -> DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT & HOLD_DO_NOT_PROMOTE
+    diag_in = _base_inputs()
+    diag_in["photo_dev_xfer"]["cert_valid"] = False
+    diag_in["photo_dev_xfer"]["diagnostic_only_unverified_split"] = True
+    v_3 = eval_cli.build_graft_eval_verdicts(**diag_in)
+    assert v_3["structural_checks_pass"] is True
+    assert v_3["photo_provenance_status"] == "DIAGNOSTIC_ONLY_UNVERIFIED_SPLIT"
+    assert v_3["promotion_eligible"] is False
+    assert v_3["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
