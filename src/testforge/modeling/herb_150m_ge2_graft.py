@@ -998,13 +998,16 @@ class Herb150mGe2Graft(nn.Module):
                 o_vecs[qi, :k_i] = self.head.span_pool.pool_spans(seq_h, o_s, role="option")
                 opt_mask[qi, :k_i] = True
 
-        logits = self.head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
-        if apply_calibration:
-            logits = self.modality_cal.calibrate_logits(
-                logits, qt, q_num_opts, has_vision=has_vision, has_audio=has_audio
-            ).masked_fill(~opt_mask, -1e9)
+        raw_logits = self.head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
+        cal_logits = self.modality_cal.calibrate_logits(
+            raw_logits, qt, q_num_opts, has_vision=has_vision, has_audio=has_audio
+        ).masked_fill(~opt_mask, -1e9)
+        probs = F.softmax(cal_logits, dim=-1) * opt_mask.float()
         return {
-            "logits": logits,
+            "logits": cal_logits if apply_calibration else raw_logits,
+            "raw_logits": raw_logits,
+            "calibrated_logits": cal_logits,
+            "probs": probs,
             "opt_mask": opt_mask,
             "q_types": qt,
             "q_num_opts": q_num_opts,
@@ -1325,10 +1328,152 @@ class Herb150mGe2Graft(nn.Module):
         res["prefix_len"] = p_len
         return res
 
+    def forward_cobatched_decisions(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        apply_calibration: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a mixed co-batch of pure-text and multimodal requests in exact batch order.
+
+        Guarantees:
+          - Pure-text items (``pixel_values is None and input_features is None and not media_spans``)
+            are dispatched strictly on the pure-text fast path (``0`` calls to modal encoders or
+            projectors, ``modality_lora_context(active=False)``, text-only ``cal_a/cal_b``),
+            yielding exact ``0.000000`` max abs diff vs unwrapped ``Herb-150M``.
+          - Multimodal items are routed individually/together with ``modality_lora_context(active=True)``
+            and regime-specific ``vision_cal`` / ``audio_cal`` / ``omni_cal`` calibration.
+        """
+        if not items:
+            raise ValueError("forward_cobatched_decisions requires at least one item.")
+
+        def _item_has_media(it: Mapping[str, Any]) -> bool:
+            return bool(
+                it.get("pixel_values") is not None
+                or it.get("input_features") is not None
+                or it.get("media_spans")
+            )
+
+        has_media_list = [_item_has_media(it) for it in items]
+        pure_indices = [i for i, hm in enumerate(has_media_list) if not hm]
+        mm_indices = [i for i, hm in enumerate(has_media_list) if hm]
+
+        per_item_out: dict[int, dict[str, Any]] = {}
+        dev = self.device
+
+        # Batch pure-text items together ONLY with other pure-text items (0 modal calls, LoRA OFF).
+        if pure_indices:
+            pure_items = [items[i] for i in pure_indices]
+            pad_id = int(getattr(getattr(self.backbone, "config", None), "pad_token_id", 0) or 0)
+            use_ids = all(it.get("input_ids") is not None for it in pure_items)
+            if use_ids:
+                lens = [int(it["input_ids"].shape[-1]) for it in pure_items]
+                max_l = max(lens)
+                b_pure = len(pure_items)
+                ids_b = torch.full((b_pure, max_l), pad_id, dtype=torch.long, device=dev)
+                mask_b = torch.zeros((b_pure, max_l), dtype=torch.long, device=dev)
+                for bi, it in enumerate(pure_items):
+                    t_id = it["input_ids"]
+                    if t_id.ndim == 2:
+                        t_id = t_id[0]
+                    l_i = int(t_id.shape[0])
+                    ids_b[bi, :l_i] = t_id.to(device=dev)
+                    am = it.get("attention_mask")
+                    if am is not None:
+                        am_1d = am[0] if am.ndim == 2 else am
+                        mask_b[bi, :l_i] = am_1d.to(device=dev)
+                    else:
+                        mask_b[bi, :l_i] = 1
+                pure_res = self.forward_decisions(
+                    input_ids=ids_b,
+                    attention_mask=mask_b,
+                    question_spans=[it["question_span"] for it in pure_items],
+                    option_spans=[it["option_spans"] for it in pure_items],
+                    q_types=torch.tensor([int(it["q_type"]) for it in pure_items], dtype=torch.long, device=dev),
+                    apply_calibration=apply_calibration,
+                )
+                for bi, orig_idx in enumerate(pure_indices):
+                    per_item_out[orig_idx] = {
+                        "logits": pure_res["logits"][bi : bi + 1],
+                        "raw_logits": pure_res["raw_logits"][bi : bi + 1],
+                        "calibrated_logits": pure_res["calibrated_logits"][bi : bi + 1],
+                        "probs": pure_res["probs"][bi : bi + 1],
+                        "opt_mask": pure_res["opt_mask"][bi : bi + 1],
+                        "q_types": pure_res["q_types"][bi : bi + 1],
+                        "q_num_opts": pure_res["q_num_opts"][bi : bi + 1],
+                    }
+            else:
+                for orig_idx in pure_indices:
+                    it = items[orig_idx]
+                    r = self.forward_decisions(
+                        input_ids=it.get("input_ids"),
+                        inputs_embeds=it.get("inputs_embeds"),
+                        attention_mask=it.get("attention_mask"),
+                        question_spans=[it["question_span"]],
+                        option_spans=[it["option_spans"]],
+                        q_types=torch.tensor([int(it["q_type"])], dtype=torch.long, device=dev),
+                        apply_calibration=apply_calibration,
+                    )
+                    per_item_out[orig_idx] = r
+
+        for orig_idx in mm_indices:
+            it = items[orig_idx]
+            per_item_out[orig_idx] = self.forward_decisions(
+                input_ids=it.get("input_ids"),
+                inputs_embeds=it.get("inputs_embeds"),
+                attention_mask=it.get("attention_mask"),
+                question_spans=[it["question_span"]],
+                option_spans=[it["option_spans"]],
+                q_types=torch.tensor([int(it["q_type"])], dtype=torch.long, device=dev),
+                pixel_values=it.get("pixel_values"),
+                image_position_ids=it.get("image_position_ids"),
+                input_features=it.get("input_features"),
+                input_features_mask=it.get("input_features_mask"),
+                placeholder_spans=it.get("placeholder_spans", ()),
+                media_spans=it.get("media_spans"),
+                media_keys=it.get("media_keys"),
+                prefix_insert_pos=int(it.get("prefix_insert_pos", 0)),
+                apply_calibration=apply_calibration,
+            )
+
+        bsz = len(items)
+        max_k = max(int(per_item_out[i]["logits"].shape[1]) for i in range(bsz))
+        out_logits = torch.full((bsz, max_k), -1e9, dtype=torch.float32, device=dev)
+        out_raw = torch.full((bsz, max_k), -1e9, dtype=torch.float32, device=dev)
+        out_cal = torch.full((bsz, max_k), -1e9, dtype=torch.float32, device=dev)
+        out_probs = torch.zeros((bsz, max_k), dtype=torch.float32, device=dev)
+        out_mask = torch.zeros((bsz, max_k), dtype=torch.bool, device=dev)
+        out_qt = torch.zeros((bsz,), dtype=torch.long, device=dev)
+        out_num = torch.zeros((bsz,), dtype=torch.long, device=dev)
+
+        for i in range(bsz):
+            r = per_item_out[i]
+            k_i = int(r["logits"].shape[1])
+            out_logits[i, :k_i] = r["logits"][0]
+            out_raw[i, :k_i] = r["raw_logits"][0]
+            out_cal[i, :k_i] = r["calibrated_logits"][0]
+            out_probs[i, :k_i] = r["probs"][0]
+            out_mask[i, :k_i] = r["opt_mask"][0]
+            out_qt[i] = r["q_types"][0]
+            out_num[i] = r["q_num_opts"][0]
+
+        return {
+            "logits": out_logits,
+            "raw_logits": out_raw,
+            "calibrated_logits": out_cal,
+            "probs": out_probs,
+            "opt_mask": out_mask,
+            "q_types": out_qt,
+            "q_num_opts": out_num,
+            "has_media_mask": torch.tensor(has_media_list, dtype=torch.bool, device=dev),
+        }
+
     def forward(self, mode: str = "decisions", **kwargs: Any) -> dict[str, Any]:
         m = str(mode or "decisions").strip().lower()
         if m == "decisions":
             return self.forward_decisions(**kwargs)
+        if m == "cobatched":
+            return self.forward_cobatched_decisions(**kwargs)
         if m == "box":
             return self.forward_box(**kwargs)
         if m == "shared_state":

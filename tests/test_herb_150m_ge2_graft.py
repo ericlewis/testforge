@@ -651,6 +651,132 @@ def test_graft_weights_from_herb150m_and_eg2_bundles(tmp_path: Path) -> None:
         assert torch.equal(target.backbone.state_dict()[k], dv)
 
 
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_cobatched_pure_text_and_multimodal_save_reload_bit_invariance(tmp_path: Path) -> None:
+    """Prove pure-text readout + ScalarMix + cal_a/b stay 0.000000 invariant even when co-batched after Stage 1+2."""
+    graft, ref_bb, ref_head = _build_tiny_graft(seed=707)
+    ref_cfg = copy.deepcopy(graft.config)
+    ref_cfg.has_vision = False
+    ref_cfg.has_audio = False
+    ref_cfg.has_box_head = False
+    ref_cfg.modality_lora = ModalityLoRAConfig(rank=0, alpha=0.0)
+    ref_model = Herb150mGe2Graft(ref_cfg, backbone=ref_bb, decision_head=ref_head, attach_lora=False)
+    ref_model.eval()
+
+    pos_grid = _make_grid_pos(6, 6).unsqueeze(0)
+    pv = torch.randn(1, 36, 12)
+    aud_feat = torch.randn(1, 8, 16)
+    aud_mask = torch.ones((1, 8), dtype=torch.bool)
+    train_ids = torch.randint(1, 250, (1, 14), dtype=torch.long)
+
+    # Train BOTH Stage 1 (projectors + box_head) AND Stage 2 (ModalityLoRALinear + projectors)
+    for stage_name in ("stage1_projector", "stage2_modality_lora"):
+        graft.configure_training_stage(stage_name)  # type: ignore[arg-type]
+        assert not any(p.requires_grad for p in graft.head.parameters())
+        assert not graft.modality_cal.cal_a.requires_grad
+        assert not graft.modality_cal.cal_b.requires_grad
+        opt = torch.optim.AdamW(graft.build_optimizer_param_groups(lr_proj=5e-3, lr_box=5e-3, lr_lora=5e-3))
+        opt.zero_grad(set_to_none=True)
+        out_m = graft.forward_decisions(
+            input_ids=train_ids,
+            question_spans=[(1, 5)],
+            option_spans=[[(6, 9), (10, 13)]],
+            q_types=torch.tensor([TYPE_CHOICE]),
+            pixel_values=pv,
+            image_position_ids=pos_grid,
+            input_features=aud_feat,
+            input_features_mask=aud_mask,
+        )
+        loss = F.cross_entropy(out_m["logits"], torch.tensor([1], dtype=torch.long))
+        loss.backward()
+        opt.step()
+
+    # Mutate multimodal calibrators independently while leaving pure-text cal_a/cal_b untouched
+    with torch.no_grad():
+        graft.modality_cal.vision_cal_a.copy_(torch.tensor([0.6, 0.2, -0.3]))
+        graft.modality_cal.audio_cal_a.copy_(torch.tensor([0.4, 0.1, 0.5]))
+        graft.modality_cal.omni_cal_a.copy_(torch.tensor([0.5, 0.3, 0.1]))
+    graft.eval()
+
+    ckpt_dir = tmp_path / "trained_single_ckpt"
+    graft.save_pretrained(ckpt_dir)
+
+    reloaded = Herb150mGe2Graft.from_pretrained(
+        ckpt_dir,
+        backbone_factory=lambda cfg: _MiniUltrabertModel(
+            _MiniUltrabertConfig(
+                vocab_size=cfg.vocab_size,
+                hidden_size=cfg.text_hidden_size,
+                intermediate_size=cfg.intermediate_size,
+                num_hidden_layers=cfg.num_hidden_layers,
+                num_attention_heads=cfg.num_attention_heads,
+            )
+        ),
+        vision_factory=lambda cfg: _MiniGemma4Vision(vis_dim=cfg.vision_hidden_size, in_dim=12, pooling_k=3),
+        audio_factory=lambda cfg: _MiniGemma4Audio(in_dim=16, hidden_dim=cfg.audio_hidden_size, output_proj_dims=cfg.audio_output_dim),
+    )
+    reloaded.eval()
+
+    # Co-batched mixed request batch: has_media_mask = [False, True, False, True]
+    t0_ids = torch.randint(1, 250, (1, 16), dtype=torch.long)
+    t2_ids = torch.randint(1, 250, (1, 16), dtype=torch.long)
+    v1_ids = torch.randint(1, 250, (1, 14), dtype=torch.long)
+    a3_ids = torch.randint(1, 250, (1, 14), dtype=torch.long)
+
+    mixed_items = [
+        {"input_ids": t0_ids, "question_span": (1, 5), "option_spans": [(6, 9), (10, 14)], "q_type": TYPE_CHOICE},
+        {
+            "input_ids": v1_ids,
+            "question_span": (1, 5),
+            "option_spans": [(6, 9), (10, 13)],
+            "q_type": TYPE_NOUL,
+            "pixel_values": pv,
+            "image_position_ids": pos_grid,
+        },
+        {"input_ids": t2_ids, "question_span": (2, 6), "option_spans": [(7, 10), (11, 15)], "q_type": TYPE_NOUL},
+        {
+            "input_ids": a3_ids,
+            "question_span": (1, 4),
+            "option_spans": [(5, 8), (9, 12)],
+            "q_type": TYPE_SCORE,
+            "input_features": aud_feat,
+            "input_features_mask": aud_mask,
+        },
+    ]
+
+    reloaded.gemma4_vision.calls = 0
+    reloaded.gemma4_audio.calls = 0
+    with torch.no_grad():
+        cobatch_out = reloaded.forward_cobatched_decisions(mixed_items, apply_calibration=True)
+        # Pure-text pinned reference on items [0, 2]
+        ref_pure = ref_model.forward_decisions(
+            input_ids=torch.cat([t0_ids, t2_ids], dim=0),
+            attention_mask=torch.ones((2, 16), dtype=torch.long),
+            question_spans=[(1, 5), (2, 6)],
+            option_spans=[[(6, 9), (10, 14)], [(7, 10), (11, 15)]],
+            q_types=torch.tensor([TYPE_CHOICE, TYPE_NOUL]),
+            apply_calibration=True,
+        )
+
+    assert cobatch_out["has_media_mask"].tolist() == [False, True, False, True]
+    assert reloaded.gemma4_vision.calls == 1
+    assert reloaded.gemma4_audio.calls == 1
+
+    # Pure-text items [0, 2] in mixed batch MUST match unwrapped Herb-150M 0.000000 on BOTH logits & probs!
+    for pure_batch_i, mixed_i in enumerate((0, 2)):
+        assert float((cobatch_out["raw_logits"][mixed_i] - ref_pure["raw_logits"][pure_batch_i]).abs().max().item()) == 0.0
+        assert float((cobatch_out["calibrated_logits"][mixed_i] - ref_pure["calibrated_logits"][pure_batch_i]).abs().max().item()) == 0.0
+        assert float((cobatch_out["probs"][mixed_i] - ref_pure["probs"][pure_batch_i]).abs().max().item()) == 0.0
+
+    # Pure-text-only batch triggers ZERO modal encoder calls
+    reloaded.gemma4_vision.calls = 0
+    reloaded.gemma4_audio.calls = 0
+    with torch.no_grad():
+        _ = reloaded.forward_cobatched_decisions([mixed_items[0], mixed_items[2]], apply_calibration=True)
+    assert reloaded.gemma4_vision.calls == 0
+    assert reloaded.gemma4_audio.calls == 0
+
+
 # ---------------------------------------------------------------------------
 # Zero-Torch CLI Contract Tests (`--plan-only` and `--preflight-audit`)
 # ---------------------------------------------------------------------------

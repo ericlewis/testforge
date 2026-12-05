@@ -518,10 +518,14 @@ def _run_training(args: argparse.Namespace) -> int:
             freeze_vision_encoder=bool(args.freeze_vision_encoder),
             freeze_audio_encoder=bool(args.freeze_audio_encoder),
         )
-        # Hard assertion: ZERO Herb-150M base weights or decision head params may be trainable!
+        # Hard assertion: ZERO Herb-150M base weights, HybridSetAttentionHead/ScalarMix, or text cal_a/cal_b may be trainable!
         for pname, p in model.named_parameters():
-            if p.requires_grad and (pname.startswith("head.") or (pname.startswith("backbone.") and not pname.endswith((".lora_A", ".lora_B")))):
-                raise AssertionError(f"Invariant violation: Herb-150M base parameter {pname} became trainable in {st}!")
+            if p.requires_grad and (
+                pname.startswith("head.")
+                or pname in ("modality_cal.cal_a", "modality_cal.cal_b")
+                or (pname.startswith("backbone.") and not pname.endswith((".lora_A", ".lora_B")))
+            ):
+                raise AssertionError(f"Invariant violation: Herb-150M pure-text parameter {pname} became trainable in {st}!")
 
         param_groups = model.build_optimizer_param_groups(
             lr_proj=float(args.lr_proj),
