@@ -1,7 +1,7 @@
 # Herb-Pro v2 (`Qwen4-35B-A3B`) Quantized Serving Architecture, Latency & Phased B200 Budget Spec
 
 > **Date:** 2026-12-05  
-> **Scope:** Companion serving, quantization, batching, and validation-budget architecture for `Herb-Pro v2` (`Qwen/Qwen4-35B-A3B`, `~55.96B` total / `~3B` active MoE parameters per token), complementing [`src/testforge/modeling/herb_qwen4_clef.py`](../src/testforge/modeling/herb_qwen4_clef.py) (`#50`, `04207f7`) and the [`receipts/herb_pro_v2_gate/README.md`](../receipts/herb_pro_v2_gate/README.md) B200 gate receipt.
+> **Scope:** Companion serving, quantization, batching, and validation-budget architecture for `Herb-Pro v2` (`Qwen/Qwen4-35B-A3B`, `~55.96B` total / `~3B` active MoE parameters per token), complementing [`src/testforge/modeling/herb_qwen4_clef.py`](../src/testforge/modeling/herb_qwen4_clef.py) (`#50`, `04207f7`), the [`receipts/herb_pro_v2_gate/README.md`](../receipts/herb_pro_v2_gate/README.md) B200 gate receipt, and the [`receipts/herb_pro_v2_run1/README.md`](../receipts/herb_pro_v2_run1/README.md) Run 1 training/eval receipt.
 > **Canonical Serving Status:** **`independent` (batched `1q` isolation)** is **canonical exact serving** (`0.000000` cross-question leakage, `1.3e-07` step-0 probability parity on `149/149` `k<=26` questions). **`forward_batched_prefix_fork` (`chunk_size=64`) is quarantined as `EXPERIMENTAL / NON-EXACT ON BF16 GATED-DELTANET`** after B200 verification showed native BF16 `Qwen4Moe` Layer-1 chunk-vs-state splits introduce `~0.897–0.899` mean (`3.75–3.84` max) normalized logit drift (`~0.011–0.012` mean, `0.077–0.086` max probability shift).
 
 ---
