@@ -201,6 +201,86 @@ def _extract_di_benchmark_slices(slice_metrics: Mapping[str, Any]) -> dict[str, 
     return out
 
 
+def audit_option_token_coverage(tokenizer: Any, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Audit single-token `lm_head` option-code coverage across `k <= 26` vs `k > 26` questions."""
+    from testforge.modeling.herb_qwen4_clef import _option_codes_for_count
+
+    q_le26 = 0
+    q_gt26 = 0
+    covered_single_tok = 0
+    uncovered_multi_tok = 0
+    has_encode = hasattr(tokenizer, "encode")
+    for row in rows:
+        for _qk, qspec in (row.get("questions") or {}).items():
+            opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
+            k = len(opt_items)
+            if qtype == "noul" or k <= 26:
+                q_le26 += 1
+            else:
+                q_gt26 += 1
+            if not has_encode:
+                continue
+            codes = ["A", "B"] if qtype == "noul" else _option_codes_for_count(k)
+            all_ok = True
+            for code in codes:
+                ok_var = False
+                for variant in (code, f" {code}"):
+                    ids = [int(t) for t in tokenizer.encode(variant, add_special_tokens=False)]
+                    if len(ids) == 1:
+                        ok_var = True
+                        break
+                if not ok_var:
+                    all_ok = False
+                    break
+            if all_ok:
+                covered_single_tok += 1
+            else:
+                uncovered_multi_tok += 1
+    return {
+        "questions_k_le_26": q_le26,
+        "questions_k_gt_26": q_gt26,
+        "single_token_covered_questions": covered_single_tok,
+        "multi_token_uncovered_questions": uncovered_multi_tok,
+        "native_lm_head_residual_parity_claimed_on": "k_le_26_single_token_only",
+    }
+
+
+def summarize_k_le_26_vs_k_gt_26(
+    rows: Sequence[Mapping[str, Any]],
+    slice_preds: Mapping[str, Mapping[str, Any]],
+    raw_preds: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Isolate `k <= 26` vs `k > 26` row denominators cleanly (`no lm_head parity claimed on k > 26`)."""
+    rows_le26: list[Mapping[str, Any]] = []
+    rows_gt26: list[Mapping[str, Any]] = []
+    for row in rows:
+        qs = row.get("questions") or {}
+        if any(len((qv or {}).get("criteria") or {}) > 26 for qv in qs.values() if isinstance(qv, Mapping)):
+            rows_gt26.append(row)
+        else:
+            rows_le26.append(row)
+    out: dict[str, Any] = {
+        "rows_k_le_26": len(rows_le26),
+        "rows_k_gt_26": len(rows_gt26),
+        "native_lm_head_residual_parity_claimed_on": "k_le_26_single_token_only",
+    }
+    if rows_le26:
+        sm_le = score_dataset_slice(rows_le26, slice_preds)
+        out["k_le_26"] = {
+            "macro_row_score": sm_le["macro_row_score"],
+            "micro_field_accuracy": sm_le["micro_field_accuracy"],
+            "subquestion_calibration": compute_subquestion_calibration_metrics(rows_le26, raw_preds),
+        }
+    if rows_gt26:
+        sm_gt = score_dataset_slice(rows_gt26, slice_preds)
+        out["k_gt_26"] = {
+            "macro_row_score": sm_gt["macro_row_score"],
+            "micro_field_accuracy": sm_gt["micro_field_accuracy"],
+            "subquestion_calibration": compute_subquestion_calibration_metrics(rows_gt26, raw_preds),
+        }
+    return out
+
+
 def _score_with_decision_index_if_available(
     rows: Sequence[Mapping[str, Any]],
     preds_by_rid: Mapping[str, Mapping[str, Any]],
@@ -620,6 +700,8 @@ def _run_before_fixed1k_and_rwv2(
     }
     slice_metrics = score_dataset_slice(rows, slice_preds)
     sub_cal = compute_subquestion_calibration_metrics(rows, preds)
+    tok_cov = audit_option_token_coverage(getattr(processor, "tokenizer", processor), rows)
+    denom_split = summarize_k_le_26_vs_k_gt_26(rows, slice_preds, preds)
     di_res = _score_with_decision_index_if_available(
         rows, preds, out_dir / "before_fixed1k", "qwen4_before_zeroshot", suite_dir=suite_dir, di_src_dir=di_src_dir
     )
@@ -636,6 +718,8 @@ def _run_before_fixed1k_and_rwv2(
             "headline_slices": _extract_di_benchmark_slices(slice_metrics),
             "per_dataset": slice_metrics["per_dataset"],
             "subquestion_calibration": sub_cal,
+            "lm_head_option_coverage": tok_cov,
+            "denominator_isolation": denom_split,
             "decision_index_screen": di_res,
             "valid_mass_mean": round(statistics.mean(valid_masses), 4) if valid_masses else 0.0,
             "subquestion_lat_ms_p50": _percentile_ms(lat_ms, 0.50),
@@ -1612,6 +1696,8 @@ def _run_after_fixed1k_and_rwv2(
     preds, slice_preds = _decode_clef_row_predictions(rows, meta_rows, prob_rows)
     slice_metrics = score_dataset_slice(rows, slice_preds)
     sub_cal = compute_subquestion_calibration_metrics(rows, preds)
+    tok_cov = audit_option_token_coverage(getattr(processor, "tokenizer", processor), rows)
+    denom_split = summarize_k_le_26_vs_k_gt_26(rows, slice_preds, preds)
     di_res = _score_with_decision_index_if_available(
         rows, preds, out_dir / "after_fixed1k", "qwen4_clef_after", suite_dir=suite_dir, di_src_dir=di_src_dir
     )
@@ -1654,6 +1740,8 @@ def _run_after_fixed1k_and_rwv2(
             "headline_slices": _extract_di_benchmark_slices(slice_metrics),
             "per_dataset": slice_metrics["per_dataset"],
             "subquestion_calibration": sub_cal,
+            "lm_head_option_coverage": tok_cov,
+            "denominator_isolation": denom_split,
             "decision_index_screen": di_res,
             "row_lat_ms_p50": _percentile_ms(row_lat_ms, 0.50),
             "row_lat_ms_p95": _percentile_ms(row_lat_ms, 0.95),
@@ -1804,12 +1892,55 @@ def measure_b200_clef_latency(
             extra={"prefix_tokens": prefix_len, "batched_prefix_fork": True},
         )
 
+    def _bench_independent(nq: int) -> dict[str, Any]:
+        row_nq = {
+            "_evaluation": {"run_id": f"lat_ind_{nq}q"},
+            "state": state_ctx,
+            "questions": {
+                f"q{i}": {
+                    "type": "choice",
+                    "instructions": q_template(i)["question"],
+                    "criteria": q_template(i)["options"],
+                }
+                for i in range(nq)
+            },
+        }
+        packed_nq, _ = _build_clef_eval_rows([row_nq], preserve_choice_order=True)
+        return _measure_unbatched(
+            lambda: predict_qwen4_clef_rows_detailed(
+                model,
+                processor,
+                packed_nq,
+                device=device,
+                max_seq_len=8192,
+                batch_size=8,
+                apply_calibration=False,
+                eval_packing_mode="independent",
+            ),
+            actual_tokens=int(len(packed_nq)),
+            n_questions=nq,
+            extra={"eval_packing_mode": "independent", "batch_size": 8},
+        )
+
     out: dict[str, Any] = {
         "clef_1q": _bench_clef(row_1q),
         "clef_1p9q_single_pass": _bench_clef(row_1p9q),
-        "clef_1p9q_shared_state_isolated": _bench_isolated(row_1p9q),
-        "clef_1p9q_batched_prefix_fork": _bench_batched_prefix_fork(row_1p9q),
+        "independent_1q": _bench_independent(1),
+        "independent_2q": _bench_independent(2),
+        "independent_4q": _bench_independent(4),
     }
+    try:
+        out["clef_1p9q_shared_state_isolated"] = _bench_isolated(row_1p9q)
+    except torch.OutOfMemoryError as exc:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        out["clef_1p9q_shared_state_isolated"] = {"status": "oom_skipped", "error": str(exc)[:300]}
+    try:
+        out["clef_1p9q_batched_prefix_fork"] = _bench_batched_prefix_fork(row_1p9q)
+    except torch.OutOfMemoryError as exc:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        out["clef_1p9q_batched_prefix_fork"] = {"status": "oom_skipped", "error": str(exc)[:300]}
 
     if include_before_baseline:
         item_1q = {
@@ -2194,7 +2325,13 @@ def main(argv: list[str] | None = None) -> int:
     rows = _load_fixed1k_rows(args.fixed1k.expanduser())
     if int(args.max_rows) > 0:
         rows = rows[: int(args.max_rows)]
-    rwv2_items = load_realworld_v2_as_ood_items(args.rwv2_manifest.expanduser()) if (args.rwv2_manifest and args.rwv2_manifest.expanduser().is_file()) else []
+    rwv2_items: list[Any] = []
+    rwv2_unavailable_reason: str | None = None
+    if args.rwv2_manifest and args.rwv2_manifest.expanduser().is_file():
+        try:
+            rwv2_items = load_realworld_v2_as_ood_items(args.rwv2_manifest.expanduser())
+        except FileNotFoundError as exc:
+            rwv2_unavailable_reason = f"missing_image_files:{exc}"
 
     from transformers import AutoConfig, AutoProcessor, Qwen4MoeForConditionalGeneration
 
@@ -2224,6 +2361,7 @@ def main(argv: list[str] | None = None) -> int:
         "model_id": args.model_id,
         "n_fixed1k_rows": len(rows),
         "n_rwv2_items": len(rwv2_items),
+        "rwv2_unavailable_reason": rwv2_unavailable_reason,
         "eval_packing_mode": args.eval_packing_mode,
         "panel_scope": "incomplete_screen_not_official_di" if len(rows) < 109759 else "complete_official_suite",
     }
