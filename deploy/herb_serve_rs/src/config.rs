@@ -997,13 +997,31 @@ impl Eg2TextConfig {
     }
 }
 
+fn default_vis_inter() -> usize {
+    3072
+}
+fn default_vis_layers() -> usize {
+    16
+}
+fn default_vis_heads() -> usize {
+    12
+}
+fn default_vis_head_dim() -> usize {
+    64
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Eg2VisionConfig {
     pub hidden_size: usize,
+    #[serde(default = "default_vis_inter")]
     pub intermediate_size: usize,
+    #[serde(default = "default_vis_layers")]
     pub num_hidden_layers: usize,
+    #[serde(default = "default_vis_heads")]
     pub num_attention_heads: usize,
+    #[serde(default = "default_vis_heads")]
     pub num_key_value_heads: usize,
+    #[serde(default = "default_vis_head_dim")]
     pub head_dim: usize,
     #[serde(default = "default_eg2_pooling_kernel_size")]
     pub pooling_kernel_size: usize,
@@ -1058,14 +1076,35 @@ fn default_audio_hidden_act() -> String {
     "silu".to_string()
 }
 
+fn default_audio_layers() -> usize {
+    12
+}
+fn default_audio_heads() -> usize {
+    8
+}
+fn default_audio_conv_kernel() -> usize {
+    5
+}
+fn default_audio_chunk_size() -> usize {
+    12
+}
+fn default_audio_ctx_left() -> usize {
+    13
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Eg2AudioConfig {
     pub hidden_size: usize,
+    #[serde(default = "default_audio_layers")]
     pub num_hidden_layers: usize,
+    #[serde(default = "default_audio_heads")]
     pub num_attention_heads: usize,
     pub output_proj_dims: usize,
+    #[serde(default = "default_audio_conv_kernel")]
     pub conv_kernel_size: usize,
+    #[serde(default = "default_audio_chunk_size")]
     pub attention_chunk_size: usize,
+    #[serde(default = "default_audio_ctx_left")]
     pub attention_context_left: usize,
     #[serde(default)]
     pub attention_context_right: usize,
@@ -1173,6 +1212,10 @@ fn default_graft_box_head_version() -> usize {
     3
 }
 
+fn default_one() -> usize {
+    1
+}
+
 /// Single-checkpoint `Herb-150M + EG2 Modal Encoders` graft configuration (`HER-69`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Herb150mGe2GraftConfig {
@@ -1203,12 +1246,22 @@ pub struct Herb150mGe2GraftConfig {
     pub vision_projector_in_dim: usize,
     #[serde(default = "default_siglip_hidden")]
     pub vision_projector_out_dim: usize,
+    #[serde(default)]
+    pub vision_proj_hidden_size: Option<usize>,
     #[serde(default = "default_graft_audio_proj_in")]
     pub audio_projector_in_dim: usize,
     #[serde(default = "default_siglip_hidden")]
     pub audio_projector_out_dim: usize,
+    #[serde(default)]
+    pub audio_proj_hidden_size: Option<usize>,
+    #[serde(default = "default_one")]
+    pub audio_pool_stride: usize,
     #[serde(default = "default_graft_image_tokens")]
     pub default_image_tokens: usize,
+    #[serde(default)]
+    pub cal_a: Option<Vec<f32>>,
+    #[serde(default)]
+    pub cal_b: Option<Vec<f32>>,
     #[serde(default = "default_cal")]
     pub vision_cal_a: Vec<f32>,
     #[serde(default = "default_cal")]
@@ -1230,6 +1283,28 @@ impl Herb150mGe2GraftConfig {
         self.text_pure_bit_invariant
     }
 
+    pub fn effective_vision_proj_hidden_size(&self) -> usize {
+        self.vision_proj_hidden_size
+            .unwrap_or(self.vision_projector_out_dim)
+    }
+
+    pub fn effective_audio_proj_hidden_size(&self) -> usize {
+        self.audio_proj_hidden_size
+            .unwrap_or(self.audio_projector_out_dim)
+    }
+
+    pub fn effective_cal_a(&self) -> &[f32] {
+        self.cal_a
+            .as_deref()
+            .unwrap_or(self.decision_config.cal_a.as_slice())
+    }
+
+    pub fn effective_cal_b(&self) -> &[f32] {
+        self.cal_b
+            .as_deref()
+            .unwrap_or(self.decision_config.cal_b.as_slice())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.model_type != HERB_150M_GE2_GRAFT_MODEL_TYPE {
             bail!(
@@ -1242,6 +1317,9 @@ impl Herb150mGe2GraftConfig {
         }
         if !self.has_vision || !self.has_audio {
             bail!("herb_150m_ge2_graft requires has_vision=true and has_audio=true");
+        }
+        if self.audio_pool_stride == 0 {
+            bail!("herb_150m_ge2_graft requires audio_pool_stride > 0");
         }
         if self.text_config.num_hidden_layers == 0 || self.text_config.hidden_size == 0 {
             bail!("herb_150m_ge2_graft requires non-zero text_config dimensions");
@@ -1278,6 +1356,16 @@ impl Herb150mGe2GraftConfig {
                 "herb_150m_ge2_graft SpatialBoxHeadV3 requires box_head_version=3, got {}",
                 self.box_head_version
             );
+        }
+        if let Some(ref v) = self.cal_a {
+            if v.len() != 3 {
+                bail!("cal_a must have length 3, got {}", v.len());
+            }
+        }
+        if let Some(ref v) = self.cal_b {
+            if v.len() != 3 {
+                bail!("cal_b must have length 3, got {}", v.len());
+            }
         }
         for (name, vec) in [
             ("decision_config.cal_a", &self.decision_config.cal_a),

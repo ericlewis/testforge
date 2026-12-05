@@ -15,7 +15,7 @@
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor, D};
-use candle_nn::{linear, ops, Linear, Module, VarBuilder};
+use candle_nn::{ops, Linear, Module, VarBuilder};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -878,7 +878,7 @@ pub struct Eg2AudioModel {
     pub rel_pos_enc: Tensor,
     pub layers: Vec<Eg2AudioLayer>,
     pub output_proj: Linear,
-    pub embedding_projection: Linear,
+    pub embedding_projection: Option<Linear>,
     pub dtype: DType,
     pub device: Device,
 }
@@ -893,13 +893,27 @@ impl Eg2AudioModel {
         )
     }
 
+    /// Load only the `Gemma4AudioModel` encoder tower (used by `Herb150mGe2Graft` which applies
+    /// `audio_proj: ModalityRMSMLPProjector` directly on valid `output_proj` tokens).
+    pub fn load_tower_only(cfg: &Eg2AudioConfig, at_vb: VarBuilder) -> Result<Self> {
+        Self::load_inner(cfg, at_vb, None)
+    }
+
     /// Load `Eg2AudioModel` from explicit audio-tower and projector `VarBuilder` prefixes
-    /// (supports both EG2 `audio_tower`/`embed_audio` and `herb_150m_ge2_graft` `gemma4_audio`/`audio_proj`).
+    /// (supports both EG2 `audio_tower`/`embed_audio` and simple linear `audio_proj`).
     pub fn load_with_tower_and_proj(
         cfg: &Eg2AudioConfig,
         text_hidden_size: usize,
         at_vb: VarBuilder,
         proj_root_vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::load_inner(cfg, at_vb, Some((text_hidden_size, proj_root_vb)))
+    }
+
+    fn load_inner(
+        cfg: &Eg2AudioConfig,
+        at_vb: VarBuilder,
+        proj_spec: Option<(usize, VarBuilder)>,
     ) -> Result<Self> {
         let dtype = at_vb.dtype();
         let device = at_vb.device().clone();
@@ -925,21 +939,32 @@ impl Eg2AudioModel {
                 "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on EG2 audio conformer"
             );
         }
-        let output_proj = linear(cfg.hidden_size, cfg.output_proj_dims, at_vb.pp("output_proj"))
-            .context("loading audio_tower.output_proj")?;
-        let proj_vb = if proj_root_vb.contains_tensor("embedding_projection.weight") {
-            proj_root_vb.pp("embedding_projection")
-        } else if proj_root_vb.contains_tensor("proj.weight") {
-            proj_root_vb.pp("proj")
-        } else {
-            proj_root_vb
-        };
-        let embedding_projection = crate::model::nn_ops::linear_optional_bias(
+        let output_proj = crate::model::nn_ops::linear_optional_bias(
+            cfg.hidden_size,
             cfg.output_proj_dims,
-            text_hidden_size,
-            proj_vb,
+            at_vb.pp("output_proj"),
         )
-        .context("loading EG2 audio embedding_projection / audio_proj")?;
+        .context("loading audio_tower.output_proj")?;
+        let embedding_projection = match proj_spec {
+            Some((text_hidden_size, proj_root_vb)) => {
+                let proj_vb = if proj_root_vb.contains_tensor("embedding_projection.weight") {
+                    proj_root_vb.pp("embedding_projection")
+                } else if proj_root_vb.contains_tensor("proj.weight") {
+                    proj_root_vb.pp("proj")
+                } else {
+                    proj_root_vb
+                };
+                Some(
+                    crate::model::nn_ops::linear_optional_bias(
+                        cfg.output_proj_dims,
+                        text_hidden_size,
+                        proj_vb,
+                    )
+                    .context("loading EG2 audio embedding_projection / audio_proj")?,
+                )
+            }
+            None => None,
+        };
 
         Ok(Self {
             config: cfg.clone(),
@@ -992,8 +1017,12 @@ impl Eg2AudioModel {
         }
 
         let audio_tokens = self.output_proj.forward(&hidden_states)?;
-        let normed = rms_norm_unscaled(&audio_tokens, self.config.rms_norm_eps)?;
-        let projected_audio_embeds = self.embedding_projection.forward(&normed)?;
+        let projected_audio_embeds = if let Some(ref emb_proj) = self.embedding_projection {
+            let normed = rms_norm_unscaled(&audio_tokens, self.config.rms_norm_eps)?;
+            emb_proj.forward(&normed)?
+        } else {
+            audio_tokens.clone()
+        };
 
         let mut valid_audio_embeds = Vec::with_capacity(b);
         for bi in 0..b {

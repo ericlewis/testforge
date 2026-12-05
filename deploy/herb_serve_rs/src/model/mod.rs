@@ -2232,7 +2232,7 @@ impl HerbEngine {
             if let Some(ref box_head_v3) = self.box_head_v3 {
                 let n = questions.len();
                 let prefix_insert_pos = usize::from(self.tokenizer.bos_id.is_some());
-                let mut spliced_list: Vec<(omni_v3::SplicedSequence, String)> =
+                let mut spliced_list: Vec<(omni_v3::SplicedSequence, String, (usize, usize))> =
                     Vec::with_capacity(n);
 
                 for (i, (question, media)) in questions.iter().zip(medias.iter()).enumerate() {
@@ -2267,7 +2267,9 @@ impl HerbEngine {
                             txt_ids.push(sep);
                         }
                     }
+                    let q_start = txt_ids.len();
                     txt_ids.extend(q_ids.iter().copied().take(128));
+                    let q_end = txt_ids.len();
                     if let Some(sep) = sep_id {
                         txt_ids.push(sep);
                     }
@@ -2317,17 +2319,19 @@ impl HerbEngine {
                         &media_spans,
                         prefix_insert_pos,
                     )?;
-                    spliced_list.push((spliced, target_key));
+                    spliced_list.push((spliced, target_key, (q_start, q_end)));
                 }
 
-                let embed_refs: Vec<&Tensor> =
-                    spliced_list.iter().map(|(s, _)| &s.inputs_embeds).collect();
+                let embed_refs: Vec<&Tensor> = spliced_list
+                    .iter()
+                    .map(|(s, _, _)| &s.inputs_embeds)
+                    .collect();
                 let last_h_vec =
                     backbone.forward_last_hidden_embeds_with_adapter(&embed_refs, box_adapter)?;
 
                 let mut preds: Vec<BoxPrediction> = Vec::with_capacity(n);
                 for i in 0..n {
-                    let (ref spliced, ref target_key) = spliced_list[i];
+                    let (ref spliced, ref target_key, (q_start, q_end)) = spliced_list[i];
                     let coord = spliced.coord_for(target_key, 0)?;
                     let vis_grids = medias[i].vis_grids.as_ref().expect("checked above");
                     let vis_proj_shapes =
@@ -2337,6 +2341,15 @@ impl HerbEngine {
                     let has_glob = self.vision_global_prefix && proj_len == hg * wg + 1;
                     let ctx_vis = last_h_vec[i]
                         .narrow(0, coord.content_start + usize::from(has_glob), hg * wg)?;
+
+                    let q_summary_opt = if self.model_family == ModelFamily::Herb150mGe2Graft {
+                        let (rs, re) = spliced.remap_span(q_start, q_end)?;
+                        (re > rs)
+                            .then(|| last_h_vec[i].narrow(0, rs, re - rs))
+                            .transpose()?
+                    } else {
+                        None
+                    };
 
                     let ref_grids_owned: Vec<(&Tensor, usize, usize)> = vis_grids[1..]
                         .iter()
@@ -2352,7 +2365,7 @@ impl HerbEngine {
                         vis_out,
                         hp,
                         wp,
-                        None,
+                        q_summary_opt.as_ref(),
                         has_ref_vis,
                         ref_opt,
                     )?;

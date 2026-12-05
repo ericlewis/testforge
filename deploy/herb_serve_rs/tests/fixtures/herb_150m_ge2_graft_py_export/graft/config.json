@@ -1,0 +1,229 @@
+{
+  "model_type": "herb_150m_ge2_graft",
+  "architectures": [
+    "Herb150mGe2GraftForDecisions"
+  ],
+  "herb150m_name_or_path": "ericlewis/herb-150m",
+  "eg2_name_or_path": "google/embeddinggemma-2",
+  "text_pure_bit_invariant": true,
+  "text_hidden_size": 16,
+  "num_hidden_layers": 4,
+  "intermediate_size": 32,
+  "num_attention_heads": 2,
+  "num_key_value_heads": 2,
+  "head_dim": 8,
+  "vocab_size": 64,
+  "head_width": 16,
+  "sab_heads": 2,
+  "sab_ffn": 32,
+  "scalar_mix_stride": 2,
+  "use_scalar_mix": true,
+  "per_type_scalar_mix": true,
+  "init_scale": 12.0,
+  "has_vision": true,
+  "vision_hidden_size": 16,
+  "vision_proj_hidden_size": 16,
+  "vision_pooling_kernel_size": 3,
+  "default_image_tokens": 4,
+  "has_audio": true,
+  "audio_hidden_size": 16,
+  "audio_output_dim": 24,
+  "audio_proj_hidden_size": 16,
+  "audio_pool_stride": 1,
+  "has_box_head": true,
+  "box_head_version": 3,
+  "box_head_dim": 16,
+  "modality_lora": {
+    "rank": 4,
+    "alpha": 8.0,
+    "targets": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ]
+  },
+  "cal_a": [
+    0.10000000149011612,
+    0.15000000596046448,
+    0.20000000298023224
+  ],
+  "cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "vision_cal_a": [
+    0.4000000059604645,
+    0.5,
+    0.6000000238418579
+  ],
+  "vision_cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "audio_cal_a": [
+    0.699999988079071,
+    0.800000011920929,
+    0.8999999761581421
+  ],
+  "audio_cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "omni_cal_a": [
+    1.0,
+    1.100000023841858,
+    1.2000000476837158
+  ],
+  "omni_cal_b": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "text_config": {
+    "model_type": "ultrabert",
+    "vocab_size": 64,
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "attention_windows": [
+      16,
+      16,
+      null,
+      16
+    ],
+    "rope_theta": [
+      10000.0,
+      10000.0,
+      2560000.0,
+      10000.0
+    ]
+  },
+  "vision_config": {
+    "transformers_version": "5.24.0",
+    "architectures": null,
+    "output_hidden_states": false,
+    "return_dict": true,
+    "dtype": null,
+    "chunk_size_feed_forward": 0,
+    "is_encoder_decoder": false,
+    "id2label": {
+      "0": "LABEL_0",
+      "1": "LABEL_1"
+    },
+    "label2id": {
+      "LABEL_0": 0,
+      "LABEL_1": 1
+    },
+    "problem_type": null,
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 8,
+    "hidden_activation": "gelu_pytorch_tanh",
+    "rms_norm_eps": 1e-06,
+    "max_position_embeddings": 131072,
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "rope_parameters": {
+      "rope_theta": 100.0,
+      "rope_type": "axial"
+    },
+    "pooling_kernel_size": 3,
+    "patch_size": 4,
+    "position_embedding_size": 64,
+    "use_clipped_linears": false,
+    "standardize": false,
+    "initializer_range": 0.02,
+    "_name_or_path": "",
+    "default_output_length": 4,
+    "model_type": "gemma4_vision",
+    "output_attentions": false
+  },
+  "audio_config": {
+    "transformers_version": "5.24.0",
+    "architectures": null,
+    "output_hidden_states": false,
+    "return_dict": true,
+    "dtype": null,
+    "chunk_size_feed_forward": 0,
+    "is_encoder_decoder": false,
+    "id2label": {
+      "0": "LABEL_0",
+      "1": "LABEL_1"
+    },
+    "label2id": {
+      "LABEL_0": 0,
+      "LABEL_1": 1
+    },
+    "problem_type": null,
+    "hidden_size": 16,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "hidden_act": "silu",
+    "subsampling_conv_channels": [
+      128,
+      4
+    ],
+    "conv_kernel_size": 5,
+    "residual_weight": 0.5,
+    "attention_chunk_size": 4,
+    "attention_context_left": 5,
+    "attention_context_right": 0,
+    "attention_logit_cap": 50.0,
+    "attention_invalid_logits_value": -1000000000.0,
+    "use_clipped_linears": true,
+    "rms_norm_eps": 1e-06,
+    "gradient_clipping": 10000000000.0,
+    "output_proj_dims": 24,
+    "initializer_range": 0.02,
+    "_name_or_path": "",
+    "model_type": "gemma4_audio",
+    "output_attentions": false
+  },
+  "decision_config": {
+    "head_width": 16,
+    "sab_heads": 2,
+    "sab_ffn": 32,
+    "scalar_mix_stride": 2,
+    "use_scalar_mix": true,
+    "per_type_scalar_mix": true,
+    "cal_a": [
+      0.10000000149011612,
+      0.15000000596046448,
+      0.20000000298023224
+    ],
+    "cal_b": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "backbone_id": "ericlewis/herb-150m"
+  },
+  "vision_projector_in_dim": 16,
+  "vision_projector_out_dim": 16,
+  "audio_projector_in_dim": 24,
+  "audio_projector_out_dim": 16,
+  "head_config": {
+    "kind": "hybrid_sab",
+    "hidden_size": 16,
+    "num_layers": 4,
+    "width": 16,
+    "sab_heads": 2,
+    "sab_ffn": 32,
+    "scalar_mix_stride": 2,
+    "use_scalar_mix": true,
+    "per_type_scalar_mix": true
+  }
+}

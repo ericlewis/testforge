@@ -1,0 +1,1 @@
+{"kind": "hybrid_sab", "hidden_size": 16, "num_layers": 4, "width": 16, "sab_heads": 2, "sab_ffn": 32, "scalar_mix_stride": 2, "use_scalar_mix": true, "per_type_scalar_mix": true}

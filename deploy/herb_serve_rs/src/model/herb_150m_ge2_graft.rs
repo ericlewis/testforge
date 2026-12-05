@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
+use candle_nn::{ops, Linear, Module, VarBuilder};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -20,15 +20,162 @@ use crate::model::eg2_audio::Eg2AudioModel;
 use crate::model::eg2_vision::Eg2VisionModel;
 use crate::model::head::HybridSetAttentionHead;
 use crate::model::lora::ModalityLoRAConfig;
-use crate::model::omni_v3::{compute_spatial_box_grid, SpatialBoxHeadV3};
+use crate::model::omni_v3::{compute_spatial_box_grid, SpatialBoxGridShape, SpatialBoxHeadV3};
 use crate::model::ultrabert::UltrabertBackbone;
 use crate::render::MediaContext;
+
+const MODALITY_PROJ_OUT_SCALE_MAX: f64 = 0.50;
+
+/// Exact PyTorch `ModalityRMSMLPProjector` (`RMSNorm -> Linear -> GELU -> Linear -> RMSNorm * out_scale`)
+/// matching `src/testforge/modeling/herb_150m_ge2_graft.py`.
+#[derive(Debug, Clone)]
+pub struct ModalityRMSMLPProjector {
+    pub in_norm_weight: Tensor,
+    pub fc1: Linear,
+    pub fc2: Linear,
+    pub out_norm_weight: Tensor,
+    pub out_scale_clamped: f64,
+    pub pool_stride: usize,
+    pub eps: f64,
+}
+
+impl ModalityRMSMLPProjector {
+    pub fn load(
+        in_dim: usize,
+        hidden_dim: usize,
+        out_dim: usize,
+        pool_stride: usize,
+        vb: VarBuilder,
+        vb_f32: VarBuilder,
+    ) -> Result<Self> {
+        let in_norm_weight = vb_f32
+            .get(in_dim, "in_norm.weight")
+            .context("loading modality_proj.in_norm.weight")?
+            .contiguous()?;
+        let fc1 = crate::model::nn_ops::linear_no_bias(in_dim, hidden_dim, vb.pp("fc1"))
+            .context("loading modality_proj.fc1.weight")?;
+        let fc2 = crate::model::nn_ops::linear_no_bias(hidden_dim, out_dim, vb.pp("fc2"))
+            .context("loading modality_proj.fc2.weight")?;
+        let out_norm_weight = vb_f32
+            .get(out_dim, "out_norm.weight")
+            .context("loading modality_proj.out_norm.weight")?
+            .contiguous()?;
+        let out_scale: f32 = vb_f32
+            .get((), "out_scale")
+            .context("loading modality_proj.out_scale")?
+            .to_dtype(DType::F32)?
+            .to_scalar()?;
+        let out_scale_clamped =
+            (out_scale as f64).clamp(-MODALITY_PROJ_OUT_SCALE_MAX, MODALITY_PROJ_OUT_SCALE_MAX);
+        Ok(Self {
+            in_norm_weight,
+            fc1,
+            fc2,
+            out_norm_weight,
+            out_scale_clamped,
+            pool_stride: pool_stride.max(1),
+            eps: 1e-6,
+        })
+    }
+
+    /// Forward `[T, in_dim]` -> `[T', out_dim]` matching Python `ModalityRMSMLPProjector.forward`.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let (n_tok, dim) = x.dims2()?;
+        let mut h = x.clone();
+        if self.pool_stride > 1 {
+            let s = self.pool_stride;
+            if n_tok < s {
+                let z = Tensor::zeros((s - n_tok, dim), h.dtype(), h.device())?;
+                h = Tensor::cat(&[h, z], 0)?;
+            }
+            let cur_len = h.dim(0)?;
+            let n_out = cur_len.div_ceil(s);
+            let full_chunks = cur_len / s;
+            let mut parts = Vec::with_capacity(2);
+            if full_chunks > 0 {
+                parts.push(
+                    h.narrow(0, 0, full_chunks * s)?
+                        .reshape((full_chunks, s, dim))?
+                        .mean(1)?,
+                );
+            }
+            let rem = cur_len - full_chunks * s;
+            if rem > 0 {
+                parts.push(h.narrow(0, full_chunks * s, rem)?.mean_keepdim(0)?);
+            }
+            h = if parts.len() == 1 {
+                parts.pop().unwrap()
+            } else {
+                Tensor::cat(&parts, 0)?
+            };
+            debug_assert_eq!(h.dim(0)?, n_out);
+        }
+
+        let work_dtype = self.fc1.weight().dtype();
+        let in_f32 = h.to_dtype(DType::F32)?;
+        let normed_in = ops::rms_norm(&in_f32, &self.in_norm_weight, self.eps as f32)?
+            .to_dtype(work_dtype)?;
+        let hidden = self.fc1.forward(&normed_in)?.gelu_erf()?;
+        let out_raw = self.fc2.forward(&hidden)?.to_dtype(DType::F32)?;
+        let normed_out = ops::rms_norm(&out_raw, &self.out_norm_weight, self.eps as f32)?;
+        Ok((normed_out * self.out_scale_clamped)?.to_dtype(x.dtype())?)
+    }
+}
+
+/// Graft modal projector supporting both Python `ModalityRMSMLPProjector` and linear projections.
+#[derive(Debug, Clone)]
+pub enum GraftProjector {
+    RmsMlp(ModalityRMSMLPProjector),
+    Linear(Linear),
+}
+
+impl GraftProjector {
+    pub fn load(
+        in_dim: usize,
+        hidden_dim: usize,
+        out_dim: usize,
+        pool_stride: usize,
+        vb: VarBuilder,
+        vb_f32: VarBuilder,
+    ) -> Result<Self> {
+        if vb.contains_tensor("fc1.weight") && vb.contains_tensor("in_norm.weight") {
+            return Ok(Self::RmsMlp(ModalityRMSMLPProjector::load(
+                in_dim,
+                hidden_dim,
+                out_dim,
+                pool_stride,
+                vb,
+                vb_f32,
+            )?));
+        }
+        let lin_vb = if vb.contains_tensor("embedding_projection.weight") {
+            vb.pp("embedding_projection")
+        } else if vb.contains_tensor("proj.weight") {
+            vb.pp("proj")
+        } else {
+            vb
+        };
+        Ok(Self::Linear(crate::model::nn_ops::linear_optional_bias(
+            in_dim, out_dim, lin_vb,
+        )?))
+    }
+
+    pub fn forward(&self, x: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        let proj = match self {
+            Self::RmsMlp(mlp) => mlp.forward(&x.to_dtype(mlp.fc1.weight().dtype())?)?,
+            Self::Linear(lin) => lin.forward(&x.to_dtype(lin.weight().dtype())?)?,
+        };
+        Ok(proj.to_dtype(out_dtype)?)
+    }
+}
 
 /// Encoded multimodal tower bundle (`gemma4_vision` + `vision_proj` and `gemma4_audio` + `audio_proj`)
 /// held on [`HerbEngine`](crate::model::HerbEngine) for `ModelFamily::Herb150mGe2Graft`.
 pub struct Herb150mGe2GraftMedia {
     pub vision_model: Eg2VisionModel,
     pub audio_model: Eg2AudioModel,
+    pub vision_proj: GraftProjector,
+    pub audio_proj: GraftProjector,
     pub img_start_embed: Tensor,
     pub img_end_embed: Tensor,
     pub aud_start_embed: Tensor,
@@ -46,6 +193,56 @@ impl Herb150mGe2GraftMedia {
 
     pub fn audio_encode_count(&self) -> usize {
         self.audio_encode_count.load(Ordering::Relaxed)
+    }
+
+    /// Encode raw `(pixel_values [1, P, 3*p*p], pixel_position_ids [1, P, 2])` into
+    /// boundary-wrapped `[2 + hg*wg, H]`, pre-pool patches `[hp*wp, vis_dim]`, and grid geometry.
+    pub fn encode_vision_raw_patches(
+        &self,
+        pv: &Tensor,
+        pos_ids: &Tensor,
+        out_dtype: DType,
+    ) -> Result<(Tensor, Tensor, SpatialBoxGridShape)> {
+        self.vision_encode_count.fetch_add(1, Ordering::Relaxed);
+        let vis_out = self.vision_model.forward_patches(pv, pos_ids)?;
+        let grid = *vis_out.grids.first().context("empty graft vision output")?;
+        let pre = vis_out
+            .pre_pool_patches
+            .into_iter()
+            .next()
+            .context("missing graft pre_pool_patches")?;
+        let pooled = vis_out
+            .pooler_outputs
+            .into_iter()
+            .next()
+            .context("missing graft pooler_outputs")?;
+        let proj = self.vision_proj.forward(&pooled, out_dtype)?;
+        let st = self.img_start_embed.to_dtype(out_dtype)?;
+        let en = self.img_end_embed.to_dtype(out_dtype)?;
+        let wrapped = Tensor::cat(&[st, proj, en], 0)?;
+        Ok((wrapped, pre, grid))
+    }
+
+    /// Encode raw mel features `[1, T_mel, n_mels]` + validity mask into boundary-wrapped `[2 + T_out, H]`.
+    pub fn encode_audio_raw_features(
+        &self,
+        feat: &Tensor,
+        mask_row: &[bool],
+        out_dtype: DType,
+    ) -> Result<Tensor> {
+        self.audio_encode_count.fetch_add(1, Ordering::Relaxed);
+        let a_out = self
+            .audio_model
+            .forward_features(feat, Some(&[mask_row.to_vec()]))?;
+        let raw_valid = a_out
+            .valid_audio_embeds
+            .into_iter()
+            .next()
+            .context("missing graft valid_audio_embeds")?;
+        let proj = self.audio_proj.forward(&raw_valid, out_dtype)?;
+        let st = self.aud_start_embed.to_dtype(out_dtype)?;
+        let en = self.aud_end_embed.to_dtype(out_dtype)?;
+        Ok(Tensor::cat(&[st, proj, en], 0)?)
     }
 
     /// Encode preprocessed images & audio spectrograms into a [`MediaContext`] compatible
@@ -73,10 +270,7 @@ impl Herb150mGe2GraftMedia {
             let mut vis_proj_shapes = Vec::with_capacity(imgs.len());
 
             if use_vision {
-                let st = self.img_start_embed.to_dtype(out_dtype)?;
-                let en = self.img_end_embed.to_dtype(out_dtype)?;
                 let mut v_chunks = Vec::with_capacity(imgs.len());
-
                 for im in imgs {
                     let n_patches = im.hp * im.wp;
                     let pv = Tensor::from_vec(
@@ -92,46 +286,23 @@ impl Herb150mGe2GraftMedia {
                         }
                     }
                     let pos_ids = Tensor::from_vec(pos_flat, (1, n_patches, 2), &self.device)?;
-                    self.vision_encode_count.fetch_add(1, Ordering::Relaxed);
-                    let vis_out = self.vision_model.forward_patches(&pv, &pos_ids)?;
-                    let grid = *vis_out.grids.first().context("empty graft vision output")?;
-                    let pre = vis_out
-                        .pre_pool_patches
-                        .into_iter()
-                        .next()
-                        .context("missing graft pre_pool_patches")?;
-                    let proj = vis_out
-                        .projected_vision_embeds
-                        .into_iter()
-                        .next()
-                        .context("missing graft projected_vision_embeds")?
-                        .to_dtype(out_dtype)?;
+                    let (wrapped, pre, grid) =
+                        self.encode_vision_raw_patches(&pv, &pos_ids, out_dtype)?;
                     let _ = compute_spatial_box_grid(im.hp, im.wp, k)?;
                     vis_grids.push((pre, grid.hp, grid.wp));
                     vis_proj_shapes.push((grid.hg, grid.wg, grid.pooled_token_count()));
-                    v_chunks.push(Tensor::cat(&[st.clone(), proj, en.clone()], 0)?);
+                    v_chunks.push(wrapped);
                 }
                 prefix_parts.push(Tensor::cat(&v_chunks, 0)?);
             }
 
             if use_audio {
-                let st = self.aud_start_embed.to_dtype(out_dtype)?;
-                let en = self.aud_end_embed.to_dtype(out_dtype)?;
                 let mut a_chunks = Vec::with_capacity(auds.len());
-
                 for (mel, t_mel, valid_frames) in auds {
                     let n_mels = if *t_mel > 0 { mel.len() / *t_mel } else { 128 };
                     let feat = Tensor::from_vec(mel.clone(), (1, *t_mel, n_mels), &self.device)?;
                     let mask_row: Vec<bool> = (0..*t_mel).map(|i| i < *valid_frames).collect();
-                    self.audio_encode_count.fetch_add(1, Ordering::Relaxed);
-                    let a_out = self.audio_model.forward_features(&feat, Some(&[mask_row]))?;
-                    let emb = a_out
-                        .valid_audio_embeds
-                        .into_iter()
-                        .next()
-                        .context("missing graft valid_audio_embeds")?
-                        .to_dtype(out_dtype)?;
-                    a_chunks.push(Tensor::cat(&[st.clone(), emb, en.clone()], 0)?);
+                    a_chunks.push(self.encode_audio_raw_features(&feat, &mask_row, out_dtype)?);
                 }
                 prefix_parts.push(Tensor::cat(&a_chunks, 0)?);
             }
@@ -249,21 +420,29 @@ impl Herb150mGe2GraftLoaded {
         let head = HybridSetAttentionHead::load(&cfg.head_config, head_vb, device)
             .context("loading graft HybridSetAttentionHead")?;
 
-        let vision_model = Eg2VisionModel::load_with_tower_and_proj(
-            &cfg.vision_config,
-            cfg.text_config.hidden_size,
-            vb.pp("gemma4_vision"),
+        let vision_model = Eg2VisionModel::load_tower_only(&cfg.vision_config, vb.pp("gemma4_vision"))
+            .context("loading graft gemma4_vision")?;
+        let vision_proj = GraftProjector::load(
+            cfg.vision_projector_in_dim,
+            cfg.effective_vision_proj_hidden_size(),
+            cfg.vision_projector_out_dim,
+            1,
             vb.pp("vision_proj"),
+            vb_f32.pp("vision_proj"),
         )
-        .context("loading graft gemma4_vision + vision_proj")?;
+        .context("loading graft vision_proj")?;
 
-        let audio_model = Eg2AudioModel::load_with_tower_and_proj(
-            &cfg.audio_config,
-            cfg.text_config.hidden_size,
-            vb.pp("gemma4_audio"),
+        let audio_model = Eg2AudioModel::load_tower_only(&cfg.audio_config, vb.pp("gemma4_audio"))
+            .context("loading graft gemma4_audio")?;
+        let audio_proj = GraftProjector::load(
+            cfg.audio_projector_in_dim,
+            cfg.effective_audio_proj_hidden_size(),
+            cfg.audio_projector_out_dim,
+            cfg.audio_pool_stride,
             vb.pp("audio_proj"),
+            vb_f32.pp("audio_proj"),
         )
-        .context("loading graft gemma4_audio + audio_proj")?;
+        .context("loading graft audio_proj")?;
 
         let box_head_v3 = if cfg.has_box_head && vb_f32.contains_tensor("box_head.ctx_proj.1.weight") {
             Some(
@@ -310,8 +489,8 @@ impl Herb150mGe2GraftLoaded {
         )?;
 
         let cal_vb = vb_f32.pp("modality_cal");
-        let cal_a = read_cal3_or_default(&cal_vb, "cal_a", &cfg.decision_config.cal_a);
-        let cal_b = read_cal3_or_default(&cal_vb, "cal_b", &cfg.decision_config.cal_b);
+        let cal_a = read_cal3_or_default(&cal_vb, "cal_a", cfg.effective_cal_a());
+        let cal_b = read_cal3_or_default(&cal_vb, "cal_b", cfg.effective_cal_b());
         let vision_cal_a = read_cal3_or_default(&cal_vb, "vision_cal_a", &cfg.vision_cal_a);
         let vision_cal_b = read_cal3_or_default(&cal_vb, "vision_cal_b", &cfg.vision_cal_b);
         let audio_cal_a = read_cal3_or_default(&cal_vb, "audio_cal_a", &cfg.audio_cal_a);
@@ -325,6 +504,8 @@ impl Herb150mGe2GraftLoaded {
             media: Herb150mGe2GraftMedia {
                 vision_model,
                 audio_model,
+                vision_proj,
+                audio_proj,
                 img_start_embed,
                 img_end_embed,
                 aud_start_embed,
@@ -1011,6 +1192,257 @@ mod tests {
             "non-finite box prediction: {bp:?}"
         );
         assert!(bp.input_tokens > 4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_python_save_pretrained_cross_language_load_and_numeric_parity() -> Result<()> {
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/herb_150m_ge2_graft_py_export");
+        let text_dir = fixture_root.join("text_ref");
+        let graft_dir = fixture_root.join("graft");
+        let ref_json: Value = serde_json::from_str(&std::fs::read_to_string(
+            fixture_root.join("reference_outputs.json"),
+        )?)?;
+
+        let text_engine = HerbEngine::load(
+            text_dir.to_str().unwrap(),
+            Device::Cpu,
+            DType::F32,
+            Some(256),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )?;
+        assert_eq!(text_engine.model_family, ModelFamily::UltrabertText);
+
+        let graft_engine = HerbEngine::load(
+            graft_dir.to_str().unwrap(),
+            Device::Cpu,
+            DType::F32,
+            Some(256),
+            Some("herb-omni-graft"),
+            Some("herb-omni-next"),
+            None,
+            None,
+            false,
+        )?;
+        assert_eq!(graft_engine.model_family, ModelFamily::Herb150mGe2Graft);
+        let graft_media = graft_engine
+            .graft_media
+            .as_ref()
+            .expect("expected graft_media on loaded Python export");
+
+        let parse_f32_vec = |key: &str| -> Result<Vec<f32>> {
+            Ok(ref_json[key]
+                .as_array()
+                .context(format!("missing array {key}"))?
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .collect())
+        };
+        let ids_noul: Vec<u32> = ref_json["ids_noul"]
+            .as_array()
+            .context("missing ids_noul")?
+            .iter()
+            .map(|v| v.as_u64().unwrap_or(0) as u32)
+            .collect();
+        let q_span_arr = ref_json["q_span_noul"]
+            .as_array()
+            .context("missing q_span_noul")?;
+        let q_span = (
+            q_span_arr[0].as_u64().unwrap() as usize,
+            q_span_arr[1].as_u64().unwrap() as usize,
+        );
+        let o_spans: Vec<(usize, usize)> = ref_json["o_spans_noul"]
+            .as_array()
+            .context("missing o_spans_noul")?
+            .iter()
+            .map(|pair| {
+                let a = pair.as_array().unwrap();
+                (a[0].as_u64().unwrap() as usize, a[1].as_u64().unwrap() as usize)
+            })
+            .collect();
+
+        let pure_pass = crate::render::SequencePass {
+            input_ids: ids_noul.clone(),
+            q_span,
+            o_spans,
+            q_type_id: 2,
+            unpadded_len: ids_noul.len(),
+            truncated: false,
+            dropped_state_tokens: 0,
+            media: None,
+            raw_q_ids: None,
+            raw_o_ids: None,
+            adapter: None,
+        };
+
+        // 1. Pure-text exact 0.000000 parity vs standalone Herb-150M AND Python PyTorch logits (< 1e-4).
+        let py_pure_raw = parse_f32_vec("pure_text_raw_logits")?;
+        let py_pure_cal = parse_f32_vec("pure_text_cal_logits")?;
+        for (cal, py_expected) in [(false, &py_pure_raw), (true, &py_pure_cal)] {
+            let ref_out = text_engine
+                .score_batch(std::slice::from_ref(&pure_pass), cal)?
+                .remove(0);
+            let rs_out = graft_engine
+                .score_batch(std::slice::from_ref(&pure_pass), cal)?
+                .remove(0);
+            assert_eq!(rs_out.len(), py_expected.len());
+            for (oi, ((&rv, &gv), &pv)) in ref_out.iter().zip(rs_out.iter()).zip(py_expected.iter()).enumerate() {
+                assert_eq!(
+                    (rv - gv).abs(),
+                    0.0,
+                    "pure-text Rust text_ref vs graft drift at cal={cal}, opt={oi}: {rv} vs {gv}"
+                );
+                assert!(
+                    (gv - pv).abs() < 1e-4,
+                    "pure-text Python vs Rust drift at cal={cal}, opt={oi}: py={pv} vs rs={gv}"
+                );
+            }
+        }
+        assert_eq!(graft_media.vision_encode_count(), 0);
+        assert_eq!(graft_media.audio_encode_count(), 0);
+
+        // 2. Encode exact Python pv/pos & aud_in tensors through Rust graft_media.
+        let hp = ref_json["hp"].as_u64().context("missing hp")? as usize;
+        let wp = ref_json["wp"].as_u64().context("missing wp")? as usize;
+        let t_mel = ref_json["t_mel"].as_u64().context("missing t_mel")? as usize;
+        let n_mels = ref_json["n_mels"].as_u64().context("missing n_mels")? as usize;
+        let pv_vec = parse_f32_vec("pv")?;
+        let pos_vec: Vec<i64> = ref_json["pos"]
+            .as_array()
+            .context("missing pos")?
+            .iter()
+            .map(|v| v.as_i64().unwrap_or(0))
+            .collect();
+        let aud_vec = parse_f32_vec("aud_in")?;
+
+        let pv_patch_dim = pv_vec.len() / (hp * wp);
+        let pv_t = Tensor::from_vec(pv_vec, (1, hp * wp, pv_patch_dim), &Device::Cpu)?;
+        let pos_t = Tensor::from_vec(pos_vec, (1, hp * wp, 2), &Device::Cpu)?;
+        let (vis_wrapped, vis_pre, vis_grid) =
+            graft_media.encode_vision_raw_patches(&pv_t, &pos_t, DType::F32)?;
+
+        let aud_t = Tensor::from_vec(aud_vec, (1, t_mel, n_mels), &Device::Cpu)?;
+        let aud_mask = vec![true; t_mel];
+        let aud_wrapped = graft_media.encode_audio_raw_features(&aud_t, &aud_mask, DType::F32)?;
+
+        let vis_len = vis_wrapped.dim(0)?;
+        let aud_len = aud_wrapped.dim(0)?;
+        let omni_prefix = Tensor::cat(&[vis_wrapped.clone(), aud_wrapped.clone()], 0)?;
+        let omni_len = omni_prefix.dim(0)?;
+
+        let vis_grids = Some(vec![(vis_pre, vis_grid.hp, vis_grid.wp)]);
+        let vis_proj_shapes = Some(vec![(vis_grid.hg, vis_grid.wg, vis_grid.pooled_token_count())]);
+
+        let ctx_vis = Arc::new(MediaContext {
+            prefix: Some(vis_wrapped),
+            prefix_len: vis_len,
+            vis_grids: vis_grids.clone(),
+            vis_proj_shapes: vis_proj_shapes.clone(),
+            vis_pooled: None,
+            box_static_feats: Arc::new(std::sync::OnceLock::new()),
+            aud_seq: None,
+            eg2_image_embeds: Vec::new(),
+            eg2_audio_embeds: Vec::new(),
+            use_vision: true,
+            use_audio: false,
+        });
+        let ctx_aud = Arc::new(MediaContext {
+            prefix: Some(aud_wrapped),
+            prefix_len: aud_len,
+            vis_grids: None,
+            vis_proj_shapes: None,
+            vis_pooled: None,
+            box_static_feats: Arc::new(std::sync::OnceLock::new()),
+            aud_seq: None,
+            eg2_image_embeds: Vec::new(),
+            eg2_audio_embeds: Vec::new(),
+            use_vision: false,
+            use_audio: true,
+        });
+        let ctx_omni = Arc::new(MediaContext {
+            prefix: Some(omni_prefix),
+            prefix_len: omni_len,
+            vis_grids,
+            vis_proj_shapes,
+            vis_pooled: None,
+            box_static_feats: Arc::new(std::sync::OnceLock::new()),
+            aud_seq: None,
+            eg2_image_embeds: Vec::new(),
+            eg2_audio_embeds: Vec::new(),
+            use_vision: true,
+            use_audio: true,
+        });
+
+        let mut p_vis = pure_pass.clone();
+        p_vis.media = Some(ctx_vis.clone());
+        let mut p_aud = pure_pass.clone();
+        p_aud.media = Some(ctx_aud);
+        let mut p_omni = pure_pass.clone();
+        p_omni.media = Some(ctx_omni);
+
+        // 3. Mixed-batch co-evaluation: verify Python <-> Rust numerical parity across vision/audio/omni & uncal/cal.
+        let mixed = vec![pure_pass.clone(), p_vis, p_aud, p_omni];
+        let py_vis_uncal = parse_f32_vec("vis_uncal_logits")?;
+        let py_vis_cal = parse_f32_vec("vis_cal_logits")?;
+        let py_aud_uncal = parse_f32_vec("aud_uncal_logits")?;
+        let py_aud_cal = parse_f32_vec("aud_cal_logits")?;
+        let py_omni_uncal = parse_f32_vec("omni_uncal_logits")?;
+        let py_omni_cal = parse_f32_vec("omni_cal_logits")?;
+
+        for (cal, py_pure, py_vis, py_aud, py_omni) in [
+            (false, &py_pure_raw, &py_vis_uncal, &py_aud_uncal, &py_omni_uncal),
+            (true, &py_pure_cal, &py_vis_cal, &py_aud_cal, &py_omni_cal),
+        ] {
+            let rs_mixed = graft_engine.score_batch(&mixed, cal)?;
+            assert_eq!(rs_mixed.len(), 4);
+            for (slot, (py_expected, label)) in [
+                (py_pure, "mixed_pure"),
+                (py_vis, "vision"),
+                (py_aud, "audio"),
+                (py_omni, "omni"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(rs_mixed[slot].len(), py_expected.len());
+                for (oi, (&rs_v, &py_v)) in rs_mixed[slot].iter().zip(py_expected.iter()).enumerate() {
+                    assert!(
+                        (rs_v - py_v).abs() < 1e-4,
+                        "{label} Python vs Rust logit drift at cal={cal}, opt={oi}: py={py_v} vs rs={rs_v}"
+                    );
+                }
+            }
+        }
+
+        // 4. SpatialBoxHeadV3 EarlyInline box prediction parity (`[2, 19, 23, 1, 20, 1]` = "Locate <img_0>" / "box").
+        let box_preds = graft_engine.predict_box_batch_with_media_keys(
+            &Value::String("Locate <img_0>".into()),
+            &[Value::String("box".into())],
+            &[ctx_vis],
+            Some(&[vec!["img_0".to_string()]]),
+            false,
+        )?;
+        assert_eq!(box_preds.len(), 1);
+        let bp = &box_preds[0];
+        let py_box = parse_f32_vec("box_coords")?;
+        let py_conf = ref_json["box_conf"].as_f64().context("missing box_conf")?;
+        for (coord_name, rs_c, py_c) in [
+            ("top", bp.top, py_box[0] as f64),
+            ("left", bp.left, py_box[1] as f64),
+            ("bottom", bp.bottom, py_box[2] as f64),
+            ("right", bp.right, py_box[3] as f64),
+            ("confidence", bp.confidence, py_conf),
+        ] {
+            assert!(
+                (rs_c - py_c).abs() < 1e-3,
+                "box {coord_name} Python vs Rust drift: py={py_c} vs rs={rs_c}"
+            );
+        }
         Ok(())
     }
 }

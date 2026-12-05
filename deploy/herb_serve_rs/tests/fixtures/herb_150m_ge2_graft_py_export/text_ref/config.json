@@ -1,0 +1,1 @@
+{"model_type": "ultrabert", "vocab_size": 64, "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 8, "attention_windows": [16, 16, null, 16], "rope_theta": [10000.0, 10000.0, 2560000.0, 10000.0]}
