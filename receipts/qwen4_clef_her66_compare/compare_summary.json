@@ -41,7 +41,9 @@
         "ece": 0.11283,
         "soft_nll": 0.65935,
         "mean_conf": 0.94216
-      }
+      },
+      "balanced_skill": 34.26,
+      "balanced_raw": 38.93
     },
     "final_packed_pr27": {
       "decision_index": 29.19,
@@ -56,7 +58,9 @@
         "ece": 0.11803,
         "soft_nll": 0.77935,
         "mean_conf": 0.73841
-      }
+      },
+      "balanced_skill": 29.19,
+      "balanced_raw": 35.8
     },
     "final_independent_b200": {
       "batch_size": 4,
@@ -77,12 +81,49 @@
       },
       "row_lat_ms_p50_amortized_bs4": 58.53,
       "row_lat_ms_p95_amortized_bs4": 1773.03,
-      "wall_s": 727
+      "wall_s": 727,
+      "balanced_skill": 30.76,
+      "balanced_raw": 36.56
     },
     "ckpt_step_1000_status": {
       "packed_pr27_decision_index": 28.37,
       "independent_and_compare_b200": "not_run_teardown_at_23_28_00Z_deadline"
-    }
+    },
+    "di03_weighting_spec": {
+      "source": "decision_index.scoring.index02.spec('0.3')",
+      "area_weights": {
+        "knowledge": 0.258494,
+        "language": 0.258494,
+        "retrieval": 0.200229,
+        "tools": 0.182783,
+        "arts": 0.1
+      },
+      "gold_benchmark_multiplier": 1.2,
+      "non_gold_benchmark_multiplier": 1.0,
+      "gold_catalog_ids": [
+        1,
+        3,
+        4,
+        5,
+        12,
+        25,
+        28,
+        29,
+        36,
+        45,
+        57,
+        58
+      ],
+      "not_in_index_catalog_ids": [
+        6,
+        10,
+        24,
+        26,
+        27,
+        34
+      ]
+    },
+    "comparison_scope_note": "The independent rerun scored +1.57 balanced_skill above the previously evaluated packed result (30.76 vs 29.19; breadth_skill 28.59 vs 27.16); the contribution of packing alone is not identified because the matched full packed rerun timed out at 130s and the 12-row controls show material batch-size (bs=8 vs bs=1) and kernel-backend (PyTorch ref vs fla 0.6.1) sensitivity."
   },
   "per_dataset_deltas": {
     "ACOS": {
