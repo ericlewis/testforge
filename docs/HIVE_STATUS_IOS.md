@@ -42,7 +42,7 @@ A lightweight, fail-closed, secret-safe HTTP + Server-Sent Events (SSE) mission 
 **Dashboard Sections (`scripts/ops_dashboard/{index.html,styles.css,app.js}`):**
 1. **Top Command Bar:** Live SSE status pill (`LIVE` / `RECONNECTING` + heartbeat age), repository `git HEAD` pill, manual Refresh button, and Lock/Logout button (clears `sessionStorage` token).
 2. **FinOps & Spend Command Strip:** Total hourly burn (`$/hr`), Steady-State vs. Temporary Training split, Projected Daily / Monthly run-rate, Vast Guardrail utilization bars (`$18/cluster`, `$45` total Vast, `4` max clusters), HF Endpoints burn (`$0.80/hr` per L4 + optimization hints such as retiring legacy `herb-omni` v2.1.1), GCP Hub (`$0.07/hr`), and DGX Sparks (`$0.00/hr`).
-3. **Live Production Endpoints & Model Scoreboard:** Status, replicas, hardware, `$/hr`, cached edge `/health` RTT latency (`herb-150m`, `herb-380m`, `herb-omni-v3`, `herb-omni`), and certified benchmark cards (`Herb-380M`, `Herb-150M`, `Herb-Omni v3`).
+3. **Live Production Endpoints & Model Scoreboard:** Status, replicas, hardware, `$/hr`, cached edge `/health` RTT latency (`herb-150m`, `herb-omni-v3`, `herb-omni`), and certified benchmark cards (`Herb-380M`, `Herb-150M`, `Herb-Omni v3`).
 4. **Compute & GPU Fleet Grid:** Active Vast.ai training clusters + all 7 non-reserved DGX Sparks (`banana`, `bliss`, `blossom`, `breeze` [`resident`], `bubbles`, `bunny`, `buttercup`) + `fat-karen` Mac showing `idle` / `claimed` / `resident`, owner, workload note, and live `15s`-TTL cached GPU utilization `%` & unified VRAM used/total MiB (`SparkGpuCache` async SSH `ConnectTimeout=2` `BatchMode=yes`, `nvidia-smi` + `free -m` GB10 fallback, strictly excluding `bolt*`).
 5. **Diagnostics 1 & 2 Scoreboard & Swarm Pod Activity:** Auto-populated status & metrics for Diagnostic 1 (Sealed Invariance & Repeatability) and Diagnostic 2 (1Q vs. 4Q Packing & 32K Needle), plus live Swarm Pod Activity and `~/bucket/ops/BOARD.md` claims & headlines.
 
@@ -222,14 +222,6 @@ Returns a sanitized point-in-time snapshot (`Content-Type: application/json; cha
       "status": "ok",
       "http_status": 200,
       "rtt_ms": 48.2,
-      "backend": "rust-candle",
-      "checked_at": "2026-12-02T21:31:45Z"
-    },
-    {
-      "model": "herb-380m",
-      "status": "ok",
-      "http_status": 200,
-      "rtt_ms": 51.0,
       "backend": "rust-candle",
       "checked_at": "2026-12-02T21:31:45Z"
     },

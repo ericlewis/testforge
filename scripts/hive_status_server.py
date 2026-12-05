@@ -57,8 +57,8 @@ _HF_INSTANCE_DPH: dict[str, float] = {
     "nvidia-h100": 4.50,
 }
 
-DEFAULT_HF_ENDPOINT_NAMES = ("herb-150m-rs", "herb-omni", "herb-380m-rs", "herb-omni-v3-rs")
-EDGE_HEALTH_MODELS = ("herb-150m", "herb-380m", "herb-omni-v3", "herb-omni")
+DEFAULT_HF_ENDPOINT_NAMES = ("herb-150m-rs", "herb-omni", "herb-omni-v3-rs")
+EDGE_HEALTH_MODELS = ("herb-150m", "herb-omni-v3", "herb-omni")
 EDGE_HEALTH_BASE_URL = "https://herb.ericlewis.ai/health"
 EDGE_HEALTH_TTL_S = 30.0
 EDGE_HEALTH_TIMEOUT_S = 2.0
