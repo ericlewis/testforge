@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 
 use crate::config::{AccelConfig, UltrabertConfig};
+use crate::model::lora::{ModalityLoRAConfig, ModalityLoRAWeights};
 use crate::model::nn_ops::key_pad_to_additive_mask;
 use crate::model::quant::cuda_graph::{
     disable_single_stream_event_tracking, is_capture_safe_device, CudaGraphBucketCache,
@@ -18,7 +19,7 @@ use crate::model::quant::fp8_gemm::{
     quantize_bf16_to_fp8_dynamic_masked_into, residual_scale_add_bf16, rmsnorm_amax_bf16_into,
     swiglu_scale_amax_bf16, CuBlasLtFp8Context, Fp8DynamicScaleBuf, NativeFp8Linear,
 };
-use crate::model::span_head::{SpanAdapterWeights, TaskLoRALinear};
+use crate::model::span_head::{LoraPair, SpanAdapterWeights, TaskLoRALinear};
 use crate::render::SequencePass;
 use std::sync::Arc;
 
@@ -869,6 +870,8 @@ impl UltrabertBackbone {
 
         let root_vb = if vb.contains_tensor("embed_tokens.weight") {
             vb
+        } else if vb.contains_tensor("ultrabase.embed_tokens.weight") {
+            vb.pp("ultrabase")
         } else if vb.contains_tensor("backbone.embed_tokens.weight") {
             vb.pp("backbone")
         } else if vb.contains_tensor("ultrabert.embed_tokens.weight") {
@@ -1138,6 +1141,63 @@ impl UltrabertBackbone {
             }
         }
         Ok(())
+    }
+
+    /// Attach flat `ModalityLoRA` (`lora_A` / `lora_B`) weights from a single-checkpoint
+    /// `herb_150m_ge2_graft` bundle under adapter `"modality"` while leaving base `Linear`
+    /// projections untouched (`has_media=false` executes `base.forward` with `0` LoRA compute).
+    pub fn attach_modality_lora(
+        &mut self,
+        lora_cfg: &ModalityLoRAConfig,
+        vb: &VarBuilder,
+    ) -> Result<usize> {
+        let root_vb = if vb.contains_tensor("embed_tokens.weight") {
+            vb.clone()
+        } else if vb.contains_tensor("ultrabase.embed_tokens.weight") {
+            vb.pp("ultrabase")
+        } else if vb.contains_tensor("backbone.embed_tokens.weight") {
+            vb.pp("backbone")
+        } else if vb.contains_tensor("ultrabert.embed_tokens.weight") {
+            vb.pp("ultrabert")
+        } else {
+            vb.clone()
+        };
+
+        let mut attached = 0usize;
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            if !lora_cfg.applies_to_layer(layer_idx) {
+                continue;
+            }
+            let layer_vb = root_vb.pp("layers").pp(layer_idx);
+            let targets: [(&str, &str, &mut TaskLoRALinear); 7] = [
+                ("self_attn", "q_proj", &mut layer.q_proj),
+                ("self_attn", "k_proj", &mut layer.k_proj),
+                ("self_attn", "v_proj", &mut layer.v_proj),
+                ("self_attn", "o_proj", &mut layer.o_proj),
+                ("mlp", "gate_proj", &mut layer.gate_proj),
+                ("mlp", "up_proj", &mut layer.up_proj),
+                ("mlp", "down_proj", &mut layer.down_proj),
+            ];
+            for (parent, proj_name, target) in targets {
+                if !lora_cfg.targets_proj(proj_name) {
+                    continue;
+                }
+                let (out_f, in_f) = target.base.weight().dims2()?;
+                let proj_vb = layer_vb.pp(parent).pp(proj_name);
+                if let Some(w) = ModalityLoRAWeights::try_load(
+                    in_f,
+                    out_f,
+                    lora_cfg.rank,
+                    lora_cfg.alpha,
+                    &proj_vb,
+                )? {
+                    let pair = LoraPair::new(w.lora_a, w.lora_b, w.alpha)?;
+                    target.insert_adapter("modality", pair);
+                    attached += 1;
+                }
+            }
+        }
+        Ok(attached)
     }
 
     /// Look up raw `embed_tokens` for a 1D slice of token IDs (`[L, H]` in backbone dtype).

@@ -15,7 +15,7 @@
 
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor, D};
-use candle_nn::{linear, linear_no_bias, ops, Linear, Module, VarBuilder};
+use candle_nn::{linear, ops, Linear, Module, VarBuilder};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -885,9 +885,24 @@ pub struct Eg2AudioModel {
 
 impl Eg2AudioModel {
     pub fn load(cfg: &Eg2AudioConfig, text_hidden_size: usize, vb: VarBuilder) -> Result<Self> {
-        let dtype = vb.dtype();
-        let device = vb.device().clone();
-        let at_vb = vb.pp("audio_tower");
+        Self::load_with_tower_and_proj(
+            cfg,
+            text_hidden_size,
+            vb.pp("audio_tower"),
+            vb.pp("embed_audio"),
+        )
+    }
+
+    /// Load `Eg2AudioModel` from explicit audio-tower and projector `VarBuilder` prefixes
+    /// (supports both EG2 `audio_tower`/`embed_audio` and `herb_150m_ge2_graft` `gemma4_audio`/`audio_proj`).
+    pub fn load_with_tower_and_proj(
+        cfg: &Eg2AudioConfig,
+        text_hidden_size: usize,
+        at_vb: VarBuilder,
+        proj_root_vb: VarBuilder,
+    ) -> Result<Self> {
+        let dtype = at_vb.dtype();
+        let device = at_vb.device().clone();
         let fp8_ws = Eg2Fp8Workspace::try_new_for_eg2(dtype, &device)?;
 
         let subsample_conv_projection = Eg2AudioSubsampleProjection::load_with_fp8(
@@ -912,12 +927,19 @@ impl Eg2AudioModel {
         }
         let output_proj = linear(cfg.hidden_size, cfg.output_proj_dims, at_vb.pp("output_proj"))
             .context("loading audio_tower.output_proj")?;
-        let embedding_projection = linear_no_bias(
+        let proj_vb = if proj_root_vb.contains_tensor("embedding_projection.weight") {
+            proj_root_vb.pp("embedding_projection")
+        } else if proj_root_vb.contains_tensor("proj.weight") {
+            proj_root_vb.pp("proj")
+        } else {
+            proj_root_vb
+        };
+        let embedding_projection = crate::model::nn_ops::linear_optional_bias(
             cfg.output_proj_dims,
             text_hidden_size,
-            vb.pp("embed_audio").pp("embedding_projection"),
+            proj_vb,
         )
-        .context("loading embed_audio.embedding_projection")?;
+        .context("loading EG2 audio embedding_projection / audio_proj")?;
 
         Ok(Self {
             config: cfg.clone(),

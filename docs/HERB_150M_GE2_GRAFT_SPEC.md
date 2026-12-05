@@ -52,10 +52,10 @@ To preserve `Herb-150M v1.1.4` (`43.03` Official DI `0.3`) without any regressio
 
 ## 4. Two-Stage Training Plan
 
-| Stage | Trainable Modules | Frozen Modules | Objective & Data Focus |
+| Stage | Trainable Modules | Frozen Modules (`requires_grad=False`) | Objective & Data Focus |
 |---|---|---|---|
-| **Stage 1: Modal Projection & Box Warmup** | `vision_proj`, `audio_proj`, `box_head` (`SpatialBoxHeadV3`) | `Herb-150M v1.1.4` text trunk, `HybridSetAttentionHead` (text), `ModalityLoRA` zero-locked | Align `gemma4_vision` (`768`-d pooled) and `gemma4_audio` (`1536`-d) into `Herb-150M` embedding space; learn photo & multi-image cross-reference grounding (`SpatialBoxHeadV3`). |
-| **Stage 2: Joint Multimodal Instruction & Calibration** | `vision_proj`, `audio_proj`, `ModalityLoRALinear` (`q/k/v/o/gate/up/down_proj`), `box_head`, `head` (multimodal steps), `modality_cal` | `Herb-150M v1.1.4` base linear weights (`W_base` preserved bit-exact!) | Joint training on single/multi-image VQA, Audio Sealed decisions, `box` grounding, and `realworld_vqa` distillation; fit `vision_cal`, `audio_cal`, `omni_cal` on held-out calibration splits while keeping `W_base` and text `cal_a/cal_b` exact. |
+| **Stage 1: Modal Projection & Box Warmup** | `vision_proj`, `audio_proj`, `box_head` (`SpatialBoxHeadV3`) | `Herb-150M v1.1.4` text trunk (`W_base`), `HybridSetAttentionHead` (`head`), pure-text `ScalarMix`, pure-text `cal_a`/`cal_b`, `ModalityLoRA` zero-locked | Align `gemma4_vision` (`768`-d pooled) and `gemma4_audio` (`1536`-d) into `Herb-150M` embedding space; learn photo & multi-image cross-reference grounding (`SpatialBoxHeadV3`). |
+| **Stage 2: Joint Multimodal Instruction & Calibration** | `vision_proj`, `audio_proj`, gated `ModalityLoRALinear` (`q/k/v/o/gate/up/down_proj`), `box_head`, optional separate gated media residual, `vision_cal` / `audio_cal` / `omni_cal` | **`Herb-150M v1.1.4` base linear weights (`W_base`), `HybridSetAttentionHead` (`head`), pure-text `ScalarMix`, and pure-text `cal_a`/`cal_b` (100% frozen, `requires_grad=False`)** | Joint training on single/multi-image VQA, Audio Sealed decisions, `box` grounding, and `realworld_vqa` distillation; fit `vision_cal`, `audio_cal`, `omni_cal` on held-out calibration splits so pure-text logits can NEVER drift (`0.000000` diff). |
 
 ---
 
