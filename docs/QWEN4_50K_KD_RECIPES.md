@@ -51,3 +51,9 @@ Estimates anchor EG2 throughput to [`receipts/c1_v4_full_kd/train_summary.json`]
 .venv/bin/python scripts/verify_docs_orphans.py --strict
 .venv/bin/python scripts/audit_stealth_opsec.py --include-default-playground
 ```
+
+---
+
+## 5. `10k_snap` Causal KD vs. Gold-Only Comparator Receipt (`2026-12-05`)
+
+- **Matched `fixed-1k` (`1× A100 SXM4`, `2,400` steps):** See [`receipts/her67_150m_qwen4_kd/README.md`](../receipts/her67_150m_qwen4_kd/README.md) — **PR #46 `--preflight-audit`** passed (`34,718` admitted, `1,924` excluded); **Arm B (`Qwen4-CoT` KD + W-Clip, `alpha=1.00`)** scored **`43.05`** (`+0.44` vs `42.61` gate, **`+0.59` DI** vs best Gold-Only `Arm A` `alpha=0.25` `42.46`, **`+1.14` DI** vs `Arm A` `alpha=1.00` `41.91`, parity `-0.03` vs matched `v1.1.4` `43.08`; `breadth_skill=39.75`, `non-ACOS` `0.5548` row / `0.4274` field, `ECE=0.02641`). Full `text_25k` promotion remains gated on completing the remaining `text_25k` shard + `Official 140K DI 0.3` + `sealed_gate`.
