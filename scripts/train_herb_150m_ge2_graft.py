@@ -82,11 +82,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-seq-len", type=int, default=1536)
     p.add_argument("--lr-proj", type=float, default=1e-3)
     p.add_argument("--lr-box", type=float, default=5e-4)
+    p.add_argument("--lr-mm-head", type=float, default=2e-4)
     p.add_argument("--lr-lora", type=float, default=2e-4)
     p.add_argument("--lr-encoder", type=float, default=1e-5)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--lora-rank", type=int, default=32)
     p.add_argument("--lora-alpha", type=float, default=32.0)
+    p.add_argument("--has-mm-head", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--box-absent-conf-weight", type=float, default=2.5)
+    p.add_argument("--box-hard-neg-swap-prob", type=float, default=0.15)
     p.add_argument("--noul-polarity-weight", type=float, default=0.15)
     p.add_argument("--option-perm-weight", type=float, default=0.15)
     p.add_argument("--kd-tau", type=float, default=1.4)
@@ -297,13 +301,15 @@ def _build_plan_dict(args: argparse.Namespace) -> dict[str, Any]:
         "stage_config": {
             "stage1_projector": {
                 "steps": int(args.stage1_steps),
-                "trainable": ["vision_proj", "audio_proj", "img/aud boundary embeds", "box_head"],
+                "trainable": ["vision_proj", "audio_proj", "img/aud boundary embeds", "box_head"]
+                + (["mm_head"] if args.has_mm_head else []),
             },
             "stage2_modality_lora": {
                 "steps": int(args.stage2_steps),
                 "lora_rank": int(args.lora_rank),
                 "lora_alpha": float(args.lora_alpha),
                 "trainable": ["ModalityLoRALinear (lora_A/lora_B)", "vision_proj", "audio_proj", "box_head"]
+                + (["mm_head"] if args.has_mm_head else [])
                 + ([] if args.freeze_vision_encoder else ["gemma4_vision"])
                 + ([] if args.freeze_audio_encoder else ["gemma4_audio"]),
             },
@@ -559,6 +565,7 @@ def _run_training(args: argparse.Namespace) -> int:
             dec_cfg,
             herb150m_name_or_path=str(args.herb150m_dir),
             eg2_name_or_path=str(args.eg2_dir),
+            has_mm_head=bool(args.has_mm_head),
             modality_lora=ModalityLoRAConfig(rank=int(args.lora_rank), alpha=float(args.lora_alpha)),
         )
         model = Herb150mGe2Graft(
@@ -604,6 +611,7 @@ def _run_training(args: argparse.Namespace) -> int:
         param_groups = model.build_optimizer_param_groups(
             lr_proj=float(args.lr_proj),
             lr_box=float(args.lr_box),
+            lr_mm_head=float(args.lr_mm_head),
             lr_lora=float(args.lr_lora),
             lr_encoder=float(args.lr_encoder),
             weight_decay=float(args.weight_decay),
@@ -628,18 +636,34 @@ def _run_training(args: argparse.Namespace) -> int:
 
             step_loss = torch.zeros((), device=device, dtype=torch.float32)
             for _ in range(int(args.grad_accum)):
-                use_box = bool(box_pool) and (not vqa_pool or rng.random() < 0.14)
+                use_box = bool(box_pool) and (not vqa_pool or rng.random() < 0.20)
                 use_aud = bool(aud_pool) and (not vqa_pool or rng.random() < 0.25)
 
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                     if use_box and not use_aud:
-                        if photo_pool and multi_pool:
-                            row = rng.choice(multi_pool if rng.random() < 0.40 else photo_pool)
-                        else:
-                            row = rng.choice(box_pool)
+                        is_photo_choice = bool(photo_pool) and (not multi_pool or rng.random() >= 0.40)
+                        row = rng.choice(photo_pool if is_photo_choice else multi_pool)
                         imgs = _decode_pil_images(row)
                         if not imgs:
                             continue
+                        gt_box = row.get("gt_box") or row.get("box")
+                        present = bool(row.get("present", gt_box is not None))
+                        # Hard-negative mismatch augmentation on Photo Box to suppress real-scene absent FPs
+                        if (
+                            is_photo_choice
+                            and present
+                            and len(imgs) >= 2
+                            and len(photo_pool) >= 2
+                            and float(args.box_hard_neg_swap_prob) > 0.0
+                            and rng.random() < float(args.box_hard_neg_swap_prob)
+                        ):
+                            donor = rng.choice(photo_pool)
+                            if donor.get("id") != row.get("id"):
+                                d_imgs = _decode_pil_images(donor)
+                                if d_imgs:
+                                    imgs = [imgs[0], d_imgs[-1]]
+                                    gt_box = None
+                                    present = False
                         img_enc = eg2_proc.image_processor(images=imgs, return_tensors="pt")
                         pv = img_enc["pixel_values"].to(device=device, dtype=dtype)
                         ip_ids = img_enc["image_position_ids"].to(device=device)
@@ -663,9 +687,8 @@ def _run_training(args: argparse.Namespace) -> int:
                             target_box_key=keys[0],
                             question_span=q_sp,
                         )
-                        gt_box = row.get("gt_box") or row.get("box")
-                        present = bool(row.get("present", gt_box is not None))
-                        loss_d = compute_spatial_box_v3_loss(box_out, gt_box, present=present)
+                        conf_w = 1.5 if present else float(args.box_absent_conf_weight)
+                        loss_d = compute_spatial_box_v3_loss(box_out, gt_box, present=present, conf_weight=conf_w)
                         sub_loss = loss_d["loss"]
 
                     elif use_aud and aud_pool:

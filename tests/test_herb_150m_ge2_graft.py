@@ -1161,3 +1161,263 @@ def test_vqa_option_order_remapping_ba_and_rotated(tmp_path: Path) -> None:
     assert aligned_noul["gold_probs"] == [0.0, 1.0]
     assert aligned_noul["teacher_probs"] == [0.08, 0.92]
     assert aligned_noul["teacher_logits"] == [-0.2, 2.2]
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_mm_head_pure_text_bit_invariance_and_cobatch_isolation(tmp_path: Path) -> None:
+    """Randomized/trained ``mm_head`` must have 0.000000 effect on solo or co-batched pure-text outputs."""
+    graft, ref_bb, ref_head = _build_tiny_graft(seed=909)
+    assert graft.mm_head is not None
+    for n, p in graft.backbone.named_parameters():
+        if n.endswith((".lora_A", ".lora_B")):
+            p.data.normal_(0.0, 0.3)
+
+    # Aggressively perturb every parameter in mm_head away from self.head.
+    with torch.no_grad():
+        for p in graft.mm_head.parameters():
+            p.add_(torch.randn_like(p) * 0.75)
+
+    ref_cfg = copy.deepcopy(graft.config)
+    ref_cfg.has_vision = False
+    ref_cfg.has_audio = False
+    ref_cfg.has_box_head = False
+    ref_cfg.has_mm_head = False
+    ref_cfg.modality_lora = ModalityLoRAConfig(rank=0, alpha=0.0)
+    ref_model = Herb150mGe2Graft(ref_cfg, backbone=ref_bb, decision_head=ref_head, attach_lora=False)
+    ref_model.modality_cal.load_state_dict(graft.modality_cal.state_dict())
+    graft.eval()
+    ref_model.eval()
+
+    ids_a = torch.randint(1, 120, (1, 16), dtype=torch.long)
+    ids_b = torch.randint(1, 120, (1, 16), dtype=torch.long)
+    mask = torch.ones_like(ids_a)
+    q_sp = (1, 5)
+    o_sp = [(6, 9), (10, 14)]
+    qt_a = torch.tensor([TYPE_NOUL])
+    qt_b = torch.tensor([TYPE_CHOICE])
+    pv = torch.randn(1, 36, 12)
+    pos = _make_grid_pos(6, 6).unsqueeze(0)
+    aud_in = torch.randn(1, 16, 16)
+    aud_m = torch.ones((1, 16), dtype=torch.bool)
+
+    with torch.no_grad():
+        ref_a = ref_model.forward_decisions(input_ids=ids_a, attention_mask=mask, question_spans=[q_sp], option_spans=[o_sp], q_types=qt_a, apply_calibration=True)
+        ref_ab = ref_model.forward_decisions(
+            input_ids=torch.cat([ids_a, ids_b], dim=0),
+            attention_mask=torch.cat([mask, mask], dim=0),
+            question_spans=[q_sp, q_sp],
+            option_spans=[o_sp, o_sp],
+            q_types=torch.tensor([TYPE_NOUL, TYPE_CHOICE]),
+            apply_calibration=True,
+        )
+        solo_a = graft.forward_decisions(input_ids=ids_a, attention_mask=mask, question_spans=[q_sp], option_spans=[o_sp], q_types=qt_a, apply_calibration=True)
+
+        cb = graft.forward_cobatched_decisions(
+            [
+                {"input_ids": ids_a, "attention_mask": mask, "question_span": q_sp, "option_spans": o_sp, "q_type": TYPE_NOUL},
+                {"input_ids": ids_b, "question_span": q_sp, "option_spans": o_sp, "q_type": TYPE_CHOICE, "pixel_values": pv, "image_position_ids": pos},
+                {"input_ids": ids_b, "attention_mask": mask, "question_span": q_sp, "option_spans": o_sp, "q_type": TYPE_CHOICE},
+                {"input_ids": ids_a, "question_span": q_sp, "option_spans": o_sp, "q_type": TYPE_NOUL, "input_features": aud_in, "input_features_mask": aud_m},
+            ],
+            apply_calibration=True,
+        )
+        # Multimodal route strictly reads mm_head, so perturbing mm_head changes vision logits!
+        mm_before = graft.forward_decisions(input_ids=ids_b, question_spans=[q_sp], option_spans=[o_sp], q_types=qt_b, pixel_values=pv, image_position_ids=pos)["raw_logits"].clone()
+        for p in graft.mm_head.parameters():
+            p.mul_(1.5)
+        mm_after = graft.forward_decisions(input_ids=ids_b, question_spans=[q_sp], option_spans=[o_sp], q_types=qt_b, pixel_values=pv, image_position_ids=pos)["raw_logits"].clone()
+
+    assert float((ref_a["raw_logits"] - solo_a["raw_logits"]).abs().max().item()) == 0.0
+    assert float((ref_ab["calibrated_logits"][0:1] - cb["calibrated_logits"][0:1, :2]).abs().max().item()) == 0.0
+    assert float((ref_ab["probs"][0:1] - cb["probs"][0:1, :2]).abs().max().item()) == 0.0
+    assert float((ref_ab["calibrated_logits"][1:2] - cb["calibrated_logits"][2:3, :2]).abs().max().item()) == 0.0
+    assert float((ref_ab["probs"][1:2] - cb["probs"][2:3, :2]).abs().max().item()) == 0.0
+    assert float((mm_after - mm_before).abs().max().item()) > 1e-4
+
+    # Save & reload preserves mm_head.* and pure-text 0.000000 parity.
+    ckpt = graft.save_pretrained(tmp_path / "v2_mm_ckpt")
+    cfg_json = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    assert cfg_json["has_mm_head"] is True
+    reloaded = Herb150mGe2Graft.from_pretrained(
+        ckpt,
+        device="cpu",
+        backbone_factory=lambda _c: _MiniUltrabertModel(_MiniUltrabertConfig()),
+        vision_factory=lambda c: _MiniGemma4Vision(vis_dim=c.vision_hidden_size, in_dim=12, pooling_k=c.vision_pooling_kernel_size),
+        audio_factory=lambda c: _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=c.audio_output_dim),
+    )
+    reloaded.eval()
+    assert reloaded.mm_head is not None
+    with torch.no_grad():
+        got_re = reloaded.forward_decisions(input_ids=ids_a, attention_mask=mask, question_spans=[q_sp], option_spans=[o_sp], q_types=qt_a, apply_calibration=True)
+    assert float((ref_a["probs"] - got_re["probs"]).abs().max().item()) == 0.0
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_mm_head_grad_flow_zero_text_head_grad_and_v1_compat(tmp_path: Path) -> None:
+    """Verify ``mm_head`` receives grads while ``self.head`` gets None, plus v1 checkpoint load compat."""
+    graft, _, _ = _build_tiny_graft(seed=808)
+    assert graft.mm_head is not None
+    frozen_head_snap = {n: p.detach().clone() for n, p in graft.head.named_parameters()}
+    pv = torch.randn(1, 36, 12)
+    pos = _make_grid_pos(6, 6).unsqueeze(0)
+    aud_in = torch.randn(1, 16, 16)
+    aud_m = torch.ones((1, 16), dtype=torch.bool)
+    ids = torch.randint(1, 120, (1, 16), dtype=torch.long)
+
+    for st in ("stage1_projector", "stage2_modality_lora"):
+        graft.configure_training_stage(st)
+        graft.train()
+        optim = torch.optim.AdamW(graft.build_optimizer_param_groups(lr_mm_head=1e-3))
+        optim.zero_grad(set_to_none=True)
+        l1 = graft.forward_decisions(
+            input_ids=ids, question_spans=[(1, 5)], option_spans=[[(6, 9), (10, 14)]], q_types=torch.tensor([TYPE_CHOICE]), pixel_values=pv, image_position_ids=pos
+        )["raw_logits"].sum()
+        l2 = graft.forward_decisions(
+            input_ids=ids, question_spans=[(1, 5)], option_spans=[[(6, 9), (10, 14)]], q_types=torch.tensor([TYPE_NOUL]), input_features=aud_in, input_features_mask=aud_m
+        )["raw_logits"].sum()
+        (l1 + l2).backward()
+        assert all(p.grad is None for p in graft.head.parameters())
+        assert graft.modality_cal.cal_a.grad is None and graft.modality_cal.cal_b.grad is None
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in graft.mm_head.parameters())
+        optim.step()
+        for n, prev in frozen_head_snap.items():
+            assert torch.equal(dict(graft.head.named_parameters())[n].detach(), prev)
+
+    # V1 checkpoint backwards compatibility (no `has_mm_head` in config.json, no `mm_head.*` tensors).
+    from safetensors.torch import load_file, save_file
+
+    v1_dir = graft.save_pretrained(tmp_path / "v1_compat_ckpt")
+    raw_cfg = json.loads((v1_dir / "config.json").read_text(encoding="utf-8"))
+    raw_cfg.pop("has_mm_head", None)
+    (v1_dir / "config.json").write_text(json.dumps(raw_cfg, indent=2) + "\n", encoding="utf-8")
+    raw_sd = load_file(str(v1_dir / "model.safetensors"))
+    v1_sd = {k: v for k, v in raw_sd.items() if not k.startswith("mm_head.")}
+    save_file(v1_sd, str(v1_dir / "model.safetensors"))
+
+    re_v1 = Herb150mGe2Graft.from_pretrained(
+        v1_dir,
+        device="cpu",
+        backbone_factory=lambda _c: _MiniUltrabertModel(_MiniUltrabertConfig()),
+        vision_factory=lambda c: _MiniGemma4Vision(vis_dim=c.vision_hidden_size, in_dim=12, pooling_k=c.vision_pooling_kernel_size),
+        audio_factory=lambda c: _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=c.audio_output_dim),
+    )
+    assert re_v1.config.has_mm_head is False
+    assert re_v1.mm_head is None
+    with torch.no_grad():
+        out_t = re_v1.forward_decisions(input_ids=ids, question_spans=[(1, 5)], option_spans=[[(6, 9), (10, 14)]], q_types=torch.tensor([TYPE_CHOICE]))
+        out_v = re_v1.forward_decisions(input_ids=ids, question_spans=[(1, 5)], option_spans=[[(6, 9), (10, 14)]], q_types=torch.tensor([TYPE_CHOICE]), pixel_values=pv, image_position_ids=pos)
+    assert out_t["logits"].shape == (1, 2) and out_v["logits"].shape == (1, 2)
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_fixed1k_parity_verifier_fails_closed_on_nan_empty_and_missing_cobatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail-closed parity verifier must reject NaN logits, empty/skipped coverage, and skipped co-batching."""
+    import scripts.eval_herb_150m_ge2_graft as eval_cli
+
+    graft, ref_bb, ref_head = _build_tiny_graft(seed=616)
+    graft.eval()
+    ref_bb.eval()
+    ref_head.eval()
+
+    class _MiniBBWithHiddenStates:
+        def __init__(self, bb: nn.Module, helper_graft: Herb150mGe2Graft) -> None:
+            self._bb = bb
+            self._helper = helper_graft
+
+        def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, output_hidden_states: bool = True) -> Any:
+            res = self._helper.forward_text_backbone(input_ids=input_ids, attention_mask=attention_mask, has_media=False)
+            n_l = len(self._bb.layers)
+            hs = [res["last_hidden_state"]] * (n_l + 1)
+            for li, ten in res["captured_layers"].items():
+                hs[li + 1] = ten
+            return type("Out", (), {"hidden_states": tuple(hs), "last_hidden_state": res["last_hidden_state"]})()
+
+    ref_cfg = copy.deepcopy(graft.config)
+    ref_cfg.has_vision = False
+    ref_cfg.has_audio = False
+    ref_cfg.has_box_head = False
+    ref_cfg.has_mm_head = False
+    ref_cfg.modality_lora = ModalityLoRAConfig(rank=0, alpha=0.0)
+    ref_helper = Herb150mGe2Graft(ref_cfg, backbone=ref_bb, decision_head=ref_head, attach_lora=False).eval()
+    ref_adapter = _MiniBBWithHiddenStates(ref_bb, ref_helper)
+
+    monkeypatch.setattr(
+        eval_cli,
+        "_load_independent_herb150m_ref",
+        lambda *_a, **_k: (ref_adapter, ref_head, graft.modality_cal.cal_a, graft.modality_cal.cal_b),
+    )
+
+    class _DummyTokenizer:
+        def __call__(self, text: str, return_offsets_mapping: bool = True, truncation: bool = True, max_length: int = 2048, return_tensors: str = "pt") -> dict[str, Any]:
+            toks = [((ord(ch) % 90) + 10) for ch in text[: int(max_length)]]
+            offs = [(i, i + 1) for i in range(len(toks))]
+            return {
+                "input_ids": torch.tensor([toks], dtype=torch.long),
+                "offset_mapping": torch.tensor([offs], dtype=torch.long),
+            }
+
+    tok = _DummyTokenizer()
+    media_payloads = (
+        {"pixel_values": torch.randn(1, 36, 12), "image_position_ids": _make_grid_pos(6, 6).unsqueeze(0)},
+        {"input_features": torch.randn(1, 16, 16), "input_features_mask": torch.ones((1, 16), dtype=torch.bool)},
+    )
+
+    # 1. Valid 2-row file passes with exact 0.0 solo + co-batch reference parity
+    valid_path = tmp_path / "valid.jsonl"
+    valid_rows = [
+        {"state": "s1", "questions": {"q1": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}}}},
+        {"state": "s2", "questions": {"q2": {"type": "noul", "instructions": "Ok?", "criteria": {"false": "No", "true": "Yes"}}}},
+    ]
+    valid_path.write_text("\n".join(json.dumps(r) for r in valid_rows) + "\n", encoding="utf-8")
+    ok_rep = eval_cli.verify_fixed1k_pure_text_invariance(
+        graft, tok, herb150m_dir=tmp_path, fixed1k_path=valid_path, device=torch.device("cpu"), cobatch_media_payloads=media_payloads
+    )
+    assert ok_rep["parity_pass"] is True
+    assert ok_rep["cobatch_checked"] is True
+    assert ok_rep["cobatched_ref_max_diff_raw_logits"] == 0.0
+    assert ok_rep["cobatched_ref_max_diff_calibrated_logits"] == 0.0
+    assert ok_rep["cobatched_ref_max_diff_probs"] == 0.0
+
+    # 2. Missing/skipped co-batch check fails closed!
+    no_cb_rep = eval_cli.verify_fixed1k_pure_text_invariance(
+        graft, tok, herb150m_dir=tmp_path, fixed1k_path=valid_path, device=torch.device("cpu"), eg2_proc=None, cobatch_media_payloads=None
+    )
+    assert no_cb_rep["cobatch_checked"] is False
+    assert no_cb_rep["parity_pass"] is False
+
+    # 3. Empty file AND skipped-row fixtures fail closed!
+    empty_path = tmp_path / "empty.jsonl"
+    empty_path.write_text("", encoding="utf-8")
+    empty_rep = eval_cli.verify_fixed1k_pure_text_invariance(
+        graft, tok, herb150m_dir=tmp_path, fixed1k_path=empty_path, device=torch.device("cpu"), cobatch_media_payloads=media_payloads
+    )
+    assert empty_rep["coverage_ok"] is False and empty_rep["parity_pass"] is False
+
+    skipped_path = tmp_path / "skipped.jsonl"
+    skipped_path.write_text(
+        json.dumps(valid_rows[0]) + "\n" + json.dumps({"state": "empty_qs", "questions": {}}) + "\n",
+        encoding="utf-8",
+    )
+    skip_rep = eval_cli.verify_fixed1k_pure_text_invariance(
+        graft, tok, herb150m_dir=tmp_path, fixed1k_path=skipped_path, device=torch.device("cpu"), cobatch_media_payloads=media_payloads
+    )
+    assert skip_rep["rows_skipped"] == 1 and skip_rep["coverage_ok"] is False and skip_rep["parity_pass"] is False
+
+    # 4. NaN logits fixture fails closed!
+    orig_fd = graft.forward_decisions
+
+    def _nan_fd(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_fd(*args, **kwargs)
+        if not kwargs.get("pixel_values") and not kwargs.get("input_features"):
+            out["raw_logits"] = out["raw_logits"].clone()
+            out["raw_logits"][0, 0] = float("nan")
+        return out
+
+    monkeypatch.setattr(graft, "forward_decisions", _nan_fd)
+    nan_rep = eval_cli.verify_fixed1k_pure_text_invariance(
+        graft, tok, herb150m_dir=tmp_path, fixed1k_path=valid_path, device=torch.device("cpu"), cobatch_media_payloads=media_payloads
+    )
+    assert nan_rep["non_finite_count"] >= 1 and nan_rep["parity_pass"] is False
