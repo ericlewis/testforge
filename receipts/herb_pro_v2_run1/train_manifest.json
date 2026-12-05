@@ -1,0 +1,41 @@
+{
+  "schema_version": "qwen4_clef_train_manifest_v1",
+  "model_id": "Qwen/Qwen4-35B-A3B",
+  "steps_target": 250,
+  "steps_completed": 245,
+  "stopped_early": true,
+  "elapsed_sec": 722.65,
+  "param_counts": {
+    "backbone_total": 55971764080,
+    "backbone_trainable": 0,
+    "backbone_base_trainable": 0,
+    "backbone_lora_trainable": 7127040,
+    "head_trainable": 8209355
+  },
+  "firewall": {
+    "blocked_counts": {
+      "fixed1k_rows": 1000,
+      "holdout_registries": 4
+    },
+    "filtered_overlap_count": 0
+  },
+  "source_counts": {
+    "kd_parquet_rows": 35717,
+    "kd_parquet_items": 35717,
+    "kd_parquet_dropped": 0
+  },
+  "checkpoint_sha256": {
+    "ckpt_step_100": {
+      "herb_qwen4_clef_config.json": "41874152f96e7393ede483b5dfe746ba9bf90faa23ae5fa0a1b550c34851037c",
+      "herb_qwen4_clef_head.safetensors": "f7f90f183357e609b5817d158ae7ff6cf972a41aab2e46edb25289b628bc7481"
+    },
+    "ckpt_step_200": {
+      "herb_qwen4_clef_config.json": "eea1a77c06b909fa7781892c41541bee9675d25235f6104f3b2c1c605cad868a",
+      "herb_qwen4_clef_head.safetensors": "bba41a317a71118f7bd686f928f38aebd9785a96817589618c77312462b8d06f"
+    },
+    "final": {
+      "herb_qwen4_clef_config.json": "cb0ec3f976d85a908c9f1c83529e5719329887d6092d82624b8cf23f75c46552",
+      "herb_qwen4_clef_head.safetensors": "bba41a317a71118f7bd686f928f38aebd9785a96817589618c77312462b8d06f"
+    }
+  }
+}

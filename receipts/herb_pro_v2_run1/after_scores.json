@@ -1,0 +1,100 @@
+{
+  "screen": true,
+  "complete": false,
+  "completed": 1000,
+  "total": 109759,
+  "panel_scope": "incomplete_screen_not_official_di",
+  "decision_index": 33.73,
+  "raw_index": 38.45,
+  "breadth_skill": 31.96,
+  "areas": [
+    {
+      "id": "knowledge",
+      "label": "Knowledge & Reasoning",
+      "raw": 0.312,
+      "skill": 0.2545,
+      "coverage": 0.5667,
+      "n": 11,
+      "benchmarks": [
+        25,
+        30,
+        31,
+        32,
+        33,
+        43,
+        44,
+        45,
+        57,
+        58,
+        28
+      ]
+    },
+    {
+      "id": "language",
+      "label": "Language Understanding",
+      "raw": 0.4886,
+      "skill": 0.4176,
+      "coverage": 0.6809,
+      "n": 9,
+      "benchmarks": [
+        11,
+        12,
+        29,
+        38,
+        39,
+        40,
+        41,
+        42,
+        59
+      ]
+    },
+    {
+      "id": "retrieval",
+      "label": "Retrieval & Classification",
+      "raw": 0.4954,
+      "skill": 0.4435,
+      "coverage": 0.6667,
+      "n": 6,
+      "benchmarks": [
+        4,
+        5,
+        36,
+        37,
+        56,
+        61
+      ]
+    },
+    {
+      "id": "tools",
+      "label": "Tools & Automation",
+      "raw": 0.3726,
+      "skill": 0.3619,
+      "coverage": 0.5926,
+      "n": 5,
+      "benchmarks": [
+        1,
+        2,
+        3,
+        9,
+        62
+      ]
+    },
+    {
+      "id": "arts",
+      "label": "Arts & Human Taste",
+      "raw": 0.1018,
+      "skill": 0.0857,
+      "coverage": 0.1667,
+      "n": 6,
+      "benchmarks": [
+        20,
+        21,
+        22,
+        23,
+        50,
+        64
+      ]
+    }
+  ],
+  "counts": {}
+}

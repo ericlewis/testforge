@@ -1,0 +1,38 @@
+Loading weights:   0%|          | 0/1308 [00:00<?, ?it/s]Loading weights:   5%|▍         | 60/1308 [00:06<02:21,  8.83it/s]Loading weights:  81%|████████  | 1061/1308 [00:06<00:01, 214.81it/s]Loading weights: 100%|██████████| 1308/1308 [00:06<00:00, 189.60it/s]
+[qwen4_clef_train] items=35717 firewall_dropped=0 counts={'backbone_total': 55971764080, 'backbone_trainable': 0, 'backbone_base_trainable': 0, 'backbone_lora_trainable': 7127040, 'head_trainable': 8209355} sources={'kd_parquet_rows': 35717, 'kd_parquet_items': 35717, 'kd_parquet_dropped': 0}
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[qwen4_clef] step 1/250 lr=2.50e-05 psr=1.9169 kd=2.4496 js=0.0000 lwf=0.0000 pkl=1.2491 nflip=0.0000 kd_frac=1.00 (0.217 step/s, elapsed=5s, eta=1149s)
+[qwen4_clef] step 10/250 lr=2.50e-04 psr=0.1824 kd=0.4855 js=0.0000 lwf=0.0000 pkl=2.4398 nflip=0.0000 kd_frac=1.00 (0.320 step/s, elapsed=31s, eta=749s)
+[qwen4_clef] step 20/250 lr=5.00e-04 psr=0.1516 kd=0.4257 js=0.0000 lwf=0.0000 pkl=0.6137 nflip=0.0000 kd_frac=1.00 (0.330 step/s, elapsed=61s, eta=697s)
+[qwen4_clef] step 25/250 lr=5.00e-04 psr=0.0171 kd=0.1316 js=0.0000 lwf=0.0000 pkl=1.6911 nflip=0.0000 kd_frac=1.00 (0.334 step/s, elapsed=75s, eta=674s)
+[qwen4_clef] step 30/250 lr=5.00e-04 psr=0.1422 kd=0.7394 js=0.0000 lwf=0.0000 pkl=0.0000 nflip=1.1322 kd_frac=1.00 (0.332 step/s, elapsed=90s, eta=663s)
+[qwen4_clef] step 40/250 lr=5.00e-04 psr=2.6663 kd=3.4998 js=0.0000 lwf=0.0001 pkl=1.8621 nflip=0.0000 kd_frac=1.00 (0.336 step/s, elapsed=119s, eta=625s)
+[qwen4_clef] step 50/250 lr=5.00e-04 psr=0.0002 kd=0.0055 js=0.0000 lwf=0.0000 pkl=0.0000 nflip=2.5261 kd_frac=1.00 (0.334 step/s, elapsed=150s, eta=598s)
+[qwen4_clef] step 60/250 lr=5.00e-04 psr=0.0088 kd=0.1426 js=0.0000 lwf=0.0000 pkl=0.0000 nflip=0.0089 kd_frac=1.00 (0.330 step/s, elapsed=182s, eta=576s)
+[qwen4_clef] step 70/250 lr=5.00e-04 psr=0.0023 kd=0.0347 js=0.0000 lwf=0.0001 pkl=0.0000 nflip=1.5988 kd_frac=1.00 (0.332 step/s, elapsed=211s, eta=542s)
+[qwen4_clef] step 80/250 lr=5.00e-04 psr=0.0003 kd=0.0079 js=0.0000 lwf=0.0001 pkl=0.0005 nflip=0.0000 kd_frac=1.00 (0.332 step/s, elapsed=241s, eta=513s)
+[qwen4_clef] step 90/250 lr=5.00e-04 psr=0.0001 kd=0.0016 js=0.0000 lwf=0.0000 pkl=0.0001 nflip=0.0000 kd_frac=1.00 (0.330 step/s, elapsed=273s, eta=485s)
+[qwen4_clef] step 100/250 lr=5.00e-04 psr=0.0479 kd=0.1206 js=0.0000 lwf=0.0025 pkl=0.0002 nflip=0.2007 kd_frac=1.00 (0.330 step/s, elapsed=303s, eta=455s)
+[warn] hf buckets sync exited 1: [1m[31mError: Cannot reach https://huggingface.co/api/buckets/ericlewis/tern-decisions-master-v20-bucket/tree/checkpoints%2Fherb_pro_v2_run1%2Fckpt_step_100?recursive=true: offline mode is enabled. To disable it, please unset the `HF_HUB_OFFLINE` environment variable.[0m
+[90mHint: set HF_DEBUG=1 as environment variable for full traceback.[0m
+[qwen4_clef] step 110/250 lr=5.00e-04 psr=0.0001 kd=0.0064 js=0.0000 lwf=0.0001 pkl=0.0010 nflip=0.0000 kd_frac=1.00 (0.330 step/s, elapsed=333s, eta=424s)
+[qwen4_clef] step 120/250 lr=5.00e-04 psr=0.2761 kd=1.2246 js=0.0000 lwf=0.0004 pkl=0.8607 nflip=0.0000 kd_frac=1.00 (0.330 step/s, elapsed=363s, eta=394s)
+[qwen4_clef] step 130/250 lr=5.00e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=0.0000 kd_frac=1.00 (0.331 step/s, elapsed=393s, eta=363s)
+[qwen4_clef] step 140/250 lr=5.00e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=0.0000 kd_frac=1.00 (0.331 step/s, elapsed=424s, eta=333s)
+[qwen4_clef] step 150/250 lr=5.00e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=nan kd_frac=1.00 (0.332 step/s, elapsed=452s, eta=301s)
+[qwen4_clef] step 160/250 lr=5.00e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=nan kd_frac=1.00 (0.332 step/s, elapsed=482s, eta=271s)
+[qwen4_clef] step 170/250 lr=5.00e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=0.0000 nflip=nan kd_frac=1.00 (0.333 step/s, elapsed=511s, eta=240s)
+[qwen4_clef] step 180/250 lr=5.00e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=0.0000 kd_frac=1.00 (0.335 step/s, elapsed=537s, eta=209s)
+[qwen4_clef] step 190/250 lr=3.56e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=0.0000 kd_frac=1.00 (0.336 step/s, elapsed=565s, eta=179s)
+[qwen4_clef] step 200/250 lr=2.75e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=nan kd_frac=1.00 (0.336 step/s, elapsed=595s, eta=149s)
+[warn] hf buckets sync exited 1: [1m[31mError: Cannot reach https://huggingface.co/api/buckets/ericlewis/tern-decisions-master-v20-bucket/tree/checkpoints%2Fherb_pro_v2_run1%2Fckpt_step_200?recursive=true: offline mode is enabled. To disable it, please unset the `HF_HUB_OFFLINE` environment variable.[0m
+[90mHint: set HF_DEBUG=1 as environment variable for full traceback.[0m
+[qwen4_clef] step 210/250 lr=2.16e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=nan kd_frac=1.00 (0.336 step/s, elapsed=625s, eta=119s)
+[qwen4_clef] step 220/250 lr=1.68e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=0.0000 kd_frac=1.00 (0.337 step/s, elapsed=652s, eta=89s)
+[qwen4_clef] step 230/250 lr=1.26e-04 psr=nan kd=nan js=0.0000 lwf=nan pkl=nan nflip=nan kd_frac=1.00 (0.340 step/s, elapsed=677s, eta=59s)
+[qwen4_clef] step 240/250 lr=8.80e-05 psr=nan kd=nan js=0.0000 lwf=nan pkl=0.0000 nflip=nan kd_frac=1.00 (0.339 step/s, elapsed=707s, eta=29s)
+[qwen4_clef] step 245/250 lr=7.03e-05 psr=nan kd=nan js=0.0000 lwf=nan pkl=0.0000 nflip=nan kd_frac=1.00 (0.339 step/s, elapsed=723s, eta=15s)
+[warn] hf buckets sync exited 1: [1m[31mError: Cannot reach https://huggingface.co/api/buckets/ericlewis/tern-decisions-master-v20-bucket/tree/checkpoints%2Fherb_pro_v2_run1%2Ffinal?recursive=true: offline mode is enabled. To disable it, please unset the `HF_HUB_OFFLINE` environment variable.[0m
+[90mHint: set HF_DEBUG=1 as environment variable for full traceback.[0m
+{"steps_completed": 245, "elapsed_sec": 722.65, "head_bytes": 61367124}

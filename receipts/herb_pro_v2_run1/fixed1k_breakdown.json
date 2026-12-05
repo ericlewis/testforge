@@ -1,0 +1,1376 @@
+{
+  "schema_version": "herb_pro_v2_fixed1k_breakdown_v1",
+  "ckpt": "ckpt_step_100",
+  "counts": {
+    "total_rows": 1000,
+    "rows_all_q_k_le_26": 914,
+    "rows_with_any_q_k_gt_26": 86,
+    "total_questions": 7739,
+    "questions_k_le_26": 7653,
+    "questions_k_gt_26": 86
+  },
+  "before_full": {
+    "n_rows": 1000,
+    "fixed1k": {
+      "n_rows": 1000,
+      "n_fields": 7739,
+      "macro_row_score": 0.5773,
+      "micro_field_accuracy": 0.6962,
+      "per_dataset": {
+        "ACOS": {
+          "n_rows": 78,
+          "metric": "case_exact_accuracy",
+          "score": 0.0128,
+          "field_accuracy": 0.8662,
+          "n_fields": 4590
+        },
+        "ANLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7895,
+          "field_accuracy": 0.7895,
+          "n_fields": 19
+        },
+        "API-Bank": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8947,
+          "field_accuracy": 0.8947,
+          "n_fields": 19
+        },
+        "ARC-Challenge": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 18
+        },
+        "ARC-Easy": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "Amazon ESCI": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "BANKING77": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.6842,
+          "field_accuracy": 0.6842,
+          "n_fields": 19
+        },
+        "BBH fixed-option tasks": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "BFCL": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.9474,
+          "field_accuracy": 0.9821,
+          "n_fields": 56,
+          "case_exact_accuracy": 0.9474
+        },
+        "BPoMP": {
+          "n_rows": 142,
+          "metric": "accuracy",
+          "score": 0.8873,
+          "field_accuracy": 0.8873,
+          "n_fields": 142
+        },
+        "BRIGHT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0365,
+          "field_accuracy": 0.0365,
+          "n_fields": 576
+        },
+        "CLINC150+OOS": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8421,
+          "field_accuracy": 0.8421,
+          "n_fields": 19
+        },
+        "CLadder": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3333,
+          "field_accuracy": 0.3333,
+          "n_fields": 18
+        },
+        "CRUXEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3889,
+          "field_accuracy": 0.3889,
+          "n_fields": 18
+        },
+        "ChessBench": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.1667,
+          "n_fields": 18
+        },
+        "ContractNLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7523,
+          "field_accuracy": 0.7523,
+          "n_fields": 323
+        },
+        "FinEntity": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8333,
+          "field_accuracy": 0.8684,
+          "n_fields": 38
+        },
+        "GPQA Diamond": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "GSM8K": {
+          "n_rows": 36,
+          "metric": "accuracy",
+          "score": 0.4167,
+          "field_accuracy": 0.4167,
+          "n_fields": 36,
+          "tracks": {
+            "GSM8K-10": 0.2778,
+            "GSM8K-4": 0.5556
+          }
+        },
+        "HLE": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0,
+          "field_accuracy": 0.0,
+          "n_fields": 18
+        },
+        "Habermas Machine": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5,
+          "field_accuracy": 0.5,
+          "n_fields": 18
+        },
+        "HellaSwag": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "HoVer claim verification": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6667,
+          "field_accuracy": 0.6667,
+          "n_fields": 18
+        },
+        "Home appliance simulator": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.2105,
+          "field_accuracy": 0.9157,
+          "n_fields": 344,
+          "case_exact_accuracy": 0.2105
+        },
+        "Humicroedit": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5789,
+          "field_accuracy": 0.5789,
+          "n_fields": 19
+        },
+        "MMLU": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "MMLU-Pro": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5,
+          "field_accuracy": 0.5,
+          "n_fields": 18
+        },
+        "MuSR": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6667,
+          "field_accuracy": 0.6667,
+          "n_fields": 18
+        },
+        "NLI4CT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 18
+        },
+        "New Yorker caption matching": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "POP909-CL": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.2105,
+          "field_accuracy": 0.2105,
+          "n_fields": 19
+        },
+        "PhishNChips phishing decisions": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4136,
+          "field_accuracy": 0.4136,
+          "n_fields": 162
+        },
+        "RAGTruth response-level hallucination": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "RouterBench": {
+          "n_rows": 38,
+          "metric": "router_quality",
+          "score": 0.6711,
+          "field_accuracy": 0.0658,
+          "n_fields": 76,
+          "router_quality": 0.6711,
+          "router_cost_aware_utility": 0.5823
+        },
+        "SATA-Bench": {
+          "n_rows": 18,
+          "metric": "case_exact_accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.7667,
+          "n_fields": 180
+        },
+        "SGD/SGD-X": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5789,
+          "field_accuracy": 0.5789,
+          "n_fields": 19
+        },
+        "SimpleBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.1,
+          "field_accuracy": 0.1,
+          "n_fields": 10
+        },
+        "ToolRet": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.0395,
+          "field_accuracy": 0.0395,
+          "n_fields": 608
+        },
+        "VAST": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "When2Call MCQ": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "WinoGrande": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "cfcolor": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.6316,
+          "field_accuracy": 0.6316,
+          "n_fields": 19
+        },
+        "iSarcasmEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5926,
+          "field_accuracy": 0.5,
+          "n_fields": 68
+        }
+      }
+    },
+    "calibration": {
+      "n_subquestions": 6619,
+      "accuracy": 0.82354,
+      "brier": 0.27779,
+      "ece": 0.1168,
+      "soft_nll": 0.6672,
+      "mean_conf": 0.94032
+    }
+  },
+  "after_full": {
+    "n_rows": 1000,
+    "fixed1k": {
+      "n_rows": 1000,
+      "n_fields": 7739,
+      "macro_row_score": 0.593,
+      "micro_field_accuracy": 0.6684,
+      "per_dataset": {
+        "ACOS": {
+          "n_rows": 78,
+          "metric": "case_exact_accuracy",
+          "score": 0.0,
+          "field_accuracy": 0.8174,
+          "n_fields": 4590
+        },
+        "ANLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7895,
+          "field_accuracy": 0.7895,
+          "n_fields": 19
+        },
+        "API-Bank": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8947,
+          "field_accuracy": 0.8947,
+          "n_fields": 19
+        },
+        "ARC-Challenge": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 18
+        },
+        "ARC-Easy": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "Amazon ESCI": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "BANKING77": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.6316,
+          "field_accuracy": 0.6316,
+          "n_fields": 19
+        },
+        "BBH fixed-option tasks": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "BFCL": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 56,
+          "case_exact_accuracy": 1.0
+        },
+        "BPoMP": {
+          "n_rows": 142,
+          "metric": "accuracy",
+          "score": 0.9085,
+          "field_accuracy": 0.9085,
+          "n_fields": 142
+        },
+        "BRIGHT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0382,
+          "field_accuracy": 0.0382,
+          "n_fields": 576
+        },
+        "CLINC150+OOS": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8947,
+          "field_accuracy": 0.8947,
+          "n_fields": 19
+        },
+        "CLadder": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "CRUXEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3889,
+          "field_accuracy": 0.3889,
+          "n_fields": 18
+        },
+        "ChessBench": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.1667,
+          "n_fields": 18
+        },
+        "ContractNLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7585,
+          "field_accuracy": 0.7585,
+          "n_fields": 323
+        },
+        "FinEntity": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7895,
+          "n_fields": 38
+        },
+        "GPQA Diamond": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "GSM8K": {
+          "n_rows": 36,
+          "metric": "accuracy",
+          "score": 0.5,
+          "field_accuracy": 0.5,
+          "n_fields": 36,
+          "tracks": {
+            "GSM8K-10": 0.3889,
+            "GSM8K-4": 0.6111
+          }
+        },
+        "HLE": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.2222,
+          "field_accuracy": 0.2222,
+          "n_fields": 18
+        },
+        "Habermas Machine": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "HellaSwag": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "HoVer claim verification": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 18
+        },
+        "Home appliance simulator": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.1053,
+          "field_accuracy": 0.8692,
+          "n_fields": 344,
+          "case_exact_accuracy": 0.1053
+        },
+        "Humicroedit": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5789,
+          "field_accuracy": 0.5789,
+          "n_fields": 19
+        },
+        "MMLU": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8333,
+          "field_accuracy": 0.8333,
+          "n_fields": 18
+        },
+        "MMLU-Pro": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "MuSR": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "NLI4CT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "New Yorker caption matching": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "POP909-CL": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.2632,
+          "field_accuracy": 0.2632,
+          "n_fields": 19
+        },
+        "PhishNChips phishing decisions": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4136,
+          "field_accuracy": 0.4136,
+          "n_fields": 162
+        },
+        "RAGTruth response-level hallucination": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "RouterBench": {
+          "n_rows": 38,
+          "metric": "router_quality",
+          "score": 0.6711,
+          "field_accuracy": 0.0658,
+          "n_fields": 76,
+          "router_quality": 0.6711,
+          "router_cost_aware_utility": 0.6314
+        },
+        "SATA-Bench": {
+          "n_rows": 18,
+          "metric": "case_exact_accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.8111,
+          "n_fields": 180
+        },
+        "SGD/SGD-X": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5263,
+          "field_accuracy": 0.5263,
+          "n_fields": 19
+        },
+        "SimpleBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.1,
+          "field_accuracy": 0.1,
+          "n_fields": 10
+        },
+        "ToolRet": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.0395,
+          "field_accuracy": 0.0395,
+          "n_fields": 608
+        },
+        "VAST": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "When2Call MCQ": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8333,
+          "field_accuracy": 0.8333,
+          "n_fields": 18
+        },
+        "WinoGrande": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "cfcolor": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7368,
+          "field_accuracy": 0.7368,
+          "n_fields": 19
+        },
+        "iSarcasmEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5093,
+          "field_accuracy": 0.4412,
+          "n_fields": 68
+        }
+      }
+    },
+    "calibration": {
+      "n_subquestions": 6619,
+      "accuracy": 0.79287,
+      "brier": 0.33496,
+      "ece": 0.14334,
+      "soft_nll": 0.78599,
+      "mean_conf": 0.93612
+    }
+  },
+  "before_k_le_26": {
+    "n_rows": 914,
+    "fixed1k": {
+      "n_rows": 914,
+      "n_fields": 7653,
+      "macro_row_score": 0.5758,
+      "micro_field_accuracy": 0.6974,
+      "per_dataset": {
+        "ACOS": {
+          "n_rows": 78,
+          "metric": "case_exact_accuracy",
+          "score": 0.0128,
+          "field_accuracy": 0.8662,
+          "n_fields": 4590
+        },
+        "ANLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7895,
+          "field_accuracy": 0.7895,
+          "n_fields": 19
+        },
+        "ARC-Challenge": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 18
+        },
+        "ARC-Easy": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "Amazon ESCI": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "BBH fixed-option tasks": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "BFCL": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.9474,
+          "field_accuracy": 0.9821,
+          "n_fields": 56,
+          "case_exact_accuracy": 0.9474
+        },
+        "BPoMP": {
+          "n_rows": 142,
+          "metric": "accuracy",
+          "score": 0.8873,
+          "field_accuracy": 0.8873,
+          "n_fields": 142
+        },
+        "BRIGHT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0365,
+          "field_accuracy": 0.0365,
+          "n_fields": 576
+        },
+        "CLadder": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3333,
+          "field_accuracy": 0.3333,
+          "n_fields": 18
+        },
+        "CRUXEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3889,
+          "field_accuracy": 0.3889,
+          "n_fields": 18
+        },
+        "ChessBench": {
+          "n_rows": 8,
+          "metric": "accuracy",
+          "score": 0.25,
+          "field_accuracy": 0.25,
+          "n_fields": 8
+        },
+        "ContractNLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7523,
+          "field_accuracy": 0.7523,
+          "n_fields": 323
+        },
+        "FinEntity": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8333,
+          "field_accuracy": 0.8684,
+          "n_fields": 38
+        },
+        "GPQA Diamond": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "GSM8K": {
+          "n_rows": 36,
+          "metric": "accuracy",
+          "score": 0.4167,
+          "field_accuracy": 0.4167,
+          "n_fields": 36,
+          "tracks": {
+            "GSM8K-10": 0.2778,
+            "GSM8K-4": 0.5556
+          }
+        },
+        "HLE": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0,
+          "field_accuracy": 0.0,
+          "n_fields": 18
+        },
+        "Habermas Machine": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5,
+          "field_accuracy": 0.5,
+          "n_fields": 18
+        },
+        "HellaSwag": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "HoVer claim verification": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6667,
+          "field_accuracy": 0.6667,
+          "n_fields": 18
+        },
+        "Home appliance simulator": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.2105,
+          "field_accuracy": 0.9157,
+          "n_fields": 344,
+          "case_exact_accuracy": 0.2105
+        },
+        "Humicroedit": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5789,
+          "field_accuracy": 0.5789,
+          "n_fields": 19
+        },
+        "MMLU": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "MMLU-Pro": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5,
+          "field_accuracy": 0.5,
+          "n_fields": 18
+        },
+        "MuSR": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6667,
+          "field_accuracy": 0.6667,
+          "n_fields": 18
+        },
+        "NLI4CT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 18
+        },
+        "New Yorker caption matching": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "PhishNChips phishing decisions": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4136,
+          "field_accuracy": 0.4136,
+          "n_fields": 162
+        },
+        "RAGTruth response-level hallucination": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "RouterBench": {
+          "n_rows": 38,
+          "metric": "router_quality",
+          "score": 0.6711,
+          "field_accuracy": 0.0658,
+          "n_fields": 76,
+          "router_quality": 0.6711,
+          "router_cost_aware_utility": 0.5823
+        },
+        "SATA-Bench": {
+          "n_rows": 18,
+          "metric": "case_exact_accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.7667,
+          "n_fields": 180
+        },
+        "SGD/SGD-X": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5789,
+          "field_accuracy": 0.5789,
+          "n_fields": 19
+        },
+        "SimpleBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.1,
+          "field_accuracy": 0.1,
+          "n_fields": 10
+        },
+        "ToolRet": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.0395,
+          "field_accuracy": 0.0395,
+          "n_fields": 608
+        },
+        "VAST": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "When2Call MCQ": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "WinoGrande": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "cfcolor": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.6316,
+          "field_accuracy": 0.6316,
+          "n_fields": 19
+        },
+        "iSarcasmEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5926,
+          "field_accuracy": 0.5,
+          "n_fields": 68
+        }
+      }
+    },
+    "calibration": {
+      "n_subquestions": 6533,
+      "accuracy": 0.82657,
+      "brier": 0.27363,
+      "ece": 0.1152,
+      "soft_nll": 0.64084,
+      "mean_conf": 0.94178
+    }
+  },
+  "after_k_le_26": {
+    "n_rows": 914,
+    "fixed1k": {
+      "n_rows": 914,
+      "n_fields": 7653,
+      "macro_row_score": 0.5908,
+      "micro_field_accuracy": 0.669,
+      "per_dataset": {
+        "ACOS": {
+          "n_rows": 78,
+          "metric": "case_exact_accuracy",
+          "score": 0.0,
+          "field_accuracy": 0.8174,
+          "n_fields": 4590
+        },
+        "ANLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7895,
+          "field_accuracy": 0.7895,
+          "n_fields": 19
+        },
+        "ARC-Challenge": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 18
+        },
+        "ARC-Easy": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "Amazon ESCI": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "BBH fixed-option tasks": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5556,
+          "field_accuracy": 0.5556,
+          "n_fields": 18
+        },
+        "BFCL": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 1.0,
+          "field_accuracy": 1.0,
+          "n_fields": 56,
+          "case_exact_accuracy": 1.0
+        },
+        "BPoMP": {
+          "n_rows": 142,
+          "metric": "accuracy",
+          "score": 0.9085,
+          "field_accuracy": 0.9085,
+          "n_fields": 142
+        },
+        "BRIGHT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.0382,
+          "field_accuracy": 0.0382,
+          "n_fields": 576
+        },
+        "CLadder": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "CRUXEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.3889,
+          "field_accuracy": 0.3889,
+          "n_fields": 18
+        },
+        "ChessBench": {
+          "n_rows": 8,
+          "metric": "accuracy",
+          "score": 0.125,
+          "field_accuracy": 0.125,
+          "n_fields": 8
+        },
+        "ContractNLI": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7585,
+          "field_accuracy": 0.7585,
+          "n_fields": 323
+        },
+        "FinEntity": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7895,
+          "n_fields": 38
+        },
+        "GPQA Diamond": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "GSM8K": {
+          "n_rows": 36,
+          "metric": "accuracy",
+          "score": 0.5,
+          "field_accuracy": 0.5,
+          "n_fields": 36,
+          "tracks": {
+            "GSM8K-10": 0.3889,
+            "GSM8K-4": 0.6111
+          }
+        },
+        "HLE": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.2222,
+          "field_accuracy": 0.2222,
+          "n_fields": 18
+        },
+        "Habermas Machine": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4444,
+          "field_accuracy": 0.4444,
+          "n_fields": 18
+        },
+        "HellaSwag": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "HoVer claim verification": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7222,
+          "field_accuracy": 0.7222,
+          "n_fields": 18
+        },
+        "Home appliance simulator": {
+          "n_rows": 19,
+          "metric": "case_exact_accuracy",
+          "score": 0.1053,
+          "field_accuracy": 0.8692,
+          "n_fields": 344,
+          "case_exact_accuracy": 0.1053
+        },
+        "Humicroedit": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5789,
+          "field_accuracy": 0.5789,
+          "n_fields": 19
+        },
+        "MMLU": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8333,
+          "field_accuracy": 0.8333,
+          "n_fields": 18
+        },
+        "MMLU-Pro": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "MuSR": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "NLI4CT": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.7778,
+          "field_accuracy": 0.7778,
+          "n_fields": 18
+        },
+        "New Yorker caption matching": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "PhishNChips phishing decisions": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.4136,
+          "field_accuracy": 0.4136,
+          "n_fields": 162
+        },
+        "RAGTruth response-level hallucination": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8889,
+          "field_accuracy": 0.8889,
+          "n_fields": 18
+        },
+        "RouterBench": {
+          "n_rows": 38,
+          "metric": "router_quality",
+          "score": 0.6711,
+          "field_accuracy": 0.0658,
+          "n_fields": 76,
+          "router_quality": 0.6711,
+          "router_cost_aware_utility": 0.6314
+        },
+        "SATA-Bench": {
+          "n_rows": 18,
+          "metric": "case_exact_accuracy",
+          "score": 0.1667,
+          "field_accuracy": 0.8111,
+          "n_fields": 180
+        },
+        "SGD/SGD-X": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.5263,
+          "field_accuracy": 0.5263,
+          "n_fields": 19
+        },
+        "SimpleBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.1,
+          "field_accuracy": 0.1,
+          "n_fields": 10
+        },
+        "ToolRet": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.0395,
+          "field_accuracy": 0.0395,
+          "n_fields": 608
+        },
+        "VAST": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.6111,
+          "field_accuracy": 0.6111,
+          "n_fields": 18
+        },
+        "When2Call MCQ": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.8333,
+          "field_accuracy": 0.8333,
+          "n_fields": 18
+        },
+        "WinoGrande": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.9444,
+          "field_accuracy": 0.9444,
+          "n_fields": 18
+        },
+        "cfcolor": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.7368,
+          "field_accuracy": 0.7368,
+          "n_fields": 19
+        },
+        "iSarcasmEval": {
+          "n_rows": 18,
+          "metric": "accuracy",
+          "score": 0.5093,
+          "field_accuracy": 0.4412,
+          "n_fields": 68
+        }
+      }
+    },
+    "calibration": {
+      "n_subquestions": 6533,
+      "accuracy": 0.79519,
+      "brier": 0.33197,
+      "ece": 0.14284,
+      "soft_nll": 0.7547,
+      "mean_conf": 0.93803
+    }
+  },
+  "before_k_gt_26": {
+    "n_rows": 86,
+    "fixed1k": {
+      "n_rows": 86,
+      "n_fields": 86,
+      "macro_row_score": 0.593,
+      "micro_field_accuracy": 0.593,
+      "per_dataset": {
+        "API-Bank": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8947,
+          "field_accuracy": 0.8947,
+          "n_fields": 19
+        },
+        "BANKING77": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.6842,
+          "field_accuracy": 0.6842,
+          "n_fields": 19
+        },
+        "CLINC150+OOS": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8421,
+          "field_accuracy": 0.8421,
+          "n_fields": 19
+        },
+        "ChessBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.1,
+          "field_accuracy": 0.1,
+          "n_fields": 10
+        },
+        "POP909-CL": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.2105,
+          "field_accuracy": 0.2105,
+          "n_fields": 19
+        }
+      }
+    },
+    "calibration": {
+      "n_subquestions": 86,
+      "accuracy": 0.59302,
+      "brier": 0.59359,
+      "ece": 0.25089,
+      "soft_nll": 2.66913,
+      "mean_conf": 0.82928
+    }
+  },
+  "after_k_gt_26": {
+    "n_rows": 86,
+    "fixed1k": {
+      "n_rows": 86,
+      "n_fields": 86,
+      "macro_row_score": 0.6163,
+      "micro_field_accuracy": 0.6163,
+      "per_dataset": {
+        "API-Bank": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8947,
+          "field_accuracy": 0.8947,
+          "n_fields": 19
+        },
+        "BANKING77": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.6316,
+          "field_accuracy": 0.6316,
+          "n_fields": 19
+        },
+        "CLINC150+OOS": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.8947,
+          "field_accuracy": 0.8947,
+          "n_fields": 19
+        },
+        "ChessBench": {
+          "n_rows": 10,
+          "metric": "accuracy",
+          "score": 0.2,
+          "field_accuracy": 0.2,
+          "n_fields": 10
+        },
+        "POP909-CL": {
+          "n_rows": 19,
+          "metric": "accuracy",
+          "score": 0.2632,
+          "field_accuracy": 0.2632,
+          "n_fields": 19
+        }
+      }
+    },
+    "calibration": {
+      "n_subquestions": 86,
+      "accuracy": 0.61628,
+      "brier": 0.56221,
+      "ece": 0.20056,
+      "soft_nll": 3.16324,
+      "mean_conf": 0.79072
+    }
+  }
+}
