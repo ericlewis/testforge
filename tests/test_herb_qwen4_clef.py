@@ -3090,12 +3090,15 @@ def test_herb_pro_v2_prompt_comparator_pin_fail_closed_and_diffs() -> None:
     )
     assert pin_shared["pass"] is True
     assert pin_shared["rows_checked"] == 1 and pin_shared["questions_checked"] == 2
-    assert pin_shared["same_path_zero_residual"]["comparison_kind"] == "same_path_zero_residual"
+    assert pin_shared["same_path_zero_residual"]["comparison_kind"] == "input_parity"
+    assert pin_shared["same_path_zero_residual"]["input_parity_scope"] == "same_path_zero_residual"
+    assert pin_shared["same_path_zero_residual"]["is_paired_score_delta"] is False
     assert pin_shared["same_path_zero_residual"]["pass"] is True
     assert pin_shared["same_path_zero_residual"]["token_ids_identical"] is True
     assert pin_shared["same_path_zero_residual"]["special_tokens_identical"] is True
     assert pin_shared["same_path_zero_residual"]["truncation_flags_identical"] is True
     assert pin_shared["native_before_vs_clef_after"]["comparison_kind"] == "pipeline_comparison"
+    assert pin_shared["native_before_vs_clef_after"]["is_paired_score_delta"] is False
     assert pin_shared["native_before_vs_clef_after"]["exact_token_identity"] is False
     assert "system_message_diff" in pin_shared["native_before_vs_clef_after"]["structural_diffs"]
 
@@ -3202,6 +3205,174 @@ def test_herb_pro_v2_prompt_comparator_pin_fail_closed_and_diffs() -> None:
     assert trunc_pipe["pass"] is True
     assert trunc_pipe["same_path_zero_residual"]["truncation_flags_identical"] is True
     assert trunc_pipe["native_before_vs_clef_after"]["exact_token_identity"] is False
+
+
+def test_herb_pro_v2_paired_unadapted_control_vs_trained_scores(tmp_path: Path) -> None:
+    from eval_qwen4_clef_fixed1k import (
+        _run_after_fixed1k_and_rwv2,
+        evaluate_unadapted_clef_control_vs_trained,
+        score_paired_control_vs_trained_questions,
+        unadapted_clef_control,
+    )
+    from testforge.modeling.herb_qwen4_clef import _iter_lora_modules, prepare_qwen4_decision_batch
+
+    torch.manual_seed(61)
+    bb = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    proc = _MockQwen4Processor()
+    orig_encode = proc.tokenizer.encode
+
+    def _single_tok_az_only(text: str, add_special_tokens: bool = False) -> list[int]:
+        if len(text) == 2 and text.startswith(" ") and "A" <= text[1] <= "Z":
+            return [200 + (ord(text[1]) - ord("A"))]
+        if len(text) == 1 and "A" <= text <= "Z":
+            return [200 + (ord(text) - ord("A"))]
+        if "AA" in text or "AB" in text:
+            return [200, 200]
+        return orig_encode(text, add_special_tokens=add_special_tokens)
+
+    proc.tokenizer.encode = _single_tok_az_only  # type: ignore[method-assign]
+
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=1.5,
+        tau_lm_init=0.8,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=0,
+    )
+    clef = HerbQwen4Clef(backbone=bb, config=cfg).eval()
+    with torch.no_grad():
+        for _name, lmod in _iter_lora_modules(clef.backbone):
+            lmod.lora_B.fill_(0.05)
+
+    rows = [
+        {
+            "_evaluation": {"run_id": "pair_r1", "dataset": "MMLU", "catalog_id": 25},
+            "state": {"topic": "routing"},
+            "questions": {
+                "q_c": {"type": "choice", "instructions": "Pick", "criteria": {"a": "Alpha", "b": "Beta"}},
+                "q_n": {"type": "noul", "instructions": "Safe?", "criteria": {"true": "Yes", "false": "No"}},
+            },
+            "expected": {"q_c": "a", "q_n": True},
+        },
+        {
+            "_evaluation": {"run_id": "pair_r2", "dataset": "BANKING77", "catalog_id": 4},
+            "state": {"topic": "intents"},
+            "questions": {
+                "q_big": {
+                    "type": "choice",
+                    "instructions": "Pick intent",
+                    "criteria": {f"k{i}": f"v{i}" for i in range(30)},
+                }
+            },
+            "expected": {"q_big": "k0"},
+        },
+    ]
+
+    # Verify control context actually disables LoRA & zeroes alpha_clef, then restores trained weights cleanly.
+    b_check = prepare_qwen4_decision_batch(
+        proc, [{"state": {"topic": "x"}, "question": "Pick", "options": {"a": "A", "b": "B"}, "kind": "choice"}],
+        max_seq_len=1024, prompt_style="zero_shot_shared",
+    )
+    before_ctrl = clef(
+        model_inputs=b_check["model_inputs"],
+        question_spans=b_check["question_spans"],
+        option_spans=b_check["option_spans"],
+        q_types=b_check["q_types"],
+        row_indices=b_check["row_indices"],
+        anchor_positions=b_check["anchor_positions"],
+    )["logits"].detach().clone()
+    with unadapted_clef_control(clef) as ctrl:
+        assert float(ctrl.alpha_clef.item()) == 0.0
+        assert float(ctrl.tau_lm.item()) == 1.0
+        assert all(not m.lora_enabled for _, m in _iter_lora_modules(ctrl.backbone))
+    assert abs(float(clef.alpha_clef.item()) - 1.5) < 1e-6
+    assert abs(float(clef.tau_lm.item()) - 0.8) < 1e-6
+    assert all(m.lora_enabled for _, m in _iter_lora_modules(clef.backbone))
+    after_ctrl = clef(
+        model_inputs=b_check["model_inputs"],
+        question_spans=b_check["question_spans"],
+        option_spans=b_check["option_spans"],
+        q_types=b_check["q_types"],
+        row_indices=b_check["row_indices"],
+        anchor_positions=b_check["anchor_positions"],
+    )["logits"].detach()
+    assert torch.allclose(before_ctrl, after_ctrl, atol=1e-6)
+
+    after_rep = _run_after_fixed1k_and_rwv2(
+        clef,
+        proc,
+        rows,
+        [],
+        device=torch.device("cpu"),
+        max_seq_len=1024,
+        batch_size=2,
+        out_dir=tmp_path / "after_out",
+        suite_dir=None,
+        di_src_dir=None,
+        eval_packing_mode="independent",
+    )
+    denom = after_rep["fixed1k"]["denominator_isolation"]
+    assert denom["rows_k_le_26"] == 1 and denom["rows_k_gt_26"] == 1
+    assert denom["questions_k_le_26"] == 2 and denom["questions_k_gt_26"] == 1
+
+    paired = after_rep["fixed1k"]["paired_control_vs_trained"]
+    assert paired["comparison_kind"] == "paired_unadapted_control_vs_trained_clef"
+    assert paired["is_paired_score_delta"] is True
+    assert paired["control_spec"]["alpha_clef"] == 0.0
+    assert paired["control_spec"]["lora_disabled"] is True
+    assert paired["n_paired_rows"] == 2
+    assert paired["n_paired_questions"] == 3
+    assert paired["rows_k_le_26"] == 1 and paired["rows_k_gt_26"] == 1
+    assert paired["n_questions_k_le_26"] == 2 and paired["n_questions_k_gt_26"] == 1
+    assert len(paired["per_question_scores"]) == 3
+    assert {(r["run_id"], r["qid"], r["denominator_bucket"]) for r in paired["per_question_scores"]} == {
+        ("pair_r1", "q_c", "k_le_26"),
+        ("pair_r1", "q_n", "k_le_26"),
+        ("pair_r2", "q_big", "k_gt_26"),
+    }
+    assert paired["same_path_input_parity"]["comparison_kind"] == "input_parity"
+    assert paired["same_path_input_parity"]["is_paired_score_delta"] is False
+    assert paired["native_before_vs_clef_after"]["comparison_kind"] == "pipeline_comparison"
+
+    # Also verify exact paired score delta computation directly via pure scorer on synthetic flip cases.
+    ctrl_preds = {
+        "pair_r1": {
+            "q_c": {"type": "choice", "choice": "b", "probabilities": {"a": 0.2, "b": 0.8}},
+            "q_n": {"type": "noul", "value": True, "noul": 0.7, "probabilities": {"true": 0.7, "false": 0.3}},
+        },
+        "pair_r2": {
+            "q_big": {"type": "choice", "choice": "k1", "probabilities": {f"k{i}": (0.6 if i == 1 else 0.4 / 29) for i in range(30)}},
+        },
+    }
+    trn_preds = {
+        "pair_r1": {
+            "q_c": {"type": "choice", "choice": "a", "probabilities": {"a": 0.9, "b": 0.1}},
+            "q_n": {"type": "noul", "value": True, "noul": 0.85, "probabilities": {"true": 0.85, "false": 0.15}},
+        },
+        "pair_r2": {
+            "q_big": {"type": "choice", "choice": "k0", "probabilities": {f"k{i}": (0.75 if i == 0 else 0.25 / 29) for i in range(30)}},
+        },
+    }
+    direct = score_paired_control_vs_trained_questions(rows, ctrl_preds, trn_preds)
+    assert direct["n_paired_questions"] == 3
+    assert direct["k_le_26"]["n_questions"] == 2
+    assert direct["k_le_26"]["control_accuracy"] == 0.5
+    assert direct["k_le_26"]["trained_accuracy"] == 1.0
+    assert direct["k_le_26"]["delta_accuracy"] == 0.5
+    assert direct["k_gt_26"]["n_questions"] == 1
+    assert direct["k_gt_26"]["control_accuracy"] == 0.0
+    assert direct["k_gt_26"]["trained_accuracy"] == 1.0
+    assert direct["k_gt_26"]["delta_accuracy"] == 1.0
+    assert direct["overall"]["improved_questions"] == 2 and direct["overall"]["tied_questions"] == 1
+
 
 
 

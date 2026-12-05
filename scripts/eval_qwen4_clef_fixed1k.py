@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from contextlib import contextmanager
 import gzip
 import json
 import math
@@ -558,7 +559,9 @@ def _compare_same_path_zero_residual(
         and ((not tokenized) or (special_token_mismatches == 0 and token_id_mismatches == 0))
     )
     return {
-        "comparison_kind": "same_path_zero_residual",
+        "comparison_kind": "input_parity",
+        "input_parity_scope": "same_path_zero_residual",
+        "is_paired_score_delta": False,
         "pass": bool(passed),
         "items_checked": items_checked,
         "item_count_mismatch": bool(count_mismatch),
@@ -687,6 +690,7 @@ def _compare_native_before_vs_clef_after(
     )
     return {
         "comparison_kind": "pipeline_comparison",
+        "is_paired_score_delta": False,
         "before_prompt_style": "native_zero_shot",
         "after_prompt_style": str(after_prompt_style),
         "eval_packing_mode": str(eval_packing_mode),
@@ -745,12 +749,15 @@ def verify_matched_prompt_serializer_pin(
             "exact_state_serializer_match": False,
             "tokenized_verification_executed": False,
             "same_path_zero_residual": {
-                "comparison_kind": "same_path_zero_residual",
+                "comparison_kind": "input_parity",
+                "input_parity_scope": "same_path_zero_residual",
+                "is_paired_score_delta": False,
                 "pass": False,
                 "items_checked": 0,
             },
             "native_before_vs_clef_after": {
                 "comparison_kind": "pipeline_comparison",
+                "is_paired_score_delta": False,
                 "questions_checked": 0,
                 "exact_token_identity": False,
             },
@@ -893,23 +900,44 @@ def audit_option_token_coverage(tokenizer: Any, rows: Sequence[Mapping[str, Any]
     }
 
 
+def _count_k_le_26_vs_k_gt_26_questions(row: Mapping[str, Any]) -> tuple[int, int]:
+    """Return `(n_k_le_26_questions, n_k_gt_26_questions)` for one Decision Index row."""
+    le26 = 0
+    gt26 = 0
+    for qspec in (row.get("questions") or {}).values():
+        if not isinstance(qspec, Mapping):
+            continue
+        opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
+        if qtype != "noul" and len(opt_items) > 26:
+            gt26 += 1
+        else:
+            le26 += 1
+    return le26, gt26
+
+
 def summarize_k_le_26_vs_k_gt_26(
     rows: Sequence[Mapping[str, Any]],
     slice_preds: Mapping[str, Mapping[str, Any]],
     raw_preds: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Isolate `k <= 26` vs `k > 26` row denominators cleanly (`no lm_head parity claimed on k > 26`)."""
+    """Isolate `k <= 26` vs `k > 26` row and question denominators (`no lm_head parity claimed on k > 26`)."""
     rows_le26: list[Mapping[str, Any]] = []
     rows_gt26: list[Mapping[str, Any]] = []
+    q_le26_total = 0
+    q_gt26_total = 0
     for row in rows:
-        qs = row.get("questions") or {}
-        if any(len((qv or {}).get("criteria") or {}) > 26 for qv in qs.values() if isinstance(qv, Mapping)):
+        q_le, q_gt = _count_k_le_26_vs_k_gt_26_questions(row)
+        q_le26_total += q_le
+        q_gt26_total += q_gt
+        if q_gt > 0:
             rows_gt26.append(row)
         else:
             rows_le26.append(row)
     out: dict[str, Any] = {
         "rows_k_le_26": len(rows_le26),
         "rows_k_gt_26": len(rows_gt26),
+        "questions_k_le_26": q_le26_total,
+        "questions_k_gt_26": q_gt26_total,
         "native_lm_head_residual_parity_claimed_on": "k_le_26_single_token_only",
     }
     if rows_le26:
@@ -927,6 +955,277 @@ def summarize_k_le_26_vs_k_gt_26(
             "subquestion_calibration": compute_subquestion_calibration_metrics(rows_gt26, raw_preds),
         }
     return out
+
+
+@contextmanager
+def unadapted_clef_control(model: HerbQwen4Clef):
+    """Temporarily yield an unadapted Clef control (`alpha_clef=0.0`, `tau_lm=1.0`, LoRA disabled)."""
+    from testforge.modeling.herb_qwen4_clef import HerbQwen4ClefConfig, _iter_lora_modules
+
+    lora_mods = list(_iter_lora_modules(model.backbone))
+    prev_lora = [bool(getattr(mod, "lora_enabled", True)) for _, mod in lora_mods]
+    for _, mod in lora_mods:
+        mod.lora_enabled = False
+
+    has_residual = (getattr(model, "alpha_clef", None) is not None) and (getattr(model, "tau_lm", None) is not None)
+    if has_residual:
+        prev_alpha = model.alpha_clef.detach().clone()
+        prev_tau = model.tau_lm.detach().clone()
+        with torch.no_grad():
+            model.alpha_clef.fill_(0.0)
+            model.tau_lm.fill_(1.0)
+        try:
+            yield model
+        finally:
+            with torch.no_grad():
+                model.alpha_clef.copy_(prev_alpha)
+                model.tau_lm.copy_(prev_tau)
+            for (_, mod), was_en in zip(lora_mods, prev_lora):
+                mod.lora_enabled = was_en
+    else:
+        cfg_ctrl = HerbQwen4ClefConfig.from_backbone_config(
+            model.backbone.config,
+            hook_layer_scope=str(getattr(model.config, "hook_layer_scope", "qsa") or "qsa"),
+            head_width=int(getattr(model.config, "head_width", 256)),
+            sab_heads=int(getattr(model.config, "sab_heads", 4)),
+            sab_ffn=int(getattr(model.config, "sab_ffn", 512)),
+            prompt_style=str(getattr(model.config, "prompt_style", "zero_shot_shared") or "zero_shot_shared"),
+            use_lm_head_residual=True,
+            alpha_clef_init=0.0,
+            tau_lm_init=1.0,
+            use_lora=False,
+        )
+        ctrl = HerbQwen4Clef(backbone=model.backbone, config=cfg_ctrl).eval()
+        dev = next(model.head.parameters()).device
+        ctrl.head.to(device=dev, dtype=torch.float32)
+        assert ctrl.alpha_clef is not None and ctrl.tau_lm is not None
+        ctrl.alpha_clef.data = ctrl.alpha_clef.data.to(device=dev, dtype=torch.float32)
+        ctrl.tau_lm.data = ctrl.tau_lm.data.to(device=dev, dtype=torch.float32)
+        try:
+            yield ctrl
+        finally:
+            for (_, mod), was_en in zip(lora_mods, prev_lora):
+                mod.lora_enabled = was_en
+
+
+def _gold_prob_from_pred(pred_entry: Mapping[str, Any] | None, qtype: str, gold: Any) -> float | None:
+    if not isinstance(pred_entry, Mapping):
+        return None
+    pmap = pred_entry.get("probabilities")
+    if not isinstance(pmap, Mapping):
+        return None
+    if qtype == "noul":
+        p_t, p_f = _resolve_noul_probabilities(pmap)
+        g_pos = bool(gold) if isinstance(gold, bool) else str(gold).strip().lower() in ("true", "yes", "1", "t", "y")
+        return float(p_t if g_pos else p_f)
+    gk = str(gold)
+    if gk in pmap:
+        return float(pmap[gk])
+    return None
+
+
+def _summarize_paired_question_bucket(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    n_q = len(records)
+    if n_q == 0:
+        return {
+            "n_questions": 0,
+            "control_accuracy": 0.0,
+            "trained_accuracy": 0.0,
+            "delta_accuracy": 0.0,
+            "improved_questions": 0,
+            "regressed_questions": 0,
+            "tied_questions": 0,
+        }
+    c_acc = sum(float(r["control_score"]) for r in records) / float(n_q)
+    t_acc = sum(float(r["trained_score"]) for r in records) / float(n_q)
+    improved = sum(1 for r in records if float(r["delta_score"]) > 0.0)
+    regressed = sum(1 for r in records if float(r["delta_score"]) < 0.0)
+    tied = n_q - improved - regressed
+    return {
+        "n_questions": n_q,
+        "control_accuracy": round(c_acc, 6),
+        "trained_accuracy": round(t_acc, 6),
+        "delta_accuracy": round(t_acc - c_acc, 6),
+        "improved_questions": improved,
+        "regressed_questions": regressed,
+        "tied_questions": tied,
+    }
+
+
+def score_paired_control_vs_trained_questions(
+    rows: Sequence[Mapping[str, Any]],
+    control_preds: Mapping[str, Mapping[str, Any]],
+    trained_preds: Mapping[str, Mapping[str, Any]],
+    *,
+    prompt_comparator_pin: Mapping[str, Any] | None = None,
+    control_spec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Score identical cases per-question for unadapted Clef control (`alpha=0, LoRA off`) vs `trained_clef`."""
+    per_question_scores: list[dict[str, Any]] = []
+    rows_k_le_26 = 0
+    rows_k_gt_26 = 0
+
+    for row in rows:
+        ev = row.get("_evaluation") or {}
+        rid = str(ev.get("run_id") or row.get("id"))
+        ds_name = str(ev.get("dataset") or "")
+        ctrl_map = control_preds.get(rid) or {}
+        trn_map = trained_preds.get(rid) or {}
+        ctrl_detail = _score_row_and_fields_detail(row, ctrl_map)
+        trn_detail = _score_row_and_fields_detail(row, trn_map)
+        ctrl_fields = {str(f["qid"]): f for f in ctrl_detail["fields"]}
+        qs = row.get("questions") or {}
+
+        row_has_gt26 = False
+        for trn_f in trn_detail["fields"]:
+            qid = str(trn_f["qid"])
+            ctrl_f = ctrl_fields.get(qid)
+            if ctrl_f is None:
+                continue
+            qspec = qs.get(qid)
+            if isinstance(qspec, Mapping):
+                opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
+                k_opts = len(opt_items)
+            else:
+                qtype = str((trn_map.get(qid) or {}).get("type") or "choice").lower()
+                k_opts = len((trn_map.get(qid) or {}).get("probabilities") or {})
+            is_gt26 = (qtype != "noul") and (k_opts > 26)
+            if is_gt26:
+                row_has_gt26 = True
+            c_sc = 1.0 if ctrl_f["hit"] else 0.0
+            t_sc = 1.0 if trn_f["hit"] else 0.0
+            per_question_scores.append(
+                {
+                    "run_id": rid,
+                    "qid": qid,
+                    "dataset": ds_name,
+                    "q_type": qtype,
+                    "k_options": int(k_opts),
+                    "denominator_bucket": "k_gt_26" if is_gt26 else "k_le_26",
+                    "gold": trn_f["gold"],
+                    "control_pred": ctrl_f["pred"],
+                    "trained_pred": trn_f["pred"],
+                    "control_score": c_sc,
+                    "trained_score": t_sc,
+                    "delta_score": t_sc - c_sc,
+                    "control_prob_gold": _gold_prob_from_pred(ctrl_map.get(qid), qtype, trn_f["gold"]),
+                    "trained_prob_gold": _gold_prob_from_pred(trn_map.get(qid), qtype, trn_f["gold"]),
+                }
+            )
+        if row_has_gt26:
+            rows_k_gt_26 += 1
+        else:
+            rows_k_le_26 += 1
+
+    le26_recs = [r for r in per_question_scores if r["denominator_bucket"] == "k_le_26"]
+    gt26_recs = [r for r in per_question_scores if r["denominator_bucket"] == "k_gt_26"]
+    pin_data = dict(prompt_comparator_pin) if isinstance(prompt_comparator_pin, Mapping) else {}
+    same_path_parity = pin_data.get(
+        "same_path_zero_residual",
+        {
+            "comparison_kind": "input_parity",
+            "input_parity_scope": "same_path_zero_residual",
+            "is_paired_score_delta": False,
+        },
+    )
+    pipeline_cmp = pin_data.get(
+        "native_before_vs_clef_after",
+        {
+            "comparison_kind": "pipeline_comparison",
+            "is_paired_score_delta": False,
+        },
+    )
+
+    return {
+        "comparison_kind": "paired_unadapted_control_vs_trained_clef",
+        "is_paired_score_delta": True,
+        "control_spec": dict(
+            control_spec
+            or {
+                "control_type": "unadapted_clef_zero_residual_no_lora",
+                "alpha_clef": 0.0,
+                "tau_lm": 1.0,
+                "lora_disabled": True,
+            }
+        ),
+        "n_paired_rows": len(rows),
+        "n_paired_questions": len(per_question_scores),
+        "rows_k_le_26": rows_k_le_26,
+        "rows_k_gt_26": rows_k_gt_26,
+        "n_questions_k_le_26": len(le26_recs),
+        "n_questions_k_gt_26": len(gt26_recs),
+        "overall": _summarize_paired_question_bucket(per_question_scores),
+        "k_le_26": _summarize_paired_question_bucket(le26_recs),
+        "k_gt_26": {
+            **_summarize_paired_question_bucket(gt26_recs),
+            "native_lm_head_residual_parity_claimed": False,
+        },
+        "same_path_input_parity": same_path_parity,
+        "native_before_vs_clef_after": pipeline_cmp,
+        "per_question_scores": per_question_scores,
+    }
+
+
+def evaluate_unadapted_clef_control_vs_trained(
+    model: HerbQwen4Clef,
+    processor: Any,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int = 8192,
+    batch_size: int = 4,
+    eval_packing_mode: str = "independent",
+    trained_preds: Mapping[str, Mapping[str, Any]] | None = None,
+    prompt_comparator_pin: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run paired identical-case evaluation of unadapted Clef control (`alpha_clef=0`, no LoRA) vs `trained_clef`."""
+    prompt_style = str(getattr(getattr(model, "config", None), "prompt_style", "clef_legacy") or "clef_legacy")
+    max_state_chars = int(getattr(getattr(model, "config", None), "max_state_chars", 0) or 0)
+    packed_rows, meta_rows = _build_clef_eval_rows(rows, preserve_choice_order=(prompt_style != "clef_legacy"))
+
+    if trained_preds is None:
+        trn_det = predict_qwen4_clef_rows_detailed(
+            model,
+            processor,
+            packed_rows,
+            device=device,
+            max_seq_len=max_seq_len,
+            batch_size=batch_size,
+            eval_packing_mode=eval_packing_mode,
+        )
+        trained_preds, _ = _decode_clef_row_predictions(rows, meta_rows, trn_det["probs"])
+
+    with unadapted_clef_control(model) as ctrl_model:
+        ctrl_det = predict_qwen4_clef_rows_detailed(
+            ctrl_model,
+            processor,
+            packed_rows,
+            device=device,
+            max_seq_len=max_seq_len,
+            batch_size=batch_size,
+            eval_packing_mode=eval_packing_mode,
+        )
+    control_preds, _ = _decode_clef_row_predictions(rows, meta_rows, ctrl_det["probs"])
+
+    pin = prompt_comparator_pin
+    if pin is None:
+        pin_packing = "independent" if eval_packing_mode in ("independent", "compare") else str(eval_packing_mode)
+        pin = verify_matched_prompt_serializer_pin(
+            rows,
+            processor=processor,
+            after_prompt_style=prompt_style,
+            eval_packing_mode=pin_packing,
+            max_state_chars=max_state_chars,
+            max_seq_len=int(max_seq_len),
+            raise_on_fail=False,
+        )
+
+    return score_paired_control_vs_trained_questions(
+        rows,
+        control_preds,
+        trained_preds,
+        prompt_comparator_pin=pin,
+    )
 
 
 def _score_with_decision_index_if_available(
@@ -2325,6 +2624,8 @@ def _run_after_fixed1k_and_rwv2(
     suite_dir: Path | None,
     di_src_dir: Path | None,
     eval_packing_mode: str = "packed",
+    prompt_comparator_pin: Mapping[str, Any] | None = None,
+    include_paired_control: bool = True,
 ) -> dict[str, Any]:
     """Evaluate trained Clef head (`0` generated tokens) on `fixed-1k` & `rwv2`."""
     prompt_style_after = str(getattr(getattr(model, "config", None), "prompt_style", "clef_legacy") or "clef_legacy")
@@ -2346,6 +2647,21 @@ def _run_after_fixed1k_and_rwv2(
     sub_cal = compute_subquestion_calibration_metrics(rows, preds)
     tok_cov = audit_option_token_coverage(getattr(processor, "tokenizer", processor), rows)
     denom_split = summarize_k_le_26_vs_k_gt_26(rows, slice_preds, preds)
+    paired_ctrl = (
+        evaluate_unadapted_clef_control_vs_trained(
+            model,
+            processor,
+            rows,
+            device=device,
+            max_seq_len=max_seq_len,
+            batch_size=batch_size,
+            eval_packing_mode=eval_packing_mode,
+            trained_preds=preds,
+            prompt_comparator_pin=prompt_comparator_pin,
+        )
+        if include_paired_control
+        else None
+    )
     di_res = _score_with_decision_index_if_available(
         rows, preds, out_dir / "after_fixed1k", "qwen4_clef_after", suite_dir=suite_dir, di_src_dir=di_src_dir
     )
@@ -2390,6 +2706,7 @@ def _run_after_fixed1k_and_rwv2(
             "subquestion_calibration": sub_cal,
             "lm_head_option_coverage": tok_cov,
             "denominator_isolation": denom_split,
+            "paired_control_vs_trained": paired_ctrl,
             "decision_index_screen": di_res,
             "row_lat_ms_p50": _percentile_ms(row_lat_ms, 0.50),
             "row_lat_ms_p95": _percentile_ms(row_lat_ms, 0.95),
@@ -3073,13 +3390,25 @@ def main(argv: list[str] | None = None) -> int:
                 di_src_dir=args.decision_index_src,
                 long_threshold_chars=int(args.compare_short_long_threshold_chars),
             )
+            report["paired_control_vs_trained"] = evaluate_unadapted_clef_control_vs_trained(
+                clef_model,
+                processor,
+                rows,
+                device=device,
+                max_seq_len=int(args.max_seq_len),
+                batch_size=int(args.batch_size),
+                eval_packing_mode=pin_packing,
+                prompt_comparator_pin=report["prompt_comparator_pin"],
+            )
         else:
             report["after"] = _run_after_fixed1k_and_rwv2(
                 clef_model, processor, rows, rwv2_items,
                 device=device, max_seq_len=int(args.max_seq_len), batch_size=int(args.batch_size), out_dir=out_dir,
                 suite_dir=args.suite_dir, di_src_dir=args.decision_index_src,
                 eval_packing_mode=args.eval_packing_mode,
+                prompt_comparator_pin=report["prompt_comparator_pin"],
             )
+            report["paired_control_vs_trained"] = report["after"]["fixed1k"]["paired_control_vs_trained"]
         if not args.skip_latency:
             report["b200_latency_ms"] = measure_b200_clef_latency(
                 clef_model, processor, device=device, include_before_baseline=True
