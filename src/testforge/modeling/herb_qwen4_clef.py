@@ -501,6 +501,7 @@ class _LoRALinear(nn.Module):
         self.r = int(r)
         self.lora_alpha = float(lora_alpha)
         self.scaling = float(lora_alpha) / float(self.r)
+        self.lora_enabled: bool = True
         self.dropout = nn.Dropout(float(lora_dropout)) if float(lora_dropout) > 0.0 else nn.Identity()
 
         dev = base.weight.device
@@ -519,6 +520,8 @@ class _LoRALinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base(x)
+        if not self.lora_enabled:
+            return base_out
         x_d = self.dropout(x).to(dtype=self.lora_A.dtype)
         lora_delta = (x_d @ self.lora_A.t()) @ self.lora_B.t()
         return base_out + (lora_delta * self.scaling).to(dtype=base_out.dtype)
