@@ -1232,6 +1232,8 @@ pub struct Herb150mGe2GraftConfig {
     pub modality_lora: Option<crate::model::lora::ModalityLoRAConfig>,
     #[serde(default = "default_true")]
     pub text_pure_bit_invariant: bool,
+    #[serde(default, alias = "use_mm_head")]
+    pub has_mm_head: bool,
     #[serde(default = "default_true")]
     pub has_vision: bool,
     #[serde(default = "default_true")]
@@ -1389,7 +1391,16 @@ impl Herb150mGe2GraftConfig {
         I: IntoIterator<Item = &'a str>,
     {
         self.validate()?;
-        validate_graft_tensor_inventory(tensor_names)
+        let keys: Vec<&'a str> = tensor_names.into_iter().collect();
+        validate_graft_tensor_inventory(keys.iter().copied())?;
+        if self.has_mm_head
+            && !keys
+                .iter()
+                .any(|k| tensor_key_matches_prefix(k, "mm_head"))
+        {
+            bail!("herb_150m_ge2_graft has_mm_head=true requires mm_head.* tensor group");
+        }
+        Ok(())
     }
 }
 
@@ -2061,6 +2072,26 @@ mod tests {
                 "expected missing group '{omitted_group}' in error, got: {msg}"
             );
         }
+
+        // has_mm_head defaults to false for v1 compatibility, supports use_mm_head alias,
+        // and validate_tensor_inventory fails closed when has_mm_head=true lacks mm_head.*.
+        assert!(!cfg.has_mm_head);
+        let mut mm_cfg = cfg.clone();
+        mm_cfg.has_mm_head = true;
+        let keys_without_mm: Vec<&str> = full_keys.iter().map(|&(_, k)| k).collect();
+        let err_missing_mm = mm_cfg
+            .validate_tensor_inventory(keys_without_mm.iter().copied())
+            .expect_err("has_mm_head=true without mm_head.* must fail validation");
+        assert!(format!("{err_missing_mm:#}").contains("mm_head"));
+        let mut keys_with_mm = keys_without_mm;
+        keys_with_mm.push("mm_head.lin_readout.weight");
+        mm_cfg.validate_tensor_inventory(keys_with_mm)?;
+
+        let mut mm_alias_json: serde_json::Value =
+            serde_json::from_str(sample_herb_150m_ge2_graft_config_json())?;
+        mm_alias_json["use_mm_head"] = serde_json::Value::Bool(true);
+        let mm_alias_cfg: Herb150mGe2GraftConfig = serde_json::from_value(mm_alias_json)?;
+        assert!(mm_alias_cfg.has_mm_head);
 
         // Invalid text_pure_bit_invariant or mismatched projector dimensions fail validation.
         let mut bad_cfg = cfg.clone();

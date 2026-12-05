@@ -340,6 +340,7 @@ pub struct HerbEngine {
     pub model_family: ModelFamily,
     pub backbone: Option<UltrabertBackbone>,
     pub head: Option<HybridSetAttentionHead>,
+    pub mm_head: Option<HybridSetAttentionHead>,
     pub eg2: Option<Arc<Eg2OmniRuntime>>,
     pub graft_media: Option<Arc<Herb150mGe2GraftMedia>>,
     pub vision_encoder: Option<Siglip2VisionEncoder>,
@@ -710,6 +711,7 @@ impl HerbEngine {
             model_family: ModelFamily::UltrabertText,
             backbone: Some(backbone),
             head: Some(head),
+            mm_head: None,
             eg2: None,
             graft_media: None,
             vision_encoder: None,
@@ -848,6 +850,7 @@ impl HerbEngine {
             model_family: ModelFamily::HerbEmbeddingGemma2,
             backbone: None,
             head: None,
+            mm_head: None,
             eg2: Some(Arc::new(runtime)),
             graft_media: None,
             vision_encoder: None,
@@ -1015,6 +1018,7 @@ impl HerbEngine {
             model_family: ModelFamily::Herb150mGe2Graft,
             backbone: Some(loaded.backbone),
             head: Some(loaded.head),
+            mm_head: loaded.mm_head,
             eg2: None,
             graft_media: Some(Arc::new(loaded.media)),
             vision_encoder: None,
@@ -1410,6 +1414,7 @@ impl HerbEngine {
             model_family: ModelFamily::HerbMultimodal,
             backbone: Some(backbone),
             head: Some(head),
+            mm_head: None,
             eg2: None,
             graft_media: None,
             vision_encoder: Some(vision_encoder),
@@ -1802,10 +1807,15 @@ impl HerbEngine {
                 .collect()
         });
         let eff_passes = auto_passes.as_deref().unwrap_or(passes);
+        let active_head = if first_vis || first_aud {
+            self.mm_head.as_ref().unwrap_or(head)
+        } else {
+            head
+        };
 
         let packed_taps = backbone.forward_tapped_spans_packed(
             eff_passes,
-            &head.selected_indices,
+            &active_head.selected_indices,
             self.tokenizer.pad_id,
         )?;
         let q_spans: Vec<(usize, usize)> = passes.iter().map(|p| p.shifted_q_span()).collect();
@@ -1814,7 +1824,7 @@ impl HerbEngine {
         let q_types: Vec<usize> = passes.iter().map(|p| p.q_type_id).collect();
 
         let head_out =
-            head.score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
+            active_head.score_packed_batch_with_vecs(&packed_taps, &q_spans, &o_spans, &q_types)?;
         let mut logits_2d = head_out.logits_2d;
 
         let vis_grids_batch: Vec<Option<&[(Tensor, usize, usize)]>> = passes
