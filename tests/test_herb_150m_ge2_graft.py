@@ -994,3 +994,170 @@ def test_real_gemma4_vision_and_audio_shape_smoke() -> None:
         )
     assert box_res["box"].shape == (4,)
     assert dec_res["logits"].shape == (1, 2)
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_cast_graft_precision_preserves_fp32_head_and_exact_bf16_text_parity(tmp_path: Path) -> None:
+    from testforge.modeling.herb_150m_ge2_graft import cast_graft_precision
+
+    graft, ref_bb, ref_head = _build_tiny_graft(seed=777)
+    for n, p in graft.backbone.named_parameters():
+        if n.endswith((".lora_A", ".lora_B")):
+            p.data.normal_(0.0, 0.25)
+
+    ref_cfg = copy.deepcopy(graft.config)
+    ref_cfg.has_vision = False
+    ref_cfg.has_audio = False
+    ref_cfg.has_box_head = False
+    ref_cfg.modality_lora = ModalityLoRAConfig(rank=0, alpha=0.0)
+    ref_model = Herb150mGe2Graft(ref_cfg, backbone=ref_bb, decision_head=ref_head, attach_lora=False)
+    ref_model.modality_cal.load_state_dict(graft.modality_cal.state_dict())
+
+    cast_graft_precision(graft, device="cpu", backbone_dtype=torch.bfloat16)
+    cast_graft_precision(ref_model, device="cpu", backbone_dtype=torch.bfloat16)
+    ref_model.eval()
+    graft.eval()
+
+    assert graft.backbone.embed_tokens.weight.dtype == torch.bfloat16
+    assert graft.gemma4_vision is not None and next(graft.gemma4_vision.parameters()).dtype == torch.bfloat16
+    assert graft.gemma4_audio is not None and next(graft.gemma4_audio.parameters()).dtype == torch.bfloat16
+    assert all(p.dtype == torch.float32 for p in graft.head.parameters())
+    assert graft.box_head is not None and all(p.dtype == torch.float32 for p in graft.box_head.parameters())
+    assert all(p.dtype == torch.float32 for p in graft.modality_cal.parameters())
+    assert graft.vision_proj is not None and all(p.dtype == torch.float32 for p in graft.vision_proj.parameters())
+    assert all(
+        p.dtype == torch.float32 for n, p in graft.backbone.named_parameters() if n.endswith((".lora_A", ".lora_B"))
+    )
+
+    ids = torch.randint(1, 120, (2, 16), dtype=torch.long)
+    mask = torch.ones_like(ids)
+    q_spans = [(1, 5), (2, 6)]
+    o_spans = [[(6, 9), (10, 14)], [(7, 10), (11, 15)]]
+    qt = torch.tensor([TYPE_NOUL, TYPE_CHOICE])
+
+    with torch.no_grad():
+        ref = ref_model.forward_decisions(
+            input_ids=ids,
+            attention_mask=mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=qt,
+        )
+        got = graft.forward_decisions(
+            input_ids=ids,
+            attention_mask=mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=qt,
+        )
+    assert float((ref["raw_logits"] - got["raw_logits"]).abs().max().item()) == 0.0
+    assert float((ref["calibrated_logits"] - got["calibrated_logits"]).abs().max().item()) == 0.0
+    assert float((ref["probs"] - got["probs"]).abs().max().item()) == 0.0
+
+    # Multimodal path works cleanly under mixed precision without autocast too.
+    pv = torch.randn(1, 36, 12, dtype=torch.bfloat16)
+    pos = _make_grid_pos(6, 6).unsqueeze(0)
+    with torch.no_grad():
+        mm = graft.forward_decisions(
+            input_ids=ids[:1],
+            question_spans=[q_spans[0]],
+            option_spans=[o_spans[0]],
+            q_types=qt[:1],
+            pixel_values=pv,
+            image_position_ids=pos,
+        )
+    assert mm["logits"].shape == (1, 2) and torch.isfinite(mm["logits"]).all()
+
+    ckpt = graft.save_pretrained(tmp_path / "bf16_ckpt")
+    reloaded = Herb150mGe2Graft.from_pretrained(
+        ckpt,
+        device="cpu",
+        dtype=torch.bfloat16,
+        backbone_factory=lambda _c: _MiniUltrabertModel(_MiniUltrabertConfig()),
+        vision_factory=lambda c: _MiniGemma4Vision(vis_dim=c.vision_hidden_size, in_dim=12, pooling_k=c.vision_pooling_kernel_size),
+        audio_factory=lambda c: _MiniGemma4Audio(in_dim=16, hidden_dim=32, output_proj_dims=c.audio_output_dim),
+    )
+    reloaded.eval()
+    assert all(p.dtype == torch.float32 for p in reloaded.head.parameters())
+    with torch.no_grad():
+        got2 = reloaded.forward_decisions(
+            input_ids=ids,
+            attention_mask=mask,
+            question_spans=q_spans,
+            option_spans=o_spans,
+            q_types=qt,
+        )
+    assert float((ref["raw_logits"] - got2["raw_logits"]).abs().max().item()) == 0.0
+
+
+def test_vqa_option_order_remapping_ba_and_rotated(tmp_path: Path) -> None:
+    """Zero-torch regression guard for PR #54 discussion_r4810684293: B,A / rotated rows never invert gold/teacher targets."""
+    import scripts.train_herb_150m_ge2_graft as trainer_cli
+    from testforge.training.qwen4_kd_recipe import qwen4_kd_row_to_vision_record
+
+    img_file = tmp_path / "toy.png"
+    img_file.write_bytes(b"fake-png-header")
+
+    # Case 1: Source row defines criteria in B, A order with gold="B" and teacher favoring "B"
+    row_ba = {
+        "id": "ba_regression_001",
+        "source": "toy_clean_vqa",
+        "split": "train",
+        "license_tier": "commercial_clean",
+        "image_path": str(img_file),
+        "valid_mass": 0.99,
+        "teacher_agrees_with_gold": True,
+        "questions": {
+            "q1": {
+                "type": "choice",
+                "instructions": "Which option is right?",
+                "criteria": {"B": "Option Bravo", "A": "Option Alpha"},
+            }
+        },
+        "gold": {"q1": {"label": "B"}},
+        "teacher_probs": {"q1": {"B": 0.85, "A": 0.15}},
+        "teacher_logits": {"q1": {"B": 2.4, "A": 0.6}},
+    }
+    rec = qwen4_kd_row_to_vision_record(row_ba, pack_dir=tmp_path)
+    assert rec is not None
+    aligned = trainer_cli.resolve_vqa_option_pairs_and_targets(rec)
+    assert [k for k, _ in aligned["pairs"]] == ["A", "B"]
+    assert aligned["opt_keys"] == ["A", "B"]
+    assert aligned["gold_idx"] == 1
+    assert aligned["gold_probs"] == [0.0, 1.0]
+    assert aligned["teacher_probs"] == pytest.approx([0.15, 0.85])
+    assert aligned["teacher_logits"] == pytest.approx([0.6, 2.4])
+
+    # Case 2: Rotated source record without teacher_map (list-only remap by opt_keys)
+    rotated_rec = {
+        "kind": "choice",
+        "options": {"C": "Charlie", "A": "Alpha", "B": "Bravo"},
+        "opt_keys": ["C", "A", "B"],
+        "gold_idx": 0,
+        "gold_probs": [1.0, 0.0, 0.0],
+        "teacher_probs": [0.7, 0.1, 0.2],
+        "teacher_logits": [3.0, -1.0, 0.5],
+    }
+    aligned_rot = trainer_cli.resolve_vqa_option_pairs_and_targets(rotated_rec)
+    assert [k for k, _ in aligned_rot["pairs"]] == ["A", "B", "C"]
+    assert aligned_rot["gold_idx"] == 2
+    assert aligned_rot["gold_probs"] == [0.0, 0.0, 1.0]
+    assert aligned_rot["teacher_probs"] == [0.1, 0.2, 0.7]
+    assert aligned_rot["teacher_logits"] == [-1.0, 0.5, 3.0]
+
+    # Case 3: Noul with reversed ["true", "false"] source order aligns strictly to ["false", "true"]
+    noul_rev = {
+        "kind": "noul",
+        "options": {"true": "Yes", "false": "No"},
+        "opt_keys": ["true", "false"],
+        "gold_idx": 0,
+        "gold_probs": [1.0, 0.0],
+        "teacher_probs": [0.92, 0.08],
+        "teacher_logits": [2.2, -0.2],
+    }
+    aligned_noul = trainer_cli.resolve_vqa_option_pairs_and_targets(noul_rev)
+    assert [k for k, _ in aligned_noul["pairs"]] == ["false", "true"]
+    assert aligned_noul["gold_idx"] == 1
+    assert aligned_noul["gold_probs"] == [0.0, 1.0]
+    assert aligned_noul["teacher_probs"] == [0.08, 0.92]
+    assert aligned_noul["teacher_logits"] == [-0.2, 2.2]

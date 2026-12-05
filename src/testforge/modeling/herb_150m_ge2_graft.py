@@ -384,6 +384,8 @@ class ModalityRMSMLPProjector(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         squeeze = x.ndim == 2
         h = x.unsqueeze(0) if squeeze else x
+        if not torch.is_autocast_enabled() and h.dtype != self.in_norm.weight.dtype:
+            h = h.to(dtype=self.in_norm.weight.dtype)
         if self.pool_stride > 1:
             if h.shape[1] < self.pool_stride:
                 h = F.pad(h, (0, 0, 0, self.pool_stride - h.shape[1]))
@@ -1117,6 +1119,8 @@ class Herb150mGe2Graft(nn.Module):
         in_embeds = spliced.inputs_embeds
         if in_embeds.ndim == 2:
             in_embeds = in_embeds.unsqueeze(0)
+        if not torch.is_autocast_enabled() and in_embeds.dtype != base_embeds.dtype:
+            in_embeds = in_embeds.to(dtype=base_embeds.dtype)
 
         remapped_q = [spliced.remap_span(qs, qe) for qs, qe in question_spans]
         remapped_o = [[spliced.remap_span(os_, oe_) for os_, oe_ in o_list] for o_list in option_spans]
@@ -1180,6 +1184,8 @@ class Herb150mGe2Graft(nn.Module):
         in_embeds = spliced.inputs_embeds
         if in_embeds.ndim == 2:
             in_embeds = in_embeds.unsqueeze(0)
+        if not torch.is_autocast_enabled() and in_embeds.dtype != base_embeds.dtype:
+            in_embeds = in_embeds.to(dtype=base_embeds.dtype)
 
         bb = self.forward_text_backbone(
             inputs_embeds=in_embeds,
@@ -1292,6 +1298,8 @@ class Herb150mGe2Graft(nn.Module):
         p_len = int(p_embeds.shape[1])
         q_lens = [int(q.shape[1]) for q in q_seqs]
         packed_embeds = torch.cat([p_embeds, *q_seqs], dim=1)
+        if not torch.is_autocast_enabled() and packed_embeds.dtype != p_base.dtype:
+            packed_embeds = packed_embeds.to(dtype=p_base.dtype)
         dev = packed_embeds.device
 
         global_mask = build_shared_state_block_diag_mask(p_len, q_lens, dtype=torch.bool, device=dev).unsqueeze(0)
@@ -1686,13 +1694,32 @@ class Herb150mGe2Graft(nn.Module):
         sd = load_file(str(sd_path), device="cpu")
         model.load_state_dict(sd, strict=strict)
         model.modality_cal.sync_to_config(model.config)
-        if dtype is not None:
-            model = model.to(dtype=dtype)
-            model.head.float()
-            if model.box_head is not None:
-                model.box_head.float()
-            model.modality_cal.float()
-        return model.to(device)
+        return cast_graft_precision(model, device=device, backbone_dtype=dtype)
+
+
+def cast_graft_precision(
+    model: "Herb150mGe2Graft",
+    *,
+    device: torch.device | str | None = None,
+    backbone_dtype: torch.dtype | None = None,
+) -> "Herb150mGe2Graft":
+    """Move graft to ``device`` and cast ONLY trunk + modal encoders to ``backbone_dtype``.
+
+    Pure-text ``head`` (``HybridSetAttentionHead`` + ``ScalarMix``), ``modality_cal``,
+    ``box_head``, modal projectors, boundary embeddings, and ``ModalityLoRALinear`` adapters
+    stay strictly in FP32 so pure-text ``has_media=False`` guarantees ``0.000000`` parity.
+    """
+    if device is not None:
+        model = model.to(device=device)
+    if backbone_dtype is not None:
+        for pname, param in model.backbone.named_parameters():
+            if not pname.endswith((".lora_A", ".lora_B")):
+                param.data = param.data.to(dtype=backbone_dtype)
+        if model.gemma4_vision is not None:
+            model.gemma4_vision.to(dtype=backbone_dtype)
+        if model.gemma4_audio is not None:
+            model.gemma4_audio.to(dtype=backbone_dtype)
+    return model
 
 
 def _instantiate_ultrabert_from_config(
