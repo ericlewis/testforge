@@ -201,26 +201,652 @@ def _extract_di_benchmark_slices(slice_metrics: Mapping[str, Any]) -> dict[str, 
     return out
 
 
-def verify_matched_prompt_serializer_pin(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Fail-closed verify exact Before (`format_state_text`) vs After (`_format_qwen4_state_text`) serializer parity."""
+def _extract_special_token_signature(
+    input_ids_1d: Sequence[int],
+    attention_mask_1d: Sequence[int],
+    tokenizer: Any,
+) -> dict[str, Any]:
+    """Extract active non-pad token IDs and special-token `(pos, id)` pairs."""
+    special_ids: set[int] = set(int(x) for x in (getattr(tokenizer, "all_special_ids", None) or ()))
+    for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id"):
+        val = getattr(tokenizer, attr, None)
+        if val is not None:
+            special_ids.add(int(val))
+    active_ids = [int(tid) for tid, m in zip(input_ids_1d, attention_mask_1d) if int(m) != 0]
+    active_specials = [(pos, tid) for pos, tid in enumerate(active_ids) if tid in special_ids]
+    return {
+        "active_ids": active_ids,
+        "active_specials": active_specials,
+        "pad_count": len(input_ids_1d) - len(active_ids),
+    }
+
+
+def _render_chat_template_text(
+    processor: Any | None,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    add_generation_prompt: bool,
+) -> str:
+    """Render chat messages into a canonical template string when supported."""
+    if processor is not None and hasattr(processor, "apply_chat_template"):
+        try:
+            rendered = processor.apply_chat_template(
+                [list(messages)],
+                tokenize=False,
+                add_generation_prompt=bool(add_generation_prompt),
+                enable_thinking=False,
+            )
+            if isinstance(rendered, str):
+                return rendered
+            if isinstance(rendered, (list, tuple)) and rendered and isinstance(rendered[0], str):
+                return str(rendered[0])
+        except (TypeError, ValueError):
+            pass
+    parts: list[str] = []
+    for msg in messages:
+        role = str(msg.get("role", "user"))
+        content = msg.get("content")
+        if isinstance(content, list):
+            txt = "".join(str(p.get("text", "")) for p in content if isinstance(p, Mapping) and p.get("type") == "text")
+        else:
+            txt = str(content or "")
+        parts.append(f"[{role}]{txt}\n")
+    if add_generation_prompt:
+        parts.append("<asst>")
+    return "".join(parts)
+
+
+def _tokenize_chat_messages(
+    processor: Any,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    add_generation_prompt: bool,
+) -> tuple[list[int], list[int]]:
+    """Tokenize a 1-item chat conversation identically to `score_zero_shot_1tok_logprob_batch`."""
+    tokenizer = getattr(processor, "tokenizer", processor)
+    orig_side = getattr(tokenizer, "padding_side", "right")
+    if hasattr(tokenizer, "padding_side"):
+        tokenizer.padding_side = "left"
+    try:
+        if hasattr(processor, "apply_chat_template"):
+            try:
+                batch_in = dict(
+                    processor.apply_chat_template(
+                        [list(messages)],
+                        tokenize=True,
+                        return_dict=True,
+                        add_generation_prompt=bool(add_generation_prompt),
+                        return_tensors="pt",
+                        padding=True,
+                        enable_thinking=False,
+                    )
+                )
+            except TypeError:
+                content = messages[-1]["content"]
+                txt = (
+                    "".join(str(p.get("text", "")) for p in content if isinstance(p, Mapping) and p.get("type") == "text")
+                    if isinstance(content, list)
+                    else str(content)
+                )
+                batch_in = dict(tokenizer([txt], padding=True, truncation=False, return_tensors="pt"))
+        else:
+            content = messages[-1]["content"]
+            txt = str(content)
+            batch_in = dict(tokenizer([txt], padding=True, truncation=False, return_tensors="pt"))
+    finally:
+        if hasattr(tokenizer, "padding_side"):
+            tokenizer.padding_side = orig_side
+
+    ids_row = [int(x) for x in batch_in["input_ids"][0].detach().cpu().tolist()]
+    att_tensor = batch_in.get("attention_mask")
+    att_row = (
+        [int(x) for x in att_tensor[0].detach().cpu().tolist()]
+        if att_tensor is not None
+        else [1] * len(ids_row)
+    )
+    return ids_row, att_row
+
+
+def _inspect_prompt_delimiters(
+    prompt_text: str,
+    system_message: str | None,
+    *,
+    add_generation_prompt: bool,
+) -> dict[str, Any]:
+    """Capture structural delimiters, question/option formatting, and response cues."""
+    return {
+        "has_context_header": prompt_text.startswith("Context:\n") or ("\nContext:\n" in prompt_text),
+        "has_zs_question_header": ("Question:\n" in prompt_text) or ("Question 1:\n" in prompt_text),
+        "has_legacy_question_header": ("Question: " in prompt_text) or ("Question 1: " in prompt_text),
+        "has_zs_options_header": "\n\nOptions:\n" in prompt_text,
+        "has_legacy_options_header": "\nOptions:" in prompt_text,
+        "has_letter_option_delimiter": ") " in prompt_text,
+        "has_bullet_option_delimiter": "\n- " in prompt_text,
+        "response_cue": ("\n\nAnswer:" if prompt_text.endswith("Answer:") else ""),
+        "add_generation_prompt": bool(add_generation_prompt),
+        "has_system_message": system_message is not None,
+        "system_message": system_message or "",
+    }
+
+
+def _snapshot_clef_eval_items(
+    processor: Any | None,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    prompt_style: str,
+    eval_packing_mode: str,
+    max_state_chars: int,
+    max_seq_len: int,
+) -> list[dict[str, Any]]:
+    """Render and optionally tokenize Clef eval items (`independent` or `packed`)."""
+    from testforge.modeling.herb_qwen4_clef import _format_single_row_prompt
+
+    style_norm = str(prompt_style or "clef_legacy").strip().lower()
+    add_gen = style_norm != "clef_legacy"
+    packed_rows, meta_rows = _build_clef_eval_rows(rows, preserve_choice_order=add_gen)
+
+    items: list[tuple[int, str, dict[str, Any]]] = []
+    if eval_packing_mode == "independent":
+        for ri, (prow, rmeta) in enumerate(zip(packed_rows, meta_rows)):
+            for (qid, _kind, _remap), ind_r in zip(rmeta, split_row_into_independent_questions(prow)):
+                items.append((ri, str(qid), ind_r))
+    else:
+        for ri, prow in enumerate(packed_rows):
+            items.append((ri, "*", prow))
+
+    tokenizer = getattr(processor, "tokenizer", processor) if processor is not None else None
+    snaps: list[dict[str, Any]] = []
+    for ri, qid, item in items:
+        untrunc_txt, _, _, _ = _format_single_row_prompt(
+            item, max_state_chars=0, strip_state=False, prompt_style=style_norm
+        )
+        p_txt, _q_meta, imgs, sys_msg = _format_single_row_prompt(
+            item, max_state_chars=int(max_state_chars), strip_state=False, prompt_style=style_norm
+        )
+        char_truncated = (p_txt != untrunc_txt) or ("...[state truncated]..." in p_txt)
+        content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in imgs]
+        content.append({"type": "text", "text": p_txt})
+        msgs: list[dict[str, Any]] = []
+        if sys_msg is not None:
+            msgs.append({"role": "system", "content": sys_msg})
+        msgs.append({"role": "user", "content": content})
+
+        rendered_chat = _render_chat_template_text(processor, msgs, add_generation_prompt=add_gen)
+        delimiters = _inspect_prompt_delimiters(p_txt, sys_msg, add_generation_prompt=add_gen)
+
+        active_ids: list[int] = []
+        active_specials: list[tuple[int, int]] = []
+        anchor_positions: list[int] = []
+        seq_truncated = False
+        overflow_error = False
+        if processor is not None:
+            try:
+                batch = prepare_qwen4_decision_batch(
+                    processor,
+                    [item],
+                    max_state_chars=int(max_state_chars),
+                    max_seq_len=int(max_seq_len) if int(max_seq_len) > 0 else None,
+                    on_overflow="truncate_state",
+                    prompt_style=style_norm,
+                )
+                ids_row = [int(x) for x in batch["model_inputs"]["input_ids"][0].detach().cpu().tolist()]
+                att_tensor = batch["model_inputs"].get("attention_mask")
+                att_row = (
+                    [int(x) for x in att_tensor[0].detach().cpu().tolist()]
+                    if att_tensor is not None
+                    else [1] * len(ids_row)
+                )
+                sig = _extract_special_token_signature(ids_row, att_row, tokenizer)
+                active_ids = sig["active_ids"]
+                active_specials = sig["active_specials"]
+                anchor_positions = [int(x) for x in batch["anchor_positions"]]
+
+                untrunc_batch = prepare_qwen4_decision_batch(
+                    processor,
+                    [item],
+                    max_state_chars=0,
+                    max_seq_len=None,
+                    on_overflow="truncate_state",
+                    prompt_style=style_norm,
+                )
+                u_ids = [int(x) for x in untrunc_batch["model_inputs"]["input_ids"][0].detach().cpu().tolist()]
+                u_att_t = untrunc_batch["model_inputs"].get("attention_mask")
+                u_att = [int(x) for x in u_att_t[0].detach().cpu().tolist()] if u_att_t is not None else [1] * len(u_ids)
+                u_active = _extract_special_token_signature(u_ids, u_att, tokenizer)["active_ids"]
+                seq_truncated = active_ids != u_active
+            except ValueError:
+                overflow_error = True
+                seq_truncated = True
+
+        snaps.append(
+            {
+                "row_index": ri,
+                "qid": qid,
+                "system_message": sys_msg or "",
+                "user_text": p_txt,
+                "rendered_chat_text": rendered_chat,
+                "delimiters": delimiters,
+                "active_ids": active_ids,
+                "active_specials": active_specials,
+                "anchor_positions": anchor_positions,
+                "truncation_flags": {
+                    "state_truncated": bool(char_truncated or seq_truncated),
+                    "char_truncated": bool(char_truncated),
+                    "seq_truncated": bool(seq_truncated),
+                    "overflow_error": bool(overflow_error),
+                    "max_state_chars": int(max_state_chars),
+                    "max_seq_len": int(max_seq_len),
+                },
+            }
+        )
+    return snaps
+
+
+def _snapshot_native_before_items(
+    processor: Any | None,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    max_seq_len: int,
+) -> list[dict[str, Any]]:
+    """Render and optionally tokenize native `Before` (`score_zero_shot_1tok_logprob_batch`) items."""
+    tokenizer = getattr(processor, "tokenizer", processor) if processor is not None else None
+    snaps: list[dict[str, Any]] = []
+    for ri, row in enumerate(rows):
+        state_txt = format_state_text(row.get("state"))
+        for qid, qspec in (row.get("questions") or {}).items():
+            opt_items, _qtype, _ = build_zero_shot_option_mapping(qspec)
+            msgs = build_zero_shot_question_prompt(state_txt, qspec, opt_items)
+            sys_msg = str(msgs[0]["content"])
+            user_txt = str(msgs[1]["content"])
+            rendered_chat = _render_chat_template_text(processor, msgs, add_generation_prompt=True)
+            delimiters = _inspect_prompt_delimiters(user_txt, sys_msg, add_generation_prompt=True)
+
+            active_ids: list[int] = []
+            active_specials: list[tuple[int, int]] = []
+            anchor_positions: list[int] = []
+            exceeds_max_seq_len = False
+            if processor is not None:
+                ids_row, att_row = _tokenize_chat_messages(processor, msgs, add_generation_prompt=True)
+                sig = _extract_special_token_signature(ids_row, att_row, tokenizer)
+                active_ids = sig["active_ids"]
+                active_specials = sig["active_specials"]
+                anchor_positions = [max(0, len(active_ids) - 1)]
+                exceeds_max_seq_len = bool(int(max_seq_len) > 0 and len(active_ids) > int(max_seq_len))
+
+            snaps.append(
+                {
+                    "row_index": ri,
+                    "qid": str(qid),
+                    "system_message": sys_msg,
+                    "user_text": user_txt,
+                    "rendered_chat_text": rendered_chat,
+                    "delimiters": delimiters,
+                    "active_ids": active_ids,
+                    "active_specials": active_specials,
+                    "anchor_positions": anchor_positions,
+                    "truncation_flags": {
+                        "state_truncated": False,
+                        "exceeds_max_seq_len": bool(exceeds_max_seq_len),
+                        "max_state_chars": 0,
+                        "max_seq_len": int(max_seq_len),
+                    },
+                }
+            )
+    return snaps
+
+
+def _compare_same_path_zero_residual(
+    zr_snaps: Sequence[Mapping[str, Any]],
+    tr_snaps: Sequence[Mapping[str, Any]],
+    *,
+    tokenized: bool,
+) -> dict[str, Any]:
+    """Verify exact rendered, delimiter, special-token, truncation, and token-ID identity on the Clef path."""
+    rendered_mismatches = 0
+    delimiter_mismatches = 0
+    special_token_mismatches = 0
+    truncation_flag_mismatches = 0
+    token_id_mismatches = 0
+    sample_diffs: list[dict[str, Any]] = []
+
+    count_mismatch = len(zr_snaps) != len(tr_snaps)
+    for idx, (a, b) in enumerate(zip(zr_snaps, tr_snaps)):
+        r_diff = (
+            a["user_text"] != b["user_text"]
+            or a["system_message"] != b["system_message"]
+            or a["rendered_chat_text"] != b["rendered_chat_text"]
+        )
+        d_diff = a["delimiters"] != b["delimiters"]
+        t_diff = a["truncation_flags"] != b["truncation_flags"]
+        s_diff = bool(tokenized) and (a["active_specials"] != b["active_specials"])
+        id_diff = bool(tokenized) and (
+            a["active_ids"] != b["active_ids"] or a["anchor_positions"] != b["anchor_positions"]
+        )
+        if r_diff:
+            rendered_mismatches += 1
+        if d_diff:
+            delimiter_mismatches += 1
+        if t_diff:
+            truncation_flag_mismatches += 1
+        if s_diff:
+            special_token_mismatches += 1
+        if id_diff:
+            token_id_mismatches += 1
+        if (r_diff or d_diff or t_diff or s_diff or id_diff) and len(sample_diffs) < 3:
+            sample_diffs.append(
+                {
+                    "item_index": idx,
+                    "row_index": a["row_index"],
+                    "qid": a["qid"],
+                    "rendered_diff": r_diff,
+                    "delimiter_diff": d_diff,
+                    "truncation_diff": t_diff,
+                    "special_token_diff": s_diff,
+                    "token_id_diff": id_diff,
+                    "zero_residual_truncation": a["truncation_flags"],
+                    "trained_truncation": b["truncation_flags"],
+                }
+            )
+
+    items_checked = min(len(zr_snaps), len(tr_snaps))
+    passed = (
+        (items_checked > 0)
+        and (not count_mismatch)
+        and rendered_mismatches == 0
+        and delimiter_mismatches == 0
+        and truncation_flag_mismatches == 0
+        and ((not tokenized) or (special_token_mismatches == 0 and token_id_mismatches == 0))
+    )
+    return {
+        "comparison_kind": "same_path_zero_residual",
+        "pass": bool(passed),
+        "items_checked": items_checked,
+        "item_count_mismatch": bool(count_mismatch),
+        "rendered_prompt_mismatches": rendered_mismatches,
+        "template_delimiter_mismatches": delimiter_mismatches,
+        "special_token_mismatches": special_token_mismatches,
+        "truncation_flag_mismatches": truncation_flag_mismatches,
+        "token_id_mismatches": token_id_mismatches,
+        "token_ids_identical": bool(tokenized and passed),
+        "special_tokens_identical": bool(tokenized and not count_mismatch and special_token_mismatches == 0),
+        "truncation_flags_identical": bool(not count_mismatch and truncation_flag_mismatches == 0),
+        "sample_diffs": sample_diffs,
+    }
+
+
+def _compare_native_before_vs_clef_after(
+    before_snaps: Sequence[Mapping[str, Any]],
+    after_snaps: Sequence[Mapping[str, Any]],
+    *,
+    after_prompt_style: str,
+    eval_packing_mode: str,
+    tokenized: bool,
+) -> dict[str, Any]:
+    """Compare native `Before` vs `After` Clef honestly as a `pipeline_comparison` with structural diffs."""
+    diff_tags: set[str] = set()
+    delimiter_diff_keys: set[str] = set()
+    sample_diffs: list[dict[str, Any]] = []
+
+    rendered_matches = 0
+    rendered_mismatches = 0
+    token_id_matches = 0
+    token_id_mismatches = 0
+    special_token_matches = 0
+    special_token_mismatches = 0
+    truncation_flag_matches = 0
+    truncation_flag_mismatches = 0
+
+    before_by_key = {(s["row_index"], s["qid"]): s for s in before_snaps}
+    after_by_key = {(s["row_index"], s["qid"]): s for s in after_snaps}
+
+    if eval_packing_mode != "independent" or len(before_snaps) != len(after_snaps):
+        diff_tags.add(f"packing_mismatch:{eval_packing_mode}_vs_native_per_question")
+        rendered_mismatches = len(before_snaps)
+        token_id_mismatches = len(before_snaps) if tokenized else 0
+        special_token_mismatches = len(before_snaps) if tokenized else 0
+        truncation_flag_mismatches = sum(
+            1
+            for s in after_snaps
+            if s["truncation_flags"].get("state_truncated") or s["truncation_flags"].get("overflow_error")
+        )
+    else:
+        for key, b in before_by_key.items():
+            a = after_by_key.get(key)
+            if a is None:
+                diff_tags.add("missing_after_question")
+                rendered_mismatches += 1
+                if tokenized:
+                    token_id_mismatches += 1
+                    special_token_mismatches += 1
+                continue
+            same_rendered = (
+                b["user_text"] == a["user_text"]
+                and b["system_message"] == a["system_message"]
+                and b["rendered_chat_text"] == a["rendered_chat_text"]
+            )
+            if same_rendered:
+                rendered_matches += 1
+            else:
+                rendered_mismatches += 1
+                if b["system_message"] != a["system_message"]:
+                    diff_tags.add("system_message_diff")
+                if b["delimiters"] != a["delimiters"]:
+                    for dk in b["delimiters"]:
+                        if b["delimiters"][dk] != a["delimiters"].get(dk):
+                            delimiter_diff_keys.add(dk)
+                    diff_tags.add("delimiter_diff")
+                elif b["user_text"] != a["user_text"]:
+                    diff_tags.add("user_text_field_diff")
+
+            b_trunc = bool(b["truncation_flags"].get("exceeds_max_seq_len", False))
+            a_trunc = bool(
+                a["truncation_flags"].get("state_truncated", False)
+                or a["truncation_flags"].get("overflow_error", False)
+            )
+            if b_trunc == a_trunc:
+                truncation_flag_matches += 1
+            else:
+                truncation_flag_mismatches += 1
+                diff_tags.add("truncation_diff")
+
+            if tokenized:
+                if b["active_specials"] == a["active_specials"]:
+                    special_token_matches += 1
+                else:
+                    special_token_mismatches += 1
+                    diff_tags.add("special_token_diff")
+                if b["active_ids"] == a["active_ids"]:
+                    token_id_matches += 1
+                else:
+                    token_id_mismatches += 1
+                    diff_tags.add("token_id_diff")
+
+            if (not same_rendered or b_trunc != a_trunc) and len(sample_diffs) < 3:
+                sample_diffs.append(
+                    {
+                        "row_index": key[0],
+                        "qid": key[1],
+                        "before_system_message": b["system_message"],
+                        "after_system_message": a["system_message"],
+                        "before_delimiters": b["delimiters"],
+                        "after_delimiters": a["delimiters"],
+                        "before_truncation": b["truncation_flags"],
+                        "after_truncation": a["truncation_flags"],
+                    }
+                )
+
+    n_q = len(before_snaps)
+    exact_token_identity = bool(
+        tokenized
+        and n_q > 0
+        and eval_packing_mode == "independent"
+        and len(before_snaps) == len(after_snaps)
+        and token_id_mismatches == 0
+        and special_token_mismatches == 0
+        and truncation_flag_mismatches == 0
+    )
+    return {
+        "comparison_kind": "pipeline_comparison",
+        "before_prompt_style": "native_zero_shot",
+        "after_prompt_style": str(after_prompt_style),
+        "eval_packing_mode": str(eval_packing_mode),
+        "questions_checked": n_q,
+        "rendered_string_matches": rendered_matches,
+        "rendered_string_mismatches": rendered_mismatches,
+        "token_id_matches": token_id_matches,
+        "token_id_mismatches": token_id_mismatches,
+        "exact_token_identity": exact_token_identity,
+        "special_token_matches": special_token_matches,
+        "special_token_mismatches": special_token_mismatches,
+        "truncation_flag_matches": truncation_flag_matches,
+        "truncation_flag_mismatches": truncation_flag_mismatches,
+        "structural_diffs": sorted(diff_tags),
+        "delimiter_diffs": sorted(delimiter_diff_keys),
+        "sample_diffs": sample_diffs,
+    }
+
+
+def verify_matched_prompt_serializer_pin(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    processor: Any | None = None,
+    after_prompt_style: str = "zero_shot_exact",
+    zero_residual_prompt_style: str | None = None,
+    eval_packing_mode: str = "independent",
+    max_state_chars: int = 0,
+    zero_residual_max_state_chars: int | None = None,
+    max_seq_len: int = 8192,
+    zero_residual_max_seq_len: int | None = None,
+    zero_residual_processor: Any | None = None,
+    require_exact_native_token_identity: bool = False,
+    require_tokenizer: bool = True,
+    raise_on_fail: bool = True,
+    max_token_check_rows: int = 0,
+) -> dict[str, Any]:
+    """Fail-closed verify state serializer, same-path tokenized parity, and native-vs-Clef pipeline diffs."""
     from testforge.modeling.herb_qwen4_clef import _format_qwen4_state_text
 
-    mismatches = 0
-    for row in rows:
+    rows_list = list(rows)
+    rows_checked = len(rows_list)
+    questions_checked = sum(len(r.get("questions") or {}) for r in rows_list)
+    failure_reasons: list[str] = []
+
+    if rows_checked == 0 or questions_checked == 0:
+        failure_reasons.append(f"empty_coverage:rows_checked={rows_checked},questions_checked={questions_checked}")
+        rep_empty = {
+            "pass": False,
+            "failure_reasons": failure_reasons,
+            "rows_checked": rows_checked,
+            "questions_checked": questions_checked,
+            "rows_verified": rows_checked,
+            "before_state_serializer": "format_state_text",
+            "after_state_serializer": "_format_qwen4_state_text",
+            "serializer_mismatches": 0,
+            "exact_state_serializer_match": False,
+            "tokenized_verification_executed": False,
+            "same_path_zero_residual": {
+                "comparison_kind": "same_path_zero_residual",
+                "pass": False,
+                "items_checked": 0,
+            },
+            "native_before_vs_clef_after": {
+                "comparison_kind": "pipeline_comparison",
+                "questions_checked": 0,
+                "exact_token_identity": False,
+            },
+            "denominators_isolated": ["k_le_26", "k_gt_26"],
+            "canonical_serving_mode": "independent",
+        }
+        if raise_on_fail:
+            raise ValueError(f"Prompt comparator pin failed coverage check: {failure_reasons[0]}")
+        return rep_empty
+
+    serializer_mismatches = 0
+    for row in rows_list:
         st = row.get("state")
         if _format_qwen4_state_text(st) != format_state_text(st):
-            mismatches += 1
-    if mismatches:
-        raise AssertionError(f"Prompt state serializer mismatch on {mismatches}/{len(rows)} fixed-1k rows")
-    return {
+            serializer_mismatches += 1
+    if serializer_mismatches > 0:
+        failure_reasons.append(f"state_serializer_mismatch:{serializer_mismatches}/{rows_checked}")
+
+    if require_tokenizer and processor is None:
+        failure_reasons.append("missing_processor_for_tokenized_verification")
+
+    check_rows = rows_list[: int(max_token_check_rows)] if int(max_token_check_rows) > 0 else rows_list
+    check_questions = sum(len(r.get("questions") or {}) for r in check_rows)
+    if check_questions == 0:
+        failure_reasons.append(f"empty_token_check_questions:rows={len(check_rows)}")
+
+    zr_style = str(zero_residual_prompt_style or after_prompt_style)
+    zr_state_chars = int(max_state_chars if zero_residual_max_state_chars is None else zero_residual_max_state_chars)
+    zr_seq_len = int(max_seq_len if zero_residual_max_seq_len is None else zero_residual_max_seq_len)
+    zr_proc = processor if zero_residual_processor is None else zero_residual_processor
+    tokenized = processor is not None
+
+    zr_snaps = _snapshot_clef_eval_items(
+        zr_proc,
+        check_rows,
+        prompt_style=zr_style,
+        eval_packing_mode=eval_packing_mode,
+        max_state_chars=zr_state_chars,
+        max_seq_len=zr_seq_len,
+    )
+    tr_snaps = _snapshot_clef_eval_items(
+        processor,
+        check_rows,
+        prompt_style=after_prompt_style,
+        eval_packing_mode=eval_packing_mode,
+        max_state_chars=int(max_state_chars),
+        max_seq_len=int(max_seq_len),
+    )
+    same_path = _compare_same_path_zero_residual(zr_snaps, tr_snaps, tokenized=tokenized)
+    if not same_path["pass"]:
+        failure_reasons.append(
+            "same_path_zero_residual_drift:"
+            f"rendered={same_path['rendered_prompt_mismatches']},"
+            f"delim={same_path['template_delimiter_mismatches']},"
+            f"special={same_path['special_token_mismatches']},"
+            f"trunc={same_path['truncation_flag_mismatches']},"
+            f"ids={same_path['token_id_mismatches']}"
+        )
+
+    native_snaps = _snapshot_native_before_items(processor, check_rows, max_seq_len=int(max_seq_len))
+    native_vs_clef = _compare_native_before_vs_clef_after(
+        native_snaps,
+        tr_snaps,
+        after_prompt_style=after_prompt_style,
+        eval_packing_mode=eval_packing_mode,
+        tokenized=tokenized,
+    )
+    if require_exact_native_token_identity and not native_vs_clef["exact_token_identity"]:
+        failure_reasons.append(
+            "native_vs_clef_token_mismatch:"
+            f"diffs={native_vs_clef['structural_diffs']},"
+            f"token_id_mismatches={native_vs_clef['token_id_mismatches']}"
+        )
+
+    passed = len(failure_reasons) == 0
+    rep = {
+        "pass": bool(passed),
+        "failure_reasons": failure_reasons,
+        "rows_checked": rows_checked,
+        "questions_checked": questions_checked,
+        "token_check_rows": len(check_rows),
+        "token_check_questions": check_questions,
+        "rows_verified": rows_checked,
         "before_state_serializer": "format_state_text",
         "after_state_serializer": "_format_qwen4_state_text",
-        "rows_verified": len(rows),
-        "serializer_mismatches": 0,
-        "exact_state_serializer_match": True,
+        "serializer_mismatches": serializer_mismatches,
+        "exact_state_serializer_match": serializer_mismatches == 0,
+        "tokenized_verification_executed": bool(tokenized),
+        "same_path_zero_residual": same_path,
+        "native_before_vs_clef_after": native_vs_clef,
         "denominators_isolated": ["k_le_26", "k_gt_26"],
         "canonical_serving_mode": "independent",
     }
+    if raise_on_fail and not passed:
+        raise ValueError(f"Prompt comparator pin failed: {'; '.join(failure_reasons)}")
+    return rep
 
 
 def audit_option_token_coverage(tokenizer: Any, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -2254,8 +2880,23 @@ def run_herb_pro_v2_no_training_gate(
                 if str(b_top) == str(a_top):
                     exact_top1_matches += 1
 
+    prompt_pin = verify_matched_prompt_serializer_pin(
+        filtered_rows if filtered_rows else gate_rows,
+        processor=processor,
+        after_prompt_style="zero_shot_exact",
+        eval_packing_mode="independent",
+        max_state_chars=0,
+        max_seq_len=int(max_seq_len),
+        require_exact_native_token_identity=False,
+        raise_on_fail=False,
+    )
     max_prob_diff = max(prob_diffs, default=0.0)
-    gate1_ok = (total_qs > 0) and (exact_top1_matches == total_qs) and (max_prob_diff <= float(prob_tol))
+    gate1_ok = (
+        (total_qs > 0)
+        and (exact_top1_matches == total_qs)
+        and (max_prob_diff <= float(prob_tol))
+        and bool(prompt_pin["pass"])
+    )
 
     # 2) Gate 2: Experimental diagnostic on quarantined `batched_prefix_fork`.
     cfg_shared = HerbQwen4ClefConfig.from_backbone_config(
@@ -2279,6 +2920,7 @@ def run_herb_pro_v2_no_training_gate(
         "schema_version": "herb_pro_v2_no_training_gate_v2",
         "gate_pass": bool(gate1_ok and fork_diag["counterfactual_delta_ok"]),
         "canonical_serving_mode": "independent",
+        "prompt_comparator_pin": prompt_pin,
         "gate1_zero_residual_before_parity": {
             "pass": bool(gate1_ok),
             "n_rows": len(gate_rows),
@@ -2378,7 +3020,14 @@ def main(argv: list[str] | None = None) -> int:
         args.out_json.write_text(json.dumps(gate_rep, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(gate_rep, indent=2), flush=True)
         return 0 if gate_rep["gate_pass"] else 3
-    prompt_pin = verify_matched_prompt_serializer_pin(rows)
+    pin_packing = "independent" if args.eval_packing_mode in ("independent", "compare") else str(args.eval_packing_mode)
+    prompt_pin = verify_matched_prompt_serializer_pin(
+        rows,
+        processor=processor,
+        after_prompt_style="zero_shot_exact",
+        eval_packing_mode=pin_packing,
+        max_seq_len=int(args.max_seq_len),
+    )
     report: dict[str, Any] = {
         "schema_version": "qwen4_clef_before_after_scorecard_v1",
         "model_id": args.model_id,
@@ -2403,6 +3052,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         report["clef_ckpt"] = str(args.clef_ckpt.expanduser())
         report["clef_config"] = raw_cfg
+        report["prompt_comparator_pin"] = verify_matched_prompt_serializer_pin(
+            rows,
+            processor=processor,
+            after_prompt_style=str(raw_cfg.get("prompt_style") or "clef_legacy"),
+            eval_packing_mode=pin_packing,
+            max_state_chars=int(raw_cfg.get("max_state_chars") or 0),
+            max_seq_len=int(args.max_seq_len),
+        )
         if args.eval_packing_mode == "compare":
             report["after_packing_compare"] = run_qwen4_clef_packing_comparison(
                 clef_model,

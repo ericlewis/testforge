@@ -2924,7 +2924,8 @@ def test_herb_pro_v2_k_gt_26_residual_fallback_and_coverage_audit() -> None:
         },
     ]
     cov = audit_option_token_coverage(proc.tokenizer, rows)
-    pin = verify_matched_prompt_serializer_pin(rows)
+    pin = verify_matched_prompt_serializer_pin(rows, processor=proc)
+    assert pin["pass"] is True and pin["tokenized_verification_executed"] is True
     assert pin["exact_state_serializer_match"] is True and pin["rows_verified"] == 2
     assert cov["questions_k_le_26"] == 1
     assert cov["questions_k_gt_26"] == 1
@@ -3037,5 +3038,170 @@ def test_herb_pro_v2_replay_and_kd_dual_stream_preflight_audit(tmp_path: Path) -
     assert "kd" in rep["streams"] and "replay" in rep["streams"]
     assert rep["streams"]["replay"]["admitted"] == 1
     assert rep["streams"]["replay"]["dropped"] == 1
+
+
+def test_herb_pro_v2_prompt_comparator_pin_fail_closed_and_diffs() -> None:
+    import copy
+    import pytest
+    from eval_qwen4_clef_fixed1k import verify_matched_prompt_serializer_pin
+
+    proc = _MockQwen4Processor()
+    sample_rows = [
+        {
+            "_evaluation": {"run_id": "r_pin_1"},
+            "state": {"router": "edge-west", "load": 0.42, "notes": "nominal traffic " * 12},
+            "questions": {
+                "q0": {
+                    "type": "choice",
+                    "instructions": "Select traffic route",
+                    "criteria": {"b": "Hold", "a": "Proceed", "c": "Reroute"},
+                },
+                "q1": {
+                    "type": "noul",
+                    "instructions": "Is link healthy?",
+                    "criteria": {"true": "Yes", "false": "No"},
+                },
+            },
+            "expected": {"q0": "a", "q1": True},
+        }
+    ]
+
+    # 1) Fail closed on zero rows, zero questions, or missing processor/tokenizer.
+    with pytest.raises(ValueError, match="empty_coverage"):
+        verify_matched_prompt_serializer_pin([], processor=proc)
+    empty_rep = verify_matched_prompt_serializer_pin([], processor=proc, raise_on_fail=False)
+    assert empty_rep["pass"] is False and empty_rep["rows_checked"] == 0 and empty_rep["questions_checked"] == 0
+
+    zero_q_rows = [{"_evaluation": {"run_id": "r0"}, "state": {"s": 1}, "questions": {}}]
+    with pytest.raises(ValueError, match="empty_coverage"):
+        verify_matched_prompt_serializer_pin(zero_q_rows, processor=proc)
+    zero_q_rep = verify_matched_prompt_serializer_pin(zero_q_rows, processor=proc, raise_on_fail=False)
+    assert zero_q_rep["pass"] is False and zero_q_rep["rows_checked"] == 1 and zero_q_rep["questions_checked"] == 0
+
+    with pytest.raises(ValueError, match="missing_processor"):
+        verify_matched_prompt_serializer_pin(sample_rows, processor=None)
+
+    # 2) Same-path token equality vs honest native-before-vs-clef pipeline comparison label.
+    pin_shared = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        after_prompt_style="zero_shot_shared",
+        eval_packing_mode="independent",
+    )
+    assert pin_shared["pass"] is True
+    assert pin_shared["rows_checked"] == 1 and pin_shared["questions_checked"] == 2
+    assert pin_shared["same_path_zero_residual"]["comparison_kind"] == "same_path_zero_residual"
+    assert pin_shared["same_path_zero_residual"]["pass"] is True
+    assert pin_shared["same_path_zero_residual"]["token_ids_identical"] is True
+    assert pin_shared["same_path_zero_residual"]["special_tokens_identical"] is True
+    assert pin_shared["same_path_zero_residual"]["truncation_flags_identical"] is True
+    assert pin_shared["native_before_vs_clef_after"]["comparison_kind"] == "pipeline_comparison"
+    assert pin_shared["native_before_vs_clef_after"]["exact_token_identity"] is False
+    assert "system_message_diff" in pin_shared["native_before_vs_clef_after"]["structural_diffs"]
+
+    pin_exact = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        after_prompt_style="zero_shot_exact",
+        eval_packing_mode="independent",
+    )
+    assert pin_exact["pass"] is True
+    assert pin_exact["same_path_zero_residual"]["token_ids_identical"] is True
+    assert pin_exact["native_before_vs_clef_after"]["comparison_kind"] == "pipeline_comparison"
+    assert pin_exact["native_before_vs_clef_after"]["exact_token_identity"] is True
+
+    pin_packed = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        after_prompt_style="zero_shot_shared",
+        eval_packing_mode="packed",
+    )
+    assert pin_packed["pass"] is True and pin_packed["same_path_zero_residual"]["token_ids_identical"] is True
+    assert pin_packed["native_before_vs_clef_after"]["exact_token_identity"] is False
+    assert any(
+        d.startswith("packing_mismatch:packed")
+        for d in pin_packed["native_before_vs_clef_after"]["structural_diffs"]
+    )
+
+    # 3) Template / delimiter / special-token drift detection (style mismatch & mutated chat template).
+    with pytest.raises(ValueError, match="same_path_zero_residual_drift"):
+        verify_matched_prompt_serializer_pin(
+            sample_rows,
+            processor=proc,
+            after_prompt_style="zero_shot_shared",
+            zero_residual_prompt_style="clef_legacy",
+            eval_packing_mode="independent",
+        )
+    style_drift = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        after_prompt_style="zero_shot_shared",
+        zero_residual_prompt_style="clef_legacy",
+        eval_packing_mode="independent",
+        raise_on_fail=False,
+    )
+    assert style_drift["pass"] is False
+    assert style_drift["same_path_zero_residual"]["rendered_prompt_mismatches"] == 2
+    assert style_drift["same_path_zero_residual"]["template_delimiter_mismatches"] == 2
+    assert style_drift["same_path_zero_residual"]["token_id_mismatches"] == 2
+
+    drifted_proc = copy.deepcopy(proc)
+    orig_chat_fn = drifted_proc.apply_chat_template
+
+    def _mutated_chat_template(convs, **kw):
+        out = orig_chat_fn(convs, **kw)
+        # Drop generation prompt special marker / shift leading special ID to simulate template drift.
+        out["input_ids"][:, 0] = 99
+        return out
+
+    drifted_proc.apply_chat_template = _mutated_chat_template  # type: ignore[method-assign]
+    tpl_drift = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        zero_residual_processor=drifted_proc,
+        after_prompt_style="zero_shot_shared",
+        eval_packing_mode="independent",
+        raise_on_fail=False,
+    )
+    assert tpl_drift["pass"] is False
+    assert tpl_drift["same_path_zero_residual"]["special_token_mismatches"] == 2
+    assert tpl_drift["same_path_zero_residual"]["token_id_mismatches"] == 2
+
+    # 4) Truncation mismatch detection on same-path comparator and pipeline comparison.
+    with pytest.raises(ValueError, match="same_path_zero_residual_drift"):
+        verify_matched_prompt_serializer_pin(
+            sample_rows,
+            processor=proc,
+            after_prompt_style="zero_shot_shared",
+            eval_packing_mode="independent",
+            max_seq_len=360,
+            zero_residual_max_seq_len=8192,
+        )
+    trunc_drift = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        after_prompt_style="zero_shot_shared",
+        eval_packing_mode="independent",
+        max_seq_len=360,
+        zero_residual_max_seq_len=8192,
+        raise_on_fail=False,
+    )
+    assert trunc_drift["pass"] is False
+    assert trunc_drift["same_path_zero_residual"]["truncation_flag_mismatches"] == 2
+    assert trunc_drift["same_path_zero_residual"]["token_id_mismatches"] == 2
+
+    # Matched tight max_seq_len on both Clef comparators still catches Before vs After truncation diff.
+    trunc_pipe = verify_matched_prompt_serializer_pin(
+        sample_rows,
+        processor=proc,
+        after_prompt_style="zero_shot_exact",
+        eval_packing_mode="independent",
+        max_seq_len=360,
+        require_exact_native_token_identity=False,
+    )
+    assert trunc_pipe["pass"] is True
+    assert trunc_pipe["same_path_zero_residual"]["truncation_flags_identical"] is True
+    assert trunc_pipe["native_before_vs_clef_after"]["exact_token_identity"] is False
+
 
 
