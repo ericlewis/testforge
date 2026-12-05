@@ -216,9 +216,154 @@ def _score_unwrapped_ref_batch(
     return {"raw_logits": raw_logits, "calibrated_logits": cal_logits, "probs": probs, "opt_mask": opt_mask}
 
 
+PINNED_MANIFEST_SPECS_PATH = _REPO_ROOT / "configs" / "herb_150m_ge2_graft_pinned_manifests_v1.json"
+
+
+def _load_pinned_panel_manifest_specs() -> dict[str, dict[str, Any]]:
+    if not PINNED_MANIFEST_SPECS_PATH.is_file():
+        raise FileNotFoundError(f"Missing pinned panel manifest specs config: {PINNED_MANIFEST_SPECS_PATH}")
+    raw = json.loads(PINNED_MANIFEST_SPECS_PATH.read_text(encoding="utf-8"))
+    panels = raw.get("panels")
+    if not isinstance(panels, Mapping) or not panels:
+        raise ValueError(f"Invalid pinned panel manifest specs in {PINNED_MANIFEST_SPECS_PATH}")
+    return {str(k): dict(v) for k, v in panels.items() if isinstance(v, Mapping)}
+
+
+DEFAULT_PINNED_PANEL_MANIFEST_SPECS: dict[str, dict[str, Any]] = _load_pinned_panel_manifest_specs()
+
+
 def _case_ids_sha256(case_ids: Sequence[str]) -> str:
     canonical = json.dumps(sorted(str(x) for x in case_ids), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _sha256_file_if_present(path: Path | None) -> str | None:
+    if path is None or not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(8 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _resolve_panel_media_file(raw_p: Any, rel_p: Any, base_dir: Path | None, *, fallback_subdir: str = "images") -> Path | None:
+    cands: list[Path] = []
+    if raw_p:
+        p = Path(str(raw_p))
+        cands.append(p)
+        if base_dir is not None:
+            cands.append(base_dir / p)
+            cands.append(base_dir / fallback_subdir / p.name)
+    if base_dir is not None and rel_p:
+        cands.append(base_dir / str(rel_p))
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def compute_panel_content_identity_sha256(
+    panel_name: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    base_dir: Path | None = None,
+) -> tuple[str, list[str]]:
+    """Compute canonical content-identity SHA-256 binding IDs, labels/boxes, prompts, and media digests.
+
+    Returns ``(content_identity_sha256, media_integrity_errors)``.
+    """
+    canonical_recs: list[tuple[str, dict[str, Any]]] = []
+    media_errors: list[str] = []
+
+    for i, r in enumerate(rows):
+        rid = str(r.get("case_id") or r.get("item_id") or r.get("id") or f"{panel_name}_{i}").strip()
+        if panel_name == "fixed1k":
+            rec = {
+                "id": rid,
+                "family": r.get("family"),
+                "state": r.get("state"),
+                "questions": r.get("questions"),
+                "expected": r.get("expected"),
+            }
+        elif panel_name in ("real_box_cert_v2", "multi_image_box_cert_v2"):
+            sc_p = _resolve_panel_media_file(r.get("scene_path"), r.get("scene_rel"), base_dir, fallback_subdir="images")
+            ex_p = _resolve_panel_media_file(r.get("exemplar_path"), r.get("exemplar_rel"), base_dir, fallback_subdir="images")
+            sc_disk_sha = _sha256_file_if_present(sc_p)
+            ex_disk_sha = _sha256_file_if_present(ex_p)
+            sc_decl_sha = str(r.get("scene_raw_sha256") or "")
+            ex_decl_sha = str(r.get("exemplar_raw_sha256") or "")
+            if sc_disk_sha and sc_decl_sha and not hmac.compare_digest(sc_disk_sha, sc_decl_sha):
+                media_errors.append(f"{rid}:scene_media_sha256_mismatch")
+            if ex_disk_sha and ex_decl_sha and not hmac.compare_digest(ex_disk_sha, ex_decl_sha):
+                media_errors.append(f"{rid}:exemplar_media_sha256_mismatch")
+            rec = {
+                "id": rid,
+                "present": bool(r.get("present")),
+                "gt_box": [round(float(x), 6) for x in r["gt_box"]] if r.get("gt_box") is not None else None,
+                "instructions": r.get("instructions") or r.get("question"),
+                "state": r.get("state"),
+                "scene_rel": str(r.get("scene_rel") or ("images/" + Path(str(r.get("scene_path") or "")).name)),
+                "exemplar_rel": str(r.get("exemplar_rel") or ("images/" + Path(str(r.get("exemplar_path") or "")).name)),
+                "scene_sha256": sc_disk_sha or sc_decl_sha,
+                "exemplar_sha256": ex_disk_sha or ex_decl_sha,
+            }
+        elif panel_name == "audio_decision_sealed_v1":
+            aud_p = _resolve_panel_media_file(r.get("audio_path"), None, base_dir, fallback_subdir="wavs")
+            aud_disk_sha = _sha256_file_if_present(aud_p)
+            aud_decl_sha = str(r.get("audio_sha256") or "")
+            if aud_disk_sha and aud_decl_sha and not hmac.compare_digest(aud_disk_sha, aud_decl_sha):
+                media_errors.append(f"{rid}:audio_media_sha256_mismatch")
+            im_p = _resolve_panel_media_file(r.get("image_path"), None, base_dir, fallback_subdir="images") if r.get("image_path") else None
+            im_disk_sha = _sha256_file_if_present(im_p)
+            im_decl_sha = str(r.get("image_raw_sha256") or "") or None
+            if im_disk_sha and im_decl_sha and not hmac.compare_digest(im_disk_sha, im_decl_sha):
+                media_errors.append(f"{rid}:audio_image_media_sha256_mismatch")
+            opts = json.loads(r["options_json"]) if isinstance(r.get("options_json"), str) else (r.get("options_json") or r.get("options"))
+            rec = {
+                "id": rid,
+                "family": r.get("family"),
+                "task_type": r.get("task_type"),
+                "question": r.get("question"),
+                "options": opts,
+                "gold_key": str(r.get("gold_key")),
+                "gold_idx": int(r["gold_idx"]) if r.get("gold_idx") is not None else None,
+                "audio_rel": str(r.get("audio_path") or ""),
+                "image_rel": str(r.get("image_path")) if r.get("image_path") else None,
+                "audio_sha256": aud_disk_sha or aud_decl_sha,
+                "image_sha256": im_disk_sha or im_decl_sha,
+            }
+        elif panel_name == "realworld_multimodal_v2":
+            im_p = _resolve_panel_media_file(r.get("image_path"), r.get("image_rel"), base_dir, fallback_subdir="images")
+            im_disk_sha = _sha256_file_if_present(im_p)
+            im_decl_sha = str(r.get("image_raw_sha256") or "")
+            if im_disk_sha and im_decl_sha and not hmac.compare_digest(im_disk_sha, im_decl_sha):
+                media_errors.append(f"{rid}:image_media_sha256_mismatch")
+            rec = {
+                "id": rid,
+                "benchmark": r.get("benchmark"),
+                "subtask": r.get("subtask"),
+                "kind": r.get("kind"),
+                "state": r.get("state"),
+                "question": r.get("question"),
+                "options": r.get("options"),
+                "option_keys": r.get("option_keys"),
+                "gold_label": r.get("gold_label"),
+                "image_rel": str(r.get("image_rel") or ("images/" + Path(str(r.get("image_path") or "")).name)),
+                "image_sha256": im_disk_sha or im_decl_sha,
+            }
+        else:
+            rec = {"id": rid, **{str(k): v for k, v in r.items()}}
+        canonical_recs.append((rid, rec))
+
+    canonical_recs.sort(key=lambda kv: kv[0])
+    digest = hashlib.sha256(
+        json.dumps([kv[1] for kv in canonical_recs], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return digest, media_errors
 
 
 def audit_panel_manifest_coverage(
@@ -227,8 +372,12 @@ def audit_panel_manifest_coverage(
     expected_ids: Sequence[str],
     panel_name: str,
     manifest_path: Path | None = None,
+    content_identity_sha256: str | None = None,
+    manifest_file_sha256: str | None = None,
+    pinned_spec: Mapping[str, Any] | None = None,
+    media_integrity_errors: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Audit evaluated IDs against a pinned manifest's exact case-ID set and digest."""
+    """Audit evaluated IDs and immutable manifest identity digests against pinned production specs."""
     exp_list = [str(x).strip() for x in expected_ids if str(x).strip()]
     eval_list = [str(x).strip() for x in evaluated_ids if str(x).strip()]
     exp_set = set(exp_list)
@@ -239,6 +388,8 @@ def audit_panel_manifest_coverage(
     extra = sorted(eval_set - exp_set)
     exp_sha = _case_ids_sha256(exp_list)
     eval_sha = _case_ids_sha256(eval_list)
+    file_sha = manifest_file_sha256 if manifest_file_sha256 is not None else _sha256_file_if_present(manifest_path)
+
     complete = bool(
         len(exp_list) > 0
         and len(eval_list) == len(exp_list)
@@ -248,9 +399,45 @@ def audit_panel_manifest_coverage(
         and not extra
         and hmac.compare_digest(exp_sha, eval_sha)
     )
+
+    spec = pinned_spec if pinned_spec is not None else DEFAULT_PINNED_PANEL_MANIFEST_SPECS.get(panel_name)
+    pinned_ids_sha = str(spec.get("expected_case_ids_sha256") or "") if isinstance(spec, Mapping) else ""
+    pinned_content_sha = str(spec.get("expected_content_identity_sha256") or "") if isinstance(spec, Mapping) else ""
+    pinned_file_sha = str(spec.get("expected_manifest_file_sha256") or "") if isinstance(spec, Mapping) else ""
+
+    has_immutable_spec = len(pinned_ids_sha) == 64 and len(pinned_content_sha) == 64
+    ids_match_pinned = has_immutable_spec and hmac.compare_digest(eval_sha, pinned_ids_sha)
+    content_match_pinned = (
+        has_immutable_spec
+        and content_identity_sha256 is not None
+        and len(content_identity_sha256) == 64
+        and hmac.compare_digest(content_identity_sha256, pinned_content_sha)
+    )
+    file_match_pinned = (
+        True
+        if not pinned_file_sha
+        else (file_sha is not None and len(file_sha) == 64 and hmac.compare_digest(file_sha, pinned_file_sha))
+    )
+
+    m_errs = list(media_integrity_errors)
+    if m_errs:
+        pinned_identity_verified = False
+        coverage_scope = "counterfeit_on_disk_media_mismatch"
+    elif complete and has_immutable_spec and ids_match_pinned and content_match_pinned and file_match_pinned:
+        pinned_identity_verified = True
+        coverage_scope = "pinned_immutable_manifest_verified"
+    elif complete:
+        pinned_identity_verified = False
+        coverage_scope = "coverage_against_supplied_manifest_only"
+    else:
+        pinned_identity_verified = False
+        coverage_scope = "incomplete_against_supplied_manifest"
+
     return {
         "panel_name": panel_name,
         "manifest_path": str(manifest_path) if manifest_path is not None else None,
+        "manifest_file_sha256": file_sha,
+        "content_identity_sha256": content_identity_sha256,
         "expected_count": len(exp_list),
         "evaluated_count": len(eval_list),
         "unique_evaluated_count": len(eval_set),
@@ -262,6 +449,9 @@ def audit_panel_manifest_coverage(
         "expected_case_ids_sha256": exp_sha,
         "evaluated_case_ids_sha256": eval_sha,
         "coverage_complete": complete,
+        "pinned_identity_verified": pinned_identity_verified,
+        "coverage_scope": coverage_scope,
+        "media_integrity_errors": m_errs[:10],
     }
 
 
@@ -535,11 +725,14 @@ def verify_fixed1k_pure_text_invariance(
         and max_prob_diff == 0.0
     )
 
+    f1k_content_sha, f1k_media_errs = compute_panel_content_identity_sha256("fixed1k", rows)
     manifest_cov = audit_panel_manifest_coverage(
         evaluated_ids,
         expected_ids=expected_ids,
         panel_name="fixed1k",
         manifest_path=fixed1k_path,
+        content_identity_sha256=f1k_content_sha,
+        media_integrity_errors=f1k_media_errs,
     )
     return {
         "rows_total": len(rows),
@@ -848,11 +1041,14 @@ def score_graft_box_cases(
 
     summary = summarize_box_eval_outputs(cases, preds, records, latencies, errors=non_finite_count, log_prefix="[graft_eval]")
     summary["non_finite_count"] = non_finite_count
+    box_content_sha, box_media_errs = compute_panel_content_identity_sha256(panel_name, cases, base_dir=base_dir)
     summary["manifest_coverage"] = audit_panel_manifest_coverage(
         evaluated_ids,
         expected_ids=expected_ids,
         panel_name=panel_name,
         manifest_path=manifest_path,
+        content_identity_sha256=box_content_sha,
+        media_integrity_errors=box_media_errs,
     )
     return preds, records, summary
 
@@ -939,11 +1135,16 @@ def score_realworld_v2_graft(
     rw_res["real_minus_swap_lift_pp"] = round((float(rw_res["real_acc"]) - swap_acc) * 100.0, 2)
     rw_res["swap_flip_rate"] = round(swap_flips / max(1, n), 4)
     rw_res["non_finite_count"] = non_finite_count
+    rw_content_sha, rw_media_errs = compute_panel_content_identity_sha256(
+        "realworld_multimodal_v2", raw_manifest_rows, base_dir=manifest_path.parent
+    )
     rw_res["manifest_coverage"] = audit_panel_manifest_coverage(
         evaluated_ids,
         expected_ids=expected_ids,
         panel_name="realworld_multimodal_v2",
         manifest_path=manifest_path,
+        content_identity_sha256=rw_content_sha,
+        media_integrity_errors=rw_media_errs,
     )
     return rw_res
 
@@ -1040,6 +1241,10 @@ def score_audio_sealed_graft(
         grp["n"] += 1
         grp["correct"] += ok
 
+    aud_rows = [{c: tbl[c][j].as_py() for c in tbl.column_names} for j in range(n)]
+    aud_content_sha, aud_media_errs = compute_panel_content_identity_sha256(
+        "audio_decision_sealed_v1", aud_rows, base_dir=audio_sealed_dir
+    )
     return {
         "n": n,
         "correct": hits,
@@ -1052,6 +1257,8 @@ def score_audio_sealed_graft(
             expected_ids=expected_ids,
             panel_name="audio_decision_sealed_v1",
             manifest_path=audio_sealed_dir / "eval_sealed.parquet",
+            content_identity_sha256=aud_content_sha,
+            media_integrity_errors=aud_media_errs,
         ),
         "by_family": {k: {**v, "accuracy": round(v["correct"] / max(1, v["n"]), 4)} for k, v in sorted(by_family.items())},
     }
@@ -1277,15 +1484,6 @@ DEFAULT_GRAFT_PROMOTION_GATES: dict[str, float] = {
     "min_realworld_swap_lift_pp": 0.0,
 }
 
-DEFAULT_PINNED_PANEL_MANIFEST_SPECS: dict[str, dict[str, Any]] = {
-    "fixed1k": {"expected_count": 1000},
-    "real_box_cert_v2": {"expected_count": 480, "expected_n_present": 160, "expected_n_absent": 320},
-    "multi_image_box_cert_v2": {"expected_count": 400, "expected_n_present": 200, "expected_n_absent": 200},
-    "audio_decision_sealed_v1": {"expected_count": 240},
-    "realworld_multimodal_v2": {"expected_count": 160},
-}
-
-
 def _check_finite_range(
     val: Any,
     name: str,
@@ -1373,13 +1571,39 @@ def _check_panel_manifest_coverage(
     if not bool(cov.get("coverage_complete", False)):
         issues.append(f"coverage_incomplete:{panel_name}")
 
-    if spec:
-        pinned_n = spec.get("expected_count")
-        if pinned_n is not None and (exp_i != int(pinned_n) or eval_i != int(pinned_n)):
-            issues.append(f"coverage_pinned_count_mismatch:{panel_name}:got={eval_i}/pinned={int(pinned_n)}")
-        pinned_sha = spec.get("expected_case_ids_sha256")
-        if pinned_sha and (not eval_sha or not hmac.compare_digest(eval_sha, str(pinned_sha))):
-            issues.append(f"coverage_pinned_sha_mismatch:{panel_name}")
+    if not isinstance(spec, Mapping):
+        issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:missing_immutable_spec")
+        return issues
+
+    pinned_n = spec.get("expected_count")
+    if pinned_n is not None and (exp_i != int(pinned_n) or eval_i != int(pinned_n)):
+        issues.append(f"coverage_pinned_count_mismatch:{panel_name}:got={eval_i}/pinned={int(pinned_n)}")
+
+    pinned_ids_sha = str(spec.get("expected_case_ids_sha256") or "")
+    pinned_content_sha = str(spec.get("expected_content_identity_sha256") or "")
+    pinned_file_sha = str(spec.get("expected_manifest_file_sha256") or "")
+    if len(pinned_ids_sha) != 64 or len(pinned_content_sha) != 64:
+        issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:unpinned_spec_digests")
+        return issues
+
+    if not eval_sha or not hmac.compare_digest(eval_sha, pinned_ids_sha):
+        issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:case_ids_sha256_mismatch")
+
+    content_sha = str(cov.get("content_identity_sha256") or "")
+    if len(content_sha) != 64 or not hmac.compare_digest(content_sha, pinned_content_sha):
+        issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:content_identity_sha256_mismatch")
+
+    if pinned_file_sha:
+        file_sha = str(cov.get("manifest_file_sha256") or "")
+        if len(file_sha) != 64 or not hmac.compare_digest(file_sha, pinned_file_sha):
+            issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:manifest_file_sha256_mismatch")
+
+    if cov.get("media_integrity_errors"):
+        issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:media_integrity_mismatch")
+
+    scope = str(cov.get("coverage_scope") or "")
+    if not bool(cov.get("pinned_identity_verified", False)) or scope != "pinned_immutable_manifest_verified":
+        issues.append(f"counterfeit_or_unpinned_manifest:{panel_name}:{scope or 'unverified_scope'}")
     return issues
 
 

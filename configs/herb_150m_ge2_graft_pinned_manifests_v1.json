@@ -1,0 +1,44 @@
+{
+  "schema_version": "herb.herb150m_ge2_graft_pinned_manifests.v1",
+  "panels": {
+    "fixed1k": {
+      "manifest_rel": "eval/fixed-1k.jsonl.gz",
+      "expected_count": 1000,
+      "expected_manifest_file_sha256": "387109a29e695a5dc7ac1169dd4acc739712f5cdb0ee4c8775e7e1b35e9a45f5",
+      "expected_case_ids_sha256": "a344cda9f3dd17baee5a608a7e5d36df5a6e9c122333a01535cbe8010e1d4834",
+      "expected_content_identity_sha256": "0707f1b27c01eb0b4db535a036b6dad54820342990bd21810a714a7d51fd1448"
+    },
+    "real_box_cert_v2": {
+      "manifest_rel": "cert_suite_v2/real_box_cert_v2/manifest_cert_v2.jsonl",
+      "expected_count": 480,
+      "expected_n_present": 160,
+      "expected_n_absent": 320,
+      "expected_manifest_file_sha256": "1c830b7f920105fd8d968b3be3248b2fd3a2356ef5b17f6a926f54a28c7dc20d",
+      "expected_case_ids_sha256": "edb12a8274cfae195e3026a9139ecbb5fa68777c1be1f22b805092a8a727a5e6",
+      "expected_content_identity_sha256": "1a893d1b0b47383bdb1ecabad2e1ecd39c63ac5f623b93ac7422031242b0378b"
+    },
+    "multi_image_box_cert_v2": {
+      "manifest_rel": "cert_suite_v2/multi_image_box_cert_v2/manifest_cert_v2.jsonl",
+      "expected_count": 400,
+      "expected_n_present": 200,
+      "expected_n_absent": 200,
+      "expected_manifest_file_sha256": "ff5457f96a7e2631d6b2d943e3f229ca87ed71183b5fd43cdbd6fa1a05088bce",
+      "expected_case_ids_sha256": "3e49271c395d4c95d55b8ed8decdc989a20501757938e0059a333ec5b4828f1d",
+      "expected_content_identity_sha256": "554f27d43429427aae7c40a1e8148aa8d6789f90cd98a22206815f624c1983fd"
+    },
+    "audio_decision_sealed_v1": {
+      "manifest_rel": "audio_decision_sealed_v1/eval_sealed.parquet",
+      "expected_count": 240,
+      "expected_manifest_file_sha256": "12ef3b65fd4290ab332db0cd0d40ae2360ff17bf335f8e3d864d00c665cd1b04",
+      "expected_case_ids_sha256": "7f8b0fd5e4b3b693eeb7fe81eca6e4e1b67685c7bf730117518265a89239e954",
+      "expected_content_identity_sha256": "a9ada7ddb4210285497430b150cd87273ac21f8b6ac520ea8dea74bb50a5f2a7"
+    },
+    "realworld_multimodal_v2": {
+      "manifest_rel": "cert_suite_v2/realworld_multimodal_v2/manifest.jsonl",
+      "expected_count": 160,
+      "expected_manifest_file_sha256": "594d6300dab497288a3af1b83e82e8a3c85ae0515fc7fd2a1384e4f71dba1ef0",
+      "expected_case_ids_sha256": "dfd0120ada5edcb5583baf9fbb22df05e94749c45ce2d69bd94b4cd7425cb253",
+      "expected_content_identity_sha256": "afa949f88d8dbcd152a173cdc0aaf678072923065cc9eb037232e5163d34d970"
+    }
+  }
+}
