@@ -41,6 +41,15 @@ from testforge.training.losses import audit_zero_wd_names, is_zero_wd_param
 
 DEFAULT_QWEN4_MODEL_ID = "Qwen/Qwen4-35B-A3B"
 DEFAULT_QWEN4_QSA_LAYERS: tuple[int, ...] = (3, 7, 11, 15, 19, 23, 27, 31, 35, 39)
+DEFAULT_QWEN4_LORA_TARGETS: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "out_proj",
+)
 QWEN4_CLEF_CONFIG_FILENAME = "herb_qwen4_clef_config.json"
 QWEN4_CLEF_HEAD_FILENAME = "herb_qwen4_clef_head.safetensors"
 
@@ -50,9 +59,37 @@ _IMAGE_TOKEN_STRIP_RE = re.compile(
 )
 
 
+def _resolve_hook_layer_indices(
+    num_layers: int,
+    layer_types: Sequence[Any],
+    scope: str,
+) -> list[int]:
+    """Resolve hooked backbone layer indices for `'qsa'`, `'all_upper'`, or `'all'`."""
+    sc = str(scope or "qsa").strip().lower()
+    if sc == "all_upper":
+        return list(range(num_layers // 2, num_layers))
+    if sc == "all":
+        return list(range(num_layers))
+    if sc not in ("qsa", "custom"):
+        raise ValueError(f"Unsupported hook_layer_scope={scope!r}; expected qsa/all_upper/all/custom")
+    qsa_layers = [
+        idx
+        for idx, ltype in enumerate(layer_types)
+        if str(ltype).strip().lower() in ("full_attention", "qsa", "global_attention")
+    ]
+    if not qsa_layers:
+        if num_layers == 40:
+            qsa_layers = list(DEFAULT_QWEN4_QSA_LAYERS)
+        else:
+            qsa_layers = list(range(3, num_layers, 4))
+            if (num_layers - 1) not in qsa_layers:
+                qsa_layers.append(num_layers - 1)
+    return qsa_layers
+
+
 @dataclass
 class HerbQwen4ClefConfig:
-    """Serialized Clef head & Qwen4 QSA-tap architecture specification (plus optional calibration)."""
+    """Serialized Clef head, residual `lm_head`, hook-scope, & LoRA architecture specification."""
 
     backbone_model_id: str = DEFAULT_QWEN4_MODEL_ID
     model_type: str = "qwen4_moe"
@@ -60,6 +97,8 @@ class HerbQwen4ClefConfig:
     vision_hidden_size: int = 1152
     num_hidden_layers: int = 40
     qsa_layer_indices: list[int] = field(default_factory=lambda: list(DEFAULT_QWEN4_QSA_LAYERS))
+    hook_layer_scope: str = "qsa"
+    prompt_style: str = "clef_legacy"
     hc_count: int = 4
     head_width: int = 768
     sab_heads: int = 8
@@ -67,6 +106,15 @@ class HerbQwen4ClefConfig:
     per_type_scalar_mix: bool = True
     init_scale: float = 12.0
     max_seq_len: int = 16384
+    use_lm_head_residual: bool = False
+    alpha_clef_init: float = 0.0
+    tau_lm_init: float = 1.0
+    use_lora: bool = False
+    lora_r: int = 16
+    lora_alpha: float = 32.0
+    lora_dropout: float = 0.0
+    lora_target_modules: list[str] = field(default_factory=lambda: list(DEFAULT_QWEN4_LORA_TARGETS))
+    lora_layer_min: int | None = None
     cal_a: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     cal_b: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     vision_cal_a: list[float] | None = None
@@ -74,7 +122,7 @@ class HerbQwen4ClefConfig:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        for opt_k in ("vision_cal_a", "vision_cal_b"):
+        for opt_k in ("vision_cal_a", "vision_cal_b", "lora_layer_min"):
             if payload.get(opt_k) is None:
                 payload.pop(opt_k, None)
         return payload
@@ -85,6 +133,8 @@ class HerbQwen4ClefConfig:
         filtered = {k: v for k, v in data.items() if k in valid}
         if "qsa_layer_indices" in filtered:
             filtered["qsa_layer_indices"] = [int(i) for i in filtered["qsa_layer_indices"]]
+        if "lora_target_modules" in filtered and filtered["lora_target_modules"] is not None:
+            filtered["lora_target_modules"] = [str(x) for x in filtered["lora_target_modules"]]
         for req_k in ("cal_a", "cal_b"):
             if req_k in filtered:
                 filtered[req_k] = _norm_cal3(filtered[req_k])
@@ -95,31 +145,31 @@ class HerbQwen4ClefConfig:
 
     @classmethod
     def from_backbone_config(cls, backbone_config: Any, **overrides: Any) -> "HerbQwen4ClefConfig":
-        """Infer Qwen4 QSA layer indices, hidden size, and Hyper-Connection stream count cleanly."""
+        """Infer Qwen4 hooked layer indices, hidden size, Hyper-Connection count, and LoRA defaults."""
         text_cfg = getattr(backbone_config, "text_config", None) or backbone_config
         vis_cfg = getattr(backbone_config, "vision_config", None)
         num_layers = int(getattr(text_cfg, "num_hidden_layers", 40) or 40)
         layer_types = list(getattr(text_cfg, "layer_types", []) or [])
-        qsa_layers = [
-            idx
-            for idx, ltype in enumerate(layer_types)
-            if str(ltype).strip().lower() in ("full_attention", "qsa", "global_attention")
-        ]
-        if not qsa_layers:
-            if num_layers == 40:
-                qsa_layers = list(DEFAULT_QWEN4_QSA_LAYERS)
-            else:
-                qsa_layers = list(range(3, num_layers, 4))
-                if (num_layers - 1) not in qsa_layers:
-                    qsa_layers.append(num_layers - 1)
+        scope = str(overrides.get("hook_layer_scope") or "qsa")
+        hooked_layers = (
+            [int(i) for i in overrides["qsa_layer_indices"]]
+            if overrides.get("qsa_layer_indices") is not None
+            else _resolve_hook_layer_indices(num_layers, layer_types, scope)
+        )
+        use_lora = bool(overrides.get("use_lora", False))
+        lora_min = overrides.get("lora_layer_min")
+        if use_lora and lora_min is None:
+            lora_min = num_layers // 2
         data: dict[str, Any] = {
             "backbone_model_id": str(getattr(backbone_config, "_name_or_path", "") or DEFAULT_QWEN4_MODEL_ID),
             "model_type": str(getattr(backbone_config, "model_type", "qwen4_moe") or "qwen4_moe"),
             "text_hidden_size": int(getattr(text_cfg, "hidden_size", 2048) or 2048),
             "vision_hidden_size": int(getattr(vis_cfg, "hidden_size", 1152) or 1152),
             "num_hidden_layers": num_layers,
-            "qsa_layer_indices": qsa_layers,
+            "qsa_layer_indices": hooked_layers,
+            "hook_layer_scope": scope,
             "hc_count": max(1, int(getattr(text_cfg, "hc_count", 1) or 1)),
+            "lora_layer_min": lora_min,
         }
         data.update({k: v for k, v in overrides.items() if v is not None})
         return cls.from_dict(data)
@@ -284,38 +334,21 @@ def verify_cache_clone_isolation(original: Any, cloned: Any) -> int:
     return len(clone_ptrs)
 
 
-def clone_qwen4_cache(cache: Any) -> Any:
-    """Deep-clone a Qwen4 KV + GatedDeltaNet/PLE/QSA cache and strictly verify storage isolation."""
-    if cache is None:
-        raise CacheCloneError("Cannot clone None cache.")
-
-    clone_fn = getattr(cache, "clone", None)
-    if callable(clone_fn):
-        try:
-            cloned = clone_fn()
-        except CacheCloneError:
-            raise
-        except Exception as exc:
-            raise CacheCloneError(f"Cache {type(cache).__name__}.clone() failed: {exc}") from exc
-        verify_cache_clone_isolation(cache, cloned)
-        return cloned
-
+def _walk_clone_cache(cache: Any, tensor_fn: Any) -> Any:
+    """Deep-clone a cache tree, transforming leaf tensors via `tensor_fn` and verifying isolation."""
     memo: dict[int, Any] = {}
 
     def _clone(obj: Any) -> Any:
         if isinstance(obj, _IMMUTABLE_CACHE_ATOMS):
             return obj
         if isinstance(obj, torch.Tensor):
-            return obj.detach().clone()
+            return tensor_fn(obj)
         oid = id(obj)
         if oid in memo:
             return memo[oid]
         if isinstance(obj, tuple):
             vals = [_clone(x) for x in obj]
-            if hasattr(obj, "_fields"):
-                res = type(obj)(*vals)
-            else:
-                res = tuple(vals)
+            res = type(obj)(*vals) if hasattr(obj, "_fields") else tuple(vals)
             memo[oid] = res
             return res
         if isinstance(obj, list):
@@ -364,6 +397,44 @@ def clone_qwen4_cache(cache: Any) -> Any:
     return cloned
 
 
+def clone_qwen4_cache(cache: Any) -> Any:
+    """Deep-clone a Qwen4 KV + GatedDeltaNet/PLE/QSA cache and strictly verify storage isolation."""
+    if cache is None:
+        raise CacheCloneError("Cannot clone None cache.")
+
+    clone_fn = getattr(cache, "clone", None)
+    if callable(clone_fn):
+        try:
+            cloned = clone_fn()
+        except CacheCloneError:
+            raise
+        except Exception as exc:
+            raise CacheCloneError(f"Cache {type(cache).__name__}.clone() failed: {exc}") from exc
+        verify_cache_clone_isolation(cache, cloned)
+        return cloned
+
+    return _walk_clone_cache(cache, lambda t: t.detach().clone())
+
+
+def broadcast_qwen4_cache(cache: Any, batch_size: int) -> Any:
+    """Broadcast a `B=1` Qwen4 cache to `[batch_size, ...]` with isolated contiguous storage."""
+    if cache is None:
+        raise CacheCloneError("Cannot broadcast None cache.")
+    bsz = max(1, int(batch_size))
+    if bsz == 1:
+        return clone_qwen4_cache(cache)
+
+    # First isolate via clone_qwen4_cache (handles custom .clone() objects cleanly), then expand batch dim 1 -> bsz.
+    base_clone = clone_qwen4_cache(cache)
+
+    def _expand_batch(t: torch.Tensor) -> torch.Tensor:
+        if t.ndim >= 2 and int(t.shape[0]) == 1:
+            return t.detach().expand(bsz, *t.shape[1:]).clone()
+        return t.detach().clone()
+
+    return _walk_clone_cache(base_clone, _expand_batch)
+
+
 def _bind_cache_kwarg(trunk: nn.Module, fwd_kwargs: dict[str, Any], cache_obj: Any) -> dict[str, Any]:
     """Bind `cache_obj` to `cache` (`transformers>=5.26`) or `past_key_values` cleanly."""
     out = dict(fwd_kwargs)
@@ -400,8 +471,200 @@ def _extract_cache_from_output(out: Any) -> Any:
     return None
 
 
+def _extract_last_hidden_from_output(out: Any) -> torch.Tensor | None:
+    """Extract `last_hidden_state` tensor from `ModelOutput` or mapping if present."""
+    lh = getattr(out, "last_hidden_state", None)
+    if lh is not None:
+        return lh
+    if isinstance(out, Mapping):
+        return out.get("last_hidden_state")
+    return None
+
+
+class _LoRALinear(nn.Module):
+    """Lightweight dependency-free LoRA adapter wrapping a strictly frozen `nn.Linear`."""
+
+    def __init__(
+        self,
+        base: nn.Linear,
+        *,
+        r: int = 16,
+        lora_alpha: float = 32.0,
+        lora_dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if int(r) <= 0:
+            raise ValueError(f"LoRA rank r must be > 0, got {r}")
+        for p in base.parameters():
+            p.requires_grad_(False)
+        self.base = base
+        self.r = int(r)
+        self.lora_alpha = float(lora_alpha)
+        self.scaling = float(lora_alpha) / float(self.r)
+        self.dropout = nn.Dropout(float(lora_dropout)) if float(lora_dropout) > 0.0 else nn.Identity()
+
+        dev = base.weight.device
+        self.lora_A = nn.Parameter(torch.empty((self.r, int(base.in_features)), device=dev, dtype=torch.float32))
+        self.lora_B = nn.Parameter(torch.zeros((int(base.out_features), self.r), device=dev, dtype=torch.float32))
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base.weight
+
+    @property
+    def bias(self) -> torch.Tensor | None:
+        return self.base.bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base(x)
+        x_d = self.dropout(x).to(dtype=self.lora_A.dtype)
+        lora_delta = (x_d @ self.lora_A.t()) @ self.lora_B.t()
+        return base_out + (lora_delta * self.scaling).to(dtype=base_out.dtype)
+
+
+def apply_qwen4_lora(
+    backbone: nn.Module,
+    *,
+    r: int = 16,
+    lora_alpha: float = 32.0,
+    lora_dropout: float = 0.0,
+    target_modules: Sequence[str] = DEFAULT_QWEN4_LORA_TARGETS,
+    layer_min: int = 0,
+) -> list[str]:
+    """Attach `_LoRALinear` adapters to matching `nn.Linear` projections in layers `>= layer_min`."""
+    layers = resolve_qwen4_text_layers(backbone)
+    target_set = {str(t) for t in target_modules}
+    adapted: list[str] = []
+    for lidx in range(max(0, int(layer_min)), len(layers)):
+        layer_mod = layers[lidx]
+        for mod_name, child in list(layer_mod.named_modules()):
+            if not mod_name:
+                continue
+            leaf = mod_name.rsplit(".", 1)[-1]
+            if leaf not in target_set or not isinstance(child, nn.Linear):
+                continue
+            parent_path = mod_name.rsplit(".", 1)[0] if "." in mod_name else ""
+            parent = layer_mod.get_submodule(parent_path) if parent_path else layer_mod
+            setattr(
+                parent,
+                leaf,
+                _LoRALinear(child, r=int(r), lora_alpha=float(lora_alpha), lora_dropout=float(lora_dropout)),
+            )
+            adapted.append(f"layers.{lidx}.{mod_name}")
+    return adapted
+
+
+def _iter_lora_modules(backbone: nn.Module) -> Iterable[tuple[str, _LoRALinear]]:
+    for name, mod in backbone.named_modules():
+        if isinstance(mod, _LoRALinear):
+            yield name, mod
+
+
+def _resolve_lm_head_module(backbone: nn.Module) -> nn.Module | None:
+    lm_head = getattr(backbone, "lm_head", None)
+    if lm_head is not None:
+        return lm_head
+    get_out = getattr(backbone, "get_output_embeddings", None)
+    if callable(get_out):
+        return get_out()
+    return None
+
+
+def _option_codes_for_count(k: int) -> list[str]:
+    """Generate canonical option letter codes (`A..Z`, then `A1..`) without importing eval packages."""
+    alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    if k <= 26:
+        return [alpha[i] for i in range(k)]
+    return [f"O{i}" if i >= 26 else alpha[i] for i in range(k)]
+
+
+def build_option_token_ids_tensor(
+    tokenizer: Any,
+    opt_keys_list: Sequence[Sequence[str]],
+    q_types: torch.Tensor,
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor | None:
+    """Build `[Q, max_k, 2]` canonical option-code token IDs (`'A'` / `' A'`) when `tokenizer` supports `.encode`."""
+    if not hasattr(tokenizer, "encode") or not opt_keys_list:
+        return None
+    q_count = len(opt_keys_list)
+    max_k = max(max((len(ks) for ks in opt_keys_list), default=1), 2)
+    out = torch.full((q_count, max_k, 2), -1, dtype=torch.long)
+    any_valid = False
+    for qi, keys in enumerate(opt_keys_list):
+        is_noul = int(q_types[qi].item()) == 2
+        if is_noul and keys:
+            # Zero-shot Qwen4 prompt labels TRUE="A" and FALSE="B"; align slots cleanly to `keys` (`["false","true"]` or `["true","false"]`).
+            codes = [
+                ("A" if str(k).strip().lower() in ("true", "yes", "1", "t", "y") else "B")
+                for k in keys
+            ]
+        else:
+            codes = ["B", "A"] if (is_noul or len(keys) == 0) else _option_codes_for_count(len(keys))
+        for oi, code in enumerate(codes[:max_k]):
+            for vi, variant in enumerate((code, f" {code}")):
+                ids = [int(t) for t in tokenizer.encode(variant, add_special_tokens=False)]
+                if len(ids) == 1:
+                    out[qi, oi, vi] = ids[0]
+                    any_valid = True
+    if not any_valid:
+        return None
+    return out.to(device=device) if device is not None else out
+
+
+def compute_option_logprobs_from_vocab_logits(
+    vocab_logits: torch.Tensor,
+    option_token_ids: torch.Tensor,
+    opt_mask: torch.Tensor,
+    q_types: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Extract canonical option logprobs `z_lm` (`[Q, K_max]`) from `[Q, V]` vocab logits.
+
+    Supports both ``[Q, K_max]`` single-token IDs and ``[Q, K_max, V_var]`` multi-variant IDs
+    (padded with ``< 0``). For ``noul`` binary rows (where ``opt_mask[i, 0] == False``) with 2
+    token IDs ``[true_id, false_id]``, stores exact log-odds ``log_p(true) - log_p(false)`` at
+    index ``0`` so ``sigmoid(z_lm[i, 0]) == softmax([log_p_true, log_p_false])[0]``.
+    """
+    dev = vocab_logits.device
+    q_count, vocab_sz = vocab_logits.shape
+    max_k = int(opt_mask.shape[1])
+    toks = option_token_ids.to(device=dev, dtype=torch.long)
+    if toks.ndim == 2:
+        toks = toks.unsqueeze(-1)
+    if int(toks.shape[0]) != q_count or int(toks.shape[1]) < 1:
+        raise ValueError(f"option_token_ids shape {tuple(toks.shape)} incompatible with Q={q_count}, K={max_k}")
+
+    log_probs = torch.log_softmax(vocab_logits.float(), dim=-1)
+    k_tok = min(max_k, int(toks.shape[1]))
+    safe_toks = toks[:, :k_tok, :].clamp(min=0, max=max(0, vocab_sz - 1))
+    valid_var = toks[:, :k_tok, :] >= 0
+    gathered = torch.gather(
+        log_probs.unsqueeze(1).unsqueeze(2).expand(q_count, k_tok, int(toks.shape[2]), vocab_sz),
+        dim=-1,
+        index=safe_toks.unsqueeze(-1),
+    ).squeeze(-1)
+    gathered = gathered.masked_fill(~valid_var, -1e9)
+    opt_lp_raw = torch.logsumexp(gathered, dim=-1)
+    has_any_var = valid_var.any(dim=-1)
+
+    out = torch.full((q_count, max_k), -1e9, dtype=torch.float32, device=dev)
+    for qi in range(q_count):
+        k_valid = int(opt_mask[qi].sum().item())
+        if k_valid > 0:
+            kk = min(k_valid, k_tok)
+            vals = opt_lp_raw[qi, :kk]
+            out[qi, :kk] = torch.where(has_any_var[qi, :kk], vals, vals.new_full((kk,), -1e9))
+        elif k_tok >= 2 and bool(has_any_var[qi, 0].item()) and bool(has_any_var[qi, 1].item()):
+            # Canonical binary log-odds for noul [TRUE, FALSE]
+            out[qi, 0] = opt_lp_raw[qi, 0] - opt_lp_raw[qi, 1]
+    return out
+
+
 class HerbQwen4Clef(nn.Module):
-    """Frozen Qwen4-35B-A3B QSA-tapped backbone paired with FP32 ``HybridSetAttentionHead``."""
+    """Frozen/LoRA Qwen4-35B-A3B QSA-tapped backbone paired with FP32 ``HybridSetAttentionHead``."""
 
     def __init__(
         self,
@@ -427,6 +690,22 @@ class HerbQwen4Clef(nn.Module):
                 f"qsa_layer_indices {self.config.qsa_layer_indices} out of range for {len(layers)} layers"
             )
 
+        self.adapted_lora_modules: list[str] = []
+        if self.config.use_lora:
+            layer_min = (
+                int(self.config.lora_layer_min)
+                if self.config.lora_layer_min is not None
+                else (len(layers) // 2)
+            )
+            self.adapted_lora_modules = apply_qwen4_lora(
+                self.backbone,
+                r=int(self.config.lora_r),
+                lora_alpha=float(self.config.lora_alpha),
+                lora_dropout=float(self.config.lora_dropout),
+                target_modules=self.config.lora_target_modules,
+                layer_min=layer_min,
+            )
+
         self.head = HybridSetAttentionHead(
             hidden_size=self.config.text_hidden_size,
             num_layers=len(self.config.qsa_layer_indices),
@@ -439,11 +718,24 @@ class HerbQwen4Clef(nn.Module):
             init_scale=self.config.init_scale,
         ).float()
 
+        if self.config.use_lm_head_residual:
+            self.alpha_clef: nn.Parameter | None = nn.Parameter(
+                torch.tensor(float(self.config.alpha_clef_init), dtype=torch.float32)
+            )
+            self.tau_lm: nn.Parameter | None = nn.Parameter(
+                torch.tensor(float(self.config.tau_lm_init), dtype=torch.float32)
+            )
+        else:
+            self.register_parameter("alpha_clef", None)
+            self.register_parameter("tau_lm", None)
+
     def train(self, mode: bool = True) -> "HerbQwen4Clef":
-        """Toggle Clef head train/eval without ever switching the frozen backbone into train mode."""
+        """Toggle head & LoRA train/eval while keeping the frozen base backbone in eval mode."""
         self.training = bool(mode)
         self.head.train(mode)
         self.backbone.eval()
+        for _, lora_mod in _iter_lora_modules(self.backbone):
+            lora_mod.dropout.train(bool(mode))
         return self
 
     @property
@@ -452,13 +744,33 @@ class HerbQwen4Clef(nn.Module):
 
     def param_counts(self) -> dict[str, int]:
         backbone_total = sum(p.numel() for p in self.backbone.parameters())
-        backbone_trainable = sum(p.numel() for p in self.backbone.parameters() if p.requires_grad)
+        backbone_lora_trainable = sum(
+            p.numel()
+            for _, mod in _iter_lora_modules(self.backbone)
+            for p in (mod.lora_A, mod.lora_B)
+            if p.requires_grad
+        )
+        backbone_all_trainable = sum(p.numel() for p in self.backbone.parameters() if p.requires_grad)
+        backbone_base_trainable = int(backbone_all_trainable - backbone_lora_trainable)
         head_trainable = sum(p.numel() for p in self.head.parameters() if p.requires_grad)
+        if self.alpha_clef is not None and self.alpha_clef.requires_grad:
+            head_trainable += int(self.alpha_clef.numel())
+        if self.tau_lm is not None and self.tau_lm.requires_grad:
+            head_trainable += int(self.tau_lm.numel())
         return {
             "backbone_total": int(backbone_total),
-            "backbone_trainable": int(backbone_trainable),
+            "backbone_trainable": int(backbone_base_trainable),
+            "backbone_base_trainable": int(backbone_base_trainable),
+            "backbone_lora_trainable": int(backbone_lora_trainable),
             "head_trainable": int(head_trainable),
         }
+
+    def _has_trainable_lora(self) -> bool:
+        return bool(self.adapted_lora_modules) and any(
+            p.requires_grad
+            for _, mod in _iter_lora_modules(self.backbone)
+            for p in (mod.lora_A, mod.lora_B)
+        )
 
     def forward_backbone_qsa_cached(
         self,
@@ -466,13 +778,15 @@ class HerbQwen4Clef(nn.Module):
         *,
         use_cache: bool = True,
         cache: Any = None,
-    ) -> tuple[list[torch.Tensor], Any, int]:
-        """Run ``Qwen4MoeModel`` under ``torch.no_grad()``, hooking QSA layers and optionally capturing cache."""
+        capture_last_hidden: bool = False,
+    ) -> tuple[list[torch.Tensor], Any, int] | tuple[list[torch.Tensor], Any, int, torch.Tensor | None]:
+        """Run trunk under `no_grad` (or LoRA grad when training), hooking target layers + optional cache."""
         trunk = resolve_qwen4_model_trunk(self.backbone)
         layers = resolve_qwen4_text_layers(self.backbone)
         qsa_indices = list(self.config.qsa_layer_indices)
         hidden_size = int(self.config.text_hidden_size)
         hc_count = int(self.config.hc_count)
+        use_lora_grad = self.training and torch.is_grad_enabled() and self._has_trainable_lora()
 
         captured: dict[int, torch.Tensor] = {}
         handles: list[Any] = []
@@ -481,7 +795,7 @@ class HerbQwen4Clef(nn.Module):
             def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
                 raw = out[0] if isinstance(out, tuple) else out
                 folded = _fold_hyper_connections(raw, hidden_size=hidden_size, hc_count=hc_count)
-                captured[layer_idx] = folded.detach()
+                captured[layer_idx] = folded if use_lora_grad else folded.detach()
 
             return _hook
 
@@ -497,8 +811,11 @@ class HerbQwen4Clef(nn.Module):
         try:
             for idx in qsa_indices:
                 handles.append(layers[idx].register_forward_hook(_make_hook(idx)))
-            with torch.no_grad():
+            if use_lora_grad:
                 out = trunk(**fwd_kwargs)
+            else:
+                with torch.no_grad():
+                    out = trunk(**fwd_kwargs)
         finally:
             for h in handles:
                 h.remove()
@@ -514,10 +831,14 @@ class HerbQwen4Clef(nn.Module):
         )
         raw_rd = getattr(trunk, "rope_deltas", None) if (has_mm and cache is None) else None
         rope_delta = int(raw_rd.reshape(-1)[0].item()) if raw_rd is not None else 0
-        return [captured[idx] for idx in qsa_indices], out_cache, rope_delta
+        taps = [captured[idx] for idx in qsa_indices]
+        if capture_last_hidden:
+            lh = _extract_last_hidden_from_output(out)
+            return taps, out_cache, rope_delta, (lh.detach() if lh is not None else None)
+        return taps, out_cache, rope_delta
 
     def forward_backbone_qsa(self, model_inputs: Mapping[str, Any]) -> list[torch.Tensor]:
-        """Run ``Qwen4MoeModel`` under ``torch.no_grad()``, hooking strictly the QSA layers."""
+        """Run ``Qwen4MoeModel`` hooking configured QSA/upper layers without cache."""
         taps, _, _ = self.forward_backbone_qsa_cached(model_inputs, use_cache=False, cache=None)
         return taps
 
@@ -540,6 +861,70 @@ class HerbQwen4Clef(nn.Module):
             o_vecs = seq_h.new_zeros((0, int(self.config.text_hidden_size)), dtype=torch.float32)
         return q_vec, o_vecs
 
+    def _extract_lm_logits_at_anchors(
+        self,
+        last_hidden: torch.Tensor,
+        row_indices: Sequence[int],
+        anchor_positions: Sequence[int],
+        option_token_ids: torch.Tensor,
+        opt_mask: torch.Tensor,
+        qt: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute canonical option logprobs `z_lm` strictly at `Q` anchor positions via frozen `lm_head`."""
+        lm_head = _resolve_lm_head_module(self.backbone)
+        if lm_head is None:
+            raise RuntimeError("use_lm_head_residual=True requires backbone lm_head or get_output_embeddings()")
+        head_dev = qt.device
+        q_count = len(anchor_positions)
+        if q_count == 0:
+            return torch.zeros_like(opt_mask, dtype=torch.float32, device=head_dev)
+        h_vecs = torch.stack(
+            [last_hidden[int(ri), int(pos)] for ri, pos in zip(row_indices, anchor_positions)],
+            dim=0,
+        )
+        with torch.no_grad():
+            vocab_logits = lm_head(h_vecs.detach())
+        return compute_option_logprobs_from_vocab_logits(
+            vocab_logits.to(device=head_dev),
+            option_token_ids.to(device=head_dev),
+            opt_mask,
+            qt,
+        )
+
+    def _finalize_residual_fusion(
+        self,
+        res: dict[str, torch.Tensor],
+        *,
+        lm_logits: torch.Tensor | None = None,
+        last_hidden: torch.Tensor | None = None,
+        row_indices: Sequence[int] | None = None,
+        anchor_positions: Sequence[int] | None = None,
+        option_token_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Fuse residual `lm_head` logprobs with Clef logits: `z = tau_lm * z_lm + alpha_clef * z_clef`."""
+        z_clef = res["logits"]
+        res["clef_logits"] = z_clef
+        if not self.config.use_lm_head_residual:
+            return res
+
+        z_lm: torch.Tensor | None = None
+        if lm_logits is not None:
+            z_lm = lm_logits.to(device=z_clef.device, dtype=torch.float32)
+        elif option_token_ids is not None and last_hidden is not None:
+            r_idx = row_indices if row_indices is not None else [0] * int(z_clef.shape[0])
+            a_pos = anchor_positions if anchor_positions is not None else [int(last_hidden.shape[1]) - 1] * int(z_clef.shape[0])
+            z_lm = self._extract_lm_logits_at_anchors(
+                last_hidden, r_idx, a_pos, option_token_ids, res["opt_mask"], res["q_types"]
+            )
+
+        if z_lm is None:
+            return res
+
+        assert self.tau_lm is not None and self.alpha_clef is not None
+        res["lm_logits"] = z_lm
+        res["logits"] = self.tau_lm.float() * z_lm + self.alpha_clef.float() * z_clef
+        return res
+
     def _score_pooled_questions(
         self,
         q_vecs_list: Sequence[torch.Tensor],
@@ -559,7 +944,13 @@ class HerbQwen4Clef(nn.Module):
             empty_logits = torch.zeros((0, max_k), dtype=torch.float32, device=head_dev)
             empty_mask = torch.zeros((0, max_k), dtype=torch.bool, device=head_dev)
             empty_n = torch.zeros((0,), dtype=torch.long, device=head_dev)
-            return {"logits": empty_logits, "opt_mask": empty_mask, "q_types": qt, "q_num_opts": empty_n}
+            return {
+                "logits": empty_logits,
+                "clef_logits": empty_logits,
+                "opt_mask": empty_mask,
+                "q_types": qt,
+                "q_num_opts": empty_n,
+            }
 
         q_vecs = torch.stack([qv.to(device=head_dev, dtype=torch.float32) for qv in q_vecs_list], dim=0)
         o_vecs = q_vecs.new_zeros((q_count, max_k, h_dim), dtype=torch.float32)
@@ -575,6 +966,7 @@ class HerbQwen4Clef(nn.Module):
         logits = self.head.score_pooled(q_vecs, o_vecs, opt_mask, qt, q_num_opts)
         return {
             "logits": logits,
+            "clef_logits": logits,
             "opt_mask": opt_mask,
             "q_types": qt,
             "q_num_opts": q_num_opts,
@@ -588,9 +980,20 @@ class HerbQwen4Clef(nn.Module):
         q_types: torch.Tensor,
         *,
         row_indices: Sequence[int] | None = None,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Score 1q or shared-state multi-question decisions in FP32 with zero ``lm_head`` calls."""
-        qsa_taps = self.forward_backbone_qsa(model_inputs)
+        """Score 1q or shared-state multi-question decisions in FP32 with optional residual `lm_head`."""
+        need_lh = bool(self.config.use_lm_head_residual and lm_logits is None and option_token_ids is not None)
+        if need_lh:
+            qsa_taps, _, _, last_hidden = self.forward_backbone_qsa_cached(
+                model_inputs, use_cache=False, cache=None, capture_last_hidden=True
+            )
+        else:
+            qsa_taps = self.forward_backbone_qsa(model_inputs)
+            last_hidden = None
+
         head_dev = next(self.head.parameters()).device
         taps = [t.to(device=head_dev) for t in qsa_taps]
         bsz = int(taps[0].shape[0])
@@ -613,6 +1016,7 @@ class HerbQwen4Clef(nn.Module):
         mixed_cache: dict[tuple[int, int], torch.Tensor] = {}
         q_vecs_list: list[torch.Tensor] = []
         o_vecs_list: list[torch.Tensor] = []
+        def_anchors: list[int] = []
         with torch.autocast(device_type=head_dev.type, enabled=False):
             for qi in range(q_count):
                 ri = r_indices[qi]
@@ -625,26 +1029,49 @@ class HerbQwen4Clef(nn.Module):
                 seq_h = mixed_cache[cache_key]
                 q_vecs_list.append(self.head.span_pool.pool_spans(seq_h, [question_spans[qi]], role="question")[0])
                 o_s = list(option_spans[qi])
+                def_anchors.append(max(0, int(o_s[-1][1]) - 1) if o_s else max(0, int(question_spans[qi][1]) - 1))
                 if o_s:
                     o_vecs_list.append(self.head.span_pool.pool_spans(seq_h, o_s, role="option"))
                 else:
                     o_vecs_list.append(seq_h.new_zeros((0, int(self.config.text_hidden_size)), dtype=torch.float32))
-        return self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
+        res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
+        return self._finalize_residual_fusion(
+            res,
+            lm_logits=lm_logits,
+            last_hidden=last_hidden,
+            row_indices=r_indices,
+            anchor_positions=(def_anchors if anchor_positions is None else anchor_positions),
+            option_token_ids=option_token_ids,
+        )
 
     def forward_independent(
         self,
         batches: Sequence[Mapping[str, Any]],
+        *,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Evaluate each prepared 1q batch cleanly in isolation (`0` cross-question causal attention)."""
         head_dev = next(self.head.parameters()).device
         if not batches:
             return self._score_pooled_questions([], [], torch.zeros((0,), dtype=torch.long, device=head_dev))
 
+        need_lh = bool(self.config.use_lm_head_residual and lm_logits is None and option_token_ids is not None)
+        lm_head = _resolve_lm_head_module(self.backbone) if need_lh else None
         q_vecs_list: list[torch.Tensor] = []
         o_vecs_list: list[torch.Tensor] = []
         qt_chunks: list[torch.Tensor] = []
+        anchor_h_list: list[torch.Tensor] = []
+        global_qi = 0
         for b in batches:
-            qsa_taps = self.forward_backbone_qsa(b["model_inputs"])
+            if need_lh:
+                qsa_taps, _, _, last_hidden = self.forward_backbone_qsa_cached(
+                    b["model_inputs"], use_cache=False, cache=None, capture_last_hidden=True
+                )
+            else:
+                qsa_taps = self.forward_backbone_qsa(b["model_inputs"])
+                last_hidden = None
             taps = [t.to(device=head_dev) for t in qsa_taps]
             q_spans = b["question_spans"]
             o_spans = b["option_spans"]
@@ -660,8 +1087,30 @@ class HerbQwen4Clef(nn.Module):
                     qv, ov = self._pool_question_from_row_taps(row_taps, q_spans[qi], o_spans[qi], row_qt)
                     q_vecs_list.append(qv)
                     o_vecs_list.append(ov)
+                    if need_lh and last_hidden is not None:
+                        o_s = list(o_spans[qi])
+                        b_anchors = b.get("anchor_positions")
+                        if anchor_positions is not None:
+                            pos = int(anchor_positions[global_qi])
+                        elif b_anchors is not None and qi < len(b_anchors):
+                            pos = int(b_anchors[qi])
+                        else:
+                            pos = max(0, int(o_s[-1][1]) - 1) if o_s else max(0, int(q_spans[qi][1]) - 1)
+                        anchor_h_list.append(last_hidden[int(ri), pos])
+                    global_qi += 1
         qt_all = torch.cat(qt_chunks, dim=0) if qt_chunks else torch.zeros((0,), dtype=torch.long, device=head_dev)
-        return self._score_pooled_questions(q_vecs_list, o_vecs_list, qt_all)
+        res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt_all)
+        z_lm_resolved = lm_logits
+        if need_lh and lm_head is not None and anchor_h_list and option_token_ids is not None:
+            with torch.no_grad():
+                vocab_logits = lm_head(torch.stack(anchor_h_list, dim=0).detach())
+            z_lm_resolved = compute_option_logprobs_from_vocab_logits(
+                vocab_logits.to(device=head_dev),
+                option_token_ids.to(device=head_dev),
+                res["opt_mask"],
+                res["q_types"],
+            )
+        return self._finalize_residual_fusion(res, lm_logits=z_lm_resolved)
 
     def _validate_shared_prefix_call(
         self,
@@ -706,13 +1155,21 @@ class HerbQwen4Clef(nn.Module):
         option_spans: Sequence[Sequence[tuple[int, int]]],
         qt: torch.Tensor,
         independent_batches: Sequence[Mapping[str, Any]] | None,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         """Evaluate each question independently when shared-prefix execution cannot be used."""
         q_count = len(question_spans)
         pref_ids = prefix_inputs.get("input_ids")
         l_prefix = int(pref_ids.shape[1]) if pref_ids is not None else 0
         if independent_batches is not None:
-            res_fb = self.forward_independent(independent_batches)
+            res_fb = self.forward_independent(
+                independent_batches,
+                lm_logits=lm_logits,
+                option_token_ids=option_token_ids,
+                anchor_positions=None,
+            )
         else:
             built: list[dict[str, Any]] = []
             for qi in range(q_count):
@@ -749,7 +1206,12 @@ class HerbQwen4Clef(nn.Module):
                         "row_indices": [0],
                     }
                 )
-            res_fb = self.forward_independent(built)
+            res_fb = self.forward_independent(
+                built,
+                lm_logits=lm_logits,
+                option_token_ids=option_token_ids,
+                anchor_positions=anchor_positions,
+            )
         res_fb["prefix_tokens"] = 0
         res_fb["cache_fallback"] = True
         res_fb["cache_fallback_reason"] = reason
@@ -765,6 +1227,9 @@ class HerbQwen4Clef(nn.Module):
         q_types: torch.Tensor,
         fallback_to_independent: bool = False,
         independent_batches: Sequence[Mapping[str, Any]] | None = None,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         """Prefill `[STATE]` once with `use_cache=True`, then fork each question off a verified cache clone."""
         q_count, l_prefix, qt, head_dev = self._validate_shared_prefix_call(
@@ -789,6 +1254,9 @@ class HerbQwen4Clef(nn.Module):
                 option_spans=option_spans,
                 qt=qt,
                 independent_batches=independent_batches,
+                lm_logits=lm_logits,
+                option_token_ids=option_token_ids,
+                anchor_positions=anchor_positions,
             )
 
         pref_ids = prefix_inputs.get("input_ids")
@@ -853,6 +1321,7 @@ class HerbQwen4Clef(nn.Module):
             o_vecs_list.append(ov)
 
         res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
+        res = self._finalize_residual_fusion(res, lm_logits=lm_logits)
         res["prefix_tokens"] = l_prefix
         res["cache_fallback"] = False
         res["cache_fallback_reason"] = ""
@@ -870,6 +1339,9 @@ class HerbQwen4Clef(nn.Module):
         independent_batches: Sequence[Mapping[str, Any]] | None = None,
         rope_delta: int = 0,
         mask_dtype: torch.dtype = torch.float32,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         """Evaluate `[STATE] + [branch_0] + ... + [branch_{M-1}]` in ONE pass with question isolation.
 
@@ -959,6 +1431,9 @@ class HerbQwen4Clef(nn.Module):
             built["option_spans"],
             qt,
             row_indices=[0] * q_count,
+            lm_logits=lm_logits,
+            option_token_ids=option_token_ids,
+            anchor_positions=anchor_positions,
         )
         res.update(
             {
@@ -974,6 +1449,227 @@ class HerbQwen4Clef(nn.Module):
         )
         return res
 
+    def forward_batched_prefix_fork(
+        self,
+        *,
+        prefix_inputs: Mapping[str, Any],
+        suffix_inputs_list: Sequence[Mapping[str, Any]],
+        question_spans: Sequence[tuple[int, int]],
+        option_spans: Sequence[Sequence[tuple[int, int]]],
+        q_types: torch.Tensor,
+        pad_prefix_to_chunk_size: int = 64,
+        pad_token_id: int = 0,
+        fallback_to_independent: bool = False,
+        independent_batches: Sequence[Mapping[str, Any]] | None = None,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Prefill `[STATE]` once (`B=1`), broadcast cache `1 -> M`, & score all `M` suffixes in ONE batched forward.
+
+        When ``pad_prefix_to_chunk_size > 1`` (default ``64`` for ``Qwen4`` ``GatedDeltaNet``),
+        left-pads ``[STATE]`` with ``attention_mask = 0`` and ``position_ids`` starting at ``0``
+        for real prefix tokens so ``L_prefix_padded`` ends cleanly on a ``chunk_size`` boundary
+        without perturbing ``conv_states`` or ``RoPE``. Suffixes are then right-padded to
+        ``L_suf_max`` and executed in a single batched forward pass ``[M, L_suf_max]``.
+        """
+        q_count, l_prefix, qt, head_dev = self._validate_shared_prefix_call(
+            prefix_inputs=prefix_inputs,
+            suffix_inputs_list=suffix_inputs_list,
+            question_spans=question_spans,
+            option_spans=option_spans,
+            q_types=q_types,
+            independent_batches=independent_batches,
+        )
+        if q_count == 0:
+            res = self._score_pooled_questions([], [], qt)
+            res.update(
+                {
+                    "prefix_tokens": 0,
+                    "padded_prefix_tokens": 0,
+                    "batched_prefix_fork": False,
+                    "cache_fallback": False,
+                    "cache_fallback_reason": "",
+                }
+            )
+            return res
+
+        if l_prefix == 0 or q_count == 1:
+            if l_prefix == 0:
+                if not fallback_to_independent and independent_batches is None and len(suffix_inputs_list) == 0:
+                    raise CacheCloneError("Zero shared prefix tokens; cannot run batched prefix fork.")
+                res_fb = self._run_shared_prefix_independent_fallback(
+                    reason="zero_common_prefix",
+                    prefix_inputs=prefix_inputs,
+                    suffix_inputs_list=suffix_inputs_list,
+                    question_spans=question_spans,
+                    option_spans=option_spans,
+                    qt=qt,
+                    independent_batches=independent_batches,
+                    lm_logits=lm_logits,
+                    option_token_ids=option_token_ids,
+                    anchor_positions=anchor_positions,
+                )
+                res_fb.update({"padded_prefix_tokens": 0, "batched_prefix_fork": False})
+                return res_fb
+            res_1q = self._run_shared_prefix_independent_fallback(
+                reason="",
+                prefix_inputs=prefix_inputs,
+                suffix_inputs_list=suffix_inputs_list,
+                question_spans=question_spans,
+                option_spans=option_spans,
+                qt=qt,
+                independent_batches=independent_batches,
+                lm_logits=lm_logits,
+                option_token_ids=option_token_ids,
+                anchor_positions=anchor_positions,
+            )
+            res_1q.update(
+                {
+                    "cache_fallback": False,
+                    "prefix_tokens": int(l_prefix),
+                    "padded_prefix_tokens": int(l_prefix),
+                    "batched_prefix_fork": False,
+                }
+            )
+            return res_1q
+
+        pref_call = dict(prefix_inputs)
+        pref_ids = pref_call["input_ids"]
+        dev = pref_ids.device
+        pref_mask = pref_call.get("attention_mask")
+        if pref_mask is None:
+            pref_mask = torch.ones((1, l_prefix), dtype=torch.long, device=dev)
+        else:
+            pref_mask = pref_mask.to(device=dev)
+
+        chunk = max(0, int(pad_prefix_to_chunk_size))
+        pad_p = ((chunk - (l_prefix % chunk)) % chunk) if chunk > 1 else 0
+        l_prefix_padded = l_prefix + pad_p
+        if pad_p > 0:
+            left_pad_ids = torch.full((1, pad_p), int(pad_token_id), dtype=pref_ids.dtype, device=dev)
+            left_pad_mask = torch.zeros((1, pad_p), dtype=pref_mask.dtype, device=dev)
+            pref_call["input_ids"] = torch.cat([left_pad_ids, pref_ids], dim=1)
+            pref_mask = torch.cat([left_pad_mask, pref_mask], dim=1)
+            pref_call["attention_mask"] = pref_mask
+            has_vision = any(
+                pref_call.get(k) is not None for k in ("pixel_values", "image_grid_thw", "video_grid_thw")
+            )
+            if not has_vision and pref_call.get("position_ids") is None:
+                pref_call["position_ids"] = torch.cat(
+                    [
+                        torch.zeros((1, pad_p), dtype=torch.long, device=dev),
+                        torch.arange(0, l_prefix, dtype=torch.long, device=dev).unsqueeze(0),
+                    ],
+                    dim=1,
+                )
+            if pref_call.get("mm_token_type_ids") is not None:
+                p_mm = pref_call["mm_token_type_ids"].to(device=dev)
+                pref_call["mm_token_type_ids"] = torch.cat(
+                    [torch.zeros((1, pad_p), dtype=p_mm.dtype, device=dev), p_mm], dim=1
+                )
+
+        _, prefix_cache, rope_delta = self.forward_backbone_qsa_cached(pref_call, use_cache=True, cache=None)
+        try:
+            batched_cache = broadcast_qwen4_cache(prefix_cache, q_count)
+        except CacheCloneError as exc:
+            if fallback_to_independent:
+                res_fb = self._run_shared_prefix_independent_fallback(
+                    reason=str(exc),
+                    prefix_inputs=prefix_inputs,
+                    suffix_inputs_list=suffix_inputs_list,
+                    question_spans=question_spans,
+                    option_spans=option_spans,
+                    qt=qt,
+                    independent_batches=independent_batches,
+                    lm_logits=lm_logits,
+                    option_token_ids=option_token_ids,
+                    anchor_positions=anchor_positions,
+                )
+                res_fb.update({"padded_prefix_tokens": int(l_prefix_padded), "batched_prefix_fork": False})
+                return res_fb
+            raise
+
+        suf_lens = [int(s["input_ids"].shape[1]) for s in suffix_inputs_list]
+        suf_max = max(suf_lens)
+        b_suf_ids = torch.full((q_count, suf_max), int(pad_token_id), dtype=pref_ids.dtype, device=dev)
+        b_suf_mask = torch.zeros((q_count, suf_max), dtype=pref_mask.dtype, device=dev)
+        b_pos_ids = torch.zeros((q_count, suf_max), dtype=torch.long, device=dev)
+
+        has_mm_tok = any(s.get("mm_token_type_ids") is not None for s in suffix_inputs_list) or (
+            prefix_inputs.get("mm_token_type_ids") is not None
+        )
+        b_mm_ids = torch.zeros((q_count, suf_max), dtype=torch.long, device=dev) if has_mm_tok else None
+
+        for qi, suf_in in enumerate(suffix_inputs_list):
+            s_ids = suf_in["input_ids"].to(device=dev)
+            s_len = int(s_ids.shape[1])
+            b_suf_ids[qi, :s_len] = s_ids[0]
+            s_mask = suf_in.get("attention_mask")
+            if s_mask is not None:
+                b_suf_mask[qi, :s_len] = s_mask.to(device=dev)[0]
+            else:
+                b_suf_mask[qi, :s_len] = 1
+            pos_real = torch.arange(l_prefix, l_prefix + s_len, dtype=torch.long, device=dev) + int(rope_delta)
+            b_pos_ids[qi, :s_len] = pos_real
+            if s_len < suf_max:
+                b_pos_ids[qi, s_len:] = l_prefix + max(0, s_len - 1) + int(rope_delta)
+            if b_mm_ids is not None and suf_in.get("mm_token_type_ids") is not None:
+                b_mm_ids[qi, :s_len] = suf_in["mm_token_type_ids"].to(device=dev)[0]
+
+        full_mask = torch.cat([pref_mask.expand(q_count, -1), b_suf_mask], dim=1)
+        batched_call: dict[str, Any] = {
+            "input_ids": b_suf_ids,
+            "attention_mask": full_mask,
+            "position_ids": b_pos_ids,
+        }
+        if b_mm_ids is not None:
+            batched_call["mm_token_type_ids"] = b_mm_ids
+
+        need_lh = bool(self.config.use_lm_head_residual and lm_logits is None and option_token_ids is not None)
+        if need_lh:
+            suf_taps, _, _, last_hidden = self.forward_backbone_qsa_cached(
+                batched_call, use_cache=True, cache=batched_cache, capture_last_hidden=True
+            )
+        else:
+            suf_taps, _, _ = self.forward_backbone_qsa_cached(batched_call, use_cache=True, cache=batched_cache)
+            last_hidden = None
+
+        taps_dev = [t.to(device=head_dev) for t in suf_taps]
+        q_vecs_list: list[torch.Tensor] = []
+        o_vecs_list: list[torch.Tensor] = []
+        def_anchors: list[int] = []
+        for qi in range(q_count):
+            row_taps = [t[qi : qi + 1] for t in taps_dev]
+            row_qt = qt[qi : qi + 1] if self.head.per_type_scalar_mix else None
+            o_s = list(option_spans[qi])
+            def_anchors.append(max(0, int(o_s[-1][1]) - 1) if o_s else max(0, int(question_spans[qi][1]) - 1))
+            with torch.autocast(device_type=head_dev.type, enabled=False):
+                qv, ov = self._pool_question_from_row_taps(row_taps, question_spans[qi], o_s, row_qt)
+            q_vecs_list.append(qv)
+            o_vecs_list.append(ov)
+
+        res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt)
+        res = self._finalize_residual_fusion(
+            res,
+            lm_logits=lm_logits,
+            last_hidden=last_hidden,
+            row_indices=list(range(q_count)),
+            anchor_positions=(def_anchors if anchor_positions is None else anchor_positions),
+            option_token_ids=option_token_ids,
+        )
+        res.update(
+            {
+                "prefix_tokens": int(l_prefix),
+                "padded_prefix_tokens": int(l_prefix_padded),
+                "suffix_batch_shape": [int(q_count), int(suf_max)],
+                "batched_prefix_fork": True,
+                "cache_fallback": False,
+                "cache_fallback_reason": "",
+            }
+        )
+        return res
+
     def forward(
         self,
         *,
@@ -982,6 +1678,9 @@ class HerbQwen4Clef(nn.Module):
         option_spans: Sequence[Sequence[tuple[int, int]]],
         q_types: torch.Tensor,
         row_indices: Sequence[int] | None = None,
+        lm_logits: torch.Tensor | None = None,
+        option_token_ids: torch.Tensor | None = None,
+        anchor_positions: Sequence[int] | None = None,
     ) -> dict[str, torch.Tensor]:
         return self.forward_decisions(
             model_inputs=model_inputs,
@@ -989,6 +1688,9 @@ class HerbQwen4Clef(nn.Module):
             option_spans=option_spans,
             q_types=q_types,
             row_indices=row_indices,
+            lm_logits=lm_logits,
+            option_token_ids=option_token_ids,
+            anchor_positions=anchor_positions,
         )
 
 
@@ -996,47 +1698,45 @@ def build_qwen4_clef_param_groups(
     model: HerbQwen4Clef,
     *,
     lr_head: float = 4.0e-4,
+    lr_lora: float = 1.0e-4,
     weight_decay: float = 0.01,
 ) -> list[dict[str, Any]]:
-    """Build AdamW parameter groups over Clef head ONLY with strict ``audit_zero_wd_names == []``."""
-    if any(p.requires_grad for p in model.backbone.parameters()):
-        raise AssertionError("Frozen Qwen4 backbone unexpectedly has trainable parameters")
+    """Build AdamW parameter groups over Clef head + optional LoRA adapters (`audit_zero_wd_names == []`)."""
+    p_counts = model.param_counts()
+    if p_counts["backbone_base_trainable"] != 0:
+        raise AssertionError(
+            f"Frozen Qwen4 base backbone unexpectedly has trainable parameters: {p_counts}"
+        )
 
-    decay_params, decay_names = [], []
-    nodecay_params, nodecay_names = [], []
+    lora_param_ids: set[int] = {
+        id(p)
+        for _, mod in _iter_lora_modules(model.backbone)
+        for p in (mod.lora_A, mod.lora_B)
+    }
+
+    buckets: dict[tuple[str, float, float], dict[str, Any]] = {}
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if is_zero_wd_param(name, ndim=param.ndim):
-            nodecay_params.append(param)
-            nodecay_names.append(name)
-        else:
-            decay_params.append(param)
-            decay_names.append(name)
+        is_lora = id(param) in lora_param_ids
+        lr = float(lr_lora) if is_lora else float(lr_head)
+        no_wd = is_zero_wd_param(name, ndim=param.ndim)
+        wd = 0.0 if no_wd else float(weight_decay)
+        grp_name = ("lora_" if is_lora else "head_") + ("nodecay" if wd == 0.0 else "decay")
+        key = (grp_name, lr, wd)
+        if key not in buckets:
+            buckets[key] = {
+                "name": grp_name,
+                "params": [],
+                "param_names": [],
+                "lr": lr,
+                "base_lr": lr,
+                "weight_decay": wd,
+            }
+        buckets[key]["params"].append(param)
+        buckets[key]["param_names"].append(name)
 
-    groups: list[dict[str, Any]] = []
-    if decay_params:
-        groups.append(
-            {
-                "name": "head_decay",
-                "params": decay_params,
-                "param_names": decay_names,
-                "lr": float(lr_head),
-                "base_lr": float(lr_head),
-                "weight_decay": float(weight_decay),
-            }
-        )
-    if nodecay_params:
-        groups.append(
-            {
-                "name": "head_nodecay",
-                "params": nodecay_params,
-                "param_names": nodecay_names,
-                "lr": float(lr_head),
-                "base_lr": float(lr_head),
-                "weight_decay": 0.0,
-            }
-        )
+    groups = list(buckets.values())
     violations = audit_zero_wd_names(groups)
     if violations:
         raise AssertionError(f"Zero-WD audit failed on Qwen4 Clef param groups: {violations}")
@@ -1049,7 +1749,7 @@ def save_qwen4_clef_checkpoint(
     *,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Save ONLY the tiny FP32 Clef head + JSON config (never serializing 56.8B backbone weights)."""
+    """Save compact FP32 Clef head + optional residual gates & LoRA adapters (never 56.8B base weights)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     cfg_dict = model.config.to_dict()
@@ -1057,8 +1757,15 @@ def save_qwen4_clef_checkpoint(
         cfg_dict["meta"] = dict(extra_meta)
     (out / QWEN4_CLEF_CONFIG_FILENAME).write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
 
-    head_sd = {f"head.{k}": v.detach().float().cpu().contiguous() for k, v in model.head.state_dict().items()}
-    save_file(head_sd, str(out / QWEN4_CLEF_HEAD_FILENAME))
+    sd = {f"head.{k}": v.detach().float().cpu().contiguous() for k, v in model.head.state_dict().items()}
+    if model.alpha_clef is not None:
+        sd["alpha_clef"] = model.alpha_clef.detach().float().cpu().contiguous()
+    if model.tau_lm is not None:
+        sd["tau_lm"] = model.tau_lm.detach().float().cpu().contiguous()
+    for mod_name, lora_mod in _iter_lora_modules(model.backbone):
+        sd[f"lora.{mod_name}.lora_A"] = lora_mod.lora_A.detach().float().cpu().contiguous()
+        sd[f"lora.{mod_name}.lora_B"] = lora_mod.lora_B.detach().float().cpu().contiguous()
+    save_file(sd, str(out / QWEN4_CLEF_HEAD_FILENAME))
     return out
 
 
@@ -1070,7 +1777,7 @@ def load_qwen4_clef_checkpoint(
     dtype: torch.dtype = torch.bfloat16,
     device: torch.device | str = "cpu",
 ) -> tuple[HerbQwen4Clef, dict[str, Any]]:
-    """Load saved Clef head weights + config onto a supplied or HF-loaded frozen Qwen4 backbone."""
+    """Load saved Clef head, residual gates, & optional LoRA weights onto a frozen Qwen4 backbone."""
     cdir = Path(ckpt_dir)
     raw_cfg = json.loads((cdir / QWEN4_CLEF_CONFIG_FILENAME).read_text(encoding="utf-8"))
     cfg = HerbQwen4ClefConfig.from_dict(raw_cfg)
@@ -1090,12 +1797,36 @@ def load_qwen4_clef_checkpoint(
 
     model = HerbQwen4Clef(backbone=backbone, config=cfg)
     raw_sd = load_file(str(cdir / QWEN4_CLEF_HEAD_FILENAME), device="cpu")
-    head_sd = {
-        (k[5:] if k.startswith("head.") else k): v.float()
-        for k, v in raw_sd.items()
-    }
+    head_sd: dict[str, torch.Tensor] = {}
+    lora_sd: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        if k == "alpha_clef":
+            if model.alpha_clef is not None:
+                with torch.no_grad():
+                    model.alpha_clef.copy_(v.to(device=model.alpha_clef.device, dtype=torch.float32))
+        elif k == "tau_lm":
+            if model.tau_lm is not None:
+                with torch.no_grad():
+                    model.tau_lm.copy_(v.to(device=model.tau_lm.device, dtype=torch.float32))
+        elif k.startswith("lora."):
+            lora_sd[k[5:]] = v
+        else:
+            head_sd[k[5:] if k.startswith("head.") else k] = v.float()
+
     model.head.load_state_dict(head_sd, strict=True)
     model.head.to(device=device, dtype=torch.float32)
+    if model.alpha_clef is not None:
+        model.alpha_clef.data = model.alpha_clef.data.to(device=device, dtype=torch.float32)
+    if model.tau_lm is not None:
+        model.tau_lm.data = model.tau_lm.data.to(device=device, dtype=torch.float32)
+    if lora_sd:
+        lora_mods = dict(_iter_lora_modules(model.backbone))
+        for full_k, tensor_v in lora_sd.items():
+            mod_name, param_leaf = full_k.rsplit(".", 1)
+            if mod_name in lora_mods:
+                target_p = getattr(lora_mods[mod_name], param_leaf)
+                with torch.no_grad():
+                    target_p.copy_(tensor_v.to(device=target_p.device, dtype=target_p.dtype))
     model.eval()
     return model, raw_cfg
 
@@ -1110,15 +1841,30 @@ def _format_single_row_prompt(
     *,
     max_state_chars: int = 0,
     strip_state: bool = False,
-) -> tuple[str, list[dict[str, Any]], list[Any]]:
-    """Render 1q or multi-question shared-state row into prompt text + UTF-8 byte spans."""
+    prompt_style: str = "clef_legacy",
+) -> tuple[str, list[dict[str, Any]], list[Any], str | None]:
+    """Render 1q or multi-question shared-state row into prompt text, UTF-8 byte spans, & optional system msg."""
+    style = str(prompt_style or "clef_legacy").strip().lower()
+    if style not in ("clef_legacy", "zero_shot_shared", "zero_shot_exact"):
+        raise ValueError(f"Unsupported prompt_style={prompt_style!r}; expected clef_legacy/zero_shot_shared/zero_shot_exact")
+    use_zs = style != "clef_legacy"
     raw_imgs = row.get("images")
     if raw_imgs is None:
-        images: list[Any] = []
+        raw_seq: list[Any] = []
     elif isinstance(raw_imgs, (list, tuple)):
-        images = [im for im in raw_imgs if im is not None]
+        raw_seq = [im for im in raw_imgs if im is not None]
     else:
-        images = [raw_imgs]
+        raw_seq = [raw_imgs]
+    images: list[Any] = []
+    for im in raw_seq:
+        if isinstance(im, (bytes, bytearray)):
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(bytes(im))) as opened:
+                images.append(opened.convert("RGB"))
+        else:
+            images.append(im)
 
     state_str = "" if strip_state else _IMAGE_TOKEN_STRIP_RE.sub("", _serialize_state_text(row.get("state"))).strip()
     if (not strip_state) and int(max_state_chars) > 0 and len(state_str) > int(max_state_chars):
@@ -1154,14 +1900,21 @@ def _format_single_row_prompt(
 
     q_meta: list[dict[str, Any]] = []
     multi = len(q_entries) > 1
+    first_codes: list[str] = []
     for qi, qspec in enumerate(q_entries):
         kind = str(qspec.get("kind") or "choice").strip().lower()
         q_raw = _IMAGE_TOKEN_STRIP_RE.sub("", str(qspec.get("question") or "")).strip()
         q_body = q_raw if q_raw else "Decision question"
-        prefix = f"Question {qi + 1}: " if multi else "Question: "
-        _append(prefix)
-        q_bspan = _append(q_body)
-        _append("\nOptions:")
+        if use_zs:
+            prefix = f"Question {qi + 1}:\n" if multi else "Question:\n"
+            _append(prefix)
+            q_bspan = _append(q_body)
+            _append("\n\nOptions:\n")
+        else:
+            prefix = f"Question {qi + 1}: " if multi else "Question: "
+            _append(prefix)
+            q_bspan = _append(q_body)
+            _append("\nOptions:")
         pairs = ordered_option_pairs(
             qspec.get("options") or {},
             kind,
@@ -1169,11 +1922,39 @@ def _format_single_row_prompt(
         )
         opt_keys: list[str] = []
         opt_bspans: list[tuple[int, int]] = []
-        for ok, ov in pairs:
-            opt_keys.append(str(ok))
-            _append(f"\n- {ok}: ")
-            o_body = str(ov).strip() if str(ov).strip() else str(ok)
-            opt_bspans.append(_append(o_body))
+        if use_zs and kind == "noul":
+            pmap = {str(ok): str(ov).strip() or str(ok) for ok, ov in pairs}
+            t_desc = pmap.get("true", "Yes / True")
+            f_desc = pmap.get("false", "No / False")
+            # Match native `build_zero_shot_option_mapping` order ("A) TRUE: ..." then "B) FALSE: ...")
+            # while emitting spans aligned to canonical `opt_keys` (`["false", "true"]`).
+            bspan_by_key: dict[str, tuple[int, int]] = {}
+            _append("A) ")
+            bspan_by_key["true"] = _append(f"TRUE: {t_desc}")
+            _append("\nB) ")
+            bspan_by_key["false"] = _append(f"FALSE: {f_desc}")
+            for ok, _ in pairs:
+                opt_keys.append(str(ok))
+                opt_bspans.append(bspan_by_key[str(ok)])
+            if qi == 0:
+                first_codes = ["A", "B"]
+        elif use_zs:
+            codes = _option_codes_for_count(len(pairs))
+            if qi == 0:
+                first_codes = list(codes)
+            for idx, (ok, ov) in enumerate(pairs):
+                opt_keys.append(str(ok))
+                if idx > 0:
+                    _append("\n")
+                _append(f"{codes[idx]}) ")
+                o_body = str(ov).strip() if str(ov).strip() else str(ok)
+                opt_bspans.append(_append(o_body))
+        else:
+            for ok, ov in pairs:
+                opt_keys.append(str(ok))
+                _append(f"\n- {ok}: ")
+                o_body = str(ov).strip() if str(ov).strip() else str(ok)
+                opt_bspans.append(_append(o_body))
         _append("\n")
         q_meta.append(
             {
@@ -1184,7 +1965,25 @@ def _format_single_row_prompt(
                 "opt_bspans": opt_bspans,
             }
         )
-    return "".join(chunks).rstrip("\n"), q_meta, images
+    if use_zs:
+        _append("\nAnswer:")
+        if style == "zero_shot_exact" and not multi and first_codes:
+            if len(first_codes) <= 26 and all(len(c) == 1 for c in first_codes):
+                code_hint = f"single capital option letter from [{', '.join(first_codes)}]"
+            else:
+                code_hint = f"exact option code ({first_codes[0]} .. {first_codes[-1]}) matching one of the choices"
+            sys_msg: str | None = (
+                f"You are a precise decision evaluator. Reply with ONLY the {code_hint} "
+                "with no punctuation or explanation."
+            )
+        else:
+            sys_msg = (
+                "You are a precise decision evaluator. Reply with ONLY the single capital option letter "
+                "or exact option code matching one of the choices with no punctuation or explanation."
+            )
+    else:
+        sys_msg = None
+    return ("".join(chunks) if use_zs else "".join(chunks).rstrip("\n")), q_meta, images, sys_msg
 
 
 def _single_token_bytes(tokenizer: Any, tid: int) -> bytes:
@@ -1271,6 +2070,8 @@ def _tokenize_qwen4_conversations(
     conversations: Sequence[list[dict[str, Any]]],
     prompt_texts: Sequence[str],
     images_per_row: Sequence[list[Any]],
+    *,
+    add_generation_prompt: bool = False,
 ) -> dict[str, Any]:
     """Tokenize via Qwen4VLProcessor anti-injection path with clean mock fallback."""
     if hasattr(processor, "apply_chat_template"):
@@ -1279,7 +2080,7 @@ def _tokenize_qwen4_conversations(
                 list(conversations),
                 tokenize=True,
                 return_dict=True,
-                add_generation_prompt=False,
+                add_generation_prompt=bool(add_generation_prompt),
                 return_tensors="pt",
                 padding=True,
                 enable_thinking=False,
@@ -1308,15 +2109,20 @@ def prepare_qwen4_decision_batch(
     max_state_chars: int = 0,
     max_seq_len: int | None = None,
     on_overflow: str = "truncate_state",
+    prompt_style: str = "clef_legacy",
 ) -> dict[str, Any]:
     """Batch-prepare 1q or multi-question Qwen4 decision rows with exact token spans.
 
     Supports ``on_overflow="error"`` (eval mode; raises ``ValueError`` if ``seq_len > max_seq_len``)
     and ``on_overflow="truncate_state"`` (training mode; trims state cleanly so Questions & Options
-    are never truncated).
+    are never truncated). When ``prompt_style`` is ``"zero_shot_shared"`` or ``"zero_shot_exact"``,
+    aligns candidate formatting (`A) ...`, `Answer:`), generation prompt, and `anchor_positions`
+    to the exact next-token logprob slot used by zero-shot Qwen4 evaluation.
     """
     tokenizer = getattr(processor, "tokenizer", processor)
     max_len_int = int(max_seq_len) if max_seq_len is not None and int(max_seq_len) > 0 else None
+    style = str(prompt_style or "clef_legacy").strip().lower()
+    use_zs = style != "clef_legacy"
 
     state_budget: int | None = int(max_state_chars) if int(max_state_chars) > 0 else None
     for attempt in range(5):
@@ -1325,19 +2131,30 @@ def prepare_qwen4_decision_batch(
         metas_per_row: list[list[dict[str, Any]]] = []
         imgs_per_row: list[list[Any]] = []
         for row in rows:
-            p_txt, q_meta, imgs = _format_single_row_prompt(
+            p_txt, q_meta, imgs, sys_msg = _format_single_row_prompt(
                 row,
                 max_state_chars=(state_budget if state_budget is not None else 0),
                 strip_state=(state_budget == 0),
+                prompt_style=style,
             )
             content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in imgs]
             content.append({"type": "text", "text": p_txt})
-            convs.append([{"role": "user", "content": content}])
+            msgs: list[dict[str, Any]] = []
+            if sys_msg is not None:
+                msgs.append({"role": "system", "content": sys_msg})
+            msgs.append({"role": "user", "content": content})
+            convs.append(msgs)
             prompt_texts.append(p_txt)
             metas_per_row.append(q_meta)
             imgs_per_row.append(imgs)
 
-        model_inputs = _tokenize_qwen4_conversations(processor, convs, prompt_texts, imgs_per_row)
+        model_inputs = _tokenize_qwen4_conversations(
+            processor,
+            convs,
+            prompt_texts,
+            imgs_per_row,
+            add_generation_prompt=use_zs,
+        )
         seq_len = int(model_inputs["input_ids"].shape[1])
         if max_len_int is None or seq_len <= max_len_int:
             break
@@ -1364,18 +2181,23 @@ def prepare_qwen4_decision_batch(
     q_types_list: list[int] = []
     opt_keys_all: list[list[str]] = []
     row_indices: list[int] = []
+    anchor_positions: list[int] = []
     q_meta_flat: list[dict[str, Any]] = []
 
     for ri, (ids_row, att_row, p_txt, qm_list) in enumerate(
         zip(input_ids_list, attn_list, prompt_texts, metas_per_row)
     ):
         q_toks, o_toks = _align_byte_spans_to_tokens(tokenizer, ids_row, att_row, p_txt, qm_list)
+        last_real = max((ti for ti, mv in enumerate(att_row) if int(mv) == 1), default=max(0, len(ids_row) - 1))
         for qm, qs, os_list in zip(qm_list, q_toks, o_toks):
             question_spans.append(qs)
             option_spans.append(os_list)
             q_types_list.append(KIND_TO_TYPE_ID.get(qm["kind"], 0))
             opt_keys_all.append(qm["opt_keys"])
             row_indices.append(ri)
+            anchor_positions.append(
+                last_real if use_zs else (max(0, int(os_list[-1][1]) - 1) if os_list else max(0, int(qs[1]) - 1))
+            )
             q_meta_flat.append({"row_index": ri, "qid": qm["qid"], "kind": qm["kind"]})
 
     return {
@@ -1385,6 +2207,7 @@ def prepare_qwen4_decision_batch(
         "q_types": torch.tensor(q_types_list, dtype=torch.long),
         "opt_keys": opt_keys_all,
         "row_indices": row_indices,
+        "anchor_positions": anchor_positions,
         "question_meta": q_meta_flat,
     }
 
@@ -1423,6 +2246,7 @@ def prepare_qwen4_shared_prefix_row(
     max_state_chars: int = 0,
     max_seq_len: int | None = None,
     on_overflow: str = "error",
+    prompt_style: str = "clef_legacy",
 ) -> dict[str, Any]:
     """Prepare a multi-question row as a single `[STATE]` prefix + `M` disjoint question suffixes.
 
@@ -1438,6 +2262,7 @@ def prepare_qwen4_shared_prefix_row(
             max_state_chars=max_state_chars,
             max_seq_len=max_seq_len,
             on_overflow=on_overflow,
+            prompt_style=prompt_style,
         )
         for ind_r in ind_rows
     ]
@@ -1448,6 +2273,7 @@ def prepare_qwen4_shared_prefix_row(
             "suffix_inputs_list": [],
             "question_spans": [],
             "option_spans": [],
+            "anchor_positions": [],
             "q_types": torch.zeros((0,), dtype=torch.long),
             "opt_keys": [],
             "question_meta": [],
@@ -1456,6 +2282,7 @@ def prepare_qwen4_shared_prefix_row(
 
     q_spans_abs = [b["question_spans"][0] for b in ind_batches]
     o_spans_abs = [list(b["option_spans"][0]) for b in ind_batches]
+    anchors_abs = [int(b["anchor_positions"][0]) for b in ind_batches]
     q_types = torch.cat([b["q_types"] for b in ind_batches], dim=0)
     opt_keys = [b["opt_keys"][0] for b in ind_batches]
     q_meta = [b["question_meta"][0] for b in ind_batches]
@@ -1467,6 +2294,7 @@ def prepare_qwen4_shared_prefix_row(
             "suffix_inputs_list": [dict(b["model_inputs"]) for b in ind_batches],
             "question_spans": q_spans_abs,
             "option_spans": o_spans_abs,
+            "anchor_positions": anchors_abs,
             "q_types": q_types,
             "opt_keys": opt_keys,
             "question_meta": q_meta,
@@ -1541,6 +2369,7 @@ def prepare_qwen4_shared_prefix_row(
 
     suf_q_spans = [(qs[0] - l_common, qs[1] - l_common) for qs in q_spans_abs]
     suf_o_spans = [[(os_[0] - l_common, os_[1] - l_common) for os_ in olist] for olist in o_spans_abs]
+    suf_anchors = [int(a) - l_common for a in anchors_abs]
 
     return {
         "l_common": l_common,
@@ -1548,6 +2377,7 @@ def prepare_qwen4_shared_prefix_row(
         "suffix_inputs_list": suffix_inputs_list,
         "question_spans": suf_q_spans,
         "option_spans": suf_o_spans,
+        "anchor_positions": suf_anchors,
         "q_types": q_types,
         "opt_keys": opt_keys,
         "question_meta": q_meta,
@@ -1818,17 +2648,22 @@ def prepare_qwen4_shared_state_isolated_row(
 
 __all__ = [
     "CacheCloneError",
+    "DEFAULT_QWEN4_LORA_TARGETS",
     "DEFAULT_QWEN4_MODEL_ID",
     "DEFAULT_QWEN4_QSA_LAYERS",
     "HerbQwen4Clef",
     "HerbQwen4ClefConfig",
     "QWEN4_CLEF_CONFIG_FILENAME",
     "QWEN4_CLEF_HEAD_FILENAME",
+    "apply_qwen4_lora",
+    "broadcast_qwen4_cache",
+    "build_option_token_ids_tensor",
     "build_qwen4_clef_param_groups",
     "build_shared_state_isolated_attention_mask",
     "build_shared_state_isolated_inputs",
     "build_shared_state_isolated_position_ids",
     "clone_qwen4_cache",
+    "compute_option_logprobs_from_vocab_logits",
     "load_qwen4_clef_checkpoint",
     "prepare_qwen4_decision_batch",
     "prepare_qwen4_shared_prefix_row",

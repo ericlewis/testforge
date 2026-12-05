@@ -57,6 +57,7 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     DEFAULT_QWEN4_MODEL_ID,
     HerbQwen4Clef,
     _backbone_has_linear_attention,
+    build_option_token_ids_tensor,
     load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
     prepare_qwen4_shared_prefix_row,
@@ -68,6 +69,7 @@ EVAL_PACKING_MODES: tuple[str, ...] = (
     "packed",
     "independent",
     "shared_prefix_fork",
+    "batched_prefix_fork",
     "shared_state_isolated",
     "compare",
 )
@@ -767,12 +769,14 @@ def _run_packed_clef_batches(
 
     def _run_sub(sub_indices: Sequence[int]) -> None:
         sub_rows = [item_rows[i] for i in sub_indices]
+        prompt_style = str(getattr(cfg, "prompt_style", "clef_legacy") or "clef_legacy")
         batch = prepare_qwen4_decision_batch(
             processor,
             sub_rows,
             max_state_chars=0,
             max_seq_len=max_seq_len,
             on_overflow="error",
+            prompt_style=prompt_style,
         )
         seq_len = int(batch["model_inputs"]["input_ids"].shape[1])
         if len(sub_rows) > 1 and (len(sub_rows) * seq_len) > 24576:
@@ -782,6 +786,14 @@ def _run_packed_clef_batches(
             return
 
         dev_in = move_model_inputs(batch["model_inputs"], device)
+        opt_tids = None
+        if getattr(getattr(model, "config", None), "use_lm_head_residual", False):
+            opt_tids = build_option_token_ids_tensor(
+                getattr(processor, "tokenizer", processor),
+                batch["opt_keys"],
+                batch["q_types"],
+                device=device,
+            )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t0 = time.perf_counter()
@@ -792,6 +804,8 @@ def _run_packed_clef_batches(
                 option_spans=batch["option_spans"],
                 q_types=batch["q_types"].to(device=device),
                 row_indices=batch["row_indices"],
+                option_token_ids=opt_tids,
+                anchor_positions=batch.get("anchor_positions"),
             )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -860,12 +874,12 @@ def predict_qwen4_clef_rows_detailed(
     eval_packing_mode: str = "packed",
     fallback_to_independent: bool = True,
 ) -> dict[str, Any]:
-    """Score Clef rows under `packed`, `independent`, `shared_prefix_fork`, or `shared_state_isolated`."""
+    """Score Clef rows under `packed`, `independent`, `shared_prefix_fork`, `batched_prefix_fork`, or `shared_state_isolated`."""
     mode = str(eval_packing_mode or "packed").strip().lower()
-    if mode not in ("packed", "independent", "shared_prefix_fork", "shared_state_isolated"):
+    if mode not in ("packed", "independent", "shared_prefix_fork", "batched_prefix_fork", "shared_state_isolated"):
         raise ValueError(
             f"Unsupported eval_packing_mode={eval_packing_mode!r}; "
-            "expected packed/independent/shared_prefix_fork/shared_state_isolated"
+            "expected packed/independent/shared_prefix_fork/batched_prefix_fork/shared_state_isolated"
         )
 
     model.eval()
@@ -921,12 +935,13 @@ def predict_qwen4_clef_rows_detailed(
             "cache_fallback_rows": 0,
         }
 
-    # mode in ("shared_prefix_fork", "shared_state_isolated"): unbatched bs=1 per row (zero batch padding leaks).
+    # mode in ("shared_prefix_fork", "batched_prefix_fork", "shared_state_isolated"): unbatched bs=1 per row.
     out_probs = [[] for _ in packed_rows]
     out_logits = [[] for _ in packed_rows]
     row_ms = []
     row_paths: list[str] = []
     actual_forked_rows = 0
+    actual_batched_forked_rows = 0
     actual_isolated_rows = 0
     single_q_rows = 0
     cache_fallback_rows = 0
@@ -949,8 +964,10 @@ def predict_qwen4_clef_rows_detailed(
             single_q_rows += 1
             continue
 
+        prompt_style = str(getattr(cfg, "prompt_style", "clef_legacy") or "clef_legacy")
         prep = prepare_qwen4_shared_prefix_row(
-            processor, row, max_state_chars=0, max_seq_len=max_seq_len, on_overflow="error"
+            processor, row, max_state_chars=0, max_seq_len=max_seq_len, on_overflow="error",
+            prompt_style=prompt_style,
         )
         dev_prefix = move_model_inputs(prep["prefix_inputs"], device)
         dev_suffixes = [move_model_inputs(s, device) for s in prep["suffix_inputs_list"]]
@@ -958,11 +975,20 @@ def predict_qwen4_clef_rows_detailed(
             {**b, "model_inputs": move_model_inputs(b["model_inputs"], device)}
             for b in prep["independent_batches"]
         ]
-        fwd_fn = (
-            model.forward_shared_state_isolated
-            if mode == "shared_state_isolated"
-            else model.forward_shared_prefix_fork
-        )
+        if mode == "batched_prefix_fork":
+            fwd_fn = model.forward_batched_prefix_fork
+        elif mode == "shared_state_isolated":
+            fwd_fn = model.forward_shared_state_isolated
+        else:
+            fwd_fn = model.forward_shared_prefix_fork
+        opt_tids = None
+        if cfg is not None and getattr(cfg, "use_lm_head_residual", False):
+            opt_tids = build_option_token_ids_tensor(
+                getattr(processor, "tokenizer", processor),
+                prep["opt_keys"],
+                prep["q_types"],
+                device=device,
+            )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t0 = time.perf_counter()
@@ -975,6 +1001,8 @@ def predict_qwen4_clef_rows_detailed(
                 q_types=prep["q_types"].to(device=device),
                 fallback_to_independent=fallback_to_independent,
                 independent_batches=dev_ind_batches,
+                option_token_ids=opt_tids,
+                anchor_positions=prep.get("anchor_positions"),
             )
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -982,6 +1010,9 @@ def predict_qwen4_clef_rows_detailed(
         if bool(out.get("cache_fallback")):
             cache_fallback_rows += 1
             row_paths.append("fallback_independent")
+        elif mode == "batched_prefix_fork":
+            actual_batched_forked_rows += 1
+            row_paths.append("batched_prefix_fork_actual")
         elif mode == "shared_state_isolated":
             actual_isolated_rows += 1
             row_paths.append("shared_state_isolated_actual")
@@ -1011,6 +1042,7 @@ def predict_qwen4_clef_rows_detailed(
         "row_paths": row_paths,
         "path_latency_summary_ms": _summarize_path_latencies(row_paths, row_ms, packed_rows),
         "actual_forked_rows": actual_forked_rows,
+        "actual_batched_forked_rows": actual_batched_forked_rows,
         "actual_isolated_rows": actual_isolated_rows,
         "single_q_rows": single_q_rows,
         "cache_fallback_rows": cache_fallback_rows,
@@ -1048,6 +1080,8 @@ def predict_qwen4_clef_rows(
 
 def _build_clef_eval_rows(
     rows: Sequence[Mapping[str, Any]],
+    *,
+    preserve_choice_order: bool = False,
 ) -> tuple[list[dict[str, Any]], list[list[tuple[str, str, list[str] | None]]]]:
     """Convert `fixed-1k` rows into Clef evaluation payloads & subquestion metadata."""
     packed_rows: list[dict[str, Any]] = []
@@ -1081,7 +1115,7 @@ def _build_clef_eval_rows(
                     "question": q_txt,
                     "options": opts,
                     "kind": kind,
-                    "preserve_option_order": kind == "score",
+                    "preserve_option_order": (kind == "score") or (preserve_choice_order and kind == "choice"),
                 }
             )
             r_meta.append((str(qid), kind, score_remap))
@@ -1265,7 +1299,8 @@ def run_qwen4_clef_packing_comparison(
     include_shared_prefix_fork: bool = True,
 ) -> dict[str, Any]:
     """Run matched same-checkpoint `packed` vs `independent` vs `shared_prefix_fork` control."""
-    packed_rows, meta_rows = _build_clef_eval_rows(rows)
+    prompt_style_after = str(getattr(getattr(model, "config", None), "prompt_style", "clef_legacy") or "clef_legacy")
+    packed_rows, meta_rows = _build_clef_eval_rows(rows, preserve_choice_order=(prompt_style_after != "clef_legacy"))
     modes_to_run = ["packed", "independent"]
     if include_shared_prefix_fork:
         modes_to_run.append("shared_prefix_fork")
@@ -1560,7 +1595,8 @@ def _run_after_fixed1k_and_rwv2(
     eval_packing_mode: str = "packed",
 ) -> dict[str, Any]:
     """Evaluate trained Clef head (`0` generated tokens) on `fixed-1k` & `rwv2`."""
-    packed_rows, meta_rows = _build_clef_eval_rows(rows)
+    prompt_style_after = str(getattr(getattr(model, "config", None), "prompt_style", "clef_legacy") or "clef_legacy")
+    packed_rows, meta_rows = _build_clef_eval_rows(rows, preserve_choice_order=(prompt_style_after != "clef_legacy"))
     det_res = predict_qwen4_clef_rows_detailed(
         model,
         processor,
@@ -1607,6 +1643,7 @@ def _run_after_fixed1k_and_rwv2(
         "mode": "after_clef_head",
         "eval_packing_mode": eval_packing_mode,
         "actual_forked_rows": int(det_res.get("actual_forked_rows", 0)),
+        "actual_batched_forked_rows": int(det_res.get("actual_batched_forked_rows", 0)),
         "actual_isolated_rows": int(det_res.get("actual_isolated_rows", 0)),
         "single_q_rows": int(det_res.get("single_q_rows", 0)),
         "cache_fallback_rows": int(det_res.get("cache_fallback_rows", 0)),
@@ -1731,10 +1768,47 @@ def measure_b200_clef_latency(
             },
         )
 
+    def _bench_batched_prefix_fork(row_obj: Mapping[str, Any]) -> dict[str, Any]:
+        prompt_style = str(getattr(getattr(model, "config", None), "prompt_style", "clef_legacy") or "clef_legacy")
+        prep = prepare_qwen4_shared_prefix_row(
+            processor, row_obj, max_state_chars=0, max_seq_len=8192, prompt_style=prompt_style
+        )
+        dev_prefix = move_model_inputs(prep["prefix_inputs"], device)
+        dev_suffixes = [move_model_inputs(s, device) for s in prep["suffix_inputs_list"]]
+        qt = prep["q_types"].to(device=device)
+        opt_tids = (
+            build_option_token_ids_tensor(
+                getattr(processor, "tokenizer", processor),
+                prep["opt_keys"],
+                prep["q_types"],
+                device=device,
+            )
+            if getattr(getattr(model, "config", None), "use_lm_head_residual", False)
+            else None
+        )
+        prefix_len = int(dev_prefix["input_ids"].shape[1])
+        suffix_tokens = sum(int(s["input_ids"].shape[1]) for s in dev_suffixes)
+        return _measure_unbatched(
+            lambda: model.forward_batched_prefix_fork(
+                prefix_inputs=dev_prefix,
+                suffix_inputs_list=dev_suffixes,
+                question_spans=prep["question_spans"],
+                option_spans=prep["option_spans"],
+                q_types=qt,
+                fallback_to_independent=False,
+                option_token_ids=opt_tids,
+                anchor_positions=prep.get("anchor_positions"),
+            ),
+            actual_tokens=prefix_len + suffix_tokens,
+            n_questions=len(prep["question_spans"]),
+            extra={"prefix_tokens": prefix_len, "batched_prefix_fork": True},
+        )
+
     out: dict[str, Any] = {
         "clef_1q": _bench_clef(row_1q),
         "clef_1p9q_single_pass": _bench_clef(row_1p9q),
         "clef_1p9q_shared_state_isolated": _bench_isolated(row_1p9q),
+        "clef_1p9q_batched_prefix_fork": _bench_batched_prefix_fork(row_1p9q),
     }
 
     if include_before_baseline:
@@ -1757,6 +1831,205 @@ def measure_b200_clef_latency(
     return out
 
 
+@torch.inference_mode()
+def run_herb_pro_v2_no_training_gate(
+    backbone: Any,
+    processor: Any,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int = 8192,
+    batch_size: int = 4,
+    prob_tol: float = 2e-3,
+    fork_logit_tol: float = 2e-2,
+    cf_delta_tol: float = 0.05,
+) -> dict[str, Any]:
+    """Fail-closed `<10 min` pre-training gate verifying step-0 `Before` parity & real `Qwen4` fork isolation.
+
+    1) `zero_residual_before_parity`: Construct `HerbQwen4Clef` (`use_lm_head_residual=True`,
+       `alpha_clef_init=0.0`, `tau_lm_init=1.0`, `prompt_style="zero_shot_exact"`) and verify on
+       pinned `fixed-1k` rows (`eval_packing_mode="independent"`, `apply_calibration=False`,
+       `batch_size=1`) exact agreement with native `score_zero_shot_1tok_logprob_batch`.
+    2) `batched_prefix_fork_parity`: Compare real-backbone `forward_batched_prefix_fork` (with
+       `pad_prefix_to_chunk_size=64` and `0`) against `1q independent` across question add/reorder,
+       shortened/longer sibling suffixes, and decisive `[STATE]` counterfactual flips.
+    """
+    from testforge.modeling.herb_qwen4_clef import HerbQwen4Clef, HerbQwen4ClefConfig
+
+    gate_rows = list(rows)
+    if not gate_rows:
+        raise ValueError("run_herb_pro_v2_no_training_gate requires at least 1 fixed1k row")
+
+    # 1) Gate 1: Zero-residual step-0 `alpha_clef=0.0` vs native `Before` baseline.
+    flat_specs: list[dict[str, Any]] = []
+    for row in gate_rows:
+        rid = str(row.get("_evaluation", {}).get("run_id") or row.get("id") or len(flat_specs))
+        st_txt = format_state_text(row.get("state"))
+        for key, qspec in row["questions"].items():
+            opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
+            msgs = build_zero_shot_question_prompt(st_txt, qspec, opt_items)
+            flat_specs.append(
+                {
+                    "rid": rid,
+                    "key": key,
+                    "qtype": qtype,
+                    "option_items": opt_items,
+                    "messages": msgs,
+                }
+            )
+
+    before_lp, _ = score_zero_shot_1tok_logprob_batch(
+        backbone, processor, flat_specs, device=device, batch_size=1
+    )
+    cfg_exact = HerbQwen4ClefConfig.from_backbone_config(
+        backbone.config,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_exact",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.0,
+        tau_lm_init=1.0,
+        use_lora=False,
+    )
+    clef_exact = HerbQwen4Clef(backbone=backbone, config=cfg_exact).eval()
+    clef_exact.head.to(device=device, dtype=torch.float32)
+    clef_exact.alpha_clef.data = clef_exact.alpha_clef.data.to(device=device, dtype=torch.float32)
+    clef_exact.tau_lm.data = clef_exact.tau_lm.data.to(device=device, dtype=torch.float32)
+
+    packed_gate_rows, _meta_gate = _build_clef_eval_rows(gate_rows, preserve_choice_order=True)
+    det_exact = predict_qwen4_clef_rows_detailed(
+        clef_exact,
+        processor,
+        packed_gate_rows,
+        device=device,
+        max_seq_len=max_seq_len,
+        batch_size=1,
+        apply_calibration=False,
+        eval_packing_mode="independent",
+    )
+
+    max_prob_diff = 0.0
+    exact_top1_matches = 0
+    total_qs = 0
+    cursor = 0
+    for row, row_probs in zip(gate_rows, det_exact["probs"]):
+        for q_key, qspec in row["questions"].items():
+            spec = flat_specs[cursor]
+            bef = before_lp[cursor]
+            aft = row_probs[list(row["questions"].keys()).index(q_key)]
+            cursor += 1
+            total_qs += 1
+            if spec["qtype"] == "noul":
+                b_true = float(bef["probs_by_canonical"].get(True, 0.5))
+                a_true = float(aft.get("true", 0.5))
+                max_prob_diff = max(max_prob_diff, abs(b_true - a_true))
+                if (b_true >= 0.5) == (a_true >= 0.5):
+                    exact_top1_matches += 1
+            else:
+                b_probs = {str(k): float(v) for k, v in bef["probs_by_canonical"].items()}
+                for k, bv in b_probs.items():
+                    max_prob_diff = max(max_prob_diff, abs(bv - float(aft.get(k, 0.0))))
+                b_top = max(b_probs.keys(), key=lambda kk: b_probs[kk])
+                a_top = max(aft.keys(), key=lambda kk: aft[kk])
+                if str(b_top) == str(a_top):
+                    exact_top1_matches += 1
+
+    gate1_ok = (exact_top1_matches == total_qs) and (max_prob_diff <= float(prob_tol))
+
+    # 2) Gate 2: Real-backbone `forward_batched_prefix_fork` vs `1q independent`.
+    cfg_shared = HerbQwen4ClefConfig.from_backbone_config(
+        backbone.config,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.0,
+        tau_lm_init=1.0,
+        use_lora=False,
+    )
+    clef_shared = HerbQwen4Clef(backbone=backbone, config=cfg_shared).eval()
+    clef_shared.head.to(device=device, dtype=torch.float32)
+    clef_shared.alpha_clef.data = clef_shared.alpha_clef.data.to(device=device, dtype=torch.float32)
+    clef_shared.tau_lm.data = clef_shared.tau_lm.data.to(device=device, dtype=torch.float32)
+
+    q_short = {"qid": "q_short", "question": "Is node healthy?", "options": {"false": "No", "true": "Yes"}, "kind": "noul"}
+    q_med = {"qid": "q_med", "question": "Which traffic lane handles requests?", "options": {"a": "Primary", "b": "Secondary", "c": "Hold"}, "kind": "choice"}
+    q_long = {
+        "qid": "q_long",
+        "question": "Given detailed operational posture telemetry, select recommended action across primary cluster shards and secondary overflow nodes.",
+        "options": {"a": "Keep nominal traffic routing unchanged", "b": "Shed 25 percent non-critical traffic immediately", "c": "Initiate full failover to backup region", "d": "Escalate to SRE incident commander"},
+        "kind": "choice",
+    }
+    st_nominal = "Cluster telemetry report: latency=11ms, packet_loss=0.00%, node_health=NOMINAL, failover=INACTIVE, error_rate=0."
+    st_critical = "Cluster telemetry report: latency=980ms, packet_loss=48.50%, node_health=CRITICAL_OUTAGE, failover=REQUIRED_NOW, error_rate=95."
+
+    cases = {
+        "base_2q": {"state": st_nominal, "questions": [q_short, q_med]},
+        "add_3q_long_sib": {"state": st_nominal, "questions": [q_short, q_med, q_long]},
+        "reordered_3q": {"state": st_nominal, "questions": [q_long, q_short, q_med]},
+        "counterfactual_3q": {"state": st_critical, "questions": [q_short, q_med, q_long]},
+    }
+    tok = getattr(processor, "tokenizer", processor)
+    fork_details: dict[str, Any] = {}
+    max_fork_diff_all = 0.0
+    fork_top1_ok = True
+
+    def _eval_fork_vs_ind(row_obj: Mapping[str, Any], chunk_sz: int) -> tuple[torch.Tensor, torch.Tensor]:
+        prep = prepare_qwen4_shared_prefix_row(
+            processor, row_obj, max_state_chars=0, max_seq_len=max_seq_len, on_overflow="error",
+            prompt_style="zero_shot_shared",
+        )
+        opt_tids = build_option_token_ids_tensor(tok, prep["opt_keys"], prep["q_types"], device=device)
+        dev_ind = [{**b, "model_inputs": move_model_inputs(b["model_inputs"], device)} for b in prep["independent_batches"]]
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            out_ind = clef_shared.forward_independent(dev_ind, option_token_ids=opt_tids)
+            out_fork = clef_shared.forward_batched_prefix_fork(
+                prefix_inputs=move_model_inputs(prep["prefix_inputs"], device),
+                suffix_inputs_list=[move_model_inputs(s, device) for s in prep["suffix_inputs_list"]],
+                question_spans=prep["question_spans"],
+                option_spans=prep["option_spans"],
+                q_types=prep["q_types"].to(device=device),
+                pad_prefix_to_chunk_size=chunk_sz,
+                option_token_ids=opt_tids,
+                anchor_positions=prep.get("anchor_positions"),
+            )
+        return out_ind["logits"].detach().float().cpu(), out_fork["logits"].detach().float().cpu()
+
+    ind_by_case: dict[str, torch.Tensor] = {}
+    for cname, crow in cases.items():
+        for chunk_sz in (64, 0):
+            l_ind, l_fork = _eval_fork_vs_ind(crow, chunk_sz)
+            ind_by_case[cname] = l_ind
+            diff = float((l_ind - l_fork).abs().max().item()) if l_ind.numel() else 0.0
+            max_fork_diff_all = max(max_fork_diff_all, diff)
+            t1_match = bool(torch.equal(l_ind.argmax(dim=-1), l_fork.argmax(dim=-1)))
+            if not t1_match:
+                fork_top1_ok = False
+            fork_details[f"{cname}_chunk{chunk_sz}"] = {"max_logit_diff": round(diff, 6), "top1_match": t1_match}
+
+    cf_delta = float((ind_by_case["counterfactual_3q"] - ind_by_case["add_3q_long_sib"]).abs().max().item())
+    gate2_ok = fork_top1_ok and (max_fork_diff_all <= float(fork_logit_tol)) and (cf_delta > float(cf_delta_tol))
+
+    return {
+        "schema_version": "herb_pro_v2_no_training_gate_v1",
+        "gate_pass": bool(gate1_ok and gate2_ok),
+        "gate1_zero_residual_before_parity": {
+            "pass": bool(gate1_ok),
+            "n_rows": len(gate_rows),
+            "n_questions": total_qs,
+            "exact_top1_matches": exact_top1_matches,
+            "max_prob_diff": round(max_prob_diff, 6),
+            "prob_tol": float(prob_tol),
+        },
+        "gate2_batched_prefix_fork_parity": {
+            "pass": bool(gate2_ok),
+            "max_logit_diff_vs_1q": round(max_fork_diff_all, 6),
+            "fork_logit_tol": float(fork_logit_tol),
+            "top1_all_match": fork_top1_ok,
+            "counterfactual_state_delta": round(cf_delta, 4),
+            "cases": fork_details,
+        },
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-id", type=str, default=DEFAULT_QWEN4_MODEL_ID)
@@ -1769,7 +2042,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=list(EVAL_PACKING_MODES),
         help=(
             "Multi-question evaluation mode for Clef head: 'packed', 'independent', "
-            "'shared_prefix_fork', 'shared_state_isolated', or 'compare'."
+            "'shared_prefix_fork', 'batched_prefix_fork', 'shared_state_isolated', or 'compare'."
         ),
     )
     p.add_argument(
@@ -1786,6 +2059,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-seq-len", type=int, default=32768)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--skip-latency", action="store_true")
+    p.add_argument(
+        "--no-training-gate",
+        action="store_true",
+        help="Run fail-closed step-0 Before parity & batched_prefix_fork gate and exit 0 (pass) or 3 (fail).",
+    )
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--out-json", type=Path, required=True)
     return p
@@ -1793,7 +2071,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    if args.mode in ("after", "both") and args.clef_ckpt is None:
+    if (not args.no_training_gate) and args.mode in ("after", "both") and args.clef_ckpt is None:
         raise ValueError("--clef-ckpt is required when --mode is 'after' or 'both'")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1813,6 +2091,19 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = args.out_dir.expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.no_training_gate:
+        gate_rep = run_herb_pro_v2_no_training_gate(
+            backbone,
+            processor,
+            rows,
+            device=device,
+            max_seq_len=int(args.max_seq_len),
+            batch_size=int(args.batch_size),
+        )
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(gate_rep, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(gate_rep, indent=2), flush=True)
+        return 0 if gate_rep["gate_pass"] else 3
     report: dict[str, Any] = {
         "schema_version": "qwen4_clef_before_after_scorecard_v1",
         "model_id": args.model_id,
