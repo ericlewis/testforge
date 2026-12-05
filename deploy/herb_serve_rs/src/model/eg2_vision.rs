@@ -588,7 +588,7 @@ pub struct Eg2VisionModel {
     pub config: Eg2VisionConfig,
     pub patch_embedder: Eg2VisionPatchEmbedder,
     pub layers: Vec<Eg2VisionEncoderLayer>,
-    pub embedding_projection: Linear, // embed_vision.embedding_projection [512, 768]
+    pub embedding_projection: Option<Linear>, // embed_vision.embedding_projection [512, 768] (None in graft mode)
     pub standardize_stats: Option<(Tensor, Tensor)>,
     pub rope_theta: f64,
     pub dtype: DType,
@@ -605,13 +605,27 @@ impl Eg2VisionModel {
         )
     }
 
+    /// Load only the `Gemma4VisionModel` encoder tower (used by `Herb150mGe2Graft` which applies
+    /// `vision_proj: ModalityRMSMLPProjector` directly on `pooler_outputs`).
+    pub fn load_tower_only(cfg: &Eg2VisionConfig, vt_vb: VarBuilder) -> Result<Self> {
+        Self::load_inner(cfg, vt_vb, None)
+    }
+
     /// Load `Eg2VisionModel` from explicit vision-tower and projector `VarBuilder` prefixes
-    /// (supports both EG2 `vision_tower`/`embed_vision` and `herb_150m_ge2_graft` `gemma4_vision`/`vision_proj`).
+    /// (supports both EG2 `vision_tower`/`embed_vision` and simple linear `vision_proj`).
     pub fn load_with_tower_and_proj(
         cfg: &Eg2VisionConfig,
         text_hidden_size: usize,
         vt_vb: VarBuilder,
         proj_root_vb: VarBuilder,
+    ) -> Result<Self> {
+        Self::load_inner(cfg, vt_vb, Some((text_hidden_size, proj_root_vb)))
+    }
+
+    fn load_inner(
+        cfg: &Eg2VisionConfig,
+        vt_vb: VarBuilder,
+        proj_spec: Option<(usize, VarBuilder)>,
     ) -> Result<Self> {
         let dtype = vt_vb.dtype();
         let device = vt_vb.device().clone();
@@ -639,16 +653,26 @@ impl Eg2VisionModel {
                 "Initialized native cuBLASLt FP8 E4M3FN Tensor Core weights on EG2 vision encoder"
             );
         }
-        let proj_vb = if proj_root_vb.contains_tensor("embedding_projection.weight") {
-            proj_root_vb.pp("embedding_projection")
-        } else if proj_root_vb.contains_tensor("proj.weight") {
-            proj_root_vb.pp("proj")
-        } else {
-            proj_root_vb
+        let embedding_projection = match proj_spec {
+            Some((text_hidden_size, proj_root_vb)) => {
+                let proj_vb = if proj_root_vb.contains_tensor("embedding_projection.weight") {
+                    proj_root_vb.pp("embedding_projection")
+                } else if proj_root_vb.contains_tensor("proj.weight") {
+                    proj_root_vb.pp("proj")
+                } else {
+                    proj_root_vb
+                };
+                Some(
+                    crate::model::nn_ops::linear_optional_bias(
+                        cfg.hidden_size,
+                        text_hidden_size,
+                        proj_vb,
+                    )
+                    .context("loading EG2 vision embedding_projection / vision_proj")?,
+                )
+            }
+            None => None,
         };
-        let embedding_projection =
-            crate::model::nn_ops::linear_optional_bias(cfg.hidden_size, text_hidden_size, proj_vb)
-                .context("loading EG2 vision embedding_projection / vision_proj")?;
 
         let standardize_stats = if cfg.standardize {
             let bias = vt_vb.get(cfg.hidden_size, "std_bias")?.to_dtype(DType::F32)?;
@@ -744,8 +768,12 @@ impl Eg2VisionModel {
                 pooled = pooled.broadcast_sub(bias)?.broadcast_mul(scale)?;
             }
             let pooled_typed = pooled.to_dtype(self.dtype)?;
-            let normed_for_proj = rms_norm_unscaled(&pooled_typed, self.config.rms_norm_eps)?;
-            let proj_i = self.embedding_projection.forward(&normed_for_proj)?;
+            let proj_i = if let Some(ref emb_proj) = self.embedding_projection {
+                let normed_for_proj = rms_norm_unscaled(&pooled_typed, self.config.rms_norm_eps)?;
+                emb_proj.forward(&normed_for_proj)?
+            } else {
+                pooled_typed.clone()
+            };
 
             pre_pool_patches.push(pre_i);
             pooler_outputs.push(pooled_typed);
