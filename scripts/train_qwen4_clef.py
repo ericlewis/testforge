@@ -47,20 +47,31 @@ from train_eg2_text_kd import (  # noqa: E402
     compute_lr_multiplier,
     load_english_text_kd_corpus,
 )
+from testforge.core.types import TYPE_NOUL  # noqa: E402
+from testforge.eval.di_herb_rust_engine import format_systemone_question  # noqa: E402
 from testforge.modeling.herb_embeddinggemma2 import (  # noqa: E402
     _serialize_state_text,
     move_model_inputs,
+    ordered_option_pairs,
 )
 from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     DEFAULT_QWEN4_MODEL_ID,
     HerbQwen4Clef,
     HerbQwen4ClefConfig,
+    build_option_token_ids_tensor,
     build_qwen4_clef_param_groups,
     load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
     save_qwen4_clef_checkpoint,
 )
 from testforge.training.losses import audit_zero_wd_names, typed_proper_scoring_loss  # noqa: E402
+from testforge.training.qwen4_kd_recipe import (  # noqa: E402
+    add_holdout_firewall_args,
+    build_mandatory_holdout_probe_from_args,
+    build_preflight_audit_report,
+    load_qwen4_kd_parquet_rows,
+    resolve_parquet_files,
+)
 
 
 def _norm_fp_text(text: Any) -> str:
@@ -199,7 +210,175 @@ def filter_items_against_eval_firewall(
     return kept, dropped
 
 
-def compute_qwen4_permutation_js_loss(
+from testforge.training.qwen4_kd_recipe import _extract_row_image_payloads  # noqa: E402
+
+
+def kd_tern_rows_to_clef_items(kd_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Convert PR #46 `load_qwen4_kd_parquet_rows` output into Clef items with zero `cot_trace` leak."""
+    items: list[dict[str, Any]] = []
+    for row in kd_rows:
+        qs = row.get("questions")
+        gs = row.get("gold")
+        if isinstance(qs, str):
+            qs = json.loads(qs)
+        if isinstance(gs, str):
+            gs = json.loads(gs)
+        if not isinstance(qs, Mapping) or not isinstance(gs, Mapping):
+            continue
+        tp_root = row.get("teacher_probs")
+        if isinstance(tp_root, str):
+            tp_root = json.loads(tp_root) if tp_root.strip() else {}
+        if not isinstance(tp_root, Mapping):
+            tp_root = {}
+
+        state_val = row.get("state")
+        row_id = str(row.get("id") or row.get("source_id") or "")
+        src = str(row.get("source") or "qwen4_50k_kd")
+        raw_imgs = row.get("images")
+        imgs: list[Any] = []
+        if isinstance(raw_imgs, (list, tuple)):
+            imgs = [im for im in raw_imgs if im is not None]
+        elif raw_imgs is not None:
+            imgs = [raw_imgs]
+        if not imgs:
+            img_b, img_p, img_bl, img_pl = _extract_row_image_payloads(row)
+            if img_b is not None:
+                imgs.append(img_b)
+            imgs.extend(img_bl)
+            if not imgs:
+                if img_p:
+                    imgs.append(img_p)
+                imgs.extend(img_pl)
+
+        for qid, qspec in qs.items():
+            if not isinstance(qspec, Mapping):
+                continue
+            payload, score_remap = format_systemone_question(qspec)
+            kind = str(payload["type"]).lower()
+            q_txt = _canonical_question_text(payload, fallback_qid=str(qid))
+            if kind == "noul":
+                crit = payload.get("criteria")
+                opts = dict(crit) if isinstance(crit, Mapping) else {"false": "No / False", "true": "Yes / True"}
+                opt_keys = ["false", "true"]
+            elif kind == "score":
+                levels = list(payload["criteria"])
+                opt_keys = list(score_remap) if score_remap is not None else [str(i) for i in range(len(levels))]
+                opts = {k: str(v if v is not None else k) for k, v in zip(opt_keys, levels)}
+            else:
+                pairs = ordered_option_pairs(payload.get("criteria"), kind)
+                opt_keys = [k for k, _ in pairs]
+                opts = dict(pairs)
+
+            raw_g = gs.get(qid)
+            gold_map: dict[str, float] = {}
+            if isinstance(raw_g, Mapping):
+                if "probabilities" in raw_g and isinstance(raw_g["probabilities"], Mapping):
+                    gold_map = {str(k): float(v) for k, v in raw_g["probabilities"].items()}
+                elif any(k in raw_g for k in ("value", "label", "choice", "score")):
+                    val = next(raw_g[k] for k in ("value", "label", "choice", "score") if k in raw_g)
+                    if kind == "noul":
+                        is_t = (
+                            bool(val)
+                            if isinstance(val, bool)
+                            else str(val).strip().lower() in ("true", "yes", "1", "t", "y")
+                        )
+                        tv = 1.0 if is_t else 0.0
+                        gold_map = {"true": tv, "false": 1.0 - tv}
+                    else:
+                        c = str(val).strip()
+                        gold_map = {k: (1.0 if k == c else 0.0) for k in opt_keys}
+                else:
+                    cand = {
+                        str(k): float(v)
+                        for k, v in raw_g.items()
+                        if isinstance(v, (int, float)) and str(k) in set(opt_keys)
+                    }
+                    if cand and sum(max(0.0, v) for v in cand.values()) > 0.0:
+                        gold_map = cand
+            elif isinstance(raw_g, bool) and kind == "noul":
+                tv = 1.0 if raw_g else 0.0
+                gold_map = {"true": tv, "false": 1.0 - tv}
+            elif raw_g is not None:
+                c = str(raw_g).strip()
+                gold_map = {k: (1.0 if k == c else 0.0) for k in opt_keys}
+
+            if not gold_map:
+                continue
+
+            teacher_map: dict[str, float] | None = None
+            raw_tp = tp_root.get(qid)
+            if isinstance(raw_tp, Mapping) and raw_tp:
+                teacher_map = {str(k): float(v) for k, v in raw_tp.items()}
+                # Brief-CoT fallback/label smoothing when teacher probs are sparse/hard
+                tot_t = sum(max(0.0, v) for v in teacher_map.values())
+                if tot_t > 0.0:
+                    teacher_map = {k: max(0.0, v) / tot_t for k, v in teacher_map.items()}
+            elif str(row.get("cot_trace") or "").strip():
+                # Label-smoothed gold fallback if CoT trace existed without soft probs
+                eps = 0.05
+                k_len = max(1, len(opt_keys))
+                teacher_map = {
+                    k: (1.0 - eps) * gold_map.get(k, 0.0) + eps / float(k_len)
+                    for k in opt_keys
+                }
+
+            st_len = len(_serialize_state_text(state_val))
+            item: dict[str, Any] = {
+                "id": f"{row_id}:{qid}" if row_id else str(qid),
+                "source": src,
+                "state": state_val,
+                "question": q_txt,
+                "options": opts,
+                "kind": kind,
+                "gold_map": gold_map,
+                "teacher_map": teacher_map,
+                "approx_chars": st_len + len(q_txt) + sum(len(str(v)) for v in opts.values()),
+                "cot_trace": "",
+            }
+            if imgs:
+                item["images"] = imgs
+            items.append(item)
+    return items
+
+
+def compute_qwen4_lwf_kl_loss(
+    logits: torch.Tensor,
+    lm_logits: torch.Tensor | None,
+    opt_mask: torch.Tensor,
+    q_num_opts: torch.Tensor,
+    *,
+    tau: float = 1.5,
+) -> torch.Tensor:
+    """Learning without Forgetting (LwF) KL anchor toward frozen `lm_head` logprobs `z_lm`."""
+    if lm_logits is None or int(logits.shape[0]) == 0:
+        return logits.sum() * 0.0
+    tau_safe = max(float(tau), 1e-4)
+    q_count = int(logits.shape[0])
+    losses: list[torch.Tensor] = []
+    for qi in range(q_count):
+        k = int(q_num_opts[qi].item())
+        if k >= 2:
+            m = opt_mask[qi, :k]
+            s_i = logits[qi, :k].float().masked_fill(~m, -1e9) / tau_safe
+            t_i = lm_logits[qi, :k].float().detach().masked_fill(~m, -1e9) / tau_safe
+            log_ps = F.log_softmax(s_i, dim=-1)
+            log_pt = F.log_softmax(t_i, dim=-1)
+            pt = log_pt.exp()
+            kl = torch.sum(pt * (log_pt - log_ps)) * (tau_safe * tau_safe)
+            losses.append(kl)
+        elif k == 0:
+            # Canonical binary noul KL anchor
+            ps = torch.sigmoid(logits[qi, 0].float() / tau_safe).clamp(1e-6, 1.0 - 1e-6)
+            pt = torch.sigmoid(lm_logits[qi, 0].float().detach() / tau_safe).clamp(1e-6, 1.0 - 1e-6)
+            kl_bin = (
+                pt * (torch.log(pt) - torch.log(ps))
+                + (1.0 - pt) * (torch.log(1.0 - pt) - torch.log(1.0 - ps))
+            ) * (tau_safe * tau_safe)
+            losses.append(kl_bin)
+    return torch.stack(losses).mean() if losses else logits.sum() * 0.0
+
+
+def compute_qwen4_permutation_consistency_loss(
     model: HerbQwen4Clef,
     processor: Any,
     choice_items: Sequence[Mapping[str, Any]],
@@ -207,8 +386,10 @@ def compute_qwen4_permutation_js_loss(
     device: torch.device,
     rng: random.Random,
     max_seq_len: int,
+    mode: str = "sym_kl",
+    tau: float = 1.0,
 ) -> torch.Tensor:
-    """2-view option-permutation JS consistency aligned strictly by canonical option key."""
+    """2-view option-permutation consistency (`sym_kl` or `js`) aligned by canonical option key."""
     if not choice_items:
         return torch.zeros((), device=device, dtype=torch.float32)
 
@@ -221,8 +402,15 @@ def compute_qwen4_permutation_js_loss(
         view1.append(v1)
         view2.append(v2)
 
-    batch = prepare_qwen4_decision_batch(processor, view1 + view2, max_seq_len=max_seq_len)
+    prompt_style = str(getattr(model.config, "prompt_style", "clef_legacy") or "clef_legacy")
+    batch = prepare_qwen4_decision_batch(processor, view1 + view2, max_seq_len=max_seq_len, prompt_style=prompt_style)
     dev_in = move_model_inputs(batch["model_inputs"], device)
+    tok = getattr(processor, "tokenizer", processor)
+    opt_tids = (
+        build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
+        if model.config.use_lm_head_residual
+        else None
+    )
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
         out = model(
             model_inputs=dev_in,
@@ -230,27 +418,125 @@ def compute_qwen4_permutation_js_loss(
             option_spans=batch["option_spans"],
             q_types=batch["q_types"].to(device=device),
             row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+            anchor_positions=batch.get("anchor_positions"),
         )
     logits = out["logits"].float()
     opt_mask = out["opt_mask"]
     n = len(choice_items)
+    tau_safe = max(float(tau), 1e-4)
 
-    js_vals: list[torch.Tensor] = []
+    vals: list[torch.Tensor] = []
     for i in range(n):
         keys1 = batch["opt_keys"][i]
         keys2 = batch["opt_keys"][n + i]
         k = len(keys1)
         if k < 2:
             continue
-        p1 = F.softmax(logits[i, :k].masked_fill(~opt_mask[i, :k], -1e9), dim=-1)
-        p2_raw = F.softmax(logits[n + i, :k].masked_fill(~opt_mask[n + i, :k], -1e9), dim=-1)
+        log_p1 = F.log_softmax(logits[i, :k].masked_fill(~opt_mask[i, :k], -1e9) / tau_safe, dim=-1)
+        log_p2_raw = F.log_softmax(logits[n + i, :k].masked_fill(~opt_mask[n + i, :k], -1e9) / tau_safe, dim=-1)
         idx_map = {str(ok): j for j, ok in enumerate(keys2)}
-        p2 = torch.stack([p2_raw[idx_map[str(ok)]] for ok in keys1])
-        m = 0.5 * (p1 + p2)
-        kl1 = torch.sum(p1 * (torch.log(p1.clamp_min(1e-8)) - torch.log(m.clamp_min(1e-8))))
-        kl2 = torch.sum(p2 * (torch.log(p2.clamp_min(1e-8)) - torch.log(m.clamp_min(1e-8))))
-        js_vals.append(0.5 * (kl1 + kl2))
-    return torch.stack(js_vals).mean() if js_vals else logits.sum() * 0.0
+        log_p2 = torch.stack([log_p2_raw[idx_map[str(ok)]] for ok in keys1])
+        p1 = log_p1.exp()
+        p2 = log_p2.exp()
+        if mode == "js":
+            m = 0.5 * (p1 + p2)
+            kl1 = torch.sum(p1 * (log_p1 - torch.log(m.clamp_min(1e-8))))
+            kl2 = torch.sum(p2 * (log_p2 - torch.log(m.clamp_min(1e-8))))
+            vals.append(0.5 * (kl1 + kl2))
+        else:
+            # Symmetric KL consistency between original vs permuted option order
+            kl_12 = torch.sum(p1.detach() * (log_p1.detach() - log_p2))
+            kl_21 = torch.sum(p2.detach() * (log_p2.detach() - log_p1))
+            vals.append(0.5 * (kl_12 + kl_21) * (tau_safe * tau_safe))
+    return torch.stack(vals).mean() if vals else logits.sum() * 0.0
+
+
+def compute_qwen4_permutation_js_loss(
+    model: HerbQwen4Clef,
+    processor: Any,
+    choice_items: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    rng: random.Random,
+    max_seq_len: int,
+) -> torch.Tensor:
+    """2-view option-permutation JS consistency aligned strictly by canonical option key."""
+    return compute_qwen4_permutation_consistency_loss(
+        model, processor, choice_items, device=device, rng=rng, max_seq_len=max_seq_len, mode="js"
+    )
+
+
+def compute_qwen4_noul_antisymmetry_loss(
+    model: HerbQwen4Clef,
+    processor: Any,
+    noul_items: Sequence[Mapping[str, Any]],
+    *,
+    device: torch.device,
+    max_seq_len: int,
+    tau: float = 1.0,
+) -> torch.Tensor:
+    """Symmetric binary KL consistency under `noul` polarity flip (swapping true/false criteria)."""
+    if not noul_items:
+        return torch.zeros((), device=device, dtype=torch.float32)
+
+    view1: list[dict[str, Any]] = []
+    view2: list[dict[str, Any]] = []
+    for it in noul_items:
+        opts = it.get("options") if isinstance(it.get("options"), Mapping) else {}
+        t_desc = str(opts.get("true", "True — supported / condition holds"))
+        f_desc = str(opts.get("false", "False — unsupported / condition does not hold"))
+        v1 = dict(it)
+        v1["kind"] = "noul"
+        v1["options"] = {"false": f_desc, "true": t_desc}
+        v2 = dict(it)
+        v2["kind"] = "noul"
+        v2["options"] = {"false": t_desc, "true": f_desc}
+        view1.append(v1)
+        view2.append(v2)
+
+    prompt_style = str(getattr(model.config, "prompt_style", "clef_legacy") or "clef_legacy")
+    batch = prepare_qwen4_decision_batch(processor, view1 + view2, max_seq_len=max_seq_len, prompt_style=prompt_style)
+    dev_in = move_model_inputs(batch["model_inputs"], device)
+    tok = getattr(processor, "tokenizer", processor)
+    opt_tids = (
+        build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
+        if model.config.use_lm_head_residual
+        else None
+    )
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        out = model(
+            model_inputs=dev_in,
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"].to(device=device),
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+            anchor_positions=batch.get("anchor_positions"),
+        )
+    logits = out["logits"].float()
+    opt_mask = out["opt_mask"]
+    n = len(noul_items)
+    tau_safe = max(float(tau), 1e-4)
+    losses: list[torch.Tensor] = []
+    for i in range(n):
+        if int(opt_mask.shape[1]) >= 2 and bool(opt_mask[i, 0].item()) and bool(opt_mask[i, 1].item()):
+            d1 = logits[i, 1] - logits[i, 0]
+            d2 = logits[n + i, 1] - logits[n + i, 0]
+        else:
+            d1 = logits[i, 0]
+            d2 = logits[n + i, 0]
+        p1 = torch.sigmoid(d1 / tau_safe).clamp(1e-6, 1.0 - 1e-6)
+        # Flipping true/false criteria swaps probabilities: P_orig(true) == 1 - P_flipped(true)
+        q2 = torch.sigmoid(-d2 / tau_safe).clamp(1e-6, 1.0 - 1e-6)
+        kl12 = p1.detach() * (torch.log(p1.detach()) - torch.log(q2)) + (1.0 - p1.detach()) * (
+            torch.log(1.0 - p1.detach()) - torch.log(1.0 - q2)
+        )
+        kl21 = q2.detach() * (torch.log(q2.detach()) - torch.log(p1)) + (1.0 - q2.detach()) * (
+            torch.log(1.0 - q2.detach()) - torch.log(1.0 - p1)
+        )
+        losses.append(0.5 * (kl12 + kl21) * (tau_safe * tau_safe))
+    return torch.stack(losses).mean() if losses else logits.sum() * 0.0
 
 
 def compute_qwen4_clef_step_loss(
@@ -268,10 +554,15 @@ def compute_qwen4_clef_step_loss(
     rps_weight: float,
     js_weight: float,
     js_pairs: int,
+    lwf_weight: float = 0.0,
+    tau_lwf: float = 1.5,
+    perm_kl_weight: float = 0.0,
+    noul_flip_weight: float = 0.0,
+    noul_flip_pairs: int = 2,
     backward_scale: float | None = 1.0,
     max_fwd_tokens: int = 16384,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Run one length-guarded forward + head-only backward step (`no_grad` on frozen backbone)."""
+    """Run one length-guarded forward + trainable backward step (head + optional gates/LoRA)."""
     prepped = [
         _maybe_permute_choice_item(it, rng, force=False) if rng.random() < 0.7 else dict(it)
         for it in chunk
@@ -287,6 +578,8 @@ def compute_qwen4_clef_step_loss(
             device=device, rng=rng, max_state_chars=max_state_chars, max_seq_len=max_seq_len,
             beta_kd=beta_kd, tau_kd=tau_kd, brier_weight=brier_weight, rps_weight=rps_weight,
             js_weight=js_weight, js_pairs=js_pairs,
+            lwf_weight=lwf_weight, tau_lwf=tau_lwf, perm_kl_weight=perm_kl_weight,
+            noul_flip_weight=noul_flip_weight, noul_flip_pairs=noul_flip_pairs,
             backward_scale=(None if backward_scale is None else float(backward_scale) * w_l),
             max_fwd_tokens=max_fwd_tokens,
         )
@@ -295,11 +588,14 @@ def compute_qwen4_clef_step_loss(
             device=device, rng=rng, max_state_chars=max_state_chars, max_seq_len=max_seq_len,
             beta_kd=beta_kd, tau_kd=tau_kd, brier_weight=brier_weight, rps_weight=rps_weight,
             js_weight=js_weight, js_pairs=js_pairs,
+            lwf_weight=lwf_weight, tau_lwf=tau_lwf, perm_kl_weight=perm_kl_weight,
+            noul_flip_weight=noul_flip_weight, noul_flip_pairs=noul_flip_pairs,
             backward_scale=(None if backward_scale is None else float(backward_scale) * w_r),
             max_fwd_tokens=max_fwd_tokens,
         )
         return (w_l * l_loss + w_r * r_loss), {k: (w_l * st_l[k] + w_r * st_r[k]) for k in st_l}
 
+    prompt_style = str(getattr(model.config, "prompt_style", "clef_legacy") or "clef_legacy")
     try:
         batch = prepare_qwen4_decision_batch(
             processor,
@@ -307,6 +603,7 @@ def compute_qwen4_clef_step_loss(
             max_state_chars=max_state_chars,
             max_seq_len=max_seq_len,
             on_overflow="truncate_state",
+            prompt_style=prompt_style,
         )
     except ValueError as exc:
         if "exceeds max_seq_len" not in str(exc):
@@ -314,13 +611,28 @@ def compute_qwen4_clef_step_loss(
         if len(chunk) > 1:
             return _split_and_recurse()
         print(f"[warn] skipping single >max_seq_len item ({chunk[0].get('pack_tag', chunk[0].get('source', '?'))}): {exc}", flush=True)
-        return torch.zeros((), device=device, dtype=torch.float32), {"psr": 0.0, "kd": 0.0, "js": 0.0, "kd_frac": 0.0}
+        return torch.zeros((), device=device, dtype=torch.float32), {
+            "psr": 0.0,
+            "kd": 0.0,
+            "js": 0.0,
+            "lwf": 0.0,
+            "perm_kl": 0.0,
+            "noul_flip": 0.0,
+            "kd_frac": 0.0,
+        }
 
     bsz, seq_len = int(batch["model_inputs"]["input_ids"].shape[0]), int(batch["model_inputs"]["input_ids"].shape[1])
 
     if bsz > 1 and (bsz * seq_len) > int(max_fwd_tokens):
         del batch
         return _split_and_recurse()
+
+    tok = getattr(processor, "tokenizer", processor)
+    opt_tids = (
+        build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
+        if model.config.use_lm_head_residual
+        else None
+    )
 
     dev_in = None
     try:
@@ -332,6 +644,8 @@ def compute_qwen4_clef_step_loss(
                 option_spans=batch["option_spans"],
                 q_types=batch["q_types"].to(device=device),
                 row_indices=batch["row_indices"],
+                option_token_ids=opt_tids,
+                anchor_positions=batch.get("anchor_positions"),
             )
     except torch.OutOfMemoryError:
         del batch, dev_in
@@ -363,8 +677,19 @@ def compute_qwen4_clef_step_loss(
     kd = compute_kd_kl_loss(logits, teacher_t, opt_mask, has_teacher, tau=float(tau_kd))
     kd_frac = float(has_teacher.float().mean().item())
     eff_beta = float(beta_kd) * kd_frac
-    main_loss = (1.0 - eff_beta) * psr + eff_beta * kd
-    stats = {"psr": float(psr.item()), "kd": float(kd.item()), "js": 0.0, "kd_frac": kd_frac}
+    lwf = compute_qwen4_lwf_kl_loss(
+        logits, out.get("lm_logits"), opt_mask, out["q_num_opts"], tau=float(tau_lwf)
+    )
+    main_loss = (1.0 - eff_beta) * psr + eff_beta * kd + float(lwf_weight) * lwf
+    stats = {
+        "psr": float(psr.item()),
+        "kd": float(kd.item()),
+        "js": 0.0,
+        "lwf": float(lwf.item()),
+        "perm_kl": 0.0,
+        "noul_flip": 0.0,
+        "kd_frac": kd_frac,
+    }
 
     if backward_scale is not None:
         (main_loss * float(backward_scale)).backward()
@@ -372,29 +697,61 @@ def compute_qwen4_clef_step_loss(
     else:
         total = main_loss
 
-    if float(js_weight) > 0.0 and int(js_pairs) > 0:
+    # Option-order permutation consistency (JS or symmetric KL)
+    use_perm = (float(js_weight) > 0.0 or float(perm_kl_weight) > 0.0) and int(js_pairs) > 0
+    if use_perm:
         cands_c = [it for it in chunk if it["kind"] == "choice" and len(it["options"]) >= 2 and int(it.get("approx_chars", 0)) <= 4000][: int(js_pairs)]
         cands_s = [it for it in chunk if it["kind"] in ("score", "noul") and isinstance(it.get("state"), Mapping) and len(it["state"]) >= 2 and int(it.get("approx_chars", 0)) <= 4000][: max(1, int(js_pairs) // 2)]
         cands = cands_c + cands_s
         if cands:
             for js_i in range(0, len(cands), 2):
                 sub = cands[js_i : js_i + 2]
+                sub_w = float(len(sub)) / float(len(cands))
+                aux_terms: list[torch.Tensor] = []
                 try:
-                    l_js = compute_qwen4_permutation_js_loss(
-                        model, processor, sub, device=device, rng=rng, max_seq_len=max_seq_len
-                    )
+                    if float(js_weight) > 0.0:
+                        l_js = compute_qwen4_permutation_consistency_loss(
+                            model, processor, sub, device=device, rng=rng, max_seq_len=max_seq_len, mode="js"
+                        )
+                        stats["js"] += float(l_js.item()) * sub_w
+                        aux_terms.append(float(js_weight) * sub_w * l_js)
+                    if float(perm_kl_weight) > 0.0:
+                        l_pkl = compute_qwen4_permutation_consistency_loss(
+                            model, processor, sub, device=device, rng=rng, max_seq_len=max_seq_len, mode="sym_kl"
+                        )
+                        stats["perm_kl"] += float(l_pkl.item()) * sub_w
+                        aux_terms.append(float(perm_kl_weight) * sub_w * l_pkl)
                 except ValueError as exc:
                     if "exceeds max_seq_len" in str(exc):
                         continue
                     raise
-                sub_w = float(len(sub)) / float(len(cands))
-                stats["js"] += float(l_js.item()) * sub_w
-                scaled_js = float(js_weight) * sub_w * l_js
+                if aux_terms:
+                    aux_loss = sum(aux_terms)
+                    if backward_scale is not None:
+                        (aux_loss * float(backward_scale)).backward()
+                        total = total + aux_loss.detach()
+                    else:
+                        total = total + aux_loss
+
+    # Polarity-flip antisymmetry consistency for noul verifiers
+    if float(noul_flip_weight) > 0.0 and int(noul_flip_pairs) > 0:
+        noul_cands = [it for it in chunk if it["kind"] == "noul" and int(it.get("approx_chars", 0)) <= 4000][: int(noul_flip_pairs)]
+        if noul_cands:
+            try:
+                l_nf = compute_qwen4_noul_antisymmetry_loss(
+                    model, processor, noul_cands, device=device, max_seq_len=max_seq_len
+                )
+                stats["noul_flip"] = float(l_nf.item())
+                scaled_nf = float(noul_flip_weight) * l_nf
                 if backward_scale is not None:
-                    (scaled_js * float(backward_scale)).backward()
-                    total = total + scaled_js.detach()
+                    (scaled_nf * float(backward_scale)).backward()
+                    total = total + scaled_nf.detach()
                 else:
-                    total = total + scaled_js
+                    total = total + scaled_nf
+            except ValueError as exc:
+                if "exceeds max_seq_len" not in str(exc):
+                    raise
+
     return total, stats
 
 
@@ -433,10 +790,12 @@ def _record_ckpt_hashes(ckpt_dir: Path) -> dict[str, str]:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-id", type=str, default=DEFAULT_QWEN4_MODEL_ID)
-    p.add_argument("--data-root", type=Path, required=True)
-    p.add_argument("--fixed1k", type=Path, default=None, help="Path to fixed-1k.jsonl(.gz) for firewall exclusion.")
-    p.add_argument("--blocked-manifest", type=Path, action="append", default=[])
-    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--data-root", type=Path, default=None, help="Optional legacy text-KD JSONL/parquet root directory.")
+    p.add_argument("--kd-parquet", action="append", default=[], help="PR #46 QWEN4_KD_PARQUET_SCHEMA parquet path/glob (e.g. qwen4_35b_a3b_text_25k.parquet, vqa_25k.parquet).")
+    p.add_argument("--disagreement-policy", type=str, default="wclip", choices=["wclip", "keep_all", "require_agree", "gold_fallback"])
+    p.add_argument("--min-valid-mass", type=float, default=0.95)
+    add_holdout_firewall_args(p)
+    p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--bucket-uri", type=str, default="")
     p.add_argument("--init-clef-ckpt", type=Path, default=None, help="Optional saved Clef head checkpoint dir to resume from.")
     p.add_argument("--start-step", type=int, default=0, help="Resume step counter (continues from start_step + 1 through --steps).")
@@ -451,6 +810,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-batch-tokens", type=int, default=12288)
     p.add_argument("--max-fwd-tokens", type=int, default=16384)
     p.add_argument("--lr-head", type=float, default=4.0e-4)
+    p.add_argument("--lora-lr", type=float, default=1.0e-4)
     p.add_argument("--lr-schedule", type=str, default="wsd", choices=["wsd", "cosine"])
     p.add_argument("--min-lr-ratio", type=float, default=0.10)
     p.add_argument("--warmup-steps", type=int, default=120)
@@ -461,10 +821,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rps-weight", type=float, default=0.25)
     p.add_argument("--js-weight", type=float, default=0.35)
     p.add_argument("--js-pairs", type=int, default=4)
+    p.add_argument("--lwf-weight", type=float, default=0.0)
+    p.add_argument("--tau-lwf", type=float, default=1.5)
+    p.add_argument("--perm-kl-weight", type=float, default=0.0)
+    p.add_argument("--noul-flip-weight", type=float, default=0.0)
+    p.add_argument("--noul-flip-pairs", type=int, default=2)
     p.add_argument("--head-width", type=int, default=768)
     p.add_argument("--sab-heads", type=int, default=8)
     p.add_argument("--sab-ffn", type=int, default=1536)
     p.add_argument("--per-type-scalar-mix", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--hook-layer-scope", type=str, default="qsa", choices=["qsa", "all_upper", "all"])
+    p.add_argument(
+        "--prompt-style",
+        type=str,
+        default="auto",
+        choices=["auto", "clef_legacy", "zero_shot_shared", "zero_shot_exact"],
+        help="Prompt formatting style (`auto` picks `zero_shot_shared` when --use-lm-head-residual is set).",
+    )
+    p.add_argument("--use-lm-head-residual", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--alpha-clef-init", type=float, default=0.0)
+    p.add_argument("--tau-lm-init", type=float, default=1.0)
+    p.add_argument("--use-lora", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--lora-r", type=int, default=16)
+    p.add_argument("--lora-alpha", type=float, default=32.0)
+    p.add_argument("--lora-layer-min", type=int, default=None)
     p.add_argument("--longctx-repeat", type=int, default=2)
     p.add_argument("--high-k-repeat", type=int, default=2)
     p.add_argument("--include-herb380-v2", action=argparse.BooleanOptionalAction, default=True)
@@ -479,15 +859,74 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.preflight_audit:
+        fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        unprotected = bool(args.allow_unprotected_no_firewall)
+        gate_failures: list[str] = []
+        input_files: list[str] = []
+        kd_audit_pf: dict[str, Any] | None = None
+        if args.kd_parquet:
+            if resolve_parquet_files(args.kd_parquet):
+                kd_rows_pf, kd_audit_pf = load_qwen4_kd_parquet_rows(
+                    args.kd_parquet,
+                    modality=None,
+                    disagreement_policy=str(args.disagreement_policy),
+                    min_valid_mass=float(args.min_valid_mass),
+                    blocked_eval_index=fw_probe,
+                    blocked_ids=args.blocked_id,
+                    blocked_hashes=args.blocked_hash,
+                )
+                input_files.extend(kd_audit_pf["files"])
+                if not kd_rows_pf:
+                    gate_failures.append("zero_kd_rows_survived_exclusion")
+            elif not unprotected:
+                raise FileNotFoundError(f"No Parquet files matched --kd-parquet: {args.kd_parquet}")
+            else:
+                gate_failures.append("missing_kd_parquet_files")
+        else:
+            gate_failures.append("missing_kd_parquet_files")
+
+        report = build_preflight_audit_report(
+            entry_point="scripts/train_qwen4_clef.py",
+            input_files=input_files,
+            firewall_registries=fw_registries,
+            stream_audits={"kd": kd_audit_pf},
+            allow_unprotected_no_firewall=unprotected,
+            gate_failure_reasons=gate_failures,
+        )
+        if args.out_dir is not None:
+            out_pf = Path(args.out_dir).expanduser()
+            out_pf.mkdir(parents=True, exist_ok=True)
+            (out_pf / "preflight_audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        return 0 if report["gate_pass"] else 2
+
+    if args.out_dir is None:
+        raise ValueError("--out-dir is required unless --preflight-audit is set")
+    if args.data_root is None and not args.kd_parquet:
+        raise ValueError("Provide --data-root and/or --kd-parquet")
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     rng = random.Random(int(args.seed))
     torch.manual_seed(int(args.seed))
 
-    sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
-        fixed1k_path=args.fixed1k,
-        blocked_manifests=args.blocked_manifest,
-    )
+    if bool(args.allow_unprotected_no_firewall):
+        fw_probe = None
+        sq_hashes, id_hashes, fw_counts = set(), set(), {"unprotected_override": 1}
+    elif args.kd_parquet:
+        fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
+            fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
+            blocked_manifests=args.blocked_manifest,
+        )
+        fw_counts["holdout_registries"] = len(fw_registries)
+    else:
+        fw_probe = None
+        sq_hashes, id_hashes, fw_counts = collect_qwen4_blocked_sq_hashes(
+            fixed1k_path=(args.fixed1k if args.fixed1k and Path(args.fixed1k).expanduser().is_file() else None),
+            blocked_manifests=args.blocked_manifest,
+        )
 
     from transformers import AutoConfig, AutoProcessor, Qwen4MoeForConditionalGeneration
 
@@ -507,6 +946,9 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"Resume Clef checkpoint directory not found: {ckpt_dir}")
         model, _ = load_qwen4_clef_checkpoint(ckpt_dir, backbone=backbone, device=device)
     else:
+        eff_prompt_style = str(args.prompt_style)
+        if eff_prompt_style == "auto":
+            eff_prompt_style = "zero_shot_shared" if bool(args.use_lm_head_residual) else "clef_legacy"
         clef_cfg = HerbQwen4ClefConfig.from_backbone_config(
             bb_cfg,
             backbone_model_id=args.model_id,
@@ -515,35 +957,75 @@ def main(argv: list[str] | None = None) -> int:
             sab_ffn=int(args.sab_ffn),
             per_type_scalar_mix=bool(args.per_type_scalar_mix),
             max_seq_len=int(args.max_seq_len),
+            hook_layer_scope=str(args.hook_layer_scope),
+            prompt_style=eff_prompt_style,
+            use_lm_head_residual=bool(args.use_lm_head_residual),
+            alpha_clef_init=float(args.alpha_clef_init),
+            tau_lm_init=float(args.tau_lm_init),
+            use_lora=bool(args.use_lora),
+            lora_r=int(args.lora_r),
+            lora_alpha=float(args.lora_alpha),
+            lora_layer_min=args.lora_layer_min,
         )
         model = HerbQwen4Clef(backbone=backbone, config=clef_cfg)
     model.head.to(device=device, dtype=torch.float32)
+    if model.alpha_clef is not None:
+        model.alpha_clef.data = model.alpha_clef.data.to(device=device, dtype=torch.float32)
+    if model.tau_lm is not None:
+        model.tau_lm.data = model.tau_lm.data.to(device=device, dtype=torch.float32)
 
     p_counts = model.param_counts()
-    if p_counts["backbone_trainable"] != 0:
-        raise AssertionError(f"Expected 0 trainable backbone params, got {p_counts}")
+    if p_counts["backbone_base_trainable"] != 0:
+        raise AssertionError(f"Expected 0 trainable base backbone params, got {p_counts}")
 
-    param_groups = build_qwen4_clef_param_groups(model, lr_head=float(args.lr_head), weight_decay=float(args.weight_decay))
+    param_groups = build_qwen4_clef_param_groups(
+        model,
+        lr_head=float(args.lr_head),
+        lr_lora=float(args.lora_lr),
+        weight_decay=float(args.weight_decay),
+    )
     if audit_zero_wd_names(param_groups):
         raise AssertionError("Zero-WD audit failed")
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), eps=1e-6)
 
-    items, source_counts = load_english_text_kd_corpus(
-        args.data_root.expanduser(),
-        rng=rng,
-        rank=0,
-        world_size=1,
-        max_per_source=int(args.max_per_source),
-        max_state_chars=int(args.max_state_chars),
-        filter_english=not bool(args.include_non_english),
-        include_herb380_v2=bool(args.include_herb380_v2),
-        require_kd=not bool(args.allow_non_kd),
-        longctx_repeat=int(args.longctx_repeat),
-        high_k_repeat=int(args.high_k_repeat),
-    )
+    items: list[dict[str, Any]] = []
+    source_counts: dict[str, int] = {}
+    if args.data_root is not None:
+        d_items, d_counts = load_english_text_kd_corpus(
+            args.data_root.expanduser(),
+            rng=rng,
+            rank=0,
+            world_size=1,
+            max_per_source=int(args.max_per_source),
+            max_state_chars=int(args.max_state_chars),
+            filter_english=not bool(args.include_non_english),
+            include_herb380_v2=bool(args.include_herb380_v2),
+            require_kd=not bool(args.allow_non_kd),
+            longctx_repeat=int(args.longctx_repeat),
+            high_k_repeat=int(args.high_k_repeat),
+        )
+        items.extend(d_items)
+        source_counts.update(d_counts)
+
+    if args.kd_parquet:
+        kd_rows, kd_audit = load_qwen4_kd_parquet_rows(
+            args.kd_parquet,
+            modality=None,
+            disagreement_policy=str(args.disagreement_policy),
+            min_valid_mass=float(args.min_valid_mass),
+            blocked_eval_index=fw_probe,
+            blocked_ids=args.blocked_id,
+            blocked_hashes=args.blocked_hash,
+        )
+        pq_items = kd_tern_rows_to_clef_items(kd_rows)
+        items.extend(pq_items)
+        source_counts["kd_parquet_rows"] = len(kd_rows)
+        source_counts["kd_parquet_items"] = len(pq_items)
+        source_counts["kd_parquet_dropped"] = int(kd_audit.get("dropped_total", 0))
+
     items, fw_dropped = filter_items_against_eval_firewall(items, sq_hashes=sq_hashes, id_hashes=id_hashes)
     if not items:
-        raise RuntimeError(f"Zero training items left after loading from {args.data_root}")
+        raise RuntimeError("Zero training items left after loading and firewall exclusion")
 
     out_dir = args.out_dir.expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -564,7 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
     b_idx = 0
     t0 = time.perf_counter()
     model.train()
-    trainable_params = [p for p in model.head.parameters() if p.requires_grad]
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     ckpt_hashes: dict[str, dict[str, str]] = {}
     completed_steps = start_step
     stopped_early = False
@@ -578,7 +1060,7 @@ def main(argv: list[str] | None = None) -> int:
             pg["lr"] = float(pg["base_lr"]) * mult
 
         optimizer.zero_grad(set_to_none=True)
-        agg = {"psr": 0.0, "kd": 0.0, "js": 0.0, "kd_frac": 0.0}
+        agg = {"psr": 0.0, "kd": 0.0, "js": 0.0, "lwf": 0.0, "perm_kl": 0.0, "noul_flip": 0.0, "kd_frac": 0.0}
         accum = max(1, int(args.grad_accum))
         for _ in range(accum):
             if b_idx >= len(batches):
@@ -594,6 +1076,9 @@ def main(argv: list[str] | None = None) -> int:
                 device=device, rng=rng, max_state_chars=int(args.max_state_chars), max_seq_len=int(args.max_seq_len),
                 beta_kd=float(args.beta_kd), tau_kd=float(args.tau_kd), brier_weight=float(args.brier_weight),
                 rps_weight=float(args.rps_weight), js_weight=float(args.js_weight), js_pairs=int(args.js_pairs),
+                lwf_weight=float(args.lwf_weight), tau_lwf=float(args.tau_lwf),
+                perm_kl_weight=float(args.perm_kl_weight), noul_flip_weight=float(args.noul_flip_weight),
+                noul_flip_pairs=int(args.noul_flip_pairs),
                 backward_scale=1.0 / float(accum), max_fwd_tokens=int(args.max_fwd_tokens),
             )
             for k in agg:
@@ -612,6 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[qwen4_clef] step {step}/{args.steps} lr={optimizer.param_groups[0]['lr']:.2e} "
                 f"psr={agg['psr']:.4f} kd={agg['kd']:.4f} js={agg['js']:.4f} "
+                f"lwf={agg['lwf']:.4f} pkl={agg['perm_kl']:.4f} nflip={agg['noul_flip']:.4f} "
                 f"kd_frac={agg['kd_frac']:.2f} ({rate:.3f} step/s, elapsed={elapsed:.0f}s, eta={eta:.0f}s)",
                 flush=True,
             )

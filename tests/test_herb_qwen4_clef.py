@@ -26,6 +26,7 @@ from eval_qwen4_clef_fixed1k import (  # noqa: E402
     measure_b200_clef_latency,
     predict_qwen4_clef_rows,
     predict_qwen4_clef_rows_detailed,
+    run_herb_pro_v2_no_training_gate,
     run_qwen4_clef_packing_comparison,
     score_zero_shot_1tok_logprob_batch,
 )
@@ -34,10 +35,13 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     DEFAULT_QWEN4_QSA_LAYERS,
     HerbQwen4Clef,
     HerbQwen4ClefConfig,
+    broadcast_qwen4_cache,
+    build_option_token_ids_tensor,
     build_qwen4_clef_param_groups,
     build_shared_state_isolated_attention_mask,
     build_shared_state_isolated_position_ids,
     clone_qwen4_cache,
+    compute_option_logprobs_from_vocab_logits,
     load_qwen4_clef_checkpoint,
     prepare_qwen4_decision_batch,
     prepare_qwen4_shared_prefix_row,
@@ -49,9 +53,15 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
 from testforge.training.losses import audit_zero_wd_names, typed_proper_scoring_loss  # noqa: E402
 from train_eg2_text_kd import load_english_text_kd_corpus  # noqa: E402
 from train_qwen4_clef import (  # noqa: E402
+    build_arg_parser as build_train_arg_parser,
     collect_qwen4_blocked_sq_hashes,
     compute_qwen4_clef_step_loss,
+    compute_qwen4_lwf_kl_loss,
+    compute_qwen4_noul_antisymmetry_loss,
+    compute_qwen4_permutation_consistency_loss,
     filter_items_against_eval_firewall,
+    kd_tern_rows_to_clef_items,
+    main as train_qwen4_clef_main,
 )
 
 
@@ -203,13 +213,30 @@ class _MockQwen4Processor:
     def __init__(self) -> None:
         self.tokenizer = _MockTiktokenTokenizer()
 
-    def apply_chat_template(self, convs: list[list[dict[str, Any]]], tokenize: bool = True, return_dict: bool = True, padding: bool = True, **_kw: Any) -> dict[str, torch.Tensor]:
+    def apply_chat_template(
+        self,
+        convs: list[list[dict[str, Any]]],
+        tokenize: bool = True,
+        return_dict: bool = True,
+        padding: bool = True,
+        add_generation_prompt: bool = False,
+        **_kw: Any,
+    ) -> dict[str, torch.Tensor]:
         texts = []
         for msgs in convs:
             parts = []
-            for part in msgs[-1]["content"]:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    parts.append(part["text"])
+            for m in msgs:
+                role = m.get("role", "msg")
+                c = m.get("content")
+                if isinstance(c, str):
+                    parts.append(f"[{role}]{c}\n")
+                elif isinstance(c, list):
+                    txt = "".join(
+                        part["text"] for part in c if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                    parts.append(f"[{role}]{txt}\n")
+            if add_generation_prompt:
+                parts.append("<asst>")
             texts.append("".join(parts))
         return self.tokenizer(texts, padding=padding, return_tensors="pt")
 
@@ -875,6 +902,7 @@ class _HybridCausalQwen4LanguageModel(nn.Module):
 
         self.call_log.append(
             {
+                "bsz": int(bsz),
                 "seq_len": int(seq_len),
                 "has_cache": past_len > 0,
                 "past_len": int(past_len),
@@ -2062,3 +2090,518 @@ def test_eval_shared_state_isolated_mode_and_latency_harness(tmp_path: Path) -> 
     assert iso_lat["prefix_tokens"] > 0
     assert iso_lat["actual_tokens"] > lat_report["clef_1q"]["actual_tokens"]
     assert iso_lat["p50_ms"] > 0.0 and iso_lat["p95_ms"] >= iso_lat["p50_ms"]
+
+
+def test_herb_pro_v2_lm_head_residual_step0_exact_match_and_save_load(tmp_path: Path) -> None:
+    torch.manual_seed(11)
+    bb = _HybridCausalQwen4ForConditionalGeneration()
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.0,
+        tau_lm_init=1.0,
+    )
+    assert cfg.hook_layer_scope == "all_upper"
+    assert cfg.qsa_layer_indices == list(range(20, 40))
+
+    clef = HerbQwen4Clef(backbone=bb, config=cfg).eval()
+    assert float(clef.alpha_clef.item()) == 0.0
+    assert float(clef.tau_lm.item()) == 1.0
+
+    proc = _MockQwen4Processor()
+    rows = [
+        {
+            "state": "Router telemetry shows node-3 thermal headroom at 12C.",
+            "question": "Select thermal posture",
+            "options": {"a": "Hold steady", "b": "Throttle 10%", "c": "Failover"},
+            "kind": "choice",
+        },
+        {
+            "state": "Router telemetry shows node-3 thermal headroom at 12C.",
+            "question": "Is node-3 overheating right now?",
+            "options": {"false": "No / False", "true": "Yes / True"},
+            "kind": "noul",
+        },
+    ]
+    batch = prepare_qwen4_decision_batch(proc, rows, max_seq_len=2048)
+    opt_tids = build_option_token_ids_tensor(proc.tokenizer, batch["opt_keys"], batch["q_types"])
+
+    with torch.inference_mode():
+        # Reference exact raw `lm_head` option-token logprobs at final option span anchor
+        bb_out = bb(input_ids=batch["model_inputs"]["input_ids"], attention_mask=batch["model_inputs"]["attention_mask"])
+        anchors = [max(0, os_list[-1][1] - 1) for os_list in batch["option_spans"]]
+        anchor_logits = torch.stack([bb_out.logits[ri, pos] for ri, pos in zip(batch["row_indices"], anchors)], dim=0)
+        q_mask = torch.zeros((len(rows), int(opt_tids.shape[1])), dtype=torch.bool)
+        for qi, keys in enumerate(batch["opt_keys"]):
+            q_mask[qi, : len(keys)] = True
+        ref_lm_lp = compute_option_logprobs_from_vocab_logits(anchor_logits, opt_tids, q_mask, batch["q_types"])
+
+        out0 = clef(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+        )
+        for qi, keys in enumerate(batch["opt_keys"]):
+            k = len(keys)
+            diff = (out0["logits"][qi, :k] - ref_lm_lp[qi, :k]).abs().max().item()
+            assert diff < 1e-6, f"Step-0 residual init must match raw lm_head exactly, got max diff {diff}"
+            assert torch.allclose(out0["lm_logits"][qi, :k], ref_lm_lp[qi, :k], atol=1e-6)
+
+        with torch.no_grad():
+            clef.alpha_clef.fill_(0.75)
+            clef.tau_lm.fill_(0.9)
+        out_fused = clef(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+        )
+
+    ckpt_dir = tmp_path / "clef_res_ckpt"
+    save_qwen4_clef_checkpoint(clef, ckpt_dir, extra_meta={"step": 1})
+    bb2 = _HybridCausalQwen4ForConditionalGeneration()
+    bb2.load_state_dict(bb.state_dict())
+    clef2, cfg2 = load_qwen4_clef_checkpoint(ckpt_dir, backbone=bb2)
+    assert cfg2.meta["step"] == 1 if hasattr(cfg2, "meta") else cfg2["meta"]["step"] == 1
+    assert abs(float(clef2.alpha_clef.item()) - 0.75) < 1e-6
+    assert abs(float(clef2.tau_lm.item()) - 0.9) < 1e-6
+    with torch.inference_mode():
+        out_reloaded = clef2.eval()(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+        )
+    assert torch.allclose(out_fused["logits"], out_reloaded["logits"], atol=1e-6)
+
+
+def test_herb_pro_v2_targeted_lora_gradients_and_zero_wd_audit(tmp_path: Path) -> None:
+    torch.manual_seed(17)
+    bb_base = _HybridCausalQwen4ForConditionalGeneration()
+    bb = _HybridCausalQwen4ForConditionalGeneration()
+    bb.load_state_dict(bb_base.state_dict())
+
+    cfg_no_lora = HerbQwen4ClefConfig.from_backbone_config(
+        bb_base.config, head_width=24, sab_heads=4, sab_ffn=48, hook_layer_scope="all_upper", use_lora=False
+    )
+    cfg_lora = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        use_lm_head_residual=True,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=36,
+    )
+    clef_no_lora = HerbQwen4Clef(backbone=bb_base, config=cfg_no_lora).eval()
+    clef = HerbQwen4Clef(backbone=bb, config=cfg_lora)
+    clef.head.load_state_dict(clef_no_lora.head.state_dict(), strict=False)
+
+    counts = clef.param_counts()
+    assert counts["backbone_lora_trainable"] > 0
+    assert counts["head_trainable"] > 0
+    assert counts["backbone_trainable"] == 0
+    assert counts["backbone_total"] > counts["backbone_lora_trainable"]
+    # Ensure base weights remain strictly frozen while LoRA A/B are trainable
+    for name, p in bb.named_parameters():
+        if name.endswith(".lora_A") or name.endswith(".lora_B"):
+            assert p.requires_grad, name
+        else:
+            assert not p.requires_grad, name
+
+    proc = _MockQwen4Processor()
+    row = {
+        "state": "Disk queue latency jumped to 95ms on shard-2.",
+        "question": "Should shard-2 shed background compaction?",
+        "options": {"a": "Yes", "b": "No", "c": "Delay 5m"},
+        "kind": "choice",
+    }
+    batch = prepare_qwen4_decision_batch(proc, [row], max_seq_len=2048)
+    opt_tids = build_option_token_ids_tensor(proc.tokenizer, batch["opt_keys"], batch["q_types"])
+
+    # Step 0 with lora_B=0 matches non-LoRA backbone taps identically
+    with torch.inference_mode():
+        taps_base = clef_no_lora.forward_backbone_qsa(batch["model_inputs"])
+        taps_lora = clef.forward_backbone_qsa(batch["model_inputs"])
+        for t0, t1 in zip(taps_base, taps_lora):
+            assert torch.allclose(t0, t1, atol=1e-6)
+
+    pgs = build_qwen4_clef_param_groups(clef, lr_lora=1e-4)
+    assert audit_zero_wd_names(pgs) == []
+    opt = torch.optim.AdamW(pgs)
+
+    clef.train()
+    target = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+    saw_head_grad = False
+    saw_lora_a_grad = False
+    saw_lora_b_grad = False
+    for _step in range(3):
+        opt.zero_grad(set_to_none=True)
+        out = clef(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+        )
+        loss, _ = typed_proper_scoring_loss(out["logits"], target, out["opt_mask"], out["q_types"], out["q_num_opts"])
+        loss.backward()
+        if any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in clef.head.parameters()):
+            saw_head_grad = True
+        if any(n.endswith(".lora_A") and p.grad is not None and p.grad.abs().sum().item() > 0 for n, p in bb.named_parameters()):
+            saw_lora_a_grad = True
+        if any(n.endswith(".lora_B") and p.grad is not None and p.grad.abs().sum().item() > 0 for n, p in bb.named_parameters()):
+            saw_lora_b_grad = True
+        opt.step()
+
+    assert saw_head_grad, "Clef head should receive non-zero gradient once alpha_clef unblocks after step 0"
+    assert saw_lora_b_grad, "LoRA B should receive gradient once alpha_clef != 0"
+    assert saw_lora_a_grad, "LoRA A should receive gradient once LoRA B != 0"
+
+    # Verify save/load checkpoint round-trip preserves LoRA + head predictions
+    ckpt_dir = tmp_path / "clef_lora_ckpt"
+    save_qwen4_clef_checkpoint(clef, ckpt_dir, extra_meta={"step": 2})
+    bb_reload = _HybridCausalQwen4ForConditionalGeneration()
+    bb_reload.load_state_dict(bb_base.state_dict())
+    clef_reloaded, _ = load_qwen4_clef_checkpoint(ckpt_dir, backbone=bb_reload)
+    clef.eval()
+    clef_reloaded.eval()
+    with torch.inference_mode():
+        o1 = clef(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+        )
+        o2 = clef_reloaded(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=opt_tids,
+        )
+    assert torch.allclose(o1["logits"], o2["logits"], atol=1e-6)
+
+
+def test_herb_pro_v2_batched_prefix_fork_chunk_aligned_parity_and_invariants(tmp_path: Path) -> None:
+    torch.manual_seed(29)
+    bb = _HybridCausalQwen4ForConditionalGeneration()
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.35,
+    )
+    clef = HerbQwen4Clef(backbone=bb, config=cfg).eval()
+    proc = _MockQwen4Processor()
+
+    q0 = {"qid": "q0", "question": "Primary cache state?", "options": {"a": "Warm", "b": "Cold"}, "kind": "choice"}
+    q1 = {"qid": "q1", "question": "Did fallback engage?", "options": {"false": "No / False", "true": "Yes / True"}, "kind": "noul"}
+    q2 = {"qid": "q2", "question": "Severity bucket?", "options": {"0": "Low", "1": "Med", "2": "High"}, "kind": "score"}
+
+    row_2q = {"state": "Telemetry event alpha-14: cache=warm failover=inactive severity=low.", "questions": [q0, q1]}
+    row_3q = {"state": row_2q["state"], "questions": [q0, q1, q2]}
+    row_3q_reordered = {"state": row_2q["state"], "questions": [q2, q0, q1]}
+    row_cf = {"state": "Counterfactual telemetry omega-99: cache=cold emergency=active critical.", "questions": [q0, q1, q2]}
+
+    def _run_batched_fork(r: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        bb.model.language_model.call_log.clear()
+        prep = prepare_qwen4_shared_prefix_row(proc, r, max_seq_len=2048)
+        opt_tids = build_option_token_ids_tensor(proc.tokenizer, prep["opt_keys"], prep["q_types"])
+        with torch.inference_mode():
+            out = clef.forward_batched_prefix_fork(
+                prefix_inputs=prep["prefix_inputs"],
+                suffix_inputs_list=prep["suffix_inputs_list"],
+                question_spans=prep["question_spans"],
+                option_spans=prep["option_spans"],
+                q_types=prep["q_types"],
+                pad_prefix_to_chunk_size=64,
+                option_token_ids=opt_tids,
+            )
+        return out, list(bb.model.language_model.call_log)
+
+    def _run_ind_list(r: dict[str, Any]) -> torch.Tensor:
+        prep = prepare_qwen4_shared_prefix_row(proc, r, max_seq_len=2048)
+        opt_tids = build_option_token_ids_tensor(proc.tokenizer, prep["opt_keys"], prep["q_types"])
+        with torch.inference_mode():
+            out = clef.forward_independent(prep["independent_batches"], option_token_ids=opt_tids)
+        return out["logits"]
+
+    out_2q, log_2q = _run_batched_fork(row_2q)
+    out_3q, log_3q = _run_batched_fork(row_3q)
+    out_3q_re, _ = _run_batched_fork(row_3q_reordered)
+    out_cf, _ = _run_batched_fork(row_cf)
+
+    # Exactly 2 backbone calls: 1 chunk-aligned prefix [1, L_p%64==0] + 1 batched suffix [M, L_suf_max]
+    assert len(log_2q) == 2
+    assert log_2q[0]["bsz"] == 1 and out_2q["padded_prefix_tokens"] % 64 == 0
+    assert log_2q[1]["bsz"] == 2 and out_2q["batched_prefix_fork"] is True
+    assert len(log_3q) == 2 and log_3q[1]["bsz"] == 3
+    assert out_3q["suffix_batch_shape"][0] == 3
+
+    ind_2q = _run_ind_list(row_2q)
+    ind_3q = _run_ind_list(row_3q)
+    ind_cf = _run_ind_list(row_cf)
+
+    # Exact < 1e-4 parity vs 1q independent + invariant under question add & reorder + counterfactual delta
+    assert (out_2q["logits"][:, :2] - ind_2q[:, :2]).abs().max().item() < 1e-4
+    assert (out_3q["logits"][:, :3] - ind_3q[:, :3]).abs().max().item() < 1e-4
+    assert (out_3q_re["logits"][1, :2] - out_3q["logits"][0, :2]).abs().max().item() < 1e-4
+    assert (out_3q_re["logits"][2, :2] - out_3q["logits"][1, :2]).abs().max().item() < 1e-4
+    assert (out_3q_re["logits"][0, :3] - out_3q["logits"][2, :3]).abs().max().item() < 1e-4
+    assert (out_cf["logits"][:, :3] - out_3q["logits"][:, :3]).abs().max().item() > 1e-3
+    assert (out_cf["logits"][:, :3] - ind_cf[:, :3]).abs().max().item() < 1e-4
+
+    # Eval harness integration & latency benchmark
+    det_bfork = predict_qwen4_clef_rows_detailed(
+        clef, proc, [row_3q], device=torch.device("cpu"), max_seq_len=2048, batch_size=4,
+        apply_calibration=False, eval_packing_mode="batched_prefix_fork",
+    )
+    assert det_bfork["eval_packing_mode"] == "batched_prefix_fork"
+    assert det_bfork["actual_batched_forked_rows"] == 1
+    assert det_bfork["row_paths"] == ["batched_prefix_fork_actual"]
+
+    lat = measure_b200_clef_latency(clef, proc, device=torch.device("cpu"), reps=2, include_before_baseline=False)
+    assert lat["clef_1p9q_batched_prefix_fork"]["batched_prefix_fork"] is True
+    assert lat["clef_1p9q_batched_prefix_fork"]["n_questions"] == 10
+
+    # Mutating returned cache broadcast leaves original tensors intact; uncloneable tensor raises fallback
+    c0 = _MutableHybridCache(["linear_attention", "full_attention"])
+    c0.layers[0].conv_states[0] = torch.ones((1, 1, 8))
+    c0.layers[1].keys = torch.ones((1, 4, 8))
+    c0.layers[1].values = torch.ones((1, 4, 8))
+    bc = broadcast_qwen4_cache(c0, 3)
+    assert bc.layers[0].conv_states[0].shape[0] == 3
+    bc.layers[1].keys[2].fill_(9.0)
+    assert float(c0.layers[1].keys.max().item()) == 1.0
+
+
+def test_herb_pro_v2_invariant_losses_kd_parquet_and_preflight_audit(tmp_path: Path) -> None:
+    torch.manual_seed(37)
+    bb = _HybridCausalQwen4ForConditionalGeneration()
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.0,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=36,
+    )
+    clef = HerbQwen4Clef(backbone=bb, config=cfg).train()
+    proc = _MockQwen4Processor()
+
+    c_item = {
+        "state": "Alert 7: packet loss 4% on link-B.",
+        "question": "Choose remediation",
+        "options": {"a": "Reroute", "b": "Observe", "c": "Reset"},
+        "kind": "choice",
+        "gold_map": {"a": 0.9, "b": 0.05, "c": 0.05},
+        "teacher_map": {"a": 0.85, "b": 0.1, "c": 0.05},
+    }
+    n_item = {
+        "state": "Alert 7: packet loss 4% on link-B.",
+        "question": "Is link-B degraded?",
+        "options": {"false": "No / False", "true": "Yes / True"},
+        "kind": "noul",
+        "gold_map": {"false": 0.05, "true": 0.95},
+        "teacher_map": {"false": 0.1, "true": 0.9},
+    }
+
+    import random
+    rng = random.Random(42)
+    step_loss, step_stats = compute_qwen4_clef_step_loss(
+        clef,
+        proc,
+        [c_item, n_item],
+        device=torch.device("cpu"),
+        rng=rng,
+        max_state_chars=0,
+        max_seq_len=2048,
+        beta_kd=0.35,
+        tau_kd=2.0,
+        brier_weight=0.1,
+        rps_weight=0.1,
+        js_weight=0.0,
+        js_pairs=2,
+        lwf_weight=0.1,
+        tau_lwf=2.0,
+        perm_kl_weight=0.1,
+        noul_flip_weight=0.1,
+        noul_flip_pairs=2,
+        backward_scale=1.0,
+    )
+    assert float(step_loss.item()) > 0.0
+    assert step_stats["lwf"] >= 0.0
+    assert step_stats["perm_kl"] >= 0.0
+    assert step_stats["noul_flip"] >= 0.0
+
+    # Separate loss smoke checks
+    js_l = compute_qwen4_permutation_consistency_loss(
+        clef, proc, [c_item], device=torch.device("cpu"), rng=rng, max_seq_len=2048, mode="js"
+    )
+    assert float(js_l.item()) >= 0.0
+    nf_l = compute_qwen4_noul_antisymmetry_loss(
+        clef, proc, [n_item], device=torch.device("cpu"), max_seq_len=2048
+    )
+    assert float(nf_l.item()) >= 0.0
+    lwf_l = compute_qwen4_lwf_kl_loss(
+        torch.tensor([[1.0, -1.0, 0.0]]),
+        torch.tensor([[0.8, -0.8, 0.0]]),
+        torch.tensor([[True, True, True]]),
+        torch.tensor([3]),
+        tau=2.0,
+    )
+    assert float(lwf_l.item()) >= 0.0
+
+    # PR #46 KD conversion drops cot_trace cleanly
+    kd_rows = [
+        {
+            "id": "kd_1",
+            "source": "qwen4_vqa_25k",
+            "state": "Image scene with one bicycle.",
+            "cot_trace": "SECRET_COT_TRACE_MUST_NOT_LEAK",
+            "questions": {
+                "q_cnt": {"type": "choice", "instructions": "How many bikes?", "criteria": {"a": "1", "b": "2", "c": "0"}},
+                "q_has": {"type": "noul", "instructions": "Has helmet?", "criteria": {"true": "Yes", "false": "No"}},
+            },
+            "gold": {"q_cnt": {"value": "a"}, "q_has": {"value": False}},
+            "teacher_probs": {"q_cnt": {"a": 0.92, "b": 0.05, "c": 0.03}},
+        }
+    ]
+    clef_items = kd_tern_rows_to_clef_items(kd_rows)
+    assert len(clef_items) == 2
+    assert all("SECRET_COT_TRACE_MUST_NOT_LEAK" not in json.dumps(it) for it in clef_items)
+    assert abs(clef_items[0]["teacher_map"]["a"] - 0.92) < 1e-6
+
+    # Preflight audit positive & fail-closed exit code 2
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    fw_json = tmp_path / "eval_firewall.json"
+    fw_json.write_text(json.dumps({"case_ids": ["eval_0"]}), encoding="utf-8")
+    f1k = tmp_path / "fixed1k.jsonl.gz"
+    with gzip.open(f1k, "wt", encoding="utf-8") as fh:
+        fh.write(json.dumps({"id": "eval_0", "state": "Eval state zero", "question": "Eval q?", "options": {"a": "1", "b": "2"}, "kind": "choice", "answer": "a"}) + "\n")
+    sealed_jl = tmp_path / "sealed_gate.jsonl"
+    sealed_jl.write_text(json.dumps({"id": "sealed_0", "state": "Sealed zero"}) + "\n", encoding="utf-8")
+    cert_jl = tmp_path / "cert_manifest.jsonl"
+    cert_jl.write_text(json.dumps({"id": "cert_0", "state": "Cert zero"}) + "\n", encoding="utf-8")
+
+    kd_pq = tmp_path / "kd_train.parquet"
+    tbl = pa.Table.from_pylist(
+        [
+            {
+                "id": "train_0",
+                "source": "qwen4_text_kd",
+                "split": "train",
+                "modality": "text",
+                "kd_mode": "1tok_logprob",
+                "valid_mass": 0.99,
+                "state": "Train state zero",
+                "questions": json.dumps({"q0": {"type": "choice", "instructions": "Train q?", "criteria": {"a": "1", "b": "2"}}}),
+                "gold": json.dumps({"q0": {"value": "a"}}),
+                "teacher_probs": json.dumps({"q0": {"a": 0.95, "b": 0.05}}),
+                "cot_trace": "",
+            }
+        ]
+    )
+    pq.write_table(tbl, str(kd_pq))
+
+    out_ok = tmp_path / "run_ok"
+    rc_ok = train_qwen4_clef_main(
+        [
+            "--kd-parquet", str(kd_pq),
+            "--eval-firewall", str(fw_json),
+            "--fixed1k", str(f1k),
+            "--sealed-gate", str(sealed_jl),
+            "--cert-manifest", str(cert_jl),
+            "--out-dir", str(out_ok),
+            "--preflight-audit",
+        ]
+    )
+    assert rc_ok == 0
+    assert json.loads((out_ok / "preflight_audit.json").read_text(encoding="utf-8"))["gate_pass"] is True
+
+    out_fail = tmp_path / "run_fail"
+    rc_fail = train_qwen4_clef_main(
+        [
+            "--kd-parquet", str(kd_pq),
+            "--allow-unprotected-no-firewall",
+            "--out-dir", str(out_fail),
+            "--preflight-audit",
+        ]
+    )
+    assert rc_fail == 2
+
+
+def test_herb_pro_v2_no_training_gate_exact_zero_diff() -> None:
+    torch.manual_seed(43)
+    bb = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    proc = _MockQwen4Processor()
+    orig_encode = proc.tokenizer.encode
+
+    def _single_tok_space_encode(text: str, add_special_tokens: bool = False) -> list[int]:
+        if len(text) == 2 and text.startswith(" ") and "A" <= text[1] <= "Z":
+            return [200 + (ord(text[1]) - ord("A"))]
+        return orig_encode(text, add_special_tokens=add_special_tokens)
+
+    proc.tokenizer.encode = _single_tok_space_encode  # type: ignore[method-assign]
+    rows = [
+        {
+            "_evaluation": {"run_id": "r0"},
+            "state": "Cluster node telemetry: cpu=18%, mem=42%, status=healthy.",
+            "questions": {
+                "q_choice": {
+                    "type": "choice",
+                    "instructions": "Select status tier",
+                    "criteria": {"b": "Degraded", "a": "Nominal", "c": "Offline"},
+                },
+                "q_noul": {
+                    "type": "noul",
+                    "instructions": "Is node healthy?",
+                    "criteria": {"true": "Yes, healthy", "false": "No, unhealthy"},
+                },
+            },
+        }
+    ]
+    gate = run_herb_pro_v2_no_training_gate(
+        bb,
+        proc,
+        rows,
+        device=torch.device("cpu"),
+        max_seq_len=2048,
+        prob_tol=1e-5,
+        fork_logit_tol=1e-4,
+        cf_delta_tol=1e-4,
+    )
+    assert gate["gate_pass"] is True, json.dumps(gate, indent=2)
+    assert gate["gate1_zero_residual_before_parity"]["exact_top1_matches"] == 2
+    assert gate["gate1_zero_residual_before_parity"]["max_prob_diff"] < 1e-6
+    assert gate["gate2_batched_prefix_fork_parity"]["max_logit_diff_vs_1q"] < 1e-5
+    assert gate["gate2_batched_prefix_fork_parity"]["counterfactual_state_delta"] > 1e-4
