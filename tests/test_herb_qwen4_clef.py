@@ -2667,3 +2667,93 @@ def test_herb_pro_v2_no_training_gate_exact_zero_diff() -> None:
     assert diag["has_trainable_or_loaded_lora"] is True
     assert abs(float(diag["alpha_clef"]) - 0.5) < 1e-6
     assert diag["counterfactual_delta_ok"] is True
+
+
+def test_herb_pro_v2_lora_unpadded_forward_isolation() -> None:
+    torch.manual_seed(47)
+    bb = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    proc = _MockQwen4Processor()
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=0.0,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=36,
+    )
+    model = HerbQwen4Clef(backbone=bb, config=cfg).train()
+
+    seen_masks: list[int] = []
+    orig_fwd = model.forward
+
+    def _spy_fwd(*args, **kwargs):
+        mi = kwargs.get("model_inputs") or (args[0] if args else {})
+        am = mi.get("attention_mask")
+        if am is not None:
+            seen_masks.append(int(am.min().item()))
+            assert int(am.min().item()) == 1, f"Expected zero padding tokens under LoRA, got min mask={am.min().item()}"
+        return orig_fwd(*args, **kwargs)
+
+    model.forward = _spy_fwd  # type: ignore[method-assign]
+    items = [
+        {
+            "id": "c_short",
+            "source": "synth",
+            "state": {"a": 1},
+            "question": "Pick one",
+            "options": {"a": "Short", "b": "Longer option text here"},
+            "kind": "choice",
+            "gold_map": {"a": 1.0, "b": 0.0},
+            "teacher_map": {"a": 0.9, "b": 0.1},
+            "approx_chars": 80,
+        },
+        {
+            "id": "n_long",
+            "source": "synth",
+            "state": {"context": "much longer state payload " * 6},
+            "question": "Does condition hold?",
+            "options": {"true": "Yes supported", "false": "No unsupported"},
+            "kind": "noul",
+            "gold_map": {"true": 1.0, "false": 0.0},
+            "teacher_map": {"true": 0.85, "false": 0.15},
+            "approx_chars": 220,
+        },
+    ]
+    import random
+    from scripts.train_qwen4_clef import compute_qwen4_clef_step_loss
+
+    loss, st = compute_qwen4_clef_step_loss(
+        model,
+        proc,
+        items,
+        device=torch.device("cpu"),
+        rng=random.Random(7),
+        max_state_chars=0,
+        max_seq_len=2048,
+        beta_kd=0.55,
+        tau_kd=1.5,
+        brier_weight=0.5,
+        rps_weight=0.25,
+        js_weight=0.0,
+        js_pairs=1,
+        lwf_weight=0.35,
+        tau_lwf=1.5,
+        perm_kl_weight=0.35,
+        noul_flip_weight=0.25,
+        noul_flip_pairs=1,
+        backward_scale=1.0,
+        max_fwd_tokens=4096,
+    )
+    assert torch.isfinite(loss)
+    assert st["perm_kl"] >= 0.0 and st["noul_flip"] >= 0.0
+    assert len(seen_masks) >= 6 and all(m == 1 for m in seen_masks)
+    for n, p in model.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite gradient in {n}"
+
