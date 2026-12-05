@@ -40,10 +40,12 @@ from testforge.training.qwen4_kd_recipe import (  # noqa: E402
     build_mandatory_holdout_probe_from_args,
     build_preflight_audit_report,
     estimate_single_gpu_vast_cost,
+    extract_registry_digests,
     has_explicit_holdout_override,
     load_qwen4_kd_parquet_rows,
     load_replay_parquet_rows,
     resolve_configured_holdout_specs,
+    resolve_parquet_files,
     validate_qwen4_50k_recipe,
 )
 
@@ -354,6 +356,86 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
+    if args.preflight_audit:
+        fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
+        unprotected = bool(args.allow_unprotected_no_firewall)
+        val_p = args.val_parquet.expanduser()
+        gate_failures: list[str] = []
+        input_files: list[str] = []
+
+        kd_audit_pf: dict[str, Any] | None = None
+        if resolve_parquet_files(kd_patterns):
+            t_rows, kd_audit_pf = load_qwen4_kd_parquet_rows(
+                kd_patterns,
+                modality="text",
+                disagreement_policy=args.disagreement_policy,
+                min_valid_mass=args.min_valid_mass,
+                blocked_eval_index=fw_probe,
+                blocked_ids=args.blocked_id,
+                blocked_hashes=args.blocked_hash,
+            )
+            input_files.extend(kd_audit_pf["files"])
+        elif not unprotected:
+            raise FileNotFoundError(f"No Parquet files matched KD patterns: {[str(x) for x in kd_patterns]}")
+        else:
+            t_rows = []
+            gate_failures.append("missing_kd_parquet_files")
+
+        hk_audit_pf: dict[str, Any] | None = None
+        if args.high_k_replay_parquet:
+            if resolve_parquet_files(args.high_k_replay_parquet):
+                hk_rows, hk_audit_pf = load_qwen4_kd_parquet_rows(
+                    args.high_k_replay_parquet,
+                    modality="text",
+                    disagreement_policy="wclip",
+                    min_valid_mass=0.0,
+                    max_rows=args.high_k_replay_rows,
+                    seed=args.seed,
+                    blocked_eval_index=fw_probe,
+                    blocked_ids=args.blocked_id,
+                    blocked_hashes=args.blocked_hash,
+                )
+                t_rows.extend(hk_rows)
+                input_files.extend(hk_audit_pf["files"])
+            elif not unprotected:
+                raise FileNotFoundError(f"No High-K replay Parquet files matched: {args.high_k_replay_parquet}")
+
+        if not t_rows and "missing_kd_parquet_files" not in gate_failures:
+            gate_failures.append("zero_kd_rows_survived_exclusion")
+
+        rep_audit_pf: dict[str, Any] | None = None
+        if int(args.replay_rows) > 0:
+            rep_p_pf = (args.replay_parquet or DEFAULT_REPLAY_PARQUET).expanduser()
+            if resolve_parquet_files([rep_p_pf]):
+                rep_rows_pf, rep_audit_pf = load_replay_parquet_rows(
+                    [rep_p_pf],
+                    max_rows=int(args.replay_rows),
+                    seed=int(args.seed),
+                    blocked_eval_index=fw_probe,
+                    blocked_ids=args.blocked_id,
+                    blocked_hashes=args.blocked_hash,
+                )
+                input_files.extend(rep_audit_pf["files"])
+                if not rep_rows_pf:
+                    gate_failures.append("zero_replay_rows_survived_exclusion")
+            elif not unprotected:
+                raise FileNotFoundError(f"Missing replay Parquet file: {rep_p_pf}")
+
+        if val_p.is_file():
+            input_files.append(str(val_p))
+
+        report = build_preflight_audit_report(
+            entry_point="scripts/train_herb150m_qwen4_kd.py",
+            input_files=input_files,
+            firewall_registries=fw_registries,
+            stream_audits={"kd": kd_audit_pf, "high_k_replay": hk_audit_pf, "replay": rep_audit_pf},
+            allow_unprotected_no_firewall=unprotected,
+            gate_failure_reasons=gate_failures,
+            extra={"recipe": str(args.recipe), "recipe_violations": violations},
+        )
+        print(json.dumps(report, indent=2))
+        return 0 if report["gate_pass"] else 2
+
     fw_probe, fw_registries = build_mandatory_holdout_probe_from_args(args)
     val_p = args.val_parquet.expanduser()
     if args.calibration:
@@ -399,24 +481,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if not replay_rows:
             raise ValueError("Fail-closed: 0 replay rows survived row-level exclusion filters.")
-
-    if args.preflight_audit:
-        input_files: list[str] = list(kd_audit_live["files"])
-        if hk_audit_live:
-            input_files.extend(hk_audit_live["files"])
-        if replay_audit_live:
-            input_files.extend(replay_audit_live["files"])
-        if val_p.is_file():
-            input_files.append(str(val_p))
-        report = build_preflight_audit_report(
-            entry_point="scripts/train_herb150m_qwen4_kd.py",
-            input_files=input_files,
-            firewall_registries=fw_registries,
-            stream_audits={"kd": kd_audit_live, "high_k_replay": hk_audit_live, "replay": replay_audit_live},
-            extra={"recipe": str(args.recipe), "recipe_violations": violations},
-        )
-        print(json.dumps(report, indent=2))
-        return 0
 
     exclusion_audit = aggregate_exclusion_audits(
         {"kd": kd_audit_live, "high_k_replay": hk_audit_live, "replay": replay_audit_live}
@@ -489,6 +553,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     summary = {
         "recipe": str(args.recipe),
         "prod_baselines": HERB150M_PROD_BASELINES,
+        "registry_digests": extract_registry_digests(fw_registries)[0],
         "firewall_registries": fw_registries,
         "kd_audit": kd_audit_live,
         "high_k_replay_audit": hk_audit_live,
