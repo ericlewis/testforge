@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import platform
 import random
 import shutil
 import sys
@@ -850,7 +851,7 @@ def verify_fixed1k_pure_text_invariance(
         for qid, qspec in qs.items():
             kind = str(qspec.get("type") or "choice").strip().lower()
             crit = qspec.get("criteria")
-            if kind == "noul" and not isinstance(crit, Mapping):
+            if kind == "noul" and (not isinstance(crit, Mapping) or not crit):
                 crit = {"false": "No / False", "true": "Yes / True"}
             pairs = ordered_option_pairs(crit or {}, kind)
             if len(pairs) < 2:
@@ -1777,11 +1778,31 @@ EG2_PROCESSOR_BUNDLE_FILENAMES: tuple[str, ...] = (
 )
 
 
+def collect_runtime_versions() -> dict[str, str | None]:
+    """Return pinned runtime dependency versions for processor and evaluation receipts."""
+    versions: dict[str, str | None] = {"python": platform.python_version()}
+    for label, mod_name in (
+        ("torch", "torch"),
+        ("transformers", "transformers"),
+        ("tokenizers", "tokenizers"),
+        ("pillow", "PIL"),
+        ("soundfile", "soundfile"),
+        ("scipy", "scipy"),
+        ("torchaudio", "torchaudio"),
+    ):
+        try:
+            mod = __import__(mod_name)
+            versions[label] = str(getattr(mod, "__version__", "") or "") or None
+        except Exception:
+            versions[label] = None
+    return versions
+
+
 def collect_eg2_processor_bundle_hashes(
     eg2_proc_dir: str | Path,
     eg2_proc: Any = None,
 ) -> dict[str, Any]:
-    """Collect canonical SHA-256 digests and resolved source metadata for the EG2 AutoProcessor bundle."""
+    """Collect canonical SHA-256 digests, asset-manifest provenance kind, and runtime versions for the EG2 AutoProcessor bundle."""
     src_str = str(eg2_proc_dir)
     proc_path: Path | None = None
     cands: list[Path] = []
@@ -1813,10 +1834,17 @@ def collect_eg2_processor_bundle_hashes(
     if proc_path is not None:
         for fname in sorted(EG2_PROCESSOR_BUNDLE_FILENAMES):
             fp = proc_path / fname
-            if fp.is_file():
+            if fp.is_file() and fp.stat().st_size > 0:
                 sha = _sha256_file_if_present(fp)
-                if sha is not None:
+                if sha:
                     per_file[fname] = sha
+
+    has_nonempty_asset_manifest = bool(
+        any(fname in per_file and bool(per_file[fname]) for fname in PROCESSOR_BUNDLE_FILENAMES)
+    )
+    provenance_kind = (
+        "verified_nonempty_asset_manifest" if has_nonempty_asset_manifest else "fallback_source_string_only"
+    )
 
     runtime_cfg: dict[str, Any] = {}
     if eg2_proc is not None:
@@ -1833,7 +1861,7 @@ def collect_eg2_processor_bundle_hashes(
         else None
     )
 
-    if per_file:
+    if has_nonempty_asset_manifest and per_file:
         bundle_sha = hashlib.sha256(
             json.dumps(per_file, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         ).hexdigest()
@@ -1844,12 +1872,25 @@ def collect_eg2_processor_bundle_hashes(
             json.dumps({"eg2_processor_source": src_str}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         ).hexdigest()
 
+    resolved_dir_str = str(proc_path.resolve()) if proc_path is not None else None
+    runtime_versions = collect_runtime_versions()
+    snapshot_meta: dict[str, Any] = {
+        "source": src_str,
+        "resolved_dir": resolved_dir_str,
+        "provenance_kind": provenance_kind,
+        "asset_files_count": len(per_file),
+        "asset_filenames": sorted(per_file.keys()),
+    }
+
     return {
         "eg2_processor_source": src_str,
-        "eg2_processor_resolved_dir": str(proc_path.resolve()) if proc_path is not None else None,
+        "eg2_processor_resolved_dir": resolved_dir_str,
+        "eg2_processor_provenance_kind": provenance_kind,
+        "eg2_processor_snapshot": snapshot_meta,
         "eg2_processor_file_sha256s": per_file,
         "eg2_processor_runtime_sha256": runtime_sha,
         "eg2_processor_bundle_sha256": bundle_sha,
+        "runtime_versions": runtime_versions,
     }
 
 
@@ -1898,8 +1939,11 @@ def collect_checkpoint_artifact_hashes(
     if isinstance(eg2_proc_info, Mapping):
         out["eg2_processor_source"] = eg2_proc_info.get("eg2_processor_source")
         out["eg2_processor_resolved_dir"] = eg2_proc_info.get("eg2_processor_resolved_dir")
+        out["eg2_processor_provenance_kind"] = eg2_proc_info.get("eg2_processor_provenance_kind")
+        out["eg2_processor_snapshot"] = dict(eg2_proc_info.get("eg2_processor_snapshot") or {})
         out["eg2_processor_file_sha256s"] = dict(eg2_proc_info.get("eg2_processor_file_sha256s") or {})
         out["eg2_processor_bundle_sha256"] = eg2_proc_info.get("eg2_processor_bundle_sha256")
+        out["runtime_versions"] = dict(eg2_proc_info.get("runtime_versions") or {})
     return out
 
 
@@ -1992,8 +2036,12 @@ def _rebind_split_receipt_for_calibrated_ckpt(
         receipt["source_safetensors_sha256"] = str(source_safetensors_sha256)
     if isinstance(eg2_proc_info, Mapping):
         receipt["eg2_processor_source"] = eg2_proc_info.get("eg2_processor_source")
+        receipt["eg2_processor_resolved_dir"] = eg2_proc_info.get("eg2_processor_resolved_dir")
+        receipt["eg2_processor_provenance_kind"] = eg2_proc_info.get("eg2_processor_provenance_kind")
+        receipt["eg2_processor_snapshot"] = dict(eg2_proc_info.get("eg2_processor_snapshot") or {})
         receipt["eg2_processor_file_sha256s"] = dict(eg2_proc_info.get("eg2_processor_file_sha256s") or {})
         receipt["eg2_processor_bundle_sha256"] = eg2_proc_info.get("eg2_processor_bundle_sha256")
+        receipt["runtime_versions"] = dict(eg2_proc_info.get("runtime_versions") or {})
     receipt["split_receipt_sha256"] = compute_split_receipt_sha256(receipt)
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -2568,6 +2616,7 @@ def build_graft_eval_verdicts(
     photo_calibration_completeness: Mapping[str, Any] | None = None,
     synthetic_calibration_completeness: Mapping[str, Any] | None = None,
     dev_meta: Mapping[str, Any] | None = None,
+    eg2_proc_info: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute strictly separated structural, provenance, and promotion verdicts.
 
@@ -2929,6 +2978,12 @@ def build_graft_eval_verdicts(
         _check_calibration_completeness_receipt(syn_cal, "dev_cal_v2", pinned_pos=s_pin_pos, pinned_neg=s_pin_neg)
     )
 
+    eg2_prov_kind: str | None = None
+    if isinstance(eg2_proc_info, Mapping):
+        eg2_prov_kind = str(eg2_proc_info.get("eg2_processor_provenance_kind") or "fallback_source_string_only")
+        if eg2_prov_kind != "verified_nonempty_asset_manifest":
+            blockers.append("eg2_processor_fallback_only")
+
     # Deduplicate blockers while preserving deterministic order
     blockers = list(dict.fromkeys(blockers))
 
@@ -2937,6 +2992,7 @@ def build_graft_eval_verdicts(
     return {
         "structural_checks_pass": structural_checks_pass,
         "photo_provenance_status": photo_provenance_status,
+        "eg2_processor_provenance_kind": eg2_prov_kind,
         "photo_calibration_completeness": dict(photo_cal) if isinstance(photo_cal, Mapping) else None,
         "synthetic_calibration_completeness": dict(syn_cal) if isinstance(syn_cal, Mapping) else None,
         "promotion_verdict": promotion_verdict,
@@ -2994,13 +3050,23 @@ def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
     src_h = report.get("source_artifact_hashes")
     ev_h = report.get("evaluated_artifact_hashes")
     artifact_lines: list[str] = []
+    eg2_prov_kind = report.get("eg2_processor_provenance_kind") or (
+        (report.get("eg2_processor_bundle") or {}).get("eg2_processor_provenance_kind")
+        if isinstance(report.get("eg2_processor_bundle"), Mapping)
+        else None
+    )
     if isinstance(src_h, Mapping) and isinstance(ev_h, Mapping):
         artifact_lines.append(
             f"- **Artifacts:** Source `{(src_h.get('safetensors_sha256') or '')[:12]}` "
             f"(`cfg={(src_h.get('config_sha256') or '')[:12]}`, `tok={(src_h.get('tokenizer_bundle_sha256') or '')[:12]}`, `eg2_proc={(src_h.get('eg2_processor_bundle_sha256') or '')[:12]}`) -> "
             f"Evaluated `{(ev_h.get('safetensors_sha256') or '')[:12]}` "
-            f"(`cfg={(ev_h.get('config_sha256') or '')[:12]}`, `tok={(ev_h.get('tokenizer_bundle_sha256') or '')[:12]}`, `eg2_proc={(ev_h.get('eg2_processor_bundle_sha256') or '')[:12]}`, `dir={ev_h.get('checkpoint_dir')}`)"
+            f"(`cfg={(ev_h.get('config_sha256') or '')[:12]}`, `tok={(ev_h.get('tokenizer_bundle_sha256') or '')[:12]}`, `eg2_proc={(ev_h.get('eg2_processor_bundle_sha256') or '')[:12]}`, `prov={eg2_prov_kind}`, `dir={ev_h.get('checkpoint_dir')}`)"
         )
+    rv = report.get("runtime_versions")
+    if isinstance(rv, Mapping) and rv:
+        rv_str = ", ".join(f"{k}={v}" for k, v in sorted(rv.items()) if v)
+        if rv_str:
+            artifact_lines.append(f"- **Runtime Versions:** `{rv_str}`")
     md_lines = [
         f"# Single-Checkpoint Graft Eval Receipt — `{report['model_label']}`",
         "",
@@ -3226,12 +3292,14 @@ def main() -> int:
         ),
         synthetic_calibration_completeness=proc_xfer["calibration_completeness"],
         dev_meta=dev_meta,
+        eg2_proc_info=eg2_proc_info,
     )
     report = {
         "schema_version": "herb_150m_ge2_graft_cert_v2",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "structural_checks_pass": verdicts["structural_checks_pass"],
         "photo_provenance_status": verdicts["photo_provenance_status"],
+        "eg2_processor_provenance_kind": eg2_proc_info.get("eg2_processor_provenance_kind"),
         "photo_calibration_completeness": verdicts["photo_calibration_completeness"],
         "synthetic_calibration_completeness": verdicts["synthetic_calibration_completeness"],
         "promotion_verdict": verdicts["promotion_verdict"],
@@ -3242,6 +3310,7 @@ def main() -> int:
         "checkpoint_dir": str(source_ckpt_dir),
         "evaluated_checkpoint_dir": str(evaluated_ckpt_dir),
         "eg2_processor_bundle": eg2_proc_info,
+        "runtime_versions": eg2_proc_info.get("runtime_versions") or collect_runtime_versions(),
         "source_artifact_hashes": source_artifact_hashes,
         "evaluated_artifact_hashes": evaluated_artifact_hashes,
         "safetensors_inventory": inv,
