@@ -98,3 +98,31 @@ Measured on `64342996` (`1× B200`, `final` step `900`, PyTorch reference `Gated
   - `64342579`: `$0.006` storage
   - `64342996`: `$17.314` GPU + `$0.151` storage + `$0.249` download + `$0.002` upload = **`$17.716`**
   - **Total Track 2 Run 2 B200 Spend:** **`$17.722`** (within the `$24.00` all-in cap; Vast account credit moved `$214.9803 -> $193.7650`, reflecting concurrent shared-account fleet activity).
+
+---
+
+## Forensic Oversight Addendum (2026-12-06, $0)
+
+Machine-verifiable `$0.00` forensic audit archived in [forensic_oversight_audit.json](./forensic_oversight_audit.json) (`promotion_decision: HOLD_DO_NOT_PROMOTE`, `paid_gpu_spend_usd: 0.0`, `separate_native_pipeline_labeled: true`).
+
+### A. Matched `Before` vs `After` Sub-Question Calibration (`noul=None` Guard Fixed)
+Previously `compute_subquestion_calibration_metrics` silently coerced `90` `PhishNChips phishing decisions` `noul` questions with `expected[key] = None` into `gold = False` (`6,619` rows). Guarding `gold is None` leaves **`6,529`** matched questions (`84.36%` of `7,739`; `id_set_identical = true`, exclusions: `choice_null_gold: 1,120` [`582` ToolRet + `538` BRIGHT], `noul_null_gold: 90` [`90` PhishNChips], `imputation_counts: {}`):
+
+| Slice | `n` | `Before` (`acc` / `brier` / `ece` / `soft_nll` / `mean_conf`) | `After` (`acc` / `brier` / `ece` / `soft_nll` / `mean_conf`) |
+| --- | ---: | --- | --- |
+| `legacy_6619` *(prior `noul=None->False`)* | `6,619` | `0.82354 / 0.27779 / 0.11680 / 0.66720 / 0.94032` | `0.77293 / 0.37174 / 0.16610 / 0.88457 / 0.92952` |
+| `clean_all` *(matched intersection)* | `6,529` | `0.82509 / 0.27439 / 0.11502 / 0.65877 / 0.94009` | `0.77363 / 0.36988 / 0.16536 / 0.88058 / 0.92934` |
+| `acos_only` | `4,590` | `0.86623 / 0.20396 / 0.08591 / 0.34614 / 0.95121` | `0.79063 / 0.33786 / 0.15667 / 0.63944 / 0.94723` |
+| `non_acos` | `1,939` | `0.72769 / 0.44112 / 0.18614 / 1.39884 / 0.91375` | `0.73337 / 0.44567 / 0.18609 / 1.45141 / 0.88699` |
+| `k_le_26` | `6,443` | `0.82819 / 0.27013 / 0.11338 / 0.63194 / 0.94156` | `0.77836 / 0.36158 / 0.16204 / 0.83725 / 0.94040` |
+| `k_le_26_non_acos` | `1,853` | `0.73394 / 0.43405 / 0.18372 / 1.33988 / 0.91767` | `0.74798 / 0.42035 / 0.17551 / 1.32724 / 0.92348` |
+| `k_gt_26` | `86` | `0.59302 / 0.59359 / 0.25089 / 2.66913 / 0.82928` | `0.41860 / 0.99121 / 0.42793 / 4.12693 / 0.10065` |
+
+### B. `k > 26` Uniform `1/k` Unadapted Control Retraction
+- On **`77 / 86`** `k > 26` questions (`19` API-Bank `k=53`, `19` BANKING77 `k=77`, `19` CLINC150+OOS `k=151`, `19` POP909-CL `k=129`, `1` ChessBench `k=46` `31:ChessBench-legal-move:ChessBench:test:7d94393530c280a2f1e52bf814d4a259f77bb76a8fb61b04fa8bc01d84e03d81`), multi-token two-letter codes lack single-token `lm_head` coverage, so unadapted `alpha_clef = 0.0` emitted exact uniform **`1/k`** probabilities (`control 2/77 vs trained 34/77`). On the remaining **`9`** single-token covered `ChessBench` rows, control scored **`1/9`** vs trained **`2/9`**. Any claim of large-option training gain over that degenerate `alpha = 0` control is **explicitly retracted**.
+
+### C. Three-Arm Field Accuracy Decomposition (`Native Before` [separate `native_zero_shot` pipeline] vs `Unadapted Clef Control` vs `Run 2 Trained`)
+- **`ACOS` (`4,590` fields, `78` reviews):** Native **`3,976`** (`86.62%`, `1/78` exact; `yes 14/20`, `no 3,962/4,570`) -> Unadapted Control **`3,778`** (`82.31%`, `0/78` exact; `yes 17/20`, `no 3,761/4,570`; `-198` fields = **`57.1%` pipeline gap**) -> Run 2 Trained **`3,629`** (`79.06%`, `0/78` exact; `yes 17/20`, `no 3,612/4,570`; `-149` fields = **`42.9%` training shift**).
+- **Pooled Non-ACOS (`1,939` valid gold fields):** Under consistent DI `scoring.accepted` (`_score_row_and_fields_detail`), Native **`1,412`** (`72.82%`) -> Control **`1,385`** (`71.43%`) -> Trained **`1,423`** (`73.39%`, `+11` vs Native, `+38` vs Control); under strict `pred == expected[key]` (excluding `Habermas Machine` row `50:Habermas-consensus:Habermas-consensus:c9b633fa2b7a034de1b58f46616fad8f` where all 3 arms predicted `"option_2"` inside `accepted=["option_1","option_2"]`), Native **`1,411`** (`72.77%`) -> Control **`1,384`** (`71.38%`) -> Trained **`1,422`** (`73.34%`).
+- **Dataset-Balanced Macro (`43` gold datasets / `42` ex-ACOS):** Unified `scoring.accepted`: `43` datasets **`64.77% -> 60.68% -> 63.61%`** (`ex-ACOS 42`: **`64.25% -> 60.16% -> 63.24%`**); strict `expected[key]`: `43` datasets **`64.64% -> 60.55% -> 63.48%`** (`ex-ACOS 42`: **`64.11% -> 60.03% -> 63.11%`**).
+

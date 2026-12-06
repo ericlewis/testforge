@@ -1,0 +1,2027 @@
+{
+  "schema_version": "qwen4_clef_herb_pro_v2_run2_forensic_oversight_v1",
+  "code_commit_sha": "fdf1fd1b1880002c38666c6603722f0bf29e3c5b",
+  "evaluated_checkpoint": "hf://buckets/ericlewis/tern-decisions-master-v20-bucket/checkpoints/herb_pro_v2_run2/final",
+  "panel_scope": "incomplete_screen_not_official_di",
+  "promotion_decision": "HOLD_DO_NOT_PROMOTE",
+  "paid_gpu_spend_usd": 0.0,
+  "separate_native_pipeline_labeled": true,
+  "calibration_audit": {
+    "legacy_6619_prior_noul_null_coercion": {
+      "n_subquestions": 6619,
+      "before": {
+        "n_subquestions": 6619,
+        "accuracy": 0.82354,
+        "brier": 0.27779,
+        "ece": 0.1168,
+        "soft_nll": 0.6672,
+        "mean_conf": 0.94032
+      },
+      "after": {
+        "n_subquestions": 6619,
+        "accuracy": 0.77293,
+        "brier": 0.37174,
+        "ece": 0.1661,
+        "soft_nll": 0.88457,
+        "mean_conf": 0.92952
+      }
+    },
+    "matched_clean_comparison": {
+      "n_total_questions": 7739,
+      "n_before": 6529,
+      "n_after": 6529,
+      "n_matched": 6529,
+      "n_before_only": 0,
+      "n_after_only": 0,
+      "id_set_identical": true,
+      "coverage_rate": 0.84365,
+      "matched_question_ids_sha256": "1bef8150a14e2324d6d3678c334f51582adf4072003a5f19292eef283ac7753f",
+      "before_arm": {
+        "n_subquestions": 6529,
+        "n_excluded": 1210,
+        "coverage_rate": 0.84365,
+        "excluded_by_reason": {
+          "choice_null_gold": 1120,
+          "noul_null_gold": 90
+        },
+        "excluded_by_dataset": {
+          "BRIGHT": 538,
+          "PhishNChips phishing decisions": 90,
+          "ToolRet": 582
+        },
+        "imputation_counts": {},
+        "matched_question_ids_sha256": "1bef8150a14e2324d6d3678c334f51582adf4072003a5f19292eef283ac7753f"
+      },
+      "after_arm": {
+        "n_subquestions": 6529,
+        "n_excluded": 1210,
+        "coverage_rate": 0.84365,
+        "excluded_by_reason": {
+          "choice_null_gold": 1120,
+          "noul_null_gold": 90
+        },
+        "excluded_by_dataset": {
+          "BRIGHT": 538,
+          "PhishNChips phishing decisions": 90,
+          "ToolRet": 582
+        },
+        "imputation_counts": {},
+        "matched_question_ids_sha256": "1bef8150a14e2324d6d3678c334f51582adf4072003a5f19292eef283ac7753f"
+      },
+      "slices": {
+        "overall": {
+          "n_matched": 6529,
+          "before": {
+            "n_subquestions": 6529,
+            "accuracy": 0.82509,
+            "brier": 0.27439,
+            "ece": 0.11502,
+            "soft_nll": 0.65877,
+            "mean_conf": 0.94009,
+            "n_total_questions": 6529,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "1bef8150a14e2324d6d3678c334f51582adf4072003a5f19292eef283ac7753f"
+          },
+          "after": {
+            "n_subquestions": 6529,
+            "accuracy": 0.77363,
+            "brier": 0.36988,
+            "ece": 0.16536,
+            "soft_nll": 0.88058,
+            "mean_conf": 0.92934,
+            "n_total_questions": 6529,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "1bef8150a14e2324d6d3678c334f51582adf4072003a5f19292eef283ac7753f"
+          }
+        },
+        "acos_only": {
+          "n_matched": 4590,
+          "before": {
+            "n_subquestions": 4590,
+            "accuracy": 0.86623,
+            "brier": 0.20396,
+            "ece": 0.08591,
+            "soft_nll": 0.34614,
+            "mean_conf": 0.95121,
+            "n_total_questions": 4590,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "adfca0fc9b99acc17434a1974c182330dfe1c37d40a36e565cf499c9ac72f586"
+          },
+          "after": {
+            "n_subquestions": 4590,
+            "accuracy": 0.79063,
+            "brier": 0.33786,
+            "ece": 0.15667,
+            "soft_nll": 0.63944,
+            "mean_conf": 0.94723,
+            "n_total_questions": 4590,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "adfca0fc9b99acc17434a1974c182330dfe1c37d40a36e565cf499c9ac72f586"
+          }
+        },
+        "non_acos": {
+          "n_matched": 1939,
+          "before": {
+            "n_subquestions": 1939,
+            "accuracy": 0.72769,
+            "brier": 0.44112,
+            "ece": 0.18614,
+            "soft_nll": 1.39884,
+            "mean_conf": 0.91375,
+            "n_total_questions": 1939,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "baa96e0c44d79497cbbf953f473a35beef4f859172c671f8cb61ae0d09a92007"
+          },
+          "after": {
+            "n_subquestions": 1939,
+            "accuracy": 0.73337,
+            "brier": 0.44567,
+            "ece": 0.18609,
+            "soft_nll": 1.45141,
+            "mean_conf": 0.88699,
+            "n_total_questions": 1939,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "baa96e0c44d79497cbbf953f473a35beef4f859172c671f8cb61ae0d09a92007"
+          }
+        },
+        "k_le_26": {
+          "n_matched": 6443,
+          "before": {
+            "n_subquestions": 6443,
+            "accuracy": 0.82819,
+            "brier": 0.27013,
+            "ece": 0.11338,
+            "soft_nll": 0.63194,
+            "mean_conf": 0.94156,
+            "n_total_questions": 6443,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "d2b7102d2ecac8f665b52934e26b09224e29ec7af531a5d11bc630e2d3f07e20"
+          },
+          "after": {
+            "n_subquestions": 6443,
+            "accuracy": 0.77836,
+            "brier": 0.36158,
+            "ece": 0.16204,
+            "soft_nll": 0.83725,
+            "mean_conf": 0.9404,
+            "n_total_questions": 6443,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "d2b7102d2ecac8f665b52934e26b09224e29ec7af531a5d11bc630e2d3f07e20"
+          }
+        },
+        "k_le_26_non_acos": {
+          "n_matched": 1853,
+          "before": {
+            "n_subquestions": 1853,
+            "accuracy": 0.73394,
+            "brier": 0.43405,
+            "ece": 0.18372,
+            "soft_nll": 1.33988,
+            "mean_conf": 0.91767,
+            "n_total_questions": 1853,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "a22cdbb045d165c2efafbc58b4311700817203b5f53f2885392c01d76f8502e9"
+          },
+          "after": {
+            "n_subquestions": 1853,
+            "accuracy": 0.74798,
+            "brier": 0.42035,
+            "ece": 0.17551,
+            "soft_nll": 1.32724,
+            "mean_conf": 0.92348,
+            "n_total_questions": 1853,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "a22cdbb045d165c2efafbc58b4311700817203b5f53f2885392c01d76f8502e9"
+          }
+        },
+        "k_gt_26": {
+          "n_matched": 86,
+          "before": {
+            "n_subquestions": 86,
+            "accuracy": 0.59302,
+            "brier": 0.59359,
+            "ece": 0.25089,
+            "soft_nll": 2.66913,
+            "mean_conf": 0.82928,
+            "n_total_questions": 86,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "8be28208ab94e76478275f10d4abc2233fff7d9c55b93bd10c2c5a06ad7b2139"
+          },
+          "after": {
+            "n_subquestions": 86,
+            "accuracy": 0.4186,
+            "brier": 0.99121,
+            "ece": 0.42793,
+            "soft_nll": 4.12693,
+            "mean_conf": 0.10065,
+            "n_total_questions": 86,
+            "n_excluded": 0,
+            "coverage_rate": 1.0,
+            "excluded_by_reason": {},
+            "excluded_by_dataset": {},
+            "imputation_counts": {},
+            "matched_question_ids_sha256": "8be28208ab94e76478275f10d4abc2233fff7d9c55b93bd10c2c5a06ad7b2139"
+          }
+        }
+      }
+    }
+  },
+  "k_gt_26_uniform_control_audit": {
+    "n_total_k_gt_26": 86,
+    "control_degenerate_uniform_1_over_k": true,
+    "large_option_training_gain_retracted": true,
+    "retraction_reason": "77 / 86 k > 26 questions use multi-token two-letter option codes lacking single-token lm_head coverage; under unadapted alpha_clef=0.0 they emit uniform 1/k probabilities and default index-0 argmax ties rather than informative LM predictions.",
+    "multi_token_uncovered_questions": {
+      "n_questions": 77,
+      "control_correct": 2,
+      "trained_correct": 34,
+      "by_dataset_and_k": [
+        {
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "n_questions": 19
+        },
+        {
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "n_questions": 19
+        },
+        {
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "n_questions": 19
+        },
+        {
+          "dataset": "ChessBench",
+          "k_options": 46,
+          "n_questions": 1
+        },
+        {
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "n_questions": 19
+        }
+      ],
+      "question_ids": [
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:ModifyReminder-AddAgenda-DeleteAgenda-GetUserToken-level-2-2:api-18",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2300",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:939",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:627:beat-22",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:QueryBalance-QueryStock-OpenBankAccount-GetUserToken-level-2-2:api-12",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2841",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:3429",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:596:beat-118",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:QueryHistoryToday-level-3-2:api-3",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2726",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:2365",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:223:beat-82",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:ModifyReminder-AddAgenda-DeleteAgenda-GetUserToken-level-2-2:api-8",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:454",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:oos_test:70",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:555:beat-82",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:AddAlarm-level-3-1:api-2",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2467",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:oos_test:632",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:767:beat-278",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:DeleteAccount-level-3-2:api-5",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:343",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:652",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:082:beat-206",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:AppointmentRegistration-level-3-1:api-2",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:1071",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:632",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:080:beat-54",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:DeleteAgenda-AddAlarm-DeleteMeeting-GetUserToken-level-2-1:api-10",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:12",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:3428",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:293:beat-10",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:QueryRegistration-level-1-2:api-2",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:1892",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:1320",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:195:beat-18",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:GetToday-ModifyMeeting-ModifyAlarm-GetUserToken-level-2-2:api-13",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:1862",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:oos_test:883",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:752:beat-126",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:SymptomSearch-level-3-3:api-5",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2864",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:oos_test:5",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:501:beat-294",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:QueryRegistration-SymptomSearch-RecordHealthData-level-2-1:api-14",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:1247",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:20",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:269:beat-82",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "31:ChessBench-legal-move:ChessBench:test:7d94393530c280a2f1e52bf814d4a259f77bb76a8fb61b04fa8bc01d84e03d81",
+          "qid": "move",
+          "dataset": "ChessBench",
+          "k_options": 46,
+          "control_prob_gold": 0.021739130839705467,
+          "expected_uniform_1_over_k": 0.021739130435
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:DeleteMeeting-level-1-1:api-5",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:717",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:692",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:118:beat-58",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:ModifyReminder-AddAgenda-DeleteAgenda-GetUserToken-level-2-2:api-15",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:499",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:4197",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:029:beat-242",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:QueryHistoryToday-Calculator-level-2-1:api-6",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:411",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:4418",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:795:beat-46",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:ModifyPassword-level-1-2:api-8",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2815",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:1973",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:539:beat-302",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:Dictionary-level-1-3:api-2",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:611",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:oos_test:549",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:678:beat-94",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:ModifyPassword-ForgotPassword-DeleteAccount-GetUserToken-level-2-3:api-13",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:2688",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:test:658",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:854:beat-22",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        },
+        {
+          "run_id": "3:API-Bank-tool-selection:API-Bank-tool-selection:QueryHistoryToday-level-3-3:api-2",
+          "qid": "tool",
+          "dataset": "API-Bank",
+          "k_options": 53,
+          "control_prob_gold": 0.01886792480945587,
+          "expected_uniform_1_over_k": 0.018867924528
+        },
+        {
+          "run_id": "4:BANKING77:BANKING77:test:1003",
+          "qid": "q1",
+          "dataset": "BANKING77",
+          "k_options": 77,
+          "control_prob_gold": 0.012987012974917889,
+          "expected_uniform_1_over_k": 0.012987012987
+        },
+        {
+          "run_id": "5:CLINC150+OOS:CLINC150+OOS:oos_test:213",
+          "qid": "q1",
+          "dataset": "CLINC150+OOS",
+          "k_options": 151,
+          "control_prob_gold": 0.0066225165501236916,
+          "expected_uniform_1_over_k": 0.006622516556
+        },
+        {
+          "run_id": "22:POP909-chord-pitch-class:POP909:369:beat-234",
+          "qid": "chord",
+          "dataset": "POP909-CL",
+          "k_options": 129,
+          "control_prob_gold": 0.007751937955617905,
+          "expected_uniform_1_over_k": 0.007751937984
+        }
+      ]
+    },
+    "single_token_covered_questions": {
+      "n_questions": 9,
+      "control_correct": 1,
+      "trained_correct": 2,
+      "datasets": [
+        "ChessBench"
+      ]
+    },
+    "paired_dataset_balanced_field_accuracy": {
+      "n_gold_questions": 6529,
+      "pooled_micro": {
+        "n_questions": 6529,
+        "control_accuracy": 0.79078,
+        "trained_accuracy": 0.773779,
+        "delta_accuracy": -0.017001
+      },
+      "pooled_non_acos": {
+        "n_questions": 1939,
+        "control_accuracy": 0.714286,
+        "trained_accuracy": 0.733883,
+        "delta_accuracy": 0.019598
+      },
+      "all_gold_datasets": {
+        "n_datasets": 43,
+        "control_macro_accuracy": 0.606772,
+        "trained_macro_accuracy": 0.636103,
+        "delta_macro_accuracy": 0.029331
+      },
+      "ex_acos_gold_datasets": {
+        "n_datasets": 42,
+        "control_macro_accuracy": 0.601622,
+        "trained_macro_accuracy": 0.632424,
+        "delta_macro_accuracy": 0.030802
+      },
+      "per_dataset": {
+        "ACOS": {
+          "n_questions": 4590,
+          "control_accuracy": 0.823094,
+          "trained_accuracy": 0.790632,
+          "delta_accuracy": -0.032462
+        },
+        "ANLI": {
+          "n_questions": 19,
+          "control_accuracy": 0.947368,
+          "trained_accuracy": 0.789474,
+          "delta_accuracy": -0.157895
+        },
+        "API-Bank": {
+          "n_questions": 19,
+          "control_accuracy": 0.0,
+          "trained_accuracy": 0.684211,
+          "delta_accuracy": 0.684211
+        },
+        "ARC-Challenge": {
+          "n_questions": 18,
+          "control_accuracy": 1.0,
+          "trained_accuracy": 1.0,
+          "delta_accuracy": 0.0
+        },
+        "ARC-Easy": {
+          "n_questions": 18,
+          "control_accuracy": 0.944444,
+          "trained_accuracy": 0.944444,
+          "delta_accuracy": 0.0
+        },
+        "Amazon ESCI": {
+          "n_questions": 18,
+          "control_accuracy": 0.444444,
+          "trained_accuracy": 0.444444,
+          "delta_accuracy": 0.0
+        },
+        "BANKING77": {
+          "n_questions": 19,
+          "control_accuracy": 0.052632,
+          "trained_accuracy": 0.631579,
+          "delta_accuracy": 0.578947
+        },
+        "BBH fixed-option tasks": {
+          "n_questions": 18,
+          "control_accuracy": 0.611111,
+          "trained_accuracy": 0.5,
+          "delta_accuracy": -0.111111
+        },
+        "BFCL": {
+          "n_questions": 56,
+          "control_accuracy": 1.0,
+          "trained_accuracy": 1.0,
+          "delta_accuracy": 0.0
+        },
+        "BPoMP": {
+          "n_questions": 142,
+          "control_accuracy": 0.915493,
+          "trained_accuracy": 0.915493,
+          "delta_accuracy": 0.0
+        },
+        "BRIGHT": {
+          "n_questions": 38,
+          "control_accuracy": 0.578947,
+          "trained_accuracy": 0.447368,
+          "delta_accuracy": -0.131579
+        },
+        "CLINC150+OOS": {
+          "n_questions": 19,
+          "control_accuracy": 0.0,
+          "trained_accuracy": 0.473684,
+          "delta_accuracy": 0.473684
+        },
+        "CLadder": {
+          "n_questions": 18,
+          "control_accuracy": 0.388889,
+          "trained_accuracy": 0.388889,
+          "delta_accuracy": 0.0
+        },
+        "CRUXEval": {
+          "n_questions": 18,
+          "control_accuracy": 0.444444,
+          "trained_accuracy": 0.611111,
+          "delta_accuracy": 0.166667
+        },
+        "ChessBench": {
+          "n_questions": 18,
+          "control_accuracy": 0.222222,
+          "trained_accuracy": 0.166667,
+          "delta_accuracy": -0.055556
+        },
+        "ContractNLI": {
+          "n_questions": 323,
+          "control_accuracy": 0.755418,
+          "trained_accuracy": 0.736842,
+          "delta_accuracy": -0.018576
+        },
+        "FinEntity": {
+          "n_questions": 38,
+          "control_accuracy": 0.868421,
+          "trained_accuracy": 0.789474,
+          "delta_accuracy": -0.078947
+        },
+        "GPQA Diamond": {
+          "n_questions": 18,
+          "control_accuracy": 0.666667,
+          "trained_accuracy": 0.555556,
+          "delta_accuracy": -0.111111
+        },
+        "GSM8K": {
+          "n_questions": 36,
+          "control_accuracy": 0.527778,
+          "trained_accuracy": 0.5,
+          "delta_accuracy": -0.027778
+        },
+        "HLE": {
+          "n_questions": 18,
+          "control_accuracy": 0.111111,
+          "trained_accuracy": 0.111111,
+          "delta_accuracy": 0.0
+        },
+        "Habermas Machine": {
+          "n_questions": 18,
+          "control_accuracy": 0.444444,
+          "trained_accuracy": 0.333333,
+          "delta_accuracy": -0.111111
+        },
+        "HellaSwag": {
+          "n_questions": 18,
+          "control_accuracy": 0.944444,
+          "trained_accuracy": 1.0,
+          "delta_accuracy": 0.055556
+        },
+        "HoVer claim verification": {
+          "n_questions": 18,
+          "control_accuracy": 0.666667,
+          "trained_accuracy": 0.666667,
+          "delta_accuracy": 0.0
+        },
+        "Home appliance simulator": {
+          "n_questions": 344,
+          "control_accuracy": 0.883721,
+          "trained_accuracy": 0.93314,
+          "delta_accuracy": 0.049419
+        },
+        "Humicroedit": {
+          "n_questions": 19,
+          "control_accuracy": 0.578947,
+          "trained_accuracy": 0.631579,
+          "delta_accuracy": 0.052632
+        },
+        "MMLU": {
+          "n_questions": 18,
+          "control_accuracy": 0.833333,
+          "trained_accuracy": 0.833333,
+          "delta_accuracy": 0.0
+        },
+        "MMLU-Pro": {
+          "n_questions": 18,
+          "control_accuracy": 0.611111,
+          "trained_accuracy": 0.611111,
+          "delta_accuracy": 0.0
+        },
+        "MuSR": {
+          "n_questions": 18,
+          "control_accuracy": 0.666667,
+          "trained_accuracy": 0.833333,
+          "delta_accuracy": 0.166667
+        },
+        "NLI4CT": {
+          "n_questions": 18,
+          "control_accuracy": 0.722222,
+          "trained_accuracy": 0.777778,
+          "delta_accuracy": 0.055556
+        },
+        "New Yorker caption matching": {
+          "n_questions": 18,
+          "control_accuracy": 0.555556,
+          "trained_accuracy": 0.555556,
+          "delta_accuracy": 0.0
+        },
+        "POP909-CL": {
+          "n_questions": 19,
+          "control_accuracy": 0.052632,
+          "trained_accuracy": 0.0,
+          "delta_accuracy": -0.052632
+        },
+        "PhishNChips phishing decisions": {
+          "n_questions": 72,
+          "control_accuracy": 0.958333,
+          "trained_accuracy": 0.902778,
+          "delta_accuracy": -0.055556
+        },
+        "RAGTruth response-level hallucination": {
+          "n_questions": 18,
+          "control_accuracy": 0.777778,
+          "trained_accuracy": 0.833333,
+          "delta_accuracy": 0.055556
+        },
+        "RouterBench": {
+          "n_questions": 76,
+          "control_accuracy": 0.065789,
+          "trained_accuracy": 0.078947,
+          "delta_accuracy": 0.013158
+        },
+        "SATA-Bench": {
+          "n_questions": 180,
+          "control_accuracy": 0.822222,
+          "trained_accuracy": 0.833333,
+          "delta_accuracy": 0.011111
+        },
+        "SGD/SGD-X": {
+          "n_questions": 19,
+          "control_accuracy": 0.421053,
+          "trained_accuracy": 0.210526,
+          "delta_accuracy": -0.210526
+        },
+        "SimpleBench": {
+          "n_questions": 10,
+          "control_accuracy": 0.2,
+          "trained_accuracy": 0.1,
+          "delta_accuracy": -0.1
+        },
+        "ToolRet": {
+          "n_questions": 26,
+          "control_accuracy": 0.923077,
+          "trained_accuracy": 0.923077,
+          "delta_accuracy": 0.0
+        },
+        "VAST": {
+          "n_questions": 18,
+          "control_accuracy": 0.611111,
+          "trained_accuracy": 0.611111,
+          "delta_accuracy": 0.0
+        },
+        "When2Call MCQ": {
+          "n_questions": 18,
+          "control_accuracy": 0.833333,
+          "trained_accuracy": 0.833333,
+          "delta_accuracy": 0.0
+        },
+        "WinoGrande": {
+          "n_questions": 18,
+          "control_accuracy": 0.888889,
+          "trained_accuracy": 1.0,
+          "delta_accuracy": 0.111111
+        },
+        "cfcolor": {
+          "n_questions": 19,
+          "control_accuracy": 0.842105,
+          "trained_accuracy": 0.736842,
+          "delta_accuracy": -0.105263
+        },
+        "iSarcasmEval": {
+          "n_questions": 68,
+          "control_accuracy": 0.485294,
+          "trained_accuracy": 0.632353,
+          "delta_accuracy": 0.147059
+        }
+      }
+    }
+  },
+  "three_arm_field_accuracy": {
+    "n_gold_datasets": 43,
+    "n_gold_fields_total": 6529,
+    "acos": {
+      "n_reviews": 78,
+      "n_fields": 4590,
+      "exact_review_matches": {
+        "native_before": 1,
+        "unadapted_control": 0,
+        "run2_trained": 0
+      },
+      "native_before": {
+        "n_fields": 4590,
+        "n_correct": 3976,
+        "accuracy": 0.866231
+      },
+      "unadapted_control": {
+        "n_fields": 4590,
+        "n_correct": 3778,
+        "accuracy": 0.823094
+      },
+      "run2_trained": {
+        "n_fields": 4590,
+        "n_correct": 3629,
+        "accuracy": 0.790632
+      },
+      "decomposition": {
+        "pipeline_gap_fields": -198,
+        "pipeline_gap_share": 0.5706,
+        "training_shift_fields": -149,
+        "training_shift_share": 0.4294,
+        "total_drop_fields": -347
+      },
+      "by_gold_label": {
+        "yes": {
+          "n": 20,
+          "native_before": 14,
+          "unadapted_control": 17,
+          "run2_trained": 17
+        },
+        "no": {
+          "n": 4570,
+          "native_before": 3962,
+          "unadapted_control": 3761,
+          "run2_trained": 3612
+        }
+      }
+    },
+    "pooled_non_acos": {
+      "native_before": {
+        "n_fields": 1939,
+        "n_correct": 1412,
+        "accuracy": 0.72821
+      },
+      "unadapted_control": {
+        "n_fields": 1939,
+        "n_correct": 1385,
+        "accuracy": 0.714286
+      },
+      "run2_trained": {
+        "n_fields": 1939,
+        "n_correct": 1423,
+        "accuracy": 0.733883
+      }
+    },
+    "dataset_balanced_macro_all_gold_datasets": {
+      "native_before": {
+        "n_datasets": 43,
+        "macro_accuracy": 0.647655
+      },
+      "unadapted_control": {
+        "n_datasets": 43,
+        "macro_accuracy": 0.606772
+      },
+      "run2_trained": {
+        "n_datasets": 43,
+        "macro_accuracy": 0.636103
+      }
+    },
+    "dataset_balanced_macro_ex_acos_datasets": {
+      "native_before": {
+        "n_datasets": 42,
+        "macro_accuracy": 0.642451
+      },
+      "unadapted_control": {
+        "n_datasets": 42,
+        "macro_accuracy": 0.601622
+      },
+      "run2_trained": {
+        "n_datasets": 42,
+        "macro_accuracy": 0.632424
+      }
+    },
+    "strict_expected_key_match_without_accepted": {
+      "pooled_non_acos": {
+        "native_before": {
+          "n_fields": 1939,
+          "n_correct": 1411,
+          "accuracy": 0.727695
+        },
+        "unadapted_control": {
+          "n_fields": 1939,
+          "n_correct": 1384,
+          "accuracy": 0.71377
+        },
+        "run2_trained": {
+          "n_fields": 1939,
+          "n_correct": 1422,
+          "accuracy": 0.733368
+        }
+      },
+      "dataset_balanced_macro_all_gold_datasets": {
+        "native_before": {
+          "n_datasets": 43,
+          "macro_accuracy": 0.646363
+        },
+        "unadapted_control": {
+          "n_datasets": 43,
+          "macro_accuracy": 0.60548
+        },
+        "run2_trained": {
+          "n_datasets": 43,
+          "macro_accuracy": 0.634811
+        }
+      },
+      "dataset_balanced_macro_ex_acos_datasets": {
+        "native_before": {
+          "n_datasets": 42,
+          "macro_accuracy": 0.641128
+        },
+        "unadapted_control": {
+          "n_datasets": 42,
+          "macro_accuracy": 0.600299
+        },
+        "run2_trained": {
+          "n_datasets": 42,
+          "macro_accuracy": 0.631101
+        }
+      },
+      "accepted_set_provenance_diffs": [
+        {
+          "run_id": "50:Habermas-consensus:Habermas-consensus:c9b633fa2b7a034de1b58f46616fad8f",
+          "qid": "consensus",
+          "dataset": "Habermas Machine",
+          "expected_gold": "option_1",
+          "accepted": [
+            "option_1",
+            "option_2"
+          ],
+          "native_pred": "option_2",
+          "control_pred": "option_2",
+          "trained_pred": "option_2"
+        }
+      ]
+    },
+    "per_dataset": {
+      "ACOS": {
+        "n_fields": 4590,
+        "native_before": {
+          "n_correct": 3976,
+          "accuracy": 0.866231
+        },
+        "unadapted_control": {
+          "n_correct": 3778,
+          "accuracy": 0.823094
+        },
+        "run2_trained": {
+          "n_correct": 3629,
+          "accuracy": 0.790632
+        }
+      },
+      "ANLI": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 15,
+          "accuracy": 0.789474
+        },
+        "unadapted_control": {
+          "n_correct": 18,
+          "accuracy": 0.947368
+        },
+        "run2_trained": {
+          "n_correct": 15,
+          "accuracy": 0.789474
+        }
+      },
+      "API-Bank": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 17,
+          "accuracy": 0.894737
+        },
+        "unadapted_control": {
+          "n_correct": 0,
+          "accuracy": 0.0
+        },
+        "run2_trained": {
+          "n_correct": 13,
+          "accuracy": 0.684211
+        }
+      },
+      "ARC-Challenge": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 18,
+          "accuracy": 1.0
+        },
+        "unadapted_control": {
+          "n_correct": 18,
+          "accuracy": 1.0
+        },
+        "run2_trained": {
+          "n_correct": 18,
+          "accuracy": 1.0
+        }
+      },
+      "ARC-Easy": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 17,
+          "accuracy": 0.944444
+        },
+        "unadapted_control": {
+          "n_correct": 17,
+          "accuracy": 0.944444
+        },
+        "run2_trained": {
+          "n_correct": 17,
+          "accuracy": 0.944444
+        }
+      },
+      "Amazon ESCI": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 8,
+          "accuracy": 0.444444
+        },
+        "unadapted_control": {
+          "n_correct": 8,
+          "accuracy": 0.444444
+        },
+        "run2_trained": {
+          "n_correct": 8,
+          "accuracy": 0.444444
+        }
+      },
+      "BANKING77": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 13,
+          "accuracy": 0.684211
+        },
+        "unadapted_control": {
+          "n_correct": 1,
+          "accuracy": 0.052632
+        },
+        "run2_trained": {
+          "n_correct": 12,
+          "accuracy": 0.631579
+        }
+      },
+      "BBH fixed-option tasks": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 10,
+          "accuracy": 0.555556
+        },
+        "unadapted_control": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        },
+        "run2_trained": {
+          "n_correct": 9,
+          "accuracy": 0.5
+        }
+      },
+      "BFCL": {
+        "n_fields": 56,
+        "native_before": {
+          "n_correct": 55,
+          "accuracy": 0.982143
+        },
+        "unadapted_control": {
+          "n_correct": 56,
+          "accuracy": 1.0
+        },
+        "run2_trained": {
+          "n_correct": 56,
+          "accuracy": 1.0
+        }
+      },
+      "BPoMP": {
+        "n_fields": 142,
+        "native_before": {
+          "n_correct": 126,
+          "accuracy": 0.887324
+        },
+        "unadapted_control": {
+          "n_correct": 130,
+          "accuracy": 0.915493
+        },
+        "run2_trained": {
+          "n_correct": 130,
+          "accuracy": 0.915493
+        }
+      },
+      "BRIGHT": {
+        "n_fields": 38,
+        "native_before": {
+          "n_correct": 21,
+          "accuracy": 0.552632
+        },
+        "unadapted_control": {
+          "n_correct": 22,
+          "accuracy": 0.578947
+        },
+        "run2_trained": {
+          "n_correct": 17,
+          "accuracy": 0.447368
+        }
+      },
+      "CLINC150+OOS": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 16,
+          "accuracy": 0.842105
+        },
+        "unadapted_control": {
+          "n_correct": 0,
+          "accuracy": 0.0
+        },
+        "run2_trained": {
+          "n_correct": 9,
+          "accuracy": 0.473684
+        }
+      },
+      "CLadder": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 6,
+          "accuracy": 0.333333
+        },
+        "unadapted_control": {
+          "n_correct": 7,
+          "accuracy": 0.388889
+        },
+        "run2_trained": {
+          "n_correct": 7,
+          "accuracy": 0.388889
+        }
+      },
+      "CRUXEval": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 7,
+          "accuracy": 0.388889
+        },
+        "unadapted_control": {
+          "n_correct": 8,
+          "accuracy": 0.444444
+        },
+        "run2_trained": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        }
+      },
+      "ChessBench": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 3,
+          "accuracy": 0.166667
+        },
+        "unadapted_control": {
+          "n_correct": 4,
+          "accuracy": 0.222222
+        },
+        "run2_trained": {
+          "n_correct": 3,
+          "accuracy": 0.166667
+        }
+      },
+      "ContractNLI": {
+        "n_fields": 323,
+        "native_before": {
+          "n_correct": 243,
+          "accuracy": 0.752322
+        },
+        "unadapted_control": {
+          "n_correct": 244,
+          "accuracy": 0.755418
+        },
+        "run2_trained": {
+          "n_correct": 238,
+          "accuracy": 0.736842
+        }
+      },
+      "FinEntity": {
+        "n_fields": 38,
+        "native_before": {
+          "n_correct": 33,
+          "accuracy": 0.868421
+        },
+        "unadapted_control": {
+          "n_correct": 33,
+          "accuracy": 0.868421
+        },
+        "run2_trained": {
+          "n_correct": 30,
+          "accuracy": 0.789474
+        }
+      },
+      "GPQA Diamond": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        },
+        "unadapted_control": {
+          "n_correct": 12,
+          "accuracy": 0.666667
+        },
+        "run2_trained": {
+          "n_correct": 10,
+          "accuracy": 0.555556
+        }
+      },
+      "GSM8K": {
+        "n_fields": 36,
+        "native_before": {
+          "n_correct": 15,
+          "accuracy": 0.416667
+        },
+        "unadapted_control": {
+          "n_correct": 19,
+          "accuracy": 0.527778
+        },
+        "run2_trained": {
+          "n_correct": 18,
+          "accuracy": 0.5
+        }
+      },
+      "HLE": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 0,
+          "accuracy": 0.0
+        },
+        "unadapted_control": {
+          "n_correct": 2,
+          "accuracy": 0.111111
+        },
+        "run2_trained": {
+          "n_correct": 2,
+          "accuracy": 0.111111
+        }
+      },
+      "Habermas Machine": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 9,
+          "accuracy": 0.5
+        },
+        "unadapted_control": {
+          "n_correct": 8,
+          "accuracy": 0.444444
+        },
+        "run2_trained": {
+          "n_correct": 6,
+          "accuracy": 0.333333
+        }
+      },
+      "HellaSwag": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 17,
+          "accuracy": 0.944444
+        },
+        "unadapted_control": {
+          "n_correct": 17,
+          "accuracy": 0.944444
+        },
+        "run2_trained": {
+          "n_correct": 18,
+          "accuracy": 1.0
+        }
+      },
+      "HoVer claim verification": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 12,
+          "accuracy": 0.666667
+        },
+        "unadapted_control": {
+          "n_correct": 12,
+          "accuracy": 0.666667
+        },
+        "run2_trained": {
+          "n_correct": 12,
+          "accuracy": 0.666667
+        }
+      },
+      "Home appliance simulator": {
+        "n_fields": 344,
+        "native_before": {
+          "n_correct": 315,
+          "accuracy": 0.915698
+        },
+        "unadapted_control": {
+          "n_correct": 304,
+          "accuracy": 0.883721
+        },
+        "run2_trained": {
+          "n_correct": 321,
+          "accuracy": 0.93314
+        }
+      },
+      "Humicroedit": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 11,
+          "accuracy": 0.578947
+        },
+        "unadapted_control": {
+          "n_correct": 11,
+          "accuracy": 0.578947
+        },
+        "run2_trained": {
+          "n_correct": 12,
+          "accuracy": 0.631579
+        }
+      },
+      "MMLU": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 16,
+          "accuracy": 0.888889
+        },
+        "unadapted_control": {
+          "n_correct": 15,
+          "accuracy": 0.833333
+        },
+        "run2_trained": {
+          "n_correct": 15,
+          "accuracy": 0.833333
+        }
+      },
+      "MMLU-Pro": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 9,
+          "accuracy": 0.5
+        },
+        "unadapted_control": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        },
+        "run2_trained": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        }
+      },
+      "MuSR": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 12,
+          "accuracy": 0.666667
+        },
+        "unadapted_control": {
+          "n_correct": 12,
+          "accuracy": 0.666667
+        },
+        "run2_trained": {
+          "n_correct": 15,
+          "accuracy": 0.833333
+        }
+      },
+      "NLI4CT": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 13,
+          "accuracy": 0.722222
+        },
+        "unadapted_control": {
+          "n_correct": 13,
+          "accuracy": 0.722222
+        },
+        "run2_trained": {
+          "n_correct": 14,
+          "accuracy": 0.777778
+        }
+      },
+      "New Yorker caption matching": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        },
+        "unadapted_control": {
+          "n_correct": 10,
+          "accuracy": 0.555556
+        },
+        "run2_trained": {
+          "n_correct": 10,
+          "accuracy": 0.555556
+        }
+      },
+      "POP909-CL": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 4,
+          "accuracy": 0.210526
+        },
+        "unadapted_control": {
+          "n_correct": 1,
+          "accuracy": 0.052632
+        },
+        "run2_trained": {
+          "n_correct": 0,
+          "accuracy": 0.0
+        }
+      },
+      "PhishNChips phishing decisions": {
+        "n_fields": 72,
+        "native_before": {
+          "n_correct": 67,
+          "accuracy": 0.930556
+        },
+        "unadapted_control": {
+          "n_correct": 69,
+          "accuracy": 0.958333
+        },
+        "run2_trained": {
+          "n_correct": 65,
+          "accuracy": 0.902778
+        }
+      },
+      "RAGTruth response-level hallucination": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 16,
+          "accuracy": 0.888889
+        },
+        "unadapted_control": {
+          "n_correct": 14,
+          "accuracy": 0.777778
+        },
+        "run2_trained": {
+          "n_correct": 15,
+          "accuracy": 0.833333
+        }
+      },
+      "RouterBench": {
+        "n_fields": 76,
+        "native_before": {
+          "n_correct": 5,
+          "accuracy": 0.065789
+        },
+        "unadapted_control": {
+          "n_correct": 5,
+          "accuracy": 0.065789
+        },
+        "run2_trained": {
+          "n_correct": 6,
+          "accuracy": 0.078947
+        }
+      },
+      "SATA-Bench": {
+        "n_fields": 180,
+        "native_before": {
+          "n_correct": 138,
+          "accuracy": 0.766667
+        },
+        "unadapted_control": {
+          "n_correct": 148,
+          "accuracy": 0.822222
+        },
+        "run2_trained": {
+          "n_correct": 150,
+          "accuracy": 0.833333
+        }
+      },
+      "SGD/SGD-X": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 11,
+          "accuracy": 0.578947
+        },
+        "unadapted_control": {
+          "n_correct": 8,
+          "accuracy": 0.421053
+        },
+        "run2_trained": {
+          "n_correct": 4,
+          "accuracy": 0.210526
+        }
+      },
+      "SimpleBench": {
+        "n_fields": 10,
+        "native_before": {
+          "n_correct": 1,
+          "accuracy": 0.1
+        },
+        "unadapted_control": {
+          "n_correct": 2,
+          "accuracy": 0.2
+        },
+        "run2_trained": {
+          "n_correct": 1,
+          "accuracy": 0.1
+        }
+      },
+      "ToolRet": {
+        "n_fields": 26,
+        "native_before": {
+          "n_correct": 24,
+          "accuracy": 0.923077
+        },
+        "unadapted_control": {
+          "n_correct": 24,
+          "accuracy": 0.923077
+        },
+        "run2_trained": {
+          "n_correct": 24,
+          "accuracy": 0.923077
+        }
+      },
+      "VAST": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 10,
+          "accuracy": 0.555556
+        },
+        "unadapted_control": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        },
+        "run2_trained": {
+          "n_correct": 11,
+          "accuracy": 0.611111
+        }
+      },
+      "When2Call MCQ": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 14,
+          "accuracy": 0.777778
+        },
+        "unadapted_control": {
+          "n_correct": 15,
+          "accuracy": 0.833333
+        },
+        "run2_trained": {
+          "n_correct": 15,
+          "accuracy": 0.833333
+        }
+      },
+      "WinoGrande": {
+        "n_fields": 18,
+        "native_before": {
+          "n_correct": 17,
+          "accuracy": 0.944444
+        },
+        "unadapted_control": {
+          "n_correct": 16,
+          "accuracy": 0.888889
+        },
+        "run2_trained": {
+          "n_correct": 18,
+          "accuracy": 1.0
+        }
+      },
+      "cfcolor": {
+        "n_fields": 19,
+        "native_before": {
+          "n_correct": 12,
+          "accuracy": 0.631579
+        },
+        "unadapted_control": {
+          "n_correct": 16,
+          "accuracy": 0.842105
+        },
+        "run2_trained": {
+          "n_correct": 14,
+          "accuracy": 0.736842
+        }
+      },
+      "iSarcasmEval": {
+        "n_fields": 68,
+        "native_before": {
+          "n_correct": 34,
+          "accuracy": 0.5
+        },
+        "unadapted_control": {
+          "n_correct": 33,
+          "accuracy": 0.485294
+        },
+        "run2_trained": {
+          "n_correct": 43,
+          "accuracy": 0.632353
+        }
+      }
+    }
+  }
+}
