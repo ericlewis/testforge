@@ -26,11 +26,13 @@ import hmac
 import io
 import json
 import math
+import os
 import random
 import shutil
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1759,7 +1761,96 @@ REQUIRED_TOKENIZER_FILES: tuple[str, ...] = ("tokenizer.json", "tokenizer_config
 PROCESSOR_BUNDLE_FILENAMES: tuple[str, ...] = (
     "preprocessor_config.json",
     "processor_config.json",
+    "image_processor_config.json",
+    "feature_extractor_config.json",
+    "video_preprocessor_config.json",
 )
+EG2_PROCESSOR_BUNDLE_FILENAMES: tuple[str, ...] = (
+    "preprocessor_config.json",
+    "processor_config.json",
+    "image_processor_config.json",
+    "feature_extractor_config.json",
+    "video_preprocessor_config.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "config.json",
+)
+
+
+def collect_eg2_processor_bundle_hashes(
+    eg2_proc_dir: str | Path,
+    eg2_proc: Any = None,
+) -> dict[str, Any]:
+    """Collect canonical SHA-256 digests and resolved source metadata for the EG2 AutoProcessor bundle."""
+    src_str = str(eg2_proc_dir)
+    proc_path: Path | None = None
+    cands: list[Path] = []
+    if src_str:
+        cands.append(Path(src_str))
+    for obj in (
+        eg2_proc,
+        getattr(eg2_proc, "image_processor", None) if eg2_proc is not None else None,
+        getattr(eg2_proc, "feature_extractor", None) if eg2_proc is not None else None,
+    ):
+        nop = getattr(obj, "name_or_path", None)
+        if nop:
+            cands.append(Path(str(nop)))
+    for c in cands:
+        if c.is_dir():
+            proc_path = c
+            break
+    if proc_path is None and src_str:
+        try:
+            from huggingface_hub import snapshot_download
+
+            snap = snapshot_download(repo_id=src_str, local_files_only=True)
+            if snap and Path(snap).is_dir():
+                proc_path = Path(snap)
+        except Exception:
+            proc_path = None
+
+    per_file: dict[str, str] = {}
+    if proc_path is not None:
+        for fname in sorted(EG2_PROCESSOR_BUNDLE_FILENAMES):
+            fp = proc_path / fname
+            if fp.is_file():
+                sha = _sha256_file_if_present(fp)
+                if sha is not None:
+                    per_file[fname] = sha
+
+    runtime_cfg: dict[str, Any] = {}
+    if eg2_proc is not None:
+        for attr in ("image_processor", "feature_extractor"):
+            sub = getattr(eg2_proc, attr, None)
+            if sub is not None and hasattr(sub, "to_dict"):
+                try:
+                    runtime_cfg[attr] = sub.to_dict()
+                except Exception:
+                    pass
+    runtime_sha = (
+        hashlib.sha256(json.dumps(runtime_cfg, sort_keys=True, default=str, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+        if runtime_cfg
+        else None
+    )
+
+    if per_file:
+        bundle_sha = hashlib.sha256(
+            json.dumps(per_file, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+    elif runtime_sha is not None:
+        bundle_sha = runtime_sha
+    else:
+        bundle_sha = hashlib.sha256(
+            json.dumps({"eg2_processor_source": src_str}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+    return {
+        "eg2_processor_source": src_str,
+        "eg2_processor_resolved_dir": str(proc_path.resolve()) if proc_path is not None else None,
+        "eg2_processor_file_sha256s": per_file,
+        "eg2_processor_runtime_sha256": runtime_sha,
+        "eg2_processor_bundle_sha256": bundle_sha,
+    }
 
 
 def collect_tokenizer_bundle_hashes(ckpt_dir: Path) -> tuple[dict[str, str], str | None]:
@@ -1779,7 +1870,11 @@ def collect_tokenizer_bundle_hashes(ckpt_dir: Path) -> tuple[dict[str, str], str
     return per_file, bundle_sha
 
 
-def collect_checkpoint_artifact_hashes(ckpt_dir: Path) -> dict[str, Any]:
+def collect_checkpoint_artifact_hashes(
+    ckpt_dir: Path,
+    *,
+    eg2_proc_info: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Collect canonical SHA-256 digests for a checkpoint directory without mutating it."""
     cfg_p = ckpt_dir / "config.json"
     sd_p = ckpt_dir / "model.safetensors"
@@ -1791,7 +1886,7 @@ def collect_checkpoint_artifact_hashes(ckpt_dir: Path) -> dict[str, Any]:
         except Exception:
             rec_sha = None
     tok_files, tok_bundle_sha = collect_tokenizer_bundle_hashes(ckpt_dir)
-    return {
+    out: dict[str, Any] = {
         "checkpoint_dir": str(ckpt_dir),
         "config_sha256": _sha256_file_if_present(cfg_p),
         "safetensors_sha256": _sha256_file_if_present(sd_p),
@@ -1800,6 +1895,12 @@ def collect_checkpoint_artifact_hashes(ckpt_dir: Path) -> dict[str, Any]:
         "tokenizer_file_sha256s": tok_files,
         "tokenizer_bundle_sha256": tok_bundle_sha,
     }
+    if isinstance(eg2_proc_info, Mapping):
+        out["eg2_processor_source"] = eg2_proc_info.get("eg2_processor_source")
+        out["eg2_processor_resolved_dir"] = eg2_proc_info.get("eg2_processor_resolved_dir")
+        out["eg2_processor_file_sha256s"] = dict(eg2_proc_info.get("eg2_processor_file_sha256s") or {})
+        out["eg2_processor_bundle_sha256"] = eg2_proc_info.get("eg2_processor_bundle_sha256")
+    return out
 
 
 def _is_same_or_inside(child: Path, parent: Path) -> bool:
@@ -1808,16 +1909,24 @@ def _is_same_or_inside(child: Path, parent: Path) -> bool:
     return c_res == p_res or p_res in c_res.parents
 
 
-def _ensure_fresh_empty_dest(dest: Path) -> None:
+def acquire_single_writer_calibrated_dir(
+    dest: Path,
+    *,
+    source_ckpt_dir: Path | None = None,
+) -> Path:
+    """Atomically claim a fresh exclusive directory via ``mkdir(exist_ok=False)``; fails closed on any race/pre-existing target."""
+    if source_ckpt_dir is not None and _is_same_or_inside(dest, source_ckpt_dir):
+        raise ValueError(
+            f"Refusing in-place mutation: calibrated candidate dir ({dest}) cannot equal or sit inside source --ckpt-dir ({source_ckpt_dir})."
+        )
     if dest.exists():
-        if not dest.is_dir():
-            raise FileExistsError(
-                f"Refusing to stage calibrated candidate at {dest}: path exists and is not a directory."
-            )
-        if any(dest.iterdir()):
-            raise FileExistsError(
-                f"Refusing to stage calibrated candidate into non-empty directory {dest}: remove stale files or choose a fresh destination."
-            )
+        raise FileExistsError(
+            f"Refusing to stage calibrated candidate at existing destination {dest}: "
+            f"single-writer atomic staging requires a fresh non-existent path."
+        )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.mkdir(parents=False, exist_ok=False)
+    return dest
 
 
 def _resolve_calibrated_out_dir(
@@ -1826,13 +1935,17 @@ def _resolve_calibrated_out_dir(
     calibrated_out_dir: Path | None,
     out_json: Path,
 ) -> Path:
-    """Resolve a fresh, durable, empty disjoint destination for the calibrated candidate artifact."""
+    """Resolve a fresh, durable, unique disjoint destination for single-writer candidate staging."""
     if calibrated_out_dir is not None:
         if _is_same_or_inside(calibrated_out_dir, source_ckpt_dir):
             raise ValueError(
                 f"--calibrated-out-dir ({calibrated_out_dir}) must NOT equal or reside inside read-only --ckpt-dir ({source_ckpt_dir})."
             )
-        _ensure_fresh_empty_dest(calibrated_out_dir)
+        if calibrated_out_dir.exists():
+            raise FileExistsError(
+                f"Refusing to stage calibrated candidate at existing destination {calibrated_out_dir}: "
+                f"single-writer atomic staging requires a fresh non-existent path."
+            )
         return calibrated_out_dir
 
     out_parent = out_json.parent
@@ -1842,12 +1955,15 @@ def _resolve_calibrated_out_dir(
             f"pass --calibrated-out-dir explicitly or place --out-json outside --ckpt-dir."
         )
     ckpt_label = source_ckpt_dir.resolve().name or "ckpt"
-    default_dir = out_parent / f"{ckpt_label}_calibrated_candidate_{out_json.stem}"
+    ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    uniq = f"{ts_tag}_p{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    default_dir = out_parent / f"{ckpt_label}_calibrated_candidate_{out_json.stem}_{uniq}"
     if _is_same_or_inside(default_dir, source_ckpt_dir):
         raise ValueError(
             f"Derived calibrated destination ({default_dir}) overlaps --ckpt-dir ({source_ckpt_dir})."
         )
-    _ensure_fresh_empty_dest(default_dir)
+    if default_dir.exists():
+        raise FileExistsError(f"Derived calibrated destination already exists: {default_dir}")
     return default_dir
 
 
@@ -1857,8 +1973,9 @@ def _rebind_split_receipt_for_calibrated_ckpt(
     source_ckpt_dir: Path | None = None,
     source_config_sha256: str | None = None,
     source_safetensors_sha256: str | None = None,
+    eg2_proc_info: Mapping[str, Any] | None = None,
 ) -> None:
-    """Refresh checkpoint binding hashes on ``photo_box_split_receipt.json`` inside a staged candidate directory."""
+    """Refresh checkpoint binding & EG2 processor hashes on ``photo_box_split_receipt.json`` inside a staged candidate dir."""
     receipt_path = ckpt_dir / "photo_box_split_receipt.json"
     if not receipt_path.is_file():
         return
@@ -1873,6 +1990,10 @@ def _rebind_split_receipt_for_calibrated_ckpt(
         receipt["source_config_sha256"] = str(source_config_sha256)
     if source_safetensors_sha256:
         receipt["source_safetensors_sha256"] = str(source_safetensors_sha256)
+    if isinstance(eg2_proc_info, Mapping):
+        receipt["eg2_processor_source"] = eg2_proc_info.get("eg2_processor_source")
+        receipt["eg2_processor_file_sha256s"] = dict(eg2_proc_info.get("eg2_processor_file_sha256s") or {})
+        receipt["eg2_processor_bundle_sha256"] = eg2_proc_info.get("eg2_processor_bundle_sha256")
     receipt["split_receipt_sha256"] = compute_split_receipt_sha256(receipt)
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
@@ -1883,20 +2004,28 @@ def stage_calibrated_candidate_artifact(
     calibrated_out_dir: Path,
     graft: Herb150mGe2Graft,
     source_artifact_hashes: Mapping[str, Any] | None = None,
+    eg2_proc_info: Mapping[str, Any] | None = None,
+    dest_already_claimed: bool = False,
 ) -> dict[str, Any]:
-    """Write calibrated candidate weights, source tokenizer bundle, and rebound receipt to ``calibrated_out_dir``."""
+    """Write calibrated candidate weights, source tokenizer bundle, and rebound receipt to an exclusive ``calibrated_out_dir``."""
     if _is_same_or_inside(calibrated_out_dir, source_ckpt_dir):
         raise ValueError(
             f"Refusing in-place mutation: calibrated candidate dir ({calibrated_out_dir}) cannot equal or sit inside source --ckpt-dir ({source_ckpt_dir})."
         )
-    _ensure_fresh_empty_dest(calibrated_out_dir)
     missing_tok = [f for f in REQUIRED_TOKENIZER_FILES if not (source_ckpt_dir / f).is_file()]
     if missing_tok:
         raise FileNotFoundError(
             f"Source checkpoint {source_ckpt_dir} lacks required tokenizer bundle file(s) for staging: {missing_tok}"
         )
 
-    calibrated_out_dir.mkdir(parents=True, exist_ok=True)
+    if dest_already_claimed:
+        if not calibrated_out_dir.is_dir() or any(calibrated_out_dir.iterdir()):
+            raise FileExistsError(
+                f"Claimed staged destination {calibrated_out_dir} is missing or unexpectedly non-empty."
+            )
+    else:
+        acquire_single_writer_calibrated_dir(calibrated_out_dir, source_ckpt_dir=source_ckpt_dir)
+
     # Save ONLY model weights & config (tokenizer_dir=None); tokenizer bundle MUST come strictly from source --ckpt-dir!
     graft.save_pretrained(calibrated_out_dir, tokenizer_dir=None)
     for fname in TOKENIZER_BUNDLE_FILENAMES + PROCESSOR_BUNDLE_FILENAMES:
@@ -1906,7 +2035,7 @@ def stage_calibrated_candidate_artifact(
             shutil.copyfile(src_tok, dst_tok)
 
     src_receipt = source_ckpt_dir / "photo_box_split_receipt.json"
-    src_hashes = dict(source_artifact_hashes or collect_checkpoint_artifact_hashes(source_ckpt_dir))
+    src_hashes = dict(source_artifact_hashes or collect_checkpoint_artifact_hashes(source_ckpt_dir, eg2_proc_info=eg2_proc_info))
     if src_receipt.is_file():
         dst_receipt = calibrated_out_dir / "photo_box_split_receipt.json"
         dst_receipt.write_text(src_receipt.read_text(encoding="utf-8"), encoding="utf-8")
@@ -1915,8 +2044,9 @@ def stage_calibrated_candidate_artifact(
             source_ckpt_dir=source_ckpt_dir,
             source_config_sha256=src_hashes.get("config_sha256"),
             source_safetensors_sha256=src_hashes.get("safetensors_sha256"),
+            eg2_proc_info=eg2_proc_info,
         )
-    ev_hashes = collect_checkpoint_artifact_hashes(calibrated_out_dir)
+    ev_hashes = collect_checkpoint_artifact_hashes(calibrated_out_dir, eg2_proc_info=eg2_proc_info)
     src_tok_sha = src_hashes.get("tokenizer_bundle_sha256")
     ev_tok_sha = ev_hashes.get("tokenizer_bundle_sha256")
     if not src_tok_sha or ev_tok_sha != src_tok_sha:
@@ -2867,9 +2997,9 @@ def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
     if isinstance(src_h, Mapping) and isinstance(ev_h, Mapping):
         artifact_lines.append(
             f"- **Artifacts:** Source `{(src_h.get('safetensors_sha256') or '')[:12]}` "
-            f"(`cfg={(src_h.get('config_sha256') or '')[:12]}`, `tok={(src_h.get('tokenizer_bundle_sha256') or '')[:12]}`) -> "
+            f"(`cfg={(src_h.get('config_sha256') or '')[:12]}`, `tok={(src_h.get('tokenizer_bundle_sha256') or '')[:12]}`, `eg2_proc={(src_h.get('eg2_processor_bundle_sha256') or '')[:12]}`) -> "
             f"Evaluated `{(ev_h.get('safetensors_sha256') or '')[:12]}` "
-            f"(`cfg={(ev_h.get('config_sha256') or '')[:12]}`, `tok={(ev_h.get('tokenizer_bundle_sha256') or '')[:12]}`, `dir={ev_h.get('checkpoint_dir')}`)"
+            f"(`cfg={(ev_h.get('config_sha256') or '')[:12]}`, `tok={(ev_h.get('tokenizer_bundle_sha256') or '')[:12]}`, `eg2_proc={(ev_h.get('eg2_processor_bundle_sha256') or '')[:12]}`, `dir={ev_h.get('checkpoint_dir')}`)"
         )
     md_lines = [
         f"# Single-Checkpoint Graft Eval Receipt — `{report['model_label']}`",
@@ -2932,11 +3062,12 @@ def main() -> int:
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
     source_ckpt_dir = args.ckpt_dir
-    source_artifact_hashes = collect_checkpoint_artifact_hashes(source_ckpt_dir)
     inv = verify_safetensors_inventory(source_ckpt_dir)
     graft = Herb150mGe2Graft.from_pretrained(source_ckpt_dir, device=dev, dtype=dtype).eval()
-    tokenizer = AutoTokenizer.from_pretrained(str(source_ckpt_dir), trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(source_ckpt_dir), trust_remote_code=True, local_files_only=True)
     eg2_proc = AutoProcessor.from_pretrained(args.eg2_proc_dir)
+    eg2_proc_info = collect_eg2_processor_bundle_hashes(args.eg2_proc_dir, eg2_proc)
+    source_artifact_hashes = collect_checkpoint_artifact_hashes(source_ckpt_dir, eg2_proc_info=eg2_proc_info)
 
     evaluated_ckpt_dir = source_ckpt_dir
     evaluated_artifact_hashes = dict(source_artifact_hashes)
@@ -2948,7 +3079,12 @@ def main() -> int:
             calibrated_out_dir=args.calibrated_out_dir,
             out_json=args.out_json,
         )
-        # Verify any Photo Box split receipt against the read-only source checkpoint BEFORE fitting or staging candidate
+        missing_tok = [f for f in REQUIRED_TOKENIZER_FILES if not (source_ckpt_dir / f).is_file()]
+        if missing_tok:
+            raise FileNotFoundError(
+                f"Source checkpoint {source_ckpt_dir} lacks required tokenizer bundle file(s) for staging: {missing_tok}"
+            )
+        # Verify any Photo Box split receipt against the read-only source checkpoint BEFORE claiming destination or fitting
         if (args.photo_box_dev_parquet is not None) and (not args.allow_diagnostic_recarve):
             import pyarrow.parquet as pq
 
@@ -2963,6 +3099,7 @@ def main() -> int:
                 dev_base_dir=args.photo_box_dev_parquet.parent,
                 train_parquet=args.photo_box_parquet,
             )
+        acquire_single_writer_calibrated_dir(staged_dir, source_ckpt_dir=source_ckpt_dir)
         cal_summary = fit_modality_calibrator_on_dev(
             graft,
             tokenizer,
@@ -2978,12 +3115,20 @@ def main() -> int:
             calibrated_out_dir=staged_dir,
             graft=graft,
             source_artifact_hashes=source_artifact_hashes,
+            eg2_proc_info=eg2_proc_info,
+            dest_already_claimed=True,
         )
         evaluated_ckpt_dir = staged_dir
         inv = verify_safetensors_inventory(evaluated_ckpt_dir)
-        # Reload directly from the exact staged candidate artifact intended for release
+        # Reload directly from the exact staged candidate artifact intended for release & verify EG2 processor consistency
         graft = Herb150mGe2Graft.from_pretrained(evaluated_ckpt_dir, device=dev, dtype=dtype).eval()
         tokenizer = AutoTokenizer.from_pretrained(str(evaluated_ckpt_dir), trust_remote_code=True, local_files_only=True)
+        eg2_proc_reload_info = collect_eg2_processor_bundle_hashes(args.eg2_proc_dir, eg2_proc)
+        if eg2_proc_reload_info.get("eg2_processor_bundle_sha256") != evaluated_artifact_hashes.get("eg2_processor_bundle_sha256"):
+            raise RuntimeError(
+                f"EG2 processor bundle hash mismatch on candidate reload: "
+                f"{eg2_proc_reload_info.get('eg2_processor_bundle_sha256')} != {evaluated_artifact_hashes.get('eg2_processor_bundle_sha256')}"
+            )
 
     fixed1k_res = verify_fixed1k_pure_text_invariance(
         graft,
@@ -3096,6 +3241,7 @@ def main() -> int:
         "model_label": args.model_label,
         "checkpoint_dir": str(source_ckpt_dir),
         "evaluated_checkpoint_dir": str(evaluated_ckpt_dir),
+        "eg2_processor_bundle": eg2_proc_info,
         "source_artifact_hashes": source_artifact_hashes,
         "evaluated_artifact_hashes": evaluated_artifact_hashes,
         "safetensors_inventory": inv,
