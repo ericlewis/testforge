@@ -1,0 +1,16 @@
+{
+  "rows_requested": 100,
+  "rows_with_k_le_26": 92,
+  "questions_k_le_26": 1047,
+  "questions_k_gt_26_skipped": 8,
+  "same_path_zero_residual_input_parity_pass": true,
+  "token_identical_questions": 1040,
+  "token_identical_max_prob_diff": 1.497330404109931e-07,
+  "token_identical_gt_1e_4": 0,
+  "prompt_diff_questions": 7,
+  "prompt_diff_root_causes": [
+    "row_50_x5_noul_default_criteria_label: Yes/True vs True — supported / condition holds",
+    "row_66_option_leading_space_strip",
+    "row_69_option_trailing_newline_strip"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "preflight_audit": true,
+  "gate_pass": true,
+  "gate_failure_reasons": [],
+  "entry_point": "scripts/train_qwen4_clef.py",
+  "registry_digests": {
+    "cert_manifest_0": "a6c531aceead82b7fca4d082ddeb722c918d5e0d4693f0b0c6969edc25a3ac3d",
+    "cert_manifest_1": "1c830b7f920105fd8d968b3be3248b2fd3a2356ef5b17f6a926f54a28c7dc20d",
+    "cert_manifest_2": "594d6300dab497288a3af1b83e82e8a3c85ae0515fc7fd2a1384e4f71dba1ef0",
+    "eval_firewall": "42af626e3db7a3b2228a6d1ab1fd2845699f0a66c94e3cbb0ea04d33e79c23e1",
+    "fixed1k": "387109a29e695a5dc7ac1169dd4acc739712f5cdb0ee4c8775e7e1b35e9a45f5",
+    "sealed_gate": "4d49fc98987bd3502ef29145c445568a806a3ea2793db45d9068f6f95c85f20c"
+  },
+  "input_files_sha256": {
+    "/dev/shm/replay/replay_combined_40000.parquet": "cdc27f3d5f393667ac9ce54cab99740a2f460810529b95c04ccd2c7124e93555",
+    "/dev/shm/replay/replay_longctx_48000.parquet": "f4fd521598678c3dd0c5c8b3425c51bec139a24fea173724aa2b4ba6cb5c0bff",
+    "/dev/shm/kd_50k/qwen4_35b_a3b_text_25k.parquet": "812c3fcb0125c4308c3b4e2a3b058dcda9a257bde2a75cfb3f4b39cb4d52ce1d",
+    "/dev/shm/kd_50k/qwen4_35b_a3b_vqa_25k.parquet": "94e18b481ca698a8cb0f7fe840c060d55d830b16da9af221756ced2f4b86dd3f"
+  },
+  "admitted_before_cap": 134208,
+  "admitted_after_cap": 134208,
+  "dropped": 1924,
+  "dropped_by_reason": {
+    "holdout_probe": 1924,
+    "sq_id_firewall": 0
+  },
+  "streams": {
+    "replay": {
+      "admitted_before_cap": 85444,
+      "admitted_after_cap": 85444,
+      "admitted": 85444,
+      "dropped_by_cap": 0,
+      "dropped": 1924,
+      "dropped_by_reason": {
+        "holdout_probe": 1924,
+        "sq_id_firewall": 0
+      }
+    },
+    "kd": {
+      "admitted_before_cap": 48764,
+      "admitted_after_cap": 48764,
+      "admitted": 48764,
+      "dropped_by_cap": 0,
+      "dropped": 0,
+      "dropped_by_reason": {}
+    }
+  }
+}
