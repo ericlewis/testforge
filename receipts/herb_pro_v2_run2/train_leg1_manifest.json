@@ -1,0 +1,40 @@
+{
+  "schema_version": "qwen4_clef_train_manifest_v1",
+  "model_id": "/workspace/models/Qwen4-35B-A3B",
+  "steps_target": 1000,
+  "steps_completed": 246,
+  "skipped_nonfinite_steps": 10,
+  "consecutive_nonfinite_steps": 1,
+  "aborted_nonfinite": true,
+  "abort_reason": "max_nonfinite_skips_exceeded:10>=10",
+  "latest_finite_ckpt_dir": "/workspace/runs/herb_pro_v2_run2/train/ckpt_step_200",
+  "stopped_early": false,
+  "elapsed_sec": 592.98,
+  "param_counts": {
+    "backbone_total": 55971764080,
+    "backbone_trainable": 0,
+    "backbone_base_trainable": 0,
+    "backbone_lora_trainable": 7127040,
+    "head_trainable": 8209355
+  },
+  "firewall": {
+    "blocked_counts": {
+      "fixed1k_rows": 1000,
+      "holdout_registries": 6
+    },
+    "filtered_overlap_count": 0
+  },
+  "source_counts": {
+    "replay_parquet_items": 85444,
+    "replay_parquet_dropped": 1924,
+    "kd_parquet_rows": 48764,
+    "kd_parquet_items": 48764,
+    "kd_parquet_dropped": 0
+  },
+  "checkpoint_sha256": {
+    "ckpt_step_200": {
+      "herb_qwen4_clef_config.json": "aa94fc85b8d2aac574c5cad155c8dc3e6d668f3a5e53e7a70bea21295a533fdd",
+      "herb_qwen4_clef_head.safetensors": "0e0750a432c8f206cd065167896e799c2e9f56015624fd8e54532c8daf993d47"
+    }
+  }
+}

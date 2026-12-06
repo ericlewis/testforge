@@ -1,0 +1,52 @@
+{
+  "schema_version": "qwen4_clef_train_manifest_v1",
+  "model_id": "/workspace/models/Qwen4-35B-A3B",
+  "steps_target": 900,
+  "steps_completed": 900,
+  "skipped_nonfinite_steps": 38,
+  "consecutive_nonfinite_steps": 0,
+  "aborted_nonfinite": false,
+  "abort_reason": "",
+  "latest_finite_ckpt_dir": "/workspace/runs/herb_pro_v2_run2/train_r2/final",
+  "stopped_early": false,
+  "elapsed_sec": 1579.87,
+  "param_counts": {
+    "backbone_total": 55971764080,
+    "backbone_trainable": 0,
+    "backbone_base_trainable": 0,
+    "backbone_lora_trainable": 7127040,
+    "head_trainable": 8209355
+  },
+  "firewall": {
+    "blocked_counts": {
+      "fixed1k_rows": 1000,
+      "holdout_registries": 6
+    },
+    "filtered_overlap_count": 0
+  },
+  "source_counts": {
+    "replay_parquet_items": 85444,
+    "replay_parquet_dropped": 1924,
+    "kd_parquet_rows": 48764,
+    "kd_parquet_items": 48764,
+    "kd_parquet_dropped": 0
+  },
+  "checkpoint_sha256": {
+    "ckpt_step_400": {
+      "herb_qwen4_clef_config.json": "43e3ba446d42b56f7ca9144b32ab4c99a37bd6d9ac07b8bcfb601dd40b0ff3bf",
+      "herb_qwen4_clef_head.safetensors": "99920519d0b719da0997b160d0de0a08dd7bf699b05d6b4ae8bbd34cd13741b5"
+    },
+    "ckpt_step_600": {
+      "herb_qwen4_clef_config.json": "3c3d7870fd87217d0781d353635a2e92907233b344f0f2ebebc63fc47cba58c4",
+      "herb_qwen4_clef_head.safetensors": "1b3502ed4db37ead244eb44324cba7d20cccf18f4b1facc1f231ae0464a99f17"
+    },
+    "ckpt_step_800": {
+      "herb_qwen4_clef_config.json": "1ae70eba1b2cd5ed621d8c91e4235c59618daeadc1820e0395e07a1c4378e278",
+      "herb_qwen4_clef_head.safetensors": "33ce535cfe3c7fb5d46c0255ecbc9a4fc31dd0963b19608ad952b4bbb5730215"
+    },
+    "final": {
+      "herb_qwen4_clef_config.json": "8b75a8bb731875a4aabc37d1da08f6f195a77525883bad683fde5628b6f22032",
+      "herb_qwen4_clef_head.safetensors": "c6a17c00e78df22521a06cb1950b4e8debe06090dea03913291afabb1a244be1"
+    }
+  }
+}
