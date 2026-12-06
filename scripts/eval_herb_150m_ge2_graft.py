@@ -27,9 +27,11 @@ import io
 import json
 import math
 import random
+import shutil
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1741,17 +1743,119 @@ def score_audio_sealed_graft(
     }
 
 
-def _rebind_split_receipt_for_calibrated_ckpt(ckpt_dir: Path) -> None:
-    """Refresh checkpoint binding hashes on ``photo_box_split_receipt.json`` after calibration save."""
+def collect_checkpoint_artifact_hashes(ckpt_dir: Path) -> dict[str, Any]:
+    """Collect canonical SHA-256 digests for a checkpoint directory without mutating it."""
+    cfg_p = ckpt_dir / "config.json"
+    sd_p = ckpt_dir / "model.safetensors"
+    rec_p = ckpt_dir / "photo_box_split_receipt.json"
+    rec_sha: str | None = None
+    if rec_p.is_file():
+        try:
+            rec_sha = str(json.loads(rec_p.read_text(encoding="utf-8")).get("split_receipt_sha256") or "") or None
+        except Exception:
+            rec_sha = None
+    return {
+        "checkpoint_dir": str(ckpt_dir),
+        "config_sha256": _sha256_file_if_present(cfg_p),
+        "safetensors_sha256": _sha256_file_if_present(sd_p),
+        "split_receipt_file_sha256": _sha256_file_if_present(rec_p),
+        "split_receipt_sha256": rec_sha,
+    }
+
+
+def _is_same_or_inside(child: Path, parent: Path) -> bool:
+    c_res = child.resolve()
+    p_res = parent.resolve()
+    return c_res == p_res or p_res in c_res.parents
+
+
+def _resolve_calibrated_out_dir(
+    *,
+    source_ckpt_dir: Path,
+    calibrated_out_dir: Path | None,
+    out_json: Path,
+) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    """Resolve a staged calibrated candidate dir guaranteed disjoint from read-only ``source_ckpt_dir``."""
+    if calibrated_out_dir is not None:
+        if _is_same_or_inside(calibrated_out_dir, source_ckpt_dir):
+            raise ValueError(
+                f"--calibrated-out-dir ({calibrated_out_dir}) must NOT equal or reside inside read-only --ckpt-dir ({source_ckpt_dir})."
+            )
+        return calibrated_out_dir, None
+    default_dir = out_json.parent / f"{out_json.stem}_calibrated_ckpt"
+    if _is_same_or_inside(default_dir, source_ckpt_dir):
+        tmp_obj = tempfile.TemporaryDirectory(prefix=f"{out_json.stem}_calibrated_ckpt_")
+        return Path(tmp_obj.name) / "candidate_ckpt", tmp_obj
+    return default_dir, None
+
+
+def _rebind_split_receipt_for_calibrated_ckpt(
+    ckpt_dir: Path,
+    *,
+    source_ckpt_dir: Path | None = None,
+    source_config_sha256: str | None = None,
+    source_safetensors_sha256: str | None = None,
+) -> None:
+    """Refresh checkpoint binding hashes on ``photo_box_split_receipt.json`` inside a staged candidate directory."""
     receipt_path = ckpt_dir / "photo_box_split_receipt.json"
     if not receipt_path.is_file():
         return
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     cfg_sha, sd_sha = _checkpoint_binding_digests(ckpt_dir)
+    receipt["checkpoint_dir"] = str(ckpt_dir.resolve())
     receipt["checkpoint_config_sha256"] = cfg_sha
     receipt["checkpoint_safetensors_sha256"] = sd_sha
+    if source_ckpt_dir is not None:
+        receipt["source_checkpoint_dir"] = str(source_ckpt_dir.resolve())
+    if source_config_sha256:
+        receipt["source_config_sha256"] = str(source_config_sha256)
+    if source_safetensors_sha256:
+        receipt["source_safetensors_sha256"] = str(source_safetensors_sha256)
     receipt["split_receipt_sha256"] = compute_split_receipt_sha256(receipt)
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+
+
+def stage_calibrated_candidate_artifact(
+    *,
+    source_ckpt_dir: Path,
+    calibrated_out_dir: Path,
+    graft: Herb150mGe2Graft,
+    tokenizer_dir: Path | None = None,
+    source_artifact_hashes: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write calibrated candidate checkpoint & rebound split receipt to ``calibrated_out_dir`` without mutating ``source_ckpt_dir``."""
+    if _is_same_or_inside(calibrated_out_dir, source_ckpt_dir):
+        raise ValueError(
+            f"Refusing in-place mutation: calibrated candidate dir ({calibrated_out_dir}) cannot equal or sit inside source --ckpt-dir ({source_ckpt_dir})."
+        )
+    calibrated_out_dir.mkdir(parents=True, exist_ok=True)
+    graft.save_pretrained(calibrated_out_dir, tokenizer_dir=tokenizer_dir)
+    for fname in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "configuration_ultrabert.py",
+        "modeling_ultrabert.py",
+        "preprocessor_config.json",
+        "processor_config.json",
+    ):
+        src_tok = source_ckpt_dir / fname
+        dst_tok = calibrated_out_dir / fname
+        if src_tok.is_file() and not dst_tok.exists():
+            shutil.copyfile(src_tok, dst_tok)
+
+    src_receipt = source_ckpt_dir / "photo_box_split_receipt.json"
+    if src_receipt.is_file():
+        dst_receipt = calibrated_out_dir / "photo_box_split_receipt.json"
+        dst_receipt.write_text(src_receipt.read_text(encoding="utf-8"), encoding="utf-8")
+        src_hashes = dict(source_artifact_hashes or collect_checkpoint_artifact_hashes(source_ckpt_dir))
+        _rebind_split_receipt_for_calibrated_ckpt(
+            calibrated_out_dir,
+            source_ckpt_dir=source_ckpt_dir,
+            source_config_sha256=src_hashes.get("config_sha256"),
+            source_safetensors_sha256=src_hashes.get("safetensors_sha256"),
+        )
+    return collect_checkpoint_artifact_hashes(calibrated_out_dir)
 
 
 def evaluate_photo_box_dev_transfer(
@@ -2689,10 +2793,19 @@ def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
     px_str = _fmt_frozen_transfer_summary(proc_xfer)
     cx_str = _fmt_frozen_transfer_summary(comb_xfer)
     blockers = list(report.get("promotion_blockers") or [])
+    src_h = report.get("source_artifact_hashes")
+    ev_h = report.get("evaluated_artifact_hashes")
+    artifact_lines: list[str] = []
+    if isinstance(src_h, Mapping) and isinstance(ev_h, Mapping):
+        artifact_lines.append(
+            f"- **Artifacts:** Source `{(src_h.get('safetensors_sha256') or '')[:12]}` (`cfg={(src_h.get('config_sha256') or '')[:12]}`) -> "
+            f"Evaluated `{(ev_h.get('safetensors_sha256') or '')[:12]}` (`cfg={(ev_h.get('config_sha256') or '')[:12]}`, `dir={ev_h.get('checkpoint_dir')}`)"
+        )
     md_lines = [
         f"# Single-Checkpoint Graft Eval Receipt — `{report['model_label']}`",
         "",
         f"- **Timestamp:** `{report['timestamp_utc']}` | **Structural Pass:** `{report['structural_checks_pass']}` | **Photo Provenance:** `{report['photo_provenance_status']}` | **Promotion Verdict:** `{report['promotion_verdict']}` (`promotion_eligible={report['promotion_eligible']}`)",
+        *artifact_lines,
         *(
             [f"- **Promotion Blockers ({len(blockers)}):** `{'`, `'.join(blockers)}`"]
             if blockers
@@ -2734,6 +2847,12 @@ def main() -> int:
         help="Exit with code 2 unless promotion_verdict == PROMOTE_ELIGIBLE.",
     )
     ap.add_argument("--fit-calibrators", action="store_true", default=False)
+    ap.add_argument(
+        "--calibrated-out-dir",
+        type=Path,
+        default=None,
+        help="Separate output directory for staged calibrated candidate artifact when --fit-calibrators is set (source --ckpt-dir is never modified).",
+    )
     ap.add_argument("--out-json", type=Path, required=True)
     ap.add_argument("--out-md", type=Path, required=True)
     ap.add_argument("--model-label", type=str, default="herb_150m_ge2_graft")
@@ -2742,176 +2861,202 @@ def main() -> int:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
-    inv = verify_safetensors_inventory(args.ckpt_dir)
-    graft = Herb150mGe2Graft.from_pretrained(args.ckpt_dir, device=dev, dtype=dtype).eval()
-    tokenizer = AutoTokenizer.from_pretrained(str(args.ckpt_dir), trust_remote_code=True)
+    source_ckpt_dir = args.ckpt_dir
+    source_artifact_hashes = collect_checkpoint_artifact_hashes(source_ckpt_dir)
+    inv = verify_safetensors_inventory(source_ckpt_dir)
+    graft = Herb150mGe2Graft.from_pretrained(source_ckpt_dir, device=dev, dtype=dtype).eval()
+    tokenizer = AutoTokenizer.from_pretrained(str(source_ckpt_dir), trust_remote_code=True)
     eg2_proc = AutoProcessor.from_pretrained(args.eg2_proc_dir)
 
-    cal_summary: dict[str, Any] = {"fitted": False}
-    if args.fit_calibrators:
-        # Verify any Photo Box split receipt against the pre-calibration checkpoint BEFORE mutating config.json / model.safetensors
-        if (args.photo_box_dev_parquet is not None) and (not args.allow_diagnostic_recarve):
-            import pyarrow.parquet as pq
+    evaluated_ckpt_dir = source_ckpt_dir
+    evaluated_artifact_hashes = dict(source_artifact_hashes)
+    cal_summary: dict[str, Any] = {"fitted": False, "staged_candidate_dir": None}
 
-            t_dev_pre = pq.read_table(str(args.photo_box_dev_parquet))
-            dev_rows_pre = [{c: t_dev_pre[c][i].as_py() for c in t_dev_pre.column_names} for i in range(len(t_dev_pre))]
-            for r in dev_rows_pre:
-                r["_pack_dir"] = str(args.photo_box_dev_parquet.parent)
-            verify_checkpoint_photo_box_split_receipt(
-                ckpt_dir=args.ckpt_dir,
-                dev_parquet=args.photo_box_dev_parquet,
-                dev_rows=dev_rows_pre,
-                dev_base_dir=args.photo_box_dev_parquet.parent,
-                train_parquet=args.photo_box_parquet,
+    with ExitStack() as stage_stack:
+        if args.fit_calibrators:
+            staged_dir, tmp_stage_dir = _resolve_calibrated_out_dir(
+                source_ckpt_dir=source_ckpt_dir,
+                calibrated_out_dir=args.calibrated_out_dir,
+                out_json=args.out_json,
             )
-        cal_summary = fit_modality_calibrator_on_dev(
+            if tmp_stage_dir is not None:
+                stage_stack.enter_context(tmp_stage_dir)
+            # Verify any Photo Box split receipt against the read-only source checkpoint BEFORE fitting or staging candidate
+            if (args.photo_box_dev_parquet is not None) and (not args.allow_diagnostic_recarve):
+                import pyarrow.parquet as pq
+
+                t_dev_pre = pq.read_table(str(args.photo_box_dev_parquet))
+                dev_rows_pre = [{c: t_dev_pre[c][i].as_py() for c in t_dev_pre.column_names} for i in range(len(t_dev_pre))]
+                for r in dev_rows_pre:
+                    r["_pack_dir"] = str(args.photo_box_dev_parquet.parent)
+                verify_checkpoint_photo_box_split_receipt(
+                    ckpt_dir=source_ckpt_dir,
+                    dev_parquet=args.photo_box_dev_parquet,
+                    dev_rows=dev_rows_pre,
+                    dev_base_dir=args.photo_box_dev_parquet.parent,
+                    train_parquet=args.photo_box_parquet,
+                )
+            cal_summary = fit_modality_calibrator_on_dev(
+                graft,
+                tokenizer,
+                eg2_proc,
+                vqa_kd_parquet=args.vqa_kd_parquet,
+                audio_train_parquet=args.audio_train_parquet,
+                device=dev,
+            )
+            cal_summary["fitted"] = True
+            cal_summary["staged_candidate_dir"] = str(staged_dir)
+            evaluated_artifact_hashes = stage_calibrated_candidate_artifact(
+                source_ckpt_dir=source_ckpt_dir,
+                calibrated_out_dir=staged_dir,
+                graft=graft,
+                tokenizer_dir=args.herb150m_dir,
+                source_artifact_hashes=source_artifact_hashes,
+            )
+            evaluated_ckpt_dir = staged_dir
+            inv = verify_safetensors_inventory(evaluated_ckpt_dir)
+            # Reload directly from the exact staged candidate artifact intended for release
+            graft = Herb150mGe2Graft.from_pretrained(evaluated_ckpt_dir, device=dev, dtype=dtype).eval()
+            tokenizer = AutoTokenizer.from_pretrained(str(evaluated_ckpt_dir), trust_remote_code=True)
+
+        fixed1k_res = verify_fixed1k_pure_text_invariance(
             graft,
             tokenizer,
-            eg2_proc,
-            vqa_kd_parquet=args.vqa_kd_parquet,
-            audio_train_parquet=args.audio_train_parquet,
+            herb150m_dir=args.herb150m_dir,
+            fixed1k_path=args.fixed1k,
             device=dev,
-        )
-        cal_summary["fitted"] = True
-        graft.save_pretrained(args.ckpt_dir, tokenizer_dir=args.herb150m_dir)
-        _rebind_split_receipt_for_calibrated_ckpt(args.ckpt_dir)
-        inv = verify_safetensors_inventory(args.ckpt_dir)
-
-    fixed1k_res = verify_fixed1k_pure_text_invariance(
-        graft,
-        tokenizer,
-        herb150m_dir=args.herb150m_dir,
-        fixed1k_path=args.fixed1k,
-        device=dev,
-        eg2_proc=eg2_proc,
-    )
-
-    syn_expected_ids, syn_exp_pos, syn_exp_neg = expected_synthetic_dev_calibration_spec(
-        n_present=120, n_absent=30, split="dev_cal_v2"
-    )
-    with tempfile.TemporaryDirectory() as tmpd:
-        dev_dir = Path(tmpd) / "dev_cal_v2"
-        dev_cases = [
-            c.to_dict()
-            for c in generate_multi_image_box_suite(dev_dir, n_present=120, n_absent=30, seed=20261209, split="dev_cal_v2")
-        ]
-        _, dev_recs, dev_meta = score_graft_box_cases(
-            graft, tokenizer, eg2_proc, dev_cases, base_dir=dev_dir, device=dev, log_every=150, panel_name="dev_cal_v2"
+            eg2_proc=eg2_proc,
         )
 
-    real_dir = args.cert_dir / "real_box_cert_v2"
-    real_manifest = real_dir / "manifest_cert_v2.jsonl"
-    real_cases = [json.loads(ln) for ln in real_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    _, real_recs, real_meta = score_graft_box_cases(
-        graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev, panel_name="real_box_cert_v2", manifest_path=real_manifest
-    )
-    real_xfer = evaluate_synthetic_dev_transfer(
-        dev_recs=dev_recs,
-        target_recs=real_recs,
-        expected_selected_ids=syn_expected_ids,
-        expected_pos_count=syn_exp_pos,
-        expected_neg_count=syn_exp_neg,
-        dev_meta=dev_meta,
-    )
+        syn_expected_ids, syn_exp_pos, syn_exp_neg = expected_synthetic_dev_calibration_spec(
+            n_present=120, n_absent=30, split="dev_cal_v2"
+        )
+        with tempfile.TemporaryDirectory() as tmpd:
+            dev_dir = Path(tmpd) / "dev_cal_v2"
+            dev_cases = [
+                c.to_dict()
+                for c in generate_multi_image_box_suite(dev_dir, n_present=120, n_absent=30, seed=20261209, split="dev_cal_v2")
+            ]
+            _, dev_recs, dev_meta = score_graft_box_cases(
+                graft, tokenizer, eg2_proc, dev_cases, base_dir=dev_dir, device=dev, log_every=150, panel_name="dev_cal_v2"
+            )
 
-    photo_dev_xfer = evaluate_photo_box_dev_transfer(
-        photo_box_dev_parquet=args.photo_box_dev_parquet,
-        photo_box_parquet=args.photo_box_parquet,
-        real_cases=real_cases,
-        real_dir=real_dir,
-        real_recs=real_recs,
-        ckpt_dir=args.ckpt_dir,
-        certification_mode=not bool(args.allow_diagnostic_recarve),
-        scorer_fn=lambda cases, bdir: score_graft_box_cases(
-            graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200, panel_name="photo_box_dev"
-        ),
-    )
+        real_dir = args.cert_dir / "real_box_cert_v2"
+        real_manifest = real_dir / "manifest_cert_v2.jsonl"
+        real_cases = [json.loads(ln) for ln in real_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        _, real_recs, real_meta = score_graft_box_cases(
+            graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev, panel_name="real_box_cert_v2", manifest_path=real_manifest
+        )
+        real_xfer = evaluate_synthetic_dev_transfer(
+            dev_recs=dev_recs,
+            target_recs=real_recs,
+            expected_selected_ids=syn_expected_ids,
+            expected_pos_count=syn_exp_pos,
+            expected_neg_count=syn_exp_neg,
+            dev_meta=dev_meta,
+        )
 
-    proc_dir = args.cert_dir / "multi_image_box_cert_v2"
-    proc_manifest = proc_dir / "manifest_cert_v2.jsonl"
-    proc_cases = [json.loads(ln) for ln in proc_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    _, proc_recs, proc_meta = score_graft_box_cases(
-        graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev, panel_name="multi_image_box_cert_v2", manifest_path=proc_manifest
-    )
-    proc_xfer = evaluate_synthetic_dev_transfer(
-        dev_recs=dev_recs,
-        target_recs=proc_recs,
-        expected_selected_ids=syn_expected_ids,
-        expected_pos_count=syn_exp_pos,
-        expected_neg_count=syn_exp_neg,
-        dev_meta=dev_meta,
-    )
+        photo_dev_xfer = evaluate_photo_box_dev_transfer(
+            photo_box_dev_parquet=args.photo_box_dev_parquet,
+            photo_box_parquet=args.photo_box_parquet,
+            real_cases=real_cases,
+            real_dir=real_dir,
+            real_recs=real_recs,
+            ckpt_dir=evaluated_ckpt_dir,
+            certification_mode=not bool(args.allow_diagnostic_recarve),
+            scorer_fn=lambda cases, bdir: score_graft_box_cases(
+                graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200, panel_name="photo_box_dev"
+            ),
+        )
 
-    comb_recs = real_recs + proc_recs
-    comb_xfer = evaluate_synthetic_dev_transfer(
-        dev_recs=dev_recs,
-        target_recs=comb_recs,
-        expected_selected_ids=syn_expected_ids,
-        expected_pos_count=syn_exp_pos,
-        expected_neg_count=syn_exp_neg,
-        dev_meta=dev_meta,
-    )
-    dev_meta["calibration_completeness"] = real_xfer["calibration_completeness"]
+        proc_dir = args.cert_dir / "multi_image_box_cert_v2"
+        proc_manifest = proc_dir / "manifest_cert_v2.jsonl"
+        proc_cases = [json.loads(ln) for ln in proc_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        _, proc_recs, proc_meta = score_graft_box_cases(
+            graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev, panel_name="multi_image_box_cert_v2", manifest_path=proc_manifest
+        )
+        proc_xfer = evaluate_synthetic_dev_transfer(
+            dev_recs=dev_recs,
+            target_recs=proc_recs,
+            expected_selected_ids=syn_expected_ids,
+            expected_pos_count=syn_exp_pos,
+            expected_neg_count=syn_exp_neg,
+            dev_meta=dev_meta,
+        )
 
-    audio_res = score_audio_sealed_graft(graft, tokenizer, eg2_proc, args.audio_sealed_dir, device=dev)
-    rw_res = score_realworld_v2_graft(
-        graft, tokenizer, eg2_proc, args.cert_dir / "realworld_multimodal_v2" / "manifest.jsonl", device=dev, label=args.model_label
-    )
+        comb_recs = real_recs + proc_recs
+        comb_xfer = evaluate_synthetic_dev_transfer(
+            dev_recs=dev_recs,
+            target_recs=comb_recs,
+            expected_selected_ids=syn_expected_ids,
+            expected_pos_count=syn_exp_pos,
+            expected_neg_count=syn_exp_neg,
+            dev_meta=dev_meta,
+        )
+        dev_meta["calibration_completeness"] = real_xfer["calibration_completeness"]
 
-    verdicts = build_graft_eval_verdicts(
-        inv=inv,
-        fixed1k_res=fixed1k_res,
-        real_meta=real_meta,
-        photo_dev_xfer=photo_dev_xfer,
-        proc_meta=proc_meta,
-        proc_xfer=proc_xfer,
-        audio_res=audio_res,
-        rw_res=rw_res,
-        real_xfer=real_xfer,
-        photo_calibration_completeness=(
-            photo_dev_xfer.get("calibration_completeness") if photo_dev_xfer is not None else None
-        ),
-        synthetic_calibration_completeness=proc_xfer["calibration_completeness"],
-        dev_meta=dev_meta,
-    )
-    report = {
-        "schema_version": "herb_150m_ge2_graft_cert_v2",
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "structural_checks_pass": verdicts["structural_checks_pass"],
-        "photo_provenance_status": verdicts["photo_provenance_status"],
-        "photo_calibration_completeness": verdicts["photo_calibration_completeness"],
-        "synthetic_calibration_completeness": verdicts["synthetic_calibration_completeness"],
-        "promotion_verdict": verdicts["promotion_verdict"],
-        "promotion_eligible": verdicts["promotion_eligible"],
-        "promotion_blockers": verdicts["promotion_blockers"],
-        "promotion_gates": verdicts["promotion_gates"],
-        "model_label": args.model_label,
-        "checkpoint_dir": str(args.ckpt_dir),
-        "safetensors_inventory": inv,
-        "modality_calibration": cal_summary,
-        "fixed1k_pure_text_invariance": fixed1k_res,
-        "dev_cal_v2": dev_meta,
-        "real_box_cert_v2": {
-            **real_meta,
-            "disjoint_dev_transfer": real_xfer,
-            **({"disjoint_photo_dev_transfer": photo_dev_xfer} if photo_dev_xfer is not None else {}),
-        },
-        "multi_image_box_cert_v2": {**proc_meta, "disjoint_dev_transfer": proc_xfer},
-        "combined_box_cert_v2": {"disjoint_dev_transfer": comb_xfer},
-        "audio_decision_sealed_v1": audio_res,
-        "realworld_multimodal_v2": rw_res,
-    }
+        audio_res = score_audio_sealed_graft(graft, tokenizer, eg2_proc, args.audio_sealed_dir, device=dev)
+        rw_res = score_realworld_v2_graft(
+            graft, tokenizer, eg2_proc, args.cert_dir / "realworld_multimodal_v2" / "manifest.jsonl", device=dev, label=args.model_label
+        )
 
-    md_text = format_graft_eval_markdown(report)
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_md.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    args.out_md.write_text(md_text, encoding="utf-8")
-    print(md_text, flush=True)
+        verdicts = build_graft_eval_verdicts(
+            inv=inv,
+            fixed1k_res=fixed1k_res,
+            real_meta=real_meta,
+            photo_dev_xfer=photo_dev_xfer,
+            proc_meta=proc_meta,
+            proc_xfer=proc_xfer,
+            audio_res=audio_res,
+            rw_res=rw_res,
+            real_xfer=real_xfer,
+            photo_calibration_completeness=(
+                photo_dev_xfer.get("calibration_completeness") if photo_dev_xfer is not None else None
+            ),
+            synthetic_calibration_completeness=proc_xfer["calibration_completeness"],
+            dev_meta=dev_meta,
+        )
+        report = {
+            "schema_version": "herb_150m_ge2_graft_cert_v2",
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "structural_checks_pass": verdicts["structural_checks_pass"],
+            "photo_provenance_status": verdicts["photo_provenance_status"],
+            "photo_calibration_completeness": verdicts["photo_calibration_completeness"],
+            "synthetic_calibration_completeness": verdicts["synthetic_calibration_completeness"],
+            "promotion_verdict": verdicts["promotion_verdict"],
+            "promotion_eligible": verdicts["promotion_eligible"],
+            "promotion_blockers": verdicts["promotion_blockers"],
+            "promotion_gates": verdicts["promotion_gates"],
+            "model_label": args.model_label,
+            "checkpoint_dir": str(source_ckpt_dir),
+            "evaluated_checkpoint_dir": str(evaluated_ckpt_dir),
+            "source_artifact_hashes": source_artifact_hashes,
+            "evaluated_artifact_hashes": evaluated_artifact_hashes,
+            "safetensors_inventory": inv,
+            "modality_calibration": cal_summary,
+            "fixed1k_pure_text_invariance": fixed1k_res,
+            "dev_cal_v2": dev_meta,
+            "real_box_cert_v2": {
+                **real_meta,
+                "disjoint_dev_transfer": real_xfer,
+                **({"disjoint_photo_dev_transfer": photo_dev_xfer} if photo_dev_xfer is not None else {}),
+            },
+            "multi_image_box_cert_v2": {**proc_meta, "disjoint_dev_transfer": proc_xfer},
+            "combined_box_cert_v2": {"disjoint_dev_transfer": comb_xfer},
+            "audio_decision_sealed_v1": audio_res,
+            "realworld_multimodal_v2": rw_res,
+        }
 
-    prov_ok = verdicts["photo_provenance_status"] in ("VERIFIED", "MISSING_OR_NOT_RUN")
-    gate_ok = (not args.require_promotion_eligible) or bool(verdicts["promotion_eligible"])
-    return 0 if (verdicts["structural_checks_pass"] and prov_ok and gate_ok) else 2
+        md_text = format_graft_eval_markdown(report)
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_md.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        args.out_md.write_text(md_text, encoding="utf-8")
+        print(md_text, flush=True)
+
+        prov_ok = verdicts["photo_provenance_status"] in ("VERIFIED", "MISSING_OR_NOT_RUN")
+        gate_ok = (not args.require_promotion_eligible) or bool(verdicts["promotion_eligible"])
+        return 0 if (verdicts["structural_checks_pass"] and prov_ok and gate_ok) else 2
 
 
 if __name__ == "__main__":

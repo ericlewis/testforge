@@ -3283,3 +3283,288 @@ def test_calibration_completeness_aborts_before_fitting_on_undecodable_dropped_a
     assert v_missing_syn["promotion_eligible"] is False
     assert v_missing_syn["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
     assert "calibration_completeness_missing:dev_cal_v2" in v_missing_syn["promotion_blockers"]
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove --fit-calibrators never mutates --ckpt-dir in place, stages a separate candidate, and evaluates from it."""
+    import hashlib as _hl
+    import io
+    import os
+    import sys
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+    import eval_herb_150m_ge2_graft as eval_cli
+    import train_herb_150m_ge2_graft as graft_cli
+
+    def _png_bytes(color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    graft_src, _, _ = _build_tiny_graft(seed=977)
+    source_ckpt = graft_src.save_pretrained(tmp_path / "source_ckpt")
+    (source_ckpt / "tokenizer.json").write_text('{"mock_tok": true}\n', encoding="utf-8")
+
+    train_rows = [
+        {
+            "id": f"ptr_{i}",
+            "coco_image_id": f"ptrcoco_{i}",
+            "present": i < 4,
+            "gt_box": [0.1, 0.1, 0.5, 0.5] if i < 4 else None,
+            "image_bytes_list": [_png_bytes((200 + i, 10, 20)), _png_bytes((220 + i, 30, 40))],
+        }
+        for i in range(8)
+    ]
+    dev_rows = [
+        {
+            "id": f"pdev_{i}",
+            "coco_image_id": f"pcoco_{i}",
+            "present": i < 4,
+            "gt_box": [0.1, 0.1, 0.5, 0.5] if i < 4 else None,
+            "image_bytes_list": [_png_bytes((10 + i, 20, 30)), _png_bytes((40 + i, 50, 60))],
+        }
+        for i in range(8)
+    ]
+    train_pq = tmp_path / "photo_train.parquet"
+    dev_pq = tmp_path / "photo_dev.parquet"
+    pq.write_table(pa.Table.from_pylist(train_rows), str(train_pq))
+    pq.write_table(pa.Table.from_pylist(dev_rows), str(dev_pq))
+
+    graft_cli.write_checkpoint_photo_box_split_receipt(
+        ckpt_dir=source_ckpt,
+        train_rows=train_rows,
+        dev_rows=dev_rows,
+        train_parquet_paths=[train_pq],
+        dev_parquet=dev_pq,
+        split_audit={"disjoint_ok": True},
+    )
+
+    watched_files = ("model.safetensors", "config.json", "photo_box_split_receipt.json")
+    before_bytes = {f: (source_ckpt / f).read_bytes() for f in watched_files}
+    before_hashes = eval_cli.collect_checkpoint_artifact_hashes(source_ckpt)
+
+    # Guard against accidental in-place mutation target
+    with pytest.raises(ValueError, match="must NOT equal or reside inside"):
+        eval_cli._resolve_calibrated_out_dir(
+            source_ckpt_dir=source_ckpt,
+            calibrated_out_dir=source_ckpt / "nested",
+            out_json=tmp_path / "out" / "r.json",
+        )
+    fallback_dir, tmp_fallback_obj = eval_cli._resolve_calibrated_out_dir(
+        source_ckpt_dir=source_ckpt,
+        calibrated_out_dir=None,
+        out_json=source_ckpt / "report.json",
+    )
+    try:
+        assert not eval_cli._is_same_or_inside(fallback_dir, source_ckpt)
+    finally:
+        if tmp_fallback_obj is not None:
+            tmp_fallback_obj.cleanup()
+
+    staged_dir = tmp_path / "staged_candidate_ckpt"
+    cert_dir = tmp_path / "cert_suite_v2"
+    (cert_dir / "real_box_cert_v2").mkdir(parents=True)
+    (cert_dir / "multi_image_box_cert_v2").mkdir(parents=True)
+    (cert_dir / "realworld_multimodal_v2").mkdir(parents=True)
+    (cert_dir / "real_box_cert_v2" / "manifest_cert_v2.jsonl").write_text("", encoding="utf-8")
+    (cert_dir / "multi_image_box_cert_v2" / "manifest_cert_v2.jsonl").write_text("", encoding="utf-8")
+    (cert_dir / "realworld_multimodal_v2" / "manifest.jsonl").write_text("", encoding="utf-8")
+    out_json = tmp_path / "reports" / "eval_report.json"
+    out_md = tmp_path / "reports" / "eval_report.md"
+
+    orig_from_pretrained = eval_cli.Herb150mGe2Graft.from_pretrained
+    loaded_dirs: list[Path] = []
+
+    def _tiny_from_pretrained(cls_or_path: Any, ckpt_dir_arg: Any = None, **kwargs: Any) -> Herb150mGe2Graft:
+        target = Path(ckpt_dir_arg if ckpt_dir_arg is not None else cls_or_path)
+        loaded_dirs.append(target)
+        return orig_from_pretrained(
+            target,
+            backbone_factory=lambda cfg: _MiniUltrabertModel(
+                _MiniUltrabertConfig(
+                    vocab_size=cfg.vocab_size,
+                    hidden_size=cfg.text_hidden_size,
+                    intermediate_size=cfg.intermediate_size,
+                    num_hidden_layers=cfg.num_hidden_layers,
+                    num_attention_heads=cfg.num_attention_heads,
+                )
+            ),
+            vision_factory=lambda cfg: _MiniGemma4Vision(vis_dim=cfg.vision_hidden_size, in_dim=12, pooling_k=3),
+            audio_factory=lambda cfg: _MiniGemma4Audio(in_dim=16, hidden_dim=cfg.audio_hidden_size, output_proj_dims=cfg.audio_output_dim),
+            **{k: v for k, v in kwargs.items() if k in ("device", "dtype", "strict", "has_mm_head")},
+        )
+
+    monkeypatch.setattr(eval_cli.Herb150mGe2Graft, "from_pretrained", classmethod(_tiny_from_pretrained))
+    tok_dirs: list[str] = []
+    monkeypatch.setattr(
+        eval_cli.AutoTokenizer,
+        "from_pretrained",
+        staticmethod(lambda p, **_k: tok_dirs.append(str(p)) or object()),
+    )
+    monkeypatch.setattr(eval_cli.AutoProcessor, "from_pretrained", staticmethod(lambda _p, **_k: object()))
+
+    new_vis_a = [0.42, -0.15, 0.25]
+    new_aud_a = [-0.31, 0.18, 0.09]
+
+    def _fake_fit_cal(graft_m: Herb150mGe2Graft, *_a: Any, **_k: Any) -> dict[str, Any]:
+        with torch.no_grad():
+            graft_m.modality_cal.vision_cal_a.copy_(torch.tensor(new_vis_a, dtype=torch.float32))
+            graft_m.modality_cal.audio_cal_a.copy_(torch.tensor(new_aud_a, dtype=torch.float32))
+            graft_m.modality_cal.sync_to_config(graft_m.config)
+        return {"vision_cal": {"a": new_vis_a}, "audio_cal": {"a": new_aud_a}, "text_cal_preserved_exact": True}
+
+    monkeypatch.setattr(eval_cli, "fit_modality_calibrator_on_dev", _fake_fit_cal)
+
+    observed_cal_vals: dict[str, list[float]] = {}
+
+    def _assert_calibrated(name: str, g_obj: Herb150mGe2Graft) -> None:
+        vals = [round(float(x), 5) for x in g_obj.modality_cal.vision_cal_a.detach().cpu().tolist()]
+        assert vals == [round(v, 5) for v in new_vis_a], f"{name} ran on uncalibrated graft: {vals}"
+        observed_cal_vals[name] = vals
+
+    syn_ids, _, _ = eval_cli.expected_synthetic_dev_calibration_spec(n_present=120, n_absent=30)
+    f1k_ids = [f"f1k_{i}" for i in range(1000)]
+
+    def _fake_fixed1k(g_obj: Herb150mGe2Graft, *_a: Any, **_k: Any) -> dict[str, Any]:
+        _assert_calibrated("fixed1k", g_obj)
+        return {
+            "rows_total": 1000, "rows_checked": 1000, "questions_checked": 2500, "rows_skipped": 0, "questions_skipped": 0,
+            "max_abs_diff_raw_logits": 0.0, "max_abs_diff_calibrated_logits": 0.0, "max_abs_diff_probs": 0.0,
+            "cobatched_pure_text_max_abs_diff_probs": 0.0, "exact_top1_agreement": 1.0,
+            "parity_pass": True, "cobatch_checked": True, "coverage_ok": True, "non_finite_count": 0, "cobatch_non_finite_count": 0,
+            "manifest_coverage": eval_cli.audit_panel_manifest_coverage(f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k"),
+        }
+
+    monkeypatch.setattr(eval_cli, "verify_fixed1k_pure_text_invariance", _fake_fixed1k)
+    monkeypatch.setattr(eval_cli, "generate_multi_image_box_suite", lambda *_a, **_k: [])
+
+    def _fake_box_scorer(g_obj: Herb150mGe2Graft, *_a: Any, panel_name: str = "box_eval", **_k: Any) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        _assert_calibrated(panel_name, g_obj)
+        if panel_name == "dev_cal_v2":
+            recs = [{"case_id": cid, "present": i < 120, "difficulty": "easy" if i < 120 else "absent", "point_in": i < 120, "iou": 0.9 if i < 120 else 0.0, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52, "mask_max": 0.9 if i < 120 else 0.1, "mask_mean": 0.5 if i < 120 else 0.05} for i, cid in enumerate(syn_ids)]
+            return {}, recs, {"errors": 0, "non_finite_count": 0}
+        if panel_name == "real_box_cert_v2":
+            recs = [{"case_id": f"rb_{i}", "present": i < 160, "difficulty": "easy" if i < 160 else "absent", "point_in": i < 160, "iou": 0.9 if i < 160 else 0.0, "conf_logit": 2.0 if i < 160 else 0.1, "confidence": 0.88 if i < 160 else 0.52, "mask_max": 0.9 if i < 160 else 0.1, "mask_mean": 0.5 if i < 160 else 0.05} for i in range(480)]
+            return {}, recs, {"errors": 0, "non_finite_count": 0, "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.9, "point_acc": 0.92, "miou": 0.72}, "auroc": 0.985}
+        recs = [{"case_id": f"mb_{i}", "present": i < 200, "difficulty": "easy" if i < 200 else "absent", "point_in": i < 200, "iou": 0.95 if i < 200 else 0.0, "conf_logit": 2.0 if i < 200 else 0.1, "confidence": 0.88 if i < 200 else 0.52, "mask_max": 0.9 if i < 200 else 0.1, "mask_mean": 0.5 if i < 200 else 0.05} for i in range(400)]
+        return {}, recs, {"errors": 0, "non_finite_count": 0, "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.97, "point_acc": 0.98, "miou": 0.81}, "auroc": 0.995}
+
+    monkeypatch.setattr(eval_cli, "score_graft_box_cases", _fake_box_scorer)
+
+    photo_eval_ckpt_dirs: list[Path | None] = []
+
+    def _fake_photo_xfer(**kwargs: Any) -> dict[str, Any]:
+        ck_p = kwargs.get("ckpt_dir")
+        photo_eval_ckpt_dirs.append(ck_p)
+        assert ck_p == staged_dir
+        # Verify the staged candidate's rebound receipt actually passes verify_checkpoint_photo_box_split_receipt!
+        prov = graft_cli.verify_checkpoint_photo_box_split_receipt(
+            ckpt_dir=ck_p,
+            dev_parquet=dev_pq,
+            dev_rows=dev_rows,
+            train_parquet=train_pq,
+        )
+        assert prov["cert_valid"] is True
+        return {
+            "cert_valid": True,
+            "diagnostic_only_unverified_split": False,
+            "fit_aborted_incomplete_calibration": False,
+            "completeness_ok": True,
+            "calibration_completeness": eval_cli.audit_calibration_completeness(
+                "photo_box_dev",
+                expected_selected_ids=[f"pdev_{i}" for i in range(200)],
+                expected_pos_count=120,
+                expected_neg_count=80,
+                evaluated_records=[{"case_id": f"pdev_{i}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52} for i in range(200)],
+            ),
+            "tau_photo_dev_0fp_summary": {
+                "threshold_logit": 1.25, "present_recall_iou50": 0.89, "present_accept_rate": 0.91,
+                "absent_fp_count": "0/320", "absent_fp_rate": 0.0, "absent_fp_cp95_upper": 0.0093,
+            },
+        }
+
+    monkeypatch.setattr(eval_cli, "evaluate_photo_box_dev_transfer", _fake_photo_xfer)
+    monkeypatch.setattr(
+        eval_cli,
+        "score_audio_sealed_graft",
+        lambda g_obj, *_a, **_k: _assert_calibrated("audio", g_obj) or {"n": 240, "correct": 216, "accuracy": 0.9, "brier": 0.05, "non_finite_count": 0, "by_family": {}},
+    )
+    # Forced post-fit hold: RW-V2 fails minimum accuracy (0.40 < 0.6251) -> HOLD_DO_NOT_PROMOTE!
+    monkeypatch.setattr(
+        eval_cli,
+        "score_realworld_v2_graft",
+        lambda g_obj, *_a, **_k: _assert_calibrated("rw_v2", g_obj) or {
+            "n": 160, "real_acc": 0.40, "blank_acc": 0.40, "swap_acc": 0.40,
+            "real_minus_blank_lift_pp": 0.0, "real_minus_swap_lift_pp": 0.0, "flip_rate": 0.1, "non_finite_count": 0,
+        },
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_herb_150m_ge2_graft.py",
+            "--ckpt-dir", str(source_ckpt),
+            "--herb150m-dir", str(source_ckpt),
+            "--eg2-proc-dir", "mock_proc",
+            "--fixed1k", str(tmp_path / "fixed1k.jsonl.gz"),
+            "--cert-dir", str(cert_dir),
+            "--audio-sealed-dir", str(tmp_path / "audio_sealed"),
+            "--photo-box-parquet", str(train_pq),
+            "--photo-box-dev-parquet", str(dev_pq),
+            "--fit-calibrators",
+            "--calibrated-out-dir", str(staged_dir),
+            "--require-promotion-eligible",
+            "--out-json", str(out_json),
+            "--out-md", str(out_md),
+        ],
+    )
+
+    # Lock source_ckpt strictly read-only at OS permission level during CLI execution!
+    for fname in os.listdir(source_ckpt):
+        os.chmod(source_ckpt / fname, 0o444)
+    os.chmod(source_ckpt, 0o555)
+    try:
+        rc = eval_cli.main()
+    finally:
+        os.chmod(source_ckpt, 0o755)
+        for fname in os.listdir(source_ckpt):
+            os.chmod(source_ckpt / fname, 0o644)
+
+    # Forced post-fit hold triggers exit code 2 (`HOLD_DO_NOT_PROMOTE`)
+    assert rc == 2
+
+    # 1. Source --ckpt-dir MUST be 100% byte-identical before vs after!
+    for f in watched_files:
+        after_b = (source_ckpt / f).read_bytes()
+        assert after_b == before_bytes[f], f"Source {f} mutated!"
+        assert _hl.sha256(after_b).hexdigest() == _hl.sha256(before_bytes[f]).hexdigest()
+
+    # 2. Staged candidate directory exists separately with valid bound receipt
+    assert staged_dir.is_dir()
+    assert eval_cli.verify_safetensors_inventory(staged_dir)["inventory_ok"] is True
+    assert graft_cli.verify_checkpoint_photo_box_split_receipt(
+        ckpt_dir=staged_dir, dev_parquet=dev_pq, dev_rows=dev_rows, train_parquet=train_pq
+    )["cert_valid"] is True
+
+    # 3. Both source & evaluated artifact hashes recorded cleanly, candidate != source, & all panels ran on staged candidate!
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert report["promotion_eligible"] is False
+    assert report["checkpoint_dir"] == str(source_ckpt)
+    assert report["evaluated_checkpoint_dir"] == str(staged_dir)
+    assert report["source_artifact_hashes"] == before_hashes
+    ev_h = report["evaluated_artifact_hashes"]
+    assert ev_h == eval_cli.collect_checkpoint_artifact_hashes(staged_dir)
+    assert ev_h["config_sha256"] != before_hashes["config_sha256"]
+    assert ev_h["safetensors_sha256"] != before_hashes["safetensors_sha256"]
+    assert ev_h["split_receipt_sha256"] != before_hashes["split_receipt_sha256"]
+    assert ev_h["split_receipt_file_sha256"] != before_hashes["split_receipt_file_sha256"]
+    assert loaded_dirs == [source_ckpt, staged_dir]
+    assert tok_dirs == [str(source_ckpt), str(staged_dir)]
+    assert photo_eval_ckpt_dirs == [staged_dir]
+    assert set(observed_cal_vals.keys()) >= {"fixed1k", "dev_cal_v2", "real_box_cert_v2", "multi_image_box_cert_v2", "audio", "rw_v2"}
