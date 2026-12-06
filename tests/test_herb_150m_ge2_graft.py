@@ -1998,6 +1998,18 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
             "photo_dev_xfer": {
                 "cert_valid": True,
                 "diagnostic_only_unverified_split": False,
+                "fit_aborted_incomplete_calibration": False,
+                "completeness_ok": True,
+                "calibration_completeness": eval_cli.audit_calibration_completeness(
+                    "photo_box_dev",
+                    expected_selected_ids=[f"pdev_{i}" for i in range(200)],
+                    expected_pos_count=120,
+                    expected_neg_count=80,
+                    evaluated_records=[
+                        {"case_id": f"pdev_{i}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+                        for i in range(200)
+                    ],
+                ),
                 "tau_photo_dev_0fp_summary": {
                     "threshold_logit": 1.25,
                     "present_recall_iou50": 0.89,
@@ -2021,9 +2033,21 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
                 ),
             },
             "proc_xfer": {
+                "fit_aborted_incomplete_calibration": False,
+                "completeness_ok": True,
+                "calibration_completeness": eval_cli.audit_calibration_completeness(
+                    "dev_cal_v2",
+                    expected_selected_ids=[f"mib_dev_cal_v2_{i:04d}" for i in range(150)],
+                    expected_pos_count=120,
+                    expected_neg_count=30,
+                    evaluated_records=[
+                        {"case_id": f"mib_dev_cal_v2_{i:04d}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+                        for i in range(150)
+                    ],
+                ),
                 "sealed_zero_leak_transfer": {
                     "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
-                }
+                },
             },
             "audio_res": {
                 "n": 240,
@@ -2240,6 +2264,18 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
             "photo_dev_xfer": {
                 "cert_valid": True,
                 "diagnostic_only_unverified_split": False,
+                "fit_aborted_incomplete_calibration": False,
+                "completeness_ok": True,
+                "calibration_completeness": eval_cli.audit_calibration_completeness(
+                    "photo_box_dev",
+                    expected_selected_ids=[f"pdev_{i}" for i in range(200)],
+                    expected_pos_count=120,
+                    expected_neg_count=80,
+                    evaluated_records=[
+                        {"case_id": f"pdev_{i}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+                        for i in range(200)
+                    ],
+                ),
                 "tau_photo_dev_0fp_summary": {
                     "threshold_logit": 1.25,
                     "present_recall_iou50": 0.89,
@@ -2263,9 +2299,21 @@ def test_eval_verdicts_fail_closed_on_nan_range_ratio_and_truncated_manifests() 
                 ),
             },
             "proc_xfer": {
+                "fit_aborted_incomplete_calibration": False,
+                "completeness_ok": True,
+                "calibration_completeness": eval_cli.audit_calibration_completeness(
+                    "dev_cal_v2",
+                    expected_selected_ids=[f"mib_dev_cal_v2_{i:04d}" for i in range(150)],
+                    expected_pos_count=120,
+                    expected_neg_count=30,
+                    evaluated_records=[
+                        {"case_id": f"mib_dev_cal_v2_{i:04d}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+                        for i in range(150)
+                    ],
+                ),
                 "sealed_zero_leak_transfer": {
                     "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
-                }
+                },
             },
             "audio_res": {
                 "n": 240,
@@ -2471,6 +2519,18 @@ def test_counterfeit_same_size_substitution_fails_closed_against_immutable_pinne
         photo_dev_xfer={
             "cert_valid": True,
             "diagnostic_only_unverified_split": False,
+            "fit_aborted_incomplete_calibration": False,
+            "completeness_ok": True,
+            "calibration_completeness": eval_cli.audit_calibration_completeness(
+                "photo_box_dev",
+                expected_selected_ids=[f"pdev_{i}" for i in range(200)],
+                expected_pos_count=120,
+                expected_neg_count=80,
+                evaluated_records=[
+                    {"case_id": f"pdev_{i}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+                    for i in range(200)
+                ],
+            ),
             "tau_photo_dev_0fp_summary": {
                 "threshold_logit": 1.25,
                 "present_recall_iou50": 0.89,
@@ -2488,9 +2548,21 @@ def test_counterfeit_same_size_substitution_fails_closed_against_immutable_pinne
             "manifest_coverage": eval_cli.audit_panel_manifest_coverage(mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2"),
         },
         proc_xfer={
+            "fit_aborted_incomplete_calibration": False,
+            "completeness_ok": True,
+            "calibration_completeness": eval_cli.audit_calibration_completeness(
+                "dev_cal_v2",
+                expected_selected_ids=[f"mib_dev_cal_v2_{i:04d}" for i in range(150)],
+                expected_pos_count=120,
+                expected_neg_count=30,
+                evaluated_records=[
+                    {"case_id": f"mib_dev_cal_v2_{i:04d}", "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+                    for i in range(150)
+                ],
+            ),
             "sealed_zero_leak_transfer": {
                 "tau_dev_0fp_frozen": {"gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
-            }
+            },
         },
         audio_res={
             "n": 240,
@@ -2746,3 +2818,468 @@ def test_audio_scorer_distinguishes_intentional_audio_only_vs_missing_declared_i
     assert v_b["promotion_eligible"] is False
     assert v_b["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
     assert any("missing_declared_media:audio_decision_sealed_v1" in b for b in v_b["promotion_blockers"])
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_calibration_completeness_aborts_before_fitting_on_undecodable_dropped_absent_and_short_synthetic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove undecodable Photo rows, dropped absent Photo rows, and short synthetic dev panels abort BEFORE fitting."""
+    import io
+    import random
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+    import eval_herb_150m_ge2_graft as eval_cli
+    import train_herb_150m_ge2_graft as graft_cli
+
+    def _png_bytes(color: tuple[int, int, int]) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), color).save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Build a Photo dev table with 10 pos + 10 neg embedded-byte rows (unique per-row PNGs so train vs dev SHA-256s are disjoint),
+    # plus seed=20261219 selecting 8 pos + 8 neg. Corrupt the FIRST selected row's second image byte buffer so it is
+    # undecodable; the remaining unused rows MUST NOT backfill it!
+    seed_val = 20261219
+    all_rows = []
+    for i in range(20):
+        pres = i < 10
+        all_rows.append(
+            {
+                "id": f"pdev_{i}",
+                "coco_image_id": f"pcoco_{i}",
+                "present": pres,
+                "gt_box": [0.1, 0.1, 0.5, 0.5] if pres else None,
+                "image_bytes_list": [_png_bytes((10 + i, 20, 30)), _png_bytes((40 + i, 50, 60))],
+                "state": "<image> <image>",
+                "question": "Locate target.",
+            }
+        )
+
+    # Identify deterministically the first row that RNG(seed=20261219) selects
+    rng = random.Random(seed_val)
+    idxs = list(range(len(all_rows)))
+    rng.shuffle(idxs)
+    first_selected_idx = idxs[0]
+    undecodable_id = all_rows[first_selected_idx]["id"]
+
+    rows_fix1 = [dict(r) for r in all_rows]
+    rows_fix1[first_selected_idx]["image_bytes_list"] = [_png_bytes((10 + first_selected_idx, 20, 30)), b"NOT_A_VALID_PNG_HEADER"]
+
+    train_rows = [
+        {
+            "id": f"ptr_{i}",
+            "coco_image_id": f"ptrcoco_{i}",
+            "present": i < 4,
+            "gt_box": [0.2, 0.2, 0.4, 0.4] if i < 4 else None,
+            "image_bytes_list": [_png_bytes((200 + i, 10, 20)), _png_bytes((220 + i, 30, 40))],
+        }
+        for i in range(8)
+    ]
+    train_pq = tmp_path / "photo_train.parquet"
+    fix1_pq = tmp_path / "photo_dev_fix1.parquet"
+    pq.write_table(pa.Table.from_pylist(train_rows), str(train_pq))
+    pq.write_table(pa.Table.from_pylist(rows_fix1), str(fix1_pq))
+
+    real_dir = tmp_path / "real_box_cert_v2"
+    real_dir.mkdir()
+    real_cases = []
+    real_recs = []
+    for i in range(10):
+        pres = i < 5
+        sc = real_dir / f"r_sc_{i}.bin"
+        ex = real_dir / f"r_ex_{i}.bin"
+        sc.write_bytes(f"R_SC_{i}".encode())
+        ex.write_bytes(f"R_EX_{i}".encode())
+        real_cases.append({"case_id": f"rc_{i}", "coco_image_id": f"rcoco_{i}", "scene_path": str(sc), "exemplar_path": str(ex), "present": pres})
+        real_recs.append(
+            {
+                "case_id": f"rc_{i}",
+                "present": pres,
+                "difficulty": "easy" if pres else "absent",
+                "iou": 0.8 if pres else 0.0,
+                "point_in": pres,
+                "conf_logit": 2.0 if pres else 0.1,
+                "confidence": 0.88 if pres else 0.52,
+                "mask_max": 0.9 if pres else 0.1,
+                "mask_mean": 0.5 if pres else 0.05,
+            }
+        )
+
+    graft, _, _ = _build_tiny_graft(seed=961)
+    ckpt_dir = graft.save_pretrained(tmp_path / "ckpt_cal_complete")
+    graft_cli.write_checkpoint_photo_box_split_receipt(
+        ckpt_dir=ckpt_dir,
+        train_rows=train_rows,
+        dev_rows=rows_fix1,
+        train_parquet_paths=[train_pq],
+        dev_parquet=fix1_pq,
+        split_audit={"disjoint_ok": True},
+    )
+
+    fit_calls = 0
+    orig_fit = eval_cli.fit_dev_and_transfer_to_sealed
+
+    def _counting_fit(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit(*args, **kwargs)
+
+    monkeypatch.setattr(eval_cli, "fit_dev_and_transfer_to_sealed", _counting_fit)
+
+    def _ok_scorer(cases: list[dict[str, Any]], _bdir: Path) -> list[dict[str, Any]]:
+        return [
+            {
+                "case_id": c["case_id"],
+                "present": bool(c["present"]),
+                "difficulty": "photo_dev",
+                "iou": 0.85 if c["present"] else 0.0,
+                "point_in": bool(c["present"]),
+                "conf_logit": 2.5 if c["present"] else 0.5,
+                "confidence": 0.92 if c["present"] else 0.62,
+            }
+            for c in cases
+        ]
+
+    # Fixture 1: undecodable selected Photo Box row -> must NOT backfill from extra rows, must stop BEFORE fitting!
+    xfer_fix1 = eval_cli.evaluate_photo_box_dev_transfer(
+        photo_box_dev_parquet=fix1_pq,
+        photo_box_parquet=train_pq,
+        real_cases=real_cases,
+        real_dir=real_dir,
+        real_recs=real_recs,
+        ckpt_dir=ckpt_dir,
+        certification_mode=True,
+        scorer_fn=_ok_scorer,
+        dev_pos=8,
+        dev_neg=8,
+        seed=seed_val,
+    )
+    assert fit_calls == 0
+    assert xfer_fix1 is not None
+    assert xfer_fix1["fit_aborted_incomplete_calibration"] is True
+    assert xfer_fix1["completeness_ok"] is False
+    assert xfer_fix1["tau_photo_dev_0fp_summary"]["threshold_logit"] is None
+    comp1 = xfer_fix1["calibration_completeness"]
+    assert comp1["completeness_ok"] is False
+    assert comp1["undecodable_count"] == 1
+    assert comp1["undecodable_ids"] == [undecodable_id]
+    assert comp1["missing_ids"] == [undecodable_id]
+    assert comp1["expected_pos_count"] == 8 and comp1["expected_neg_count"] == 8
+
+    # Fixture 2: healthy rows selected, but highest-scoring absent Photo Box row is dropped by scorer/decoding -> stops BEFORE fitting!
+    fix2_pq = tmp_path / "photo_dev_fix2.parquet"
+    pq.write_table(pa.Table.from_pylist(all_rows), str(fix2_pq))
+    graft_cli.write_checkpoint_photo_box_split_receipt(
+        ckpt_dir=ckpt_dir,
+        train_rows=train_rows,
+        dev_rows=all_rows,
+        train_parquet_paths=[train_pq],
+        dev_parquet=fix2_pq,
+        split_audit={"disjoint_ok": True},
+    )
+
+    dropped_absent_id: str | None = None
+
+    def _drop_highest_absent_scorer(cases: list[dict[str, Any]], _bdir: Path) -> list[dict[str, Any]]:
+        nonlocal dropped_absent_id
+        absent_cases = [c for c in cases if not bool(c["present"])]
+        assert absent_cases
+        dropped_absent_id = str(absent_cases[0]["case_id"])
+        out = []
+        for c in cases:
+            if str(c["case_id"]) == dropped_absent_id:
+                continue  # Simulates dropping the highest-scoring absent row (conf_logit=5.0) before fit
+            pres = bool(c["present"])
+            out.append(
+                {
+                    "case_id": c["case_id"],
+                    "present": pres,
+                    "difficulty": "photo_dev",
+                    "iou": 0.9 if pres else 0.0,
+                    "point_in": pres,
+                    "conf_logit": 3.0 if pres else 0.2,
+                    "confidence": 0.95 if pres else 0.55,
+                }
+            )
+        return out
+
+    xfer_fix2 = eval_cli.evaluate_photo_box_dev_transfer(
+        photo_box_dev_parquet=fix2_pq,
+        photo_box_parquet=train_pq,
+        real_cases=real_cases,
+        real_dir=real_dir,
+        real_recs=real_recs,
+        ckpt_dir=ckpt_dir,
+        certification_mode=True,
+        scorer_fn=_drop_highest_absent_scorer,
+        dev_pos=8,
+        dev_neg=8,
+        seed=seed_val,
+    )
+    assert fit_calls == 0
+    assert dropped_absent_id is not None
+    assert xfer_fix2 is not None
+    assert xfer_fix2["fit_aborted_incomplete_calibration"] is True
+    assert xfer_fix2["completeness_ok"] is False
+    assert xfer_fix2["tau_photo_dev_0fp_summary"]["threshold_logit"] is None
+    comp2 = xfer_fix2["calibration_completeness"]
+    assert comp2["pos_count"] == 8 and comp2["neg_count"] == 7
+    assert comp2["missing_ids"] == [dropped_absent_id]
+
+    # Fixture 3: short synthetic dev panel (119 pos + 30 neg instead of 120 + 30) -> stops BEFORE fitting!
+    syn_ids_full, _, _ = eval_cli.expected_synthetic_dev_calibration_spec(n_present=120, n_absent=30)
+    short_syn_recs = [
+        {
+            "case_id": cid,
+            "present": idx < 120,
+            "difficulty": "easy" if idx < 120 else "absent",
+            "iou": 0.9 if idx < 120 else 0.0,
+            "point_in": idx < 120,
+            "conf_logit": 3.0 if idx < 120 else 0.2,
+            "confidence": 0.95 if idx < 120 else 0.55,
+        }
+        for idx, cid in enumerate(syn_ids_full)
+        if idx != 0  # drop 1 selected positive row
+    ]
+    syn_xfer_short = eval_cli.evaluate_synthetic_dev_transfer(
+        dev_recs=short_syn_recs,
+        target_recs=real_recs,
+        expected_selected_ids=syn_ids_full,
+        expected_pos_count=120,
+        expected_neg_count=30,
+    )
+    assert fit_calls == 0
+    assert syn_xfer_short["fit_aborted_incomplete_calibration"] is True
+    assert syn_xfer_short["completeness_ok"] is False
+    assert syn_xfer_short["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]["threshold_logit"] is None
+    syn_comp = syn_xfer_short["calibration_completeness"]
+    assert syn_comp["pos_count"] == 119 and syn_comp["neg_count"] == 30
+    assert syn_comp["missing_ids"] == [syn_ids_full[0]]
+
+    # Build verdicts under all 3 failure modes -> MUST hold promotion and Markdown rendering must NOT crash on None!
+    import hashlib as _hl
+
+    f1k_ids = [f"f1k_{i}" for i in range(1000)]
+    rb_ids = [f"rb_{i}" for i in range(480)]
+    mb_ids = [f"mb_{i}" for i in range(400)]
+    aud_ids = [f"aud_{i}" for i in range(240)]
+    rw_ids = [f"rw_{i}" for i in range(160)]
+    syn_specs = {
+        "fixed1k": {
+            "expected_count": 1000,
+            "expected_case_ids_sha256": eval_cli._case_ids_sha256(f1k_ids),
+            "expected_content_identity_sha256": _hl.sha256(b"f1k").hexdigest(),
+        },
+        "real_box_cert_v2": {
+            "expected_count": 480,
+            "expected_n_present": 160,
+            "expected_n_absent": 320,
+            "expected_case_ids_sha256": eval_cli._case_ids_sha256(rb_ids),
+            "expected_content_identity_sha256": _hl.sha256(b"rb").hexdigest(),
+        },
+        "multi_image_box_cert_v2": {
+            "expected_count": 400,
+            "expected_n_present": 200,
+            "expected_n_absent": 200,
+            "expected_case_ids_sha256": eval_cli._case_ids_sha256(mb_ids),
+            "expected_content_identity_sha256": _hl.sha256(b"mb").hexdigest(),
+        },
+        "audio_decision_sealed_v1": {
+            "expected_count": 240,
+            "expected_case_ids_sha256": eval_cli._case_ids_sha256(aud_ids),
+            "expected_content_identity_sha256": _hl.sha256(b"aud").hexdigest(),
+        },
+        "realworld_multimodal_v2": {
+            "expected_count": 160,
+            "expected_case_ids_sha256": eval_cli._case_ids_sha256(rw_ids),
+            "expected_content_identity_sha256": _hl.sha256(b"rw").hexdigest(),
+        },
+    }
+
+    def _base_panel_kwargs() -> dict[str, Any]:
+        return {
+            "inv": {"inventory_ok": True, "size_mb": 100.0, "total_tensors": 50, "has_mm_head": True},
+            "fixed1k_res": {
+                "rows_total": 1000,
+                "rows_checked": 1000,
+                "questions_checked": 2500,
+                "rows_skipped": 0,
+                "questions_skipped": 0,
+                "max_abs_diff_raw_logits": 0.0,
+                "max_abs_diff_calibrated_logits": 0.0,
+                "max_abs_diff_probs": 0.0,
+                "cobatched_pure_text_max_abs_diff_probs": 0.0,
+                "exact_top1_agreement": 1.0,
+                "parity_pass": True,
+                "cobatch_checked": True,
+                "coverage_ok": True,
+                "non_finite_count": 0,
+                "cobatch_non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    f1k_ids, expected_ids=f1k_ids, panel_name="fixed1k",
+                    content_identity_sha256=syn_specs["fixed1k"]["expected_content_identity_sha256"], pinned_spec=syn_specs["fixed1k"]
+                ),
+            },
+            "real_meta": {
+                "errors": 0,
+                "non_finite_count": 0,
+                "raw_metrics": {"n_present": 160, "n_absent": 320, "acc50": 0.90, "point_acc": 0.93, "miou": 0.72},
+                "auroc": 0.985,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    rb_ids, expected_ids=rb_ids, panel_name="real_box_cert_v2",
+                    content_identity_sha256=syn_specs["real_box_cert_v2"]["expected_content_identity_sha256"], pinned_spec=syn_specs["real_box_cert_v2"]
+                ),
+            },
+            "proc_meta": {
+                "errors": 0,
+                "non_finite_count": 0,
+                "raw_metrics": {"n_present": 200, "n_absent": 200, "acc50": 0.975, "point_acc": 0.98, "miou": 0.81},
+                "auroc": 0.995,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    mb_ids, expected_ids=mb_ids, panel_name="multi_image_box_cert_v2",
+                    content_identity_sha256=syn_specs["multi_image_box_cert_v2"]["expected_content_identity_sha256"], pinned_spec=syn_specs["multi_image_box_cert_v2"]
+                ),
+            },
+            "audio_res": {
+                "n": 240, "correct": 216, "accuracy": 0.90, "brier": 0.05, "non_finite_count": 0, "by_family": {},
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    aud_ids, expected_ids=aud_ids, panel_name="audio_decision_sealed_v1",
+                    content_identity_sha256=syn_specs["audio_decision_sealed_v1"]["expected_content_identity_sha256"], pinned_spec=syn_specs["audio_decision_sealed_v1"]
+                ),
+            },
+            "rw_res": {
+                "n": 160, "real_acc": 0.71, "blank_acc": 0.50, "swap_acc": 0.49, "real_minus_blank_lift_pp": 21.0,
+                "real_minus_swap_lift_pp": 22.0, "flip_rate": 0.45, "non_finite_count": 0,
+                "manifest_coverage": eval_cli.audit_panel_manifest_coverage(
+                    rw_ids, expected_ids=rw_ids, panel_name="realworld_multimodal_v2",
+                    content_identity_sha256=syn_specs["realworld_multimodal_v2"]["expected_content_identity_sha256"], pinned_spec=syn_specs["realworld_multimodal_v2"]
+                ),
+            },
+            "pinned_manifest_specs": syn_specs,
+        }
+
+    ok_syn_cal = eval_cli.audit_calibration_completeness(
+        "dev_cal_v2",
+        expected_selected_ids=syn_ids_full,
+        expected_pos_count=120,
+        expected_neg_count=30,
+        evaluated_records=[
+            {"case_id": cid, "present": i < 120, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52}
+            for i, cid in enumerate(syn_ids_full)
+        ],
+    )
+    ok_syn_xfer = {
+        "fit_aborted_incomplete_calibration": False,
+        "completeness_ok": True,
+        "calibration_completeness": ok_syn_cal,
+        "sealed_zero_leak_transfer": {
+            "tau_dev_0fp_frozen": {"threshold_logit": 1.0, "gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
+        },
+    }
+    ok_photo_xfer = {
+        "cert_valid": True,
+        "diagnostic_only_unverified_split": False,
+        "fit_aborted_incomplete_calibration": False,
+        "completeness_ok": True,
+        "calibration_completeness": eval_cli.audit_calibration_completeness(
+            "photo_box_dev",
+            expected_selected_ids=[f"pdev_{i}" for i in range(16)],
+            expected_pos_count=8,
+            expected_neg_count=8,
+            evaluated_records=[
+                {"case_id": f"pdev_{i}", "present": i < 8, "conf_logit": 2.0 if i < 8 else 0.1, "confidence": 0.88 if i < 8 else 0.52}
+                for i in range(16)
+            ],
+        ),
+        "tau_photo_dev_0fp_summary": {
+            "threshold_logit": 1.25, "present_recall_iou50": 0.89, "present_accept_rate": 0.91,
+            "absent_fp_count": "0/320", "absent_fp_rate": 0.0, "absent_fp_cp95_upper": 0.0093,
+        },
+    }
+
+    # Verdict check for Fixture 1 (undecodable Photo Box)
+    v_fix1 = eval_cli.build_graft_eval_verdicts(
+        **_base_panel_kwargs(),
+        photo_dev_xfer=xfer_fix1,
+        proc_xfer=ok_syn_xfer,
+        photo_calibration_completeness=comp1,
+        synthetic_calibration_completeness=ok_syn_cal,
+    )
+    assert v_fix1["promotion_eligible"] is False
+    assert v_fix1["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("calibration_fit_aborted:photo_box_dev" in b for b in v_fix1["promotion_blockers"])
+    base1 = _base_panel_kwargs()
+    md_fix1 = eval_cli.format_graft_eval_markdown(
+        {
+            "timestamp_utc": "2026-12-06T01:20:00Z",
+            "model_label": "fix1",
+            **v_fix1,
+            "safetensors_inventory": base1["inv"],
+            "fixed1k_pure_text_invariance": base1["fixed1k_res"],
+            "real_box_cert_v2": {**base1["real_meta"], "disjoint_dev_transfer": ok_syn_xfer, "disjoint_photo_dev_transfer": xfer_fix1},
+            "multi_image_box_cert_v2": {**base1["proc_meta"], "disjoint_dev_transfer": ok_syn_xfer},
+            "combined_box_cert_v2": {"disjoint_dev_transfer": ok_syn_xfer},
+            "audio_decision_sealed_v1": base1["audio_res"],
+            "realworld_multimodal_v2": base1["rw_res"],
+        }
+    )
+    assert "HOLD_DO_NOT_PROMOTE" in md_fix1 and "ABORTED_INCOMPLETE_CALIBRATION" in md_fix1
+
+    # Verdict check for Fixture 2 (dropped highest-scoring absent Photo Box row)
+    v_fix2 = eval_cli.build_graft_eval_verdicts(
+        **_base_panel_kwargs(),
+        photo_dev_xfer=xfer_fix2,
+        proc_xfer=ok_syn_xfer,
+        photo_calibration_completeness=comp2,
+        synthetic_calibration_completeness=ok_syn_cal,
+    )
+    assert v_fix2["promotion_eligible"] is False
+    assert v_fix2["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("calibration_fit_aborted:photo_box_dev" in b for b in v_fix2["promotion_blockers"])
+
+    # Verdict check for Fixture 3 (short synthetic dev panel)
+    v_fix3 = eval_cli.build_graft_eval_verdicts(
+        **_base_panel_kwargs(),
+        photo_dev_xfer=ok_photo_xfer,
+        proc_xfer=syn_xfer_short,
+        photo_calibration_completeness=ok_photo_xfer["calibration_completeness"],
+        synthetic_calibration_completeness=syn_comp,
+    )
+    assert v_fix3["promotion_eligible"] is False
+    assert v_fix3["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("calibration_fit_aborted:dev_cal_v2" in b for b in v_fix3["promotion_blockers"])
+    base3 = _base_panel_kwargs()
+    md_fix3 = eval_cli.format_graft_eval_markdown(
+        {
+            "timestamp_utc": "2026-12-06T01:20:00Z",
+            "model_label": "fix3",
+            **v_fix3,
+            "safetensors_inventory": base3["inv"],
+            "fixed1k_pure_text_invariance": base3["fixed1k_res"],
+            "real_box_cert_v2": {**base3["real_meta"], "disjoint_dev_transfer": syn_xfer_short, "disjoint_photo_dev_transfer": ok_photo_xfer},
+            "multi_image_box_cert_v2": {**base3["proc_meta"], "disjoint_dev_transfer": syn_xfer_short},
+            "combined_box_cert_v2": {"disjoint_dev_transfer": syn_xfer_short},
+            "audio_decision_sealed_v1": base3["audio_res"],
+            "realworld_multimodal_v2": base3["rw_res"],
+        }
+    )
+    assert "HOLD_DO_NOT_PROMOTE" in md_fix3 and "ABORTED_INCOMPLETE_CALIBRATION" in md_fix3
+
+    # Also prove missing synthetic_calibration_completeness receipt forces HOLD_DO_NOT_PROMOTE!
+    ok_syn_no_receipt = {
+        "sealed_zero_leak_transfer": {
+            "tau_dev_0fp_frozen": {"threshold_logit": 1.0, "gated_acc50": 0.95, "absent_fp_count": "0/200", "absent_fp_cp95_upper": 0.0149}
+        }
+    }
+    v_missing_syn = eval_cli.build_graft_eval_verdicts(
+        **_base_panel_kwargs(),
+        photo_dev_xfer=ok_photo_xfer,
+        proc_xfer=ok_syn_no_receipt,
+        photo_calibration_completeness=ok_photo_xfer["calibration_completeness"],
+        synthetic_calibration_completeness=None,
+    )
+    assert v_missing_syn["promotion_eligible"] is False
+    assert v_missing_syn["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert "calibration_completeness_missing:dev_cal_v2" in v_missing_syn["promotion_blockers"]
