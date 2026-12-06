@@ -1,0 +1,1 @@
+{"alpha": 0.8, "label": "arm_b_qwen4_kd_25k_a080", "balanced_skill": 42.91, "v114_matched_skill": 43.08, "clears_v114": false, "ckpt_dir": "/workspace/runs/her67_25k/arm_b_qwen4_kd_25k/wise_a080", "runner_up_alpha": 1.0, "runner_up_ckpt_dir": "/workspace/runs/her67_25k/arm_b_qwen4_kd_25k/donor_raw"}
