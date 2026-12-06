@@ -23,6 +23,7 @@ import collections
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import math
 import random
@@ -250,20 +251,74 @@ def _sha256_file_if_present(path: Path | None) -> str | None:
     return h.hexdigest()
 
 
-def _resolve_panel_media_file(raw_p: Any, rel_p: Any, base_dir: Path | None, *, fallback_subdir: str = "images") -> Path | None:
+def resolve_panel_media_path(
+    raw_p: Any,
+    rel_p: Any,
+    base_dir: Path | None,
+    *,
+    fallback_subdir: str = "images",
+) -> Path | None:
+    """Unified canonical media path resolver shared across audit and all evaluators."""
     cands: list[Path] = []
-    if raw_p:
-        p = Path(str(raw_p))
+    if base_dir is not None and rel_p is not None and str(rel_p).strip():
+        cands.append(base_dir / str(rel_p).strip())
+    if raw_p is not None and str(raw_p).strip():
+        p = Path(str(raw_p).strip())
+        if base_dir is not None and not p.is_absolute():
+            cands.append(base_dir / p)
         cands.append(p)
         if base_dir is not None:
-            cands.append(base_dir / p)
             cands.append(base_dir / fallback_subdir / p.name)
-    if base_dir is not None and rel_p:
-        cands.append(base_dir / str(rel_p))
     for cand in cands:
         if cand.is_file():
             return cand
     return None
+
+
+def _load_and_hash_media_bytes(path: Path | None) -> tuple[bytes | None, str | None]:
+    if path is None or not path.is_file():
+        return None, None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, None
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def extract_declared_image_spec(row: Mapping[str, Any]) -> tuple[bool, Any, Any]:
+    """Return ``(has_declared_image, raw_path, rel_path)`` distinguishing intentional no-image rows."""
+    raw_im = row.get("image_path") or row.get("image")
+    rel_im = row.get("image_rel") or row.get("image_relpath")
+    if (not raw_im or not str(raw_im).strip()) and isinstance(row.get("images"), Sequence) and not isinstance(
+        row.get("images"), (str, bytes)
+    ):
+        imgs_seq = [x for x in row["images"] if x is not None and str(x).strip()]
+        if imgs_seq:
+            raw_im = imgs_seq[0]
+    has_decl = bool(
+        (raw_im is not None and str(raw_im).strip())
+        or (rel_im is not None and str(rel_im).strip())
+    )
+    return has_decl, (raw_im if (raw_im is not None and str(raw_im).strip()) else None), (
+        rel_im if (rel_im is not None and str(rel_im).strip()) else None
+    )
+
+
+def extract_declared_audio_spec(row: Mapping[str, Any]) -> tuple[bool, Any, Any]:
+    """Return ``(has_declared_audio, raw_path, rel_path)`` for audio manifests."""
+    raw_aud = row.get("audio_path") or row.get("audio")
+    rel_aud = row.get("audio_rel") or row.get("audio_relpath")
+    has_decl = bool(
+        (raw_aud is not None and str(raw_aud).strip())
+        or (rel_aud is not None and str(rel_aud).strip())
+    )
+    return has_decl, (raw_aud if (raw_aud is not None and str(raw_aud).strip()) else None), (
+        rel_aud if (rel_aud is not None and str(rel_aud).strip()) else None
+    )
+
+
+def _resolve_panel_media_file(raw_p: Any, rel_p: Any, base_dir: Path | None, *, fallback_subdir: str = "images") -> Path | None:
+    return resolve_panel_media_path(raw_p, rel_p, base_dir, fallback_subdir=fallback_subdir)
 
 
 def compute_panel_content_identity_sha256(
@@ -271,16 +326,23 @@ def compute_panel_content_identity_sha256(
     rows: Sequence[Mapping[str, Any]],
     *,
     base_dir: Path | None = None,
+    processed_media_hashes: Mapping[str, Mapping[str, str | None]] | None = None,
+    require_on_disk_media: bool = False,
 ) -> tuple[str, list[str]]:
     """Compute canonical content-identity SHA-256 binding IDs, labels/boxes, prompts, and media digests.
 
+    When ``require_on_disk_media=True`` (used by all runtime evaluators), media hashes
+    MUST come from the actual processed/on-disk bytes and NEVER fall back to
+    manifest-declared hashes when bytes are absent or unreadable.
     Returns ``(content_identity_sha256, media_integrity_errors)``.
     """
     canonical_recs: list[tuple[str, dict[str, Any]]] = []
     media_errors: list[str] = []
+    proc_map = processed_media_hashes or {}
 
     for i, r in enumerate(rows):
         rid = str(r.get("case_id") or r.get("item_id") or r.get("id") or f"{panel_name}_{i}").strip()
+        proc_row = proc_map.get(rid) or {}
         if panel_name == "fixed1k":
             rec = {
                 "id": rid,
@@ -290,16 +352,30 @@ def compute_panel_content_identity_sha256(
                 "expected": r.get("expected"),
             }
         elif panel_name in ("real_box_cert_v2", "multi_image_box_cert_v2"):
-            sc_p = _resolve_panel_media_file(r.get("scene_path"), r.get("scene_rel"), base_dir, fallback_subdir="images")
-            ex_p = _resolve_panel_media_file(r.get("exemplar_path"), r.get("exemplar_rel"), base_dir, fallback_subdir="images")
-            sc_disk_sha = _sha256_file_if_present(sc_p)
-            ex_disk_sha = _sha256_file_if_present(ex_p)
+            sc_disk_sha = proc_row.get("scene_sha256")
+            if sc_disk_sha is None and not proc_row:
+                sc_p = resolve_panel_media_path(r.get("scene_path"), r.get("scene_rel"), base_dir, fallback_subdir="images")
+                sc_disk_sha = _sha256_file_if_present(sc_p)
+            ex_disk_sha = proc_row.get("exemplar_sha256")
+            if ex_disk_sha is None and not proc_row:
+                ex_p = resolve_panel_media_path(r.get("exemplar_path"), r.get("exemplar_rel"), base_dir, fallback_subdir="images")
+                ex_disk_sha = _sha256_file_if_present(ex_p)
             sc_decl_sha = str(r.get("scene_raw_sha256") or "")
             ex_decl_sha = str(r.get("exemplar_raw_sha256") or "")
             if sc_disk_sha and sc_decl_sha and not hmac.compare_digest(sc_disk_sha, sc_decl_sha):
                 media_errors.append(f"{rid}:scene_media_sha256_mismatch")
             if ex_disk_sha and ex_decl_sha and not hmac.compare_digest(ex_disk_sha, ex_decl_sha):
                 media_errors.append(f"{rid}:exemplar_media_sha256_mismatch")
+            if require_on_disk_media:
+                if not sc_disk_sha:
+                    media_errors.append(f"{rid}:missing_or_unreadable_scene_media")
+                if not ex_disk_sha:
+                    media_errors.append(f"{rid}:missing_or_unreadable_exemplar_media")
+                sc_final = sc_disk_sha or "__MISSING_PROCESSED_MEDIA__"
+                ex_final = ex_disk_sha or "__MISSING_PROCESSED_MEDIA__"
+            else:
+                sc_final = sc_disk_sha or sc_decl_sha
+                ex_final = ex_disk_sha or ex_decl_sha
             rec = {
                 "id": rid,
                 "present": bool(r.get("present")),
@@ -308,20 +384,46 @@ def compute_panel_content_identity_sha256(
                 "state": r.get("state"),
                 "scene_rel": str(r.get("scene_rel") or ("images/" + Path(str(r.get("scene_path") or "")).name)),
                 "exemplar_rel": str(r.get("exemplar_rel") or ("images/" + Path(str(r.get("exemplar_path") or "")).name)),
-                "scene_sha256": sc_disk_sha or sc_decl_sha,
-                "exemplar_sha256": ex_disk_sha or ex_decl_sha,
+                "scene_sha256": sc_final,
+                "exemplar_sha256": ex_final,
             }
         elif panel_name == "audio_decision_sealed_v1":
-            aud_p = _resolve_panel_media_file(r.get("audio_path"), None, base_dir, fallback_subdir="wavs")
-            aud_disk_sha = _sha256_file_if_present(aud_p)
+            has_decl_aud, raw_aud, rel_aud = extract_declared_audio_spec(r)
+            aud_disk_sha = proc_row.get("audio_sha256")
+            if aud_disk_sha is None and not proc_row and has_decl_aud:
+                aud_p = resolve_panel_media_path(raw_aud, rel_aud, base_dir, fallback_subdir="wavs")
+                aud_disk_sha = _sha256_file_if_present(aud_p)
             aud_decl_sha = str(r.get("audio_sha256") or "")
             if aud_disk_sha and aud_decl_sha and not hmac.compare_digest(aud_disk_sha, aud_decl_sha):
                 media_errors.append(f"{rid}:audio_media_sha256_mismatch")
-            im_p = _resolve_panel_media_file(r.get("image_path"), None, base_dir, fallback_subdir="images") if r.get("image_path") else None
-            im_disk_sha = _sha256_file_if_present(im_p)
+            if require_on_disk_media and (not has_decl_aud or not aud_disk_sha):
+                media_errors.append(f"{rid}:missing_or_unreadable_audio")
+                aud_final = "__MISSING_PROCESSED_MEDIA__"
+            else:
+                aud_final = aud_disk_sha or ("" if require_on_disk_media else aud_decl_sha)
+
+            has_decl_img, raw_im, rel_im = extract_declared_image_spec(r)
             im_decl_sha = str(r.get("image_raw_sha256") or "") or None
-            if im_disk_sha and im_decl_sha and not hmac.compare_digest(im_disk_sha, im_decl_sha):
-                media_errors.append(f"{rid}:audio_image_media_sha256_mismatch")
+            if not has_decl_img:
+                im_rel_out: str | None = None
+                im_final: str | None = None
+            else:
+                im_rel_out = str(rel_im or raw_im)
+                im_disk_sha = proc_row.get("image_sha256")
+                if im_disk_sha is None and not proc_row:
+                    im_p = resolve_panel_media_path(raw_im, rel_im, base_dir, fallback_subdir="images")
+                    im_disk_sha = _sha256_file_if_present(im_p)
+                if im_disk_sha and im_decl_sha and not hmac.compare_digest(im_disk_sha, im_decl_sha):
+                    media_errors.append(f"{rid}:audio_image_media_sha256_mismatch")
+                if require_on_disk_media:
+                    if not im_disk_sha:
+                        media_errors.append(f"{rid}:missing_or_unreadable_declared_image")
+                        im_final = "__MISSING_PROCESSED_MEDIA__"
+                    else:
+                        im_final = im_disk_sha
+                else:
+                    im_final = im_disk_sha or im_decl_sha
+
             opts = json.loads(r["options_json"]) if isinstance(r.get("options_json"), str) else (r.get("options_json") or r.get("options"))
             rec = {
                 "id": rid,
@@ -331,17 +433,25 @@ def compute_panel_content_identity_sha256(
                 "options": opts,
                 "gold_key": str(r.get("gold_key")),
                 "gold_idx": int(r["gold_idx"]) if r.get("gold_idx") is not None else None,
-                "audio_rel": str(r.get("audio_path") or ""),
-                "image_rel": str(r.get("image_path")) if r.get("image_path") else None,
-                "audio_sha256": aud_disk_sha or aud_decl_sha,
-                "image_sha256": im_disk_sha or im_decl_sha,
+                "audio_rel": str(rel_aud or raw_aud or ""),
+                "image_rel": im_rel_out,
+                "audio_sha256": aud_final,
+                "image_sha256": im_final,
             }
         elif panel_name == "realworld_multimodal_v2":
-            im_p = _resolve_panel_media_file(r.get("image_path"), r.get("image_rel"), base_dir, fallback_subdir="images")
-            im_disk_sha = _sha256_file_if_present(im_p)
+            im_disk_sha = proc_row.get("image_sha256")
+            if im_disk_sha is None and not proc_row:
+                im_p = resolve_panel_media_path(r.get("image_path"), r.get("image_rel"), base_dir, fallback_subdir="images")
+                im_disk_sha = _sha256_file_if_present(im_p)
             im_decl_sha = str(r.get("image_raw_sha256") or "")
             if im_disk_sha and im_decl_sha and not hmac.compare_digest(im_disk_sha, im_decl_sha):
                 media_errors.append(f"{rid}:image_media_sha256_mismatch")
+            if require_on_disk_media:
+                if not im_disk_sha:
+                    media_errors.append(f"{rid}:missing_or_unreadable_declared_image")
+                im_final_rw = im_disk_sha or "__MISSING_PROCESSED_MEDIA__"
+            else:
+                im_final_rw = im_disk_sha or im_decl_sha
             rec = {
                 "id": rid,
                 "benchmark": r.get("benchmark"),
@@ -353,7 +463,7 @@ def compute_panel_content_identity_sha256(
                 "option_keys": r.get("option_keys"),
                 "gold_label": r.get("gold_label"),
                 "image_rel": str(r.get("image_rel") or ("images/" + Path(str(r.get("image_path") or "")).name)),
-                "image_sha256": im_disk_sha or im_decl_sha,
+                "image_sha256": im_final_rw,
             }
         else:
             rec = {"id": rid, **{str(k): v for k, v in r.items()}}
@@ -376,6 +486,7 @@ def audit_panel_manifest_coverage(
     manifest_file_sha256: str | None = None,
     pinned_spec: Mapping[str, Any] | None = None,
     media_integrity_errors: Sequence[str] = (),
+    missing_declared_media_count: int = 0,
 ) -> dict[str, Any]:
     """Audit evaluated IDs and immutable manifest identity digests against pinned production specs."""
     exp_list = [str(x).strip() for x in expected_ids if str(x).strip()]
@@ -390,6 +501,7 @@ def audit_panel_manifest_coverage(
     eval_sha = _case_ids_sha256(eval_list)
     file_sha = manifest_file_sha256 if manifest_file_sha256 is not None else _sha256_file_if_present(manifest_path)
 
+    missing_media_n = int(missing_declared_media_count)
     complete = bool(
         len(exp_list) > 0
         and len(eval_list) == len(exp_list)
@@ -397,6 +509,7 @@ def audit_panel_manifest_coverage(
         and dup_exp == 0
         and not missing
         and not extra
+        and missing_media_n == 0
         and hmac.compare_digest(exp_sha, eval_sha)
     )
 
@@ -420,7 +533,10 @@ def audit_panel_manifest_coverage(
     )
 
     m_errs = list(media_integrity_errors)
-    if m_errs:
+    if missing_media_n > 0:
+        pinned_identity_verified = False
+        coverage_scope = "missing_declared_media"
+    elif m_errs:
         pinned_identity_verified = False
         coverage_scope = "counterfeit_on_disk_media_mismatch"
     elif complete and has_immutable_spec and ids_match_pinned and content_match_pinned and file_match_pinned:
@@ -444,6 +560,7 @@ def audit_panel_manifest_coverage(
         "duplicate_count": dup_eval,
         "missing_count": len(missing),
         "extra_count": len(extra),
+        "missing_declared_media_count": missing_media_n,
         "missing_sample": missing[:10],
         "extra_sample": extra[:10],
         "expected_case_ids_sha256": exp_sha,
@@ -970,12 +1087,40 @@ def score_graft_box_cases(
     expected_ids = [str(c.get("case_id") or c.get("id") or f"case_{i}") for i, c in enumerate(cases)]
     evaluated_ids: list[str] = []
     non_finite_count = 0
+    missing_declared_media_count = 0
+    processed_media_hashes: dict[str, dict[str, str | None]] = {}
 
     for idx, c in enumerate(cases, 1):
         cid = str(c["case_id"])
-        sc = _resolve_case_image(str(c["scene_path"]), c.get("scene_rel"), base_dir)
-        ex = _resolve_case_image(str(c["exemplar_path"]), c.get("exemplar_rel"), base_dir)
-        imgs = [sc, ex]
+        sc_p = resolve_panel_media_path(c.get("scene_path"), c.get("scene_rel"), base_dir, fallback_subdir="images")
+        ex_p = resolve_panel_media_path(c.get("exemplar_path"), c.get("exemplar_rel"), base_dir, fallback_subdir="images")
+        sc_bytes, sc_sha = _load_and_hash_media_bytes(sc_p)
+        ex_bytes, ex_sha = _load_and_hash_media_bytes(ex_p)
+        sc_im: Image.Image | None = None
+        ex_im: Image.Image | None = None
+        if sc_bytes is not None:
+            try:
+                with Image.open(io.BytesIO(sc_bytes)) as im:
+                    sc_im = im.convert("RGB")
+            except Exception:
+                sc_im = None
+        if ex_bytes is not None:
+            try:
+                with Image.open(io.BytesIO(ex_bytes)) as im:
+                    ex_im = im.convert("RGB")
+            except Exception:
+                ex_im = None
+
+        if sc_im is None or ex_im is None or sc_sha is None or ex_sha is None:
+            missing_declared_media_count += 1
+            processed_media_hashes[cid] = {
+                "scene_sha256": sc_sha if sc_im is not None else None,
+                "exemplar_sha256": ex_sha if ex_im is not None else None,
+            }
+            continue
+
+        processed_media_hashes[cid] = {"scene_sha256": sc_sha, "exemplar_sha256": ex_sha}
+        imgs = [sc_im, ex_im]
         keys = ["img_0", "img_1"]
 
         t0 = time.perf_counter()
@@ -1039,9 +1184,23 @@ def score_graft_box_cases(
         if log_every > 0 and (idx % log_every == 0 or idx == len(cases)):
             print(f"[graft_eval] box {idx}/{len(cases)} (median_ms={sorted(latencies)[len(latencies)//2]:.1f})", flush=True)
 
-    summary = summarize_box_eval_outputs(cases, preds, records, latencies, errors=non_finite_count, log_prefix="[graft_eval]")
+    summary = summarize_box_eval_outputs(
+        cases,
+        preds,
+        records,
+        latencies,
+        errors=non_finite_count + missing_declared_media_count,
+        log_prefix="[graft_eval]",
+    )
     summary["non_finite_count"] = non_finite_count
-    box_content_sha, box_media_errs = compute_panel_content_identity_sha256(panel_name, cases, base_dir=base_dir)
+    summary["missing_declared_media_count"] = missing_declared_media_count
+    box_content_sha, box_media_errs = compute_panel_content_identity_sha256(
+        panel_name,
+        cases,
+        base_dir=base_dir,
+        processed_media_hashes=processed_media_hashes,
+        require_on_disk_media=True,
+    )
     summary["manifest_coverage"] = audit_panel_manifest_coverage(
         evaluated_ids,
         expected_ids=expected_ids,
@@ -1049,7 +1208,9 @@ def score_graft_box_cases(
         manifest_path=manifest_path,
         content_identity_sha256=box_content_sha,
         media_integrity_errors=box_media_errs,
+        missing_declared_media_count=missing_declared_media_count,
     )
+    summary["coverage_ok"] = bool(summary["manifest_coverage"]["coverage_complete"])
     return preds, records, summary
 
 
@@ -1070,7 +1231,41 @@ def score_realworld_v2_graft(
         str(r.get("item_id") or r.get("id") or r.get("case_id") or f"rw_{idx}")
         for idx, r in enumerate(raw_manifest_rows)
     ]
-    items = load_realworld_v2_as_ood_items(manifest_path)
+    base_dir = Path(manifest_path).parent
+    items: list[VisionOODItem] = []
+    processed_media_hashes: dict[str, dict[str, str | None]] = {}
+    missing_declared_media_count = 0
+    for idx_r, r in enumerate(raw_manifest_rows):
+        rid = expected_ids[idx_r]
+        has_decl_img, raw_im, rel_im = extract_declared_image_spec(r)
+        im_p = resolve_panel_media_path(raw_im, rel_im, base_dir, fallback_subdir="images") if has_decl_img else None
+        im_bytes, im_sha = _load_and_hash_media_bytes(im_p)
+        rgb: Image.Image | None = None
+        if im_bytes is not None:
+            try:
+                with Image.open(io.BytesIO(im_bytes)) as im:
+                    rgb = im.convert("RGB")
+            except Exception:
+                rgb = None
+        if not has_decl_img or rgb is None or im_sha is None:
+            missing_declared_media_count += 1
+            processed_media_hashes[rid] = {"image_sha256": None}
+            continue
+        processed_media_hashes[rid] = {"image_sha256": im_sha}
+        items.append(
+            VisionOODItem(
+                item_id=str(r["item_id"]),
+                benchmark=str(r["benchmark"]),
+                subtask=str(r["subtask"]),
+                kind=str(r["kind"]),
+                state=str(r["state"]),
+                question=str(r["question"]),
+                options=r.get("options"),
+                option_keys=tuple(r["option_keys"]),
+                gold_label=str(r["gold_label"]),
+                image=rgb,
+            )
+        )
     n = len(items)
 
     def _run_imgs(imgs_list: Sequence[Image.Image]) -> list[dict[str, float]]:
@@ -1100,6 +1295,38 @@ def score_realworld_v2_graft(
             probs = out["probs"][0].detach().float().cpu().tolist()
             maps.append({k: float(p) for (k, _), p in zip(pairs, probs)})
         return maps
+
+    if n == 0:
+        rw_content_sha, rw_media_errs = compute_panel_content_identity_sha256(
+            "realworld_multimodal_v2",
+            raw_manifest_rows,
+            base_dir=manifest_path.parent,
+            processed_media_hashes=processed_media_hashes,
+            require_on_disk_media=True,
+        )
+        cov = audit_panel_manifest_coverage(
+            [],
+            expected_ids=expected_ids,
+            panel_name="realworld_multimodal_v2",
+            manifest_path=manifest_path,
+            content_identity_sha256=rw_content_sha,
+            media_integrity_errors=rw_media_errs,
+            missing_declared_media_count=missing_declared_media_count,
+        )
+        return {
+            "n": 0,
+            "real_acc": 0.0,
+            "blank_acc": 0.0,
+            "swap_acc": 0.0,
+            "real_minus_blank_lift_pp": 0.0,
+            "real_minus_swap_lift_pp": 0.0,
+            "flip_rate": 0.0,
+            "swap_flip_rate": 0.0,
+            "non_finite_count": 0,
+            "missing_declared_media_count": missing_declared_media_count,
+            "coverage_ok": False,
+            "manifest_coverage": cov,
+        }
 
     real_maps = _run_imgs([it.image for it in items])
     blank_maps = _run_imgs([make_blank_control_image(it.image) for it in items])
@@ -1135,8 +1362,13 @@ def score_realworld_v2_graft(
     rw_res["real_minus_swap_lift_pp"] = round((float(rw_res["real_acc"]) - swap_acc) * 100.0, 2)
     rw_res["swap_flip_rate"] = round(swap_flips / max(1, n), 4)
     rw_res["non_finite_count"] = non_finite_count
+    rw_res["missing_declared_media_count"] = missing_declared_media_count
     rw_content_sha, rw_media_errs = compute_panel_content_identity_sha256(
-        "realworld_multimodal_v2", raw_manifest_rows, base_dir=manifest_path.parent
+        "realworld_multimodal_v2",
+        raw_manifest_rows,
+        base_dir=manifest_path.parent,
+        processed_media_hashes=processed_media_hashes,
+        require_on_disk_media=True,
     )
     rw_res["manifest_coverage"] = audit_panel_manifest_coverage(
         evaluated_ids,
@@ -1145,7 +1377,9 @@ def score_realworld_v2_graft(
         manifest_path=manifest_path,
         content_identity_sha256=rw_content_sha,
         media_integrity_errors=rw_media_errs,
+        missing_declared_media_count=missing_declared_media_count,
     )
+    rw_res["coverage_ok"] = bool(rw_res["manifest_coverage"]["coverage_complete"])
     return rw_res
 
 
@@ -1171,9 +1405,13 @@ def score_audio_sealed_graft(
     expected_ids: list[str] = []
     evaluated_ids: list[str] = []
     non_finite_count = 0
+    missing_declared_media_count = 0
+    processed_media_hashes: dict[str, dict[str, str | None]] = {}
+    aud_rows: list[dict[str, Any]] = []
 
     for i in range(n):
         row = {c: tbl[c][i].as_py() for c in tbl.column_names}
+        aud_rows.append(row)
         rid = str(row.get("id") or row.get("case_id") or row.get("item_id") or f"aud_{i}")
         expected_ids.append(rid)
         fam = str(row.get("family") or row.get("source") or "audio")
@@ -1181,25 +1419,55 @@ def score_audio_sealed_graft(
         opts = json.loads(row["options_json"]) if isinstance(row.get("options_json"), str) else row["options_json"]
         pairs = ordered_option_pairs(opts, kind)
         gold_key = str(row["gold_key"])
-        wav_path = audio_sealed_dir / str(row["audio_path"])
-        wav_np, _sr = sf.read(str(wav_path), dtype="float32")
-        wav_np = np.asarray(wav_np, dtype=np.float32).reshape(-1)
+
+        has_decl_aud, raw_aud, rel_aud = extract_declared_audio_spec(row)
+        aud_p = resolve_panel_media_path(raw_aud, rel_aud, audio_sealed_dir, fallback_subdir="wavs") if has_decl_aud else None
+        aud_bytes, aud_sha = _load_and_hash_media_bytes(aud_p)
+        wav_np = None
+        if aud_bytes is not None:
+            try:
+                wav_arr, _sr = sf.read(io.BytesIO(aud_bytes), dtype="float32")
+                wav_np = np.asarray(wav_arr, dtype=np.float32).reshape(-1)
+            except Exception:
+                wav_np = None
+
+        has_decl_img, raw_im, rel_im = extract_declared_image_spec(row)
+        img_im: Image.Image | None = None
+        img_sha: str | None = None
+        if has_decl_img:
+            img_p = resolve_panel_media_path(raw_im, rel_im, audio_sealed_dir, fallback_subdir="images")
+            img_bytes, img_sha = _load_and_hash_media_bytes(img_p)
+            if img_bytes is not None:
+                try:
+                    with Image.open(io.BytesIO(img_bytes)) as im:
+                        img_im = im.convert("RGB")
+                except Exception:
+                    img_im = None
+
+        # Fail closed cleanly on missing/unreadable declared audio OR declared image (NEVER degrade to audio-only!)
+        aud_ok = bool(has_decl_aud and wav_np is not None and wav_np.size > 0 and aud_sha is not None)
+        img_ok = (not has_decl_img) or bool(img_im is not None and img_sha is not None)
+        processed_media_hashes[rid] = {
+            "audio_sha256": aud_sha if aud_ok else None,
+            "image_sha256": (img_sha if img_im is not None else None) if has_decl_img else None,
+        }
+        if not aud_ok or not img_ok:
+            missing_declared_media_count += 1
+            continue
 
         t0 = time.perf_counter()
+        assert wav_np is not None
         a_in = eg2_proc.feature_extractor([wav_np], sampling_rate=16000, return_tensors="pt")
         in_feat = a_in["input_features"].to(device=device, dtype=dtype)
         in_mask = a_in["input_features_mask"].to(device=device) if "input_features_mask" in a_in else None
 
         pv_av, ip_av = None, None
         m_keys = ["aud_0"]
-        if row.get("image_path"):
-            img_p = audio_sealed_dir / str(row["image_path"])
-            if img_p.is_file():
-                with Image.open(img_p) as im:
-                    i_enc = eg2_proc.image_processor(images=[im.convert("RGB")], return_tensors="pt")
-                pv_av = i_enc["pixel_values"].to(device=device, dtype=dtype)
-                ip_av = i_enc["image_position_ids"].to(device=device)
-                m_keys = ["img_0", "aud_0"]
+        if has_decl_img and img_im is not None:
+            i_enc = eg2_proc.image_processor(images=[img_im], return_tensors="pt")
+            pv_av = i_enc["pixel_values"].to(device=device, dtype=dtype)
+            ip_av = i_enc["image_position_ids"].to(device=device)
+            m_keys = ["img_0", "aud_0"]
 
         st_aud = "<image> <audio>" if pv_av is not None else "<audio>"
         ids, q_sp, o_sps, ph = _tokenize_decision_sequence(
@@ -1241,9 +1509,21 @@ def score_audio_sealed_graft(
         grp["n"] += 1
         grp["correct"] += ok
 
-    aud_rows = [{c: tbl[c][j].as_py() for c in tbl.column_names} for j in range(n)]
     aud_content_sha, aud_media_errs = compute_panel_content_identity_sha256(
-        "audio_decision_sealed_v1", aud_rows, base_dir=audio_sealed_dir
+        "audio_decision_sealed_v1",
+        aud_rows,
+        base_dir=audio_sealed_dir,
+        processed_media_hashes=processed_media_hashes,
+        require_on_disk_media=True,
+    )
+    cov = audit_panel_manifest_coverage(
+        evaluated_ids,
+        expected_ids=expected_ids,
+        panel_name="audio_decision_sealed_v1",
+        manifest_path=audio_sealed_dir / "eval_sealed.parquet",
+        content_identity_sha256=aud_content_sha,
+        media_integrity_errors=aud_media_errs,
+        missing_declared_media_count=missing_declared_media_count,
     )
     return {
         "n": n,
@@ -1252,14 +1532,9 @@ def score_audio_sealed_graft(
         "brier": round(brier_sum / max(1, n), 5),
         "median_ms": round(sorted(latencies)[len(latencies) // 2], 2) if latencies else 0.0,
         "non_finite_count": non_finite_count,
-        "manifest_coverage": audit_panel_manifest_coverage(
-            evaluated_ids,
-            expected_ids=expected_ids,
-            panel_name="audio_decision_sealed_v1",
-            manifest_path=audio_sealed_dir / "eval_sealed.parquet",
-            content_identity_sha256=aud_content_sha,
-            media_integrity_errors=aud_media_errs,
-        ),
+        "missing_declared_media_count": missing_declared_media_count,
+        "coverage_ok": bool(cov["coverage_complete"]),
+        "manifest_coverage": cov,
         "by_family": {k: {**v, "accuracy": round(v["correct"] / max(1, v["n"]), 4)} for k, v in sorted(by_family.items())},
     }
 
@@ -1533,8 +1808,15 @@ def _check_panel_manifest_coverage(
 
     cov = panel.get("manifest_coverage")
     if not isinstance(cov, Mapping):
+        miss_media_panel = int(panel.get("missing_declared_media_count", 0))
+        if miss_media_panel != 0:
+            issues.append(f"missing_declared_media:{panel_name}:count={miss_media_panel}")
         issues.append(f"coverage_missing:{panel_name}.manifest_coverage")
         return issues
+
+    miss_media_n = int(cov.get("missing_declared_media_count", panel.get("missing_declared_media_count", 0)))
+    if miss_media_n != 0:
+        issues.append(f"missing_declared_media:{panel_name}:count={miss_media_n}")
 
     exp_cnt_raw = cov.get("expected_count")
     eval_cnt_raw = cov.get("evaluated_count")

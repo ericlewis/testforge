@@ -2599,3 +2599,150 @@ def test_counterfeit_same_size_substitution_fails_closed_against_immutable_pinne
     assert disk_cov["pinned_identity_verified"] is False
     assert disk_cov["coverage_scope"] == "counterfeit_on_disk_media_mismatch"
     assert eval_cli._check_panel_manifest_coverage({"manifest_coverage": disk_cov}, "realworld_multimodal_v2", spec=pinned_rw_spec, reported_n=160)
+
+
+@pytest.mark.skipif(not _HAS_TORCH, reason="torch not installed in this environment")
+def test_audio_scorer_distinguishes_intentional_audio_only_vs_missing_declared_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contrast intentional audio-only rows (valid) vs missing declared image rows (fail closed, no audio-only fallback)."""
+    import hashlib as _hl
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import soundfile as sf
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    graft, _, _ = _build_tiny_graft(seed=955)
+
+    class _Tok:
+        def __call__(
+            self,
+            text: str,
+            return_offsets_mapping: bool = True,
+            truncation: bool = True,
+            max_length: int = 1536,
+            return_tensors: str = "pt",
+        ) -> dict[str, Any]:
+            toks = [((ord(ch) % 90) + 10) for ch in text[: int(max_length)]]
+            offs = [(i, i + 1) for i in range(len(toks))]
+            return {"input_ids": torch.tensor([toks], dtype=torch.long), "offset_mapping": torch.tensor([offs], dtype=torch.long)}
+
+    class _FeatExt:
+        def __call__(self, *_a: Any, **_k: Any) -> dict[str, Any]:
+            return {"input_features": torch.randn(1, 16, 16), "input_features_mask": torch.ones((1, 16), dtype=torch.bool)}
+
+    class _ImgProc:
+        def __call__(self, *_a: Any, **_k: Any) -> dict[str, Any]:
+            return {"pixel_values": torch.randn(1, 36, 12), "image_position_ids": _make_grid_pos(6, 6).unsqueeze(0)}
+
+    proc = type("Proc", (), {"feature_extractor": _FeatExt(), "image_processor": _ImgProc()})()
+    tok = _Tok()
+
+    # Case A: Intentional audio-only item (image_path=None) with real WAV file
+    dir_a = tmp_path / "audio_only"
+    (dir_a / "wavs").mkdir(parents=True)
+    wav_a = dir_a / "wavs" / "a0.wav"
+    sf.write(str(wav_a), np.zeros(1600, dtype=np.float32), 16000)
+    wav_a_sha = _hl.sha256(wav_a.read_bytes()).hexdigest()
+    row_a = {
+        "id": "aud_only_0",
+        "family": "temporal_order",
+        "task_type": "choice",
+        "question": "How many?",
+        "options_json": json.dumps({"1": "1", "2": "2"}),
+        "gold_key": "1",
+        "gold_idx": 0,
+        "audio_path": "wavs/a0.wav",
+        "image_path": None,
+        "audio_sha256": wav_a_sha,
+    }
+    pq_a = dir_a / "eval_sealed.parquet"
+    pq.write_table(pa.Table.from_pylist([row_a]), str(pq_a))
+
+    res_a = eval_cli.score_audio_sealed_graft(graft, tok, proc, dir_a, device=torch.device("cpu"))
+    assert res_a["missing_declared_media_count"] == 0
+    assert res_a["coverage_ok"] is True
+    assert res_a["manifest_coverage"]["coverage_complete"] is True
+    assert res_a["manifest_coverage"]["evaluated_count"] == 1
+
+    exp_sha_a, errs_a = eval_cli.compute_panel_content_identity_sha256("audio_decision_sealed_v1", [row_a], base_dir=dir_a)
+    assert errs_a == []
+    assert res_a["manifest_coverage"]["content_identity_sha256"] == exp_sha_a
+
+    # Replacing WAV bytes on disk changes processed content digest even if Parquet `audio_sha256` wasn't edited
+    sf.write(str(wav_a), np.ones(1600, dtype=np.float32) * 0.25, 16000)
+    res_a_tampered = eval_cli.score_audio_sealed_graft(graft, tok, proc, dir_a, device=torch.device("cpu"))
+    assert res_a_tampered["manifest_coverage"]["content_identity_sha256"] != exp_sha_a
+    assert res_a_tampered["manifest_coverage"]["media_integrity_errors"]
+    assert res_a_tampered["manifest_coverage"]["coverage_scope"] == "counterfeit_on_disk_media_mismatch"
+
+    # Case B: Item declaring image (`image_path` pointing to missing file on disk, even with audio present & `image_raw_sha256` supplied!)
+    dir_b = tmp_path / "missing_img"
+    (dir_b / "wavs").mkdir(parents=True)
+    wav_b = dir_b / "wavs" / "b0.wav"
+    sf.write(str(wav_b), np.zeros(1600, dtype=np.float32), 16000)
+    wav_b_sha = _hl.sha256(wav_b.read_bytes()).hexdigest()
+    fake_raw_img_sha = _hl.sha256(b"absent_declared_image_bytes").hexdigest()
+    row_b = {
+        "id": "aud_vis_0",
+        "family": "av_sync",
+        "task_type": "choice",
+        "question": "Match?",
+        "options_json": json.dumps({"yes": "Yes", "no": "No"}),
+        "gold_key": "yes",
+        "gold_idx": 0,
+        "audio_path": "wavs/b0.wav",
+        "image_path": "images/missing_frame.png",
+        "audio_sha256": wav_b_sha,
+        "image_raw_sha256": fake_raw_img_sha,
+    }
+    pq_b = dir_b / "eval_sealed.parquet"
+    pq.write_table(pa.Table.from_pylist([row_b]), str(pq_b))
+
+    fd_calls = 0
+    orig_fd = graft.forward_decisions
+
+    def _counting_fd(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal fd_calls
+        fd_calls += 1
+        return orig_fd(*args, **kwargs)
+
+    monkeypatch.setattr(graft, "forward_decisions", _counting_fd)
+    res_b = eval_cli.score_audio_sealed_graft(graft, tok, proc, dir_b, device=torch.device("cpu"))
+    # Must NOT fall back to audio-only!
+    assert fd_calls == 0
+    assert res_b["missing_declared_media_count"] == 1
+    assert res_b["coverage_ok"] is False
+    assert res_b["manifest_coverage"]["coverage_complete"] is False
+    assert res_b["manifest_coverage"]["evaluated_count"] == 0
+    assert res_b["manifest_coverage"]["coverage_scope"] == "missing_declared_media"
+    assert res_b["manifest_coverage"]["media_integrity_errors"]
+    # Digest must NEVER match a digest computed with the absent declared image hash!
+    sha_with_fake_raw, _ = eval_cli.compute_panel_content_identity_sha256(
+        "audio_decision_sealed_v1", [row_b], base_dir=dir_b, require_on_disk_media=False
+    )
+    assert res_b["manifest_coverage"]["content_identity_sha256"] != sha_with_fake_raw
+
+    spec_b = {
+        "expected_count": 1,
+        "expected_case_ids_sha256": eval_cli._case_ids_sha256(["aud_vis_0"]),
+        "expected_content_identity_sha256": sha_with_fake_raw,
+    }
+    issues = eval_cli._check_panel_manifest_coverage(res_b, "audio_decision_sealed_v1", spec=spec_b, reported_n=1)
+    assert any("missing_declared_media:audio_decision_sealed_v1:count=1" in it for it in issues)
+
+    v_b = eval_cli.build_graft_eval_verdicts(
+        inv={"inventory_ok": True},
+        fixed1k_res={"parity_pass": True, "cobatch_checked": True, "coverage_ok": True, "non_finite_count": 0},
+        real_meta=None,
+        photo_dev_xfer=None,
+        proc_meta=None,
+        proc_xfer=None,
+        audio_res=res_b,
+        rw_res=None,
+        pinned_manifest_specs={"audio_decision_sealed_v1": spec_b},
+    )
+    assert v_b["promotion_eligible"] is False
+    assert v_b["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+    assert any("missing_declared_media:audio_decision_sealed_v1" in b for b in v_b["promotion_blockers"])
