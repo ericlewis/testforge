@@ -1381,6 +1381,23 @@ def test_fixed1k_parity_verifier_fails_closed_on_nan_empty_and_missing_cobatch(
     assert ok_rep["cobatched_ref_max_diff_calibrated_logits"] == 0.0
     assert ok_rep["cobatched_ref_max_diff_probs"] == 0.0
 
+    # 1b. Empty noul criteria={} falls back cleanly to false/true without skipping rows or questions!
+    empty_noul_path = tmp_path / "empty_noul.jsonl"
+    empty_noul_row = {
+        "id": "56:cross_domain_legit_0110",
+        "state": "Analyze the email.",
+        "questions": {
+            "sig_domain_mismatch": {"type": "noul", "instructions": "Mismatch?", "criteria": {}},
+            "sig_free_hosting": {"type": "noul", "instructions": "Free hosting?", "criteria": {}},
+        },
+    }
+    empty_noul_path.write_text(json.dumps(empty_noul_row) + "\n", encoding="utf-8")
+    noul_rep = eval_cli.verify_fixed1k_pure_text_invariance(
+        graft, tok, herb150m_dir=tmp_path, fixed1k_path=empty_noul_path, device=torch.device("cpu"), cobatch_media_payloads=media_payloads
+    )
+    assert noul_rep["rows_checked"] == 1 and noul_rep["questions_checked"] == 2 and noul_rep["questions_skipped"] == 0
+    assert noul_rep["coverage_ok"] is True and noul_rep["parity_pass"] is True
+
     # 2. Missing/skipped co-batch check fails closed!
     no_cb_rep = eval_cli.verify_fixed1k_pure_text_invariance(
         graft, tok, herb150m_dir=tmp_path, fixed1k_path=valid_path, device=torch.device("cpu"), eg2_proc=None, cobatch_media_payloads=None
@@ -2121,6 +2138,29 @@ def test_eval_verdicts_separate_structural_provenance_and_promotion_gates() -> N
     assert ok_v["promotion_verdict"] == "PROMOTE_ELIGIBLE"
     assert ok_v["promotion_blockers"] == []
     assert "CERTIFIED" not in eval_cli.format_graft_eval_markdown(_to_report(ok_v, ok_inp))
+
+    # Real non-empty EG2 asset manifest passes provenance, whereas fallback-only holds promotion
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td_eg2:
+        eg2_real = Path(td_eg2) / "real"
+        eg2_real.mkdir()
+        (eg2_real / "preprocessor_config.json").write_text('{"size": 896}\n', encoding="utf-8")
+        real_eg2_info = eval_cli.collect_eg2_processor_bundle_hashes(eg2_real)
+        assert real_eg2_info["eg2_processor_provenance_kind"] == "verified_nonempty_asset_manifest"
+        v_eg2_real = eval_cli.build_graft_eval_verdicts(**ok_inp, eg2_proc_info=real_eg2_info)
+        assert v_eg2_real["promotion_eligible"] is True
+        assert v_eg2_real["eg2_processor_provenance_kind"] == "verified_nonempty_asset_manifest"
+
+        eg2_zero = Path(td_eg2) / "zero"
+        eg2_zero.mkdir()
+        (eg2_zero / "preprocessor_config.json").write_text("", encoding="utf-8")
+        zero_eg2_info = eval_cli.collect_eg2_processor_bundle_hashes(eg2_zero)
+        assert zero_eg2_info["eg2_processor_provenance_kind"] == "fallback_source_string_only"
+        v_eg2_zero = eval_cli.build_graft_eval_verdicts(**ok_inp, eg2_proc_info=zero_eg2_info)
+        assert v_eg2_zero["promotion_eligible"] is False
+        assert v_eg2_zero["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
+        assert "eg2_processor_fallback_only" in v_eg2_zero["promotion_blockers"]
 
     # Fixture 1a: structural + provenance VERIFIED, but zero Photo present recall -> HOLD_DO_NOT_PROMOTE
     bad_rec = _base_inputs()
@@ -3680,3 +3720,41 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
     assert tok_dirs == [str(source_ckpt), str(actual_durable_staged)]
     assert photo_eval_ckpt_dirs == [actual_durable_staged]
     assert set(observed_cal_vals.keys()) >= {"fixed1k", "dev_cal_v2", "real_box_cert_v2", "multi_image_box_cert_v2", "audio", "rw_v2"}
+    assert report["eg2_processor_provenance_kind"] == "verified_nonempty_asset_manifest"
+    assert report["eg2_processor_bundle"]["eg2_processor_provenance_kind"] == "verified_nonempty_asset_manifest"
+    assert report["eg2_processor_bundle"]["eg2_processor_snapshot"]["provenance_kind"] == "verified_nonempty_asset_manifest"
+    assert isinstance(report.get("runtime_versions"), dict) and "python" in report["runtime_versions"]
+
+
+def test_eg2_processor_provenance_kind_and_fallback_blocker(tmp_path: Path) -> None:
+    """Verify real non-empty EG2 asset manifests pass provenance while fallback/empty manifests hold promotion."""
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import eval_herb_150m_ge2_graft as eval_cli
+
+    # 1. Real non-empty asset manifest on disk -> verified_nonempty_asset_manifest
+    real_dir = tmp_path / "eg2_real"
+    real_dir.mkdir()
+    (real_dir / "preprocessor_config.json").write_text('{"size": 896}\n', encoding="utf-8")
+    (real_dir / "processor_config.json").write_text('{"processor_class": "Gemma4Processor"}\n', encoding="utf-8")
+    real_info = eval_cli.collect_eg2_processor_bundle_hashes(real_dir)
+    assert real_info["eg2_processor_provenance_kind"] == "verified_nonempty_asset_manifest"
+    assert real_info["eg2_processor_snapshot"]["provenance_kind"] == "verified_nonempty_asset_manifest"
+    assert real_info["eg2_processor_snapshot"]["asset_files_count"] == 2
+    assert isinstance(real_info["runtime_versions"], dict) and "python" in real_info["runtime_versions"]
+
+    # 2. Missing asset dir (string-only fallback) -> fallback_source_string_only + promotion hold
+    fallback_info = eval_cli.collect_eg2_processor_bundle_hashes("google/nonexistent-eg2-fallback-only")
+    assert fallback_info["eg2_processor_provenance_kind"] == "fallback_source_string_only"
+    assert fallback_info["eg2_processor_file_sha256s"] == {}
+
+    # 3. Zero-byte empty asset manifest -> MUST NOT verify!
+    empty_dir = tmp_path / "eg2_empty"
+    empty_dir.mkdir()
+    (empty_dir / "preprocessor_config.json").write_text("", encoding="utf-8")
+    empty_info = eval_cli.collect_eg2_processor_bundle_hashes(empty_dir)
+    assert empty_info["eg2_processor_provenance_kind"] == "fallback_source_string_only"
+    assert empty_info["eg2_processor_file_sha256s"] == {}
