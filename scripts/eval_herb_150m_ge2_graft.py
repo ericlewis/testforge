@@ -572,6 +572,208 @@ def audit_panel_manifest_coverage(
     }
 
 
+DEFAULT_CALIBRATION_EXPECTED_COUNTS: dict[str, tuple[int, int]] = {
+    "photo_box_dev": (120, 80),
+    "dev_cal_v2": (120, 30),
+}
+
+
+def expected_synthetic_dev_calibration_spec(
+    *,
+    n_present: int = 120,
+    n_absent: int = 30,
+    split: str = "dev_cal_v2",
+) -> tuple[list[str], int, int]:
+    """Freeze deterministic synthetic calibration IDs and class counts before media generation."""
+    exp_pos = int(n_present)
+    exp_neg = int(n_absent)
+    total = max(0, exp_pos) + max(0, exp_neg)
+    return [f"mib_{split}_{idx:04d}" for idx in range(total)], exp_pos, exp_neg
+
+
+def _record_calibration_fields_finite(rec: Mapping[str, Any]) -> bool:
+    for key, min_v, max_v in (
+        ("conf_logit", -1e6, 1e6),
+        ("confidence", 0.0, 1.0),
+    ):
+        val = rec.get(key)
+        if val is None or isinstance(val, bool):
+            return False
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(fv) or fv < min_v or fv > max_v:
+            return False
+    if "present" not in rec or rec.get("present") is None:
+        return False
+    if "iou" in rec and rec.get("iou") is not None:
+        try:
+            if not math.isfinite(float(rec["iou"])):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def audit_calibration_completeness(
+    panel_name: str,
+    *,
+    expected_selected_ids: Sequence[str],
+    expected_pos_count: int,
+    expected_neg_count: int,
+    evaluated_records: Sequence[Mapping[str, Any]],
+    undecodable_ids: Sequence[str] = (),
+    missing_declared_media_count: int = 0,
+    scorer_non_finite_count: int = 0,
+) -> dict[str, Any]:
+    """Audit pre-media selected calibration IDs and class counts against scored records before threshold fitting."""
+    exp_ids_list = [str(x).strip() for x in expected_selected_ids if str(x).strip()]
+    exp_ids_set = set(exp_ids_list)
+    exp_dup = len(exp_ids_list) - len(exp_ids_set)
+    exp_pos = int(expected_pos_count)
+    exp_neg = int(expected_neg_count)
+
+    valid_eval_ids: list[str] = []
+    seen_pos: dict[str, bool] = {}
+    class_conflict_ids: list[str] = []
+    non_finite_ids: list[str] = []
+    record_non_finite_count = 0
+
+    for rec in evaluated_records:
+        cid = str(rec.get("case_id") or "").strip()
+        if not cid or not _record_calibration_fields_finite(rec):
+            record_non_finite_count += 1
+            if cid:
+                non_finite_ids.append(cid)
+            continue
+        pres = bool(rec.get("present"))
+        if cid in seen_pos and seen_pos[cid] != pres:
+            class_conflict_ids.append(cid)
+        seen_pos.setdefault(cid, pres)
+        valid_eval_ids.append(cid)
+
+    eval_unique_ids = sorted(seen_pos.keys())
+    eval_set = set(eval_unique_ids)
+    dup_count = len(valid_eval_ids) - len(eval_set)
+    pos_count = sum(1 for cid in eval_unique_ids if seen_pos[cid])
+    neg_count = sum(1 for cid in eval_unique_ids if not seen_pos[cid])
+    missing_ids = sorted(exp_ids_set - eval_set)
+    extra_ids = sorted(eval_set - exp_ids_set)
+
+    undec_clean = sorted({str(x).strip() for x in undecodable_ids if str(x).strip()})
+    total_undecodable_count = len(undec_clean) + int(missing_declared_media_count)
+    total_non_finite_count = max(int(scorer_non_finite_count), record_non_finite_count)
+
+    exp_sha = _case_ids_sha256(exp_ids_list)
+    eval_sha = _case_ids_sha256(eval_unique_ids)
+
+    completeness_ok = bool(
+        exp_pos > 0
+        and exp_neg > 0
+        and exp_dup == 0
+        and len(exp_ids_list) == (exp_pos + exp_neg)
+        and dup_count == 0
+        and not class_conflict_ids
+        and eval_set == exp_ids_set
+        and pos_count == exp_pos
+        and neg_count == exp_neg
+        and not missing_ids
+        and not extra_ids
+        and total_undecodable_count == 0
+        and total_non_finite_count == 0
+        and hmac.compare_digest(exp_sha, eval_sha)
+    )
+    return {
+        "panel_name": panel_name,
+        "selected_case_ids": exp_ids_list,
+        "expected_selected_case_ids": exp_ids_list,
+        "expected_selected_ids_sha256": exp_sha,
+        "expected_count": len(exp_ids_list),
+        "expected_pos_count": exp_pos,
+        "expected_neg_count": exp_neg,
+        "evaluated_unique_ids": eval_unique_ids,
+        "evaluated_ids_sha256": eval_sha,
+        "evaluated_count": len(valid_eval_ids),
+        "evaluated_unique_count": len(eval_unique_ids),
+        "pos_count": pos_count,
+        "neg_count": neg_count,
+        "evaluated_pos": pos_count,
+        "evaluated_neg": neg_count,
+        "missing_ids": missing_ids,
+        "extra_ids": extra_ids,
+        "duplicate_count": dup_count,
+        "expected_duplicate_count": exp_dup,
+        "class_conflict_ids": sorted(set(class_conflict_ids)),
+        "undecodable_ids": undec_clean,
+        "undecodable_count": total_undecodable_count,
+        "non_finite_ids": sorted(set(non_finite_ids)),
+        "non_finite_count": total_non_finite_count,
+        "completeness_ok": completeness_ok,
+        "fit_aborted_incomplete_calibration": not completeness_ok,
+    }
+
+
+def evaluate_synthetic_dev_transfer(
+    *,
+    dev_recs: Sequence[Mapping[str, Any]],
+    target_recs: Sequence[Mapping[str, Any]],
+    expected_selected_ids: Sequence[str] | None = None,
+    expected_pos_count: int = 120,
+    expected_neg_count: int = 30,
+    dev_meta: Mapping[str, Any] | None = None,
+    split: str = "dev_cal_v2",
+) -> dict[str, Any]:
+    """Verify synthetic calibration dev completeness BEFORE fitting threshold transfers."""
+    if expected_selected_ids is None:
+        exp_ids, exp_pos, exp_neg = expected_synthetic_dev_calibration_spec(
+            n_present=expected_pos_count, n_absent=expected_neg_count, split=split
+        )
+    else:
+        exp_ids = list(expected_selected_ids)
+        exp_pos = int(expected_pos_count)
+        exp_neg = int(expected_neg_count)
+
+    cov_meta = (dev_meta or {}).get("manifest_coverage") if isinstance(dev_meta, Mapping) else None
+    miss_media = max(
+        int((dev_meta or {}).get("missing_declared_media_count", 0)),
+        int((cov_meta or {}).get("missing_declared_media_count", 0)),
+    )
+    non_fin = int((dev_meta or {}).get("non_finite_count", 0))
+    completeness = audit_calibration_completeness(
+        "dev_cal_v2",
+        expected_selected_ids=exp_ids,
+        expected_pos_count=exp_pos,
+        expected_neg_count=exp_neg,
+        evaluated_records=dev_recs,
+        missing_declared_media_count=miss_media,
+        scorer_non_finite_count=non_fin,
+    )
+    if not completeness["completeness_ok"]:
+        return {
+            "fit_aborted_incomplete_calibration": True,
+            "completeness_ok": False,
+            "calibration_completeness": completeness,
+            "dev_split_n": {"present": completeness["pos_count"], "absent": completeness["neg_count"]},
+            "platt_params_fit_on_dev": None,
+            "sealed_zero_leak_transfer": {
+                "tau_dev_0fp_frozen": {
+                    "threshold_logit": None,
+                    "gated_acc50": None,
+                    "absent_fp_count": None,
+                    "absent_fp_rate": None,
+                    "absent_fp_cp95_upper": None,
+                    "pos_abstain_rate": None,
+                }
+            },
+        }
+    xfer = _augment_transfer_cp95(target_recs, fit_dev_and_transfer_to_sealed(dev_recs, target_recs))
+    xfer["fit_aborted_incomplete_calibration"] = False
+    xfer["completeness_ok"] = True
+    xfer["calibration_completeness"] = completeness
+    return xfer
+
+
 def verify_safetensors_inventory(ckpt_dir: Path) -> dict[str, Any]:
     sf_path = ckpt_dir / "model.safetensors"
     cfg_path = ckpt_dir / "config.json"
@@ -1677,47 +1879,128 @@ def evaluate_photo_box_dev_transfer(
         raise_on_overlap=True,
     )
 
-    p_pos: list[dict[str, Any]] = []
-    p_neg: list[dict[str, Any]] = []
+    pre_pos_rows: list[tuple[int, dict[str, Any], str]] = []
+    pre_neg_rows: list[tuple[int, dict[str, Any], str]] = []
     rng = random.Random(int(seed))
     idxs = list(range(len(dev_rows)))
     rng.shuffle(idxs)
+    for ridx in idxs:
+        if len(pre_pos_rows) >= int(dev_pos) and len(pre_neg_rows) >= int(dev_neg):
+            break
+        r = dev_rows[ridx]
+        pres = bool(r.get("present", r.get("gt_box") is not None))
+        cid = str(r.get("id") or f"pdev_{ridx}")
+        if pres and len(pre_pos_rows) < int(dev_pos):
+            pre_pos_rows.append((ridx, r, cid))
+        elif (not pres) and len(pre_neg_rows) < int(dev_neg):
+            pre_neg_rows.append((ridx, r, cid))
+
+    selected_pre_media = pre_pos_rows + pre_neg_rows
+    expected_selected_ids = [cid for _, _, cid in selected_pre_media]
+    undecodable_ids: list[str] = []
+    selected_cases: list[dict[str, Any]] = []
+    pdev_recs: list[dict[str, Any]] = []
+    scorer_missing_media = 0
+    scorer_non_finite = 0
+
     with tempfile.TemporaryDirectory() as tmpd:
         tmp_root = Path(tmpd)
-        for ridx in idxs:
-            if len(p_pos) >= int(dev_pos) and len(p_neg) >= int(dev_neg):
-                break
-            r = dev_rows[ridx]
+        for ridx, r, cid in selected_pre_media:
             imgs_p = list(r.get("image_paths") or [])
             if len(imgs_p) < 2:
                 pil_imgs = _decode_pil_images(r)
                 if len(pil_imgs) < 2:
+                    undecodable_ids.append(cid)
                     continue
                 sc_p = tmp_root / f"pdev_{ridx}_sc.png"
                 ex_p = tmp_root / f"pdev_{ridx}_ex.png"
                 pil_imgs[0].save(sc_p)
                 pil_imgs[1].save(ex_p)
                 imgs_p = [str(sc_p), str(ex_p)]
+            else:
+                sc_resolved = resolve_panel_media_path(imgs_p[0], None, base_dir, fallback_subdir="images")
+                ex_resolved = resolve_panel_media_path(imgs_p[1], None, base_dir, fallback_subdir="images")
+                if sc_resolved is None or ex_resolved is None:
+                    undecodable_ids.append(cid)
+                    continue
             pres = bool(r.get("present", r.get("gt_box") is not None))
-            case_d = {
-                "case_id": str(r.get("id") or f"pdev_{ridx}"),
-                "scene_path": str(imgs_p[0]),
-                "exemplar_path": str(imgs_p[1]),
-                "state": str(r.get("state") or "<image> <image>"),
-                "instructions": str(r.get("question") or "Locate target."),
-                "present": pres,
-                "gt_box": r.get("gt_box"),
-                "difficulty": "photo_dev",
-            }
-            if pres and len(p_pos) < int(dev_pos):
-                p_pos.append(case_d)
-            elif (not pres) and len(p_neg) < int(dev_neg):
-                p_neg.append(case_d)
+            selected_cases.append(
+                {
+                    "case_id": cid,
+                    "scene_path": str(imgs_p[0]),
+                    "exemplar_path": str(imgs_p[1]),
+                    "state": str(r.get("state") or "<image> <image>"),
+                    "instructions": str(r.get("question") or "Locate target."),
+                    "present": pres,
+                    "gt_box": r.get("gt_box"),
+                    "difficulty": "photo_dev",
+                }
+            )
 
-        selected_cases = p_pos + p_neg
-        if not p_pos or not p_neg:
-            raise ValueError(f"photo_box_dev requires both present and absent rows, got pos={len(p_pos)}, neg={len(p_neg)}")
-        pdev_recs = scorer_fn(selected_cases, base_dir)
+        if selected_cases:
+            raw_scored = scorer_fn(selected_cases, base_dir)
+            if isinstance(raw_scored, tuple) and len(raw_scored) == 3:
+                _, pdev_recs, scorer_meta = raw_scored
+                if isinstance(scorer_meta, Mapping):
+                    cov_m = scorer_meta.get("manifest_coverage") if isinstance(scorer_meta.get("manifest_coverage"), Mapping) else {}
+                    scorer_missing_media = max(
+                        int(scorer_meta.get("missing_declared_media_count", 0)),
+                        int((cov_m or {}).get("missing_declared_media_count", 0)),
+                    )
+                    scorer_non_finite = int(scorer_meta.get("non_finite_count", 0))
+            else:
+                pdev_recs = list(raw_scored)
+
+    completeness = audit_calibration_completeness(
+        "photo_box_dev",
+        expected_selected_ids=expected_selected_ids,
+        expected_pos_count=int(dev_pos),
+        expected_neg_count=int(dev_neg),
+        evaluated_records=pdev_recs,
+        undecodable_ids=undecodable_ids,
+        missing_declared_media_count=scorer_missing_media,
+        scorer_non_finite_count=scorer_non_finite,
+    )
+    disjoint_blk = {
+        "dev_source": dev_source,
+        "vs_real_box_cert_v2": cert_audit,
+        "vs_photo_box_train": train_audit,
+    }
+    if not completeness["completeness_ok"]:
+        return {
+            "cert_valid": cert_valid,
+            "diagnostic_only_unverified_split": diagnostic_only,
+            "fit_aborted_incomplete_calibration": True,
+            "completeness_ok": False,
+            "calibration_completeness": completeness,
+            "provenance": provenance,
+            "disjointness_audit": disjoint_blk,
+            "dev_split_n": {"present": completeness["pos_count"], "absent": completeness["neg_count"]},
+            "platt_params_fit_on_dev": None,
+            "sealed_zero_leak_transfer": {
+                "tau_dev_0fp_frozen": {
+                    "threshold_logit": None,
+                    "gated_acc50": None,
+                    "present_recall_iou50": None,
+                    "present_accept_rate": None,
+                    "absent_fp_count": None,
+                    "absent_fp_rate": None,
+                    "absent_fp_cp95_upper": None,
+                }
+            },
+            "tau_photo_dev_0fp_summary": {
+                "cert_valid": cert_valid,
+                "diagnostic_only_unverified_split": diagnostic_only,
+                "fit_aborted_incomplete_calibration": True,
+                "completeness_ok": False,
+                "threshold_logit": None,
+                "present_recall_iou50": None,
+                "present_accept_rate": None,
+                "absent_fp_count": None,
+                "absent_fp_rate": None,
+                "absent_fp_cp95_upper": None,
+            },
+        }
 
     xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(pdev_recs, real_recs))
     for blk in (xfer.get("sealed_zero_leak_transfer") or {}).values():
@@ -1727,15 +2010,16 @@ def evaluate_photo_box_dev_transfer(
     rxp = xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
     xfer["cert_valid"] = cert_valid
     xfer["diagnostic_only_unverified_split"] = diagnostic_only
+    xfer["fit_aborted_incomplete_calibration"] = False
+    xfer["completeness_ok"] = True
+    xfer["calibration_completeness"] = completeness
     xfer["provenance"] = provenance
-    xfer["disjointness_audit"] = {
-        "dev_source": dev_source,
-        "vs_real_box_cert_v2": cert_audit,
-        "vs_photo_box_train": train_audit,
-    }
+    xfer["disjointness_audit"] = disjoint_blk
     xfer["tau_photo_dev_0fp_summary"] = {
         "cert_valid": cert_valid,
         "diagnostic_only_unverified_split": diagnostic_only,
+        "fit_aborted_incomplete_calibration": False,
+        "completeness_ok": True,
         "threshold_logit": rxp["threshold_logit"],
         "present_recall_iou50": rxp["gated_acc50"],
         "present_accept_rate": rxp["present_accept_rate"],
@@ -1889,6 +2173,83 @@ def _check_panel_manifest_coverage(
     return issues
 
 
+def _check_calibration_completeness_receipt(
+    cal: Mapping[str, Any] | None,
+    name: str,
+    *,
+    pinned_pos: int | None = None,
+    pinned_neg: int | None = None,
+) -> list[str]:
+    issues: list[str] = []
+    if not isinstance(cal, Mapping):
+        return [f"calibration_completeness_missing:{name}"]
+    if bool(cal.get("fit_aborted_incomplete_calibration", False)):
+        issues.append(f"calibration_fit_aborted:{name}")
+    if not bool(cal.get("completeness_ok", False)):
+        issues.append(f"calibration_incomplete:{name}")
+
+    exp_pos_v, err_ep = _check_finite_range(cal.get("expected_pos_count"), f"{name}.expected_pos_count", min_val=1.0)
+    exp_neg_v, err_en = _check_finite_range(cal.get("expected_neg_count"), f"{name}.expected_neg_count", min_val=1.0)
+    ev_pos_v, err_vp = _check_finite_range(cal.get("pos_count"), f"{name}.pos_count", min_val=0.0)
+    ev_neg_v, err_vn = _check_finite_range(cal.get("neg_count"), f"{name}.neg_count", min_val=0.0)
+    exp_cnt_v, err_ec = _check_finite_range(cal.get("expected_count"), f"{name}.expected_count", min_val=1.0)
+    ev_cnt_v, err_vc = _check_finite_range(cal.get("evaluated_unique_count"), f"{name}.evaluated_unique_count", min_val=0.0)
+    undec_v, err_u = _check_finite_range(cal.get("undecodable_count", 0), f"{name}.undecodable_count", min_val=0.0, max_val=0.0)
+    nf_v, err_nf = _check_finite_range(cal.get("non_finite_count", 0), f"{name}.non_finite_count", min_val=0.0, max_val=0.0)
+    dup_v, err_d = _check_finite_range(cal.get("duplicate_count", 0), f"{name}.duplicate_count", min_val=0.0, max_val=0.0)
+    exp_dup_v, err_ed = _check_finite_range(
+        cal.get("expected_duplicate_count", 0), f"{name}.expected_duplicate_count", min_val=0.0, max_val=0.0
+    )
+    for err in (err_ep, err_en, err_vp, err_vn, err_ec, err_vc, err_u, err_nf, err_d, err_ed):
+        if err is not None:
+            issues.append(err)
+
+    if any(x is None for x in (exp_pos_v, exp_neg_v, ev_pos_v, ev_neg_v, exp_cnt_v, ev_cnt_v)):
+        return issues
+
+    exp_pos_i = int(exp_pos_v)
+    exp_neg_i = int(exp_neg_v)
+    ev_pos_i = int(ev_pos_v)
+    ev_neg_i = int(ev_neg_v)
+    exp_cnt_i = int(exp_cnt_v)
+    ev_cnt_i = int(ev_cnt_v)
+
+    if exp_cnt_i != (exp_pos_i + exp_neg_i):
+        issues.append(f"calibration_expected_total_mismatch:{name}:{exp_cnt_i}!={exp_pos_i}+{exp_neg_i}")
+    if ev_pos_i != exp_pos_i or ev_neg_i != exp_neg_i:
+        issues.append(f"calibration_class_count_mismatch:{name}:{ev_pos_i}+{ev_neg_i}!={exp_pos_i}+{exp_neg_i}")
+    if ev_cnt_i != exp_cnt_i:
+        issues.append(f"calibration_unique_count_mismatch:{name}:{ev_cnt_i}!={exp_cnt_i}")
+    if pinned_pos is not None and exp_pos_i != int(pinned_pos):
+        issues.append(f"calibration_pinned_pos_mismatch:{name}:{exp_pos_i}!={int(pinned_pos)}")
+    if pinned_neg is not None and exp_neg_i != int(pinned_neg):
+        issues.append(f"calibration_pinned_neg_mismatch:{name}:{exp_neg_i}!={int(pinned_neg)}")
+
+    if cal.get("missing_ids"):
+        issues.append(f"calibration_missing_ids:{name}:count={len(cal['missing_ids'])}")
+    if cal.get("extra_ids"):
+        issues.append(f"calibration_extra_ids:{name}:count={len(cal['extra_ids'])}")
+    if cal.get("class_conflict_ids"):
+        issues.append(f"calibration_class_conflict_ids:{name}:count={len(cal['class_conflict_ids'])}")
+
+    exp_sha = str(cal.get("expected_selected_ids_sha256") or "")
+    ev_sha = str(cal.get("evaluated_ids_sha256") or "")
+    if len(exp_sha) != 64 or len(ev_sha) != 64 or not hmac.compare_digest(exp_sha, ev_sha):
+        issues.append(f"calibration_ids_digest_mismatch:{name}")
+
+    sel_ids = cal.get("expected_selected_case_ids")
+    if sel_ids is not None:
+        sel_list = [str(x).strip() for x in sel_ids if str(x).strip()]
+        if len(sel_list) != exp_cnt_i or not hmac.compare_digest(_case_ids_sha256(sel_list), exp_sha):
+            issues.append(f"calibration_selected_list_digest_mismatch:{name}")
+    ev_ids = cal.get("evaluated_unique_ids")
+    if ev_ids is not None:
+        ev_list = [str(x).strip() for x in ev_ids if str(x).strip()]
+        if len(ev_list) != ev_cnt_i or not hmac.compare_digest(_case_ids_sha256(ev_list), ev_sha):
+            issues.append(f"calibration_evaluated_list_digest_mismatch:{name}")
+    return issues
+
+
 def build_graft_eval_verdicts(
     *,
     inv: Mapping[str, Any],
@@ -1902,15 +2263,19 @@ def build_graft_eval_verdicts(
     real_xfer: Mapping[str, Any] | None = None,
     gates: Mapping[str, float] | None = None,
     pinned_manifest_specs: Mapping[str, Mapping[str, Any]] | None = None,
+    photo_calibration_completeness: Mapping[str, Any] | None = None,
+    synthetic_calibration_completeness: Mapping[str, Any] | None = None,
+    dev_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute strictly separated structural, provenance, and promotion verdicts.
 
     Structural invariants and split provenance can never emit ``PROMOTE_ELIGIBLE`` when
-    any required evaluation panel is missing, truncated, non-finite/out-of-range, or
-    below its quality threshold.
+    any required evaluation panel or calibration fit is missing, truncated, incomplete,
+    non-finite/out-of-range, or below its quality threshold.
     """
     g = {**DEFAULT_GRAFT_PROMOTION_GATES, **(dict(gates) if gates is not None else {})}
     specs = DEFAULT_PINNED_PANEL_MANIFEST_SPECS if pinned_manifest_specs is None else dict(pinned_manifest_specs)
+    use_default_pinned_cal = pinned_manifest_specs is None
     blockers: list[str] = []
 
     inv_ok = bool(inv.get("inventory_ok", False))
@@ -2210,17 +2575,86 @@ def build_graft_eval_verdicts(
             elif sw_lift <= g["min_realworld_swap_lift_pp"]:
                 blockers.append(f"realworld_multimodal_v2:swap_lift_pp={sw_lift}<={g['min_realworld_swap_lift_pp']}")
 
+    # Explicit calibration completeness verification for both Photo Box dev and Synthetic dev
+    photo_cal = (
+        photo_calibration_completeness
+        if photo_calibration_completeness is not None
+        else ((photo_dev_xfer or {}).get("calibration_completeness") if isinstance(photo_dev_xfer, Mapping) else None)
+    )
+    syn_cal = synthetic_calibration_completeness
+    if syn_cal is None:
+        for cand in (proc_xfer, real_xfer, dev_meta):
+            if isinstance(cand, Mapping) and cand.get("calibration_completeness") is not None:
+                syn_cal = cand.get("calibration_completeness")
+                break
+
+    p_spec = specs.get("photo_box_dev") if isinstance(specs.get("photo_box_dev"), Mapping) else None
+    p_pin_pos = (
+        int(p_spec["expected_n_present"])
+        if (p_spec is not None and p_spec.get("expected_n_present") is not None)
+        else (DEFAULT_CALIBRATION_EXPECTED_COUNTS["photo_box_dev"][0] if use_default_pinned_cal else None)
+    )
+    p_pin_neg = (
+        int(p_spec["expected_n_absent"])
+        if (p_spec is not None and p_spec.get("expected_n_absent") is not None)
+        else (DEFAULT_CALIBRATION_EXPECTED_COUNTS["photo_box_dev"][1] if use_default_pinned_cal else None)
+    )
+    s_spec = specs.get("dev_cal_v2") if isinstance(specs.get("dev_cal_v2"), Mapping) else None
+    s_pin_pos = (
+        int(s_spec["expected_n_present"])
+        if (s_spec is not None and s_spec.get("expected_n_present") is not None)
+        else (DEFAULT_CALIBRATION_EXPECTED_COUNTS["dev_cal_v2"][0] if use_default_pinned_cal else None)
+    )
+    s_pin_neg = (
+        int(s_spec["expected_n_absent"])
+        if (s_spec is not None and s_spec.get("expected_n_absent") is not None)
+        else (DEFAULT_CALIBRATION_EXPECTED_COUNTS["dev_cal_v2"][1] if use_default_pinned_cal else None)
+    )
+
+    if isinstance(photo_dev_xfer, Mapping) and bool(photo_dev_xfer.get("fit_aborted_incomplete_calibration", False)):
+        blockers.append("calibration_fit_aborted:photo_box_dev")
+    blockers.extend(
+        _check_calibration_completeness_receipt(photo_cal, "photo_box_dev", pinned_pos=p_pin_pos, pinned_neg=p_pin_neg)
+    )
+
+    for xfer_lbl, xfer_blk in (("multi_image_box_cert_v2", proc_xfer), ("real_box_cert_v2", real_xfer)):
+        if isinstance(xfer_blk, Mapping) and bool(xfer_blk.get("fit_aborted_incomplete_calibration", False)):
+            blockers.append(f"calibration_fit_aborted:dev_cal_v2:{xfer_lbl}")
+        if isinstance(xfer_blk, Mapping) and isinstance(xfer_blk.get("calibration_completeness"), Mapping):
+            if not bool(xfer_blk["calibration_completeness"].get("completeness_ok", False)):
+                blockers.append(f"calibration_incomplete:dev_cal_v2:{xfer_lbl}")
+    blockers.extend(
+        _check_calibration_completeness_receipt(syn_cal, "dev_cal_v2", pinned_pos=s_pin_pos, pinned_neg=s_pin_neg)
+    )
+
+    # Deduplicate blockers while preserving deterministic order
+    blockers = list(dict.fromkeys(blockers))
+
     promotion_eligible = len(blockers) == 0
     promotion_verdict = "PROMOTE_ELIGIBLE" if promotion_eligible else "HOLD_DO_NOT_PROMOTE"
     return {
         "structural_checks_pass": structural_checks_pass,
         "photo_provenance_status": photo_provenance_status,
+        "photo_calibration_completeness": dict(photo_cal) if isinstance(photo_cal, Mapping) else None,
+        "synthetic_calibration_completeness": dict(syn_cal) if isinstance(syn_cal, Mapping) else None,
         "promotion_verdict": promotion_verdict,
         "promotion_eligible": promotion_eligible,
         "promotion_blockers": blockers,
         "promotion_gates": g,
         "pinned_manifest_specs": specs,
     }
+
+
+def _fmt_frozen_transfer_summary(xfer: Mapping[str, Any] | None) -> str:
+    if not isinstance(xfer, Mapping):
+        return "`tau_dev_0fp` MISSING"
+    tau = ((xfer.get("sealed_zero_leak_transfer") or {}).get("tau_dev_0fp_frozen") or {})
+    if bool(xfer.get("fit_aborted_incomplete_calibration", False)) or tau.get("gated_acc50") is None:
+        return "`tau_dev_0fp` ABORTED_INCOMPLETE_CALIBRATION (`threshold_logit=None`)"
+    return (
+        f"`tau_dev_0fp` Gated Acc@50 `{tau['gated_acc50']*100:.2f}%`, "
+        f"Absent FP `{tau['absent_fp_count']}` (`CP95 UB={tau['absent_fp_cp95_upper']*100:.2f}%`)"
+    )
 
 
 def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
@@ -2237,20 +2671,23 @@ def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
     rw_res = report["realworld_multimodal_v2"]
 
     rb = real_meta["raw_metrics"]
-    rx = real_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
     rx_p_str = ""
     if photo_dev_xfer is not None:
         rxp = photo_dev_xfer["tau_photo_dev_0fp_summary"]
         prov_status = str(report.get("photo_provenance_status") or "UNKNOWN")
-        rx_p_str = (
-            f" | `tau_photo_dev_0fp` [PROVENANCE_{prov_status}] (`{rxp['threshold_logit']:.3f}`) "
-            f"PresentRecall@IoU50 `{rxp['present_recall_iou50']*100:.2f}%`, "
-            f"PresentAccept `{rxp['present_accept_rate']*100:.2f}%`, "
-            f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
-        )
+        if bool(photo_dev_xfer.get("fit_aborted_incomplete_calibration", False)) or rxp.get("threshold_logit") is None:
+            rx_p_str = f" | `tau_photo_dev_0fp` [PROVENANCE_{prov_status}] ABORTED_INCOMPLETE_CALIBRATION (`threshold_logit=None`)"
+        else:
+            rx_p_str = (
+                f" | `tau_photo_dev_0fp` [PROVENANCE_{prov_status}] (`{rxp['threshold_logit']:.3f}`) "
+                f"PresentRecall@IoU50 `{rxp['present_recall_iou50']*100:.2f}%`, "
+                f"PresentAccept `{rxp['present_accept_rate']*100:.2f}%`, "
+                f"Absent FP `{rxp['absent_fp_count']}` (`CP95 UB={rxp['absent_fp_cp95_upper']*100:.2f}%`)"
+            )
     pb = proc_meta["raw_metrics"]
-    px = proc_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
-    cx = comb_xfer["sealed_zero_leak_transfer"]["tau_dev_0fp_frozen"]
+    rx_str = _fmt_frozen_transfer_summary(real_xfer)
+    px_str = _fmt_frozen_transfer_summary(proc_xfer)
+    cx_str = _fmt_frozen_transfer_summary(comb_xfer)
     blockers = list(report.get("promotion_blockers") or [])
     md_lines = [
         f"# Single-Checkpoint Graft Eval Receipt — `{report['model_label']}`",
@@ -2263,9 +2700,9 @@ def format_graft_eval_markdown(report: Mapping[str, Any]) -> str:
         ),
         f"- **Single Safetensors:** `{inv['size_mb']} MB`, `{inv['total_tensors']}` tensors (`inventory_ok={inv['inventory_ok']}`, `has_mm_head={inv['has_mm_head']}`)",
         f"- **`fixed-1k` Pure-Text Bit-Invariance (`{fixed1k_res['rows_checked']}` rows, `{fixed1k_res['questions_checked']}` Qs):** `max_raw_diff={fixed1k_res['max_abs_diff_raw_logits']}`, `max_cal_diff={fixed1k_res['max_abs_diff_calibrated_logits']}`, `max_prob_diff={fixed1k_res['max_abs_diff_probs']}`, `cobatch_max_diff={fixed1k_res['cobatched_pure_text_max_abs_diff_probs']}`, `top1_agree={fixed1k_res['exact_top1_agreement']*100:.2f}%` (`parity_pass={fixed1k_res['parity_pass']}`)",
-        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{rx['gated_acc50']*100:.2f}%`, Absent FP `{rx['absent_fp_count']}` (`CP95 UB={rx['absent_fp_cp95_upper']*100:.2f}%`){rx_p_str}",
-        f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | `tau_dev_0fp` Gated Acc@50 `{px['gated_acc50']*100:.2f}%`, Absent FP `{px['absent_fp_count']}` (`CP95 UB={px['absent_fp_cp95_upper']*100:.2f}%`)",
-        f"- **Combined Box (`tau_dev_0fp`):** Gated Acc@50 `{cx['gated_acc50']*100:.2f}%`, Absent FP `{cx['absent_fp_count']}` (`CP95 UB={cx['absent_fp_cp95_upper']*100:.2f}%`)",
+        f"- **`real_box_cert_v2` (`{rb['n_present']}+{rb['n_absent']}`):** Raw Acc@50 `{rb['acc50']*100:.2f}%`, PointAcc `{rb['point_acc']*100:.2f}%`, mIoU `{rb['miou']:.4f}`, AUROC `{real_meta['auroc']:.5f}` | {rx_str}{rx_p_str}",
+        f"- **`multi_image_box_cert_v2` (`{pb['n_present']}+{pb['n_absent']}`):** Raw Acc@50 `{pb['acc50']*100:.2f}%`, PointAcc `{pb['point_acc']*100:.2f}%`, mIoU `{pb['miou']:.4f}`, AUROC `{proc_meta['auroc']:.5f}` | {px_str}",
+        f"- **Combined Box (`tau_dev_0fp`):** {cx_str.replace('`tau_dev_0fp` ', '')}",
         f"- **`audio_decision_sealed_v1` (`{audio_res['n']}`):** Accuracy `{audio_res['accuracy']*100:.2f}%`, Brier `{audio_res['brier']:.5f}`, Families `{audio_res['by_family']}`",
         f"- **`realworld_multimodal_v2` (`{rw_res['n']}` paired):** Real `{rw_res['real_acc']*100:.2f}%` vs Blank `{rw_res['blank_acc']*100:.2f}%` (Lift `{rw_res['real_minus_blank_lift_pp']:+.2f}pp`, Flip `{rw_res['flip_rate']*100:.1f}%`) vs Swap `{rw_res['swap_acc']*100:.2f}%` (Lift `{rw_res['real_minus_swap_lift_pp']:+.2f}pp`)",
     ]
@@ -2349,13 +2786,18 @@ def main() -> int:
         eg2_proc=eg2_proc,
     )
 
+    syn_expected_ids, syn_exp_pos, syn_exp_neg = expected_synthetic_dev_calibration_spec(
+        n_present=120, n_absent=30, split="dev_cal_v2"
+    )
     with tempfile.TemporaryDirectory() as tmpd:
         dev_dir = Path(tmpd) / "dev_cal_v2"
         dev_cases = [
             c.to_dict()
             for c in generate_multi_image_box_suite(dev_dir, n_present=120, n_absent=30, seed=20261209, split="dev_cal_v2")
         ]
-        _, dev_recs, dev_meta = score_graft_box_cases(graft, tokenizer, eg2_proc, dev_cases, base_dir=dev_dir, device=dev, log_every=150)
+        _, dev_recs, dev_meta = score_graft_box_cases(
+            graft, tokenizer, eg2_proc, dev_cases, base_dir=dev_dir, device=dev, log_every=150, panel_name="dev_cal_v2"
+        )
 
     real_dir = args.cert_dir / "real_box_cert_v2"
     real_manifest = real_dir / "manifest_cert_v2.jsonl"
@@ -2363,7 +2805,14 @@ def main() -> int:
     _, real_recs, real_meta = score_graft_box_cases(
         graft, tokenizer, eg2_proc, real_cases, base_dir=real_dir, device=dev, panel_name="real_box_cert_v2", manifest_path=real_manifest
     )
-    real_xfer = _augment_transfer_cp95(real_recs, fit_dev_and_transfer_to_sealed(dev_recs, real_recs))
+    real_xfer = evaluate_synthetic_dev_transfer(
+        dev_recs=dev_recs,
+        target_recs=real_recs,
+        expected_selected_ids=syn_expected_ids,
+        expected_pos_count=syn_exp_pos,
+        expected_neg_count=syn_exp_neg,
+        dev_meta=dev_meta,
+    )
 
     photo_dev_xfer = evaluate_photo_box_dev_transfer(
         photo_box_dev_parquet=args.photo_box_dev_parquet,
@@ -2375,7 +2824,7 @@ def main() -> int:
         certification_mode=not bool(args.allow_diagnostic_recarve),
         scorer_fn=lambda cases, bdir: score_graft_box_cases(
             graft, tokenizer, eg2_proc, cases, base_dir=bdir, device=dev, log_every=200, panel_name="photo_box_dev"
-        )[1],
+        ),
     )
 
     proc_dir = args.cert_dir / "multi_image_box_cert_v2"
@@ -2384,10 +2833,25 @@ def main() -> int:
     _, proc_recs, proc_meta = score_graft_box_cases(
         graft, tokenizer, eg2_proc, proc_cases, base_dir=proc_dir, device=dev, panel_name="multi_image_box_cert_v2", manifest_path=proc_manifest
     )
-    proc_xfer = _augment_transfer_cp95(proc_recs, fit_dev_and_transfer_to_sealed(dev_recs, proc_recs))
+    proc_xfer = evaluate_synthetic_dev_transfer(
+        dev_recs=dev_recs,
+        target_recs=proc_recs,
+        expected_selected_ids=syn_expected_ids,
+        expected_pos_count=syn_exp_pos,
+        expected_neg_count=syn_exp_neg,
+        dev_meta=dev_meta,
+    )
 
     comb_recs = real_recs + proc_recs
-    comb_xfer = _augment_transfer_cp95(comb_recs, fit_dev_and_transfer_to_sealed(dev_recs, comb_recs))
+    comb_xfer = evaluate_synthetic_dev_transfer(
+        dev_recs=dev_recs,
+        target_recs=comb_recs,
+        expected_selected_ids=syn_expected_ids,
+        expected_pos_count=syn_exp_pos,
+        expected_neg_count=syn_exp_neg,
+        dev_meta=dev_meta,
+    )
+    dev_meta["calibration_completeness"] = real_xfer["calibration_completeness"]
 
     audio_res = score_audio_sealed_graft(graft, tokenizer, eg2_proc, args.audio_sealed_dir, device=dev)
     rw_res = score_realworld_v2_graft(
@@ -2404,12 +2868,19 @@ def main() -> int:
         audio_res=audio_res,
         rw_res=rw_res,
         real_xfer=real_xfer,
+        photo_calibration_completeness=(
+            photo_dev_xfer.get("calibration_completeness") if photo_dev_xfer is not None else None
+        ),
+        synthetic_calibration_completeness=proc_xfer["calibration_completeness"],
+        dev_meta=dev_meta,
     )
     report = {
         "schema_version": "herb_150m_ge2_graft_cert_v2",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "structural_checks_pass": verdicts["structural_checks_pass"],
         "photo_provenance_status": verdicts["photo_provenance_status"],
+        "photo_calibration_completeness": verdicts["photo_calibration_completeness"],
+        "synthetic_calibration_completeness": verdicts["synthetic_calibration_completeness"],
         "promotion_verdict": verdicts["promotion_verdict"],
         "promotion_eligible": verdicts["promotion_eligible"],
         "promotion_blockers": verdicts["promotion_blockers"],
