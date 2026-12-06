@@ -3374,5 +3374,329 @@ def test_herb_pro_v2_paired_unadapted_control_vs_trained_scores(tmp_path: Path) 
     assert direct["overall"]["improved_questions"] == 2 and direct["overall"]["tied_questions"] == 1
 
 
+def test_herb_pro_v2_mixed_batch_zero_alpha_uncovered_option_behavior() -> None:
+    from eval_qwen4_clef_fixed1k import unadapted_clef_control
+    from testforge.modeling.herb_qwen4_clef import (
+        _iter_lora_modules,
+        build_option_token_ids_tensor,
+        prepare_qwen4_decision_batch,
+    )
+
+    torch.manual_seed(71)
+    bb = _HybridCausalQwen4ForConditionalGeneration(vocab_size=300)
+    proc = _MockQwen4Processor()
+    orig_encode = proc.tokenizer.encode
+
+    def _single_tok_az_only(text: str, add_special_tokens: bool = False) -> list[int]:
+        if len(text) == 2 and text.startswith(" ") and "A" <= text[1] <= "Z":
+            return [200 + (ord(text[1]) - ord("A"))]
+        if len(text) == 1 and "A" <= text <= "Z":
+            return [200 + (ord(text) - ord("A"))]
+        if "AA" in text or "AB" in text:
+            return [200, 200]
+        return orig_encode(text, add_special_tokens=add_special_tokens)
+
+    proc.tokenizer.encode = _single_tok_az_only  # type: ignore[method-assign]
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        hook_layer_scope="all_upper",
+        prompt_style="zero_shot_shared",
+        use_lm_head_residual=True,
+        alpha_clef_init=1.5,
+        tau_lm_init=0.8,
+        use_lora=True,
+        lora_r=4,
+        lora_alpha=8.0,
+        lora_layer_min=0,
+    )
+    clef = HerbQwen4Clef(backbone=bb, config=cfg).eval()
+    with torch.no_grad():
+        for _name, lmod in _iter_lora_modules(clef.backbone):
+            lmod.lora_B.fill_(0.05)
+
+    b_mix = prepare_qwen4_decision_batch(
+        proc,
+        [
+            {"state": {"s": 1}, "question": "Pick", "options": {"a": "One", "b": "Two"}, "kind": "choice"},
+            {
+                "state": {"s": 2},
+                "question": "Pick30",
+                "options": {f"k{i}": f"v{i}" for i in range(30)},
+                "kind": "choice",
+            },
+        ],
+        max_seq_len=2048,
+        prompt_style="zero_shot_shared",
+    )
+    tids = build_option_token_ids_tensor(proc.tokenizer, b_mix["opt_keys"], b_mix["q_types"])
+    assert tids is not None
+    assert int(tids[0, 0, 0].item()) >= 0 and int(tids[0, 1, 0].item()) >= 0
+    assert (tids[1, :30, :] == -1).all()
+
+    with unadapted_clef_control(clef) as ctrl:
+        assert float(ctrl.alpha_clef.item()) == 0.0
+        assert float(ctrl.tau_lm.item()) == 1.0
+        out = ctrl(
+            model_inputs=b_mix["model_inputs"],
+            question_spans=b_mix["question_spans"],
+            option_spans=b_mix["option_spans"],
+            q_types=b_mix["q_types"],
+            row_indices=b_mix["row_indices"],
+            option_token_ids=tids,
+            anchor_positions=b_mix["anchor_positions"],
+        )
+
+    assert list(out["lm_residual_active_mask"].tolist()) == [True, False]
+    # Covered k<=26 row receives non-uniform tau_lm * z_lm logits directly.
+    cov_logits = out["logits"][0, :2]
+    assert torch.allclose(cov_logits, out["lm_logits"][0, :2], atol=1e-6)
+    cov_probs = torch.softmax(cov_logits, dim=-1)
+    assert not torch.allclose(cov_probs, torch.full((2,), 0.5), atol=1e-4)
+
+    # Uncovered k>26 row under alpha_clef=0 falls back to all-zero fused logits -> uniform 1/k & index-0 tie.
+    uncov_logits = out["logits"][1, :30]
+    assert torch.allclose(uncov_logits, torch.zeros(30), atol=1e-7)
+    uncov_probs = torch.softmax(uncov_logits, dim=-1)
+    assert torch.allclose(uncov_probs, torch.full((30,), 1.0 / 30.0), atol=1e-6)
+    assert int(uncov_probs.argmax().item()) == 0
+
+
+def test_herb_pro_v2_calibration_exclusions_imputations_and_noul_null_guard() -> None:
+    from eval_qwen4_clef_fixed1k import (
+        compute_matched_calibration_comparison,
+        score_paired_control_vs_trained_questions,
+    )
+
+    q_score = {
+        "type": "score",
+        "instructions": "Rate",
+        "criteria": {"low": "Poor", "high": "Great"},
+    }
+    rows = [
+        {
+            "_evaluation": {"run_id": "r_acos", "dataset": "ACOS", "catalog_id": 1},
+            "state": "Review",
+            "questions": {
+                "q_noul_true": {"type": "noul", "instructions": "Valid?", "criteria": {"true": "Yes", "false": "No"}},
+                "q_noul_default": {"type": "noul", "instructions": "Default?", "criteria": {"true": "Yes", "false": "No"}},
+            },
+            "expected": {"q_noul_true": True, "q_noul_default": "false"},
+        },
+        {
+            "_evaluation": {"run_id": "r_phish", "dataset": "PhishNChips phishing decisions", "catalog_id": 25},
+            "state": "Email",
+            "questions": {
+                "q_noul_null": {"type": "noul", "instructions": "Phish?", "criteria": {"true": "Yes", "false": "No"}},
+            },
+            "expected": {"q_noul_null": None},
+        },
+        {
+            "_evaluation": {"run_id": "r_tool", "dataset": "ToolRet", "catalog_id": 25},
+            "state": "Tools",
+            "questions": {
+                "q_choice_null": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}},
+                "q_choice_unrec": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}},
+                "q_choice_lt2": {"type": "choice", "instructions": "Only", "criteria": {"a": "Only"}},
+                "q_choice_fallback": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}},
+                "q_noexp": {"type": "choice", "instructions": "NoExp", "criteria": {"a": "A", "b": "B"}},
+            },
+            "expected": {
+                "q_choice_null": None,
+                "q_choice_unrec": "z",
+                "q_choice_lt2": "a",
+                "q_choice_fallback": "a",
+            },
+        },
+        {
+            "_evaluation": {"run_id": "r_score", "dataset": "ScoreBench", "catalog_id": 25},
+            "state": "Rate",
+            "questions": {
+                "q_score_null": q_score,
+                "q_score_unrec": q_score,
+                "q_score_fallback": q_score,
+                "q_missing_pred": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}},
+            },
+            "expected": {
+                "q_score_null": None,
+                "q_score_unrec": "bad_label",
+                "q_score_fallback": "high",
+                "q_missing_pred": "a",
+            },
+        },
+        {
+            "_evaluation": {"run_id": "r_big", "dataset": "BANKING77", "catalog_id": 4},
+            "state": "Intent",
+            "questions": {
+                "q_big_unif": {
+                    "type": "choice",
+                    "instructions": "Intent",
+                    "criteria": {f"k{i}": f"v{i}" for i in range(30)},
+                },
+            },
+            "expected": {"q_big_unif": "k1"},
+        },
+        {
+            "_evaluation": {"run_id": "r_big_cov", "dataset": "ChessBench", "catalog_id": 4},
+            "state": "Move",
+            "questions": {
+                "q_big_cov": {
+                    "type": "choice",
+                    "instructions": "Move",
+                    "criteria": {f"m{i}": f"v{i}" for i in range(30)},
+                },
+            },
+            "expected": {"q_big_cov": "m0"},
+        },
+    ]
+
+    before_preds = {
+        "r_acos": {
+            "q_noul_true": {"type": "noul", "value": True, "noul": 0.9, "probabilities": {"true": 0.9, "false": 0.1}},
+            "q_noul_default": {"type": "noul", "value": False, "probabilities": {}},
+        },
+        "r_phish": {
+            "q_noul_null": {"type": "noul", "value": False, "noul": 0.1, "probabilities": {"true": 0.1, "false": 0.9}},
+        },
+        "r_tool": {
+            "q_choice_null": {"type": "choice", "choice": "a", "probabilities": {"a": 0.7, "b": 0.3}},
+            "q_choice_unrec": {"type": "choice", "choice": "a", "probabilities": {"a": 0.7, "b": 0.3}},
+            "q_choice_lt2": {"type": "choice", "choice": "a", "probabilities": {"a": 1.0}},
+            "q_choice_fallback": {"type": "choice", "choice": "a", "probabilities": {}},
+            "q_noexp": {"type": "choice", "choice": "a", "probabilities": {"a": 0.8, "b": 0.2}},
+        },
+        "r_score": {
+            "q_score_null": {"type": "score", "score": "high", "probabilities": {"low": 0.2, "high": 0.8}},
+            "q_score_unrec": {"type": "score", "score": "high", "probabilities": {"low": 0.2, "high": 0.8}},
+            "q_score_fallback": {"type": "score", "score": "high", "probabilities": {}},
+            "q_missing_pred": {"type": "choice", "choice": "a", "probabilities": {"a": 0.8, "b": 0.2}},
+        },
+        "r_big": {
+            "q_big_unif": {"type": "choice", "choice": "k0", "probabilities": {f"k{i}": 1.0 / 30.0 for i in range(30)}},
+        },
+        "r_big_cov": {
+            "q_big_cov": {
+                "type": "choice",
+                "choice": "m1",
+                "probabilities": {f"m{i}": (0.6 if i == 1 else 0.4 / 29.0) for i in range(30)},
+            },
+        },
+    }
+    after_preds = {k: dict(v) for k, v in before_preds.items()}
+    after_preds["r_score"] = {k: v for k, v in before_preds["r_score"].items() if k != "q_missing_pred"}
+    after_preds["r_big"] = {
+        "q_big_unif": {
+            "type": "choice",
+            "choice": "k1",
+            "probabilities": {f"k{i}": (0.8 if i == 1 else 0.2 / 29.0) for i in range(30)},
+        },
+    }
+
+    cal_after = compute_subquestion_calibration_metrics(rows, after_preds, return_included_ids=True)
+    # Included: q_noul_true, q_noul_default, q_choice_fallback, q_score_fallback, q_big_unif, q_big_cov (6)
+    assert cal_after["n_total_questions"] == 14
+    assert cal_after["n_subquestions"] == 6
+    assert cal_after["n_excluded"] == 8
+    assert cal_after["coverage_rate"] == round(6.0 / 14.0, 5)
+    assert cal_after["excluded_by_reason"] == {
+        "choice_lt2_options": 1,
+        "choice_null_gold": 1,
+        "choice_unrecognized_gold": 1,
+        "missing_expected_key": 1,
+        "missing_prediction": 1,
+        "noul_null_gold": 1,
+        "score_null_gold": 1,
+        "score_unrecognized_gold": 1,
+    }
+    assert cal_after["excluded_by_dataset"] == {
+        "PhishNChips phishing decisions": 1,
+        "ScoreBench": 3,
+        "ToolRet": 4,
+    }
+    assert cal_after["imputation_counts"] == {
+        "choice_uniform_fallback": 1,
+        "noul_default_0.5": 1,
+        "score_uniform_fallback": 1,
+    }
+    assert len(cal_after["included_question_ids"]) == 6
+    assert ["r_phish", "q_noul_null"] not in cal_after["included_question_ids"]
+
+    cmp_res = compute_matched_calibration_comparison(rows, before_preds, after_preds)
+    assert cmp_res["id_set_identical"] is False
+    assert cmp_res["n_before"] == 7
+    assert cmp_res["n_after"] == 6
+    assert cmp_res["n_matched"] == 6
+    assert cmp_res["n_before_only"] == 1
+    assert cmp_res["n_after_only"] == 0
+    assert cmp_res["slices"]["overall"]["n_matched"] == 6
+    assert cmp_res["slices"]["acos_only"]["n_matched"] == 2
+    assert cmp_res["slices"]["non_acos"]["n_matched"] == 4
+    assert cmp_res["slices"]["k_le_26"]["n_matched"] == 4
+    assert cmp_res["slices"]["k_le_26_non_acos"]["n_matched"] == 2
+    assert cmp_res["slices"]["k_gt_26"]["n_matched"] == 2
+
+    paired = score_paired_control_vs_trained_questions(rows, before_preds, after_preds)
+    assert paired["k_gt_26"]["k_gt_26_single_token_covered"]["n_questions"] == 1
+    assert paired["k_gt_26"]["k_gt_26_single_token_covered"]["control_degenerate_uniform_1_over_k"] is False
+    assert paired["k_gt_26"]["k_gt_26_multi_token_uncovered"]["n_questions"] == 1
+    assert paired["k_gt_26"]["k_gt_26_multi_token_uncovered"]["control_degenerate_uniform_1_over_k"] is True
+    assert paired["k_gt_26"]["k_gt_26_multi_token_uncovered"]["control_accuracy"] == 0.0
+    assert paired["k_gt_26"]["k_gt_26_multi_token_uncovered"]["trained_accuracy"] == 1.0
+    assert paired["k_gt_26"]["control_degenerate_uniform_1_over_k"] is True
+
+    db_acc = paired["dataset_balanced_field_accuracy"]
+    # Null-gold questions (q_noul_null, q_choice_null, q_score_null) are excluded from gold_recs.
+    assert db_acc["n_gold_questions"] == 10
+    assert db_acc["all_gold_datasets"]["n_datasets"] == 5
+    assert db_acc["ex_acos_gold_datasets"]["n_datasets"] == 4
+    assert db_acc["pooled_non_acos"]["n_questions"] == 8
+
+
+def test_herb_pro_v2_option_code_recoding_at_27_boundary() -> None:
+    from eval_qwen4_clef_fixed1k import build_zero_shot_option_mapping
+    from testforge.modeling.herb_qwen4_clef import _option_codes_for_count, build_option_token_ids_tensor
+
+    codes_26 = _option_codes_for_count(26)
+    codes_27 = _option_codes_for_count(27)
+    assert codes_26 == [chr(ord("A") + i) for i in range(26)]
+    assert len(codes_27) == 27
+    assert all(len(c) == 2 for c in codes_27)
+    assert codes_27[0] == "AA" and codes_27[25] == "AZ" and codes_27[26] == "BA"
+    # Confirm recoding changes every existing 1..26 option label at the 26 -> 27 boundary.
+    assert all(c26 != c27 for c26, c27 in zip(codes_26, codes_27[:26]))
+
+    q26 = {"type": "choice", "instructions": "Pick", "criteria": {f"k{i}": f"v{i}" for i in range(26)}}
+    q27 = {"type": "choice", "instructions": "Pick", "criteria": {f"k{i}": f"v{i}" for i in range(27)}}
+    opt26, qt26, _ = build_zero_shot_option_mapping(q26)
+    opt27, qt27, _ = build_zero_shot_option_mapping(q27)
+    assert qt26 == "choice" and qt27 == "choice"
+    assert [code for code, _, _ in opt26] == codes_26
+    assert [code for code, _, _ in opt27] == codes_27
+
+    proc = _MockQwen4Processor()
+    orig_encode = proc.tokenizer.encode
+
+    def _single_tok_az_only(text: str, add_special_tokens: bool = False) -> list[int]:
+        s = text.strip()
+        if len(s) == 1 and "A" <= s <= "Z":
+            return [200 + (ord(s) - ord("A"))]
+        if len(s) == 2 and all("A" <= ch <= "Z" for ch in s):
+            return [200 + (ord(s[0]) - ord("A")), 200 + (ord(s[1]) - ord("A"))]
+        return orig_encode(text, add_special_tokens=add_special_tokens)
+
+    proc.tokenizer.encode = _single_tok_az_only  # type: ignore[method-assign]
+    tids = build_option_token_ids_tensor(
+        proc.tokenizer,
+        [[f"k{i}" for i in range(26)], [f"k{i}" for i in range(27)]],
+        torch.tensor([0, 0], dtype=torch.long),
+    )
+    assert tids is not None
+    assert (tids[0, :26, 0] >= 200).all()
+    assert (tids[1, :27, :] == -1).all()
+
+
+
 
 

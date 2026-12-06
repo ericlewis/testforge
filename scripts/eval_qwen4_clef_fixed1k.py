@@ -16,6 +16,7 @@ import argparse
 import collections
 from contextlib import contextmanager
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -100,44 +101,80 @@ def _percentile_ms(xs: Sequence[float], q: float) -> float:
 def compute_subquestion_calibration_metrics(
     rows: Sequence[Mapping[str, Any]],
     preds_by_rid: Mapping[str, Mapping[str, Any]],
+    *,
+    return_included_ids: bool = False,
+    allowed_question_ids: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Compute sub-question `Brier`, `ECE`, `soft_nll`, and `mean_conf` against `expected`."""
+    """Compute sub-question `Brier`, `ECE`, `soft_nll`, `mean_conf`, exclusions, and imputations against `expected`."""
     probs_all: list[list[float]] = []
     targets_all: list[list[float]] = []
     qtypes_all: list[int] = []
+    included_pairs: list[tuple[str, str]] = []
+    n_total_questions = 0
+    excluded_by_reason: dict[str, int] = {}
+    excluded_by_dataset: dict[str, int] = {}
+    imputation_counts: dict[str, int] = {}
+
+    def _record_exclusion(reason: str, ds_name: str) -> None:
+        excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
+        excluded_by_dataset[ds_name] = excluded_by_dataset.get(ds_name, 0) + 1
 
     for row in rows:
-        rid = str((row.get("_evaluation") or {}).get("run_id") or row.get("id"))
+        ev = row.get("_evaluation") or {}
+        rid = str(ev.get("run_id") or row.get("id"))
+        ds_name = str(ev.get("dataset") or row.get("dataset") or "unknown")
         pred_map = preds_by_rid.get(rid) or {}
         qs = row.get("questions") or {}
         exp_map = row.get("expected") or {}
         for key, qspec in qs.items():
-            if key not in exp_map or key not in pred_map:
+            key_str = str(key)
+            if allowed_question_ids is not None and (rid, key_str) not in allowed_question_ids:
+                continue
+            n_total_questions += 1
+            if key not in exp_map:
+                _record_exclusion("missing_expected_key", ds_name)
+                continue
+            if key not in pred_map or not isinstance(pred_map[key], Mapping):
+                _record_exclusion("missing_prediction", ds_name)
                 continue
             payload, score_remap = format_systemone_question(qspec)
             kind = str(payload["type"]).lower()
             ans = pred_map[key]
             gold = exp_map[key]
-            pmap = ans.get("probabilities") or {}
+            raw_pmap = ans.get("probabilities")
+            pmap = raw_pmap if isinstance(raw_pmap, Mapping) else {}
             if kind == "noul":
-                p_t = float(ans.get("noul", pmap.get("true", 0.5)))
+                if gold is None:
+                    _record_exclusion("noul_null_gold", ds_name)
+                    continue
+                if isinstance(gold, bool):
+                    g_bool = gold
+                else:
+                    g_norm = str(gold).strip().lower()
+                    if g_norm in ("true", "yes", "1"):
+                        g_bool = True
+                    elif g_norm in ("false", "no", "0"):
+                        g_bool = False
+                    else:
+                        _record_exclusion("noul_unrecognized_gold", ds_name)
+                        continue
+                if ans.get("noul") is not None:
+                    p_t = float(ans["noul"])
+                elif pmap.get("true") is not None:
+                    p_t = float(pmap["true"])
+                else:
+                    p_t = 0.5
+                    imputation_counts["noul_default_0.5"] = imputation_counts.get("noul_default_0.5", 0) + 1
                 p_f = max(0.0, min(1.0, 1.0 - p_t))
                 probs_all.append([p_f, p_t])
-                g_bool = bool(gold) if isinstance(gold, bool) else str(gold).strip().lower() in ("true", "yes", "1")
                 targets_all.append([0.0, 1.0] if g_bool else [1.0, 0.0])
                 qtypes_all.append(KIND_TO_TYPE_ID["noul"])
+                included_pairs.append((rid, key_str))
             elif kind == "score":
+                if gold is None:
+                    _record_exclusion("score_null_gold", ds_name)
+                    continue
                 levels = list(payload["criteria"])
-                key_order = list(score_remap) if score_remap is not None else [str(i) for i in range(len(levels))]
-                if isinstance(pmap, Mapping) and all(k in pmap for k in key_order):
-                    vec = [max(0.0, float(pmap[k])) for k in key_order]
-                elif isinstance(pmap, Mapping) and all(str(v) in pmap for v in levels):
-                    vec = [max(0.0, float(pmap[str(v)])) for v in levels]
-                else:
-                    k_keys = [str(i) for i in range(len(levels))]
-                    vec = [max(0.0, float(pmap.get(k, 0.0))) for k in k_keys]
-                tot = sum(vec)
-                vec = [v / tot for v in vec] if tot > 1e-12 else [1.0 / len(levels)] * len(levels)
                 gold_str = str(gold)
                 if score_remap is not None and gold_str in score_remap:
                     g_idx = score_remap.index(gold_str)
@@ -150,37 +187,180 @@ def compute_subquestion_calibration_metrics(
                     elif gold_str.isdigit() and 0 <= int(gold_str) < len(levels):
                         g_idx = int(gold_str)
                     else:
+                        _record_exclusion("score_unrecognized_gold", ds_name)
                         continue
+                key_order = list(score_remap) if score_remap is not None else [str(i) for i in range(len(levels))]
+                if all(k in pmap for k in key_order):
+                    vec = [max(0.0, float(pmap[k])) for k in key_order]
+                elif all(str(v) in pmap for v in levels):
+                    vec = [max(0.0, float(pmap[str(v)])) for v in levels]
+                else:
+                    k_keys = [str(i) for i in range(len(levels))]
+                    vec = [max(0.0, float(pmap.get(k, 0.0))) for k in k_keys]
+                tot = sum(vec)
+                if tot > 1e-12:
+                    vec = [v / tot for v in vec]
+                else:
+                    vec = [1.0 / len(levels)] * len(levels)
+                    imputation_counts["score_uniform_fallback"] = (
+                        imputation_counts.get("score_uniform_fallback", 0) + 1
+                    )
                 t_vec = [1.0 if i == g_idx else 0.0 for i in range(len(levels))]
                 probs_all.append(vec)
                 targets_all.append(t_vec)
                 qtypes_all.append(KIND_TO_TYPE_ID["score"])
+                included_pairs.append((rid, key_str))
             else:
                 crit = payload.get("criteria") or {}
                 c_keys = [str(k) for k in crit.keys()]
                 if len(c_keys) < 2:
+                    _record_exclusion("choice_lt2_options", ds_name)
+                    continue
+                if gold is None:
+                    _record_exclusion("choice_null_gold", ds_name)
+                    continue
+                g_str = str(gold)
+                if g_str not in c_keys:
+                    _record_exclusion("choice_unrecognized_gold", ds_name)
                     continue
                 vec = [max(0.0, float(pmap.get(k, 0.0))) for k in c_keys]
                 tot = sum(vec)
-                vec = [v / tot for v in vec] if tot > 1e-12 else [1.0 / len(c_keys)] * len(c_keys)
-                g_str = str(gold)
-                if g_str not in c_keys:
-                    continue
+                if tot > 1e-12:
+                    vec = [v / tot for v in vec]
+                else:
+                    vec = [1.0 / len(c_keys)] * len(c_keys)
+                    imputation_counts["choice_uniform_fallback"] = (
+                        imputation_counts.get("choice_uniform_fallback", 0) + 1
+                    )
                 t_vec = [1.0 if k == g_str else 0.0 for k in c_keys]
                 probs_all.append(vec)
                 targets_all.append(t_vec)
                 qtypes_all.append(KIND_TO_TYPE_ID["choice"])
+                included_pairs.append((rid, key_str))
+
+    sorted_pairs = sorted(included_pairs)
+    ids_sha256 = hashlib.sha256("\n".join(f"{r}\t{k}" for r, k in sorted_pairs).encode("utf-8")).hexdigest()
+    n_sub = len(probs_all)
+    n_excluded = sum(excluded_by_reason.values())
+    cov_rate = round(n_sub / float(n_total_questions), 5) if n_total_questions > 0 else 0.0
 
     if not probs_all:
-        return {"n_subquestions": 0, "brier": 0.0, "ece": 0.0, "soft_nll": 0.0, "mean_conf": 0.0}
-    ev = evaluate_predictions(probs_all, targets_all, qtypes_all)
+        out: dict[str, Any] = {
+            "n_subquestions": 0,
+            "accuracy": 0.0,
+            "brier": 0.0,
+            "ece": 0.0,
+            "soft_nll": 0.0,
+            "mean_conf": 0.0,
+        }
+    else:
+        ev = evaluate_predictions(probs_all, targets_all, qtypes_all)
+        out = {
+            "n_subquestions": int(ev["n_rows"]),
+            "accuracy": round(float(ev["accuracy"]), 5),
+            "brier": round(float(ev["brier"]), 5),
+            "ece": round(float(ev["ece"]), 5),
+            "soft_nll": round(float(ev["soft_nll"]), 5),
+            "mean_conf": round(float(ev["mean_conf"]), 5),
+        }
+    out.update(
+        {
+            "n_total_questions": n_total_questions,
+            "n_excluded": n_excluded,
+            "coverage_rate": cov_rate,
+            "excluded_by_reason": dict(sorted(excluded_by_reason.items())),
+            "excluded_by_dataset": dict(sorted(excluded_by_dataset.items())),
+            "imputation_counts": dict(sorted(imputation_counts.items())),
+            "matched_question_ids_sha256": ids_sha256,
+        }
+    )
+    if return_included_ids:
+        out["included_question_ids"] = [[r, k] for r, k in sorted_pairs]
+    return out
+
+
+def compute_matched_calibration_comparison(
+    rows: Sequence[Mapping[str, Any]],
+    before_preds: Mapping[str, Mapping[str, Any]],
+    after_preds: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compare Before vs After sub-question calibration strictly on the matched included-ID intersection."""
+    before_full = compute_subquestion_calibration_metrics(rows, before_preds, return_included_ids=True)
+    after_full = compute_subquestion_calibration_metrics(rows, after_preds, return_included_ids=True)
+    before_ids = {(str(r), str(k)) for r, k in before_full["included_question_ids"]}
+    after_ids = {(str(r), str(k)) for r, k in after_full["included_question_ids"]}
+    matched_ids = before_ids & after_ids
+
+    acos_ids: set[tuple[str, str]] = set()
+    non_acos_ids: set[tuple[str, str]] = set()
+    k_le_26_ids: set[tuple[str, str]] = set()
+    k_gt_26_ids: set[tuple[str, str]] = set()
+    for row in rows:
+        ev = row.get("_evaluation") or {}
+        rid = str(ev.get("run_id") or row.get("id"))
+        ds_name = str(ev.get("dataset") or row.get("dataset") or "unknown")
+        for key, qspec in (row.get("questions") or {}).items():
+            qid = (rid, str(key))
+            if qid not in matched_ids:
+                continue
+            if ds_name == "ACOS":
+                acos_ids.add(qid)
+            else:
+                non_acos_ids.add(qid)
+            opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
+            if qtype != "noul" and len(opt_items) > 26:
+                k_gt_26_ids.add(qid)
+            else:
+                k_le_26_ids.add(qid)
+
+    k_le_26_non_acos_ids = k_le_26_ids & non_acos_ids
+    slice_id_sets: dict[str, set[tuple[str, str]]] = {
+        "overall": matched_ids,
+        "acos_only": acos_ids,
+        "non_acos": non_acos_ids,
+        "k_le_26": k_le_26_ids,
+        "k_le_26_non_acos": k_le_26_non_acos_ids,
+        "k_gt_26": k_gt_26_ids,
+    }
+
+    slices_out: dict[str, dict[str, Any]] = {}
+    for slice_name, s_ids in slice_id_sets.items():
+        b_slice = compute_subquestion_calibration_metrics(rows, before_preds, allowed_question_ids=s_ids)
+        a_slice = compute_subquestion_calibration_metrics(rows, after_preds, allowed_question_ids=s_ids)
+        slices_out[slice_name] = {
+            "n_matched": len(s_ids),
+            "before": b_slice,
+            "after": a_slice,
+        }
+
+    matched_sha = hashlib.sha256("\n".join(f"{r}\t{k}" for r, k in sorted(matched_ids)).encode("utf-8")).hexdigest()
+    n_total = int(before_full["n_total_questions"])
+    cov_rate = round(len(matched_ids) / float(n_total), 5) if n_total > 0 else 0.0
+
+    def _arm_summary(res: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "n_subquestions": int(res["n_subquestions"]),
+            "n_excluded": int(res["n_excluded"]),
+            "coverage_rate": float(res["coverage_rate"]),
+            "excluded_by_reason": dict(res["excluded_by_reason"]),
+            "excluded_by_dataset": dict(res["excluded_by_dataset"]),
+            "imputation_counts": dict(res["imputation_counts"]),
+            "matched_question_ids_sha256": str(res["matched_question_ids_sha256"]),
+        }
+
     return {
-        "n_subquestions": int(ev["n_rows"]),
-        "accuracy": round(float(ev["accuracy"]), 5),
-        "brier": round(float(ev["brier"]), 5),
-        "ece": round(float(ev["ece"]), 5),
-        "soft_nll": round(float(ev["soft_nll"]), 5),
-        "mean_conf": round(float(ev["mean_conf"]), 5),
+        "n_total_questions": n_total,
+        "n_before": len(before_ids),
+        "n_after": len(after_ids),
+        "n_matched": len(matched_ids),
+        "n_before_only": len(before_ids - after_ids),
+        "n_after_only": len(after_ids - before_ids),
+        "id_set_identical": before_ids == after_ids,
+        "coverage_rate": cov_rate,
+        "matched_question_ids_sha256": matched_sha,
+        "before_arm": _arm_summary(before_full),
+        "after_arm": _arm_summary(after_full),
+        "slices": slices_out,
     }
 
 
@@ -1052,6 +1232,97 @@ def _summarize_paired_question_bucket(records: Sequence[Mapping[str, Any]]) -> d
     }
 
 
+def _question_single_token_option_covered(
+    tokenizer: Any | None,
+    qtype: str,
+    k_opts: int,
+) -> bool | None:
+    """Return True if all canonical option codes tokenize to 1 token, False if any doesn't, None if unavailable."""
+    if tokenizer is None or not hasattr(tokenizer, "encode"):
+        return None
+    from testforge.modeling.herb_qwen4_clef import _option_codes_for_count
+
+    codes = ["A", "B"] if qtype == "noul" else _option_codes_for_count(int(k_opts))
+    for code in codes:
+        ok_var = False
+        for variant in (code, f" {code}"):
+            ids = [int(t) for t in tokenizer.encode(variant, add_special_tokens=False)]
+            if len(ids) == 1:
+                ok_var = True
+                break
+        if not ok_var:
+            return False
+    return True
+
+
+def _summarize_dataset_balanced_accuracy(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute pooled micro and dataset-balanced macro field accuracy across gold-bearing questions."""
+    gold_recs = [r for r in records if r.get("gold") is not None]
+    by_ds: dict[str, list[Mapping[str, Any]]] = collections.defaultdict(list)
+    for r in gold_recs:
+        ds = str(r.get("dataset") or "unknown")
+        by_ds[ds].append(r)
+
+    per_ds: dict[str, dict[str, Any]] = {}
+    for ds_name, ds_recs in sorted(by_ds.items()):
+        n_q = len(ds_recs)
+        c_acc = sum(float(x["control_score"]) for x in ds_recs) / float(n_q)
+        t_acc = sum(float(x["trained_score"]) for x in ds_recs) / float(n_q)
+        per_ds[ds_name] = {
+            "n_questions": n_q,
+            "control_accuracy": round(c_acc, 6),
+            "trained_accuracy": round(t_acc, 6),
+            "delta_accuracy": round(t_acc - c_acc, 6),
+        }
+
+    def _macro_summary(ds_items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        if not ds_items:
+            return {
+                "n_datasets": 0,
+                "control_macro_accuracy": 0.0,
+                "trained_macro_accuracy": 0.0,
+                "delta_macro_accuracy": 0.0,
+            }
+        n_ds = len(ds_items)
+        c_m = sum(float(x["control_accuracy"]) for x in ds_items) / float(n_ds)
+        t_m = sum(float(x["trained_accuracy"]) for x in ds_items) / float(n_ds)
+        return {
+            "n_datasets": n_ds,
+            "control_macro_accuracy": round(c_m, 6),
+            "trained_macro_accuracy": round(t_m, 6),
+            "delta_macro_accuracy": round(t_m - c_m, 6),
+        }
+
+    def _micro_summary(xs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        n_q = len(xs)
+        if n_q == 0:
+            return {
+                "n_questions": 0,
+                "control_accuracy": 0.0,
+                "trained_accuracy": 0.0,
+                "delta_accuracy": 0.0,
+            }
+        c_a = sum(float(x["control_score"]) for x in xs) / float(n_q)
+        t_a = sum(float(x["trained_score"]) for x in xs) / float(n_q)
+        return {
+            "n_questions": n_q,
+            "control_accuracy": round(c_a, 6),
+            "trained_accuracy": round(t_a, 6),
+            "delta_accuracy": round(t_a - c_a, 6),
+        }
+
+    ex_acos_ds = [v for k, v in per_ds.items() if k != "ACOS"]
+    non_acos_gold = [r for r in gold_recs if str(r.get("dataset") or "unknown") != "ACOS"]
+    return {
+        "n_gold_questions": len(gold_recs),
+        "pooled_micro": _micro_summary(gold_recs),
+        "pooled_non_acos": _micro_summary(non_acos_gold),
+        "all_gold_datasets": _macro_summary(list(per_ds.values())),
+        "ex_acos_gold_datasets": _macro_summary(ex_acos_ds),
+        "per_dataset": per_ds,
+    }
+
+
 def score_paired_control_vs_trained_questions(
     rows: Sequence[Mapping[str, Any]],
     control_preds: Mapping[str, Mapping[str, Any]],
@@ -1059,8 +1330,19 @@ def score_paired_control_vs_trained_questions(
     *,
     prompt_comparator_pin: Mapping[str, Any] | None = None,
     control_spec: Mapping[str, Any] | None = None,
+    tokenizer: Any | None = None,
 ) -> dict[str, Any]:
     """Score identical cases per-question for unadapted Clef control (`alpha=0, LoRA off`) vs `trained_clef`."""
+    resolved_control_spec = dict(
+        control_spec
+        or {
+            "control_type": "unadapted_clef_zero_residual_no_lora",
+            "alpha_clef": 0.0,
+            "tau_lm": 1.0,
+            "lora_disabled": True,
+        }
+    )
+    alpha_zero = float(resolved_control_spec.get("alpha_clef", 0.0)) == 0.0
     per_question_scores: list[dict[str, Any]] = []
     rows_k_le_26 = 0
     rows_k_gt_26 = 0
@@ -1084,8 +1366,13 @@ def score_paired_control_vs_trained_questions(
                 continue
             qspec = qs.get(qid)
             if isinstance(qspec, Mapping):
-                opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
-                k_opts = len(opt_items)
+                try:
+                    opt_items, qtype, _ = build_zero_shot_option_mapping(qspec)
+                    k_opts = len(opt_items)
+                except ValueError:
+                    qtype = str(qspec.get("type") or qspec.get("kind") or "choice").lower()
+                    crit = qspec.get("criteria") or qspec.get("options") or {}
+                    k_opts = len(crit) if isinstance(crit, (Mapping, list, tuple)) else 0
             else:
                 qtype = str((trn_map.get(qid) or {}).get("type") or "choice").lower()
                 k_opts = len((trn_map.get(qid) or {}).get("probabilities") or {})
@@ -1094,6 +1381,13 @@ def score_paired_control_vs_trained_questions(
                 row_has_gt26 = True
             c_sc = 1.0 if ctrl_f["hit"] else 0.0
             t_sc = 1.0 if trn_f["hit"] else 0.0
+            ctrl_p = _gold_prob_from_pred(ctrl_map.get(qid), qtype, trn_f["gold"])
+            trn_p = _gold_prob_from_pred(trn_map.get(qid), qtype, trn_f["gold"])
+            opt_cov = _question_single_token_option_covered(tokenizer, qtype, k_opts)
+            is_uniform_1k = (
+                ctrl_p is not None and k_opts > 0 and abs(float(ctrl_p) - (1.0 / float(k_opts))) <= 1e-6
+            )
+            degen_uniform = bool(is_gt26 and (is_uniform_1k or (opt_cov is False and alpha_zero)))
             per_question_scores.append(
                 {
                     "run_id": rid,
@@ -1102,14 +1396,16 @@ def score_paired_control_vs_trained_questions(
                     "q_type": qtype,
                     "k_options": int(k_opts),
                     "denominator_bucket": "k_gt_26" if is_gt26 else "k_le_26",
+                    "option_single_token_covered": (not is_uniform_1k) if opt_cov is None else opt_cov,
+                    "control_degenerate_uniform_1_over_k": degen_uniform,
                     "gold": trn_f["gold"],
                     "control_pred": ctrl_f["pred"],
                     "trained_pred": trn_f["pred"],
                     "control_score": c_sc,
                     "trained_score": t_sc,
                     "delta_score": t_sc - c_sc,
-                    "control_prob_gold": _gold_prob_from_pred(ctrl_map.get(qid), qtype, trn_f["gold"]),
-                    "trained_prob_gold": _gold_prob_from_pred(trn_map.get(qid), qtype, trn_f["gold"]),
+                    "control_prob_gold": ctrl_p,
+                    "trained_prob_gold": trn_p,
                 }
             )
         if row_has_gt26:
@@ -1119,6 +1415,23 @@ def score_paired_control_vs_trained_questions(
 
     le26_recs = [r for r in per_question_scores if r["denominator_bucket"] == "k_le_26"]
     gt26_recs = [r for r in per_question_scores if r["denominator_bucket"] == "k_gt_26"]
+    gt26_uncovered_recs = [
+        r for r in gt26_recs if (r["option_single_token_covered"] is False) or r["control_degenerate_uniform_1_over_k"]
+    ]
+    gt26_covered_recs = [r for r in gt26_recs if r not in gt26_uncovered_recs]
+    gt26_covered_summary = {
+        **_summarize_paired_question_bucket(gt26_covered_recs),
+        "control_degenerate_uniform_1_over_k": any(
+            bool(r["control_degenerate_uniform_1_over_k"]) for r in gt26_covered_recs
+        ),
+    }
+    gt26_uncovered_summary = {
+        **_summarize_paired_question_bucket(gt26_uncovered_recs),
+        "control_degenerate_uniform_1_over_k": bool(
+            gt26_uncovered_recs
+            and any(bool(r["control_degenerate_uniform_1_over_k"]) for r in gt26_uncovered_recs)
+        ),
+    }
     pin_data = dict(prompt_comparator_pin) if isinstance(prompt_comparator_pin, Mapping) else {}
     same_path_parity = pin_data.get(
         "same_path_zero_residual",
@@ -1139,15 +1452,7 @@ def score_paired_control_vs_trained_questions(
     return {
         "comparison_kind": "paired_unadapted_control_vs_trained_clef",
         "is_paired_score_delta": True,
-        "control_spec": dict(
-            control_spec
-            or {
-                "control_type": "unadapted_clef_zero_residual_no_lora",
-                "alpha_clef": 0.0,
-                "tau_lm": 1.0,
-                "lora_disabled": True,
-            }
-        ),
+        "control_spec": resolved_control_spec,
         "n_paired_rows": len(rows),
         "n_paired_questions": len(per_question_scores),
         "rows_k_le_26": rows_k_le_26,
@@ -1155,11 +1460,17 @@ def score_paired_control_vs_trained_questions(
         "n_questions_k_le_26": len(le26_recs),
         "n_questions_k_gt_26": len(gt26_recs),
         "overall": _summarize_paired_question_bucket(per_question_scores),
+        "dataset_balanced_field_accuracy": _summarize_dataset_balanced_accuracy(per_question_scores),
         "k_le_26": _summarize_paired_question_bucket(le26_recs),
         "k_gt_26": {
             **_summarize_paired_question_bucket(gt26_recs),
             "native_lm_head_residual_parity_claimed": False,
+            "control_degenerate_uniform_1_over_k": bool(gt26_uncovered_summary["control_degenerate_uniform_1_over_k"]),
+            "k_gt_26_single_token_covered": gt26_covered_summary,
+            "k_gt_26_multi_token_uncovered": gt26_uncovered_summary,
         },
+        "k_gt_26_single_token_covered": gt26_covered_summary,
+        "k_gt_26_multi_token_uncovered": gt26_uncovered_summary,
         "same_path_input_parity": same_path_parity,
         "native_before_vs_clef_after": pipeline_cmp,
         "per_question_scores": per_question_scores,
@@ -1225,6 +1536,7 @@ def evaluate_unadapted_clef_control_vs_trained(
         control_preds,
         trained_preds,
         prompt_comparator_pin=pin,
+        tokenizer=getattr(processor, "tokenizer", processor),
     )
 
 
