@@ -3289,7 +3289,7 @@ def test_calibration_completeness_aborts_before_fitting_on_undecodable_dropped_a
 def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Prove --fit-calibrators never mutates --ckpt-dir in place, stages a separate candidate, and evaluates from it."""
+    """Prove --fit-calibrators uses a fresh durable empty dir, preserves source tokenizer bundle, and never mutates --ckpt-dir."""
     import hashlib as _hl
     import io
     import os
@@ -3307,7 +3307,27 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
 
     graft_src, _, _ = _build_tiny_graft(seed=977)
     source_ckpt = graft_src.save_pretrained(tmp_path / "source_ckpt")
-    (source_ckpt / "tokenizer.json").write_text('{"mock_tok": true}\n', encoding="utf-8")
+    # Distinctive source tokenizer bundle (different from reference --herb150m-dir!)
+    source_tok_payloads = {
+        "tokenizer.json": '{"version":"1.0","source_ckpt_marker":"SRC_TOKENIZER_V99","vocab":{"[SRC_TOK]":0}}\n',
+        "tokenizer_config.json": '{"tokenizer_class":"PreTrainedTokenizerFast","model_max_length":2048,"source_tag":"src"}\n',
+        "special_tokens_map.json": '{"unk_token":"[SRC_UNK]"}\n',
+        "configuration_ultrabert.py": "# source checkpoint custom tokenizer config hook\n",
+    }
+    for fname, body in source_tok_payloads.items():
+        (source_ckpt / fname).write_text(body, encoding="utf-8")
+
+    # Reference --herb150m-dir has COMPLETELY DIFFERENT tokenizer bytes
+    ref_herb_dir = tmp_path / "ref_herb150m"
+    ref_herb_dir.mkdir()
+    ref_tok_payloads = {
+        "tokenizer.json": '{"version":"1.0","ref_marker":"REF_DIFFERENT_BYTES","vocab":{"[REF_ONLY]":0}}\n',
+        "tokenizer_config.json": '{"tokenizer_class":"PreTrainedTokenizerFast","model_max_length":512,"ref_tag":"ref"}\n',
+        "special_tokens_map.json": '{"unk_token":"[REF_UNK]"}\n',
+    }
+    for fname, body in ref_tok_payloads.items():
+        (ref_herb_dir / fname).write_text(body, encoding="utf-8")
+    _, ref_tok_bundle_sha = eval_cli.collect_tokenizer_bundle_hashes(ref_herb_dir)
 
     train_rows = [
         {
@@ -3343,29 +3363,36 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
         split_audit={"disjoint_ok": True},
     )
 
-    watched_files = ("model.safetensors", "config.json", "photo_box_split_receipt.json")
+    watched_files = ("model.safetensors", "config.json", "photo_box_split_receipt.json", *source_tok_payloads.keys())
     before_bytes = {f: (source_ckpt / f).read_bytes() for f in watched_files}
     before_hashes = eval_cli.collect_checkpoint_artifact_hashes(source_ckpt)
+    assert before_hashes["tokenizer_bundle_sha256"] is not None
+    assert before_hashes["tokenizer_bundle_sha256"] != ref_tok_bundle_sha
 
-    # Guard against accidental in-place mutation target
+    # Guard checks:
+    # (1) Reject staging inside read-only --ckpt-dir
     with pytest.raises(ValueError, match="must NOT equal or reside inside"):
         eval_cli._resolve_calibrated_out_dir(
             source_ckpt_dir=source_ckpt,
             calibrated_out_dir=source_ckpt / "nested",
             out_json=tmp_path / "out" / "r.json",
         )
-    fallback_dir, tmp_fallback_obj = eval_cli._resolve_calibrated_out_dir(
-        source_ckpt_dir=source_ckpt,
-        calibrated_out_dir=None,
-        out_json=source_ckpt / "report.json",
-    )
-    try:
-        assert not eval_cli._is_same_or_inside(fallback_dir, source_ckpt)
-    finally:
-        if tmp_fallback_obj is not None:
-            tmp_fallback_obj.cleanup()
+    # (2) Refuse deriving a fallback inside --ckpt-dir instead of silently spinning up a transient temp dir
+    with pytest.raises(ValueError, match="Cannot derive a durable staged candidate directory inside read-only --ckpt-dir"):
+        eval_cli._resolve_calibrated_out_dir(
+            source_ckpt_dir=source_ckpt,
+            calibrated_out_dir=None,
+            out_json=source_ckpt / "report.json",
+        )
+    # (3) Fail cleanly if a source checkpoint lacks required tokenizer files when staging
+    bare_src = graft_src.save_pretrained(tmp_path / "bare_src_no_tok")
+    with pytest.raises(FileNotFoundError, match="lacks required tokenizer bundle file"):
+        eval_cli.stage_calibrated_candidate_artifact(
+            source_ckpt_dir=bare_src,
+            calibrated_out_dir=tmp_path / "bare_stage_dest",
+            graft=graft_src,
+        )
 
-    staged_dir = tmp_path / "staged_candidate_ckpt"
     cert_dir = tmp_path / "cert_suite_v2"
     (cert_dir / "real_box_cert_v2").mkdir(parents=True)
     (cert_dir / "multi_image_box_cert_v2").mkdir(parents=True)
@@ -3373,8 +3400,9 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
     (cert_dir / "real_box_cert_v2" / "manifest_cert_v2.jsonl").write_text("", encoding="utf-8")
     (cert_dir / "multi_image_box_cert_v2" / "manifest_cert_v2.jsonl").write_text("", encoding="utf-8")
     (cert_dir / "realworld_multimodal_v2" / "manifest.jsonl").write_text("", encoding="utf-8")
-    out_json = tmp_path / "reports" / "eval_report.json"
-    out_md = tmp_path / "reports" / "eval_report.md"
+    out_dir = tmp_path / "durable_reports"
+    out_json = out_dir / "eval_report.json"
+    out_md = out_dir / "eval_report.md"
 
     orig_from_pretrained = eval_cli.Herb150mGe2Graft.from_pretrained
     loaded_dirs: list[Path] = []
@@ -3400,17 +3428,23 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
 
     monkeypatch.setattr(eval_cli.Herb150mGe2Graft, "from_pretrained", classmethod(_tiny_from_pretrained))
     tok_dirs: list[str] = []
-    monkeypatch.setattr(
-        eval_cli.AutoTokenizer,
-        "from_pretrained",
-        staticmethod(lambda p, **_k: tok_dirs.append(str(p)) or object()),
-    )
+
+    def _mock_tok_from_pretrained(p: Any, **_k: Any) -> Any:
+        p_str = str(p)
+        tok_dirs.append(p_str)
+        tok_bytes = (Path(p_str) / "tokenizer.json").read_text(encoding="utf-8")
+        return type("MockTok", (), {"source_path": p_str, "tokenizer_json_text": tok_bytes})()
+
+    monkeypatch.setattr(eval_cli.AutoTokenizer, "from_pretrained", staticmethod(_mock_tok_from_pretrained))
     monkeypatch.setattr(eval_cli.AutoProcessor, "from_pretrained", staticmethod(lambda _p, **_k: object()))
 
     new_vis_a = [0.42, -0.15, 0.25]
     new_aud_a = [-0.31, 0.18, 0.09]
+    fit_cal_calls = 0
 
     def _fake_fit_cal(graft_m: Herb150mGe2Graft, *_a: Any, **_k: Any) -> dict[str, Any]:
+        nonlocal fit_cal_calls
+        fit_cal_calls += 1
         with torch.no_grad():
             graft_m.modality_cal.vision_cal_a.copy_(torch.tensor(new_vis_a, dtype=torch.float32))
             graft_m.modality_cal.audio_cal_a.copy_(torch.tensor(new_aud_a, dtype=torch.float32))
@@ -3421,16 +3455,20 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
 
     observed_cal_vals: dict[str, list[float]] = {}
 
-    def _assert_calibrated(name: str, g_obj: Herb150mGe2Graft) -> None:
+    def _assert_calibrated(name: str, g_obj: Herb150mGe2Graft, tok_obj: Any = None) -> None:
         vals = [round(float(x), 5) for x in g_obj.modality_cal.vision_cal_a.detach().cpu().tolist()]
         assert vals == [round(v, 5) for v in new_vis_a], f"{name} ran on uncalibrated graft: {vals}"
+        if tok_obj is not None:
+            assert tok_obj.tokenizer_json_text == source_tok_payloads["tokenizer.json"], (
+                f"{name} used wrong tokenizer payload!"
+            )
         observed_cal_vals[name] = vals
 
     syn_ids, _, _ = eval_cli.expected_synthetic_dev_calibration_spec(n_present=120, n_absent=30)
     f1k_ids = [f"f1k_{i}" for i in range(1000)]
 
-    def _fake_fixed1k(g_obj: Herb150mGe2Graft, *_a: Any, **_k: Any) -> dict[str, Any]:
-        _assert_calibrated("fixed1k", g_obj)
+    def _fake_fixed1k(g_obj: Herb150mGe2Graft, tok_obj: Any, *_a: Any, **_k: Any) -> dict[str, Any]:
+        _assert_calibrated("fixed1k", g_obj, tok_obj)
         return {
             "rows_total": 1000, "rows_checked": 1000, "questions_checked": 2500, "rows_skipped": 0, "questions_skipped": 0,
             "max_abs_diff_raw_logits": 0.0, "max_abs_diff_calibrated_logits": 0.0, "max_abs_diff_probs": 0.0,
@@ -3442,8 +3480,8 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
     monkeypatch.setattr(eval_cli, "verify_fixed1k_pure_text_invariance", _fake_fixed1k)
     monkeypatch.setattr(eval_cli, "generate_multi_image_box_suite", lambda *_a, **_k: [])
 
-    def _fake_box_scorer(g_obj: Herb150mGe2Graft, *_a: Any, panel_name: str = "box_eval", **_k: Any) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-        _assert_calibrated(panel_name, g_obj)
+    def _fake_box_scorer(g_obj: Herb150mGe2Graft, tok_obj: Any, *_a: Any, panel_name: str = "box_eval", **_k: Any) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+        _assert_calibrated(panel_name, g_obj, tok_obj)
         if panel_name == "dev_cal_v2":
             recs = [{"case_id": cid, "present": i < 120, "difficulty": "easy" if i < 120 else "absent", "point_in": i < 120, "iou": 0.9 if i < 120 else 0.0, "conf_logit": 2.0 if i < 120 else 0.1, "confidence": 0.88 if i < 120 else 0.52, "mask_max": 0.9 if i < 120 else 0.1, "mask_mean": 0.5 if i < 120 else 0.05} for i, cid in enumerate(syn_ids)]
             return {}, recs, {"errors": 0, "non_finite_count": 0}
@@ -3455,12 +3493,13 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
 
     monkeypatch.setattr(eval_cli, "score_graft_box_cases", _fake_box_scorer)
 
+    expected_durable_staged = out_dir / f"{source_ckpt.name}_calibrated_candidate_{out_json.stem}"
     photo_eval_ckpt_dirs: list[Path | None] = []
 
     def _fake_photo_xfer(**kwargs: Any) -> dict[str, Any]:
         ck_p = kwargs.get("ckpt_dir")
         photo_eval_ckpt_dirs.append(ck_p)
-        assert ck_p == staged_dir
+        assert ck_p == expected_durable_staged
         # Verify the staged candidate's rebound receipt actually passes verify_checkpoint_photo_box_split_receipt!
         prov = graft_cli.verify_checkpoint_photo_box_split_receipt(
             ckpt_dir=ck_p,
@@ -3491,25 +3530,30 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
     monkeypatch.setattr(
         eval_cli,
         "score_audio_sealed_graft",
-        lambda g_obj, *_a, **_k: _assert_calibrated("audio", g_obj) or {"n": 240, "correct": 216, "accuracy": 0.9, "brier": 0.05, "non_finite_count": 0, "by_family": {}},
+        lambda g_obj, tok_obj, *_a, **_k: _assert_calibrated("audio", g_obj, tok_obj) or {"n": 240, "correct": 216, "accuracy": 0.9, "brier": 0.05, "non_finite_count": 0, "by_family": {}},
     )
     # Forced post-fit hold: RW-V2 fails minimum accuracy (0.40 < 0.6251) -> HOLD_DO_NOT_PROMOTE!
     monkeypatch.setattr(
         eval_cli,
         "score_realworld_v2_graft",
-        lambda g_obj, *_a, **_k: _assert_calibrated("rw_v2", g_obj) or {
+        lambda g_obj, tok_obj, *_a, **_k: _assert_calibrated("rw_v2", g_obj, tok_obj) or {
             "n": 160, "real_acc": 0.40, "blank_acc": 0.40, "swap_acc": 0.40,
             "real_minus_blank_lift_pp": 0.0, "real_minus_swap_lift_pp": 0.0, "flip_rate": 0.1, "non_finite_count": 0,
         },
     )
 
+    # 3a. Targeting a pre-populated non-empty destination MUST refuse BEFORE calibration!
+    nonempty_dest = tmp_path / "stale_dest"
+    nonempty_dest.mkdir()
+    stale_file = nonempty_dest / "stale_marker.txt"
+    stale_file.write_text("DO_NOT_OVERWRITE_STALE", encoding="utf-8")
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "eval_herb_150m_ge2_graft.py",
             "--ckpt-dir", str(source_ckpt),
-            "--herb150m-dir", str(source_ckpt),
+            "--herb150m-dir", str(ref_herb_dir),
             "--eg2-proc-dir", "mock_proc",
             "--fixed1k", str(tmp_path / "fixed1k.jsonl.gz"),
             "--cert-dir", str(cert_dir),
@@ -3517,7 +3561,34 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
             "--photo-box-parquet", str(train_pq),
             "--photo-box-dev-parquet", str(dev_pq),
             "--fit-calibrators",
-            "--calibrated-out-dir", str(staged_dir),
+            "--calibrated-out-dir", str(nonempty_dest),
+            "--out-json", str(out_json),
+            "--out-md", str(out_md),
+        ],
+    )
+    with pytest.raises(FileExistsError, match="non-empty"):
+        eval_cli.main()
+    assert fit_cal_calls == 0
+    assert stale_file.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE_STALE"
+    assert sorted(p.name for p in nonempty_dest.iterdir()) == ["stale_marker.txt"]
+    loaded_dirs.clear()
+    tok_dirs.clear()
+
+    # 3b. Clean run omitting --calibrated-out-dir derives durable disjoint destination under --out-json parent!
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eval_herb_150m_ge2_graft.py",
+            "--ckpt-dir", str(source_ckpt),
+            "--herb150m-dir", str(ref_herb_dir),
+            "--eg2-proc-dir", "mock_proc",
+            "--fixed1k", str(tmp_path / "fixed1k.jsonl.gz"),
+            "--cert-dir", str(cert_dir),
+            "--audio-sealed-dir", str(tmp_path / "audio_sealed"),
+            "--photo-box-parquet", str(train_pq),
+            "--photo-box-dev-parquet", str(dev_pq),
+            "--fit-calibrators",
             "--require-promotion-eligible",
             "--out-json", str(out_json),
             "--out-md", str(out_md),
@@ -3544,27 +3615,32 @@ def test_fit_calibrators_stages_candidate_without_mutating_source_on_forced_hold
         assert after_b == before_bytes[f], f"Source {f} mutated!"
         assert _hl.sha256(after_b).hexdigest() == _hl.sha256(before_bytes[f]).hexdigest()
 
-    # 2. Staged candidate directory exists separately with valid bound receipt
-    assert staged_dir.is_dir()
-    assert eval_cli.verify_safetensors_inventory(staged_dir)["inventory_ok"] is True
+    # 2. Durable staged candidate directory STILL EXISTS on disk after main() exits with valid bound receipt & source tokenizer!
+    assert expected_durable_staged.is_dir()
+    assert eval_cli.verify_safetensors_inventory(expected_durable_staged)["inventory_ok"] is True
     assert graft_cli.verify_checkpoint_photo_box_split_receipt(
-        ckpt_dir=staged_dir, dev_parquet=dev_pq, dev_rows=dev_rows, train_parquet=train_pq
+        ckpt_dir=expected_durable_staged, dev_parquet=dev_pq, dev_rows=dev_rows, train_parquet=train_pq
     )["cert_valid"] is True
+    for fname, body in source_tok_payloads.items():
+        assert (expected_durable_staged / fname).read_text(encoding="utf-8") == body
 
-    # 3. Both source & evaluated artifact hashes recorded cleanly, candidate != source, & all panels ran on staged candidate!
+    # 3. Both source & evaluated artifact hashes recorded cleanly, matching source tokenizer bundle (NOT ref) & new weights/receipt!
     report = json.loads(out_json.read_text(encoding="utf-8"))
     assert report["promotion_verdict"] == "HOLD_DO_NOT_PROMOTE"
     assert report["promotion_eligible"] is False
     assert report["checkpoint_dir"] == str(source_ckpt)
-    assert report["evaluated_checkpoint_dir"] == str(staged_dir)
+    assert report["evaluated_checkpoint_dir"] == str(expected_durable_staged)
     assert report["source_artifact_hashes"] == before_hashes
     ev_h = report["evaluated_artifact_hashes"]
-    assert ev_h == eval_cli.collect_checkpoint_artifact_hashes(staged_dir)
+    assert ev_h == eval_cli.collect_checkpoint_artifact_hashes(expected_durable_staged)
+    assert ev_h["tokenizer_bundle_sha256"] == before_hashes["tokenizer_bundle_sha256"]
+    assert ev_h["tokenizer_file_sha256s"] == before_hashes["tokenizer_file_sha256s"]
+    assert ev_h["tokenizer_bundle_sha256"] != ref_tok_bundle_sha
     assert ev_h["config_sha256"] != before_hashes["config_sha256"]
     assert ev_h["safetensors_sha256"] != before_hashes["safetensors_sha256"]
     assert ev_h["split_receipt_sha256"] != before_hashes["split_receipt_sha256"]
     assert ev_h["split_receipt_file_sha256"] != before_hashes["split_receipt_file_sha256"]
-    assert loaded_dirs == [source_ckpt, staged_dir]
-    assert tok_dirs == [str(source_ckpt), str(staged_dir)]
-    assert photo_eval_ckpt_dirs == [staged_dir]
+    assert loaded_dirs == [source_ckpt, expected_durable_staged]
+    assert tok_dirs == [str(source_ckpt), str(expected_durable_staged)]
+    assert photo_eval_ckpt_dirs == [expected_durable_staged]
     assert set(observed_cal_vals.keys()) >= {"fixed1k", "dev_cal_v2", "real_box_cert_v2", "multi_image_box_cert_v2", "audio", "rw_v2"}
