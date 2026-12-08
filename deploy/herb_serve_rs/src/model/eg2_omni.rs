@@ -383,8 +383,6 @@ impl Eg2OmniRuntime {
                 .with_context(|| format!("reading {}", bundle.herb_eg2_config_path.display()))?,
         )
         .context("parsing herb_eg2_config.json")?;
-        eg2_config.validate()?;
-
         let backbone_config: Eg2BackboneConfig = serde_json::from_str(
             &std::fs::read_to_string(&bundle.backbone_config_path)
                 .with_context(|| format!("reading {}", bundle.backbone_config_path.display()))?,
@@ -407,6 +405,38 @@ impl Eg2OmniRuntime {
                 )?
             })
         };
+        // SAFETY: read-only memory mapping of local F32 decision + box head weights.
+        let root_head_vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(
+                std::slice::from_ref(&bundle.heads_safetensors),
+                DType::F32,
+                device,
+            )?
+        };
+        Self::load_from_varbuilder(
+            eg2_config,
+            backbone_config,
+            trunk_vb,
+            f32_vb,
+            root_head_vb,
+            tokenizer_path,
+            dtype,
+            device,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_varbuilder(
+        eg2_config: Eg2Config,
+        backbone_config: Eg2BackboneConfig,
+        trunk_vb: VarBuilder,
+        f32_vb: Option<VarBuilder>,
+        root_head_vb: VarBuilder,
+        tokenizer_path: &Path,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        eg2_config.validate()?;
 
         let text_model =
             Eg2TextModel::load_with_f32_head_proj(&backbone_config.text_config, trunk_vb.clone(), f32_vb)
@@ -426,14 +456,6 @@ impl Eg2OmniRuntime {
 
         let jh_cfg = eg2_config.to_joint_head_config();
         let selected_indices = jh_cfg.selected_indices();
-        // SAFETY: read-only memory mapping of local F32 decision + box head weights.
-        let root_head_vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(
-                std::slice::from_ref(&bundle.heads_safetensors),
-                DType::F32,
-                device,
-            )?
-        };
         let head_vb = if root_head_vb.contains_tensor("head.q_proj.weight") {
             root_head_vb.pp("head")
         } else {

@@ -685,6 +685,10 @@ impl ModelCatalog {
             accepted_names.insert("ericlewis/herb-omni-next".to_string());
             accepted_names.insert("ericlewis/herb-omni-graft".to_string());
             accepted_names.insert("ericlewis/herb-omni-v4".to_string());
+            accepted_names.insert("herb-omni-dual".to_string());
+            accepted_names.insert("herb-omni-dual-latest".to_string());
+            accepted_names.insert("herb-dual".to_string());
+            accepted_names.insert("ericlewis/herb-omni-dual".to_string());
         }
 
         Self {
@@ -713,6 +717,7 @@ pub enum ModelFamily {
     HerbMultimodal,
     HerbEmbeddingGemma2,
     Herb150mGe2Graft,
+    HerbDualTower,
 }
 
 fn default_eg2_text_hidden_size() -> usize {
@@ -1149,6 +1154,40 @@ pub struct Eg2BackboneConfig {
 /// Canonical HuggingFace `model_type` for single-checkpoint `Herb-150M + GE2` grafts.
 pub const HERB_150M_GE2_GRAFT_MODEL_TYPE: &str = "herb_150m_ge2_graft";
 
+/// Canonical HuggingFace `model_type` for single-piece `Herb-150M` + `EG2` dual-tower artifacts.
+pub const HERB_DUAL_TOWER_MODEL_TYPE: &str = "herb_dual_tower";
+
+/// Single-piece unified dual-tower configuration packing frozen `Herb-150M` (text fast path)
+/// and `EG2` Omni (multimodal/box fast path) into one safetensors artifact.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HerbDualTowerConfig {
+    pub model_type: String,
+    #[serde(default)]
+    pub architectures: Vec<String>,
+    pub text_tower_config: UltrabertConfig,
+    pub joint_head_config: JointHeadConfig,
+    pub eg2_config: Eg2Config,
+    pub eg2_backbone_config: Eg2BackboneConfig,
+    #[serde(default)]
+    pub provenance: serde_json::Value,
+}
+
+impl HerbDualTowerConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.model_type != HERB_DUAL_TOWER_MODEL_TYPE {
+            bail!(
+                "expected model_type={HERB_DUAL_TOWER_MODEL_TYPE}, got {}",
+                self.model_type
+            );
+        }
+        if self.text_tower_config.hidden_size == 0 || self.text_tower_config.num_hidden_layers == 0 {
+            bail!("herb_dual_tower requires non-zero text_tower_config dimensions");
+        }
+        self.eg2_config.validate()?;
+        Ok(())
+    }
+}
+
 /// Required subsystem tensor prefix groups inside a single-checkpoint `herb_150m_ge2_graft` archive.
 ///
 /// Each entry is `(canonical_group_label, accepted_prefixes)`. The text trunk accepts either
@@ -1424,6 +1463,7 @@ pub struct ModelFiles {
     pub joint_head_config_path: Option<PathBuf>,
     pub joint_head_safetensors: Option<PathBuf>,
     pub tokenizer_path: PathBuf,
+    pub eg2_tokenizer_path: Option<PathBuf>,
     pub decision_config_path: Option<PathBuf>,
     pub tokenizer_config_path: Option<PathBuf>,
     pub eg2_bundle: Option<Eg2BundleFiles>,
@@ -1436,6 +1476,7 @@ fn detect_config_family(config_path: &Path) -> Result<(bool, ModelFamily)> {
     match val.get("model_type").and_then(|v| v.as_str()) {
         Some("herb_multimodal") => Ok((true, ModelFamily::HerbMultimodal)),
         Some(HERB_150M_GE2_GRAFT_MODEL_TYPE) => Ok((true, ModelFamily::Herb150mGe2Graft)),
+        Some(HERB_DUAL_TOWER_MODEL_TYPE) => Ok((true, ModelFamily::HerbDualTower)),
         _ => Ok((false, ModelFamily::UltrabertText)),
     }
 }
@@ -1533,6 +1574,7 @@ impl ModelFiles {
             joint_head_config_path: Some(eg2_cfg_path),
             joint_head_safetensors: Some(heads_path),
             tokenizer_path,
+            eg2_tokenizer_path: None,
             decision_config_path: dc.is_file().then_some(dc),
             tokenizer_config_path,
             eg2_bundle: Some(bundle),
@@ -1553,6 +1595,15 @@ impl ModelFiles {
         }
 
         let (is_multimodal, model_family) = detect_config_family(&config_path)?;
+        let eg2_tokenizer_path = if model_family == ModelFamily::HerbDualTower {
+            let eg2_tok = dir.join("eg2_tokenizer.json");
+            if !eg2_tok.is_file() {
+                bail!("Missing required file eg2_tokenizer.json in {}", dir.display());
+            }
+            Some(eg2_tok)
+        } else {
+            None
+        };
         let (joint_head_config_path, joint_head_safetensors) = if is_multimodal {
             (None, None)
         } else {
@@ -1581,6 +1632,7 @@ impl ModelFiles {
             joint_head_config_path,
             joint_head_safetensors,
             tokenizer_path,
+            eg2_tokenizer_path,
             decision_config_path: dc.is_file().then_some(dc),
             tokenizer_config_path: tc.is_file().then_some(tc),
             eg2_bundle: None,
@@ -1658,6 +1710,7 @@ impl ModelFiles {
                 joint_head_config_path: Some(eg2_cfg_path),
                 joint_head_safetensors: Some(heads_path),
                 tokenizer_path,
+                eg2_tokenizer_path: None,
                 decision_config_path,
                 tokenizer_config_path,
                 eg2_bundle: Some(bundle),
@@ -1669,6 +1722,14 @@ impl ModelFiles {
         let tokenizer_path = repo
             .get("tokenizer.json")
             .context("downloading tokenizer.json")?;
+        let eg2_tokenizer_path = if model_family == ModelFamily::HerbDualTower {
+            Some(
+                repo.get("eg2_tokenizer.json")
+                    .context("downloading eg2_tokenizer.json")?,
+            )
+        } else {
+            None
+        };
 
         let (joint_head_config_path, joint_head_safetensors) = if is_multimodal {
             (None, None)
@@ -1694,6 +1755,7 @@ impl ModelFiles {
             joint_head_config_path,
             joint_head_safetensors,
             tokenizer_path,
+            eg2_tokenizer_path,
             decision_config_path,
             tokenizer_config_path,
             eg2_bundle: None,
@@ -2218,6 +2280,78 @@ mod tests {
             .max_all()?
             .to_scalar::<f32>()?;
         assert!(mm_diff > 1e-4, "has_media=true must engage ModalityLoRA");
+        Ok(())
+    }
+
+    #[test]
+    fn test_herb_dual_tower_config_discovery_and_aliases() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let dual_cfg = serde_json::json!({
+            "model_type": HERB_DUAL_TOWER_MODEL_TYPE,
+            "architectures": ["HerbDualTowerForDecisions"],
+            "text_tower_config": {
+                "vocab_size": 64,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 8
+            },
+            "joint_head_config": {
+                "kind": "hybrid_sab",
+                "hidden_size": 16,
+                "num_layers": 4,
+                "width": 16,
+                "sab_heads": 2,
+                "sab_ffn": 32,
+                "scalar_mix_stride": 2,
+                "use_scalar_mix": true,
+                "per_type_scalar_mix": true
+            },
+            "eg2_config": serde_json::from_str::<Value>(sample_eg2_config_json())?,
+            "eg2_backbone_config": serde_json::from_str::<Value>(sample_eg2_backbone_config_json())?
+        });
+        std::fs::write(root.join("config.json"), serde_json::to_string(&dual_cfg)?)?;
+        std::fs::write(root.join("tokenizer.json"), b"{}")?;
+        std::fs::write(root.join("model.safetensors"), b"stub-dual")?;
+
+        // Missing eg2_tokenizer.json must fail closed.
+        assert!(ModelFiles::resolve(&root.to_string_lossy()).is_err());
+
+        std::fs::write(root.join("eg2_tokenizer.json"), b"{}")?;
+        let files = ModelFiles::resolve(&root.to_string_lossy())?;
+        assert_eq!(files.model_family, ModelFamily::HerbDualTower);
+        assert!(files.is_multimodal);
+        assert_eq!(files.eg2_tokenizer_path, Some(root.join("eg2_tokenizer.json")));
+
+        let parsed: HerbDualTowerConfig =
+            serde_json::from_str(&std::fs::read_to_string(root.join("config.json"))?)?;
+        parsed.validate()?;
+
+        let caps = ModelCapabilities {
+            vision: true,
+            audio: true,
+            box_head: true,
+            span: false,
+            router: false,
+            guardrail_tool: false,
+        };
+        let cat = ModelCatalog::from_config_and_env_with_caps(
+            "ericlewis/herb-omni-dual",
+            &DecisionConfig::default(),
+            caps,
+            Some("herb-omni-dual"),
+            None,
+            None,
+            None,
+            false,
+        );
+        for alias in ["herb-omni-dual", "herb-omni-dual-latest", "herb-dual", "herb-omni", "herb-150m"] {
+            assert!(cat.is_accepted(alias), "expected dual alias {alias}");
+        }
+        assert!(!cat.is_accepted("herb-380m"));
         Ok(())
     }
 }

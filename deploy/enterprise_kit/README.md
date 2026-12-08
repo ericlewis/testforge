@@ -42,6 +42,16 @@ docker compose --profile cpu up -d --build
 
 > **Migration Note (`herb-380m` Delisted):** Explicit `herb-380m` requests return `410 Gone` on the hosted edge gateway (`https://herb.ericlewis.ai`) and `--profile flagship` has been removed from this compose stack. Use **`herb-150m`** (`http://localhost:8000`) for fast pure text, and **`herb-hybrid`** (hosted automatic text/multimodal routing) or **`--profile multimodal`** (`herb-omni-v3` on `:8002`) for multimodal traffic.
 
+### 3. Optional Single-Piece Dual-Tower Artifact (`herb-omni-dual`)
+
+For self-hosted deployments that prefer a single combined checkpoint instead of running separate `herb-150m` and `herb-omni` services, `herb-serve` natively loads `model_type: "herb_dual_tower"` (`herb-omni-dual`) — packing `Herb-150M` (`text_tower.*`) and `EmbeddingGemma-2 Omni` `arm_2g_modulewise` (`eg2_tower.*`) into one deterministic `model.safetensors` bundle (`scripts/pack_herb_dual_tower.py`):
+
+- **Dual-Dtype & Exact Routing:** `text_tower` loads in the primary `--dtype` (`bf16` with FlashAttention-2, CUDA Graph, and Prefix KV) while `eg2_tower` defaults to `f32` (`HERB_DUAL_EG2_DTYPE=f32`). Pure-text requests trigger zero vision/audio encodes (`0.0` max abs diff vs standalone `Herb-150M`), while requests with `image` or `audio` payloads match standalone `EG2 arm_2g` (`f32`) to `0.0` max abs diff (see [`receipts/her16_dual_tower_single_artifact/README.md`](../../receipts/her16_dual_tower_single_artifact/README.md)).
+- **Standing Caveats & Rollout Status:**
+  - Keep `HERB_DUAL_EG2_DTYPE=f32`; `arm_2g_modulewise` `bf16` CUDA media parity remains unverified ([`receipts/her16_eg2_cross_runtime_parity/README.md`](../../receipts/her16_eg2_cross_runtime_parity/README.md)), and multimodal scoring reflects the `text_cal_keep_mm_unscaled` calibration regime.
+  - Because `herb-serve` serializes GPU worker batches, pure-text requests arriving during an in-flight uncached ViT/audio forward pass still observe head-of-line queuing delay (`67.18 ms` mixed `p50` vs `14.04 ms` isolated `p50` on GB10).
+  - Live production L4 deployment of `herb-omni-dual` awaits explicit Founder sign-off; the default enterprise compose stack above remains unchanged (`herb-150m` + optional `herb-omni-v3`).
+
 ### 3. Verify Health, Run Smoke Test, & Wire OpenAI System One Guardrails
 
 ```bash

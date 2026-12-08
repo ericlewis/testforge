@@ -26,8 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::config::{
-    DecisionConfig, Herb150mGe2GraftConfig, HerbMultimodalConfig, JointHeadConfig,
-    ModelCapabilities, ModelCatalog, ModelFamily, ModelFiles, TokenizerConfig, UltrabertConfig,
+    DecisionConfig, Herb150mGe2GraftConfig, HerbDualTowerConfig, HerbMultimodalConfig,
+    JointHeadConfig, ModelCapabilities, ModelCatalog, ModelFamily, ModelFiles, TokenizerConfig,
+    UltrabertConfig,
 };
 use crate::media::{
     dasheng_log_mel_single, eg2_log_mel_single, preprocess_siglip2_naflex_image, DecodedAudio,
@@ -418,8 +419,8 @@ impl HerbEngine {
     }
 
     pub fn num_layers(&self) -> usize {
-        if let Some(ref eg2) = self.eg2 {
-            eg2.num_layers()
+        if self.is_pure_eg2() {
+            self.eg2.as_ref().map(|e| e.num_layers()).unwrap_or(0)
         } else if let Some(ref bb) = self.backbone {
             bb.num_layers
         } else {
@@ -431,13 +432,29 @@ impl HerbEngine {
         self.eg2.is_some()
     }
 
+    pub fn is_dual_tower(&self) -> bool {
+        self.model_family == ModelFamily::HerbDualTower
+    }
+
+    pub fn is_pure_eg2(&self) -> bool {
+        self.model_family == ModelFamily::HerbEmbeddingGemma2
+    }
+
     pub fn max_pos(&self) -> usize {
-        if let Some(ref eg2) = self.eg2 {
-            eg2.max_pos()
+        if self.is_pure_eg2() {
+            self.eg2.as_ref().map(|e| e.max_pos()).unwrap_or(32768)
         } else if let Some(ref bb) = self.backbone {
             bb.max_pos
         } else {
             32768
+        }
+    }
+
+    pub fn media_max_pos(&self) -> usize {
+        if let Some(ref eg2) = self.eg2 {
+            eg2.max_pos()
+        } else {
+            self.max_pos()
         }
     }
 
@@ -565,6 +582,23 @@ impl HerbEngine {
         }
         if files.model_family == ModelFamily::Herb150mGe2Graft {
             return Self::load_graft_150m_ge2(
+                model_ref,
+                &files,
+                device,
+                dtype,
+                max_pos_override,
+                cli_model_name,
+                cli_model_aliases,
+                cli_model_description,
+                cli_model_release_date,
+                allow_any_model,
+                span_adapters_dir,
+                router_adapter_path,
+                guardrail_tool_adapter_path,
+            );
+        }
+        if files.model_family == ModelFamily::HerbDualTower {
+            return Self::load_dual_tower(
                 model_ref,
                 &files,
                 device,
@@ -878,6 +912,248 @@ impl HerbEngine {
             decision_config,
             cal_a: [0.0; 3],
             cal_b: [0.0; 3],
+            vision_cal_a: [0.0; 3],
+            vision_cal_b: [0.0; 3],
+            audio_cal_a: [0.0; 3],
+            audio_cal_b: [0.0; 3],
+            omni_cal_a: [0.0; 3],
+            omni_cal_b: [0.0; 3],
+            media_cache: MediaContextCache::from_env(),
+            #[cfg(feature = "flash-attn")]
+            prefix_kv_cache: prefix_kv_cache_from_env(),
+            span_label_cache: SpanLabelProtoCache::new(SPAN_LABEL_PROTO_CACHE_CAP),
+            device,
+            dtype,
+        })
+    }
+
+    fn resolve_dual_tower_eg2_dtype() -> Result<DType> {
+        let spec = std::env::var("HERB_DUAL_EG2_DTYPE").unwrap_or_else(|_| "f32".to_string());
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "" | "f32" | "fp32" | "float32" => Ok(DType::F32),
+            "bf16" | "bfloat16" => Ok(DType::BF16),
+            "f16" | "fp16" | "float16" => Ok(DType::F16),
+            other => bail!("Unsupported HERB_DUAL_EG2_DTYPE={other:?}; expected f32, bf16, or fp16"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_dual_tower(
+        model_ref: &str,
+        files: &ModelFiles,
+        device: Device,
+        dtype: DType,
+        max_pos_override: Option<usize>,
+        cli_model_name: Option<&str>,
+        cli_model_aliases: Option<&str>,
+        cli_model_description: Option<&str>,
+        cli_model_release_date: Option<&str>,
+        allow_any_model: bool,
+        span_adapters_dir: Option<&Path>,
+        router_adapter_path: Option<&Path>,
+        guardrail_tool_adapter_path: Option<&Path>,
+    ) -> Result<Self> {
+        let dual_cfg: HerbDualTowerConfig = serde_json::from_str(
+            &std::fs::read_to_string(&files.config_path)
+                .with_context(|| format!("reading {}", files.config_path.display()))?,
+        )
+        .context("parsing HerbDualTowerConfig from config.json")?;
+        dual_cfg.validate()?;
+
+        let eg2_tokenizer_path = files
+            .eg2_tokenizer_path
+            .as_ref()
+            .context("ModelFiles missing eg2_tokenizer_path for HerbDualTower")?;
+
+        let mut decision_config: DecisionConfig = match &files.decision_config_path {
+            Some(p) => serde_json::from_str(
+                &std::fs::read_to_string(p)
+                    .with_context(|| format!("reading {}", p.display()))?,
+            )
+            .context("parsing decision_config.json")?,
+            None => DecisionConfig::default(),
+        };
+        if decision_config.backbone_id.is_none() {
+            decision_config.backbone_id = Some("herb-omni-dual".to_string());
+        }
+
+        let tok_cfg: TokenizerConfig = match &files.tokenizer_config_path {
+            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?).unwrap_or_default(),
+            None => TokenizerConfig::default(),
+        };
+        let tokenizer = TokenizerAdapter::from_file(
+            &files.tokenizer_path,
+            &dual_cfg.text_tower_config,
+            &tok_cfg,
+        )?;
+        let raw_tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer_path).map_err(|e| {
+            anyhow::anyhow!("loading tokenizer {}: {e}", files.tokenizer_path.display())
+        })?;
+
+        let max_pos = max_pos_override
+            .or(decision_config.max_position_window)
+            .or(decision_config.max_seq_len)
+            .unwrap_or(32768)
+            .max(1024);
+
+        let (vb, vb_f32, quantized) =
+            quant::load_var_builder_pair(&files.backbone_safetensors, dtype, &device)
+                .context("loading herb_dual_tower safetensors")?;
+        if quantized {
+            tracing::info!("Loaded quantized (FP8/INT8) herb_dual_tower safetensors");
+        }
+
+        let mut backbone = UltrabertBackbone::load(
+            &dual_cfg.text_tower_config,
+            vb.pp("text_tower.backbone"),
+            max_pos,
+            dtype,
+            &device,
+        )
+        .context("loading dual-tower text_tower.backbone")?;
+
+        let text_head_root = vb_f32.pp("text_tower");
+        let text_head_vb = if text_head_root.contains_tensor("head.q_proj.weight") {
+            text_head_root.pp("head")
+        } else {
+            text_head_root
+        };
+        let head = HybridSetAttentionHead::load(&dual_cfg.joint_head_config, text_head_vb, &device)
+            .context("loading dual-tower text_tower.head")?;
+
+        let span_registry = load_span_adapters(
+            model_ref,
+            span_adapters_dir,
+            &mut backbone,
+            &device,
+            dtype,
+        )?;
+        let mut text_adapters = HashSet::new();
+        if load_named_adapter(
+            "router",
+            "router_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            router_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )? {
+            text_adapters.insert("router".to_string());
+        }
+        if load_named_adapter(
+            "guardrail_tool",
+            "guardrail_tool_lora.safetensors",
+            model_ref,
+            span_adapters_dir,
+            guardrail_tool_adapter_path,
+            &mut backbone,
+            &device,
+            dtype,
+        )? {
+            text_adapters.insert("guardrail_tool".to_string());
+        }
+
+        let eg2_dtype = Self::resolve_dual_tower_eg2_dtype()?;
+        let (eg2_trunk_vb, eg2_f32_vb) = if eg2_dtype == DType::F32 {
+            (vb_f32.pp("eg2_tower.backbone"), None)
+        } else if eg2_dtype == dtype {
+            (
+                vb.pp("eg2_tower.backbone"),
+                Some(vb_f32.pp("eg2_tower.backbone")),
+            )
+        } else {
+            // SAFETY: read-only memory mapping of local safetensors weights at configured eg2_dtype.
+            let custom_vb = unsafe {
+                candle_nn::VarBuilder::from_mmaped_safetensors(
+                    &files.backbone_safetensors,
+                    eg2_dtype,
+                    &device,
+                )?
+            };
+            (
+                custom_vb.pp("eg2_tower.backbone"),
+                Some(vb_f32.pp("eg2_tower.backbone")),
+            )
+        };
+        let eg2_runtime = Eg2OmniRuntime::load_from_varbuilder(
+            dual_cfg.eg2_config,
+            dual_cfg.eg2_backbone_config,
+            eg2_trunk_vb,
+            eg2_f32_vb,
+            vb_f32.pp("eg2_tower"),
+            eg2_tokenizer_path,
+            eg2_dtype,
+            &device,
+        )
+        .context("loading dual-tower eg2_tower")?;
+
+        let k = eg2_runtime
+            .backbone_config
+            .vision_config
+            .pooling_kernel_size
+            .max(1);
+        let max_soft = if eg2_runtime.backbone_config.vision_config.default_output_length == 0 {
+            280
+        } else {
+            eg2_runtime.backbone_config.vision_config.default_output_length
+        };
+        let vision_max_num_patches = max_soft * k * k;
+
+        let capabilities = ModelCapabilities {
+            vision: true,
+            audio: true,
+            box_head: eg2_runtime.box_head.is_some(),
+            span: !span_registry.is_empty() || eg2_runtime.span_head.is_some(),
+            router: text_adapters.contains("router"),
+            guardrail_tool: text_adapters.contains("guardrail_tool"),
+        };
+        let catalog = ModelCatalog::from_config_and_env_with_caps(
+            model_ref,
+            &decision_config,
+            capabilities,
+            cli_model_name,
+            cli_model_aliases,
+            cli_model_description,
+            cli_model_release_date,
+            allow_any_model,
+        );
+
+        let cal_a = vec_to_cal3(&decision_config.cal_a);
+        let cal_b = vec_to_cal3(&decision_config.cal_b);
+
+        Ok(Self {
+            model_family: ModelFamily::HerbDualTower,
+            backbone: Some(backbone),
+            head: Some(head),
+            mm_head: None,
+            eg2: Some(Arc::new(eg2_runtime)),
+            graft_media: None,
+            vision_encoder: None,
+            vision_projector: None,
+            vision_fusion: None,
+            audio_encoder: None,
+            audio_projector: None,
+            audio_fusion: None,
+            box_head: None,
+            box_head_v3: None,
+            fusion_mode: FusionMode::EarlyInline,
+            span_registry,
+            text_adapters,
+            modality_lora_loaded: false,
+            box_lora_loaded: false,
+            audio_lora_loaded: false,
+            vision_lora_loaded: false,
+            vision_max_num_patches,
+            vision_global_prefix: false,
+            vision_fusion_tok_attn: false,
+            capabilities,
+            tokenizer,
+            raw_tokenizer,
+            catalog,
+            decision_config,
+            cal_a,
+            cal_b,
             vision_cal_a: [0.0; 3],
             vision_cal_b: [0.0; 3],
             audio_cal_a: [0.0; 3],
@@ -1722,8 +1998,48 @@ impl HerbEngine {
     }
 
     pub fn score_batch(&self, passes: &[SequencePass], calibrate: bool) -> Result<Vec<Vec<f32>>> {
-        if let Some(ref eg2) = self.eg2 {
-            return eg2.score_batch(passes, calibrate);
+        if self.is_pure_eg2() {
+            return self
+                .eg2
+                .as_ref()
+                .context("eg2 runtime missing on HerbEmbeddingGemma2")?
+                .score_batch(passes, calibrate);
+        }
+        if self.is_dual_tower() && passes.iter().any(|p| p.media.is_some()) {
+            let eg2 = self
+                .eg2
+                .as_ref()
+                .context("eg2 runtime missing on HerbDualTower")?;
+            if passes.iter().all(|p| p.media.is_some()) {
+                return eg2.score_batch(passes, calibrate);
+            }
+            let mut text_indices = Vec::new();
+            let mut text_passes = Vec::new();
+            let mut media_indices = Vec::new();
+            let mut media_passes = Vec::new();
+            for (idx, p) in passes.iter().enumerate() {
+                if p.media.is_some() {
+                    media_indices.push(idx);
+                    media_passes.push(p.clone());
+                } else {
+                    text_indices.push(idx);
+                    text_passes.push(p.clone());
+                }
+            }
+            let mut out = vec![Vec::new(); passes.len()];
+            if !text_passes.is_empty() {
+                let text_res = self.score_batch(&text_passes, calibrate)?;
+                for (orig_i, r) in text_indices.into_iter().zip(text_res.into_iter()) {
+                    out[orig_i] = r;
+                }
+            }
+            if !media_passes.is_empty() {
+                let media_res = eg2.score_batch(&media_passes, calibrate)?;
+                for (orig_i, r) in media_indices.into_iter().zip(media_res.into_iter()) {
+                    out[orig_i] = r;
+                }
+            }
+            return Ok(out);
         }
         if passes.is_empty() {
             return Ok(Vec::new());
@@ -2061,8 +2377,8 @@ impl HerbEngine {
     }
 
     pub fn supports_prefix_kv(&self) -> bool {
-        if self.eg2.is_some() {
-            // R5: EG2 uses bidirectional attention across shared contexts; PrefixKV is unsupported.
+        if self.is_pure_eg2() {
+            // R5: pure EG2 uses bidirectional attention across shared contexts; PrefixKV is unsupported.
             return false;
         }
         cfg!(feature = "flash-attn")
@@ -2758,12 +3074,18 @@ impl HerbEngine {
         seqs: &[&[u32]],
         adapter_mode: Option<&str>,
     ) -> Result<Vec<Tensor>> {
-        if let Some(ref eg2) = self.eg2 {
-            let mut out = Vec::with_capacity(seqs.len());
-            for seq in seqs {
-                out.push(eg2.forward_span_hidden(seq)?.squeeze(0)?);
+        let use_eg2_span = self.is_pure_eg2()
+            || (self.is_dual_tower()
+                && self.span_registry.is_empty()
+                && self.eg2.as_ref().is_some_and(|e| e.span_head.is_some()));
+        if use_eg2_span {
+            if let Some(ref eg2) = self.eg2 {
+                let mut out = Vec::with_capacity(seqs.len());
+                for seq in seqs {
+                    out.push(eg2.forward_span_hidden(seq)?.squeeze(0)?);
+                }
+                return Ok(out);
             }
-            return Ok(out);
         }
         let backbone = self.ultrabert()?;
         backbone.forward_last_hidden_with_adapter(seqs, None, self.tokenizer.pad_id, adapter_mode)
@@ -2772,8 +3094,13 @@ impl HerbEngine {
     /// Run full-bidirectional span extraction over raw unescaped `target_text`
     /// (`UltraBERT` gated-LoRA or `HER-28` EG2 R6 pre-projection `SpanBilinearHead`).
     pub fn predict_span(&self, req: &SpanRequest) -> Result<(SpanAnswer, usize)> {
+        let use_eg2_span = self.is_pure_eg2()
+            || (self.is_dual_tower()
+                && self.span_registry.is_empty()
+                && self.eg2.as_ref().is_some_and(|e| e.span_head.is_some()));
         let (head, max_pos, span_adapter): (&SpanBilinearHead, usize, Option<&str>) =
-            if let Some(ref eg2) = self.eg2 {
+            if use_eg2_span {
+                let eg2 = self.eg2.as_ref().expect("checked above");
                 let head = eg2
                     .span_head
                     .as_ref()
@@ -3045,4 +3372,231 @@ pub fn find_placeholder_token_spans(
         }
     }
     Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::eg2_omni::write_synthetic_eg2_full_bundle;
+    use crate::model::herb_150m_ge2_graft::tests::{
+        build_tiny_ultrabert_and_head_tensors, write_wordlevel_tokenizer,
+    };
+    use crate::render::{
+        prepare_choice_passes, prepare_noul_passes, prepare_score_passes, OverflowPolicy,
+    };
+    use std::io::Cursor;
+
+    fn tiny_dual_png(w: u32, h: u32) -> Result<Vec<u8>> {
+        let mut img = image::RgbImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgb([(x * 13 % 255) as u8, (y * 17 % 255) as u8, 64]);
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)?;
+        Ok(buf)
+    }
+
+    #[test]
+    fn test_herb_dual_tower_load_bit_exact_text_and_eg2_routing_parity() -> Result<()> {
+        let dev = Device::Cpu;
+        let text_dir = tempfile::tempdir()?;
+        let eg2_dir = tempfile::tempdir()?;
+        let dual_dir = tempfile::tempdir()?;
+
+        let (vocab, h, inter, n_layers, heads, head_dim, width, sab_ffn) =
+            (64usize, 16, 32, 4, 2, 8, 16, 32);
+        let text_cfg = serde_json::json!({
+            "model_type": "ultrabert",
+            "vocab_size": vocab,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": n_layers,
+            "num_attention_heads": heads,
+            "num_key_value_heads": heads,
+            "head_dim": head_dim,
+            "attention_windows": [16, 16, null, 16],
+            "rope_theta": [10000.0, 10000.0, 2560000.0, 10000.0]
+        });
+        let head_cfg = serde_json::json!({
+            "kind": "hybrid_sab",
+            "hidden_size": h,
+            "num_layers": n_layers,
+            "width": width,
+            "sab_heads": heads,
+            "sab_ffn": sab_ffn,
+            "scalar_mix_stride": 2,
+            "use_scalar_mix": true,
+            "per_type_scalar_mix": true
+        });
+        let dec_cfg = serde_json::json!({
+            "cal_a": [0.1, 0.15, 0.2],
+            "cal_b": [0.01, -0.02, 0.0],
+            "backbone_id": "ericlewis/herb-150m"
+        });
+        write_wordlevel_tokenizer(text_dir.path(), vocab)?;
+        std::fs::write(text_dir.path().join("config.json"), serde_json::to_string(&text_cfg)?)?;
+        std::fs::write(text_dir.path().join("joint_head_config.json"), serde_json::to_string(&head_cfg)?)?;
+        std::fs::write(text_dir.path().join("decision_config.json"), serde_json::to_string(&dec_cfg)?)?;
+        let (bb_tensors, head_tensors) = build_tiny_ultrabert_and_head_tensors(
+            "", "", vocab, h, inter, n_layers, heads, head_dim, width, sab_ffn, &dev,
+        )?;
+        candle_core::safetensors::save(&bb_tensors, text_dir.path().join("model.safetensors"))?;
+        candle_core::safetensors::save(&head_tensors, text_dir.path().join("joint_head.safetensors"))?;
+
+        write_synthetic_eg2_full_bundle(eg2_dir.path())?;
+
+        // Pack single-piece model.safetensors & config.json with unified prefixes.
+        let mut merged: HashMap<String, Tensor> = HashMap::new();
+        for (k, v) in bb_tensors {
+            merged.insert(format!("text_tower.backbone.{k}"), v);
+        }
+        for (k, v) in head_tensors {
+            merged.insert(format!("text_tower.head.{k}"), v);
+        }
+        for (k, v) in candle_core::safetensors::load(eg2_dir.path().join("backbone/model.safetensors"), &dev)? {
+            merged.insert(format!("eg2_tower.backbone.{k}"), v);
+        }
+        for (k, v) in candle_core::safetensors::load(eg2_dir.path().join("herb_eg2_heads.safetensors"), &dev)? {
+            if k == "logit_scale"
+                || k.starts_with("head.")
+                || k.starts_with("box_head.")
+                || k.starts_with("span_head.")
+            {
+                merged.insert(format!("eg2_tower.{k}"), v);
+            } else {
+                merged.insert(format!("eg2_tower.head.{k}"), v);
+            }
+        }
+        candle_core::safetensors::save(&merged, dual_dir.path().join("model.safetensors"))?;
+
+        let eg2_cfg_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(eg2_dir.path().join("herb_eg2_config.json"))?)?;
+        let eg2_bb_cfg_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(eg2_dir.path().join("backbone/config.json"))?)?;
+        let dual_cfg = serde_json::json!({
+            "model_type": "herb_dual_tower",
+            "architectures": ["HerbDualTowerForDecisions"],
+            "text_tower_config": text_cfg,
+            "joint_head_config": head_cfg,
+            "eg2_config": eg2_cfg_val,
+            "eg2_backbone_config": eg2_bb_cfg_val,
+        });
+        std::fs::write(dual_dir.path().join("config.json"), serde_json::to_string(&dual_cfg)?)?;
+        std::fs::write(dual_dir.path().join("decision_config.json"), serde_json::to_string(&dec_cfg)?)?;
+        std::fs::copy(text_dir.path().join("tokenizer.json"), dual_dir.path().join("tokenizer.json"))?;
+        std::fs::copy(text_dir.path().join("tokenizer_config.json"), dual_dir.path().join("tokenizer_config.json"))?;
+        std::fs::copy(eg2_dir.path().join("tokenizer.json"), dual_dir.path().join("eg2_tokenizer.json"))?;
+
+        let text_engine = HerbEngine::load(
+            text_dir.path().to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false,
+        )?;
+        let eg2_engine = HerbEngine::load(
+            eg2_dir.path().to_str().unwrap(), Device::Cpu, DType::F32, Some(256), None, None, None, None, false,
+        )?;
+        let dual_engine = HerbEngine::load(
+            dual_dir.path().to_str().unwrap(), Device::Cpu, DType::F32, Some(256),
+            Some("herb-omni-dual"), Some("herb-dual"), None, None, false,
+        )?;
+
+        assert_eq!(dual_engine.model_family, ModelFamily::HerbDualTower);
+        assert!(dual_engine.is_dual_tower());
+        assert!(dual_engine.is_eg2());
+        assert!(!dual_engine.is_pure_eg2());
+        assert!(dual_engine.capabilities.vision && dual_engine.capabilities.audio && dual_engine.capabilities.box_head);
+        assert!(dual_engine.catalog.is_accepted("herb-omni-dual"));
+        assert!(dual_engine.catalog.is_accepted("herb-dual"));
+
+        // 1. Pure-text invariance: 0.000000 diff vs standalone UltraBERT with zero EG2 media encodes.
+        let st_ids = text_engine.tokenizer.encode_state(&Value::String("State".into()), true)?;
+        let (_, mut noul_passes) = prepare_noul_passes(
+            &text_engine.tokenizer, &st_ids, Some(&Value::String("Healthy".into())),
+            Some(&Value::String("true".into())), Some(&Value::String("false".into())),
+            256, OverflowPolicy::Truncate,
+        )?;
+        let p_noul = noul_passes.remove(0);
+
+        let mut choice_crit = IndexMap::new();
+        choice_crit.insert("yes".to_string(), None);
+        choice_crit.insert("no".to_string(), None);
+        let (_, mut choice_passes) = prepare_choice_passes(
+            &text_engine.tokenizer, &st_ids, Some(&Value::String("Question".into())),
+            &choice_crit, 1, 256, OverflowPolicy::Truncate,
+        )?;
+        let p_choice = choice_passes.remove(0);
+
+        let (_, mut score_passes) = prepare_score_passes(
+            &text_engine.tokenizer, &st_ids, Some(&Value::String("Locate".into())),
+            &[Value::String("low".into()), Value::String("high".into())],
+            256, OverflowPolicy::Truncate,
+        )?;
+        let p_score = score_passes.remove(0);
+        let text_passes = vec![p_noul, p_choice, p_score];
+
+        let dual_eg2 = dual_engine.eg2.as_ref().expect("dual eg2");
+        for cal in [false, true] {
+            let ref_t = text_engine.score_batch(&text_passes, cal)?;
+            let dual_t = dual_engine.score_batch(&text_passes, cal)?;
+            for (qi, (r, d)) in ref_t.iter().zip(dual_t.iter()).enumerate() {
+                for (oi, (&rv, &dv)) in r.iter().zip(d.iter()).enumerate() {
+                    assert_eq!((rv - dv).abs(), 0.0, "pure-text drift at cal={cal}, q={qi}, opt={oi}");
+                }
+            }
+        }
+        assert_eq!(dual_eg2.vision_encode_count(), 0);
+        assert_eq!(dual_eg2.audio_encode_count(), 0);
+
+        // 2. Multimodal decision & box parity vs standalone EG2 + co-batched pure-text 0.000000 diff.
+        let png = tiny_dual_png(24, 24)?;
+        let pre_img = dual_engine.preprocess_raw_image(&png, 256)?;
+        let wav: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.04).sin() * 0.3).collect();
+        let (mel, t_mel, valid) = dual_engine.preprocess_raw_audio(&wav)?;
+
+        let ref_eg2 = eg2_engine.eg2.as_ref().unwrap();
+        let ref_ctx_vis = eg2_engine.encode_preprocessed_media_batch(&[(std::slice::from_ref(&pre_img), &[])])?.remove(0).unwrap();
+        let dual_ctx_vis = dual_engine.encode_preprocessed_media_batch(&[(std::slice::from_ref(&pre_img), &[])])?.remove(0).unwrap();
+        let ref_ctx_omni = eg2_engine.encode_preprocessed_media_batch(&[(std::slice::from_ref(&pre_img), &[(mel.clone(), t_mel, valid)])])?.remove(0).unwrap();
+        let dual_ctx_omni = dual_engine.encode_preprocessed_media_batch(&[(std::slice::from_ref(&pre_img), &[(mel, t_mel, valid)])])?.remove(0).unwrap();
+
+        let state_v = serde_json::json!("alpha");
+        let (_, ref_vis_p) = ref_eg2.prepare_noul_passes(&state_v, Some(&Value::String("q".into())), None, None, 256, OverflowPolicy::Truncate, Some(ref_ctx_vis.clone()))?;
+        let (_, dual_vis_p) = dual_eg2.prepare_noul_passes(&state_v, Some(&Value::String("q".into())), None, None, 256, OverflowPolicy::Truncate, Some(dual_ctx_vis.clone()))?;
+        let (_, ref_omni_p) = ref_eg2.prepare_noul_passes(&state_v, Some(&Value::String("q".into())), None, None, 256, OverflowPolicy::Truncate, Some(ref_ctx_omni))?;
+        let (_, dual_omni_p) = dual_eg2.prepare_noul_passes(&state_v, Some(&Value::String("q".into())), None, None, 256, OverflowPolicy::Truncate, Some(dual_ctx_omni))?;
+
+        let ref_vis_out = eg2_engine.score_batch(&ref_vis_p, true)?;
+        let ref_omni_out = eg2_engine.score_batch(&ref_omni_p, true)?;
+        let ref_text_cal = text_engine.score_batch(&text_passes, true)?;
+
+        let mixed = vec![
+            text_passes[0].clone(),
+            dual_vis_p[0].clone(),
+            text_passes[1].clone(),
+            dual_omni_p[0].clone(),
+        ];
+        let enc_v_before = dual_eg2.vision_encode_count();
+        let enc_a_before = dual_eg2.audio_encode_count();
+        let mixed_out = dual_engine.score_batch(&mixed, true)?;
+        assert_eq!(dual_eg2.vision_encode_count(), enc_v_before);
+        assert_eq!(dual_eg2.audio_encode_count(), enc_a_before);
+
+        for (&rv, &dv) in ref_text_cal[0].iter().zip(mixed_out[0].iter()) {
+            assert_eq!((rv - dv).abs(), 0.0);
+        }
+        for (&rv, &dv) in ref_text_cal[1].iter().zip(mixed_out[2].iter()) {
+            assert_eq!((rv - dv).abs(), 0.0);
+        }
+        for (&rv, &dv) in ref_vis_out[0].iter().zip(mixed_out[1].iter()) {
+            assert!((rv - dv).abs() < 1e-5, "vis drift {rv} vs {dv}");
+        }
+        for (&rv, &dv) in ref_omni_out[0].iter().zip(mixed_out[3].iter()) {
+            assert!((rv - dv).abs() < 1e-5, "omni drift {rv} vs {dv}");
+        }
+
+        let b_ref = eg2_engine.predict_box_batch_with_media_keys(&state_v, &[Value::String("find".into())], &[ref_ctx_vis], None, false)?;
+        let b_dual = dual_engine.predict_box_batch_with_media_keys(&state_v, &[Value::String("find".into())], &[dual_ctx_vis], None, false)?;
+        assert!((b_ref[0].top - b_dual[0].top).abs() < 1e-5);
+        assert!((b_ref[0].confidence - b_dual[0].confidence).abs() < 1e-5);
+        Ok(())
+    }
 }

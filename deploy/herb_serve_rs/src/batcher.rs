@@ -110,7 +110,7 @@ impl DynamicBatcher {
         let cap = cfg.queue_capacity.max(64);
         let (tx, rx) = mpsc::channel::<WorkerMsg>(cap);
         let (drop_tx, drop_rx) = std::sync::mpsc::channel::<Vec<Arc<MediaContext>>>();
-        let is_varlen = !engine.is_eg2()
+        let is_varlen = !engine.is_pure_eg2()
             && cfg!(feature = "flash-attn")
             && engine.device.is_cuda()
             && matches!(
@@ -900,6 +900,54 @@ fn worker_loop(
                 &mut next_score_batch_id,
             );
             note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.prefix_score.pop_front() {
+            let prefix_len = job.prefix_ids.len();
+            let suffix_passes_len = job.suffix_passes.len();
+            let calibrate = job.calibrate;
+            let t_gpu = Instant::now();
+            let res = {
+                #[cfg(feature = "flash-attn")]
+                {
+                    engine
+                        .encode_state_prefix_kv_for_adapter(&job.prefix_ids, job.adapter.as_deref())
+                        .and_then(|kv| {
+                            engine.score_batch_with_prefix_kv_for_adapter(
+                                &kv,
+                                &job.suffix_passes,
+                                job.calibrate,
+                                job.adapter.as_deref(),
+                            )
+                        })
+                }
+                #[cfg(not(feature = "flash-attn"))]
+                {
+                    let _ = &job;
+                    Err(anyhow!(
+                        "1x prefix KV requires `--features cuda,flash-attn`"
+                    ))
+                }
+            };
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            if res.is_ok() {
+                tracing::debug!(
+                    target: "herb_serve::pass_trace",
+                    prefix_len,
+                    suffix_passes = suffix_passes_len,
+                    calibrate,
+                    gpu_ms,
+                    "prefix_score_completed"
+                );
+            }
+            let _ = job.reply.send(res.map(|logits| (logits, gpu_ms)));
+            note_infer_step(&backlogs);
+        } else if let Some(job) = backlogs.span.pop_front() {
+            let t_gpu = Instant::now();
+            let res = engine.predict_span(&job.req);
+            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+            let _ = job
+                .reply
+                .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
+            note_infer_step(&backlogs);
         } else if !backlogs.mm_score.is_empty() {
             run_score_queue(
                 &engine,
@@ -946,54 +994,6 @@ fn worker_loop(
                 job.parse_json_state,
             );
             let _ = job.reply.send(res);
-            note_infer_step(&backlogs);
-        } else if let Some(job) = backlogs.span.pop_front() {
-            let t_gpu = Instant::now();
-            let res = engine.predict_span(&job.req);
-            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-            let _ = job
-                .reply
-                .send(res.map(|(ans, in_toks)| (ans, in_toks, gpu_ms)));
-            note_infer_step(&backlogs);
-        } else if let Some(job) = backlogs.prefix_score.pop_front() {
-            let prefix_len = job.prefix_ids.len();
-            let suffix_passes_len = job.suffix_passes.len();
-            let calibrate = job.calibrate;
-            let t_gpu = Instant::now();
-            let res = {
-                #[cfg(feature = "flash-attn")]
-                {
-                    engine
-                        .encode_state_prefix_kv_for_adapter(&job.prefix_ids, job.adapter.as_deref())
-                        .and_then(|kv| {
-                            engine.score_batch_with_prefix_kv_for_adapter(
-                                &kv,
-                                &job.suffix_passes,
-                                job.calibrate,
-                                job.adapter.as_deref(),
-                            )
-                        })
-                }
-                #[cfg(not(feature = "flash-attn"))]
-                {
-                    let _ = &job;
-                    Err(anyhow!(
-                        "1x prefix KV requires `--features cuda,flash-attn`"
-                    ))
-                }
-            };
-            let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-            if res.is_ok() {
-                tracing::debug!(
-                    target: "herb_serve::pass_trace",
-                    prefix_len,
-                    suffix_passes = suffix_passes_len,
-                    calibrate,
-                    gpu_ms,
-                    "prefix_score_completed"
-                );
-            }
-            let _ = job.reply.send(res.map(|logits| (logits, gpu_ms)));
             note_infer_step(&backlogs);
         } else if !backlogs.media_encode.is_empty() {
             run_media_encode_step(
@@ -1137,5 +1137,53 @@ mod tests {
             text_pos < 4,
             "expected text to preempt queued EG2 media encodes (completion order: {order:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn test_worker_backlogs_drains_pure_text_before_mm_and_media() {
+        let mut backlogs = WorkerBacklogs::new();
+        let dummy_pass = |has_media: bool| SequencePass {
+            input_ids: vec![2, 4, 1],
+            q_span: (1, 2),
+            o_spans: vec![(1, 2)],
+            q_type_id: 2,
+            unpadded_len: 3,
+            truncated: false,
+            dropped_state_tokens: 0,
+            media: has_media.then(|| {
+                Arc::new(MediaContext {
+                    prefix: None,
+                    prefix_len: 1,
+                    vis_grids: None,
+                    vis_proj_shapes: None,
+                    vis_pooled: None,
+                    box_static_feats: Arc::new(std::sync::OnceLock::new()),
+                    aud_seq: None,
+                    eg2_image_embeds: Vec::new(),
+                    eg2_audio_embeds: Vec::new(),
+                    use_vision: true,
+                    use_audio: false,
+                })
+            }),
+            raw_q_ids: None,
+            raw_o_ids: None,
+            adapter: None,
+        };
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        let (tx3, _rx3) = oneshot::channel();
+        backlogs.push(WorkerMsg::ScoreMany(vec![
+            BatchItem { pass: dummy_pass(true), calibrate: true, reply: tx1 },
+            BatchItem { pass: dummy_pass(false), calibrate: true, reply: tx2 },
+        ]));
+        backlogs.push(WorkerMsg::EncodeMedia(MediaEncodeJob {
+            images: Vec::new(),
+            audios: Vec::new(),
+            cache_key: None,
+            reply: tx3,
+        }));
+        assert_eq!(backlogs.text_score.len(), 1);
+        assert_eq!(backlogs.mm_score.len(), 1);
+        assert_eq!(backlogs.media_encode.len(), 1);
     }
 }
