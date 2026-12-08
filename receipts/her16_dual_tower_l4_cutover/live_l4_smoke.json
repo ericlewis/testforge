@@ -1,0 +1,685 @@
+{
+  "schema_version": "herb_dual_tower_l4_cutover_v1",
+  "timestamp_utc": "2026-12-08T20:14:00Z",
+  "endpoint_name": "herb-omni-dual-rs",
+  "endpoint_url": "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud",
+  "edge_url": "https://herb.ericlewis.ai",
+  "cloud_compute": {
+    "provider": "aws",
+    "region": "us-east-1",
+    "accelerator": "gpu",
+    "instance_type": "nvidia-l4",
+    "instance_size": "x1",
+    "min_replica": 1,
+    "max_replica": 5,
+    "estimated_monthly_cost_usd": 576,
+    "legacy_monthly_cost_usd": 1152,
+    "monthly_savings_usd": 576
+  },
+  "hf_model_repo": "ericlewis/herb-omni-dual",
+  "hf_model_private": true,
+  "hf_model_revision": "9ef147e264e93794a8eb72d3cc5aa2da609dec43",
+  "container_image": "ghcr.io/ericlewis/herb-serve:rust-sha-891edfa",
+  "container_image_digest": "sha256:fca03c70aaf799cd76aefc69ebff3d6d9b58f4a4dfc5e7a4177dc02e4eba0268",
+  "runtime_env": {
+    "HERB_DEVICE": "cuda",
+    "HERB_DTYPE": "bf16",
+    "HERB_DUAL_EG2_DTYPE": "f32",
+    "HERB_CUDA_GRAPH": "true",
+    "HERB_NATIVE_FP8_GEMM": "false",
+    "HERB_MAX_SEQ_LEN": "32768",
+    "HERB_SPAN_ADAPTERS_DIR": "/repository/adapters"
+  },
+  "cloudflare_worker": {
+    "script_name": "herb-proxy",
+    "worker_js_sha256": "7366c0b691bfc11f2f9ecc4d09ba0f0cab5d0d8557e597b4eb76bf1fdf29e589",
+    "cache_version": "herb-dual-891edfa-9ef147e-delist380m",
+    "herb_380m_delist_mode": "410"
+  },
+  "direct_l4_verification": {
+    "dual_url": "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud",
+    "ref_url": "https://6b0c764581550df2d53e491b.endpoints.huggingface.cloud",
+    "health": {
+      "backend": "rust-candle",
+      "capabilities": {
+        "audio": true,
+        "box": true,
+        "guardrail_tool": true,
+        "router": true,
+        "span": true,
+        "vision": true
+      },
+      "cuda_graph": true,
+      "device": "cuda:0",
+      "model": "herb-omni-dual",
+      "native_fp8": false,
+      "prefix_kv": false,
+      "prefix_kv_supported": true,
+      "status": "ok"
+    },
+    "models_count": 20,
+    "pure_text_parity": {
+      "n_fixed1k": 20,
+      "n_score": 2,
+      "max_abs_diff": 0.0,
+      "dual_fixed1k_p50_ms": 27.09,
+      "dual_fixed1k_p95_ms": 144.15,
+      "ref_fixed1k_p50_ms": 30.98,
+      "ref_fixed1k_p95_ms": 142.36,
+      "details": [
+        {
+          "idx": 0,
+          "id": "56:phish_0834",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 20.96,
+          "ref_ms": 61.48
+        },
+        {
+          "idx": 1,
+          "id": "56:phish_0502",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 27.25,
+          "ref_ms": 26.08
+        },
+        {
+          "idx": 2,
+          "id": "56:cross_domain_legit_0290",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 25.29,
+          "ref_ms": 23.53
+        },
+        {
+          "idx": 3,
+          "id": "56:legit_1190",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 21.77,
+          "ref_ms": 23.52
+        },
+        {
+          "idx": 4,
+          "id": "56:cross_domain_legit_0323",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 20.64,
+          "ref_ms": 21.44
+        },
+        {
+          "idx": 5,
+          "id": "56:phish_0815",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 18.97,
+          "ref_ms": 69.47
+        },
+        {
+          "idx": 6,
+          "id": "56:phish_0600",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 23.07,
+          "ref_ms": 23.73
+        },
+        {
+          "idx": 7,
+          "id": "56:legit_0447",
+          "types": [
+            "choice",
+            "noul"
+          ],
+          "n_qs": 9,
+          "max_abs_diff": 0.0,
+          "dual_ms": 22.23,
+          "ref_ms": 24.9
+        },
+        {
+          "idx": 8,
+          "id": "BFCL-tool-selection:live_multiple:live_multiple_358-134-3",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 3,
+          "max_abs_diff": 0.0,
+          "dual_ms": 28.0,
+          "ref_ms": 26.6
+        },
+        {
+          "idx": 9,
+          "id": "GSM8K-10:test:1314",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 27.26,
+          "ref_ms": 37.86
+        },
+        {
+          "idx": 10,
+          "id": "RouterBench-5shot:11724",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 2,
+          "max_abs_diff": 0.0,
+          "dual_ms": 52.63,
+          "ref_ms": 97.52
+        },
+        {
+          "idx": 11,
+          "id": "ARC-Challenge:test:Mercury_7094308",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 27.94,
+          "ref_ms": 38.41
+        },
+        {
+          "idx": 12,
+          "id": "home-appliance:test:linden:03",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 18,
+          "max_abs_diff": 0.0,
+          "dual_ms": 157.26,
+          "ref_ms": 154.96
+        },
+        {
+          "idx": 13,
+          "id": "SATA-Bench:test:347",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 8,
+          "max_abs_diff": 0.0,
+          "dual_ms": 26.94,
+          "ref_ms": 26.77
+        },
+        {
+          "idx": 14,
+          "id": "CLINC150+OOS:oos_test:883",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 41.64,
+          "ref_ms": 94.49
+        },
+        {
+          "idx": 15,
+          "id": "VAST:test:2228",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 11.56,
+          "ref_ms": 12.78
+        },
+        {
+          "idx": 16,
+          "id": "RouterBench-5shot:10099",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 2,
+          "max_abs_diff": 0.0,
+          "dual_ms": 43.41,
+          "ref_ms": 92.61
+        },
+        {
+          "idx": 17,
+          "id": "58:causal_judgement:131",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 13.9,
+          "ref_ms": 14.49
+        },
+        {
+          "idx": 18,
+          "id": "home-appliance:test:juniper:08",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 17,
+          "max_abs_diff": 0.0,
+          "dual_ms": 143.46,
+          "ref_ms": 141.7
+        },
+        {
+          "idx": 19,
+          "id": "GSM8K-4:test:683",
+          "types": [
+            "choice"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 33.79,
+          "ref_ms": 35.2
+        },
+        {
+          "idx": 20,
+          "id": "score_probe_1",
+          "types": [
+            "score"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 29.97,
+          "ref_ms": 24.41
+        },
+        {
+          "idx": 21,
+          "id": "score_probe_2",
+          "types": [
+            "score"
+          ],
+          "n_qs": 1,
+          "max_abs_diff": 0.0,
+          "dual_ms": 7.65,
+          "ref_ms": 10.08
+        }
+      ]
+    },
+    "adapter_parity": {
+      "span_pii": {
+        "dual_status": 200,
+        "ref_status": 200,
+        "dual_ms": 463.32,
+        "ref_ms": 454.25,
+        "max_abs_diff": 0.0,
+        "dual_answers": {
+          "pii": {
+            "mode": "pii",
+            "present_prob": 0.9991,
+            "spans": [
+              {
+                "confidence": 0.9632,
+                "end": 12,
+                "label": "pii",
+                "label_probabilities": {
+                  "pii": 1.0
+                },
+                "start": 4,
+                "text": "Maya Lin"
+              },
+              {
+                "confidence": 0.9944,
+                "end": 37,
+                "label": "pii",
+                "label_probabilities": {
+                  "pii": 1.0
+                },
+                "start": 21,
+                "text": "maya.lin@acme.io"
+              },
+              {
+                "confidence": 0.9998,
+                "end": 55,
+                "label": "pii",
+                "label_probabilities": {
+                  "pii": 1.0
+                },
+                "start": 43,
+                "text": "415-555-0199"
+              },
+              {
+                "confidence": 0.595,
+                "end": 81,
+                "label": "pii",
+                "label_probabilities": {
+                  "pii": 1.0
+                },
+                "start": 74,
+                "text": "INV-418"
+              }
+            ],
+            "target": "document",
+            "target_char_len": 82,
+            "type": "span"
+          }
+        }
+      },
+      "span_ner": {
+        "dual_status": 200,
+        "ref_status": 200,
+        "dual_ms": 9.89,
+        "ref_ms": 10.04,
+        "max_abs_diff": 0.0,
+        "dual_answers": {
+          "ner": {
+            "mode": "ner",
+            "present_prob": 0.9961,
+            "spans": [
+              {
+                "confidence": 0.9274,
+                "end": 9,
+                "label": "ner",
+                "label_probabilities": {
+                  "ner": 1.0
+                },
+                "start": 0,
+                "text": "Anthropic"
+              },
+              {
+                "confidence": 0.9511,
+                "end": 26,
+                "label": "ner",
+                "label_probabilities": {
+                  "ner": 1.0
+                },
+                "start": 14,
+                "text": "Google Cloud"
+              },
+              {
+                "confidence": 0.9995,
+                "end": 54,
+                "label": "ner",
+                "label_probabilities": {
+                  "ner": 1.0
+                },
+                "start": 47,
+                "text": "Seattle"
+              }
+            ],
+            "target": "document",
+            "target_char_len": 66,
+            "type": "span"
+          }
+        }
+      },
+      "router": {
+        "dual_status": 200,
+        "ref_status": 200,
+        "dual_ms": 22.39,
+        "ref_ms": 20.93,
+        "max_abs_diff": 0.0,
+        "dual_answers": {
+          "safety_check": {
+            "noul": 0.8883222537664865,
+            "type": "noul"
+          }
+        }
+      },
+      "guardrail_tool": {
+        "dual_status": 200,
+        "ref_status": 200,
+        "dual_ms": 22.53,
+        "ref_ms": 24.16,
+        "max_abs_diff": 0.0,
+        "dual_answers": {
+          "allow_tool": {
+            "noul": 0.03968902420557702,
+            "type": "noul"
+          }
+        }
+      }
+    },
+    "multimodal_smoke": {
+      "overall_p50_ms": 41.88,
+      "overall_p95_ms": 55.35,
+      "probes": {
+        "rgb_image_decision": {
+          "status": 200,
+          "p50_ms": 42.45,
+          "all_ms": [
+            394.32,
+            44.81,
+            40.1
+          ],
+          "answers": {
+            "chart_sum": {
+              "choice": "B",
+              "confidence": 0.20104488894523334,
+              "probabilities": {
+                "A": 0.22203992069180425,
+                "B": 0.400783666708925,
+                "C": 0.16549030141830162,
+                "D": 0.2116861111809692
+              },
+              "type": "choice"
+            }
+          }
+        },
+        "rgb_box": {
+          "status": 200,
+          "p50_ms": 54.75,
+          "all_ms": [
+            1505.28,
+            56.75,
+            52.74
+          ],
+          "answers": {
+            "chart_area": {
+              "box": {
+                "bottom": 0.7192260026931763,
+                "left": 0.026607058942317963,
+                "right": 0.9019320011138916,
+                "top": 0.05781541019678116
+              },
+              "confidence": 0.9791490435600281,
+              "type": "box"
+            }
+          }
+        },
+        "pcm_audio_decision": {
+          "status": 200,
+          "p50_ms": 22.73,
+          "all_ms": [
+            39.31,
+            21.58,
+            23.89
+          ],
+          "answers": {
+            "speech_present": {
+              "noul": 0.4172113056900007,
+              "type": "noul"
+            }
+          }
+        },
+        "joint_rgb_pcm": {
+          "status": 200,
+          "p50_ms": 41.88,
+          "all_ms": [
+            43.91,
+            41.66,
+            42.1
+          ],
+          "answers": {
+            "has_visual_data": {
+              "noul": 0.7401265243190932,
+              "type": "noul"
+            }
+          }
+        }
+      }
+    }
+  },
+  "pre_pause_edge_verification": {
+    "health": {
+      "backend": "rust-candle",
+      "capabilities": {
+        "audio": true,
+        "box": true,
+        "guardrail_tool": true,
+        "router": true,
+        "span": true,
+        "vision": true
+      },
+      "cuda_graph": true,
+      "device": "cuda:0",
+      "model": "herb-omni-dual",
+      "native_fp8": false,
+      "prefix_kv": false,
+      "prefix_kv_supported": true,
+      "status": "ok"
+    },
+    "models_count": 23,
+    "text_herb-150m": {
+      "status": 200,
+      "noul": 0.9747585984910058,
+      "routed_target": "herb-150m",
+      "route_reason": "explicit_model"
+    },
+    "text_herb-hybrid": {
+      "status": 200,
+      "noul": 0.9747585984910058,
+      "routed_target": "herb-150m",
+      "route_reason": "pure_text_payload"
+    },
+    "text_herb-omni-dual": {
+      "status": 200,
+      "noul": 0.9747585984910058,
+      "routed_target": "herb-omni-dual",
+      "route_reason": "explicit_model"
+    },
+    "span_pii": {
+      "status": 200,
+      "n_spans": 3,
+      "present_prob": 0.9987
+    },
+    "span_ner": {
+      "status": 200,
+      "n_spans": 3,
+      "present_prob": 0.9963
+    },
+    "router": {
+      "status": 200,
+      "noul": 0.10035790653415531
+    },
+    "guardrail_tool": {
+      "status": 200,
+      "noul": 0.599269221885924
+    },
+    "mm_rgb_decision_and_box": {
+      "status": 200,
+      "routed_target": "herb-omni-next",
+      "route_reason": "multimodal_payload",
+      "choice": {
+        "choice": "A",
+        "confidence": 0.9229386110473401,
+        "probabilities": {
+          "A": 0.96146930552367,
+          "B": 0.03853069447632991
+        },
+        "type": "choice"
+      },
+      "box": {
+        "box": {
+          "bottom": 0.7315043807029724,
+          "left": 0.019519682973623276,
+          "right": 0.9076911807060242,
+          "top": 0.06240730732679367
+        },
+        "confidence": 0.9939697980880737,
+        "type": "box"
+      }
+    },
+    "mm_pcm_audio": {
+      "status": 200,
+      "routed_target": "herb-omni-dual",
+      "noul": 0.38055673653007854
+    },
+    "herb_380m_delist": {
+      "status": 410,
+      "detail": "Model \"herb-380m\" has been delisted and is no longer served. Use \"herb-150m\" for low-latency text or \"herb-hybrid\" for automatic text/multimodal routing.",
+      "x_herb_deprecated": "herb-380m"
+    }
+  },
+  "post_pause_edge_verification": {
+    "endpoint_states": {
+      "herb-omni-dual-rs": "running",
+      "herb-omni-v3-rs": "paused",
+      "herb-380m-rs": "paused",
+      "herb-omni": "paused",
+      "herb-150m-rs": "paused"
+    },
+    "health": {
+      "backend": "rust-candle",
+      "capabilities": {
+        "audio": true,
+        "box": true,
+        "guardrail_tool": true,
+        "router": true,
+        "span": true,
+        "vision": true
+      },
+      "cuda_graph": true,
+      "device": "cuda:0",
+      "model": "herb-omni-dual",
+      "native_fp8": false,
+      "prefix_kv": false,
+      "prefix_kv_supported": true,
+      "status": "ok"
+    },
+    "text_herb_150m_noul": 0.9708329203812175,
+    "span_pii_count": 1,
+    "rgb_box": {
+      "box": {
+        "bottom": 0.7967044115066528,
+        "left": 0.022002896293997765,
+        "right": 0.911412239074707,
+        "top": 0.052958812564611435
+      },
+      "confidence": 0.9942504167556763,
+      "type": "box"
+    },
+    "audio_herb_omni_v3_noul": 0.2526676883480288,
+    "herb_380m_status": 410
+  },
+  "standing_caveats": [
+    "arm_2g_modulewise uses text_cal_keep_mm_unscaled calibration and runs in f32 (HERB_DUAL_EG2_DTYPE=f32) because bf16 CUDA media parity remains UNVERIFIED.",
+    "real_box_cert_v2 absent FP rate is 5/320 (1.56%, CP95 UB 3.26%), not certified <= 1%.",
+    "multi_image_box_cert_v2 @0/200 absent FP trades gated recall down to 43.00% (raw Acc@50 = 97.50%).",
+    "cert_suite_v2_confirm remains CLOSED / UNTOUCHED.",
+    "Single-worker GPU executes one batch at a time; concurrent uncached ViT/audio passes queue concurrent pure-text calls behind the active media pass."
+  ],
+  "rollback": {
+    "legacy_endpoints_paused_not_deleted": [
+      "herb-150m-rs",
+      "herb-omni-v3-rs"
+    ],
+    "resume_commands": [
+      "hf endpoints resume herb-150m-rs --namespace ericlewis",
+      "hf endpoints resume herb-omni-v3-rs --namespace ericlewis"
+    ]
+  }
+}

@@ -18,14 +18,14 @@ export default {
     },
   },
   vars: {
-    UPSTREAM_URL: "https://6b0c764581550df2d53e491b.endpoints.huggingface.cloud",
-    OMNI_UPSTREAM_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
-    // herb-380m delisted 2026-12-04: leave HERB_380M_ENDPOINT_URL empty for soft-alias to herb-150m
-    // (or set HERB_380M_DELIST_MODE: "410" to fail closed with HTTP 410 Gone).
+    UPSTREAM_URL: "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud",
+    OMNI_UPSTREAM_URL: "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud",
+    // herb-380m delisted 2026-12-04: keep HERB_380M_ENDPOINT_URL empty and HERB_380M_DELIST_MODE: "410".
     HERB_380M_ENDPOINT_URL: "",
-    HERB_380M_DELIST_MODE: "alias_150m",
-    HERB_OMNI_V3_ENDPOINT_URL: "https://6b1085b2daa94b9ec16133a0.endpoints.huggingface.cloud",
-    CACHE_VERSION: "herb-multi-d045139-33590c4-ec64f90-b016597-delist380m",
+    HERB_380M_DELIST_MODE: "410",
+    HERB_OMNI_V3_ENDPOINT_URL: "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud",
+    HERB_OMNI_NEXT_ENDPOINT_URL: "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud",
+    CACHE_VERSION: "herb-dual-891edfa-9ef147e-delist380m",
     CACHE_TTL_SECONDS: "86400",
   },
 };
