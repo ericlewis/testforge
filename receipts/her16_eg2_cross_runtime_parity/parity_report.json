@@ -1,0 +1,1228 @@
+{
+  "status": "VERIFIED",
+  "dtype": "f32",
+  "device": "cuda",
+  "stage_a_only": false,
+  "torch_tf32_disabled": true,
+  "fixtures": {
+    "image_path": "/dev/shm/eg2_eval/cert_suite_v2/realworld_multimodal_v2/images/rwv2_chartqa_val_0315.png",
+    "image_sha256": "f1b388503e84ba8eb158b38e408429d1307e14d2aaba174cf6259d5579287b7d",
+    "image_size": [
+      620,
+      778
+    ],
+    "audio_path": "/home/ericlewis/bucket/eval_harness/audio_decision_sealed_v1/wavs/sealed_eval_ac_00000.wav",
+    "audio_sha256": "e3eb065adc07062ea110c766767a91a525f87ad5bc8d148b07647d4293af97c3",
+    "audio_sample_rate": 16000,
+    "audio_num_samples": 16000
+  },
+  "bundle": {
+    "model_dir": "/tmp/arm_2g_modulewise_parity",
+    "config_override": "receipts/her28_arm2g/arm_2g_modality_aware_cal/herb_eg2_config.modality_aware.json",
+    "processor_path": "/dev/shm/eg2_eval/eg2_proc",
+    "tokenizer_path": "/dev/shm/eg2_eval/eg2_proc/tokenizer.json",
+    "tokenizer_sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+    "herb_eg2_config_sha256": "dd99d8e660de0e3055a450d538e623e877999dd4ce0034a4df2df92fada71e11",
+    "herb_eg2_heads_sha256": "c2c3da6704cd284b6e7857d3418f5014b2375ec80bb645bc55ffcf3e685b192e",
+    "backbone_config_sha256": "2288051dbd51154965ceb4130b3b04c9c17ea5fac6c919731c04ae0cec757e3d",
+    "backbone_model_sha256": "83f99af411291f629ad44eeb0bba58a1378f76f09fbb1b3d07f2dfe24786efa2"
+  },
+  "processor_config": {
+    "image_processor": {
+      "do_convert_rgb": true,
+      "do_normalize": false,
+      "do_rescale": true,
+      "do_resize": true,
+      "image_mean": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "image_processor_type": "Gemma4ImageProcessor",
+      "image_seq_length": 280,
+      "image_std": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "max_soft_tokens": 280,
+      "patch_size": 16,
+      "pooling_kernel_size": 3,
+      "resample": 3,
+      "rescale_factor": 0.00392156862745098
+    },
+    "feature_extractor": {
+      "feature_size": 128,
+      "sampling_rate": 16000,
+      "padding_value": 0.0,
+      "padding_side": "right",
+      "return_attention_mask": true,
+      "feature_extractor_type": "Gemma4AudioFeatureExtractor",
+      "fft_length": 512,
+      "frame_length": 320,
+      "hop_length": 160,
+      "min_frequency": 0.0,
+      "max_frequency": 8000.0,
+      "preemphasis": 0.0,
+      "preemphasis_htk_flavor": true,
+      "fft_overdrive": false,
+      "dither": 0.0,
+      "input_scale_factor": 1.0,
+      "mel_floor": 0.001,
+      "per_bin_mean": null,
+      "per_bin_stddev": null
+    }
+  },
+  "tolerances": {
+    "image_patches_max_abs": 0.0001,
+    "audio_samples_max_abs": 1e-05,
+    "audio_mel_max_abs": 0.0001,
+    "logits_max_abs": 0.001,
+    "probs_max_abs": 0.0001,
+    "box_tlbr_max_abs": 0.0001,
+    "conf_logit_abs": 0.001,
+    "confidence_abs": 0.0001
+  },
+  "versions": {
+    "python": "3.12.3",
+    "torch": "2.15.0+cu132",
+    "transformers": "5.24.0",
+    "safetensors": "0.8.0",
+    "pillow": "13.0.0",
+    "numpy": "2.5.5"
+  },
+  "modes": {
+    "rgb_only": {
+      "stage_a": {
+        "prompts": {
+          "choice": {
+            "input_ids_exact": true,
+            "py_len": 320,
+            "rs_len": 320,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              266,
+              280
+            ],
+            "rs_q_span": [
+              266,
+              280
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [
+              [
+                288,
+                292
+              ],
+              [
+                297,
+                301
+              ],
+              [
+                306,
+                310
+              ],
+              [
+                315,
+                319
+              ]
+            ],
+            "rs_o_spans": [
+              [
+                288,
+                292
+              ],
+              [
+                297,
+                301
+              ],
+              [
+                306,
+                310
+              ],
+              [
+                315,
+                319
+              ]
+            ],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          },
+          "noul": {
+            "input_ids_exact": true,
+            "py_len": 306,
+            "rs_len": 306,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              266,
+              280
+            ],
+            "rs_q_span": [
+              266,
+              280
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [
+              [
+                287,
+                294
+              ],
+              [
+                298,
+                305
+              ]
+            ],
+            "rs_o_spans": [
+              [
+                287,
+                294
+              ],
+              [
+                298,
+                305
+              ]
+            ],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          },
+          "box": {
+            "input_ids_exact": true,
+            "py_len": 278,
+            "rs_len": 278,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              270,
+              277
+            ],
+            "rs_q_span": [
+              270,
+              277
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [],
+            "rs_o_spans": [],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          }
+        },
+        "image": {
+          "patches": {
+            "shape_a": [
+              2268,
+              768
+            ],
+            "shape_b": [
+              2268,
+              768
+            ],
+            "shape_match": true,
+            "max_abs_diff": 5.960464477539063e-08,
+            "mean_abs_diff": 2.1720626253907354e-09,
+            "rmse": 1.0967368332161747e-08,
+            "cosine_sim": 1.0000000000000016
+          },
+          "position_ids_exact": true,
+          "rust_meta": {
+            "hp": 54,
+            "wp": 42,
+            "hg": 18,
+            "wg": 14,
+            "vision_tokens": 252,
+            "num_patches": 2268,
+            "orig_w": 620,
+            "orig_h": 778
+          },
+          "grid_match": true,
+          "pass": true
+        },
+        "pass": true
+      },
+      "stage_b": {
+        "decisions": {
+          "choice": {
+            "py_raw_logits": [
+              0.890856921672821,
+              1.4388515949249268,
+              0.35638627409935,
+              0.3247967064380646
+            ],
+            "rs_raw_logits": [
+              0.8908544182777405,
+              1.4388525485992432,
+              0.3563787639141083,
+              0.32480645179748535
+            ],
+            "raw_logits": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 9.745359420776367e-06,
+              "mean_abs_diff": 5.1781535148620605e-06,
+              "rmse": 6.295859636219832e-06,
+              "cosine_sim": 0.9999999999744048
+            },
+            "py_cal_logits": [
+              0.890856921672821,
+              1.4388515949249268,
+              0.35638627409935,
+              0.3247967064380646
+            ],
+            "rs_cal_logits": [
+              0.8908544182777405,
+              1.4388525485992432,
+              0.3563787639141083,
+              0.32480645179748535
+            ],
+            "cal_logits": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 9.745359420776367e-06,
+              "mean_abs_diff": 5.1781535148620605e-06,
+              "rmse": 6.295859636219832e-06,
+              "cosine_sim": 0.9999999999744048
+            },
+            "py_cal_probs": [
+              0.25749847292900085,
+              0.4454159140586853,
+              0.1508888155221939,
+              0.14619678258895874
+            ],
+            "rs_cal_probs": [
+              0.2574978187803713,
+              0.4454163129892401,
+              0.15088766128693323,
+              0.14619820694345528
+            ],
+            "raw_probs": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 1.424354496543101e-06,
+              "mean_abs_diff": 9.079172353931853e-07,
+              "rmse": 9.934914174142622e-07,
+              "cosine_sim": 0.9999999999936181
+            },
+            "cal_probs": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 1.424354496543101e-06,
+              "mean_abs_diff": 9.079172353931853e-07,
+              "rmse": 9.934914174142622e-07,
+              "cosine_sim": 0.9999999999936181
+            },
+            "py_predicted_key": "B",
+            "rs_predicted_key": "B",
+            "predicted_key_match": true,
+            "pass": true
+          },
+          "noul": {
+            "py_raw_logits": [
+              -0.022973328828811646,
+              0.002433672547340393
+            ],
+            "rs_raw_logits": [
+              -0.02297648787498474,
+              0.0024335384368896484
+            ],
+            "raw_logits": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 3.159046173095703e-06,
+              "mean_abs_diff": 1.646578311920166e-06,
+              "rmse": 2.2357949745839327e-06,
+              "cosine_sim": 0.9999999997964748
+            },
+            "py_cal_logits": [
+              -0.022973328828811646,
+              0.002433672547340393
+            ],
+            "rs_cal_logits": [
+              -0.02297648787498474,
+              0.0024335384368896484
+            ],
+            "cal_logits": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 3.159046173095703e-06,
+              "mean_abs_diff": 1.646578311920166e-06,
+              "rmse": 2.2357949745839327e-06,
+              "cosine_sim": 0.9999999997964748
+            },
+            "py_cal_probs": [
+              0.49364861845970154,
+              0.5063514113426208
+            ],
+            "rs_cal_probs": [
+              0.493647835201576,
+              0.506352164798424
+            ],
+            "raw_probs": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 7.832581255251547e-07,
+              "mean_abs_diff": 7.683569643590626e-07,
+              "rmse": 7.685014439044157e-07,
+              "cosine_sim": 0.9999999999988192
+            },
+            "cal_probs": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 7.832581255251547e-07,
+              "mean_abs_diff": 7.683569643590626e-07,
+              "rmse": 7.685014439044157e-07,
+              "cosine_sim": 0.9999999999988192
+            },
+            "py_predicted_key": "true",
+            "rs_predicted_key": "true",
+            "predicted_key_match": true,
+            "pass": true,
+            "py_p_true_cal": 0.5063514113426208,
+            "rs_p_true_cal": 0.506352164798424,
+            "p_true_raw_abs_diff": 7.534558031929706e-07,
+            "p_true_cal_abs_diff": 7.534558031929706e-07
+          }
+        },
+        "box": {
+          "py_box_tlbr": [
+            0.06440337002277374,
+            0.016416393220424652,
+            0.6825722455978394,
+            0.8849214911460876
+          ],
+          "rs_box_tlbr": [
+            0.06440341472625732,
+            0.016416385769844055,
+            0.6825731992721558,
+            0.8849216103553772
+          ],
+          "box_tlbr": {
+            "shape_a": [
+              4
+            ],
+            "shape_b": [
+              4
+            ],
+            "shape_match": true,
+            "max_abs_diff": 9.5367431640625e-07,
+            "mean_abs_diff": 2.812594175338745e-07,
+            "rmse": 4.810819756246555e-07,
+            "cosine_sim": 0.9999999999998144
+          },
+          "py_conf_logit": 0.9103401899337769,
+          "rs_conf_logit": 0.9103044822182733,
+          "conf_logit_abs_diff": 3.570771550354124e-05,
+          "py_confidence": 0.71306973695755,
+          "rs_confidence": 0.7130624651908875,
+          "confidence_abs_diff": 7.271766662597656e-06,
+          "input_tokens_exact": true,
+          "pass": true
+        },
+        "effective_calibrator": {
+          "py": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "rs": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "pass": true
+      },
+      "status": "VERIFIED"
+    },
+    "pcm_only": {
+      "stage_a": {
+        "prompts": {
+          "choice": {
+            "input_ids_exact": true,
+            "py_len": 93,
+            "rs_len": 93,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              39,
+              53
+            ],
+            "rs_q_span": [
+              39,
+              53
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [
+              [
+                61,
+                65
+              ],
+              [
+                70,
+                74
+              ],
+              [
+                79,
+                83
+              ],
+              [
+                88,
+                92
+              ]
+            ],
+            "rs_o_spans": [
+              [
+                61,
+                65
+              ],
+              [
+                70,
+                74
+              ],
+              [
+                79,
+                83
+              ],
+              [
+                88,
+                92
+              ]
+            ],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          },
+          "noul": {
+            "input_ids_exact": true,
+            "py_len": 79,
+            "rs_len": 79,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              39,
+              53
+            ],
+            "rs_q_span": [
+              39,
+              53
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [
+              [
+                60,
+                67
+              ],
+              [
+                71,
+                78
+              ]
+            ],
+            "rs_o_spans": [
+              [
+                60,
+                67
+              ],
+              [
+                71,
+                78
+              ]
+            ],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          }
+        },
+        "audio": {
+          "samples_16k": {
+            "shape_a": [
+              16000
+            ],
+            "shape_b": [
+              16000
+            ],
+            "shape_match": true,
+            "max_abs_diff": 0.0,
+            "mean_abs_diff": 0.0,
+            "rmse": 0.0,
+            "cosine_sim": 1.0
+          },
+          "mel_features": {
+            "shape_a": [
+              99,
+              128
+            ],
+            "shape_b": [
+              99,
+              128
+            ],
+            "shape_match": true,
+            "max_abs_diff": 4.76837158203125e-07,
+            "mean_abs_diff": 4.274676544497711e-08,
+            "rmse": 1.4276990634289297e-07,
+            "cosine_sim": 1.0000000000000002
+          },
+          "py_valid_frames": 99,
+          "rs_valid_frames": 99,
+          "valid_frames_exact": true,
+          "pass": true
+        },
+        "pass": true
+      },
+      "stage_b": {
+        "decisions": {
+          "choice": {
+            "py_raw_logits": [
+              -2.047579050064087,
+              0.1528262048959732,
+              -1.7530913352966309,
+              -0.4715922772884369
+            ],
+            "rs_raw_logits": [
+              -2.0475809574127197,
+              0.15282748639583588,
+              -1.7530945539474487,
+              -0.4715898334980011
+            ],
+            "raw_logits": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 3.2186508178710938e-06,
+              "mean_abs_diff": 2.212822437286377e-06,
+              "rmse": 2.324437861428175e-06,
+              "cosine_sim": 0.9999999999992156
+            },
+            "py_cal_logits": [
+              -2.047579050064087,
+              0.1528262048959732,
+              -1.7530913352966309,
+              -0.4715922772884369
+            ],
+            "rs_cal_logits": [
+              -2.0475809574127197,
+              0.15282748639583588,
+              -1.7530945539474487,
+              -0.4715898334980011
+            ],
+            "cal_logits": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 3.2186508178710938e-06,
+              "mean_abs_diff": 2.212822437286377e-06,
+              "rmse": 2.324437861428175e-06,
+              "cosine_sim": 0.9999999999992156
+            },
+            "py_cal_probs": [
+              0.06170317158102989,
+              0.5570977330207825,
+              0.08283272385597229,
+              0.29836636781692505
+            ],
+            "rs_cal_probs": [
+              0.06170299388504954,
+              0.5570978494724769,
+              0.08283236415498571,
+              0.2983667924874879
+            ],
+            "raw_probs": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 4.2467056282635696e-07,
+              "mean_abs_diff": 2.6962980603957576e-07,
+              "rmse": 2.9785346449210846e-07,
+              "cosine_sim": 0.9999999999996348
+            },
+            "cal_probs": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 4.2467056282635696e-07,
+              "mean_abs_diff": 2.6962980603957576e-07,
+              "rmse": 2.9785346449210846e-07,
+              "cosine_sim": 0.9999999999996348
+            },
+            "py_predicted_key": "B",
+            "rs_predicted_key": "B",
+            "predicted_key_match": true,
+            "pass": true
+          },
+          "noul": {
+            "py_raw_logits": [
+              -0.9863295555114746,
+              -1.4787707328796387
+            ],
+            "rs_raw_logits": [
+              -0.9863290786743164,
+              -1.4787722826004028
+            ],
+            "raw_logits": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 1.5497207641601562e-06,
+              "mean_abs_diff": 1.0132789611816406e-06,
+              "rmse": 1.146518234114131e-06,
+              "cosine_sim": 0.99999999999975
+            },
+            "py_cal_logits": [
+              -0.9863295555114746,
+              -1.4787707328796387
+            ],
+            "rs_cal_logits": [
+              -0.9863290786743164,
+              -1.4787722826004028
+            ],
+            "cal_logits": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 1.5497207641601562e-06,
+              "mean_abs_diff": 1.0132789611816406e-06,
+              "rmse": 1.146518234114131e-06,
+              "cosine_sim": 0.99999999999975
+            },
+            "py_cal_probs": [
+              0.6206813454627991,
+              0.3793186545372009
+            ],
+            "rs_cal_probs": [
+              0.6206818196213243,
+              0.3793181803786758
+            ],
+            "raw_probs": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 4.7415852522103563e-07,
+              "mean_abs_diff": 4.741585251655245e-07,
+              "rmse": 4.741585251655245e-07,
+              "cosine_sim": 0.9999999999995984
+            },
+            "cal_probs": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 4.7415852522103563e-07,
+              "mean_abs_diff": 4.741585251655245e-07,
+              "rmse": 4.741585251655245e-07,
+              "cosine_sim": 0.9999999999995984
+            },
+            "py_predicted_key": "false",
+            "rs_predicted_key": "false",
+            "predicted_key_match": true,
+            "pass": true,
+            "py_p_true_cal": 0.3793186545372009,
+            "rs_p_true_cal": 0.3793181803786758,
+            "p_true_raw_abs_diff": 4.7415852511001333e-07,
+            "p_true_cal_abs_diff": 4.7415852511001333e-07
+          }
+        },
+        "box": null,
+        "effective_calibrator": {
+          "py": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "rs": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "pass": true
+      },
+      "status": "VERIFIED"
+    },
+    "rgb_and_pcm": {
+      "stage_a": {
+        "prompts": {
+          "choice": {
+            "input_ids_exact": true,
+            "py_len": 348,
+            "rs_len": 348,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              294,
+              308
+            ],
+            "rs_q_span": [
+              294,
+              308
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [
+              [
+                316,
+                320
+              ],
+              [
+                325,
+                329
+              ],
+              [
+                334,
+                338
+              ],
+              [
+                343,
+                347
+              ]
+            ],
+            "rs_o_spans": [
+              [
+                316,
+                320
+              ],
+              [
+                325,
+                329
+              ],
+              [
+                334,
+                338
+              ],
+              [
+                343,
+                347
+              ]
+            ],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          },
+          "noul": {
+            "input_ids_exact": true,
+            "py_len": 334,
+            "rs_len": 334,
+            "first_id_mismatch": null,
+            "q_span_exact": true,
+            "py_q_span": [
+              294,
+              308
+            ],
+            "rs_q_span": [
+              294,
+              308
+            ],
+            "o_spans_exact": true,
+            "py_o_spans": [
+              [
+                315,
+                322
+              ],
+              [
+                326,
+                333
+              ]
+            ],
+            "rs_o_spans": [
+              [
+                315,
+                322
+              ],
+              [
+                326,
+                333
+              ]
+            ],
+            "opt_keys_exact": true,
+            "image_spans_exact": true,
+            "audio_spans_exact": true,
+            "pass": true
+          }
+        },
+        "image": {
+          "patches": {
+            "shape_a": [
+              2268,
+              768
+            ],
+            "shape_b": [
+              2268,
+              768
+            ],
+            "shape_match": true,
+            "max_abs_diff": 5.960464477539063e-08,
+            "mean_abs_diff": 2.1720626253907354e-09,
+            "rmse": 1.0967368332161747e-08,
+            "cosine_sim": 1.0000000000000016
+          },
+          "position_ids_exact": true,
+          "rust_meta": {
+            "hp": 54,
+            "wp": 42,
+            "hg": 18,
+            "wg": 14,
+            "vision_tokens": 252,
+            "num_patches": 2268,
+            "orig_w": 620,
+            "orig_h": 778
+          },
+          "grid_match": true,
+          "pass": true
+        },
+        "audio": {
+          "samples_16k": {
+            "shape_a": [
+              16000
+            ],
+            "shape_b": [
+              16000
+            ],
+            "shape_match": true,
+            "max_abs_diff": 0.0,
+            "mean_abs_diff": 0.0,
+            "rmse": 0.0,
+            "cosine_sim": 1.0
+          },
+          "mel_features": {
+            "shape_a": [
+              99,
+              128
+            ],
+            "shape_b": [
+              99,
+              128
+            ],
+            "shape_match": true,
+            "max_abs_diff": 4.76837158203125e-07,
+            "mean_abs_diff": 4.274676544497711e-08,
+            "rmse": 1.4276990634289297e-07,
+            "cosine_sim": 1.0000000000000002
+          },
+          "py_valid_frames": 99,
+          "rs_valid_frames": 99,
+          "valid_frames_exact": true,
+          "pass": true
+        },
+        "pass": true
+      },
+      "stage_b": {
+        "decisions": {
+          "choice": {
+            "py_raw_logits": [
+              0.7537035942077637,
+              1.199961543083191,
+              0.056606318801641464,
+              0.6582333445549011
+            ],
+            "rs_raw_logits": [
+              0.7537044286727905,
+              1.1999647617340088,
+              0.05660843104124069,
+              0.6582337021827698
+            ],
+            "raw_logits": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 3.2186508178710938e-06,
+              "mean_abs_diff": 1.6307458281517029e-06,
+              "rmse": 1.977719569694503e-06,
+              "cosine_sim": 0.999999999998765
+            },
+            "py_cal_logits": [
+              0.7537035942077637,
+              1.199961543083191,
+              0.056606318801641464,
+              0.6582333445549011
+            ],
+            "rs_cal_logits": [
+              0.7537044286727905,
+              1.1999647617340088,
+              0.05660843104124069,
+              0.6582337021827698
+            ],
+            "cal_logits": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 3.2186508178710938e-06,
+              "mean_abs_diff": 1.6307458281517029e-06,
+              "rmse": 1.977719569694503e-06,
+              "cosine_sim": 0.999999999998765
+            },
+            "py_cal_probs": [
+              0.25192540884017944,
+              0.3936219811439514,
+              0.12546612322330475,
+              0.228986456990242
+            ],
+            "rs_cal_probs": [
+              0.2519251726795871,
+              0.39362254506564465,
+              0.12546616391421184,
+              0.22898611834055635
+            ],
+            "raw_probs": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 5.639216932307178e-07,
+              "mean_abs_diff": 2.9485571958337564e-07,
+              "rmse": 3.5004244778087355e-07,
+              "cosine_sim": 0.9999999999991944
+            },
+            "cal_probs": {
+              "shape_a": [
+                4
+              ],
+              "shape_b": [
+                4
+              ],
+              "shape_match": true,
+              "max_abs_diff": 5.639216932307178e-07,
+              "mean_abs_diff": 2.9485571958337564e-07,
+              "rmse": 3.5004244778087355e-07,
+              "cosine_sim": 0.9999999999991944
+            },
+            "py_predicted_key": "B",
+            "rs_predicted_key": "B",
+            "predicted_key_match": true,
+            "pass": true
+          },
+          "noul": {
+            "py_raw_logits": [
+              0.1599341779947281,
+              -0.38219374418258667
+            ],
+            "rs_raw_logits": [
+              0.15993745625019073,
+              -0.38217949867248535
+            ],
+            "raw_logits": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 1.424551010131836e-05,
+              "mean_abs_diff": 8.761882781982422e-06,
+              "rmse": 1.0336380336586279e-05,
+              "cosine_sim": 0.9999999997883761
+            },
+            "py_cal_logits": [
+              0.1599341779947281,
+              -0.38219374418258667
+            ],
+            "rs_cal_logits": [
+              0.15993745625019073,
+              -0.38217949867248535
+            ],
+            "cal_logits": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 1.424551010131836e-05,
+              "mean_abs_diff": 8.761882781982422e-06,
+              "rmse": 1.0336380336586279e-05,
+              "cosine_sim": 0.9999999997883761
+            },
+            "py_cal_probs": [
+              0.6323072910308838,
+              0.3676927089691162
+            ],
+            "rs_cal_probs": [
+              0.6323047378436226,
+              0.3676952621563774
+            ],
+            "raw_probs": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 2.553187261167267e-06,
+              "mean_abs_diff": 2.553187261167267e-06,
+              "rmse": 2.553187261167267e-06,
+              "cosine_sim": 0.9999999999886129
+            },
+            "cal_probs": {
+              "shape_a": [
+                2
+              ],
+              "shape_b": [
+                2
+              ],
+              "shape_match": true,
+              "max_abs_diff": 2.553187261167267e-06,
+              "mean_abs_diff": 2.553187261167267e-06,
+              "rmse": 2.553187261167267e-06,
+              "cosine_sim": 0.9999999999886129
+            },
+            "py_predicted_key": "false",
+            "rs_predicted_key": "false",
+            "predicted_key_match": true,
+            "pass": true,
+            "py_p_true_cal": 0.3676927089691162,
+            "rs_p_true_cal": 0.3676952621563774,
+            "p_true_raw_abs_diff": 2.553187261167267e-06,
+            "p_true_cal_abs_diff": 2.553187261167267e-06
+          }
+        },
+        "box": null,
+        "effective_calibrator": {
+          "py": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "rs": [
+            [
+              0.0,
+              0.0,
+              0.0
+            ],
+            [
+              0.0,
+              0.0,
+              0.0
+            ]
+          ]
+        },
+        "pass": true
+      },
+      "status": "VERIFIED"
+    }
+  }
+}
