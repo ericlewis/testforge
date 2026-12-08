@@ -3573,6 +3573,7 @@ mod tests {
             dual_vis_p[0].clone(),
             text_passes[1].clone(),
             dual_omni_p[0].clone(),
+            text_passes[2].clone(),
         ];
         let enc_v_before = dual_eg2.vision_encode_count();
         let enc_a_before = dual_eg2.audio_encode_count();
@@ -3584,6 +3585,9 @@ mod tests {
             assert_eq!((rv - dv).abs(), 0.0);
         }
         for (&rv, &dv) in ref_text_cal[1].iter().zip(mixed_out[2].iter()) {
+            assert_eq!((rv - dv).abs(), 0.0);
+        }
+        for (&rv, &dv) in ref_text_cal[2].iter().zip(mixed_out[4].iter()) {
             assert_eq!((rv - dv).abs(), 0.0);
         }
         for (&rv, &dv) in ref_vis_out[0].iter().zip(mixed_out[1].iter()) {
