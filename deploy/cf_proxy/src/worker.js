@@ -36,6 +36,12 @@ const OMNI_NEXT_MODEL_NAMES = new Set([
   "ericlewis/herb-omni-next",
   "ericlewis/herb-omni-v4",
 ]);
+const DUAL_MODEL_NAMES = new Set([
+  "herb-omni-dual",
+  "herb-omni-dual-latest",
+  "herb-dual",
+  "ericlewis/herb-omni-dual",
+]);
 const HYBRID_MODEL_NAMES = new Set(["herb-hybrid", "herb-auto"]);
 const HYBRID_FAST_MODEL_NAMES = new Set(["herb-hybrid-fast"]);
 const OMNI_MODEL_NAMES = new Set([
@@ -137,6 +143,9 @@ export function rewrittenUpstreamModel(rawModel, selected) {
   if (typeof rawModel !== "string") return null;
   const norm = rawModel.trim().toLowerCase();
   if (!norm) return null;
+  if (selected.target === "herb-omni-dual") {
+    return norm === "herb-omni-dual" ? null : "herb-omni-dual";
+  }
   if (selected.target === "herb-omni-next") {
     return norm === "herb-omni-next" ? null : "herb-omni-next";
   }
@@ -232,6 +241,7 @@ const CANONICAL_ENDPOINT_RULES = [
   { names: OMNI_MODEL_NAMES, target: "herb-omni", envKey: "OMNI_UPSTREAM_URL" },
   { names: new Set(["herb-omni-v3"]), target: "herb-omni-v3", envKey: "HERB_OMNI_V3_ENDPOINT_URL" },
   { names: new Set(["herb-omni-next"]), target: "herb-omni-next", envKey: "HERB_OMNI_NEXT_ENDPOINT_URL" },
+  { names: new Set(["herb-omni-dual"]), target: "herb-omni-dual", envKey: "HERB_OMNI_NEXT_ENDPOINT_URL" },
   { names: VL_MODEL_NAMES, target: "herb-240m-vl", envKey: "VL_UPSTREAM_URL" },
 ];
 const KNOWN_NON_CANONICAL_ALIASES = new Set([
@@ -241,6 +251,7 @@ const KNOWN_NON_CANONICAL_ALIASES = new Set([
   ...HERB_380M_MODEL_NAMES,
   ...OMNI_V3_MODEL_NAMES,
   ...OMNI_NEXT_MODEL_NAMES,
+  ...DUAL_MODEL_NAMES,
 ]);
 
 function hasExplicitCanonicalHeaderModel(headerModel, env, multimodal) {
@@ -483,6 +494,10 @@ export function resolveRoute(modelName, env, opts = {}) {
   const herb380mBase = cleanBaseUrl(env.HERB_380M_ENDPOINT_URL);
   const primaryBase = cleanBaseUrl(env.UPSTREAM_URL);
 
+  if (DUAL_MODEL_NAMES.has(norm)) {
+    const dualBase = omniNextBase || primaryBase;
+    return { base: dualBase, target: "herb-omni-dual", reason: "explicit_model" };
+  }
   if (OMNI_NEXT_MODEL_NAMES.has(norm)) {
     if (omniNextBase) {
       return { base: omniNextBase, target: "herb-omni-next", reason: "explicit_model" };
@@ -572,6 +587,26 @@ export function buildStaticModelEntries(env) {
         name: "ericlewis/herb-omni-v4",
         description: "Alias for herb-omni-next.",
         release_date: "2026-12-04",
+      },
+      {
+        name: "herb-omni-dual",
+        description: "Single-piece unified dual-tower decision model (text, span, router, guardrail, vision, audio, box).",
+        release_date: "2026-12-08",
+      },
+      {
+        name: "herb-omni-dual-latest",
+        description: "Alias for herb-omni-dual.",
+        release_date: "2026-12-08",
+      },
+      {
+        name: "herb-dual",
+        description: "Alias for herb-omni-dual.",
+        release_date: "2026-12-08",
+      },
+      {
+        name: "ericlewis/herb-omni-dual",
+        description: "Alias for herb-omni-dual.",
+        release_date: "2026-12-08",
       }
     );
   }

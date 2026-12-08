@@ -2356,3 +2356,85 @@ test("HER-64 hermetic Strict-150M mock origin: strict 410 delist, separate herb-
     globalThis.fetch = origFetch;
   }
 });
+
+test("Single-piece herb-omni-dual routing, /v1/models advertisement, and herb-380m 410 preservation", async () => {
+  const DUAL_URL = "https://6b1863c9788124b3781b173f.endpoints.huggingface.cloud";
+  const DUAL_ENV = {
+    UPSTREAM_URL: DUAL_URL,
+    OMNI_UPSTREAM_URL: DUAL_URL,
+    HERB_380M_ENDPOINT_URL: "",
+    HERB_380M_DELIST_MODE: "410",
+    HERB_OMNI_V3_ENDPOINT_URL: DUAL_URL,
+    HERB_OMNI_NEXT_ENDPOINT_URL: DUAL_URL,
+    CACHE_VERSION: "herb-dual-891edfa-9ef147e-delist380m",
+    CACHE_TTL_SECONDS: "86400",
+  };
+  const CTX = { waitUntil() {} };
+
+  for (const alias of ["herb-omni-dual", "herb-omni-dual-latest", "herb-dual", "ericlewis/herb-omni-dual"]) {
+    assert.deepEqual(resolveRoute(alias, DUAL_ENV), {
+      base: DUAL_URL,
+      target: "herb-omni-dual",
+      reason: "explicit_model",
+    });
+  }
+  assert.equal(rewrittenUpstreamModel("herb-omni-dual", { target: "herb-omni-dual" }), null);
+  assert.equal(rewrittenUpstreamModel("herb-dual", { target: "herb-omni-dual" }), "herb-omni-dual");
+  assert.equal(rewrittenUpstreamModel("ericlewis/herb-omni-dual", { target: "herb-omni-dual" }), "herb-omni-dual");
+
+  const entries = buildStaticModelEntries(DUAL_ENV).map((m) => m.name);
+  for (const name of ["herb-omni-dual", "herb-omni-dual-latest", "herb-dual", "ericlewis/herb-omni-dual"]) {
+    assert.ok(entries.includes(name), `expected ${name} in static models`);
+  }
+  assert.ok(!entries.some((n) => n.includes("herb-380m")));
+
+  const seen = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    let bodyJson = null;
+    if (init?.body instanceof Uint8Array || init?.body instanceof ArrayBuffer) {
+      bodyJson = JSON.parse(new TextDecoder().decode(init.body));
+    }
+    seen.push({ url: String(url), method: init?.method || "GET", bodyJson });
+    return new Response(JSON.stringify({ ok: true, models: [{ name: "herb-150m" }, { name: "herb-omni-dual" }] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    installMockCaches();
+    const rModels = await worker.fetch(new Request("https://herb.ericlewis.ai/v1/models"), DUAL_ENV, CTX);
+    assert.equal(rModels.status, 200);
+    const modelNames = (await rModels.json()).models.map((m) => m.name);
+    assert.ok(modelNames.includes("herb-omni-dual"));
+    assert.ok(!modelNames.some((n) => n.includes("herb-380m")));
+
+    const rDual = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        body: JSON.stringify({ model: "herb-dual", state: "hello", questions: { q: { type: "noul" } } }),
+      }),
+      DUAL_ENV,
+      CTX,
+    );
+    assert.equal(rDual.status, 200);
+    assert.equal(rDual.headers.get("X-Herb-Routed-Target"), "herb-omni-dual");
+    assert.equal(seen.at(-1).url, `${DUAL_URL}/v1/systemone`);
+    assert.equal(seen.at(-1).bodyJson.model, "herb-omni-dual");
+
+    const r380 = await worker.fetch(
+      new Request("https://herb.ericlewis.ai/v1/systemone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "herb-380m", state: "hello", questions: { q: { type: "noul" } } }),
+      }),
+      DUAL_ENV,
+      CTX,
+    );
+    assert.equal(r380.status, 410);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
