@@ -17,7 +17,6 @@
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{rotary_emb, Linear, Module, VarBuilder};
-use image::imageops::FilterType;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
@@ -99,15 +98,15 @@ pub fn preprocess_eg2_image_bytes(
     let max_patches = max_soft * k * k;
     let (th, tw) = get_eg2_aspect_ratio_preserving_size(orig_h, orig_w, p, max_patches, k)?;
     let resized = if orig_h == th && orig_w == tw {
-        rgb
+        rgb.into_raw()
     } else {
-        image::imageops::resize(&rgb, tw as u32, th as u32, FilterType::CatmullRom)
+        crate::media::resize_rgb_pil_bicubic(rgb.as_raw(), orig_w, orig_h, tw, th)
     };
 
     let hp = th / p;
     let wp = tw / p;
     let pdim = p * p * 3;
-    let raw = resized.as_raw();
+    let raw = resized.as_slice();
     let mut patches = vec![0.0_f32; hp * wp * pdim];
     let mut coords = Vec::with_capacity(hp * wp * 2);
     let mut out_idx = 0usize;

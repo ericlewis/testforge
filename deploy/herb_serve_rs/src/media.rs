@@ -61,10 +61,36 @@ pub fn get_image_size_for_max_num_patches(
     (scaled(lo, ih), scaled(lo, iw))
 }
 
-fn compute_pil_bilinear_coeffs(src_size: usize, dst_size: usize) -> Vec<(usize, Vec<f64>)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PilResizeFilter {
+    Bilinear,
+    Bicubic,
+}
+
+#[inline]
+fn pil_catmull_rom(x: f64) -> f64 {
+    const BICUBIC_A: f64 = -0.5;
+    let d = x.abs();
+    if d < 1.0 {
+        ((BICUBIC_A + 2.0) * d - (BICUBIC_A + 3.0)) * d * d + 1.0
+    } else if d < 2.0 {
+        (((d - 5.0) * d + 8.0) * d - 4.0) * BICUBIC_A
+    } else {
+        0.0
+    }
+}
+
+fn compute_pil_coeffs(
+    src_size: usize,
+    dst_size: usize,
+    filter: PilResizeFilter,
+) -> Vec<(usize, Vec<f64>)> {
     let scale = (src_size as f64) / (dst_size as f64);
     let filterscale = scale.max(1.0);
-    let support = filterscale;
+    let support = match filter {
+        PilResizeFilter::Bilinear => filterscale,
+        PilResizeFilter::Bicubic => 2.0 * filterscale,
+    };
     let mut table = Vec::with_capacity(dst_size);
 
     for out_idx in 0..dst_size {
@@ -80,12 +106,15 @@ fn compute_pil_bilinear_coeffs(src_size: usize, dst_size: usize) -> Vec<(usize, 
         let mut weights = Vec::with_capacity(count);
         let mut sum = 0.0_f64;
         for src_i in xmin..xmax {
-            let d = ((src_i as f64 + 0.5 - center) / filterscale).abs();
-            let w = (1.0 - d).max(0.0);
+            let d = (src_i as f64 + 0.5 - center) / filterscale;
+            let w = match filter {
+                PilResizeFilter::Bilinear => (1.0 - d.abs()).max(0.0),
+                PilResizeFilter::Bicubic => pil_catmull_rom(d),
+            };
             weights.push(w);
             sum += w;
         }
-        if sum > 0.0 {
+        if sum.abs() > 0.0 {
             for w in &mut weights {
                 *w /= sum;
             }
@@ -95,6 +124,26 @@ fn compute_pil_bilinear_coeffs(src_size: usize, dst_size: usize) -> Vec<(usize, 
         table.push((xmin, weights));
     }
     table
+}
+
+fn quantize_coeffs_q14(coeffs: &[(usize, Vec<f64>)]) -> Vec<(usize, Vec<i32>)> {
+    const Q14_SCALE: f64 = (1_i32 << 14) as f64;
+    coeffs
+        .iter()
+        .map(|(xmin, ws)| {
+            let q = ws
+                .iter()
+                .map(|&w| {
+                    if w < 0.0 {
+                        (-0.5 + w * Q14_SCALE).ceil() as i32
+                    } else {
+                        (0.5 + w * Q14_SCALE).floor() as i32
+                    }
+                })
+                .collect();
+            (*xmin, q)
+        })
+        .collect()
 }
 
 fn resize_horizontal_rows(
@@ -158,6 +207,134 @@ fn resize_vertical_rows(
     }
 }
 
+fn resize_horizontal_rows_q14(
+    rgb: &[u8],
+    src_w: usize,
+    dst_w: usize,
+    y_start: usize,
+    h_coeffs: &[(usize, Vec<i32>)],
+    tmp_chunk: &mut [u8],
+) {
+    const HALF_Q14: i32 = 1 << 13;
+    let dst_row_bytes = dst_w * 3;
+    let rows = tmp_chunk.len() / dst_row_bytes;
+    for local_y in 0..rows {
+        let src_row = (y_start + local_y) * src_w * 3;
+        let dst_row = &mut tmp_chunk[local_y * dst_row_bytes..(local_y + 1) * dst_row_bytes];
+        for (x, (xmin, weights)) in h_coeffs.iter().enumerate() {
+            let mut r = HALF_Q14;
+            let mut g = HALF_Q14;
+            let mut b = HALF_Q14;
+            for (k, &w) in weights.iter().enumerate() {
+                let off = src_row + (*xmin + k) * 3;
+                r += (rgb[off] as i32) * w;
+                g += (rgb[off + 1] as i32) * w;
+                b += (rgb[off + 2] as i32) * w;
+            }
+            let out_off = x * 3;
+            dst_row[out_off] = (r >> 14).clamp(0, 255) as u8;
+            dst_row[out_off + 1] = (g >> 14).clamp(0, 255) as u8;
+            dst_row[out_off + 2] = (b >> 14).clamp(0, 255) as u8;
+        }
+    }
+}
+
+fn resize_vertical_rows_q14(
+    tmp: &[u8],
+    dst_w: usize,
+    y_start: usize,
+    v_coeffs: &[(usize, Vec<i32>)],
+    out_chunk: &mut [u8],
+) {
+    const HALF_Q14: i32 = 1 << 13;
+    let dst_row_bytes = dst_w * 3;
+    let rows = out_chunk.len() / dst_row_bytes;
+    for local_y in 0..rows {
+        let (ymin, ref weights) = v_coeffs[y_start + local_y];
+        let dst_row = &mut out_chunk[local_y * dst_row_bytes..(local_y + 1) * dst_row_bytes];
+        for x in 0..dst_w {
+            let mut r = HALF_Q14;
+            let mut g = HALF_Q14;
+            let mut b = HALF_Q14;
+            let x3 = x * 3;
+            for (k, &w) in weights.iter().enumerate() {
+                let off = (ymin + k) * dst_row_bytes + x3;
+                r += (tmp[off] as i32) * w;
+                g += (tmp[off + 1] as i32) * w;
+                b += (tmp[off + 2] as i32) * w;
+            }
+            dst_row[x3] = (r >> 14).clamp(0, 255) as u8;
+            dst_row[x3 + 1] = (g >> 14).clamp(0, 255) as u8;
+            dst_row[x3 + 2] = (b >> 14).clamp(0, 255) as u8;
+        }
+    }
+}
+
+fn dispatch_row_stripes<F: Fn(usize, &mut [u8]) + Sync>(
+    n_rows: usize,
+    row_bytes: usize,
+    out: &mut [u8],
+    worker: F,
+) {
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if n_threads > 1 && n_rows >= 256 {
+        let rows_per_chunk = n_rows.div_ceil(n_threads).max(32);
+        let chunk_bytes = rows_per_chunk * row_bytes;
+        let w_ref = &worker;
+        std::thread::scope(|s| {
+            for (idx, chunk) in out.chunks_mut(chunk_bytes).enumerate() {
+                let y_start = idx * rows_per_chunk;
+                s.spawn(move || w_ref(y_start, chunk));
+            }
+        });
+    } else {
+        worker(0, out);
+    }
+}
+
+fn resize_rgb_pil_with_filter(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    filter: PilResizeFilter,
+) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return rgb.to_vec();
+    }
+
+    let h_coeffs = compute_pil_coeffs(src_w, dst_w, filter);
+    let v_coeffs = compute_pil_coeffs(src_h, dst_h, filter);
+    let mut tmp = vec![0u8; src_h * dst_w * 3];
+    let mut out = vec![0u8; dst_h * dst_w * 3];
+
+    match filter {
+        PilResizeFilter::Bilinear => {
+            dispatch_row_stripes(src_h, dst_w * 3, &mut tmp, |y_start, chunk| {
+                resize_horizontal_rows(rgb, src_w, dst_w, y_start, &h_coeffs, chunk);
+            });
+            dispatch_row_stripes(dst_h, dst_w * 3, &mut out, |y_start, chunk| {
+                resize_vertical_rows(&tmp, dst_w, y_start, &v_coeffs, chunk);
+            });
+        }
+        PilResizeFilter::Bicubic => {
+            let h_q14 = quantize_coeffs_q14(&h_coeffs);
+            let v_q14 = quantize_coeffs_q14(&v_coeffs);
+            dispatch_row_stripes(src_h, dst_w * 3, &mut tmp, |y_start, chunk| {
+                resize_horizontal_rows_q14(rgb, src_w, dst_w, y_start, &h_q14, chunk);
+            });
+            dispatch_row_stripes(dst_h, dst_w * 3, &mut out, |y_start, chunk| {
+                resize_vertical_rows_q14(&tmp, dst_w, y_start, &v_q14, chunk);
+            });
+        }
+    }
+    out
+}
+
 /// Exact 2-pass separable antialiased triangle resize matching Pillow `Image.Resampling.BILINEAR`.
 /// Parallelizes row stripes across CPU cores for large images (`>= 256` rows) with bit-identical output.
 pub fn resize_rgb_pil_bilinear(
@@ -167,54 +344,19 @@ pub fn resize_rgb_pil_bilinear(
     dst_w: usize,
     dst_h: usize,
 ) -> Vec<u8> {
-    if src_w == dst_w && src_h == dst_h {
-        return rgb.to_vec();
-    }
+    resize_rgb_pil_with_filter(rgb, src_w, src_h, dst_w, dst_h, PilResizeFilter::Bilinear)
+}
 
-    let n_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8);
-
-    // Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3]
-    let h_coeffs = compute_pil_bilinear_coeffs(src_w, dst_w);
-    let mut tmp = vec![0u8; src_h * dst_w * 3];
-    if n_threads > 1 && src_h >= 256 {
-        let rows_per_chunk = src_h.div_ceil(n_threads).max(32);
-        let chunk_bytes = rows_per_chunk * dst_w * 3;
-        let h_ref = &h_coeffs;
-        std::thread::scope(|s| {
-            for (idx, chunk) in tmp.chunks_mut(chunk_bytes).enumerate() {
-                let y_start = idx * rows_per_chunk;
-                s.spawn(move || {
-                    resize_horizontal_rows(rgb, src_w, dst_w, y_start, h_ref, chunk);
-                });
-            }
-        });
-    } else {
-        resize_horizontal_rows(rgb, src_w, dst_w, 0, &h_coeffs, &mut tmp);
-    }
-
-    // Vertical pass: [src_h, dst_w, 3] -> [dst_h, dst_w, 3]
-    let v_coeffs = compute_pil_bilinear_coeffs(src_h, dst_h);
-    let mut out = vec![0u8; dst_h * dst_w * 3];
-    if n_threads > 1 && dst_h >= 256 {
-        let rows_per_chunk = dst_h.div_ceil(n_threads).max(32);
-        let chunk_bytes = rows_per_chunk * dst_w * 3;
-        let tmp_ref = &tmp;
-        let v_ref = &v_coeffs;
-        std::thread::scope(|s| {
-            for (idx, chunk) in out.chunks_mut(chunk_bytes).enumerate() {
-                let y_start = idx * rows_per_chunk;
-                s.spawn(move || {
-                    resize_vertical_rows(tmp_ref, dst_w, y_start, v_ref, chunk);
-                });
-            }
-        });
-    } else {
-        resize_vertical_rows(&tmp, dst_w, 0, &v_coeffs, &mut out);
-    }
-    out
+/// Exact 2-pass separable antialiased Catmull-Rom (`a=-0.5`) resize with intermediate `u8` clamping,
+/// matching Pillow `Image.Resampling.BICUBIC` / Torchvision CPU `uint8` `BICUBIC` (`antialias=True`).
+pub fn resize_rgb_pil_bicubic(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    resize_rgb_pil_with_filter(rgb, src_w, src_h, dst_w, dst_h, PilResizeFilter::Bicubic)
 }
 
 /// Decode an image (PNG/JPEG/WebP/GIF/BMP) and preprocess into SigLIP2-NaFlex normalized patches.
@@ -759,15 +901,54 @@ mod tests {
 
         let par_out = resize_rgb_pil_bilinear(&rgb, src_w, src_h, dst_w, dst_h);
 
-        let h_coeffs = compute_pil_bilinear_coeffs(src_w, dst_w);
+        let h_coeffs = compute_pil_coeffs(src_w, dst_w, PilResizeFilter::Bilinear);
         let mut tmp = vec![0u8; src_h * dst_w * 3];
         resize_horizontal_rows(&rgb, src_w, dst_w, 0, &h_coeffs, &mut tmp);
-        let v_coeffs = compute_pil_bilinear_coeffs(src_h, dst_h);
+        let v_coeffs = compute_pil_coeffs(src_h, dst_h, PilResizeFilter::Bilinear);
         let mut seq_out = vec![0u8; dst_h * dst_w * 3];
         resize_vertical_rows(&tmp, dst_w, 0, &v_coeffs, &mut seq_out);
 
         assert_eq!(par_out.len(), dst_w * dst_h * 3);
         assert_eq!(par_out, seq_out, "parallel resize must match sequential bit-for-bit");
+
+        let bic_par = resize_rgb_pil_bicubic(&rgb, src_w, src_h, dst_w, dst_h);
+        let h_bic = quantize_coeffs_q14(&compute_pil_coeffs(src_w, dst_w, PilResizeFilter::Bicubic));
+        let mut tmp_bic = vec![0u8; src_h * dst_w * 3];
+        resize_horizontal_rows_q14(&rgb, src_w, dst_w, 0, &h_bic, &mut tmp_bic);
+        let v_bic = quantize_coeffs_q14(&compute_pil_coeffs(src_h, dst_h, PilResizeFilter::Bicubic));
+        let mut seq_bic = vec![0u8; dst_h * dst_w * 3];
+        resize_vertical_rows_q14(&tmp_bic, dst_w, 0, &v_bic, &mut seq_bic);
+        assert_eq!(bic_par, seq_bic, "parallel bicubic resize must match sequential bit-for-bit");
+    }
+
+    #[test]
+    fn test_bicubic_resize_clamps_intermediate_pass_on_sharp_edges() {
+        // Sharp [255, 0, 255] edges trigger Catmull-Rom undershoot in the horizontal pass;
+        // intermediate u8 clamping + Q14 weights matches Pillow/Torchvision CPU uint8 antialias bicubic.
+        let (src_w, src_h, dst_w, dst_h) = (16, 16, 24, 24);
+        let mut rgb = vec![255u8; src_w * src_h * 3];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                if (x >= 5 && x <= 7) || (y >= 5 && y <= 7) {
+                    let off = (y * src_w + x) * 3;
+                    rgb[off] = 0;
+                    rgb[off + 1] = 0;
+                    rgb[off + 2] = 0;
+                }
+            }
+        }
+        let h_coeffs = quantize_coeffs_q14(&compute_pil_coeffs(src_w, dst_w, PilResizeFilter::Bicubic));
+        let mut tmp = vec![0u8; src_h * dst_w * 3];
+        resize_horizontal_rows_q14(&rgb, src_w, dst_w, 0, &h_coeffs, &mut tmp);
+        let v_coeffs = quantize_coeffs_q14(&compute_pil_coeffs(src_h, dst_h, PilResizeFilter::Bicubic));
+        let mut out = vec![0u8; dst_h * dst_w * 3];
+        resize_vertical_rows_q14(&tmp, dst_w, 0, &v_coeffs, &mut out);
+
+        assert_eq!(resize_rgb_pil_bicubic(&rgb, src_w, src_h, dst_w, dst_h), out);
+        // White interior far from black bar remains exact 255
+        assert_eq!(out[0], 255);
+        // Dark intersection remains dark (0)
+        assert_eq!(out[(9 * dst_w + 9) * 3], 0);
     }
 
     #[test]
