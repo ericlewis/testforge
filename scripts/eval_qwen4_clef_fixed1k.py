@@ -1323,6 +1323,46 @@ def _summarize_dataset_balanced_accuracy(records: Sequence[Mapping[str, Any]]) -
     }
 
 
+def _inspect_control_probability_vector(
+    pred_entry: Mapping[str, Any] | None,
+    qtype: str,
+    k_opts: int,
+    ctrl_p: float | None,
+) -> dict[str, Any]:
+    """Inspect whether control `probabilities` expose a full uniform `1/k` vector vs gold-prob-only equality."""
+    prob_gold_1k = bool(ctrl_p is not None and k_opts > 0 and abs(float(ctrl_p) - (1.0 / float(k_opts))) <= 1e-6)
+    pmap = pred_entry.get("probabilities") if isinstance(pred_entry, Mapping) else None
+    if not isinstance(pmap, Mapping):
+        return {
+            "control_full_vector_available": False,
+            "control_prob_gold_equals_1_over_k": prob_gold_1k,
+            "control_full_vector_uniform_1_over_k": None,
+        }
+
+    if qtype == "noul":
+        has_full = ("true" in pmap and "false" in pmap) or len(pmap) >= 2
+        denom_k = 2
+    else:
+        has_full = k_opts > 0 and len(pmap) >= k_opts
+        denom_k = k_opts
+
+    if not has_full:
+        return {
+            "control_full_vector_available": False,
+            "control_prob_gold_equals_1_over_k": prob_gold_1k,
+            "control_full_vector_uniform_1_over_k": None,
+        }
+
+    vals = [float(v) for v in pmap.values()]
+    target = 1.0 / float(denom_k)
+    full_uniform = bool(vals and all(abs(v - target) <= 1e-6 for v in vals))
+    return {
+        "control_full_vector_available": True,
+        "control_prob_gold_equals_1_over_k": prob_gold_1k,
+        "control_full_vector_uniform_1_over_k": full_uniform,
+    }
+
+
 def score_paired_control_vs_trained_questions(
     rows: Sequence[Mapping[str, Any]],
     control_preds: Mapping[str, Mapping[str, Any]],
@@ -1331,6 +1371,7 @@ def score_paired_control_vs_trained_questions(
     prompt_comparator_pin: Mapping[str, Any] | None = None,
     control_spec: Mapping[str, Any] | None = None,
     tokenizer: Any | None = None,
+    option_coverage_by_qid: Mapping[tuple[str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Score identical cases per-question for unadapted Clef control (`alpha=0, LoRA off`) vs `trained_clef`."""
     resolved_control_spec = dict(
@@ -1381,13 +1422,24 @@ def score_paired_control_vs_trained_questions(
                 row_has_gt26 = True
             c_sc = 1.0 if ctrl_f["hit"] else 0.0
             t_sc = 1.0 if trn_f["hit"] else 0.0
-            ctrl_p = _gold_prob_from_pred(ctrl_map.get(qid), qtype, trn_f["gold"])
+            ctrl_entry = ctrl_map.get(qid)
+            ctrl_p = _gold_prob_from_pred(ctrl_entry, qtype, trn_f["gold"])
             trn_p = _gold_prob_from_pred(trn_map.get(qid), qtype, trn_f["gold"])
-            opt_cov = _question_single_token_option_covered(tokenizer, qtype, k_opts)
-            is_uniform_1k = (
-                ctrl_p is not None and k_opts > 0 and abs(float(ctrl_p) - (1.0 / float(k_opts))) <= 1e-6
+            if option_coverage_by_qid is not None and (rid, qid) in option_coverage_by_qid:
+                opt_cov: bool | None = bool(option_coverage_by_qid[(rid, qid)])
+            else:
+                opt_cov = _question_single_token_option_covered(tokenizer, qtype, k_opts)
+            cov_status = "covered" if opt_cov is True else ("uncovered" if opt_cov is False else "unknown")
+            vec_info = _inspect_control_probability_vector(ctrl_entry, qtype, k_opts, ctrl_p)
+            full_vec_avail = bool(vec_info["control_full_vector_available"])
+            full_vec_unif = vec_info["control_full_vector_uniform_1_over_k"]
+            degen_uniform = bool(
+                is_gt26
+                and (
+                    full_vec_unif is True
+                    or (opt_cov is False and alpha_zero and not full_vec_avail)
+                )
             )
-            degen_uniform = bool(is_gt26 and (is_uniform_1k or (opt_cov is False and alpha_zero)))
             per_question_scores.append(
                 {
                     "run_id": rid,
@@ -1396,7 +1448,11 @@ def score_paired_control_vs_trained_questions(
                     "q_type": qtype,
                     "k_options": int(k_opts),
                     "denominator_bucket": "k_gt_26" if is_gt26 else "k_le_26",
-                    "option_single_token_covered": (not is_uniform_1k) if opt_cov is None else opt_cov,
+                    "option_single_token_covered": opt_cov,
+                    "option_coverage_status": cov_status,
+                    "control_full_vector_available": full_vec_avail,
+                    "control_prob_gold_equals_1_over_k": bool(vec_info["control_prob_gold_equals_1_over_k"]),
+                    "control_full_vector_uniform_1_over_k": full_vec_unif,
                     "control_degenerate_uniform_1_over_k": degen_uniform,
                     "gold": trn_f["gold"],
                     "control_pred": ctrl_f["pred"],
@@ -1415,10 +1471,9 @@ def score_paired_control_vs_trained_questions(
 
     le26_recs = [r for r in per_question_scores if r["denominator_bucket"] == "k_le_26"]
     gt26_recs = [r for r in per_question_scores if r["denominator_bucket"] == "k_gt_26"]
-    gt26_uncovered_recs = [
-        r for r in gt26_recs if (r["option_single_token_covered"] is False) or r["control_degenerate_uniform_1_over_k"]
-    ]
-    gt26_covered_recs = [r for r in gt26_recs if r not in gt26_uncovered_recs]
+    gt26_covered_recs = [r for r in gt26_recs if r["option_single_token_covered"] is True]
+    gt26_uncovered_recs = [r for r in gt26_recs if r["option_single_token_covered"] is False]
+    gt26_unknown_recs = [r for r in gt26_recs if r["option_single_token_covered"] is None]
     gt26_covered_summary = {
         **_summarize_paired_question_bucket(gt26_covered_recs),
         "control_degenerate_uniform_1_over_k": any(
@@ -1430,6 +1485,12 @@ def score_paired_control_vs_trained_questions(
         "control_degenerate_uniform_1_over_k": bool(
             gt26_uncovered_recs
             and any(bool(r["control_degenerate_uniform_1_over_k"]) for r in gt26_uncovered_recs)
+        ),
+    }
+    gt26_unknown_summary = {
+        **_summarize_paired_question_bucket(gt26_unknown_recs),
+        "control_degenerate_uniform_1_over_k": any(
+            bool(r["control_degenerate_uniform_1_over_k"]) for r in gt26_unknown_recs
         ),
     }
     pin_data = dict(prompt_comparator_pin) if isinstance(prompt_comparator_pin, Mapping) else {}
@@ -1449,6 +1510,7 @@ def score_paired_control_vs_trained_questions(
         },
     )
 
+    any_gt26_uniform = any(bool(r["control_degenerate_uniform_1_over_k"]) for r in gt26_recs)
     return {
         "comparison_kind": "paired_unadapted_control_vs_trained_clef",
         "is_paired_score_delta": True,
@@ -1465,12 +1527,14 @@ def score_paired_control_vs_trained_questions(
         "k_gt_26": {
             **_summarize_paired_question_bucket(gt26_recs),
             "native_lm_head_residual_parity_claimed": False,
-            "control_degenerate_uniform_1_over_k": bool(gt26_uncovered_summary["control_degenerate_uniform_1_over_k"]),
+            "control_degenerate_uniform_1_over_k": bool(any_gt26_uniform),
             "k_gt_26_single_token_covered": gt26_covered_summary,
             "k_gt_26_multi_token_uncovered": gt26_uncovered_summary,
+            "k_gt_26_coverage_unknown": gt26_unknown_summary,
         },
         "k_gt_26_single_token_covered": gt26_covered_summary,
         "k_gt_26_multi_token_uncovered": gt26_uncovered_summary,
+        "k_gt_26_coverage_unknown": gt26_unknown_summary,
         "same_path_input_parity": same_path_parity,
         "native_before_vs_clef_after": pipeline_cmp,
         "per_question_scores": per_question_scores,
@@ -2590,11 +2654,23 @@ def classify_fixed1k_row_buckets(
     }
 
 
+def _normalize_pred_map_for_field_scoring(pred_map: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize canonical `score` answers to include `choice` without mutating raw prediction payloads."""
+    out: dict[str, Any] = {}
+    for k, v in pred_map.items():
+        if isinstance(v, Mapping) and str(v.get("type") or "").lower() == "score" and "choice" not in v and "score" in v:
+            out[k] = {**v, "choice": v["score"]}
+        else:
+            out[k] = v
+    return out
+
+
 def _score_row_and_fields_detail(
     row: Mapping[str, Any],
     pred_map: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Compute exact row score and per-field hits matching `score_dataset_slice`."""
+    norm_pred_map = _normalize_pred_map_for_field_scoring(pred_map)
     ev = row.get("_evaluation") or {}
     cat_id = ev.get("catalog_id")
     sc_block = row.get("scoring") or {}
@@ -2602,8 +2678,8 @@ def _score_row_and_fields_detail(
     fields: list[dict[str, Any]] = []
 
     if sc_type == "routing_outcome":
-        q_pred = _answer_from_prediction(row, pred_map, "quality")
-        c_pred = _answer_from_prediction(row, pred_map, "cost_aware")
+        q_pred = _answer_from_prediction(row, norm_pred_map, "quality")
+        c_pred = _answer_from_prediction(row, norm_pred_map, "cost_aware")
         _, q_val, _ = _router_quality_score(row, q_pred, "quality")
         for key, pval in (("quality", q_pred), ("cost_aware", c_pred)):
             gval = row["expected"][key]
@@ -2613,7 +2689,7 @@ def _score_row_and_fields_detail(
 
     accepted = sc_block.get("accepted")
     for key in row["expected"]:
-        pval = _answer_from_prediction(row, pred_map, key)
+        pval = _answer_from_prediction(row, norm_pred_map, key)
         gval = row["expected"][key]
         if accepted and cat_id in (31, 50):
             hit = pval in accepted

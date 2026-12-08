@@ -3637,7 +3637,18 @@ def test_herb_pro_v2_calibration_exclusions_imputations_and_noul_null_guard() ->
     assert cmp_res["slices"]["k_le_26_non_acos"]["n_matched"] == 2
     assert cmp_res["slices"]["k_gt_26"]["n_matched"] == 2
 
-    paired = score_paired_control_vs_trained_questions(rows, before_preds, after_preds)
+    # Without tokenizer/coverage evidence, k_gt_26 rows remain coverage `unknown` (never inferred from 1/k).
+    paired_unk = score_paired_control_vs_trained_questions(rows, before_preds, after_preds)
+    assert paired_unk["k_gt_26"]["k_gt_26_coverage_unknown"]["n_questions"] == 2
+    assert paired_unk["k_gt_26"]["k_gt_26_single_token_covered"]["n_questions"] == 0
+    assert paired_unk["k_gt_26"]["k_gt_26_multi_token_uncovered"]["n_questions"] == 0
+
+    paired = score_paired_control_vs_trained_questions(
+        rows,
+        before_preds,
+        after_preds,
+        option_coverage_by_qid={("r_big", "q_big_unif"): False, ("r_big_cov", "q_big_cov"): True},
+    )
     assert paired["k_gt_26"]["k_gt_26_single_token_covered"]["n_questions"] == 1
     assert paired["k_gt_26"]["k_gt_26_single_token_covered"]["control_degenerate_uniform_1_over_k"] is False
     assert paired["k_gt_26"]["k_gt_26_multi_token_uncovered"]["n_questions"] == 1
@@ -3695,6 +3706,99 @@ def test_herb_pro_v2_option_code_recoding_at_27_boundary() -> None:
     assert tids is not None
     assert (tids[0, :26, 0] >= 200).all()
     assert (tids[1, :27, :] == -1).all()
+
+
+def test_herb_pro_v2_coverage_vs_full_vector_uniformity_separation() -> None:
+    from eval_qwen4_clef_fixed1k import score_paired_control_vs_trained_questions
+
+    opts_30 = {f"k{i}": f"v{i}" for i in range(30)}
+    rows = [
+        {
+            "_evaluation": {"run_id": "r_cov_nonunif", "dataset": "ChessBench", "catalog_id": 4},
+            "state": "Board 1",
+            "questions": {"q0": {"type": "choice", "instructions": "Pick", "criteria": opts_30}},
+            "expected": {"q0": "k0"},
+        },
+        {
+            "_evaluation": {"run_id": "r_missing_prob", "dataset": "ChessBench", "catalog_id": 4},
+            "state": "Board 2",
+            "questions": {"q0": {"type": "choice", "instructions": "Pick", "criteria": opts_30}},
+            "expected": {"q0": "k0"},
+        },
+    ]
+
+    # Covered k=30 where gold happens to have p=1/30 while k1 has 0.5 (non-uniform full vector!).
+    non_uniform_probs = {f"k{i}": (1.0 / 30.0 if i == 0 else (0.5 if i == 1 else (0.5 - 1.0 / 30.0) / 28.0)) for i in range(30)}
+    ctrl_preds = {
+        "r_cov_nonunif": {"q0": {"type": "choice", "choice": "k1", "probabilities": non_uniform_probs}},
+        "r_missing_prob": {"q0": {"type": "choice", "choice": "k1"}},  # Missing probabilities -> ctrl_p is None.
+    }
+    trn_preds = {
+        "r_cov_nonunif": {"q0": {"type": "choice", "choice": "k0", "probabilities": {f"k{i}": (0.9 if i == 0 else 0.1 / 29.0) for i in range(30)}}},
+        "r_missing_prob": {"q0": {"type": "choice", "choice": "k0", "probabilities": {f"k{i}": (0.9 if i == 0 else 0.1 / 29.0) for i in range(30)}}},
+    }
+
+    # Case 1: With explicit coverage proving both covered, p_gold == 1/30 MUST NOT promote to uncovered or uniform!
+    res_cov = score_paired_control_vs_trained_questions(
+        rows,
+        ctrl_preds,
+        trn_preds,
+        option_coverage_by_qid={("r_cov_nonunif", "q0"): True, ("r_missing_prob", "q0"): True},
+    )
+    recs_cov = {r["run_id"]: r for r in res_cov["per_question_scores"]}
+    assert recs_cov["r_cov_nonunif"]["option_single_token_covered"] is True
+    assert recs_cov["r_cov_nonunif"]["option_coverage_status"] == "covered"
+    assert recs_cov["r_cov_nonunif"]["control_full_vector_available"] is True
+    assert recs_cov["r_cov_nonunif"]["control_prob_gold_equals_1_over_k"] is True
+    assert recs_cov["r_cov_nonunif"]["control_full_vector_uniform_1_over_k"] is False
+    assert recs_cov["r_cov_nonunif"]["control_degenerate_uniform_1_over_k"] is False
+    assert res_cov["k_gt_26"]["k_gt_26_single_token_covered"]["n_questions"] == 2
+    assert res_cov["k_gt_26"]["k_gt_26_multi_token_uncovered"]["n_questions"] == 0
+    assert res_cov["k_gt_26"]["control_degenerate_uniform_1_over_k"] is False
+
+    # Case 2: Without tokenizer/coverage evidence and missing probabilities, status remains None / "unknown".
+    res_unk = score_paired_control_vs_trained_questions(rows, ctrl_preds, trn_preds)
+    recs_unk = {r["run_id"]: r for r in res_unk["per_question_scores"]}
+    assert recs_unk["r_missing_prob"]["option_single_token_covered"] is None
+    assert recs_unk["r_missing_prob"]["option_coverage_status"] == "unknown"
+    assert recs_unk["r_missing_prob"]["control_prob_gold"] is None
+    assert recs_unk["r_missing_prob"]["control_full_vector_available"] is False
+    assert recs_unk["r_missing_prob"]["control_full_vector_uniform_1_over_k"] is None
+    assert recs_unk["r_missing_prob"]["control_degenerate_uniform_1_over_k"] is False
+    assert res_unk["k_gt_26"]["k_gt_26_coverage_unknown"]["n_questions"] == 2
+
+
+def test_herb_pro_v2_score_answer_normalization_preserves_calibration() -> None:
+    from eval_qwen4_clef_fixed1k import score_paired_control_vs_trained_questions
+
+    rows = [
+        {
+            "_evaluation": {"run_id": "r_sc_1", "dataset": "ScoreBench", "catalog_id": 25},
+            "state": "Candidate text.",
+            "questions": {
+                "q_s": {"type": "score", "instructions": "Rate", "criteria": {"low": "Poor", "high": "Great"}},
+            },
+            "expected": {"q_s": "high"},
+        }
+    ]
+    ctrl_preds = {
+        "r_sc_1": {"q_s": {"type": "score", "score": "low", "probabilities": {"low": 0.7, "high": 0.3}}},
+    }
+    trn_preds = {
+        "r_sc_1": {"q_s": {"type": "score", "score": "high", "probabilities": {"low": 0.1, "high": 0.9}}},
+    }
+    paired = score_paired_control_vs_trained_questions(rows, ctrl_preds, trn_preds)
+    rec = paired["per_question_scores"][0]
+    assert rec["control_pred"] == "low" and rec["control_score"] == 0.0
+    assert rec["trained_pred"] == "high" and rec["trained_score"] == 1.0
+    assert paired["dataset_balanced_field_accuracy"]["pooled_micro"]["control_accuracy"] == 0.0
+    assert paired["dataset_balanced_field_accuracy"]["pooled_micro"]["trained_accuracy"] == 1.0
+    # Raw prediction payloads remain unmutated for calibration.
+    assert "choice" not in ctrl_preds["r_sc_1"]["q_s"]
+    assert "choice" not in trn_preds["r_sc_1"]["q_s"]
+    cal = compute_subquestion_calibration_metrics(rows, trn_preds)
+    assert cal["n_subquestions"] == 1 and cal["accuracy"] == 1.0
+
 
 
 

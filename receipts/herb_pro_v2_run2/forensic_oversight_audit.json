@@ -6,6 +6,10 @@
   "promotion_decision": "HOLD_DO_NOT_PROMOTE",
   "paid_gpu_spend_usd": 0.0,
   "separate_native_pipeline_labeled": true,
+  "canonical_score_normalization_impact": {
+    "n_score_questions_in_fixed1k": 0,
+    "any_count_changed": false
+  },
   "calibration_audit": {
     "legacy_6619_prior_noul_null_coercion": {
       "n_subquestions": 6619,
@@ -272,9 +276,38 @@
   },
   "k_gt_26_uniform_control_audit": {
     "n_total_k_gt_26": 86,
+    "coverage_verification_mode": "verified_replay",
+    "qwen4_tokenizer_replay_summary": {
+      "schema_version": "qwen4_tokenizer_coverage_replay_v1",
+      "verification_mode": "verified_replay",
+      "repo_id": "Qwen/Qwen4-35B-A3B",
+      "model_commit_sha": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+      "tokenizer_subfolder": "tokenizer-compat",
+      "tokenizer_json_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+      "tiktoken_model_sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+      "vocab_size": 248077,
+      "summary": {
+        "questions_k_le_26": 7653,
+        "questions_k_gt_26": 86,
+        "single_token_covered_questions": 7662,
+        "multi_token_uncovered_questions": 77,
+        "native_lm_head_residual_parity_claimed_on": "k_le_26_single_token_only"
+      },
+      "k_gt_26_prob_gold_1_over_k_overlap": {
+        "replay_uncovered_k_gt_26_count": 77,
+        "prob_gold_1_over_k_count": 77,
+        "overlap_count": 77,
+        "replay_only_count": 0,
+        "prob_gold_1_over_k_only_count": 0,
+        "exact_id_match": true
+      }
+    },
+    "control_full_vector_available": false,
+    "control_full_vector_uniform_1_over_k": null,
+    "control_prob_gold_equals_1_over_k_count": 77,
     "control_degenerate_uniform_1_over_k": true,
     "large_option_training_gain_retracted": true,
-    "retraction_reason": "77 / 86 k > 26 questions use multi-token two-letter option codes lacking single-token lm_head coverage; under unadapted alpha_clef=0.0 they emit uniform 1/k probabilities and default index-0 argmax ties rather than informative LM predictions.",
+    "retraction_reason": "77 / 86 k > 26 questions use multi-token two-letter option codes (e.g. BQ/BZ) lacking single-token lm_head coverage under Qwen/Qwen4-35B-A3B; under unadapted alpha_clef=0.0 they fall back cleanly to all-zero fused logits (uniform 1/k probabilities, index-0 argmax ties) rather than informative LM predictions.",
     "multi_token_uncovered_questions": {
       "n_questions": 77,
       "control_correct": 2,
@@ -312,7 +345,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -320,7 +356,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -328,7 +367,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -336,7 +378,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -344,7 +389,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -352,7 +400,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -360,7 +411,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -368,7 +422,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -376,7 +433,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -384,7 +444,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -392,7 +455,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -400,7 +466,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -408,7 +477,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -416,7 +488,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -424,7 +499,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -432,7 +510,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -440,7 +521,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -448,7 +532,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -456,7 +543,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -464,7 +554,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -472,7 +565,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -480,7 +576,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -488,7 +587,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -496,7 +598,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -504,7 +609,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -512,7 +620,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -520,7 +631,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -528,7 +642,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -536,7 +653,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -544,7 +664,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -552,7 +675,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -560,7 +686,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -568,7 +697,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -576,7 +708,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -584,7 +719,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -592,7 +730,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -600,7 +741,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -608,7 +752,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -616,7 +763,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -624,7 +774,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -632,7 +785,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -640,7 +796,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -648,7 +807,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -656,7 +818,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -664,7 +829,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -672,7 +840,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -680,7 +851,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -688,7 +862,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -696,7 +873,10 @@
           "qid": "move",
           "dataset": "ChessBench",
           "k_options": 46,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.021739130839705467,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.021739130435
         },
         {
@@ -704,7 +884,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -712,7 +895,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -720,7 +906,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -728,7 +917,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -736,7 +928,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -744,7 +939,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -752,7 +950,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -760,7 +961,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -768,7 +972,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -776,7 +983,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -784,7 +994,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -792,7 +1005,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -800,7 +1016,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -808,7 +1027,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -816,7 +1038,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -824,7 +1049,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -832,7 +1060,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -840,7 +1071,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -848,7 +1082,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -856,7 +1093,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -864,7 +1104,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -872,7 +1115,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -880,7 +1126,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -888,7 +1137,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         },
         {
@@ -896,7 +1148,10 @@
           "qid": "tool",
           "dataset": "API-Bank",
           "k_options": 53,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.01886792480945587,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.018867924528
         },
         {
@@ -904,7 +1159,10 @@
           "qid": "q1",
           "dataset": "BANKING77",
           "k_options": 77,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.012987012974917889,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.012987012987
         },
         {
@@ -912,7 +1170,10 @@
           "qid": "q1",
           "dataset": "CLINC150+OOS",
           "k_options": 151,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.0066225165501236916,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.006622516556
         },
         {
@@ -920,7 +1181,10 @@
           "qid": "chord",
           "dataset": "POP909-CL",
           "k_options": 129,
+          "option_coverage_status": "uncovered",
+          "control_full_vector_available": false,
           "control_prob_gold": 0.007751937955617905,
+          "control_prob_gold_equals_1_over_k": true,
           "expected_uniform_1_over_k": 0.007751937984
         }
       ]
@@ -932,6 +1196,11 @@
       "datasets": [
         "ChessBench"
       ]
+    },
+    "coverage_unknown_questions": {
+      "n_questions": 0,
+      "control_correct": 0,
+      "trained_correct": 0
     },
     "paired_dataset_balanced_field_accuracy": {
       "n_gold_questions": 6529,
@@ -1218,6 +1487,47 @@
           "trained_accuracy": 0.632353,
           "delta_accuracy": 0.147059
         }
+      }
+    },
+    "sensitivity_checks_not_replacement_baselines": {
+      "is_replacement_baseline": false,
+      "claim_status": "Broad +3.08 pp non-ACOS macro lift vs unadapted Clef (60.16% -> 63.24%) is WITHDRAWN/QUALIFIED because it depended on 77 uncovered k > 26 questions defaulting to uniform 1/k under alpha_clef=0.0.",
+      "ex_acos_and_4_flagged_gt26_datasets": {
+        "excluded_datasets": [
+          "API-Bank",
+          "BANKING77",
+          "CLINC150+OOS",
+          "POP909-CL"
+        ],
+        "n_datasets": 38,
+        "control_macro_accuracy": 0.66218,
+        "trained_macro_accuracy": 0.651904,
+        "delta_macro_accuracy": -0.010277,
+        "delta_pp": -1.03
+      },
+      "ex_acos_4_flagged_and_chessbench": {
+        "excluded_datasets": [
+          "API-Bank",
+          "BANKING77",
+          "CLINC150+OOS",
+          "ChessBench",
+          "POP909-CL"
+        ],
+        "n_datasets": 37,
+        "control_macro_accuracy": 0.674071,
+        "trained_macro_accuracy": 0.665018,
+        "delta_macro_accuracy": -0.009053,
+        "delta_pp": -0.91
+      },
+      "non_acos_valid_ex_77_uncovered_rows": {
+        "n_fields": 1862,
+        "control_correct": 1383,
+        "trained_correct": 1389,
+        "delta_fields": 6,
+        "control_accuracy": 0.74275,
+        "trained_accuracy": 0.745972,
+        "delta_accuracy": 0.003222,
+        "unfiltered_non_acos_delta_fields": 38
       }
     }
   },
