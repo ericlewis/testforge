@@ -1715,7 +1715,10 @@ fn prepare_parsed_question_passes(
     media_ctx: Option<Arc<MediaContext>>,
     norm_q: &dyn Fn(&Value) -> Value,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>), String> {
-    if let Some(ref eg2) = engine.eg2 {
+    let use_eg2_path =
+        engine.is_pure_eg2() || (engine.is_dual_tower() && media_ctx.is_some());
+    if use_eg2_path {
+        let eg2 = engine.eg2.as_ref().expect("eg2 runtime required");
         let res = match q {
             ParsedQuestion::Noul {
                 instructions,
@@ -2240,7 +2243,7 @@ async fn handle_keyed_eval_parsed(
     }
 
     let cleaned_state = replace_asset_placeholders(&validated.state, &replacements);
-    let raw_state_ids = if state.engine.is_eg2() {
+    let raw_state_ids = if state.engine.is_pure_eg2() {
         Vec::new()
     } else {
         match encode_state_async(&state.engine, &cleaned_state, true).await {
@@ -2827,7 +2830,10 @@ fn prepare_legacy_item(
     default_overflow: OverflowPolicy,
     media: Option<Arc<MediaContext>>,
 ) -> Result<(PreparedQuestionMeta, Vec<SequencePass>), String> {
-    if let Some(ref eg2) = state.engine.eg2 {
+    let use_eg2_path =
+        state.engine.is_pure_eg2() || (state.engine.is_dual_tower() && media.is_some());
+    if use_eg2_path {
+        let eg2 = state.engine.eg2.as_ref().expect("eg2 runtime required");
         if let Value::String(s) = spec {
             return eg2
                 .prepare_noul_passes(

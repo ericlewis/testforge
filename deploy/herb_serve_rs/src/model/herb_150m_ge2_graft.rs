@@ -547,7 +547,7 @@ impl Herb150mGe2GraftLoaded {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::ModelFamily;
     use crate::model::HerbEngine;
@@ -566,7 +566,7 @@ mod tests {
         Ok(Tensor::from_vec(v, shape, dev)?)
     }
 
-    fn write_wordlevel_tokenizer(dir: &Path, vocab: usize) -> Result<()> {
+    pub(crate) fn write_wordlevel_tokenizer(dir: &Path, vocab: usize) -> Result<()> {
         let words = [
             "<pad>", "<eos>", "<bos>", "<unk>", "true", "false", "yes", "no", "red", "blue",
             "low", "high", "State", "Question", "Options", "Passed", "Failed", "Healthy",
@@ -603,7 +603,7 @@ mod tests {
         Ok(())
     }
 
-    fn build_tiny_ultrabert_and_head_tensors(
+    pub(crate) fn build_tiny_ultrabert_and_head_tensors(
         prefix: &str,
         head_prefix: &str,
         vocab: usize,

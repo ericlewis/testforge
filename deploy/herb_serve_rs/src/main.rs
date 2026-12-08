@@ -148,12 +148,14 @@ fn run_startup_warmup(engine: &HerbEngine) -> Result<()> {
             Some(&serde_json::Value::String("Is this valid?".to_string())),
             None,
             None,
-            engine.max_pos(),
+            engine.media_max_pos(),
             OverflowPolicy::Truncate,
             None,
         )?;
         let _ = eg2.score_batch(&passes, true)?;
-        return Ok(());
+        if engine.backbone.is_none() || engine.head.is_none() {
+            return Ok(());
+        }
     }
     let sep = engine.tokenizer.sep_id.unwrap_or(1);
     let bos = engine.tokenizer.bos_id.unwrap_or(sep);
@@ -463,6 +465,7 @@ async fn main() -> Result<()> {
         elapsed_ms = t0.elapsed().as_millis(),
         model = %engine.catalog.model_name,
         layers = engine.num_layers(),
+        dual_tower = engine.is_dual_tower(),
         eg2_omni = engine.is_eg2(),
         fusion_mode = ?engine.fusion_mode,
         span_modes = ?engine.span_registry.modes(),
