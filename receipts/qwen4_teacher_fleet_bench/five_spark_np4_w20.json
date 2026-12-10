@@ -1,0 +1,51 @@
+{
+  "urls": [
+    "http://100.78.93.117:8096",
+    "http://100.89.124.121:8096",
+    "http://100.103.147.67:8096",
+    "http://100.68.244.94:8096",
+    "http://100.111.83.87:8096"
+  ],
+  "workers": 20,
+  "n_questions": 200,
+  "elapsed_s": 14.331,
+  "qps": 13.956,
+  "prompt_tokens_total": 98382,
+  "prompt_tok_per_s": 6865.2,
+  "p50_ms": 1355.98,
+  "p95_ms": 2905.95,
+  "valid_mass_mean": 0.97098,
+  "reasoning_leaks": 0,
+  "endpoint_stats": {
+    "http://100.78.93.117:8096": {
+      "requests": 40,
+      "errors": 0,
+      "ok": 40,
+      "mean_wall_ms": 1418.66
+    },
+    "http://100.89.124.121:8096": {
+      "requests": 40,
+      "errors": 0,
+      "ok": 40,
+      "mean_wall_ms": 1384.2
+    },
+    "http://100.103.147.67:8096": {
+      "requests": 32,
+      "errors": 0,
+      "ok": 32,
+      "mean_wall_ms": 1732.71
+    },
+    "http://100.68.244.94:8096": {
+      "requests": 48,
+      "errors": 0,
+      "ok": 48,
+      "mean_wall_ms": 1155.89
+    },
+    "http://100.111.83.87:8096": {
+      "requests": 40,
+      "errors": 0,
+      "ok": 40,
+      "mean_wall_ms": 1387.94
+    }
+  }
+}

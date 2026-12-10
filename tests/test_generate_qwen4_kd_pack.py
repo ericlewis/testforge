@@ -992,3 +992,57 @@ def test_atomic_tail_repair_preserves_prefix_on_crash_and_recovers_torn_tail(
     # Checkpoint now has cleanly newline-terminated valid JSON lines for both t0 and t1
     reloaded_lines = [json.loads(ln) for ln in ckpt_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert [ln["record_uid"] for ln in reloaded_lines] == [uid0, uid1]
+
+
+def test_multi_url_balancer_failover_and_spark_fleet_bolt_exclusion(tmp_path: Path) -> None:
+    import urllib.error
+    import qwen4_spark_fleet as qsf
+
+    for bad_host in ("bolt", "bolt-1", "codex-bolt", "BOLT"):
+        with pytest.raises(PermissionError, match="hands-off"):
+            qsf.validate_spark_node_name(bad_host)
+
+    assert qsf.parse_nodes_arg("bliss,blossom") == ["bliss", "blossom"]
+    assert qkd.parse_server_urls("http://a:8096", "http://a:8096, http://b:8096, http://a:8096/") == [
+        "http://a:8096",
+        "http://b:8096",
+    ]
+
+    in_pq = tmp_path / "fleet.parquet"
+    _write_parquet(
+        in_pq,
+        [
+            {
+                "id": f"f_{i}",
+                "state": f"Multi-endpoint fleet routing state {i}.",
+                "questions": json.dumps({"q0": {"type": "noul", "instructions": f"Fleet Q{i}?"}}),
+                "gold": json.dumps({"q0": {"type": "noul", "noul": True}}),
+            }
+            for i in range(6)
+        ],
+    )
+    reg = qkd.build_blocked_registry(allow_unprotected_no_firewall=True)
+    tasks, _ = qkd.collect_firewall_cleared_tasks([in_pq], registry=reg)
+
+    hit_urls: list[str] = []
+
+    def _post_with_one_flaky(url: str, _payload: dict[str, Any]) -> tuple[float, dict[str, Any]]:
+        hit_urls.append(url)
+        if url.endswith(":8097") and len([u for u in hit_urls if u.endswith(":8097")]) == 1:
+            raise urllib.error.URLError("transient 503 on 8097")
+        return 3.0, _lp_response([{"token": "A", "logprob": -0.01}, {"token": "B", "logprob": -4.6}], content="A")
+
+    out_pq = tmp_path / "fleet_out.parquet"
+    man = qkd.run_kd_factory(
+        tasks=tasks,
+        out_parquet=out_pq,
+        server_urls=["http://127.0.0.1:8096", "http://127.0.0.1:8097"],
+        workers=2,
+        post_fn=_post_with_one_flaky,
+    )
+    assert man["generation_stats"]["accepted"] == 6
+    assert man["base_urls"] == ["http://127.0.0.1:8096", "http://127.0.0.1:8097"]
+    ep_stats = man["throughput"]["endpoint_stats"]
+    assert ep_stats["http://127.0.0.1:8097"]["errors"] == 1
+    assert ep_stats["http://127.0.0.1:8096"]["ok"] >= 2
+

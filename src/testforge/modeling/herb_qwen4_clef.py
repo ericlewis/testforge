@@ -18,6 +18,7 @@ generation and zero ``lm_head`` computation:
 from __future__ import annotations
 
 import collections
+import gc
 import inspect
 import json
 import math
@@ -107,6 +108,9 @@ class HerbQwen4ClefConfig:
     init_scale: float = 12.0
     max_seq_len: int = 16384
     use_lm_head_residual: bool = False
+    lm_head_mode: str = "full"
+    truncate_num_layers: int | None = None
+    fp32_deltanet_state: bool = False
     alpha_clef_init: float = 0.0
     tau_lm_init: float = 1.0
     use_lora: bool = False
@@ -122,7 +126,7 @@ class HerbQwen4ClefConfig:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
-        for opt_k in ("vision_cal_a", "vision_cal_b", "lora_layer_min"):
+        for opt_k in ("vision_cal_a", "vision_cal_b", "lora_layer_min", "truncate_num_layers"):
             if payload.get(opt_k) is None:
                 payload.pop(opt_k, None)
         return payload
@@ -135,6 +139,16 @@ class HerbQwen4ClefConfig:
             filtered["qsa_layer_indices"] = [int(i) for i in filtered["qsa_layer_indices"]]
         if "lora_target_modules" in filtered and filtered["lora_target_modules"] is not None:
             filtered["lora_target_modules"] = [str(x) for x in filtered["lora_target_modules"]]
+        if "truncate_num_layers" in filtered and filtered["truncate_num_layers"] is not None:
+            filtered["truncate_num_layers"] = int(filtered["truncate_num_layers"])
+        mode = str(filtered.get("lm_head_mode") or "full").strip().lower()
+        if mode not in ("none", "option_slice", "full"):
+            raise ValueError(f"Unsupported lm_head_mode={mode!r}; expected none/option_slice/full")
+        filtered["lm_head_mode"] = mode
+        if mode == "none":
+            filtered["use_lm_head_residual"] = False
+        elif mode == "option_slice":
+            filtered["use_lm_head_residual"] = True
         for req_k in ("cal_a", "cal_b"):
             if req_k in filtered:
                 filtered[req_k] = _norm_cal3(filtered[req_k])
@@ -148,30 +162,37 @@ class HerbQwen4ClefConfig:
         """Infer Qwen4 hooked layer indices, hidden size, Hyper-Connection count, and LoRA defaults."""
         text_cfg = getattr(backbone_config, "text_config", None) or backbone_config
         vis_cfg = getattr(backbone_config, "vision_config", None)
-        num_layers = int(getattr(text_cfg, "num_hidden_layers", 40) or 40)
-        layer_types = list(getattr(text_cfg, "layer_types", []) or [])
+        raw_layers = int(getattr(text_cfg, "num_hidden_layers", 40) or 40)
+        trunc_raw = overrides.get("truncate_num_layers")
+        num_layers = int(trunc_raw) if trunc_raw is not None else raw_layers
+        num_layers = max(1, min(raw_layers, num_layers))
+        layer_types = list(getattr(text_cfg, "layer_types", []) or [])[:num_layers]
         scope = str(overrides.get("hook_layer_scope") or "qsa")
-        hooked_layers = (
-            [int(i) for i in overrides["qsa_layer_indices"]]
-            if overrides.get("qsa_layer_indices") is not None
-            else _resolve_hook_layer_indices(num_layers, layer_types, scope)
-        )
+        if overrides.get("qsa_layer_indices") is not None:
+            hooked_layers = [int(i) for i in overrides["qsa_layer_indices"] if int(i) < num_layers]
+        else:
+            hooked_layers = _resolve_hook_layer_indices(num_layers, layer_types, scope)
         use_lora = bool(overrides.get("use_lora", False))
         lora_min = overrides.get("lora_layer_min")
         if use_lora and lora_min is None:
             lora_min = num_layers // 2
+        lm_mode = str(overrides.get("lm_head_mode") or "full").strip().lower()
         data: dict[str, Any] = {
             "backbone_model_id": str(getattr(backbone_config, "_name_or_path", "") or DEFAULT_QWEN4_MODEL_ID),
             "model_type": str(getattr(backbone_config, "model_type", "qwen4_moe") or "qwen4_moe"),
             "text_hidden_size": int(getattr(text_cfg, "hidden_size", 2048) or 2048),
-            "vision_hidden_size": int(getattr(vis_cfg, "hidden_size", 1152) or 1152),
+            "vision_hidden_size": int(vis_cfg_h := int(getattr(vis_cfg, "hidden_size", 1152) or 1152)),
             "num_hidden_layers": num_layers,
             "qsa_layer_indices": hooked_layers,
             "hook_layer_scope": scope,
             "hc_count": max(1, int(getattr(text_cfg, "hc_count", 1) or 1)),
             "lora_layer_min": lora_min,
+            "lm_head_mode": lm_mode,
         }
+        del vis_cfg_h
         data.update({k: v for k, v in overrides.items() if v is not None})
+        data["num_hidden_layers"] = num_layers
+        data["qsa_layer_indices"] = hooked_layers
         return cls.from_dict(data)
 
 
@@ -575,6 +596,259 @@ def _resolve_lm_head_module(backbone: nn.Module) -> nn.Module | None:
     return None
 
 
+def drop_backbone_lm_head(backbone: nn.Module) -> int:
+    """Physically delete `backbone.lm_head` to eliminate full-vocab memory and compute; return freed params."""
+    lm_head = _resolve_lm_head_module(backbone)
+    freed = sum(int(p.numel()) for p in lm_head.parameters()) if lm_head is not None else 0
+    if hasattr(backbone, "lm_head"):
+        setattr(backbone, "lm_head", None)
+    inner = getattr(backbone, "model", None)
+    if inner is not None and hasattr(inner, "lm_head"):
+        setattr(inner, "lm_head", None)
+    if hasattr(backbone, "set_output_embeddings"):
+        try:
+            backbone.set_output_embeddings(None)
+        except Exception:
+            pass
+    gc.collect()
+    return freed
+
+
+def offload_qwen4_ple_embeddings_to_cpu(backbone: nn.Module) -> tuple[int, int]:
+    """Keep frozen `ngram_embedding` PLE lookup tables on CPU RAM (`0` GPU VRAM) and return `(modules, params)`."""
+    n_mods = 0
+    n_params = 0
+    for _name, mod in backbone.named_modules():
+        emb = getattr(mod, "ngram_embedding", None)
+        if emb is None or not isinstance(emb, nn.Module):
+            continue
+        for p in emb.parameters():
+            p.requires_grad_(False)
+            n_params += int(p.numel())
+        emb.to(device="cpu")
+        n_mods += 1
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return n_mods, n_params
+
+
+def move_qwen4_backbone_to_device(
+    backbone: nn.Module,
+    device: torch.device | str,
+    *,
+    offload_ple_to_cpu: bool = False,
+) -> tuple[int, int]:
+    """Move Qwen4 trunk to `device` while optionally keeping massive `ngram_embedding` tables on CPU RAM."""
+    dev = torch.device(device)
+    if not offload_ple_to_cpu or dev.type == "cpu":
+        backbone.to(dev)
+        return (0, 0)
+    ple_embs: list[tuple[nn.Module, torch.Tensor]] = []
+    n_mods = 0
+    n_params = 0
+    for mod in backbone.modules():
+        emb = getattr(mod, "ngram_embedding", None)
+        if isinstance(emb, nn.Module):
+            for p in emb.parameters():
+                p.requires_grad_(False)
+                n_params += int(p.numel())
+            emb.to(device="cpu")
+            ple_embs.append((mod, emb))
+            setattr(mod, "ngram_embedding", None)
+            n_mods += 1
+    try:
+        backbone.to(dev)
+    finally:
+        for mod, emb in ple_embs:
+            setattr(mod, "ngram_embedding", emb)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return n_mods, n_params
+
+
+def collect_canonical_option_token_ids(
+    tokenizer: Any,
+    extra_token_ids: Iterable[int] = (),
+) -> list[int]:
+    """Collect sorted unique single-token vocabulary IDs for canonical System One options (`A..Z`, `TRUE/FALSE`)."""
+    candidates = [chr(65 + i) for i in range(26)] + [f" {chr(65 + i)}" for i in range(26)]
+    candidates += ["True", "False", " True", " False", "TRUE", "FALSE", "Yes", "No", " Yes", " No"]
+    ids: set[int] = {int(t) for t in extra_token_ids if int(t) >= 0}
+    if hasattr(tokenizer, "encode"):
+        for text in candidates:
+            enc = [int(t) for t in tokenizer.encode(text, add_special_tokens=False)]
+            if len(enc) == 1 and enc[0] >= 0:
+                ids.add(enc[0])
+    return sorted(ids)
+
+
+def extract_option_lm_slice(
+    backbone: nn.Module,
+    token_ids: Sequence[int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Extract FP32 `(slice_token_ids, slice_weight, slice_bias)` strictly for `token_ids` from `lm_head`."""
+    lm_head = _resolve_lm_head_module(backbone)
+    if lm_head is None:
+        raise RuntimeError("Cannot extract option_slice: backbone has no `lm_head`.")
+    weight = getattr(lm_head, "weight", None)
+    if weight is None:
+        raise RuntimeError(f"lm_head {type(lm_head).__name__} has no `.weight` parameter.")
+    vocab_sz = int(weight.shape[0])
+    clean_ids = sorted({int(t) for t in token_ids if 0 <= int(t) < vocab_sz})
+    if not clean_ids:
+        raise ValueError("extract_option_lm_slice resolved 0 valid option token IDs.")
+    idx_t = torch.tensor(clean_ids, dtype=torch.long, device=weight.device)
+    w_slice = weight.detach().index_select(0, idx_t).float().cpu().contiguous()
+    bias = getattr(lm_head, "bias", None)
+    b_slice = bias.detach().index_select(0, idx_t).float().cpu().contiguous() if bias is not None else None
+    return torch.tensor(clean_ids, dtype=torch.long), w_slice, b_slice
+
+
+def compute_option_logprobs_from_slice(
+    hidden_vecs: torch.Tensor,
+    option_token_ids: torch.Tensor,
+    opt_mask: torch.Tensor,
+    slice_token_ids: torch.Tensor,
+    slice_weight: torch.Tensor,
+    slice_bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute option logits `z_lm` (`[Q, K_max]`) strictly from compact sliced `lm_head` rows (`0` 248K matmul)."""
+    dev = hidden_vecs.device
+    q_count = int(hidden_vecs.shape[0])
+    max_k = int(opt_mask.shape[1])
+    if q_count == 0:
+        return torch.zeros((0, max_k), dtype=torch.float32, device=dev)
+    w = slice_weight.to(device=dev, dtype=torch.float32)
+    b = slice_bias.to(device=dev, dtype=torch.float32) if slice_bias is not None else None
+    slice_logits = hidden_vecs.float() @ w.t()
+    if b is not None:
+        slice_logits = slice_logits + b.unsqueeze(0)
+    # Normalize over the active slice only for numerical stability; constant offset cancels identically in softmax / log-odds.
+    slice_lp = slice_logits - torch.logsumexp(slice_logits, dim=-1, keepdim=True)
+
+    id_to_col = {int(tid): col for col, tid in enumerate(slice_token_ids.tolist())}
+    toks = option_token_ids.to(device="cpu", dtype=torch.long)
+    if toks.ndim == 2:
+        toks = toks.unsqueeze(-1)
+    k_tok = min(max_k, int(toks.shape[1]))
+    n_var = int(toks.shape[2])
+    mapped = torch.full((q_count, k_tok, n_var), -1, dtype=torch.long)
+    tok_list = toks[:, :k_tok, :].tolist()
+    for qi in range(q_count):
+        for oi in range(k_tok):
+            for vi in range(n_var):
+                col = id_to_col.get(int(tok_list[qi][oi][vi]))
+                if col is not None:
+                    mapped[qi, oi, vi] = col
+    mapped = mapped.to(device=dev)
+    valid_var = mapped >= 0
+    safe_cols = mapped.clamp(min=0, max=max(0, int(slice_lp.shape[-1]) - 1))
+    gathered = torch.gather(
+        slice_lp.unsqueeze(1).unsqueeze(2).expand(q_count, k_tok, n_var, int(slice_lp.shape[-1])),
+        dim=-1,
+        index=safe_cols.unsqueeze(-1),
+    ).squeeze(-1)
+    gathered = gathered.masked_fill(~valid_var, -1e9)
+    opt_lp_raw = torch.logsumexp(gathered, dim=-1)
+    has_any_var = valid_var.any(dim=-1)
+
+    out = torch.full((q_count, max_k), -1e9, dtype=torch.float32, device=dev)
+    for qi in range(q_count):
+        k_valid = int(opt_mask[qi].sum().item())
+        if k_valid > 0:
+            kk = min(k_valid, k_tok)
+            vals = opt_lp_raw[qi, :kk]
+            out[qi, :kk] = torch.where(has_any_var[qi, :kk], vals, vals.new_full((kk,), -1e9))
+        elif k_tok >= 2 and bool(has_any_var[qi, 0].item()) and bool(has_any_var[qi, 1].item()):
+            out[qi, 0] = opt_lp_raw[qi, 0] - opt_lp_raw[qi, 1]
+    return out
+
+
+def truncate_qwen4_backbone_layers(backbone: nn.Module, num_layers: int) -> list[str]:
+    """Truncate Qwen4 decoder layers to `layers[:num_layers]`, update config metadata, and free pruned VRAM."""
+    trunk = resolve_qwen4_model_trunk(backbone)
+    lm = trunk.language_model
+    layers = resolve_qwen4_text_layers(backbone)
+    keep = max(1, int(num_layers))
+    if keep > len(layers):
+        raise ValueError(f"Cannot truncate {len(layers)} layers to {keep}")
+    if keep < len(layers):
+        lm.layers = nn.ModuleList(list(layers)[:keep])
+    kept_types: list[str] = []
+    for holder in (backbone, trunk, lm):
+        cfg = getattr(holder, "config", None)
+        if cfg is None:
+            continue
+        text_cfg = getattr(cfg, "text_config", None)
+        for sub_cfg in (cfg, text_cfg):
+            if sub_cfg is None:
+                continue
+            if hasattr(sub_cfg, "num_hidden_layers"):
+                sub_cfg.num_hidden_layers = keep
+            lt = getattr(sub_cfg, "layer_types", None)
+            if isinstance(lt, (list, tuple)):
+                trimmed = list(lt)[:keep]
+                sub_cfg.layer_types = trimmed
+                if not kept_types:
+                    kept_types = [str(x) for x in trimmed]
+    gc.collect()
+    return kept_types
+
+
+def enable_fp32_deltanet_state(backbone: nn.Module, *, cast_weights: bool = True) -> int:
+    """Wrap GatedDeltaNet linear-attention layers so conv/recurrent state and scan execute in FP32."""
+    layers = resolve_qwen4_text_layers(backbone)
+    wrapped = 0
+    for layer in layers:
+        for _name, mod in layer.named_modules():
+            is_gdn = "gateddeltanet" in type(mod).__name__.lower() or (
+                hasattr(mod, "in_proj_qkv") and hasattr(mod, "conv1d")
+            )
+            if not is_gdn or getattr(mod, "_herb_fp32_state_wrapped", False):
+                continue
+            if cast_weights:
+                has_nonfloat = any(not p.is_floating_point() for p in mod.parameters())
+                if not has_nonfloat:
+                    mod.float()
+            orig_fwd = mod.forward
+
+            def _fp32_fwd(*args: Any, _orig=orig_fwd, _mod=mod, **kwargs: Any) -> Any:
+                h_in = args[0] if args else kwargs.get("hidden_states")
+                orig_dtype = h_in.dtype if isinstance(h_in, torch.Tensor) else torch.bfloat16
+                cache_obj = kwargs.get("cache") or kwargs.get("past_key_values")
+                lidx = getattr(_mod, "layer_idx", None)
+                if cache_obj is not None and lidx is not None and hasattr(cache_obj, "layers") and lidx < len(cache_obj.layers):
+                    clayer = cache_obj.layers[lidx]
+                    for attr_name in ("conv_states", "recurrent_states"):
+                        st_obj = getattr(clayer, attr_name, None)
+                        if isinstance(st_obj, list):
+                            for si, st_val in enumerate(st_obj):
+                                if isinstance(st_val, torch.Tensor) and st_val.is_floating_point() and st_val.dtype != torch.float32:
+                                    st_obj[si] = st_val.float()
+                        elif isinstance(st_obj, dict):
+                            for si, st_val in list(st_obj.items()):
+                                if si == 0 and isinstance(st_val, torch.Tensor) and st_val.is_floating_point() and st_val.dtype != torch.float32:
+                                    st_obj[si] = st_val.float()
+                new_args = tuple(a.float() if isinstance(a, torch.Tensor) and a.is_floating_point() else a for a in args)
+                new_kwargs = dict(kwargs)
+                if isinstance(new_kwargs.get("hidden_states"), torch.Tensor):
+                    new_kwargs["hidden_states"] = new_kwargs["hidden_states"].float()
+                dev_type = h_in.device.type if isinstance(h_in, torch.Tensor) else "cpu"
+                with torch.autocast(device_type=dev_type, enabled=False):
+                    out = _orig(*new_args, **new_kwargs)
+                if isinstance(out, tuple):
+                    first = out[0].to(dtype=orig_dtype) if isinstance(out[0], torch.Tensor) else out[0]
+                    return (first, *out[1:])
+                return out.to(dtype=orig_dtype) if isinstance(out, torch.Tensor) else out
+
+            mod.forward = _fp32_fwd  # type: ignore[method-assign]
+            mod._herb_fp32_state_wrapped = True
+            wrapped += 1
+    return wrapped
+
+
 def _format_qwen4_state_text(state: Any) -> str:
     """Format a row's `state` identically to Qwen4 zero-shot `format_state_text` (leaves EG2 untouched)."""
     if state is None or state == "" or state == {}:
@@ -694,6 +968,9 @@ class HerbQwen4Clef(nn.Module):
         self,
         backbone: nn.Module,
         config: HerbQwen4ClefConfig | None = None,
+        *,
+        tokenizer: Any = None,
+        drop_lm_head_if_none: bool = True,
     ) -> None:
         super().__init__()
         self.backbone = backbone
@@ -706,6 +983,13 @@ class HerbQwen4Clef(nn.Module):
             if config is not None
             else HerbQwen4ClefConfig.from_backbone_config(getattr(backbone, "config", object()))
         )
+
+        if self.config.truncate_num_layers is not None:
+            truncate_qwen4_backbone_layers(self.backbone, int(self.config.truncate_num_layers))
+            self.config.qsa_layer_indices = [
+                int(i) for i in self.config.qsa_layer_indices if int(i) < int(self.config.truncate_num_layers)
+            ]
+
         layers = resolve_qwen4_text_layers(self.backbone)
         if not self.config.qsa_layer_indices:
             raise ValueError("qsa_layer_indices cannot be empty")
@@ -713,6 +997,25 @@ class HerbQwen4Clef(nn.Module):
             raise ValueError(
                 f"qsa_layer_indices {self.config.qsa_layer_indices} out of range for {len(layers)} layers"
             )
+
+        self.fp32_deltanet_wrapped = 0
+        if self.config.fp32_deltanet_state:
+            self.fp32_deltanet_wrapped = enable_fp32_deltanet_state(self.backbone)
+
+        self.register_buffer("option_lm_token_ids", None, persistent=False)
+        self.register_buffer("option_lm_weight", None, persistent=False)
+        self.register_buffer("option_lm_bias", None, persistent=False)
+        self.register_buffer("teacher_lm_token_ids", None, persistent=False)
+        self.register_buffer("teacher_lm_weight", None, persistent=False)
+        self.register_buffer("teacher_lm_bias", None, persistent=False)
+
+        if self.config.lm_head_mode == "option_slice" and tokenizer is not None and _resolve_lm_head_module(self.backbone) is not None:
+            tids = collect_canonical_option_token_ids(tokenizer)
+            tok_t, w_t, b_t = extract_option_lm_slice(self.backbone, tids)
+            self.set_option_lm_slice(tok_t, w_t, b_t)
+            drop_backbone_lm_head(self.backbone)
+        elif self.config.lm_head_mode == "none" and drop_lm_head_if_none:
+            drop_backbone_lm_head(self.backbone)
 
         self.adapted_lora_modules: list[str] = []
         if self.config.use_lora:
@@ -752,6 +1055,80 @@ class HerbQwen4Clef(nn.Module):
         else:
             self.register_parameter("alpha_clef", None)
             self.register_parameter("tau_lm", None)
+
+    def set_option_lm_slice(
+        self,
+        token_ids: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        teacher_only: bool = False,
+    ) -> None:
+        """Attach compact option-token lm_head slice weights (optionally strictly for KL teacher targets)."""
+        dev = self.device if hasattr(self, "head") else weight.device
+        t_t = token_ids.to(device=dev, dtype=torch.long).contiguous()
+        w_t = weight.to(device=dev, dtype=torch.float32).contiguous()
+        b_t = bias.to(device=dev, dtype=torch.float32).contiguous() if bias is not None else None
+        if teacher_only:
+            self.teacher_lm_token_ids = t_t
+            self.teacher_lm_weight = w_t
+            self.teacher_lm_bias = b_t
+        else:
+            self.option_lm_token_ids = t_t
+            self.option_lm_weight = w_t
+            self.option_lm_bias = b_t
+
+    def _has_active_lm_reader(self) -> bool:
+        return (self.option_lm_weight is not None and self.option_lm_token_ids is not None) or (
+            _resolve_lm_head_module(self.backbone) is not None
+        )
+
+    def _has_teacher_lm_slice(self) -> bool:
+        return self.teacher_lm_weight is not None and self.teacher_lm_token_ids is not None
+
+    def _score_hidden_with_lm_or_slice(
+        self,
+        h_vecs: torch.Tensor,
+        option_token_ids: torch.Tensor,
+        opt_mask: torch.Tensor,
+        qt: torch.Tensor,
+        *,
+        teacher_only: bool = False,
+    ) -> torch.Tensor:
+        """Compute canonical option logprobs via compact `option_slice` or full `lm_head`."""
+        head_dev = qt.device
+        if int(h_vecs.shape[0]) == 0:
+            return torch.zeros_like(opt_mask, dtype=torch.float32, device=head_dev)
+        if teacher_only:
+            assert self.teacher_lm_token_ids is not None and self.teacher_lm_weight is not None
+            return compute_option_logprobs_from_slice(
+                h_vecs.detach().to(device=head_dev),
+                option_token_ids.to(device=head_dev),
+                opt_mask,
+                self.teacher_lm_token_ids,
+                self.teacher_lm_weight,
+                self.teacher_lm_bias,
+            )
+        if self.option_lm_weight is not None and self.option_lm_token_ids is not None:
+            return compute_option_logprobs_from_slice(
+                h_vecs.detach().to(device=head_dev),
+                option_token_ids.to(device=head_dev),
+                opt_mask,
+                self.option_lm_token_ids,
+                self.option_lm_weight,
+                self.option_lm_bias,
+            )
+        lm_head = _resolve_lm_head_module(self.backbone)
+        if lm_head is None:
+            raise RuntimeError("use_lm_head_residual=True requires backbone lm_head or option_slice weights")
+        with torch.no_grad():
+            vocab_logits = lm_head(h_vecs.detach())
+        return compute_option_logprobs_from_vocab_logits(
+            vocab_logits.to(device=head_dev),
+            option_token_ids.to(device=head_dev),
+            opt_mask,
+            qt,
+        )
 
     def train(self, mode: bool = True) -> "HerbQwen4Clef":
         """Toggle head & LoRA train/eval while keeping the frozen base backbone in eval mode."""
@@ -893,11 +1270,10 @@ class HerbQwen4Clef(nn.Module):
         option_token_ids: torch.Tensor,
         opt_mask: torch.Tensor,
         qt: torch.Tensor,
+        *,
+        teacher_only: bool = False,
     ) -> torch.Tensor:
-        """Compute canonical option logprobs `z_lm` strictly at `Q` anchor positions via frozen `lm_head`."""
-        lm_head = _resolve_lm_head_module(self.backbone)
-        if lm_head is None:
-            raise RuntimeError("use_lm_head_residual=True requires backbone lm_head or get_output_embeddings()")
+        """Compute canonical option logprobs `z_lm` strictly at `Q` anchor positions."""
         head_dev = qt.device
         q_count = len(anchor_positions)
         if q_count == 0:
@@ -906,13 +1282,8 @@ class HerbQwen4Clef(nn.Module):
             [last_hidden[int(ri), int(pos)] for ri, pos in zip(row_indices, anchor_positions)],
             dim=0,
         )
-        with torch.no_grad():
-            vocab_logits = lm_head(h_vecs.detach())
-        return compute_option_logprobs_from_vocab_logits(
-            vocab_logits.to(device=head_dev),
-            option_token_ids.to(device=head_dev),
-            opt_mask,
-            qt,
+        return self._score_hidden_with_lm_or_slice(
+            h_vecs, option_token_ids, opt_mask, qt, teacher_only=teacher_only
         )
 
     def _finalize_residual_fusion(
@@ -928,6 +1299,16 @@ class HerbQwen4Clef(nn.Module):
         """Fuse residual `lm_head` logprobs with Clef logits: `z = tau_lm * z_lm + alpha_clef * z_clef`."""
         z_clef = res["logits"]
         res["clef_logits"] = z_clef
+        if (
+            self._has_teacher_lm_slice()
+            and option_token_ids is not None
+            and last_hidden is not None
+        ):
+            r_idx_t = row_indices if row_indices is not None else [0] * int(z_clef.shape[0])
+            a_pos_t = anchor_positions if anchor_positions is not None else [int(last_hidden.shape[1]) - 1] * int(z_clef.shape[0])
+            res["teacher_lm_logits"] = self._extract_lm_logits_at_anchors(
+                last_hidden, r_idx_t, a_pos_t, option_token_ids, res["opt_mask"], res["q_types"], teacher_only=True
+            )
         if not self.config.use_lm_head_residual:
             return res
 
@@ -949,7 +1330,7 @@ class HerbQwen4Clef(nn.Module):
         q_num_opts = res["q_num_opts"]
         active_slots = opt_mask.clone()
         is_noul = q_num_opts == 0
-        if bool(is_noul.any()):
+        if bool(is_noul.any()) and int(active_slots.shape[1]) > 0:
             active_slots[is_noul, 0] = True
 
         # Rows with incomplete single-token lm_head coverage (e.g. k > 26 multi-token options)
@@ -1027,7 +1408,8 @@ class HerbQwen4Clef(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Score 1q or shared-state multi-question decisions in FP32 with optional residual `lm_head`."""
         need_lh = bool(self.config.use_lm_head_residual and lm_logits is None and option_token_ids is not None)
-        if need_lh:
+        need_teacher = bool(self._has_teacher_lm_slice() and option_token_ids is not None)
+        if need_lh or need_teacher:
             qsa_taps, _, _, last_hidden = self.forward_backbone_qsa_cached(
                 model_inputs, use_cache=False, cache=None, capture_last_hidden=True
             )
@@ -1099,14 +1481,15 @@ class HerbQwen4Clef(nn.Module):
             return self._score_pooled_questions([], [], torch.zeros((0,), dtype=torch.long, device=head_dev))
 
         need_lh = bool(self.config.use_lm_head_residual and lm_logits is None and option_token_ids is not None)
-        lm_head = _resolve_lm_head_module(self.backbone) if need_lh else None
+        need_teacher = bool(self._has_teacher_lm_slice() and option_token_ids is not None)
+        capture_lh = bool(need_lh or need_teacher)
         q_vecs_list: list[torch.Tensor] = []
         o_vecs_list: list[torch.Tensor] = []
         qt_chunks: list[torch.Tensor] = []
         anchor_h_list: list[torch.Tensor] = []
         global_qi = 0
         for b in batches:
-            if need_lh:
+            if capture_lh:
                 qsa_taps, _, _, last_hidden = self.forward_backbone_qsa_cached(
                     b["model_inputs"], use_cache=False, cache=None, capture_last_hidden=True
                 )
@@ -1128,7 +1511,7 @@ class HerbQwen4Clef(nn.Module):
                     qv, ov = self._pool_question_from_row_taps(row_taps, q_spans[qi], o_spans[qi], row_qt)
                     q_vecs_list.append(qv)
                     o_vecs_list.append(ov)
-                    if need_lh and last_hidden is not None:
+                    if capture_lh and last_hidden is not None:
                         o_s = list(o_spans[qi])
                         b_anchors = b.get("anchor_positions")
                         if anchor_positions is not None:
@@ -1141,15 +1524,15 @@ class HerbQwen4Clef(nn.Module):
                     global_qi += 1
         qt_all = torch.cat(qt_chunks, dim=0) if qt_chunks else torch.zeros((0,), dtype=torch.long, device=head_dev)
         res = self._score_pooled_questions(q_vecs_list, o_vecs_list, qt_all)
+        h_stacked = torch.stack(anchor_h_list, dim=0) if anchor_h_list else None
+        if need_teacher and h_stacked is not None and option_token_ids is not None:
+            res["teacher_lm_logits"] = self._score_hidden_with_lm_or_slice(
+                h_stacked, option_token_ids, res["opt_mask"], res["q_types"], teacher_only=True
+            )
         z_lm_resolved = lm_logits
-        if need_lh and lm_head is not None and anchor_h_list and option_token_ids is not None:
-            with torch.no_grad():
-                vocab_logits = lm_head(torch.stack(anchor_h_list, dim=0).detach())
-            z_lm_resolved = compute_option_logprobs_from_vocab_logits(
-                vocab_logits.to(device=head_dev),
-                option_token_ids.to(device=head_dev),
-                res["opt_mask"],
-                res["q_types"],
+        if need_lh and self._has_active_lm_reader() and h_stacked is not None and option_token_ids is not None:
+            z_lm_resolved = self._score_hidden_with_lm_or_slice(
+                h_stacked, option_token_ids, res["opt_mask"], res["q_types"], teacher_only=False
             )
         return self._finalize_residual_fusion(res, lm_logits=z_lm_resolved)
 
@@ -1238,20 +1621,22 @@ class HerbQwen4Clef(nn.Module):
                     merged_in = suf_in
                     qs_abs = question_spans[qi]
                     os_abs = list(option_spans[qi])
-                built.append(
-                    {
-                        "model_inputs": merged_in,
-                        "question_spans": [qs_abs],
-                        "option_spans": [os_abs],
-                        "q_types": qt[qi : qi + 1],
-                        "row_indices": [0],
-                    }
-                )
+                built_item: dict[str, Any] = {
+                    "model_inputs": merged_in,
+                    "question_spans": [qs_abs],
+                    "option_spans": [os_abs],
+                    "q_types": qt[qi : qi + 1],
+                    "row_indices": [0],
+                }
+                if anchor_positions is not None and qi < len(anchor_positions):
+                    shift = l_prefix if (l_prefix > 0 and pref_ids is not None) else 0
+                    built_item["anchor_positions"] = [int(anchor_positions[qi]) + shift]
+                built.append(built_item)
             res_fb = self.forward_independent(
                 built,
                 lm_logits=lm_logits,
                 option_token_ids=option_token_ids,
-                anchor_positions=anchor_positions,
+                anchor_positions=None,
             )
         res_fb["prefix_tokens"] = 0
         res_fb["cache_fallback"] = True
@@ -1667,7 +2052,8 @@ class HerbQwen4Clef(nn.Module):
             batched_call["mm_token_type_ids"] = b_mm_ids
 
         need_lh = bool(self.config.use_lm_head_residual and lm_logits is None and option_token_ids is not None)
-        if need_lh:
+        need_teacher = bool(self._has_teacher_lm_slice() and option_token_ids is not None)
+        if need_lh or need_teacher:
             suf_taps, _, _, last_hidden = self.forward_backbone_qsa_cached(
                 batched_call, use_cache=True, cache=batched_cache, capture_last_hidden=True
             )
@@ -1802,6 +2188,11 @@ def save_qwen4_clef_checkpoint(
         sd["alpha_clef"] = model.alpha_clef.detach().float().cpu().contiguous()
     if model.tau_lm is not None:
         sd["tau_lm"] = model.tau_lm.detach().float().cpu().contiguous()
+    if model.config.lm_head_mode == "option_slice" and model.option_lm_token_ids is not None and model.option_lm_weight is not None:
+        sd["option_lm.token_ids"] = model.option_lm_token_ids.detach().long().cpu().contiguous()
+        sd["option_lm.weight"] = model.option_lm_weight.detach().float().cpu().contiguous()
+        if model.option_lm_bias is not None:
+            sd["option_lm.bias"] = model.option_lm_bias.detach().float().cpu().contiguous()
     for mod_name, lora_mod in _iter_lora_modules(model.backbone):
         sd[f"lora.{mod_name}.lora_A"] = lora_mod.lora_A.detach().float().cpu().contiguous()
         sd[f"lora.{mod_name}.lora_B"] = lora_mod.lora_B.detach().float().cpu().contiguous()
@@ -1835,10 +2226,11 @@ def load_qwen4_clef_checkpoint(
         )
         backbone.to(device)
 
-    model = HerbQwen4Clef(backbone=backbone, config=cfg)
+    model = HerbQwen4Clef(backbone=backbone, config=cfg, drop_lm_head_if_none=(cfg.lm_head_mode in ("none", "option_slice")))
     raw_sd = load_file(str(cdir / QWEN4_CLEF_HEAD_FILENAME), device="cpu")
     head_sd: dict[str, torch.Tensor] = {}
     lora_sd: dict[str, torch.Tensor] = {}
+    opt_lm_sd: dict[str, torch.Tensor] = {}
     for k, v in raw_sd.items():
         if k == "alpha_clef":
             if model.alpha_clef is not None:
@@ -1848,6 +2240,8 @@ def load_qwen4_clef_checkpoint(
             if model.tau_lm is not None:
                 with torch.no_grad():
                     model.tau_lm.copy_(v.to(device=model.tau_lm.device, dtype=torch.float32))
+        elif k.startswith("option_lm."):
+            opt_lm_sd[k[len("option_lm."):]] = v
         elif k.startswith("lora."):
             lora_sd[k[5:]] = v
         else:
@@ -1855,6 +2249,9 @@ def load_qwen4_clef_checkpoint(
 
     model.head.load_state_dict(head_sd, strict=True)
     model.head.to(device=device, dtype=torch.float32)
+    if opt_lm_sd and "token_ids" in opt_lm_sd and "weight" in opt_lm_sd:
+        model.set_option_lm_slice(opt_lm_sd["token_ids"], opt_lm_sd["weight"], opt_lm_sd.get("bias"))
+        drop_backbone_lm_head(model.backbone)
     if model.alpha_clef is not None:
         model.alpha_clef.data = model.alpha_clef.data.to(device=device, dtype=torch.float32)
     if model.tau_lm is not None:
@@ -2707,8 +3104,15 @@ __all__ = [
     "build_shared_state_isolated_inputs",
     "build_shared_state_isolated_position_ids",
     "clone_qwen4_cache",
+    "collect_canonical_option_token_ids",
+    "compute_option_logprobs_from_slice",
     "compute_option_logprobs_from_vocab_logits",
+    "drop_backbone_lm_head",
+    "enable_fp32_deltanet_state",
+    "extract_option_lm_slice",
     "load_qwen4_clef_checkpoint",
+    "move_qwen4_backbone_to_device",
+    "offload_qwen4_ple_embeddings_to_cpu",
     "prepare_qwen4_decision_batch",
     "prepare_qwen4_shared_prefix_row",
     "prepare_qwen4_shared_state_isolated_row",

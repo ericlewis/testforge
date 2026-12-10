@@ -1,0 +1,86 @@
+{
+  "arch_breakdown": {
+    "total_params": 55964637040,
+    "lm_head_params": 508559360,
+    "ple_total_params": 20501487616,
+    "ple_ngram_embedding_params": 20480458752,
+    "num_hidden_layers": 40,
+    "ple_layer_ids": [
+      2
+    ]
+  },
+  "option_slice_vs_full_parity": {
+    "noul_max_prob_diff": 0.0,
+    "choice_max_prob_diff": 4.4374019125825725e-08
+  },
+  "latency_and_vram": [
+    {
+      "label": "L40_option_slice",
+      "param_counts": {
+        "backbone_total": 55456077680,
+        "backbone_trainable": 0,
+        "backbone_base_trainable": 0,
+        "backbone_lora_trainable": 0,
+        "head_trainable": 8188845
+      },
+      "1q_p50_ms": 101.13,
+      "1q_ms_per_q": 101.13,
+      "4q_fork_p50_ms": 212.81,
+      "4q_fork_ms_per_q": 53.2,
+      "10q_fork_p50_ms": 220.21,
+      "10q_fork_ms_per_q": 22.02,
+      "peak_vram_mb": 111748.2
+    },
+    {
+      "label": "L40_none",
+      "param_counts": {
+        "backbone_total": 55456077680,
+        "backbone_trainable": 0,
+        "backbone_base_trainable": 0,
+        "backbone_lora_trainable": 0,
+        "head_trainable": 8209353
+      },
+      "1q_p50_ms": 101.38,
+      "1q_ms_per_q": 101.38,
+      "4q_fork_p50_ms": 212.27,
+      "4q_fork_ms_per_q": 53.07,
+      "10q_fork_p50_ms": 221.33,
+      "10q_fork_ms_per_q": 22.13,
+      "peak_vram_mb": 111314.0
+    },
+    {
+      "label": "L24_none",
+      "param_counts": {
+        "backbone_total": 41857974896,
+        "backbone_trainable": 0,
+        "backbone_base_trainable": 0,
+        "backbone_lora_trainable": 0,
+        "head_trainable": 8180639
+      },
+      "1q_p50_ms": 61.08,
+      "1q_ms_per_q": 61.08,
+      "4q_fork_p50_ms": 130.28,
+      "4q_fork_ms_per_q": 32.57,
+      "10q_fork_p50_ms": 131.35,
+      "10q_fork_ms_per_q": 13.13,
+      "peak_vram_mb": 82594.0
+    },
+    {
+      "label": "L20_none",
+      "param_counts": {
+        "backbone_total": 38458449200,
+        "backbone_trainable": 0,
+        "backbone_base_trainable": 0,
+        "backbone_lora_trainable": 0,
+        "head_trainable": 8178588
+      },
+      "1q_p50_ms": 52.91,
+      "1q_ms_per_q": 52.91,
+      "4q_fork_p50_ms": 110.03,
+      "4q_fork_ms_per_q": 27.51,
+      "10q_fork_p50_ms": 112.62,
+      "10q_fork_ms_per_q": 11.26,
+      "peak_vram_mb": 75223.3
+    }
+  ]
+}

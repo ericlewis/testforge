@@ -3800,6 +3800,293 @@ def test_herb_pro_v2_score_answer_normalization_preserves_calibration() -> None:
     assert cal["n_subquestions"] == 1 and cal["accuracy"] == 1.0
 
 
+def test_qwen4_lm_head_none_option_slice_parity_and_truncation(tmp_path: Path) -> None:
+    from testforge.modeling.herb_qwen4_clef import (
+        collect_canonical_option_token_ids,
+        extract_option_lm_slice,
+    )
+
+    torch.manual_seed(42)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=12, hc_count=4)
+    proc = _MockQwen4Processor()
+    tok = proc.tokenizer
+
+    # 1. Compare full 248K-style lm_head vs 100KB option_slice on identical inputs
+    bb_full = _ToyQwen4ForConditionalGeneration(cfg_bb, vocab_size=512)
+    bb_slice = _ToyQwen4ForConditionalGeneration(cfg_bb, vocab_size=512)
+    bb_slice.load_state_dict(bb_full.state_dict())
+
+    cfg_full = HerbQwen4ClefConfig.from_backbone_config(
+        bb_full.config,
+        lm_head_mode="full",
+        use_lm_head_residual=True,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        prompt_style="zero_shot_shared",
+    )
+    cfg_slice = HerbQwen4ClefConfig.from_backbone_config(
+        bb_slice.config,
+        lm_head_mode="option_slice",
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        prompt_style="zero_shot_shared",
+    )
+    m_full = HerbQwen4Clef(backbone=bb_full, config=cfg_full, tokenizer=tok).eval()
+    m_slice = HerbQwen4Clef(backbone=bb_slice, config=cfg_slice, tokenizer=tok).eval()
+    m_slice.head.load_state_dict(m_full.head.state_dict())
+
+    # option_slice must physically delete backbone.lm_head and only keep compact canonical rows
+    assert getattr(m_slice.backbone, "lm_head", None) is None
+    assert m_slice.option_lm_weight is not None
+    assert int(m_slice.option_lm_weight.shape[0]) <= 128
+
+    rows_test = [
+        {
+            "state": "Inventory status check.",
+            "questions": [
+                {
+                    "qid": "q_choice",
+                    "question": "Pick tier?",
+                    "options": {"a": "Low", "b": "Med", "c": "High"},
+                    "kind": "choice",
+                },
+                {
+                    "qid": "q_noul",
+                    "question": "Is active?",
+                    "options": {"false": "No", "true": "Yes"},
+                    "kind": "noul",
+                },
+            ],
+        }
+    ]
+    batch = prepare_qwen4_decision_batch(proc, rows_test, prompt_style="zero_shot_shared")
+    tids = build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
+    assert tids is not None
+
+    with torch.no_grad():
+        out_f = m_full(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=tids,
+        )
+        out_s = m_slice(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=tids,
+        )
+
+    # Choice & noul normalized posteriors (softmax) must match < 1e-5
+    p_full_c = torch.softmax(out_f["logits"][0, out_f["opt_mask"][0]], dim=-1)
+    p_slice_c = torch.softmax(out_s["logits"][0, out_s["opt_mask"][0]], dim=-1)
+    assert torch.allclose(p_full_c, p_slice_c, atol=1e-5)
+    p_full_n = torch.softmax(out_f["logits"][1, out_f["opt_mask"][1]], dim=-1)
+    p_slice_n = torch.softmax(out_s["logits"][1, out_s["opt_mask"][1]], dim=-1)
+    assert torch.allclose(p_full_n, p_slice_n, atol=1e-5)
+
+    # Save / reload roundtrip keeps backbone.lm_head deleted and preserves option_slice exactness
+    ckpt_s = tmp_path / "ckpt_slice"
+    save_qwen4_clef_checkpoint(m_slice, ckpt_s)
+    bb_reload = _ToyQwen4ForConditionalGeneration(_ToyQwen4Config(hidden_size=24, num_hidden_layers=12, hc_count=4), vocab_size=512)
+    bb_reload.model.load_state_dict(bb_full.model.state_dict())
+    m_rel, _ = load_qwen4_clef_checkpoint(ckpt_s, backbone=bb_reload)
+    assert getattr(m_rel.backbone, "lm_head", None) is None
+    with torch.no_grad():
+        out_r = m_rel(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=tids,
+        )
+    assert torch.allclose(
+        torch.softmax(out_r["logits"][0, out_r["opt_mask"][0]], dim=-1),
+        p_slice_c,
+        atol=1e-6,
+    )
+
+    # 2. Pure lm_head_mode="none" + training-only teacher slice + layer truncation (12 -> 8 layers)
+    bb_trunc = _ToyQwen4ForConditionalGeneration(_ToyQwen4Config(hidden_size=24, num_hidden_layers=12, hc_count=4), vocab_size=512)
+    tids_can = collect_canonical_option_token_ids(tok)
+    teacher_slice = extract_option_lm_slice(bb_trunc, tids_can)
+    cfg_trunc = HerbQwen4ClefConfig.from_backbone_config(
+        bb_trunc.config,
+        lm_head_mode="none",
+        truncate_num_layers=8,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        prompt_style="zero_shot_shared",
+    )
+    assert cfg_trunc.qsa_layer_indices == [3, 7]
+    m_trunc = HerbQwen4Clef(backbone=bb_trunc, config=cfg_trunc).eval()
+    assert getattr(m_trunc.backbone, "lm_head", None) is None
+    assert len(m_trunc.backbone.model.language_model.layers) == 8
+    assert m_trunc.backbone.config.text_config.num_hidden_layers == 8
+
+    # Attach teacher_only slice during training -> emits teacher_lm_logits without saving option_lm in ckpt
+    m_trunc.set_option_lm_slice(*teacher_slice, teacher_only=True)
+    with torch.no_grad():
+        out_t = m_trunc(
+            model_inputs=batch["model_inputs"],
+            question_spans=batch["question_spans"],
+            option_spans=batch["option_spans"],
+            q_types=batch["q_types"],
+            row_indices=batch["row_indices"],
+            option_token_ids=tids,
+        )
+    assert "teacher_lm_logits" in out_t
+    ckpt_n = tmp_path / "ckpt_none"
+    save_qwen4_clef_checkpoint(m_trunc, ckpt_n)
+    from safetensors.torch import load_file
+    saved_sd = load_file(str(ckpt_n / "herb_qwen4_clef_head.safetensors"))
+    assert not any(k.startswith("option_lm.") for k in saved_sd)
+
+    # Verify eval_qwen4_clef_fixed1k paired control handles lm_head_mode="none" cleanly without crashing
+    from eval_qwen4_clef_fixed1k import _run_after_fixed1k_and_rwv2, unadapted_clef_control
+    with unadapted_clef_control(m_trunc) as ctrl_none:
+        assert ctrl_none.alpha_clef is None
+    none_eval = _run_after_fixed1k_and_rwv2(
+        m_trunc,
+        proc,
+        [{
+            "_evaluation": {"run_id": "none_r1", "dataset": "BANKING77", "catalog_id": 1},
+            "state": {"topic": "billing"},
+            "questions": {"q_c": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}}},
+            "expected": {"q_c": "a"},
+        }],
+        [],
+        device=torch.device("cpu"),
+        max_seq_len=1024,
+        batch_size=1,
+        out_dir=tmp_path / "none_eval",
+        suite_dir=None,
+        di_src_dir=None,
+        eval_packing_mode="independent",
+        include_paired_control=True,
+    )
+    assert none_eval["fixed1k"]["paired_control_vs_trained"]["status"] == "skipped"
+
+
+def test_qwen4_fp32_deltanet_and_prefix_fork_abc_gate() -> None:
+    import verify_qwen4_prefix_fork_abc as vabc
+
+    torch.manual_seed(11)
+    cfg_bb = _ToyQwen4Config(hidden_size=24, num_hidden_layers=8, hc_count=4)
+    bb = _HybridCausalQwen4ForConditionalGeneration(cfg_bb)
+    cfg = HerbQwen4ClefConfig.from_backbone_config(
+        bb.config,
+        lm_head_mode="option_slice",
+        fp32_deltanet_state=True,
+        head_width=24,
+        sab_heads=4,
+        sab_ffn=48,
+        prompt_style="zero_shot_shared",
+    )
+    proc = _MockQwen4Processor()
+    model = HerbQwen4Clef(backbone=bb, config=cfg, tokenizer=proc.tokenizer).eval()
+    rep = vabc.run_prefix_fork_abc_gate(
+        model,
+        proc,
+        prefix_lengths=(63, 64, 65),
+        chunk_alignments=(64, 0),
+        logit_tol=1e-3,
+        prob_tol=1e-4,
+    )
+    assert rep["all_cache_immutable"] is True
+    assert rep["all_top1_match"] is True
+    assert rep["gate_pass"] is True
+    assert len(rep["cases"]) == 6
+
+
+def test_qwen4_serving_quantization_and_ple_cpu_offload() -> None:
+    import certify_qwen4_clef_serving as cqs
+    from testforge.modeling.herb_qwen4_clef import (
+        _LoRALinear,
+        move_qwen4_backbone_to_device,
+    )
+
+    torch.manual_seed(17)
+
+    class _MockExperts(nn.Module):
+        def __init__(self, num_experts: int = 4, hidden_dim: int = 32, inter_dim: int = 16) -> None:
+            super().__init__()
+            self.num_experts = num_experts
+            self.hidden_dim = hidden_dim
+            self.intermediate_dim = inter_dim
+            self.gate_up_proj = nn.Parameter(torch.randn(num_experts, 2 * inter_dim, hidden_dim) * 0.2)
+            self.down_proj = nn.Parameter(torch.randn(num_experts, hidden_dim, inter_dim) * 0.2)
+            self.act_fn = torch.nn.functional.silu
+
+        def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(hidden_states)
+            mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            hits = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
+            for ei in hits:
+                e = ei[0]
+                if int(e) == self.num_experts:
+                    continue
+                tk_pos, tok_idx = torch.where(mask[e])
+                cs = hidden_states[tok_idx]
+                g, u = torch.nn.functional.linear(cs, self.gate_up_proj[e]).chunk(2, dim=-1)
+                ch = torch.nn.functional.linear(self.act_fn(g) * u, self.down_proj[e])
+                ch = ch * top_k_weights[tok_idx, tk_pos, None]
+                out.index_add_(0, tok_idx, ch.to(out.dtype))
+            return out
+
+    class _MockNGram(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ngram_embedding = nn.Embedding(64, 16)
+
+    class _MockTrunk(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ple = _MockNGram()
+            self.proj = nn.Linear(512, 512, bias=False)
+            self.lora_proj = _LoRALinear(nn.Linear(512, 512, bias=False), r=4)
+            self.experts = _MockExperts(4, 512, 128)
+            self.lm_head = nn.Linear(32, 64, bias=False)
+
+    m_ref = _MockTrunk().eval()
+    x = torch.randn(6, 512)
+    tk_idx = torch.tensor([[0, 2], [1, 3], [0, 1], [2, 3], [1, 2], [0, 3]])
+    tk_w = torch.full((6, 2), 0.5)
+    with torch.no_grad():
+        ref_exp = m_ref.experts(x, tk_idx, tk_w)
+        ref_lin = m_ref.proj(x)
+
+    # INT8 & groupwise-64 INT4 quantization preserve close approximations and shrink footprint
+    for qmode, lin_tol, exp_tol in (("int8", 0.02, 0.02), ("int4", 0.12, 0.28)):
+        m_q = _MockTrunk()
+        m_q.load_state_dict(m_ref.state_dict())
+        st = cqs.quantize_qwen4_trunk_inplace(m_q, quant_mode=qmode)
+        assert st["experts_quantized"] == 1
+        assert st["linears_quantized"] == 1
+        assert st["lora_bases_quantized"] == 1
+        assert st["bytes_after"] < st["bytes_before"]
+        with torch.no_grad():
+            q_exp = m_q.experts(x, tk_idx, tk_w)
+            q_lin = m_q.proj(x)
+        rel_exp = float((ref_exp - q_exp).abs().mean().item()) / float(ref_exp.abs().mean().item())
+        rel_lin = float((ref_lin - q_lin).abs().mean().item()) / float(ref_lin.abs().mean().item())
+        assert rel_lin < lin_tol
+        assert rel_exp < exp_tol
+
+    n_mods, n_p = move_qwen4_backbone_to_device(m_ref, "cpu", offload_ple_to_cpu=True)
+    assert (n_mods, n_p) == (0, 0)
+    assert m_ref.ple.ngram_embedding.weight.device.type == "cpu"
+
+
+
 
 
 

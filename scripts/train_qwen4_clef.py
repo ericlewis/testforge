@@ -62,7 +62,11 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     HerbQwen4ClefConfig,
     build_option_token_ids_tensor,
     build_qwen4_clef_param_groups,
+    collect_canonical_option_token_ids,
+    drop_backbone_lm_head,
+    extract_option_lm_slice,
     load_qwen4_clef_checkpoint,
+    move_qwen4_backbone_to_device,
     prepare_qwen4_decision_batch,
     save_qwen4_clef_checkpoint,
 )
@@ -720,6 +724,7 @@ def compute_qwen4_clef_step_loss(
     js_weight: float,
     js_pairs: int,
     lwf_weight: float = 0.0,
+    kl_lm_head_weight: float = 0.0,
     tau_lwf: float = 1.5,
     perm_kl_weight: float = 0.0,
     noul_flip_weight: float = 0.0,
@@ -743,7 +748,7 @@ def compute_qwen4_clef_step_loss(
             device=device, rng=rng, max_state_chars=max_state_chars, max_seq_len=max_seq_len,
             beta_kd=beta_kd, tau_kd=tau_kd, brier_weight=brier_weight, rps_weight=rps_weight,
             js_weight=js_weight, js_pairs=js_pairs,
-            lwf_weight=lwf_weight, tau_lwf=tau_lwf, perm_kl_weight=perm_kl_weight,
+            lwf_weight=lwf_weight, kl_lm_head_weight=kl_lm_head_weight, tau_lwf=tau_lwf, perm_kl_weight=perm_kl_weight,
             noul_flip_weight=noul_flip_weight, noul_flip_pairs=noul_flip_pairs,
             backward_scale=(None if backward_scale is None else float(backward_scale) * w_l),
             max_fwd_tokens=max_fwd_tokens,
@@ -753,7 +758,7 @@ def compute_qwen4_clef_step_loss(
             device=device, rng=rng, max_state_chars=max_state_chars, max_seq_len=max_seq_len,
             beta_kd=beta_kd, tau_kd=tau_kd, brier_weight=brier_weight, rps_weight=rps_weight,
             js_weight=js_weight, js_pairs=js_pairs,
-            lwf_weight=lwf_weight, tau_lwf=tau_lwf, perm_kl_weight=perm_kl_weight,
+            lwf_weight=lwf_weight, kl_lm_head_weight=kl_lm_head_weight, tau_lwf=tau_lwf, perm_kl_weight=perm_kl_weight,
             noul_flip_weight=noul_flip_weight, noul_flip_pairs=noul_flip_pairs,
             backward_scale=(None if backward_scale is None else float(backward_scale) * w_r),
             max_fwd_tokens=max_fwd_tokens,
@@ -779,9 +784,10 @@ def compute_qwen4_clef_step_loss(
                     print(f"[warn] skipping >max_seq_len item ({it.get('pack_tag', it.get('source', '?'))}): {exc}", flush=True)
                     continue
                 raise
+            need_tids = bool(model.config.use_lm_head_residual or (float(kl_lm_head_weight) > 0.0 and model._has_teacher_lm_slice()))
             tids_1 = (
                 build_option_token_ids_tensor(tok_local, b1["opt_keys"], b1["q_types"])
-                if model.config.use_lm_head_residual
+                if need_tids
                 else None
             )
             has_t = it.get("teacher_map") is not None
@@ -873,6 +879,17 @@ def compute_qwen4_clef_step_loss(
                 item_loss = item_loss + (float(lwf_weight) / float(n_lwf_full)) * lwf_1
                 lwf_acc += float(lwf_1.item()) / float(n_lwf_full)
 
+            if float(kl_lm_head_weight) > 0.0 and out_1.get("teacher_lm_logits") is not None:
+                kl_lm_1 = compute_qwen4_lwf_kl_loss(
+                    lg_1,
+                    out_1.get("teacher_lm_logits"),
+                    om_1,
+                    out_1["q_num_opts"],
+                    tau=float(tau_lwf),
+                )
+                item_loss = item_loss + (float(kl_lm_head_weight) / float(q_total)) * kl_lm_1
+                lwf_acc += float(kl_lm_1.item()) / float(q_total)
+
             if backward_scale is not None:
                 if torch.isfinite(item_loss):
                     (item_loss * float(backward_scale)).backward()
@@ -944,9 +961,10 @@ def compute_qwen4_clef_step_loss(
                 return _split_and_recurse()
 
             tok = getattr(processor, "tokenizer", processor)
+            need_tids_b = bool(model.config.use_lm_head_residual or (float(kl_lm_head_weight) > 0.0 and model._has_teacher_lm_slice()))
             opt_tids = (
                 build_option_token_ids_tensor(tok, batch["opt_keys"], batch["q_types"])
-                if model.config.use_lm_head_residual
+                if need_tids_b
                 else None
             )
 
@@ -1007,12 +1025,28 @@ def compute_qwen4_clef_step_loss(
                     tau=float(tau_lwf),
                     lm_active_mask=out.get("lm_residual_active_mask"),
                 )
-                main_loss = (1.0 - eff_beta) * psr + eff_beta * kd + float(lwf_weight) * lwf
+                kl_lm_t = (
+                    compute_qwen4_lwf_kl_loss(
+                        logits,
+                        out.get("teacher_lm_logits"),
+                        opt_mask,
+                        out["q_num_opts"],
+                        tau=float(tau_lwf),
+                    )
+                    if float(kl_lm_head_weight) > 0.0 and out.get("teacher_lm_logits") is not None
+                    else logits.sum() * 0.0
+                )
+                main_loss = (
+                    (1.0 - eff_beta) * psr
+                    + eff_beta * kd
+                    + float(lwf_weight) * lwf
+                    + float(kl_lm_head_weight) * kl_lm_t
+                )
                 stats = {
                     "psr": float(psr.item()),
                     "kd": float(kd.item()),
                     "js": 0.0,
-                    "lwf": float(lwf.item()),
+                    "lwf": float(lwf.item()) + float(kl_lm_t.item()),
                     "perm_kl": 0.0,
                     "noul_flip": 0.0,
                     "kd_frac": kd_frac,
@@ -1220,6 +1254,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Prompt formatting style (`auto` picks `zero_shot_shared` when --use-lm-head-residual is set).",
     )
     p.add_argument("--use-lm-head-residual", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--lm-head-mode",
+        type=str,
+        default="full",
+        choices=["none", "option_slice", "full"],
+        help="`none` removes lm_head physically; `option_slice` keeps ~240KB option rows and drops full lm_head; `full` keeps HF lm_head.",
+    )
+    p.add_argument("--truncate-num-layers", type=int, default=None, help="Optionally truncate Qwen4 trunk to first N layers (e.g. 24 or 20).")
+    p.add_argument("--fp32-deltanet-state", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--offload-ple-to-cpu", action=argparse.BooleanOptionalAction, default=False, help="Keep frozen 20.48B PLE ngram_embedding tables in CPU RAM (0 GPU VRAM).")
+    p.add_argument("--kl-lm-head-weight", type=float, default=0.0, help="Warm-start KL loss from option_slice teacher logprobs into Clef head (even when lm_head_mode=none).")
     p.add_argument("--alpha-clef-init", type=float, default=0.0)
     p.add_argument("--tau-lm-init", type=float, default=1.0)
     p.add_argument("--use-lora", action=argparse.BooleanOptionalAction, default=False)
@@ -1360,7 +1405,11 @@ def main(argv: list[str] | None = None) -> int:
         torch_dtype=dtype,
         device_map=None,
     )
-    backbone.to(device)
+    n_ple_mods, n_ple_params = move_qwen4_backbone_to_device(
+        backbone, device, offload_ple_to_cpu=bool(args.offload_ple_to_cpu)
+    )
+    if bool(args.offload_ple_to_cpu):
+        print(f"[qwen4_clef_train] offloaded PLE ngram_embedding modules={n_ple_mods} params={n_ple_params:,} to CPU", flush=True)
 
     if args.init_clef_ckpt is not None:
         ckpt_dir = args.init_clef_ckpt.expanduser()
@@ -1369,8 +1418,17 @@ def main(argv: list[str] | None = None) -> int:
         model, _ = load_qwen4_clef_checkpoint(ckpt_dir, backbone=backbone, device=device)
     else:
         eff_prompt_style = str(args.prompt_style)
+        eff_res_flag = bool(args.use_lm_head_residual) or str(args.lm_head_mode) == "option_slice"
+        if str(args.lm_head_mode) == "none":
+            eff_res_flag = False
         if eff_prompt_style == "auto":
-            eff_prompt_style = "zero_shot_shared" if bool(args.use_lm_head_residual) else "clef_legacy"
+            eff_prompt_style = "zero_shot_shared" if eff_res_flag else "clef_legacy"
+        tok_init = getattr(processor, "tokenizer", processor)
+        teacher_slice_tuple = None
+        if str(args.lm_head_mode) == "none" and float(args.kl_lm_head_weight) > 0.0:
+            tids_init = collect_canonical_option_token_ids(tok_init)
+            if tids_init:
+                teacher_slice_tuple = extract_option_lm_slice(backbone, tids_init)
         clef_cfg = HerbQwen4ClefConfig.from_backbone_config(
             bb_cfg,
             backbone_model_id=args.model_id,
@@ -1381,7 +1439,10 @@ def main(argv: list[str] | None = None) -> int:
             max_seq_len=int(args.max_seq_len),
             hook_layer_scope=str(args.hook_layer_scope),
             prompt_style=eff_prompt_style,
-            use_lm_head_residual=bool(args.use_lm_head_residual),
+            use_lm_head_residual=eff_res_flag,
+            lm_head_mode=str(args.lm_head_mode),
+            truncate_num_layers=args.truncate_num_layers,
+            fp32_deltanet_state=bool(args.fp32_deltanet_state),
             alpha_clef_init=float(args.alpha_clef_init),
             tau_lm_init=float(args.tau_lm_init),
             use_lora=bool(args.use_lora),
@@ -1389,7 +1450,10 @@ def main(argv: list[str] | None = None) -> int:
             lora_alpha=float(args.lora_alpha),
             lora_layer_min=args.lora_layer_min,
         )
-        model = HerbQwen4Clef(backbone=backbone, config=clef_cfg)
+        model = HerbQwen4Clef(backbone=backbone, config=clef_cfg, tokenizer=tok_init)
+        model.head.to(device=device, dtype=torch.float32)
+        if teacher_slice_tuple is not None:
+            model.set_option_lm_slice(*teacher_slice_tuple, teacher_only=True)
     model.head.to(device=device, dtype=torch.float32)
     if model.alpha_clef is not None:
         model.alpha_clef.data = model.alpha_clef.data.to(device=device, dtype=torch.float32)
@@ -1512,7 +1576,7 @@ def main(argv: list[str] | None = None) -> int:
                 device=device, rng=rng, max_state_chars=int(args.max_state_chars), max_seq_len=int(args.max_seq_len),
                 beta_kd=float(args.beta_kd), tau_kd=float(args.tau_kd), brier_weight=float(args.brier_weight),
                 rps_weight=float(args.rps_weight), js_weight=float(args.js_weight), js_pairs=int(args.js_pairs),
-                lwf_weight=float(args.lwf_weight), tau_lwf=float(args.tau_lwf),
+                lwf_weight=float(args.lwf_weight), kl_lm_head_weight=float(args.kl_lm_head_weight), tau_lwf=float(args.tau_lwf),
                 perm_kl_weight=float(args.perm_kl_weight), noul_flip_weight=float(args.noul_flip_weight),
                 noul_flip_pairs=int(args.noul_flip_pairs),
                 backward_scale=1.0 / float(accum), max_fwd_tokens=int(args.max_fwd_tokens),

@@ -61,6 +61,7 @@ from testforge.modeling.herb_qwen4_clef import (  # noqa: E402
     _backbone_has_linear_attention,
     build_option_token_ids_tensor,
     load_qwen4_clef_checkpoint,
+    move_qwen4_backbone_to_device,
     prepare_qwen4_decision_batch,
     prepare_qwen4_shared_prefix_row,
     prepare_qwen4_shared_state_isolated_row,
@@ -1163,14 +1164,18 @@ def unadapted_clef_control(model: HerbQwen4Clef):
             for (_, mod), was_en in zip(lora_mods, prev_lora):
                 mod.lora_enabled = was_en
     else:
+        has_lm_reader = bool(model._has_active_lm_reader())
+        lm_mode_ctrl = "full" if has_lm_reader else str(getattr(model.config, "lm_head_mode", "none") or "none")
         cfg_ctrl = HerbQwen4ClefConfig.from_backbone_config(
             model.backbone.config,
             hook_layer_scope=str(getattr(model.config, "hook_layer_scope", "qsa") or "qsa"),
+            truncate_num_layers=getattr(model.config, "truncate_num_layers", None),
             head_width=int(getattr(model.config, "head_width", 256)),
             sab_heads=int(getattr(model.config, "sab_heads", 4)),
             sab_ffn=int(getattr(model.config, "sab_ffn", 512)),
             prompt_style=str(getattr(model.config, "prompt_style", "zero_shot_shared") or "zero_shot_shared"),
-            use_lm_head_residual=True,
+            lm_head_mode=lm_mode_ctrl,
+            use_lm_head_residual=has_lm_reader,
             alpha_clef_init=0.0,
             tau_lm_init=1.0,
             use_lora=False,
@@ -1178,9 +1183,10 @@ def unadapted_clef_control(model: HerbQwen4Clef):
         ctrl = HerbQwen4Clef(backbone=model.backbone, config=cfg_ctrl).eval()
         dev = next(model.head.parameters()).device
         ctrl.head.to(device=dev, dtype=torch.float32)
-        assert ctrl.alpha_clef is not None and ctrl.tau_lm is not None
-        ctrl.alpha_clef.data = ctrl.alpha_clef.data.to(device=dev, dtype=torch.float32)
-        ctrl.tau_lm.data = ctrl.tau_lm.data.to(device=dev, dtype=torch.float32)
+        if ctrl.alpha_clef is not None:
+            ctrl.alpha_clef.data = ctrl.alpha_clef.data.to(device=dev, dtype=torch.float32)
+        if ctrl.tau_lm is not None:
+            ctrl.tau_lm.data = ctrl.tau_lm.data.to(device=dev, dtype=torch.float32)
         try:
             yield ctrl
         finally:
@@ -3035,6 +3041,7 @@ def _run_after_fixed1k_and_rwv2(
     sub_cal = compute_subquestion_calibration_metrics(rows, preds)
     tok_cov = audit_option_token_coverage(getattr(processor, "tokenizer", processor), rows)
     denom_split = summarize_k_le_26_vs_k_gt_26(rows, slice_preds, preds)
+    has_lm_reader = bool(model._has_active_lm_reader())
     paired_ctrl = (
         evaluate_unadapted_clef_control_vs_trained(
             model,
@@ -3047,8 +3054,8 @@ def _run_after_fixed1k_and_rwv2(
             trained_preds=preds,
             prompt_comparator_pin=prompt_comparator_pin,
         )
-        if include_paired_control
-        else None
+        if (include_paired_control and has_lm_reader)
+        else ({"status": "skipped", "reason": "no_active_lm_head_or_option_slice"} if include_paired_control else None)
     )
     di_res = _score_with_decision_index_if_available(
         rows, preds, out_dir / "after_fixed1k", "qwen4_clef_after", suite_dir=suite_dir, di_src_dir=di_src_dir
@@ -3282,12 +3289,19 @@ def measure_b200_clef_latency(
         "independent_2q": _bench_independent(2),
         "independent_4q": _bench_independent(4),
     }
-    try:
-        out["clef_1p9q_shared_state_isolated"] = _bench_isolated(row_1p9q)
-    except torch.OutOfMemoryError as exc:
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-        out["clef_1p9q_shared_state_isolated"] = {"status": "oom_skipped", "error": str(exc)[:300]}
+    if hasattr(model, "backbone") and _backbone_has_linear_attention(model.backbone):
+        out["clef_1p9q_shared_state_isolated"] = {
+            "status": "skipped_linear_attention",
+            "exact_isolation_guaranteed": False,
+            "reason": "4D isolated attention mask is unsupported on linear-attention/compression-mask backbones",
+        }
+    else:
+        try:
+            out["clef_1p9q_shared_state_isolated"] = _bench_isolated(row_1p9q)
+        except torch.OutOfMemoryError as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            out["clef_1p9q_shared_state_isolated"] = {"status": "oom_skipped", "error": str(exc)[:300]}
     try:
         out["clef_1p9q_batched_prefix_fork"] = _bench_batched_prefix_fork(row_1p9q)
     except torch.OutOfMemoryError as exc:
@@ -3295,7 +3309,7 @@ def measure_b200_clef_latency(
             torch.cuda.empty_cache()
         out["clef_1p9q_batched_prefix_fork"] = {"status": "oom_skipped", "error": str(exc)[:300]}
 
-    if include_before_baseline:
+    if include_before_baseline and getattr(model.backbone, "lm_head", None) is not None and getattr(model.config, "truncate_num_layers", None) is None:
         item_1q = {
             "option_items": [("A", "a", "Primary"), ("B", "b", "Secondary"), ("C", "c", "Hold"), ("D", "d", "Escalate")],
             "messages": build_zero_shot_question_prompt(state_ctx, {"instructions": "Which routing lane handles event 0?", "criteria": {"a": "Primary", "b": "Secondary", "c": "Hold", "d": "Escalate"}}, [("A", "a", "Primary"), ("B", "b", "Secondary"), ("C", "c", "Hold"), ("D", "d", "Escalate")]),
@@ -3669,6 +3683,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-seq-len", type=int, default=32768)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--skip-latency", action="store_true")
+    p.add_argument("--offload-ple-to-cpu", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
         "--no-training-gate",
         action="store_true",
@@ -3707,7 +3722,7 @@ def main(argv: list[str] | None = None) -> int:
     bb_cfg = AutoConfig.from_pretrained(args.model_id, trust_remote_code=False)
     processor = AutoProcessor.from_pretrained(args.model_id, trust_remote_code=True)
     backbone = Qwen4MoeForConditionalGeneration.from_pretrained(args.model_id, config=bb_cfg, torch_dtype=dtype, device_map=None)
-    backbone.to(device)
+    move_qwen4_backbone_to_device(backbone, device, offload_ple_to_cpu=bool(args.offload_ple_to_cpu))
     backbone.eval()
 
     out_dir = args.out_dir.expanduser()
@@ -3778,15 +3793,19 @@ def main(argv: list[str] | None = None) -> int:
                 di_src_dir=args.decision_index_src,
                 long_threshold_chars=int(args.compare_short_long_threshold_chars),
             )
-            report["paired_control_vs_trained"] = evaluate_unadapted_clef_control_vs_trained(
-                clef_model,
-                processor,
-                rows,
-                device=device,
-                max_seq_len=int(args.max_seq_len),
-                batch_size=int(args.batch_size),
-                eval_packing_mode=pin_packing,
-                prompt_comparator_pin=report["prompt_comparator_pin"],
+            report["paired_control_vs_trained"] = (
+                evaluate_unadapted_clef_control_vs_trained(
+                    clef_model,
+                    processor,
+                    rows,
+                    device=device,
+                    max_seq_len=int(args.max_seq_len),
+                    batch_size=int(args.batch_size),
+                    eval_packing_mode=pin_packing,
+                    prompt_comparator_pin=report["prompt_comparator_pin"],
+                )
+                if clef_model._has_active_lm_reader()
+                else {"status": "skipped", "reason": "no_active_lm_head_or_option_slice"}
             )
         else:
             report["after"] = _run_after_fixed1k_and_rwv2(
@@ -3797,10 +3816,16 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_comparator_pin=report["prompt_comparator_pin"],
             )
             report["paired_control_vs_trained"] = report["after"]["fixed1k"]["paired_control_vs_trained"]
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         if not args.skip_latency:
-            report["b200_latency_ms"] = measure_b200_clef_latency(
+            lat_res = measure_b200_clef_latency(
                 clef_model, processor, device=device, include_before_baseline=True
             )
+            lat_res["param_counts"] = clef_model.param_counts()
+            if device.type == "cuda":
+                lat_res["peak_vram_mb"] = round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0), 1)
+            report["b200_latency_ms"] = lat_res
         if args.eval_trained_fork_parity:
             report["trained_fork_parity_diagnostic"] = evaluate_trained_fork_parity(
                 clef_model, processor, device=device, max_seq_len=int(args.max_seq_len)

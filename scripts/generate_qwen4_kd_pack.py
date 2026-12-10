@@ -1544,11 +1544,88 @@ def collect_firewall_cleared_tasks(
     return cleared, dict(fw_stats)
 
 
+class _EndpointBalancer:
+    """Thread-safe least-in-flight load balancer with single-retry failover across teacher URLs."""
+
+    def __init__(self, urls: Sequence[str]) -> None:
+        cleaned = [str(u).strip().rstrip("/") for u in urls if str(u).strip()]
+        if not cleaned:
+            cleaned = ["http://127.0.0.1:8096"]
+        self.urls: list[str] = cleaned
+        self._lock = threading.Lock()
+        self._rr_cursor = 0
+        self._in_flight: dict[str, int] = {u: 0 for u in self.urls}
+        self._requests: dict[str, int] = {u: 0 for u in self.urls}
+        self._errors: dict[str, int] = {u: 0 for u in self.urls}
+        self._lat_ms_sum: dict[str, float] = {u: 0.0 for u in self.urls}
+
+    def acquire(self, *, exclude: set[str] | None = None) -> str:
+        with self._lock:
+            candidates = [u for u in self.urls if not exclude or u not in exclude]
+            if not candidates:
+                candidates = list(self.urls)
+            n = len(self.urls)
+            ordered = [
+                self.urls[(self._rr_cursor + i) % n]
+                for i in range(n)
+                if self.urls[(self._rr_cursor + i) % n] in candidates
+            ]
+            best = min(ordered, key=lambda u: (self._in_flight[u], self._errors[u]))
+            self._rr_cursor = (self.urls.index(best) + 1) % n
+            self._in_flight[best] += 1
+            self._requests[best] += 1
+            return best
+
+    def release(self, url: str, *, ok: bool, latency_ms: float = 0.0) -> None:
+        with self._lock:
+            self._in_flight[url] = max(0, self._in_flight[url] - 1)
+            if ok:
+                self._lat_ms_sum[url] += float(latency_ms)
+            else:
+                self._errors[url] += 1
+
+    def stats(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for u in self.urls:
+                req = self._requests[u]
+                err = self._errors[u]
+                ok = max(0, req - err)
+                out[u] = {
+                    "requests": req,
+                    "errors": err,
+                    "ok": ok,
+                    "mean_wall_ms": round(self._lat_ms_sum[u] / ok, 2) if ok > 0 else 0.0,
+                }
+            return out
+
+
+def parse_server_urls(base_url: str, server_urls: str | Sequence[str] | None = None) -> list[str]:
+    """Resolve explicit `--server-urls` / `--base-urls` or fall back to `--base-url`."""
+    raw_items: list[str] = []
+    if isinstance(server_urls, str):
+        raw_items.extend(x.strip() for x in server_urls.split(",") if x.strip())
+    elif server_urls:
+        for item in server_urls:
+            raw_items.extend(x.strip() for x in str(item).split(",") if x.strip())
+    if not raw_items and base_url:
+        raw_items.extend(x.strip() for x in str(base_url).split(",") if x.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for u in raw_items:
+        norm = u.rstrip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out or ["http://127.0.0.1:8096"]
+
+
 def run_kd_factory(
     *,
     tasks: Sequence[CandidateTask],
     out_parquet: Path,
     base_url: str = "http://127.0.0.1:8096",
+    server_urls: Sequence[str] | str | None = None,
     model_name: str = "qwen4",
     mode: str = "auto",
     min_valid_mass: float = 0.95,
@@ -1609,6 +1686,25 @@ def run_kd_factory(
 
     t_start = time.perf_counter()
     ckpt_lock = threading.Lock()
+    resolved_urls = parse_server_urls(base_url, server_urls)
+    balancer = _EndpointBalancer(resolved_urls)
+
+    def _post_with_failover(payload: Mapping[str, Any]) -> tuple[float, dict[str, Any], str]:
+        tried: set[str] = set()
+        last_exc: Exception | None = None
+        max_attempts = max(1, len(resolved_urls))
+        for _ in range(max_attempts):
+            target_url = balancer.acquire(exclude=tried)
+            tried.add(target_url)
+            try:
+                wall_ms, resp = post_fn(target_url, payload)
+                balancer.release(target_url, ok=True, latency_ms=wall_ms)
+                return wall_ms, resp, target_url
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                balancer.release(target_url, ok=False)
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     def _process_one(task: CandidateTask) -> tuple[CandidateTask, dict[str, Any]]:
         eff_uid = _effective_uid(task)
@@ -1632,7 +1728,7 @@ def run_kd_factory(
             "chat_template_kwargs": {"enable_thinking": False},
         }
         try:
-            wall_ms, resp = post_fn(base_url, payload)
+            wall_ms, resp, used_url = _post_with_failover(payload)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             return task, {
                 "record_uid": eff_uid,
@@ -1772,7 +1868,8 @@ def run_kd_factory(
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "teacher_model": DEFAULT_TEACHER_NAME,
         "target_models": [x.strip() for x in target_models.split(",") if x.strip()],
-        "base_url": base_url,
+        "base_url": resolved_urls[0],
+        "base_urls": resolved_urls,
         "mode": mode,
         "min_valid_mass": min_valid_mass,
         "firewall": {
@@ -1814,6 +1911,7 @@ def run_kd_factory(
             "gen_tok_s_median": round(statistics.median(gen_rates), 2) if gen_rates else 0.0,
             "wall_ms_p50": round(statistics.median(wall_latencies_ms), 2) if wall_latencies_ms else 0.0,
             "eta_50k_hours_at_measured_rate": round(eta_50k_hours, 2),
+            "endpoint_stats": balancer.stats(),
         },
         "output_parquet": {
             "path": str(out_parquet),
@@ -1836,7 +1934,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--input", dest="inputs", action="append", required=True, type=Path, help="Input Parquet/JSONL training file (repeatable).")
     ap.add_argument("--out-parquet", type=Path, required=True, help="Output TestForge KD Parquet path.")
-    ap.add_argument("--base-url", default="http://127.0.0.1:8096", help="Local llama-server base URL.")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8096", help="Local llama-server base URL (or comma-separated list).")
+    ap.add_argument("--server-urls", "--base-urls", dest="server_urls", default="", help="Comma-separated teacher llama-server base URLs for multi-node load balancing.")
     ap.add_argument("--model", default="qwen4", help="Model name passed in OpenAI payload.")
     ap.add_argument("--mode", choices=("auto", "1tok_logprob", "brief_cot"), default="auto")
     ap.add_argument("--min-valid-mass", type=float, default=0.95, help="Minimum raw probability mass on valid options for 1tok_logprob.")
@@ -1905,10 +2004,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         allow_unprotected_no_firewall=args.allow_unprotected_no_firewall,
     )
 
+    resolved_urls = parse_server_urls(args.base_url, args.server_urls)
     if not args.skip_health_check:
-        health = _http_get_json(f"{args.base_url.rstrip('/')}/health")
-        if health.get("status") != "ok":
-            raise RuntimeError(f"Unexpected teacher server health from {args.base_url}: {health}")
+        for u in resolved_urls:
+            health = _http_get_json(f"{u}/health")
+            if health.get("status") != "ok":
+                raise RuntimeError(f"Unexpected teacher server health from {u}: {health}")
 
     only_kinds = frozenset(k.strip().lower() for k in args.only_kinds.split(",") if k.strip())
     src_kws = [k.strip() for k in args.source_keywords.split(",") if k.strip()]
@@ -1939,6 +2040,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tasks=tasks,
         out_parquet=args.out_parquet,
         base_url=args.base_url,
+        server_urls=resolved_urls,
         model_name=args.model,
         mode=args.mode,
         min_valid_mass=args.min_valid_mass,

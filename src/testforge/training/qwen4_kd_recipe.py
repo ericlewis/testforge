@@ -983,7 +983,12 @@ def classify_row_exclusion(
             return True, "blocked_eval_hash", source_label
         if idents["sq_hashes"] & probe["sq_hashes"]:
             return True, "blocked_eval_hash", source_label
-        if idents["text_hashes"] & (probe["text_hashes"] | probe["state_hashes"] | probe["sq_hashes"]):
+        t_hashes = idents["text_hashes"]
+        if (
+            not t_hashes.isdisjoint(probe["text_hashes"])
+            or not t_hashes.isdisjoint(probe["state_hashes"])
+            or not t_hashes.isdisjoint(probe["sq_hashes"])
+        ):
             return True, "blocked_eval_hash", source_label
         if idents["image_hashes"] & probe["image_hashes"]:
             return True, "blocked_eval_hash", source_label

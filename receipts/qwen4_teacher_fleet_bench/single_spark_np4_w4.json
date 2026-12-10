@@ -1,0 +1,23 @@
+{
+  "urls": [
+    "http://100.78.93.117:8096"
+  ],
+  "workers": 4,
+  "n_questions": 200,
+  "elapsed_s": 69.407,
+  "qps": 2.882,
+  "prompt_tokens_total": 98382,
+  "prompt_tok_per_s": 1417.5,
+  "p50_ms": 1279.45,
+  "p95_ms": 2756.37,
+  "valid_mass_mean": 0.96941,
+  "reasoning_leaks": 0,
+  "endpoint_stats": {
+    "http://100.78.93.117:8096": {
+      "requests": 200,
+      "errors": 0,
+      "ok": 200,
+      "mean_wall_ms": 1382.87
+    }
+  }
+}
