@@ -1,0 +1,784 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Herb-Pro v3 · Executive Decision Intelligence Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --surface-3: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --accent: #4f46e5;
+      --accent-soft: #eef2ff;
+      --accent-hover: #4338ca;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --emerald-border: #a7f3d0;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --red: #dc2626;
+      --red-soft: #fef2f2;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow: 0 8px 24px -12px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.05);
+      --code-bg: #0f172a;
+      --code-fg: #e2e8f0;
+    }
+    html[data-theme="dark"] {
+      --bg: #090d16;
+      --surface: #111827;
+      --surface-2: #161f32;
+      --surface-3: #1e293b;
+      --border: #253147;
+      --border-strong: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.16);
+      --accent-hover: #818cf8;
+      --emerald: #34d399;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(52, 211, 153, 0.35);
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --red: #f87171;
+      --red-soft: rgba(239, 68, 68, 0.15);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.55);
+      --code-bg: #05080f;
+      --code-fg: #cbd5e1;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+    .container { max-width: 1320px; margin: 0 auto; padding: 24px 24px 40px; }
+
+    /* Header */
+    .topbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .logo {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg, #4f46e5 0%, #059669 100%);
+      display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; font-size: 16px;
+      box-shadow: 0 6px 16px -6px rgba(79, 70, 229, 0.55);
+      flex-shrink: 0;
+    }
+    .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.025em; }
+    .brand p { margin: 3px 0 0; font-size: 13px; color: var(--muted); }
+    .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+      border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted); box-shadow: var(--shadow-sm);
+    }
+    .pill strong { color: var(--text); font-weight: 600; }
+    .pill.live { background: var(--emerald-soft); border-color: var(--emerald-border); color: var(--emerald); font-weight: 600; }
+    .dot {
+      width: 8px; height: 8px; border-radius: 999px; background: var(--emerald);
+      box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.55); animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(5, 150, 105, 0.55); }
+      70% { box-shadow: 0 0 0 8px rgba(5, 150, 105, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(5, 150, 105, 0); }
+    }
+    .icon-btn {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      border-radius: 999px; padding: 6px 13px; font-size: 12px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 6px; box-shadow: var(--shadow-sm);
+    }
+    .icon-btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+
+    /* Executive KPI Strip */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 20px; }
+    @media (max-width: 980px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 560px) { .kpi-grid { grid-template-columns: 1fr; } }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--subtle); }
+    .kpi-val { font-size: 23px; font-weight: 700; letter-spacing: -0.025em; margin: 5px 0 3px; display: flex; align-items: baseline; gap: 8px; }
+    .kpi-tag { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: var(--emerald-soft); color: var(--emerald); }
+    .kpi-sub { font-size: 12px; color: var(--muted); }
+
+    /* Scenario Selector */
+    .section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .section-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--subtle); }
+    .scenario-bar { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 20px; }
+    @media (max-width: 1100px) { .scenario-bar { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 640px) { .scenario-bar { grid-template-columns: 1fr; } }
+    .scard {
+      text-align: left; background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 13px; cursor: pointer; transition: all 0.15s ease; box-shadow: var(--shadow-sm); color: var(--text);
+    }
+    .scard:hover { border-color: var(--accent); transform: translateY(-1px); box-shadow: var(--shadow); }
+    .scard.active { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent); }
+    .scard-badge { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); margin-bottom: 4px; }
+    .scard-title { font-size: 13px; font-weight: 600; line-height: 1.3; }
+    .scard-desc { font-size: 11.5px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
+
+    /* Workspace Grid */
+    .workspace { display: grid; grid-template-columns: 1.04fr 0.96fr; gap: 20px; align-items: start; }
+    @media (max-width: 1020px) { .workspace { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; box-shadow: var(--shadow);
+    }
+    .panel-hdr { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .panel-title { font-size: 15px; font-weight: 700; letter-spacing: -0.015em; margin: 0; }
+    .meta-hint { font-size: 12px; color: var(--subtle); }
+
+    /* Controls & Forms */
+    textarea, input[type="text"], input:not([type]), select {
+      width: 100%; background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px; font-family: inherit; font-size: 13px; transition: border-color 0.15s;
+    }
+    textarea:focus, input:focus, select:focus { outline: none; border-color: var(--accent); background: var(--surface); }
+    textarea { min-height: 132px; resize: vertical; line-height: 1.5; }
+    .ctx-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+    .btn {
+      background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 10px 18px;
+      font-weight: 600; font-size: 13px; cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
+      box-shadow: 0 4px 12px -4px rgba(79, 70, 229, 0.55); transition: all 0.15s;
+    }
+    .btn:hover:not(:disabled) { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
+    .btn.sec { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); box-shadow: none; }
+    .btn.sec:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); transform: none; }
+    .btn.cf { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(217, 119, 6, 0.35); box-shadow: none; }
+    .btn.cf:hover:not(:disabled) { border-color: var(--amber); background: var(--amber-soft); }
+    .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+    .btn.danger-ghost { background: transparent; color: var(--subtle); border: 1px solid transparent; box-shadow: none; padding: 4px 8px; }
+    .btn.danger-ghost:hover { color: var(--red); background: var(--red-soft); }
+
+    /* Dropzone */
+    .dropzone {
+      margin-top: 14px; border: 1.5px dashed var(--border-strong); border-radius: 12px; padding: 12px 14px;
+      background: var(--surface-2); transition: all 0.15s;
+    }
+    .dropzone.drag { border-color: var(--accent); background: var(--accent-soft); }
+    .dz-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .dz-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .img-wrap { margin-top: 10px; display: none; align-items: center; gap: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .img-wrap.show { display: flex; }
+    .img-wrap img { max-height: 112px; max-width: 220px; border-radius: 6px; border: 1px solid var(--border); }
+    .blank-overlay { filter: contrast(0) brightness(1.0); opacity: 0.55; }
+    .switch-lbl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; color: var(--muted); cursor: pointer; }
+
+    /* Questions */
+    .qwrap { margin-top: 18px; }
+    .qcard {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 13px 14px; margin-bottom: 10px;
+    }
+    .qcard-top { display: grid; grid-template-columns: 96px 104px 1fr auto; gap: 8px; align-items: center; }
+    @media (max-width: 640px) { .qcard-top { grid-template-columns: 1fr 1fr; } }
+    .opts-list { margin-top: 9px; display: flex; flex-direction: column; gap: 6px; }
+    .opt-item { display: grid; grid-template-columns: 96px 1fr auto; gap: 8px; align-items: center; }
+    .opt-item input { padding: 7px 10px; font-size: 12.5px; }
+
+    /* Scorecard */
+    .score-summary {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 14px;
+    }
+    @media (max-width: 560px) { .score-summary { grid-template-columns: repeat(2, 1fr); } }
+    .sum-item { display: flex; flex-direction: column; }
+    .sum-k { font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--subtle); }
+    .sum-v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+    .res-card {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 13px;
+      padding: 14px 15px; margin-bottom: 12px;
+    }
+    .res-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 11px; }
+    .res-q { font-size: 13.5px; font-weight: 600; line-height: 1.35; }
+    .res-meta { font-size: 11px; color: var(--subtle); margin-top: 3px; }
+    .win-box { text-align: right; flex-shrink: 0; }
+    .win-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 8px;
+      background: var(--emerald-soft); border: 1px solid var(--emerald-border); color: var(--emerald);
+      font-size: 12.5px; font-weight: 700;
+    }
+    .cert-tag { display: block; font-size: 11px; color: var(--subtle); margin-top: 4px; }
+    .prob-row { margin: 7px 0; }
+    .prob-lbl { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.5px; margin-bottom: 4px; gap: 8px; }
+    .prob-name { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .key-tag {
+      font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 5px;
+      background: var(--surface-3); color: var(--muted); border: 1px solid var(--border); flex-shrink: 0;
+    }
+    .prob-num { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+    .delta { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; }
+    .delta.up { background: var(--emerald-soft); color: var(--emerald); }
+    .delta.down { background: var(--red-soft); color: var(--red); }
+    .bar-track { height: 8px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; background: #94a3b8; transition: width 0.25s cubic-bezier(0.22, 1, 0.36, 1); }
+    .bar-fill.top { background: linear-gradient(90deg, var(--accent), var(--emerald)); }
+    .loading-bar { height: 3px; border-radius: 999px; background: var(--surface-3); overflow: hidden; margin-bottom: 12px; display: none; }
+    .loading-bar.active { display: block; }
+    .loading-bar::after {
+      content: ""; display: block; width: 38%; height: 100%; background: linear-gradient(90deg, var(--accent), var(--emerald));
+      animation: slide 1.1s infinite ease-in-out;
+    }
+    @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(300%); } }
+
+    /* Bottom Drawer */
+    .drawer {
+      margin-top: 22px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px 18px; box-shadow: var(--shadow-sm);
+    }
+    .drawer summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); user-select: none; }
+    .tabs { display: flex; gap: 8px; margin: 14px 0 12px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .tab-btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); border-radius: 8px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+    .tab-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--subtle); background: var(--surface-2); }
+    tr.highlight td { background: var(--emerald-soft); font-weight: 600; }
+    pre {
+      background: var(--code-bg); color: var(--code-fg); border-radius: 10px; padding: 12px 14px;
+      font-size: 11.5px; overflow: auto; max-height: 260px; margin: 8px 0 0; line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">H3</div>
+        <div>
+          <h1>Herb-Pro v3 · Decision Intelligence Console</h1>
+          <p>Qwen4-35B-A3B truncated to 20 layers · Zero <code class="mono">lm_head</code> · Calibrated single-pass probabilities</p>
+        </div>
+      </div>
+      <div class="top-actions" id="healthBadges">
+        <span class="pill live"><span class="dot"></span>Connecting…</span>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Probability Calibration (ECE ↓)</div>
+        <div class="kpi-val">0.0152 <span class="kpi-tag">11× tighter</span></div>
+        <div class="kpi-sub">vs 0.1661 (Run 2) &amp; 0.1168 (Native Qwen4) across 6,529 matched Qs</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Structured Decisions (<span class="mono">fixed-1k</span>)</div>
+        <div class="kpi-val">75.73% <span class="kpi-tag">98.7% ACOS</span></div>
+        <div class="kpi-sub">44 / 78 exact reviews (up from 0 / 78 in Run 2) · 100% BFCL exact</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Visual Grounding (<span class="mono">RW-V2</span>)</div>
+        <div class="kpi-val">80.00% <span class="kpi-tag">+40.0 pp lift</span></div>
+        <div class="kpi-sub">Verified across 160 real-world ChartQA / MME / MMStar / TextVQA images</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Deployment Footprint</div>
+        <div class="kpi-val">18.0 GiB <span class="kpi-tag">Single GPU</span></div>
+        <div class="kpi-sub">INT8 MoE on GPU + 40.96 GB PLE in host RAM · 0 tokens generated</div>
+      </div>
+    </section>
+
+    <div class="section-head">
+      <span class="section-title">Executive Scenarios (Click to run live inference)</span>
+      <span class="meta-hint">Shortcut: <code class="mono">⌘/Ctrl + Enter</code> to re-score any edit</span>
+    </div>
+    <section class="scenario-bar" id="presetsBar"></section>
+
+    <main class="workspace">
+      <section class="panel">
+        <div class="panel-hdr">
+          <h2 class="panel-title">1. Operational State &amp; Visual Evidence</h2>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn cf sm" id="cfToggleBtn" style="display:none;" onclick="toggleCounterfactual()">⚡ Simulate Outage</button>
+            <span class="meta-hint mono" id="charCount">0 chars</span>
+          </div>
+        </div>
+
+        <textarea id="stateBox" oninput="updateCharCount()" placeholder="Paste telemetry, review, contract, support ticket, or operational state..."></textarea>
+
+        <div class="ctx-toolbar">
+          <button class="btn" id="runBtn" onclick="scoreNow()">Evaluate Decisions</button>
+          <span class="meta-hint">One forward pass scores every question below simultaneously</span>
+        </div>
+
+        <div class="dropzone" id="dropzone">
+          <div class="dz-top">
+            <div>
+              <strong style="font-size:12.5px;">Multimodal Vision Attachment</strong>
+              <span class="meta-hint" style="display:block;font-size:11.5px;">Drop PNG/JPG, paste (<code class="mono">⌘V</code>), or test our synthetic chart</span>
+            </div>
+            <div class="dz-controls">
+              <label class="btn sec sm" style="cursor:pointer;">Upload Image<input type="file" id="imgInput" accept="image/*" hidden onchange="handleImg(event)" /></label>
+              <button class="btn sec sm" onclick="makeSampleChart()">Load Executive Chart</button>
+              <button class="btn danger-ghost sm" id="clearImgBtn" style="display:none;" onclick="clearImg()">Remove</button>
+            </div>
+          </div>
+          <div class="img-wrap" id="imgWrap">
+            <img id="imgPreview" alt="Attached visual state" />
+            <div>
+              <div style="font-size:12.5px;font-weight:600;" id="imgStatusText">Image attached for multimodal inference</div>
+              <label class="switch-lbl" style="margin-top:6px;">
+                <input type="checkbox" id="blankToggle" onchange="onBlankToggle()" />
+                Mask pixels (Blank-image control — proves visual grounding live)
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="qwrap">
+          <div class="panel-hdr" style="margin-bottom:10px;">
+            <h2 class="panel-title">2. Decision Questions &amp; Candidate Outcomes</h2>
+            <button class="btn sec sm" onclick="addQuestion()">+ Add Question</button>
+          </div>
+          <div id="questionsList"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-hdr">
+          <h2 class="panel-title">3. Calibrated Executive Scorecard</h2>
+          <span class="meta-hint" id="runStatusText">Ready</span>
+        </div>
+
+        <div class="loading-bar" id="loadBar"></div>
+
+        <div class="score-summary">
+          <div class="sum-item"><span class="sum-k">Wall Latency</span><span class="sum-v mono" id="sumLat">—</span></div>
+          <div class="sum-item"><span class="sum-k">Peak VRAM</span><span class="sum-v mono" id="sumVram">—</span></div>
+          <div class="sum-item"><span class="sum-k">Questions</span><span class="sum-v mono" id="sumCount">—</span></div>
+          <div class="sum-item"><span class="sum-k">Tokens Gen</span><span class="sum-v mono" style="color:var(--emerald);">0</span></div>
+        </div>
+
+        <div id="resultsBox">
+          <div style="color:var(--muted);font-size:13px;padding:12px 0;">Selecting an executive scenario…</div>
+        </div>
+      </section>
+    </main>
+
+    <details class="drawer">
+      <summary>Verified Benchmark Scorecard, Architecture Proof &amp; Live API Inspector</summary>
+      <div class="tabs">
+        <button class="tab-btn active" onclick="showTab('bench', this)">Verified Benchmarks</button>
+        <button class="tab-btn" onclick="showTab('api', this)">API JSON &amp; cURL</button>
+      </div>
+      <div id="tabBench">
+        <table>
+          <thead>
+            <tr>
+              <th>Model Build</th><th>LM Head</th><th>VRAM (Serving)</th><th>fixed-1k Micro</th>
+              <th>ACOS Field / Exact</th><th>Calib ECE ↓</th><th>RW-V2 (160 img)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Native Qwen4-35B-A3B (ref)</td><td>Full (508M)</td><td>~72 GiB</td><td>~69.6%</td><td>86.62% / —</td><td>0.1168</td><td>—</td></tr>
+            <tr><td>Run 2 (legacy Clef)</td><td>Full (508M)</td><td>~72 GiB</td><td>~65.3%</td><td>79.06% / 0/78</td><td>0.1661</td><td>—</td></tr>
+            <tr><td>Herb-Pro v3 L=24 INT4 (Generalist)</td><td>0 keys</td><td>12.45 GiB (L4 fit)</td><td>74.39%</td><td>95.71% / 13/78</td><td>0.0244</td><td>78.13%</td></tr>
+            <tr class="highlight"><td>Herb-Pro v3 L=20 INT8 (Live Here)</td><td>0 keys</td><td>18.03 GiB (L4 fit)</td><td>75.73%</td><td>98.69% / 44/78</td><td>0.0152</td><td>80.00% (+40 pp)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="tabApi" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <span class="meta-hint">Reproducible <code class="mono">POST /api/score</code> request &amp; live response</span>
+          <button class="btn sec sm" onclick="copyCurl()">Copy cURL</button>
+        </div>
+        <pre id="curlBox">curl ...</pre>
+        <pre id="rawJson">{}</pre>
+      </div>
+    </details>
+  </div>
+
+<script>
+const SCENARIO_CARDS = {
+  ops_nominal: { short: "Live Outage Triage", badge: "Counterfactual", desc: "Flip nominal metrics to critical outage & watch live deltas" },
+  acos_review: { short: "Customer Review (ACOS)", badge: "98.7% Field Acc", desc: "Extract 4 structured sentiment & NPS scores in 1 pass" },
+  bfcl_tool: { short: "Policy & Tool Gate", badge: "100% BFCL", desc: "Verify billing check order before suspending enterprise keys" },
+  high_card_k30: { short: "30-Queue FinOps Router", badge: "k=30 > 26", desc: "Overcomes the 26-option lm_head token ceiling natively" },
+  chart_visual: { short: "Visual Chart Grounding", badge: "80.0% RW-V2", desc: "Attach & mask a chart image to prove real visual signal" },
+};
+
+let appState = {
+  presets: [],
+  questions: [],
+  image_base64: null,
+  activePreset: null,
+  prevProbsByQid: {},
+  expandedQids: {},
+  lastPayload: null,
+};
+
+async function boot() {
+  try {
+    const [h, p] = await Promise.all([
+      fetch('/api/health').then(r => r.json()),
+      fetch('/api/presets').then(r => r.json()),
+    ]);
+    appState.presets = p.presets || [];
+    renderHealth(h);
+    renderScenarioBar();
+    setupDropzone();
+    if (appState.presets.length) applyPreset(appState.presets[0].id, true);
+  } catch (e) {
+    document.getElementById('runStatusText').textContent = 'Health check failed';
+  }
+}
+
+function toggleTheme() {
+  const html = document.documentElement;
+  const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  html.setAttribute('data-theme', next);
+  const btn = document.getElementById('themeBtn');
+  if (btn) btn.textContent = next === 'dark' ? '☀️ Light' : '🌙 Dark';
+}
+
+function renderHealth(h) {
+  const mem = h.memory || {};
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  document.getElementById('healthBadges').innerHTML = `
+    <span class="pill live"><span class="dot"></span>LIVE · ${esc(h.gpu_name || 'GPU')}</span>
+    <span class="pill">Model: <strong>${esc(h.layers)}L ${esc(String(h.quant_mode || '').toUpperCase())}</strong></span>
+    <span class="pill">lm_head: <strong>${h.lm_head_removed ? 'Removed (0 keys)' : 'Active'}</strong></span>
+    <span class="pill">VRAM: <strong>${mem.steady_vram_gib ?? '?'} GiB</strong> · PLE CPU: <strong>${mem.cpu_offloaded_gb ?? '?'} GB</strong></span>
+    <button class="icon-btn" id="themeBtn" onclick="toggleTheme()">${isDark ? '☀️ Light' : '🌙 Dark'}</button>
+  `;
+}
+
+function renderScenarioBar() {
+  const bar = document.getElementById('presetsBar');
+  const visible = appState.presets.filter(p => p.id !== 'ops_outage');
+  bar.innerHTML = '';
+  for (const pr of visible) {
+    const meta = SCENARIO_CARDS[pr.id] || { short: pr.label, badge: pr.badge || 'Preset', desc: '' };
+    const isActive = appState.activePreset === pr.id || (pr.id === 'ops_nominal' && appState.activePreset === 'ops_outage');
+    const b = document.createElement('button');
+    b.className = 'scard' + (isActive ? ' active' : '');
+    b.innerHTML = `<div class="scard-badge">${esc(meta.badge)}</div><div class="scard-title">${esc(meta.short)}</div><div class="scard-desc">${esc(meta.desc)}</div>`;
+    b.onclick = () => applyPreset(pr.id, true);
+    bar.appendChild(b);
+  }
+  const vc = document.createElement('button');
+  const vMeta = SCENARIO_CARDS.chart_visual;
+  vc.className = 'scard' + (appState.activePreset === 'chart_visual' ? ' active' : '');
+  vc.innerHTML = `<div class="scard-badge">${esc(vMeta.badge)}</div><div class="scard-title">${esc(vMeta.short)}</div><div class="scard-desc">${esc(vMeta.desc)}</div>`;
+  vc.onclick = () => makeSampleChart();
+  bar.appendChild(vc);
+}
+
+function applyPreset(id, run) {
+  const pr = appState.presets.find(x => x.id === id);
+  if (!pr) return;
+  const keepPrev = (id === 'ops_outage' && appState.activePreset === 'ops_nominal') || (id === 'ops_nominal' && appState.activePreset === 'ops_outage');
+  if (!keepPrev) {
+    appState.prevProbsByQid = {};
+    clearImg(false);
+  }
+  appState.activePreset = id;
+  document.getElementById('stateBox').value = pr.state;
+  updateCharCount();
+  appState.questions = JSON.parse(JSON.stringify(pr.questions));
+  const cfBtn = document.getElementById('cfToggleBtn');
+  if (id === 'ops_nominal' || id === 'ops_outage') {
+    cfBtn.style.display = 'inline-flex';
+    cfBtn.textContent = id === 'ops_nominal' ? '⚡ Simulate Critical Outage' : '↩ Restore Nominal State';
+  } else {
+    cfBtn.style.display = 'none';
+  }
+  renderScenarioBar();
+  renderQuestions();
+  if (run) scoreNow();
+}
+
+function toggleCounterfactual() {
+  const next = appState.activePreset === 'ops_outage' ? 'ops_nominal' : 'ops_outage';
+  applyPreset(next, true);
+}
+
+function updateCharCount() {
+  const v = document.getElementById('stateBox').value || '';
+  document.getElementById('charCount').textContent = `${v.length} chars`;
+}
+
+function renderQuestions() {
+  const box = document.getElementById('questionsList');
+  box.innerHTML = '';
+  appState.questions.forEach((q, qi) => {
+    const div = document.createElement('div');
+    div.className = 'qcard';
+    const optEntries = Object.entries(q.options || {});
+    div.innerHTML = `
+      <div class="qcard-top">
+        <input value="${esc(q.qid)}" onchange="appState.questions[${qi}].qid=this.value" placeholder="qid" />
+        <select onchange="appState.questions[${qi}].kind=this.value">
+          <option value="choice" ${q.kind==='choice'?'selected':''}>Choice</option>
+          <option value="noul" ${q.kind==='noul'?'selected':''}>Yes / No</option>
+          <option value="score" ${q.kind==='score'?'selected':''}>Score</option>
+        </select>
+        <input value="${esc(q.question)}" onchange="appState.questions[${qi}].question=this.value" placeholder="Question prompt" />
+        <button class="btn danger-ghost sm" title="Remove question" onclick="removeQ(${qi})">✕</button>
+      </div>
+      <div class="opts-list">
+        ${optEntries.slice(0, appState.expandedQids[q.qid] ? optEntries.length : 6).map(([k, v]) => `
+          <div class="opt-item">
+            <input class="mono" value="${esc(k)}" onchange="renameOpt(${qi}, '${esc(k)}', this.value)" />
+            <input value="${esc(v)}" onchange="appState.questions[${qi}].options['${esc(k)}']=this.value" />
+            <button class="btn danger-ghost sm" title="Delete option" onclick="delOpt(${qi}, '${esc(k)}')">✕</button>
+          </div>
+        `).join('')}
+        <div style="display:flex;gap:8px;align-items:center;margin-top:4px;">
+          <button class="btn sec sm" onclick="addOpt(${qi})">+ Add Option</button>
+          ${optEntries.length > 6 ? `<button class="btn sec sm" onclick="toggleEditOpts('${esc(q.qid)}')">${appState.expandedQids[q.qid] ? 'Collapse' : `Show all ${optEntries.length} options`}</button>` : ''}
+        </div>
+      </div>
+    `;
+    box.appendChild(div);
+  });
+}
+
+function toggleEditOpts(qid) { appState.expandedQids[qid] = !appState.expandedQids[qid]; renderQuestions(); }
+function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/</g,'&lt;'); }
+function addQuestion() {
+  const idx = appState.questions.length + 1;
+  appState.questions.push({ qid: `q${idx}`, kind: 'choice', question: 'Select the recommended outcome:', options: { a: 'Approve', b: 'Hold / Review' } });
+  renderQuestions();
+}
+function removeQ(qi) { appState.questions.splice(qi, 1); renderQuestions(); }
+function addOpt(qi) {
+  const opts = appState.questions[qi].options || {};
+  const k = `opt_${Object.keys(opts).length + 1}`;
+  opts[k] = `Option ${Object.keys(opts).length + 1}`;
+  renderQuestions();
+}
+function delOpt(qi, k) { delete appState.questions[qi].options[k]; renderQuestions(); }
+function renameOpt(qi, oldK, newK) {
+  if (!newK || oldK === newK) return;
+  const old = appState.questions[qi].options;
+  const next = {};
+  for (const [k, v] of Object.entries(old)) next[k === oldK ? newK : k] = v;
+  appState.questions[qi].options = next;
+  renderQuestions();
+}
+
+function setupDropzone() {
+  const dz = document.getElementById('dropzone');
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+  dz.addEventListener('drop', e => {
+    e.preventDefault(); dz.classList.remove('drag');
+    const f = e.dataTransfer?.files?.[0];
+    if (f) readImgFile(f);
+  });
+  window.addEventListener('paste', e => {
+    const items = e.clipboardData?.items || [];
+    for (const it of items) {
+      if (it.type.startsWith('image/')) { readImgFile(it.getAsFile()); break; }
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') scoreNow();
+  });
+}
+
+function handleImg(ev) { const f = ev.target.files?.[0]; if (f) readImgFile(f); }
+function readImgFile(file) {
+  const rd = new FileReader();
+  rd.onload = () => setImageDataUrl(rd.result, `Attached: ${file.name}`);
+  rd.readAsDataURL(file);
+}
+function setImageDataUrl(url, label) {
+  appState.image_base64 = url;
+  document.getElementById('blankToggle').checked = false;
+  const img = document.getElementById('imgPreview');
+  img.src = url;
+  img.classList.remove('blank-overlay');
+  document.getElementById('imgWrap').classList.add('show');
+  document.getElementById('clearImgBtn').style.display = 'inline-flex';
+  document.getElementById('imgStatusText').textContent = label || 'Image attached';
+}
+function clearImg(resetBlank = true) {
+  appState.image_base64 = null;
+  document.getElementById('imgInput').value = '';
+  if (resetBlank) document.getElementById('blankToggle').checked = false;
+  document.getElementById('imgPreview').src = '';
+  document.getElementById('imgWrap').classList.remove('show');
+  document.getElementById('clearImgBtn').style.display = 'none';
+}
+function onBlankToggle() {
+  const blank = document.getElementById('blankToggle').checked;
+  document.getElementById('imgPreview').classList.toggle('blank-overlay', blank);
+  document.getElementById('imgStatusText').textContent = blank
+    ? 'MASKED TO BLANK GREY CONTROL (tests whether decisions depend on image pixels)'
+    : 'Real chart/photo active for multimodal inference';
+  if (appState.image_base64) scoreNow();
+}
+
+function makeSampleChart() {
+  appState.prevProbsByQid = {};
+  const c = document.createElement('canvas'); c.width = 640; c.height = 300;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 640, 300);
+  ctx.strokeStyle = '#e2e8f0'; ctx.lineWidth = 2; ctx.strokeRect(1, 1, 638, 298);
+  ctx.fillStyle = '#0f172a'; ctx.font = 'bold 19px sans-serif';
+  ctx.fillText('Single-Pass Calibration Error (ECE, lower is better)', 28, 42);
+  ctx.fillStyle = '#64748b'; ctx.font = '13px sans-serif';
+  ctx.fillText('Matched fixed-1k evaluation (6,529 subquestions)', 28, 65);
+  const bars = [
+    ['Run 2 (Legacy)', 0.1661, '#ef4444'],
+    ['Native Qwen4-35B', 0.1168, '#94a3b8'],
+    ['Herb-Pro v3 L=20 INT8', 0.0152, '#059669'],
+  ];
+  bars.forEach(([lbl, val, col], i) => {
+    const y = 104 + i * 58;
+    ctx.fillStyle = '#0f172a'; ctx.font = '600 14px sans-serif'; ctx.fillText(lbl, 28, y + 22);
+    ctx.fillStyle = col; ctx.fillRect(230, y + 4, Math.max(18, val * 1850), 26);
+    ctx.fillStyle = '#0f172a'; ctx.font = 'bold 14px sans-serif'; ctx.fillText(val.toFixed(4), 242 + Math.max(18, val * 1850), y + 22);
+  });
+  setImageDataUrl(c.toDataURL('image/png'), 'Generated Chart: Calibration ECE Comparison');
+  document.getElementById('stateBox').value = 'Read the chart carefully and answer the questions using only visual evidence from the plot.';
+  updateCharCount();
+  appState.questions = [
+    { qid: 'best_calibrated', kind: 'choice', question: 'Which model achieves the lowest Calibration Error (ECE) in the chart?', options: { a: 'Run 2 (Legacy)', b: 'Native Qwen4-35B', c: 'Herb-Pro v3 L=20 INT8' } },
+    { qid: 'under_002', kind: 'noul', question: 'Is Herb-Pro v3 L=20 INT8 below 0.020 ECE?', options: { false: 'No', true: 'Yes' } },
+  ];
+  appState.activePreset = 'chart_visual';
+  document.getElementById('cfToggleBtn').style.display = 'none';
+  renderScenarioBar(); renderQuestions(); scoreNow();
+}
+
+async function scoreNow() {
+  const b1 = document.getElementById('runBtn');
+  const lb = document.getElementById('loadBar');
+  b1.disabled = true; lb.classList.add('active');
+  document.getElementById('runStatusText').textContent = 'Scoring single forward pass…';
+  const payload = {
+    state: document.getElementById('stateBox').value,
+    image_base64: appState.image_base64,
+    blank_image: document.getElementById('blankToggle').checked,
+    questions: appState.questions,
+  };
+  appState.lastPayload = payload;
+  updateCurl(payload);
+  try {
+    const res = await fetch('/api/score', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Scoring failed');
+    renderResults(data);
+    document.getElementById('runStatusText').textContent = payload.blank_image ? 'Scored (Blank-Image Control)' : 'Scored cleanly';
+  } catch (e) {
+    document.getElementById('resultsBox').innerHTML = `<div style="color:var(--red);padding:10px;">Error: ${esc(e.message)}</div>`;
+    document.getElementById('runStatusText').textContent = 'Error';
+  } finally {
+    b1.disabled = false; lb.classList.remove('active');
+  }
+}
+
+function certaintyLabel(c) {
+  if (c >= 0.95) return 'Very High Certainty';
+  if (c >= 0.80) return 'High Certainty';
+  if (c >= 0.55) return 'Moderate Confidence';
+  return 'Split / Ambiguous';
+}
+
+function renderResults(d) {
+  document.getElementById('sumLat').textContent = `${d.wall_ms} ms`;
+  document.getElementById('sumVram').textContent = `${d.peak_vram_gib} GiB`;
+  document.getElementById('sumCount').textContent = `${(d.results || []).length}`;
+  document.getElementById('rawJson').textContent = JSON.stringify(d, null, 2);
+
+  const box = document.getElementById('resultsBox');
+  box.innerHTML = '';
+  const nextPrev = {};
+  for (const r of (d.results || [])) {
+    const prevMap = appState.prevProbsByQid[r.qid] || null;
+    nextPrev[r.qid] = r.probabilities || {};
+    const allSorted = Object.entries(r.probabilities || {}).sort((a, b) => b[1] - a[1]);
+    const showAll = !!appState.expandedQids['res_' + r.qid];
+    const entries = showAll ? allSorted : allSorted.slice(0, 6);
+    const winLabel = (r.options && r.options[r.top_key]) ? `${r.options[r.top_key]}` : r.top_key;
+    const card = document.createElement('div');
+    card.className = 'res-card';
+    card.innerHTML = `
+      <div class="res-top">
+        <div>
+          <div class="res-q">${esc(r.question)}</div>
+          <div class="res-meta"><span class="mono">${esc(r.qid)}</span> · ${esc(r.kind)} · entropy ${r.entropy_nats} nats</div>
+        </div>
+        <div class="win-box">
+          <span class="win-pill">${esc(winLabel)} · ${(r.confidence * 100).toFixed(1)}%</span>
+          <span class="cert-tag">${certaintyLabel(r.confidence)}</span>
+        </div>
+      </div>
+      ${entries.map(([k, p], idx) => {
+        const pct = (p * 100).toFixed(2);
+        let dHtml = '';
+        if (prevMap && prevMap[k] !== undefined) {
+          const diff = (p - prevMap[k]) * 100;
+          if (Math.abs(diff) >= 0.5) {
+            dHtml = `<span class="delta ${diff > 0 ? 'up' : 'down'}">${diff > 0 ? '+' : ''}${diff.toFixed(1)}% ${diff > 0 ? '↑' : '↓'}</span>`;
+          }
+        }
+        return `
+          <div class="prob-row">
+            <div class="prob-lbl">
+              <span class="prob-name"><span class="key-tag mono">${esc(k)}</span><span>${esc((r.options || {})[k] || '')}</span></span>
+              <span class="prob-num mono">${dHtml}${pct}%</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill ${idx === 0 ? 'top' : ''}" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }).join('')}
+      ${allSorted.length > 6 ? `<button class="btn sec sm" style="margin-top:8px;" onclick="toggleRes('${esc(r.qid)}')">${showAll ? 'Show Top 6' : `Show All ${allSorted.length} Outcomes`}</button>` : ''}
+    `;
+    box.appendChild(card);
+  }
+  appState.prevProbsByQid = nextPrev;
+  window._lastResult = d;
+}
+
+function toggleRes(qid) {
+  appState.expandedQids['res_' + qid] = !appState.expandedQids['res_' + qid];
+  if (window._lastResult) renderResults(window._lastResult);
+}
+
+function showTab(name, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tabBench').style.display = name === 'bench' ? 'block' : 'none';
+  document.getElementById('tabApi').style.display = name === 'api' ? 'block' : 'none';
+}
+
+function updateCurl(payload) {
+  const safe = { ...payload, image_base64: payload.image_base64 ? '<base64-image-omitted>' : null };
+  document.getElementById('curlBox').textContent =
+    `curl -sS -X POST "${window.location.origin}/api/score" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(safe)}'`;
+}
+function copyCurl() {
+  navigator.clipboard?.writeText(document.getElementById('curlBox').textContent || '');
+}
+
+boot();
+</script>
+</body>
+</html>
