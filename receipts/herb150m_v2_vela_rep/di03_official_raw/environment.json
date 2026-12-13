@@ -1,0 +1,11 @@
+{
+  "provenance": {
+    "kind": "in_process",
+    "repo": "/root/runs/herb150m_v2_final",
+    "revision": "83c0e0728b6d7d92aea4f4715a8feb7f126836fd",
+    "max_seq_len": 32768,
+    "on_overflow": "error",
+    "orders": 1,
+    "num_gpus": 8
+  }
+}
