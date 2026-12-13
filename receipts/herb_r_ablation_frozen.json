@@ -1,0 +1,105 @@
+{
+  "arms": {
+    "H0_baseline": {
+      "fixed3k_di": 43.1,
+      "fixed3k_raw": 57.57,
+      "fixed3k_areas": {
+        "knowledge": 15.39,
+        "language": 40.31,
+        "retrieval": 61.05,
+        "tools": 68.89,
+        "arts": 38.81
+      },
+      "ood_acc": 39.3,
+      "ood_ece": 0.2634,
+      "ood_per_family": {
+        "sealed_access_control_rbac": 52.8,
+        "sealed_clinical_triage_protocol": 17.4,
+        "sealed_contract_clause_precedence": 23.2,
+        "sealed_supply_chain_routing": 63.8
+      },
+      "combined_score": 41.96
+    },
+    "H2_T1": {
+      "fixed3k_di": 42.13,
+      "fixed3k_raw": 56.83,
+      "fixed3k_areas": {
+        "knowledge": 14.37,
+        "language": 40.11,
+        "retrieval": 60.03,
+        "tools": 65.82,
+        "arts": 39.96
+      },
+      "ood_acc": 52.0,
+      "ood_ece": 0.3285,
+      "ood_per_family": {
+        "sealed_access_control_rbac": 88.4,
+        "sealed_clinical_triage_protocol": 19.6,
+        "sealed_contract_clause_precedence": 25.8,
+        "sealed_supply_chain_routing": 74.2
+      },
+      "combined_score": 45.09
+    },
+    "H3_T2": {
+      "fixed3k_di": 42.74,
+      "fixed3k_raw": 57.19,
+      "fixed3k_areas": {
+        "knowledge": 14.87,
+        "language": 39.76,
+        "retrieval": 61.68,
+        "tools": 66.83,
+        "arts": 40.51
+      },
+      "ood_acc": 52.05,
+      "ood_ece": 0.2633,
+      "ood_per_family": {
+        "sealed_access_control_rbac": 82.0,
+        "sealed_clinical_triage_protocol": 30.0,
+        "sealed_contract_clause_precedence": 23.2,
+        "sealed_supply_chain_routing": 73.0
+      },
+      "combined_score": 45.53
+    },
+    "H4_T4": {
+      "fixed3k_di": 42.35,
+      "fixed3k_raw": 56.87,
+      "fixed3k_areas": {
+        "knowledge": 13.83,
+        "language": 39.83,
+        "retrieval": 61.44,
+        "tools": 66.43,
+        "arts": 40.35
+      },
+      "ood_acc": 47.25,
+      "ood_ece": 0.3611,
+      "ood_per_family": {
+        "sealed_access_control_rbac": 71.6,
+        "sealed_clinical_triage_protocol": 25.2,
+        "sealed_contract_clause_precedence": 28.2,
+        "sealed_supply_chain_routing": 64.0
+      },
+      "combined_score": 43.82
+    },
+    "H4_unshared_T4": {
+      "fixed3k_di": 42.37,
+      "fixed3k_raw": 56.99,
+      "fixed3k_areas": {
+        "knowledge": 15.47,
+        "language": 39.13,
+        "retrieval": 60.78,
+        "tools": 65.93,
+        "arts": 40.35
+      },
+      "ood_acc": 48.05,
+      "ood_ece": 0.2947,
+      "ood_per_family": {
+        "sealed_access_control_rbac": 75.0,
+        "sealed_clinical_triage_protocol": 29.6,
+        "sealed_contract_clause_precedence": 24.2,
+        "sealed_supply_chain_routing": 63.4
+      },
+      "combined_score": 44.07
+    }
+  },
+  "elapsed_s": 262.48
+}
