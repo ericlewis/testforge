@@ -411,11 +411,15 @@ class HerbRotaryEmbedding(nn.Module):
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute ``(cos, sin)`` in ``x.dtype`` matching ``position_ids`` shape + ``[head_dim]``."""
-        inv_freq = self.inv_freq.to(device=position_ids.device, dtype=torch.float32)
-        pos_f = position_ids.to(device=position_ids.device, dtype=torch.float32)
-        freqs = torch.einsum("...i,j->...ij", pos_f, inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        return emb.cos().to(dtype=x.dtype), emb.sin().to(dtype=x.dtype)
+        dev_type = position_ids.device.type if position_ids.device.type in ("cuda", "cpu", "mps") else "cpu"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            inv_freq = self.inv_freq.to(device=position_ids.device, dtype=torch.float32)
+            pos_f = position_ids.to(device=position_ids.device, dtype=torch.float32)
+            freqs = torch.einsum("...i,j->...ij", pos_f, inv_freq)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            cos = emb.cos().to(dtype=x.dtype)
+            sin = emb.sin().to(dtype=x.dtype)
+        return cos, sin
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:

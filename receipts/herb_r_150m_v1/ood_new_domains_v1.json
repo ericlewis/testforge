@@ -1,0 +1,14 @@
+{
+  "bundle": "/root/runs/stage18/soup_18_final_3way",
+  "elapsed_s": 59.6,
+  "n_rows": 2000,
+  "unsup": 0,
+  "overall_acc": 64.4,
+  "ece": 0.2581,
+  "per_family_acc": {
+    "sealed_access_control_rbac": 90.4,
+    "sealed_clinical_triage_protocol": 34.4,
+    "sealed_contract_clause_precedence": 50.8,
+    "sealed_supply_chain_routing": 82.0
+  }
+}

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import sys
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,32 @@ def _optimize_binary_tb(margins: list[float], ys: list[float], *, zero_bias: boo
     return {"T": round(best[0], 4), "b": round(best[1], 4)}
 
 
+def _unpack_gold_label(g: Any) -> str | None:
+    """Extract a scalar label string from `public_core_val.parquet` gold entries."""
+    if isinstance(g, dict):
+        if "decision" in g and isinstance(g["decision"], dict):
+            g = g["decision"]
+        for k in ("choice", "answer", "noul", "label", "gold"):
+            if g.get(k) is not None:
+                g = g[k]
+                break
+        else:
+            probs = g.get("probabilities")
+            if isinstance(probs, dict) and probs:
+                return str(max(probs, key=lambda k: float(probs[k])))
+            sc = g.get("score")
+            if sc is not None:
+                if isinstance(sc, float) and sc.is_integer():
+                    return str(int(sc))
+                return str(sc)
+            return None
+    if g is None:
+        return None
+    if isinstance(g, bool):
+        return "yes" if g else "no"
+    return str(g)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fit HerbV2 calibration JSON on held-out val parquet.")
     ap.add_argument("--bundle", required=True)
@@ -65,7 +92,9 @@ def main() -> int:
     import pyarrow.parquet as pq
 
     engine = HerbV2Engine(run=args.bundle)
-    rows = pq.read_table(str(args.val_parquet)).to_pylist()[: args.limit]
+    rows = pq.read_table(str(args.val_parquet)).to_pylist()
+    random.Random(42).shuffle(rows)
+    rows = rows[: args.limit]
 
     choice_logits, choice_golds = [], []
     yn_margins, yn_ys = [], []
@@ -78,26 +107,28 @@ def main() -> int:
             res, _ = engine(r["state"], qs)
         except Unsupported:
             continue
-        for qk, g in gd.items():
+        for qk, raw_g in gd.items():
             a = res["answers"].get(qk)
-            if not a:
+            g = _unpack_gold_label(raw_g)
+            if not a or g is None:
                 continue
             if a["type"] == "noul":
                 p = min(max(float(a["noul"]), 1e-12), 1.0 - 1e-12)
                 noul_margins.append(math.log(p / (1.0 - p)))
-                noul_ys.append(1.0 if str(g).lower() in ("yes", "true", "1") else 0.0)
+                noul_ys.append(1.0 if g.lower() in ("yes", "true", "1") else 0.0)
             elif isinstance(a.get("probabilities"), dict):
                 pr = a["probabilities"]
                 if set(pr) == {"yes", "no"}:
                     py = max(float(pr["yes"]), 1e-12)
                     pn = max(float(pr["no"]), 1e-12)
                     yn_margins.append(math.log(py) - math.log(pn))
-                    yn_ys.append(1.0 if str(g).lower() == "yes" else 0.0)
+                    yn_ys.append(1.0 if g.lower() == "yes" else 0.0)
                 else:
                     ks = list(pr.keys())
-                    if str(g) in ks:
+                    match_k = g if g in ks else next((k for k in ks if k.split(":", 1)[0].strip() == g), None)
+                    if match_k is not None:
                         choice_logits.append(np.array([math.log(max(float(pr[k]), 1e-12)) for k in ks]))
-                        choice_golds.append(ks.index(str(g)))
+                        choice_golds.append(ks.index(match_k))
 
     cal = {}
     if choice_logits:

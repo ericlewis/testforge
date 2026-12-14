@@ -1,0 +1,12 @@
+{
+  "bundle": "/root/runs/stage18/soup_18_final_3way",
+  "params": 157551377,
+  "params_m": 157.55,
+  "seq_len": 254,
+  "batch_size": 1,
+  "dtype": "bfloat16",
+  "eager_p50_ms": 20.462,
+  "eager_p95_ms": 20.642,
+  "cudagraph_compile_p50_ms": 2.45,
+  "cudagraph_compile_p95_ms": 2.462
+}

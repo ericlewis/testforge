@@ -253,13 +253,25 @@ def pretokenize_examples(
 
                 gold_idx = -1
                 if ex["gold"] is not None:
-                    g = str(ex["gold"])
+                    g = str(ex["gold"]).strip()
                     if g in names:
                         gold_idx = names.index(g)
-                    elif rec["qtype"] == "noul" and g.lower() in ("true", "1", "yes"):
-                        gold_idx = names.index("yes")
-                    elif rec["qtype"] == "noul" and g.lower() in ("false", "0", "no"):
-                        gold_idx = names.index("no")
+                    elif rec["qtype"] == "noul":
+                        gl = g.lower()
+                        target_lbl = None
+                        if gl in ("true", "1", "1.0", "yes"):
+                            target_lbl = "yes"
+                        elif gl in ("false", "0", "0.0", "no"):
+                            target_lbl = "no"
+                        else:
+                            try:
+                                fv = float(gl)
+                                if math.isfinite(fv):
+                                    target_lbl = "yes" if fv >= 0.5 else "no"
+                            except ValueError:
+                                pass
+                        if target_lbl is not None and target_lbl in names:
+                            gold_idx = names.index(target_lbl)
 
                 soft_probs: list[float] | None = None
                 tp = ex["teacher_probs"]
@@ -480,6 +492,7 @@ def main() -> int:
     ap.add_argument("--recurrence-ffn-dim", type=int, default=1024)
     ap.add_argument("--unshared-recurrence", action="store_true")
     ap.add_argument("--freeze-backbone", action="store_true")
+    ap.add_argument("--freeze-base-head", action="store_true")
     ap.add_argument("--deep-sup-weights", default="0.1,0.2,0.3,1.0", help="Comma-separated weights for recurrence step supervision")
     ap.add_argument("--option-shuffle-prob", type=float, default=0.0, help="Randomly shuffle categorical option order during pretokenization")
     ap.add_argument("--head-warmup-steps", type=int, default=0, help="Hold encoder LR at 0 for first N opt steps before unfreezing")
@@ -544,6 +557,14 @@ def main() -> int:
     if args.freeze_backbone:
         for p in model.encoder.parameters():
             p.requires_grad = False
+    if args.freeze_base_head:
+        for attr in ("norm", "w_o", "w_q", "w_p", "cls_mlp", "log_tau"):
+            mod = getattr(model, attr, None)
+            if isinstance(mod, nn.Parameter):
+                mod.requires_grad = False
+            elif isinstance(mod, nn.Module):
+                for p in mod.parameters():
+                    p.requires_grad = False
     if args.gradient_checkpointing and not args.freeze_backbone:
         model.encoder.enable_gradient_checkpointing(True)
     model = model.to(device)
