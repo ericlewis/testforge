@@ -1,0 +1,34 @@
+{
+  "model_name": "Herb-R 150M",
+  "release_tag": "v1",
+  "model_repo": "ericlewis/herb-r-150m",
+  "model_revision": "d613fadaf50c4d598cf3167a6d1afd9020810023",
+  "model_url": "https://huggingface.co/ericlewis/herb-r-150m/tree/d613fadaf50c4d598cf3167a6d1afd9020810023",
+  "results_dataset": "ericlewis/herb-150m-decision-index-results",
+  "results_revision": "56e6e4eebe61aeeda218bf77c968390c855a345d",
+  "run_subdir": "runs/herb-r-150m-v1",
+  "results_url": "https://huggingface.co/datasets/ericlewis/herb-150m-decision-index-results/tree/56e6e4eebe61aeeda218bf77c968390c855a345d/runs/herb-r-150m-v1",
+  "pr_number": 653,
+  "pr_url": "https://github.com/apolinario/decision-index/pull/653",
+  "di_edition_public": "0.3",
+  "public_index": 49.17,
+  "raw_index": 62.21,
+  "breadth_skill": 46.13,
+  "run_counts": {
+    "ok": 140603,
+    "unsupported": 17,
+    "errors": 0,
+    "total_requests": 140620,
+    "scored_suite_completed": 140178,
+    "complete": true
+  },
+  "verified_checks": {
+    "sha256sums_model_stage": "17/17 OK",
+    "standalone_gpu_parity_max_abs_prob_diff": 0.0,
+    "overflow_34013_tokens_unsupported": true,
+    "cold_hf_snapshot_inference": true,
+    "preflight_loop_guard_calib": true,
+    "preflight_loop_guard_di_run": true,
+    "package_di_submission": true
+  }
+}

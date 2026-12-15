@@ -50,3 +50,9 @@
   - **NEVER** stop or restart running Rex servers unless Eric explicitly asks.
   - **Rollout Gate:** Fleet-wide unattended agent expansion remains **gated** on deploying a dedicated scoped worker identity + enforceable allowed-host transport policy (modeled offline in `scripts/rex_worker_policy_canary.py`), not `scripts/rex_fleet.py` wrapper checks alone.
   - Do not enable unattended fleet-wide worker keys/ACLs until that dry canary is reviewed and explicitly approved by Eric.
+
+## 7. Loop Engineering Discipline
+- **Backpressure & Single-Owner DAG:** Never launch a new GPU training stage while uncertified checkpoints/uncommitted fixes remain open; keep `data -> train -> eval -> release` as single-writer lanes in isolated worktrees.
+- **Zero-GPU Pre-Flight (`scripts/preflight_loop_guard.py`):** Run dataset toxic + pure-gold protection checks (`--check-dataset`) before launching Vast/Spark training, `--check-calib` (`abs(b) == 0.0`) after fitting calibration, and `--check-di-run` before publishing.
+- **Compounding Harness + Subtraction:** Every bug fix adds an automated regression guard/test; every milestone runs a pruning pass to remove superseded one-off stage scripts and stale artifacts.
+- **No Self-Rewriting + Stop Triggers:** Writer loops must not rewrite their own instructions or eval rubrics without an independent cold-read check; pause immediately on `ECE > 0.050`, `toxic_after > 0`, `hf_xet` stall `> 180s`, or `Delta_DI < 0.1`.
