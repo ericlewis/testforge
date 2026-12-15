@@ -1,0 +1,12 @@
+{
+  "bundle": "/root/runs/kestrel_380m_s2_soup7030",
+  "params": 386095252,
+  "params_m": 386.1,
+  "seq_len": 254,
+  "batch_size": 1,
+  "dtype": "bfloat16",
+  "eager_p50_ms": 18.453,
+  "eager_p95_ms": 18.576,
+  "cudagraph_compile_p50_ms": 4.154,
+  "cudagraph_compile_p95_ms": 4.168
+}

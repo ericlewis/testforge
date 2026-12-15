@@ -1,0 +1,92 @@
+{
+  "ranked": [
+    {
+      "name": "kestrel_380m_s2_soup7030",
+      "f1k_case": 57.96,
+      "f1k_micro": 91.88,
+      "ece": 0.0371,
+      "cf_whole": 0.5481,
+      "cf_flip2": 0.2333,
+      "irrel_inv": 0.9333,
+      "contra_rate": 0.2241,
+      "contras": "121/540"
+    },
+    {
+      "name": "kestrel_380m_s2_raw",
+      "f1k_case": 57.93,
+      "f1k_micro": 91.82,
+      "ece": 0.0334,
+      "cf_whole": 0.5713,
+      "cf_flip2": 0.2944,
+      "irrel_inv": 0.9194,
+      "contra_rate": 0.2704,
+      "contras": "146/540"
+    },
+    {
+      "name": "kestrel_380m_s2_soup5050",
+      "f1k_case": 57.74,
+      "f1k_micro": 91.88,
+      "ece": 0.038,
+      "cf_whole": 0.6509,
+      "cf_flip2": 0.4889,
+      "irrel_inv": 0.8556,
+      "contra_rate": 0.2852,
+      "contras": "154/540"
+    },
+    {
+      "name": "kestrel_380m_direct_raw",
+      "f1k_case": 57.53,
+      "f1k_micro": 91.94,
+      "ece": 0.0348,
+      "cf_whole": 0.688,
+      "cf_flip2": 0.4694,
+      "irrel_inv": 0.9167,
+      "contra_rate": 0.2241,
+      "contras": "121/540"
+    },
+    {
+      "name": "kestrel_380m_direct_soup7030",
+      "f1k_case": 57.41,
+      "f1k_micro": 91.9,
+      "ece": 0.0377,
+      "cf_whole": 0.6519,
+      "cf_flip2": 0.5139,
+      "irrel_inv": 0.9444,
+      "contra_rate": 0.2852,
+      "contras": "154/540"
+    },
+    {
+      "name": "kestrel_380m_s1",
+      "f1k_case": 57.29,
+      "f1k_micro": 91.78,
+      "ece": 0.0369,
+      "cf_whole": 0.5204,
+      "cf_flip2": 0.2083,
+      "irrel_inv": 0.8806,
+      "contra_rate": 0.2278,
+      "contras": "123/540"
+    },
+    {
+      "name": "kestrel_380m_direct_soup5050",
+      "f1k_case": 57.29,
+      "f1k_micro": 91.94,
+      "ece": 0.0369,
+      "cf_whole": 0.6519,
+      "cf_flip2": 0.5139,
+      "irrel_inv": 0.9444,
+      "contra_rate": 0.2852,
+      "contras": "154/540"
+    },
+    {
+      "name": "baseline_vela31_fast_380m",
+      "f1k_case": 57.17,
+      "f1k_micro": 91.94,
+      "ece": 0.0366,
+      "cf_whole": 0.6519,
+      "cf_flip2": 0.5139,
+      "irrel_inv": 0.9444,
+      "contra_rate": 0.2852,
+      "contras": "154/540"
+    }
+  ]
+}
