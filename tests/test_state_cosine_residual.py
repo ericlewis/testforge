@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from testforge.modeling.herb_foundation import HerbFoundationConfig
+from testforge.modeling.herb_r_recurrent import HerbRRecurrentEncoder
 from testforge.modeling.state_cosine_residual import StateCosineResidualHead
 
 
@@ -48,3 +50,33 @@ def test_single_case_and_gradient_flow() -> None:
     for pname, p in head.named_parameters():
         assert p.grad is not None, f"Missing grad on {pname}"
         assert float(p.grad.abs().sum().item()) > 0.0, f"Zero grad on {pname}"
+
+
+def test_herb_r_enable_state_cosine_residual_zero_init_and_t4() -> None:
+    cfg = HerbFoundationConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        vocab_size=49160,
+        max_position_embeddings=64,
+        rope_theta=(10000.0,),
+    )
+    model = HerbRRecurrentEncoder(cfg, proj_dim=32, d_r=64, n_heads=4, ffn_dim=128, recurrence_steps=2)
+    model.eval()
+    x = torch.randint(0, 1000, (2, 16))
+    msk = torch.ones_like(x)
+    q_pos = [2, 3]
+    opt_pos = [[4, 5], [5, 6, 7]]
+    pool = [(8, 15), (9, 15)]
+
+    with torch.no_grad():
+        base_out = model(x, msk, q_pos, opt_pos, pool)
+        model.enable_state_cosine_residual(proj_dim=16)
+        res_out = model(x, msk, q_pos, opt_pos, pool, q_types=["choice", "noul"])
+        for a, b in zip(base_out, res_out):
+            assert torch.allclose(a, b, atol=1e-6)
+
+        model.set_recurrence_steps(4)
+        all_steps = model(x, msk, q_pos, opt_pos, pool, q_types=["choice", "noul"], return_all_steps=True)
+        assert len(all_steps) == 4

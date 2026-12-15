@@ -539,12 +539,16 @@ class HerbV2DualEncoder(nn.Module):
                 msk[row_i, :l] = 1
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                fwd_kwargs: dict[str, Any] = {}
+                if getattr(self, "use_state_cosine_residual", False):
+                    fwd_kwargs["q_types"] = [r["qtype"] for r in grp]
                 logits_list = self.forward_logits(
                     x.to(dev),
                     msk.to(dev),
                     [r["q_pos"] for r in grp],
                     [r["opt_pos"] for r in grp],
                     [r["pool"] for r in grp],
+                    **fwd_kwargs,
                 )
             for idx, lg in zip(order[i:j], logits_list):
                 z = lg.double().cpu().numpy()

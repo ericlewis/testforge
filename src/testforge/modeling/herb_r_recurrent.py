@@ -31,6 +31,9 @@ from testforge.modeling.herb_v2_dual_encoder import (
     build_herb_v2_config,
 )
 from testforge.modeling.portable_hybrid_sab_head import RMSNormFP32
+from testforge.modeling.state_cosine_residual import StateCosineResidualHead
+
+_QTYPE_TO_ID: dict[str, int] = {"choice": 0, "noul": 1, "score": 2}
 
 
 class HerbRStepBlock(nn.Module):
@@ -218,6 +221,8 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
         recurrence_steps: int = 4,
         unshared_recurrence: bool = False,
         head_dropout: float = 0.0,
+        use_state_cosine_residual: bool = False,
+        state_cosine_proj_dim: int = 128,
         marker_ids: Mapping[str, int] | None = None,
     ) -> None:
         super().__init__(
@@ -232,6 +237,8 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
         self.ffn_dim = int(ffn_dim)
         self.recurrence_steps = int(recurrence_steps)
         self.unshared_recurrence = bool(unshared_recurrence)
+        self.use_state_cosine_residual = bool(use_state_cosine_residual)
+        self.state_cosine_proj_dim = int(state_cosine_proj_dim)
 
         # Zero-init scalar-mix gate keeps H_ev == last_hidden_state at initialization when mixing enabled.
         self.scalar_mix_gate: nn.Parameter | None = (
@@ -246,6 +253,36 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
             unshared_recurrence=self.unshared_recurrence,
             dropout=head_dropout,
         )
+        self.state_cosine_head: StateCosineResidualHead | None = (
+            StateCosineResidualHead(
+                self.cfg.hidden_size,
+                proj_dim=self.state_cosine_proj_dim,
+                num_question_types=3,
+            )
+            if self.use_state_cosine_residual
+            else None
+        )
+
+    def set_recurrence_steps(self, steps: int) -> None:
+        """Update shared-weight recurrence iteration count without changing parameters."""
+        s = int(steps)
+        if s < 1 or s > self.recurrent_head.max_steps:
+            raise ValueError(f"steps={s} must be in [1, {self.recurrent_head.max_steps}]")
+        if self.unshared_recurrence and s > len(self.recurrent_head.blocks):
+            raise ValueError(f"Cannot set steps={s} > unshared block count {len(self.recurrent_head.blocks)}")
+        self.recurrence_steps = s
+        self.recurrent_head.recurrence_steps = s
+
+    def enable_state_cosine_residual(self, proj_dim: int = 128) -> None:
+        """Attach a zero-init gated StateCosineResidualHead (~295k params) on the model device."""
+        dev = next(self.parameters()).device
+        self.state_cosine_proj_dim = int(proj_dim)
+        self.use_state_cosine_residual = True
+        self.state_cosine_head = StateCosineResidualHead(
+            self.cfg.hidden_size,
+            proj_dim=self.state_cosine_proj_dim,
+            num_question_types=3,
+        ).to(device=dev, dtype=torch.float32)
 
     def _run_encoder_pair(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(H_main, H_evidence)` in FP32, identical at init even with `use_scalar_mix=True`."""
@@ -276,6 +313,7 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
         q_pos: Sequence[int],
         opt_pos: Sequence[Sequence[int]],
         pool_bounds: Sequence[tuple[int, int]],
+        q_types: Sequence[str | int] | None = None,
     ) -> list[list[torch.Tensor]]:
         """Compute per-step logits: returns `T` lists of length `B`, each tensor `[K_b]`."""
         H_main, H_ev = self._run_encoder_pair(input_ids=input_ids, attention_mask=attention_mask)
@@ -311,6 +349,32 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
             base_flat = (u * v[ob]).sum(dim=-1) / tau + self.cls_mlp(ho_flat).squeeze(-1)
             base_list = list(torch.split(base_flat, lengths))
 
+            ok_idx: torch.Tensor | None = None
+            if self.state_cosine_head is not None:
+                h_main_dim = H_main.size(-1)
+                if bsz == 1:
+                    ho_main_pad = ho_flat.unsqueeze(0)
+                else:
+                    ho_main_pad = torch.zeros((bsz, k_max, h_main_dim), device=dev, dtype=torch.float32)
+                    ok_idx = torch.tensor([i for k in lengths for i in range(k)], device=dev, dtype=torch.long)
+                    ho_main_pad[ob, ok_idx] = ho_flat
+                if q_types is None:
+                    qt_ids = torch.zeros((bsz,), device=dev, dtype=torch.long)
+                else:
+                    qt_ids = torch.tensor(
+                        [int(q) if isinstance(q, int) else _QTYPE_TO_ID.get(str(q).lower(), 0) for q in q_types],
+                        device=dev,
+                        dtype=torch.long,
+                    )
+                res_mat = self.state_cosine_head(
+                    torch.zeros((bsz, k_max), device=dev, dtype=torch.float32),
+                    hq_main,
+                    ho_main_pad,
+                    pooled.float(),
+                    qt_ids,
+                )
+                base_list = [base_list[b] + res_mat[b, : lengths[b]] for b in range(bsz)]
+
             # Build padded candidate tensor [B, K_max, H] for vectorized recurrent evidence cross-attn + SAB
             hq_ev = H_ev[b_idx, q_tensor].float()
             ho_ev_flat = H_ev[ob, op].float()
@@ -321,7 +385,8 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
             else:
                 ho_pad = torch.zeros((bsz, k_max, h_dim), device=dev, dtype=torch.float32)
                 cand_mask = torch.zeros((bsz, k_max), device=dev, dtype=torch.bool)
-                ok_idx = torch.tensor([i for k in lengths for i in range(k)], device=dev, dtype=torch.long)
+                if ok_idx is None:
+                    ok_idx = torch.tensor([i for k in lengths for i in range(k)], device=dev, dtype=torch.long)
                 ho_pad[ob, ok_idx] = ho_ev_flat
                 cand_mask[ob, ok_idx] = True
 
@@ -343,10 +408,13 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
         opt_pos: Sequence[Sequence[int]],
         pool_bounds: Sequence[tuple[int, int]],
         *,
+        q_types: Sequence[str | int] | None = None,
         return_all_steps: bool = False,
     ) -> list[torch.Tensor] | list[list[torch.Tensor]]:
         """Return final step logits (default) or all `T` intermediate step logits."""
-        steps = self.forward_logits_all_steps(input_ids, attention_mask, q_pos, opt_pos, pool_bounds)
+        steps = self.forward_logits_all_steps(
+            input_ids, attention_mask, q_pos, opt_pos, pool_bounds, q_types=q_types
+        )
         return steps if return_all_steps else steps[-1]
 
     def forward(
@@ -357,6 +425,7 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
         opt_pos: Sequence[Sequence[int]],
         pool_bounds: Sequence[tuple[int, int]],
         *,
+        q_types: Sequence[str | int] | None = None,
         return_all_steps: bool = False,
     ) -> list[torch.Tensor] | list[list[torch.Tensor]]:
         return self.forward_logits(
@@ -365,6 +434,7 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
             q_pos,
             opt_pos,
             pool_bounds,
+            q_types=q_types,
             return_all_steps=return_all_steps,
         )
 
@@ -393,6 +463,8 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
             "unshared_recurrence": self.unshared_recurrence,
             "use_scalar_mix": self.use_scalar_mix,
             "scalar_mix_stride": self.scalar_mix_stride,
+            "use_state_cosine_residual": self.use_state_cosine_residual,
+            "state_cosine_proj_dim": self.state_cosine_proj_dim,
         }
         cfg_path.write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
         return out
@@ -427,6 +499,8 @@ class HerbRRecurrentEncoder(HerbV2DualEncoder):
             ffn_dim=int(hr_meta.get("ffn_dim", 1024)),
             recurrence_steps=int(hr_meta.get("recurrence_steps", 4)),
             unshared_recurrence=bool(hr_meta.get("unshared_recurrence", False)),
+            use_state_cosine_residual=bool(hr_meta.get("use_state_cosine_residual", False)),
+            state_cosine_proj_dim=int(hr_meta.get("state_cosine_proj_dim", 128)),
             marker_ids=v2_meta.get("marker_ids") or DEFAULT_MARKER_IDS,
         )
         sd = load_file(str(p / "model.safetensors"))

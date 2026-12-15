@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import shutil
 import sys
@@ -20,7 +21,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
@@ -160,7 +163,7 @@ def load_cf_triplets(
 
 
 def load_replay_items(
-    path: Path,
+    paths: Sequence[Path],
     tok: Any,
     marker_ids: Mapping[str, int],
     *,
@@ -168,24 +171,25 @@ def load_replay_items(
     max_len: int = 2048,
     seed: int = 2001,
 ) -> list[dict[str, Any]]:
-    """Reservoir-sample clean replay examples with optional soft teacher_probs."""
+    """Reservoir-sample clean replay examples across one or more JSONL files."""
     rng = random.Random(seed)
     pool: list[dict[str, Any]] = []
     seen = 0
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if is_toxic_row(row):
-                continue
-            seen += 1
-            if len(pool) < cap:
-                pool.append(row)
-            else:
-                j = rng.randrange(seen)
-                if j < cap:
-                    pool[j] = row
+    for path in paths:
+        with Path(path).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if is_toxic_row(row):
+                    continue
+                seen += 1
+                if len(pool) < cap:
+                    pool.append(row)
+                else:
+                    j = rng.randrange(seen)
+                    if j < cap:
+                        pool[j] = row
 
     items: list[dict[str, Any]] = []
     for row in pool:
@@ -223,7 +227,8 @@ def load_replay_items(
 
 
 def _forward_batch(
-    model: HerbV2DualEncoder,
+    model: torch.nn.Module,
+    raw_model: HerbV2DualEncoder,
     batch: Sequence[dict[str, Any]],
     *,
     device: torch.device,
@@ -237,14 +242,17 @@ def _forward_batch(
         x[i, :l] = torch.tensor(r["ids"], dtype=torch.long)
         msk[i, :l] = 1
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        if isinstance(model, HerbRRecurrentEncoder):
+        if isinstance(raw_model, HerbRRecurrentEncoder):
+            fwd_kwargs: dict[str, Any] = {"return_all_steps": True}
+            if getattr(raw_model, "use_state_cosine_residual", False):
+                fwd_kwargs["q_types"] = [r["qtype"] for r in batch]
             return model(
                 x.to(device),
                 msk.to(device),
                 [r["q_pos"] for r in batch],
                 [r["opt_pos"] for r in batch],
                 [r["pool"] for r in batch],
-                return_all_steps=True,
+                **fwd_kwargs,
             )
         return [
             model(
@@ -266,10 +274,12 @@ def _step_weights(n_steps: int) -> list[float]:
 
 
 def main() -> int:
+    from contextlib import nullcontext
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--init-model", type=Path, required=True)
     ap.add_argument("--cf-train-jsonl", type=Path, required=True)
-    ap.add_argument("--replay-jsonl", type=Path, default=None)
+    ap.add_argument("--replay-jsonl", type=Path, nargs="+", default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=500)
     ap.add_argument("--triplets-per-step", type=int, default=2)
@@ -282,30 +292,70 @@ def main() -> int:
     ap.add_argument("--w-contra", type=float, default=1.0)
     ap.add_argument("--w-replay", type=float, default=1.0)
     ap.add_argument("--max-len", type=int, default=2048)
+    ap.add_argument("--override-recurrence-steps", type=int, default=0)
+    ap.add_argument("--enable-state-cosine-residual", action="store_true")
+    ap.add_argument("--state-cosine-proj-dim", type=int, default=128)
     ap.add_argument("--seed", type=int, default=2001)
     args = ap.parse_args()
 
-    torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    ddp = world_size > 1
+    if ddp:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            dist.init_process_group(backend="nccl")
+            device = torch.device(f"cuda:{local_rank}")
+        else:
+            dist.init_process_group(backend="gloo")
+            device = torch.device("cpu")
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    model, tok, _ = load_herb_bundle_auto(args.init_model, device=device)
-    model.encoder.enable_gradient_checkpointing(True)
-    model.train()
+    torch.manual_seed(args.seed + rank * 997)
+    rng = random.Random(args.seed + rank * 997)
+
+    raw_model, tok, _ = load_herb_bundle_auto(args.init_model, device=device)
+    if args.override_recurrence_steps > 0 and isinstance(raw_model, HerbRRecurrentEncoder):
+        raw_model.set_recurrence_steps(args.override_recurrence_steps)
+    if args.enable_state_cosine_residual and isinstance(raw_model, HerbRRecurrentEncoder):
+        if not getattr(raw_model, "use_state_cosine_residual", False):
+            raw_model.enable_state_cosine_residual(proj_dim=args.state_cosine_proj_dim)
+
+    raw_model.encoder.enable_gradient_checkpointing(True)
+    raw_model.train()
     pad_id = int(getattr(tok, "pad_token_id", 0) or 0)
 
-    triplets = load_cf_triplets(args.cf_train_jsonl, tok, model.marker_ids, max_len=args.max_len)
-    if not triplets:
+    all_triplets = load_cf_triplets(args.cf_train_jsonl, tok, raw_model.marker_ids, max_len=args.max_len)
+    if not all_triplets:
         raise RuntimeError(f"Zero valid counterfactual triplets loaded from {args.cf_train_jsonl}")
-    replay = (
-        load_replay_items(args.replay_jsonl, tok, model.marker_ids, cap=args.replay_cap, max_len=args.max_len, seed=args.seed)
+    all_replay = (
+        load_replay_items(args.replay_jsonl, tok, raw_model.marker_ids, cap=args.replay_cap, max_len=args.max_len, seed=args.seed)
         if args.replay_jsonl is not None
         else []
     )
-    print(f"[DATA] cf_triplets={len(triplets):,} replay_items={len(replay):,}", flush=True)
+    triplets = all_triplets[rank::world_size] if (ddp and len(all_triplets) >= world_size) else list(all_triplets)
+    replay = all_replay[rank::world_size] if (ddp and all_replay and len(all_replay) >= world_size) else list(all_replay)
+    if rank == 0:
+        n_tot = sum(p.numel() for p in raw_model.parameters())
+        rec_steps = getattr(raw_model, "recurrence_steps", 0)
+        sc_res = getattr(raw_model, "use_state_cosine_residual", False)
+        print(
+            f"[DATA] world={world_size} total_triplets={len(all_triplets):,} local_triplets={len(triplets):,} "
+            f"total_replay={len(all_replay):,} local_replay={len(replay):,} params={n_tot:,} "
+            f"recurrence_steps={rec_steps} state_cosine_res={sc_res}",
+            flush=True,
+        )
+
+    model: torch.nn.Module = (
+        DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None, find_unused_parameters=True)
+        if ddp
+        else raw_model
+    )
 
     opt = torch.optim.AdamW(
-        get_param_groups_with_zero_wd(model, encoder_lr=args.encoder_lr, head_lr=args.head_lr, weight_decay=0.01)
+        get_param_groups_with_zero_wd(raw_model, encoder_lr=args.encoder_lr, head_lr=args.head_lr, weight_decay=0.01)
     )
     warmup = max(20, int(0.08 * args.steps))
 
@@ -349,7 +399,7 @@ def main() -> int:
                 tmap[rel] = rmap
             index_map.append(tmap)
 
-        out_steps = _forward_batch(model, flat_recs, device=device, pad_id=pad_id)
+        out_steps = _forward_batch(model, raw_model, flat_recs, device=device, pad_id=pad_id)
         sw = _step_weights(len(out_steps))
 
         loss_ce = torch.zeros((), device=device, dtype=torch.float32)
@@ -397,7 +447,9 @@ def main() -> int:
             + args.w_inv * loss_inv
             + args.w_contra * loss_contra
         )
-        loss_cf.backward()
+        sync_ctx = model.no_sync() if (ddp and replay) else nullcontext()
+        with sync_ctx:
+            loss_cf.backward()
 
         # 2. Interleaved Replay Anchor backward
         rep_loss_val = 0.0
@@ -409,7 +461,7 @@ def main() -> int:
                     rep_idx = 0
                 rep_batch.append(replay[rep_idx])
                 rep_idx += 1
-            rep_steps = _forward_batch(model, rep_batch, device=device, pad_id=pad_id)
+            rep_steps = _forward_batch(model, raw_model, rep_batch, device=device, pad_id=pad_id)
             rep_sw = _step_weights(len(rep_steps))
             loss_rep = torch.zeros((), device=device, dtype=torch.float32)
             for s_wt, logits_list in zip(rep_sw, rep_steps):
@@ -429,7 +481,7 @@ def main() -> int:
             (args.w_replay * loss_rep).backward()
             rep_loss_val = float(loss_rep.detach().item())
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         opt.step()
         sched.step()
 
@@ -440,7 +492,7 @@ def main() -> int:
         acc_stats["replay"] += rep_loss_val
         acc_stats["n"] += 1
 
-        if step % 50 == 0 or step == args.steps:
+        if rank == 0 and (step % 50 == 0 or step == args.steps):
             n = max(1, acc_stats["n"])
             print(
                 f"[STEP {step}/{args.steps}] ce={acc_stats['ce']/n:.4f} flip={acc_stats['flip']/n:.4f} "
@@ -450,11 +502,15 @@ def main() -> int:
             )
             acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "n": 0}
 
-    model.save_bundle(args.out_dir, tokenizer_src=args.init_model)
-    cal_src = Path(args.init_model) / "calib.json"
-    if cal_src.is_file():
-        shutil.copy2(cal_src, args.out_dir / "calib.json")
-    print(f"[DONE] Saved bundle to {args.out_dir} in {time.perf_counter()-t0:.1f}s", flush=True)
+    if rank == 0:
+        raw_model.save_bundle(args.out_dir, tokenizer_src=args.init_model)
+        cal_src = Path(args.init_model) / "calib.json"
+        if cal_src.is_file():
+            shutil.copy2(cal_src, args.out_dir / "calib.json")
+        print(f"[DONE] Saved bundle to {args.out_dir} in {time.perf_counter()-t0:.1f}s", flush=True)
+    if ddp:
+        dist.barrier()
+        dist.destroy_process_group()
     return 0
 
 
