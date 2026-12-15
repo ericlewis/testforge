@@ -295,6 +295,8 @@ def main() -> int:
     ap.add_argument("--override-recurrence-steps", type=int, default=0)
     ap.add_argument("--enable-state-cosine-residual", action="store_true")
     ap.add_argument("--state-cosine-proj-dim", type=int, default=128)
+    ap.add_argument("--kl-anchor-weight", type=float, default=0.0)
+    ap.add_argument("--freeze-lower-layers", type=int, default=0)
     ap.add_argument("--seed", type=int, default=2001)
     args = ap.parse_args()
 
@@ -323,6 +325,24 @@ def main() -> int:
         if not getattr(raw_model, "use_state_cosine_residual", False):
             raw_model.enable_state_cosine_residual(proj_dim=args.state_cosine_proj_dim)
 
+    if args.freeze_lower_layers > 0:
+        for p in raw_model.encoder.embed_tokens.parameters():
+            p.requires_grad = False
+        for layer in raw_model.encoder.layers[: int(args.freeze_lower_layers)]:
+            for p in layer.parameters():
+                p.requires_grad = False
+
+    anchor_model: HerbV2DualEncoder | None = None
+    if args.kl_anchor_weight > 0.0:
+        anchor_model, _, _ = load_herb_bundle_auto(
+            args.init_model,
+            device=device,
+            dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+        )
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad = False
+
     raw_model.encoder.enable_gradient_checkpointing(True)
     raw_model.train()
     pad_id = int(getattr(tok, "pad_token_id", 0) or 0)
@@ -339,12 +359,13 @@ def main() -> int:
     replay = all_replay[rank::world_size] if (ddp and all_replay and len(all_replay) >= world_size) else list(all_replay)
     if rank == 0:
         n_tot = sum(p.numel() for p in raw_model.parameters())
+        n_tr = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
         rec_steps = getattr(raw_model, "recurrence_steps", 0)
         sc_res = getattr(raw_model, "use_state_cosine_residual", False)
         print(
             f"[DATA] world={world_size} total_triplets={len(all_triplets):,} local_triplets={len(triplets):,} "
-            f"total_replay={len(all_replay):,} local_replay={len(replay):,} params={n_tot:,} "
-            f"recurrence_steps={rec_steps} state_cosine_res={sc_res}",
+            f"total_replay={len(all_replay):,} local_replay={len(replay):,} params={n_tot:,} trainable={n_tr:,} "
+            f"recurrence_steps={rec_steps} state_cosine_res={sc_res} kl_anchor={args.kl_anchor_weight} freeze_lower={args.freeze_lower_layers}",
             flush=True,
         )
 
@@ -368,7 +389,7 @@ def main() -> int:
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
 
     t0 = time.perf_counter()
-    acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "n": 0}
+    acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "kl_anc": 0.0, "n": 0}
     cf_idx = 0
     rep_idx = 0
     rng.shuffle(triplets)
@@ -451,8 +472,9 @@ def main() -> int:
         with sync_ctx:
             loss_cf.backward()
 
-        # 2. Interleaved Replay Anchor backward
+        # 2. Interleaved Replay Anchor backward (+ optional Frozen-Anchor KL)
         rep_loss_val = 0.0
+        kl_anc_val = 0.0
         if replay:
             rep_batch = []
             for _ in range(args.replay_batch_size):
@@ -478,6 +500,22 @@ def main() -> int:
                     else:
                         r_items.append(ce_i)
                 loss_rep = loss_rep + s_wt * torch.stack(r_items).mean()
+
+            if anchor_model is not None and args.kl_anchor_weight > 0.0:
+                with torch.no_grad():
+                    anchor_lg = _forward_batch(anchor_model, anchor_model, rep_batch, device=device, pad_id=pad_id)[-1]
+                kl_items = [
+                    F.kl_div(
+                        F.log_softmax(lg.float(), dim=-1),
+                        F.softmax(alg.float(), dim=-1),
+                        reduction="sum",
+                    )
+                    for lg, alg in zip(rep_steps[-1], anchor_lg)
+                ]
+                kl_anc = torch.stack(kl_items).mean()
+                kl_anc_val = float(kl_anc.detach().item())
+                loss_rep = loss_rep + args.kl_anchor_weight * kl_anc
+
             (args.w_replay * loss_rep).backward()
             rep_loss_val = float(loss_rep.detach().item())
 
@@ -490,6 +528,7 @@ def main() -> int:
         acc_stats["inv"] += float(loss_inv.detach().item())
         acc_stats["contra"] += float(loss_contra.detach().item())
         acc_stats["replay"] += rep_loss_val
+        acc_stats["kl_anc"] += kl_anc_val
         acc_stats["n"] += 1
 
         if rank == 0 and (step % 50 == 0 or step == args.steps):
@@ -497,10 +536,10 @@ def main() -> int:
             print(
                 f"[STEP {step}/{args.steps}] ce={acc_stats['ce']/n:.4f} flip={acc_stats['flip']/n:.4f} "
                 f"inv={acc_stats['inv']/n:.4f} contra={acc_stats['contra']/n:.4f} "
-                f"replay={acc_stats['replay']/n:.4f} elapsed={time.perf_counter()-t0:.1f}s",
+                f"replay={acc_stats['replay']/n:.4f} kl_anc={acc_stats['kl_anc']/n:.4f} elapsed={time.perf_counter()-t0:.1f}s",
                 flush=True,
             )
-            acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "n": 0}
+            acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "kl_anc": 0.0, "n": 0}
 
     if rank == 0:
         raw_model.save_bundle(args.out_dir, tokenizer_src=args.init_model)
