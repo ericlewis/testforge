@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Paired counterfactual & whole-case contradiction trainer with replay anchoring.
+
+Reads executable `(base, decisive_flip, irrelevant_perturbation)` triplets grouped by `cf_group_id`
+and optimizes joint cross-entropy + `invariance_kl_loss` + `decisive_flip_margin_loss` +
+`whole_case_contradiction_loss`, interleaved with replay micro-batches to protect DI skills.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import shutil
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import torch
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+
+from preflight_loop_guard import is_toxic_row  # noqa: E402
+from testforge.modeling.herb_r_recurrent import HerbRRecurrentEncoder, load_herb_bundle_auto  # noqa: E402
+from testforge.modeling.herb_v2_dual_encoder import (  # noqa: E402
+    HerbV2DualEncoder,
+    UnsupportedQuestionError,
+    get_param_groups_with_zero_wd,
+)
+from testforge.training.counterfactual_loss import (  # noqa: E402
+    decisive_flip_margin_loss,
+    invariance_kl_loss,
+    whole_case_contradiction_loss,
+)
+
+
+def _parse_json_maybe(val: Any) -> Any:
+    if isinstance(val, str):
+        try:
+            return json.loads(val)
+        except Exception:
+            return val
+    return val
+
+
+def _unpack_gold(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, Mapping):
+        for k in ("choice", "answer", "gold", "label", "value", "noul"):
+            if k in val and val[k] is not None:
+                val = val[k]
+                break
+        else:
+            return None
+    if isinstance(val, bool):
+        return "yes" if val else "no"
+    return str(val)
+
+
+def _encode_item(
+    tok: Any,
+    marker_ids: Mapping[str, int],
+    state: Any,
+    qspec: Mapping[str, Any],
+    gold_val: Any,
+    *,
+    max_len: int,
+) -> dict[str, Any] | None:
+    try:
+        rec = HerbV2DualEncoder.encode_sequence(tok, marker_ids, state, qspec, max_len=max_len)
+    except UnsupportedQuestionError:
+        return None
+    names = rec["names"]
+    gstr = _unpack_gold(gold_val)
+    if gstr is None:
+        return None
+    if gstr in names:
+        gidx = names.index(gstr)
+    elif rec["qtype"] == "noul":
+        gl = gstr.strip().lower()
+        if gl in ("true", "1", "1.0", "yes"):
+            gidx = names.index("yes")
+        elif gl in ("false", "0", "0.0", "no"):
+            gidx = names.index("no")
+        else:
+            return None
+    else:
+        return None
+    rec["gold_idx"] = gidx
+    return rec
+
+
+def load_cf_triplets(
+    path: Path,
+    tok: Any,
+    marker_ids: Mapping[str, int],
+    *,
+    max_len: int = 2048,
+) -> list[dict[str, Any]]:
+    """Load and pretokenize intact `(base, decisive_flip, irrelevant_perturbation)` triplets."""
+    grouped: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if is_toxic_row(row):
+                raise RuntimeError(f"Toxic row detected in {path}: {row.get('id')}")
+            meta = row.get("metadata") or {}
+            gid = str(meta.get("cf_group_id") or "")
+            rel = str(meta.get("cf_relation") or "")
+            if not gid or rel not in ("base", "decisive_flip", "irrelevant_perturbation"):
+                continue
+            grouped[gid][rel] = row
+
+    triplets: list[dict[str, Any]] = []
+    for gid, parts in grouped.items():
+        if set(parts.keys()) != {"base", "decisive_flip", "irrelevant_perturbation"}:
+            continue
+        enc_parts: dict[str, dict[str, Any]] = {}
+        ok = True
+        for rel, row in parts.items():
+            qs = row["questions"]
+            gold = row["gold"]
+            q_order = list(qs.keys())
+            q_recs: dict[str, dict[str, Any]] = {}
+            for qk in q_order:
+                rec = _encode_item(tok, marker_ids, row["state"], qs[qk], gold.get(qk), max_len=max_len)
+                if rec is None:
+                    ok = False
+                    break
+                q_recs[qk] = rec
+            if not ok:
+                break
+            forbid_raw = (row.get("case_consistency_rules") or {}).get("forbidden_pairs") or []
+            forbid_idx: list[tuple[int, int]] = []
+            if forbid_raw and len(q_order) >= 2:
+                n0 = q_recs[q_order[0]]["names"]
+                n1 = q_recs[q_order[1]]["names"]
+                for a_str, b_str in forbid_raw:
+                    if a_str in n0 and b_str in n1:
+                        forbid_idx.append((n0.index(a_str), n1.index(b_str)))
+            enc_parts[rel] = {
+                "q_order": q_order,
+                "q_recs": q_recs,
+                "forbidden_idx": forbid_idx,
+            }
+        if ok:
+            triplets.append({"gid": gid, "parts": enc_parts})
+    return triplets
+
+
+def load_replay_items(
+    path: Path,
+    tok: Any,
+    marker_ids: Mapping[str, int],
+    *,
+    cap: int = 8000,
+    max_len: int = 2048,
+    seed: int = 2001,
+) -> list[dict[str, Any]]:
+    """Reservoir-sample clean replay examples with optional soft teacher_probs."""
+    rng = random.Random(seed)
+    pool: list[dict[str, Any]] = []
+    seen = 0
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if is_toxic_row(row):
+                continue
+            seen += 1
+            if len(pool) < cap:
+                pool.append(row)
+            else:
+                j = rng.randrange(seen)
+                if j < cap:
+                    pool[j] = row
+
+    items: list[dict[str, Any]] = []
+    for row in pool:
+        state = _parse_json_maybe(row.get("state"))
+        qs = _parse_json_maybe(row.get("questions"))
+        gold_map = _parse_json_maybe(row.get("gold")) or _parse_json_maybe(row.get("expected")) or {}
+        tp_map = _parse_json_maybe(row.get("teacher_probs")) or {}
+        if isinstance(qs, Mapping):
+            for qk, qspec in qs.items():
+                if not isinstance(qspec, Mapping):
+                    continue
+                rec = _encode_item(tok, marker_ids, state, qspec, gold_map.get(qk), max_len=max_len)
+                if rec is None:
+                    continue
+                tp = tp_map.get(qk) if isinstance(tp_map, Mapping) else None
+                soft = None
+                if isinstance(tp, Mapping):
+                    vals = [float(tp.get(nm, 0.0) or 0.0) for nm in rec["names"]]
+                    sm = sum(vals)
+                    if sm > 1e-6:
+                        soft = [v / sm for v in vals]
+                rec["soft_probs"] = soft
+                items.append(rec)
+        else:
+            qspec = row.get("question") if isinstance(row.get("question"), Mapping) else {
+                "type": row.get("kind", row.get("type", "choice")),
+                "instructions": row.get("instructions") if row.get("instructions") is not None else row.get("question"),
+                "criteria": row.get("criteria") if row.get("criteria") is not None else (row.get("options") or row.get("levels")),
+            }
+            rec = _encode_item(tok, marker_ids, state, qspec, row.get("gold"), max_len=max_len)
+            if rec is not None:
+                rec["soft_probs"] = None
+                items.append(rec)
+    return items
+
+
+def _forward_batch(
+    model: HerbV2DualEncoder,
+    batch: Sequence[dict[str, Any]],
+    *,
+    device: torch.device,
+    pad_id: int,
+) -> list[list[torch.Tensor]]:
+    max_w = max(len(r["ids"]) for r in batch)
+    x = torch.full((len(batch), max_w), pad_id, dtype=torch.long)
+    msk = torch.zeros((len(batch), max_w), dtype=torch.long)
+    for i, r in enumerate(batch):
+        l = len(r["ids"])
+        x[i, :l] = torch.tensor(r["ids"], dtype=torch.long)
+        msk[i, :l] = 1
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        if isinstance(model, HerbRRecurrentEncoder):
+            return model(
+                x.to(device),
+                msk.to(device),
+                [r["q_pos"] for r in batch],
+                [r["opt_pos"] for r in batch],
+                [r["pool"] for r in batch],
+                return_all_steps=True,
+            )
+        return [
+            model(
+                x.to(device),
+                msk.to(device),
+                [r["q_pos"] for r in batch],
+                [r["opt_pos"] for r in batch],
+                [r["pool"] for r in batch],
+            )
+        ]
+
+
+def _step_weights(n_steps: int) -> list[float]:
+    if n_steps <= 1:
+        return [1.0]
+    w = [0.25 for _ in range(n_steps - 1)] + [1.0]
+    tot = sum(w)
+    return [x / tot for x in w]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--init-model", type=Path, required=True)
+    ap.add_argument("--cf-train-jsonl", type=Path, required=True)
+    ap.add_argument("--replay-jsonl", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--steps", type=int, default=500)
+    ap.add_argument("--triplets-per-step", type=int, default=2)
+    ap.add_argument("--replay-batch-size", type=int, default=8)
+    ap.add_argument("--replay-cap", type=int, default=8000)
+    ap.add_argument("--encoder-lr", type=float, default=3.0e-6)
+    ap.add_argument("--head-lr", type=float, default=2.0e-5)
+    ap.add_argument("--w-flip", type=float, default=0.5)
+    ap.add_argument("--w-inv", type=float, default=0.5)
+    ap.add_argument("--w-contra", type=float, default=1.0)
+    ap.add_argument("--w-replay", type=float, default=1.0)
+    ap.add_argument("--max-len", type=int, default=2048)
+    ap.add_argument("--seed", type=int, default=2001)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model, tok, _ = load_herb_bundle_auto(args.init_model, device=device)
+    model.encoder.enable_gradient_checkpointing(True)
+    model.train()
+    pad_id = int(getattr(tok, "pad_token_id", 0) or 0)
+
+    triplets = load_cf_triplets(args.cf_train_jsonl, tok, model.marker_ids, max_len=args.max_len)
+    if not triplets:
+        raise RuntimeError(f"Zero valid counterfactual triplets loaded from {args.cf_train_jsonl}")
+    replay = (
+        load_replay_items(args.replay_jsonl, tok, model.marker_ids, cap=args.replay_cap, max_len=args.max_len, seed=args.seed)
+        if args.replay_jsonl is not None
+        else []
+    )
+    print(f"[DATA] cf_triplets={len(triplets):,} replay_items={len(replay):,}", flush=True)
+
+    opt = torch.optim.AdamW(
+        get_param_groups_with_zero_wd(model, encoder_lr=args.encoder_lr, head_lr=args.head_lr, weight_decay=0.01)
+    )
+    warmup = max(20, int(0.08 * args.steps))
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup:
+            return float(step + 1) / float(warmup)
+        prog = float(step - warmup) / float(max(1, args.steps - warmup))
+        return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
+
+    t0 = time.perf_counter()
+    acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "n": 0}
+    cf_idx = 0
+    rep_idx = 0
+    rng.shuffle(triplets)
+    if replay:
+        rng.shuffle(replay)
+
+    for step in range(1, args.steps + 1):
+        opt.zero_grad(set_to_none=True)
+
+        # 1. Sample triplets
+        batch_triplets = []
+        for _ in range(args.triplets_per_step):
+            if cf_idx >= len(triplets):
+                rng.shuffle(triplets)
+                cf_idx = 0
+            batch_triplets.append(triplets[cf_idx])
+            cf_idx += 1
+
+        flat_recs: list[dict[str, Any]] = []
+        index_map: list[dict[str, dict[str, int]]] = []
+        for tr in batch_triplets:
+            tmap: dict[str, dict[str, int]] = {}
+            for rel, pinfo in tr["parts"].items():
+                rmap: dict[str, int] = {}
+                for qk in pinfo["q_order"]:
+                    rmap[qk] = len(flat_recs)
+                    flat_recs.append(pinfo["q_recs"][qk])
+                tmap[rel] = rmap
+            index_map.append(tmap)
+
+        out_steps = _forward_batch(model, flat_recs, device=device, pad_id=pad_id)
+        sw = _step_weights(len(out_steps))
+
+        loss_ce = torch.zeros((), device=device, dtype=torch.float32)
+        for s_wt, logits_list in zip(sw, out_steps):
+            ce_items = [
+                F.cross_entropy(
+                    lg.float().unsqueeze(0),
+                    torch.tensor([rec["gold_idx"]], device=device, dtype=torch.long),
+                )
+                for lg, rec in zip(logits_list, flat_recs)
+            ]
+            loss_ce = loss_ce + s_wt * torch.stack(ce_items).mean()
+
+        final_lg = out_steps[-1]
+        inv_terms: list[torch.Tensor] = []
+        flip_terms: list[torch.Tensor] = []
+        contra_terms: list[torch.Tensor] = []
+
+        for tr, tmap in zip(batch_triplets, index_map):
+            q_order = tr["parts"]["base"]["q_order"]
+            for qk in q_order:
+                ib = tmap["base"][qk]
+                ii = tmap["irrelevant_perturbation"][qk]
+                ifl = tmap["decisive_flip"][qk]
+                inv_terms.append(invariance_kl_loss(final_lg[ib], final_lg[ii]))
+                gb = flat_recs[ib]["gold_idx"]
+                gf = flat_recs[ifl]["gold_idx"]
+                if gf != gb:
+                    flip_terms.append(decisive_flip_margin_loss(final_lg[ifl], gf, gb, margin=1.5))
+
+            for rel, pinfo in tr["parts"].items():
+                if pinfo["forbidden_idx"] and len(pinfo["q_order"]) >= 2:
+                    i0 = tmap[rel][pinfo["q_order"][0]]
+                    i1 = tmap[rel][pinfo["q_order"][1]]
+                    contra_terms.append(
+                        whole_case_contradiction_loss(final_lg[i0], final_lg[i1], pinfo["forbidden_idx"])
+                    )
+
+        loss_inv = torch.stack(inv_terms).mean() if inv_terms else torch.zeros((), device=device)
+        loss_flip = torch.stack(flip_terms).mean() if flip_terms else torch.zeros((), device=device)
+        loss_contra = torch.stack(contra_terms).mean() if contra_terms else torch.zeros((), device=device)
+        loss_cf = (
+            loss_ce
+            + args.w_flip * loss_flip
+            + args.w_inv * loss_inv
+            + args.w_contra * loss_contra
+        )
+        loss_cf.backward()
+
+        # 2. Interleaved Replay Anchor backward
+        rep_loss_val = 0.0
+        if replay:
+            rep_batch = []
+            for _ in range(args.replay_batch_size):
+                if rep_idx >= len(replay):
+                    rng.shuffle(replay)
+                    rep_idx = 0
+                rep_batch.append(replay[rep_idx])
+                rep_idx += 1
+            rep_steps = _forward_batch(model, rep_batch, device=device, pad_id=pad_id)
+            rep_sw = _step_weights(len(rep_steps))
+            loss_rep = torch.zeros((), device=device, dtype=torch.float32)
+            for s_wt, logits_list in zip(rep_sw, rep_steps):
+                r_items = []
+                for lg, rec in zip(logits_list, rep_batch):
+                    ce_i = F.cross_entropy(
+                        lg.float().unsqueeze(0),
+                        torch.tensor([rec["gold_idx"]], device=device, dtype=torch.long),
+                    )
+                    if rec["soft_probs"] is not None:
+                        tp = torch.tensor(rec["soft_probs"], device=device, dtype=torch.float32)
+                        kd_i = -(tp * F.log_softmax(lg.float() / 1.5, dim=-1)).sum() * 2.25
+                        r_items.append(0.30 * ce_i + 0.70 * kd_i)
+                    else:
+                        r_items.append(ce_i)
+                loss_rep = loss_rep + s_wt * torch.stack(r_items).mean()
+            (args.w_replay * loss_rep).backward()
+            rep_loss_val = float(loss_rep.detach().item())
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+
+        acc_stats["ce"] += float(loss_ce.detach().item())
+        acc_stats["flip"] += float(loss_flip.detach().item())
+        acc_stats["inv"] += float(loss_inv.detach().item())
+        acc_stats["contra"] += float(loss_contra.detach().item())
+        acc_stats["replay"] += rep_loss_val
+        acc_stats["n"] += 1
+
+        if step % 50 == 0 or step == args.steps:
+            n = max(1, acc_stats["n"])
+            print(
+                f"[STEP {step}/{args.steps}] ce={acc_stats['ce']/n:.4f} flip={acc_stats['flip']/n:.4f} "
+                f"inv={acc_stats['inv']/n:.4f} contra={acc_stats['contra']/n:.4f} "
+                f"replay={acc_stats['replay']/n:.4f} elapsed={time.perf_counter()-t0:.1f}s",
+                flush=True,
+            )
+            acc_stats = {"ce": 0.0, "flip": 0.0, "inv": 0.0, "contra": 0.0, "replay": 0.0, "n": 0}
+
+    model.save_bundle(args.out_dir, tokenizer_src=args.init_model)
+    cal_src = Path(args.init_model) / "calib.json"
+    if cal_src.is_file():
+        shutil.copy2(cal_src, args.out_dir / "calib.json")
+    print(f"[DONE] Saved bundle to {args.out_dir} in {time.perf_counter()-t0:.1f}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

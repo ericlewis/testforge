@@ -1,0 +1,203 @@
+{
+  "before_herb_r_v1": {
+    "cf_overall": {
+      "n_triplets": 360,
+      "n_requests": 1080,
+      "base_acc": 0.6583,
+      "flip_acc": 0.8194,
+      "joint_decisive_flip_pair_acc": 0.5944,
+      "irrelevant_top1_invariance": 0.9472,
+      "irrelevant_mean_kl": 0.003615,
+      "whole_case_exact_acc": 0.7102,
+      "contradiction_rate": 0.2815,
+      "contradictions": "152/540"
+    },
+    "cf_per_family": {
+      "unseen_clinical_protocol_override": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.7889,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.7889,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.000773,
+        "whole_case_exact_acc": 0.8593
+      },
+      "unseen_contract_clause_precedence_cf": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.7556,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.7556,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.002859,
+        "whole_case_exact_acc": 0.837
+      },
+      "unseen_multistep_routing_transition_cf": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.8333,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.8333,
+        "irrelevant_top1_invariance": 0.8333,
+        "irrelevant_mean_kl": 0.004408,
+        "whole_case_exact_acc": 0.8889,
+        "contradiction_rate": 0.0556,
+        "contradictions": "15/270"
+      },
+      "unseen_warehouse_automation_transitions": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.2556,
+        "flip_acc": 0.2778,
+        "joint_decisive_flip_pair_acc": 0.0,
+        "irrelevant_top1_invariance": 0.9556,
+        "irrelevant_mean_kl": 0.004619,
+        "whole_case_exact_acc": 0.2556,
+        "contradiction_rate": 0.5074,
+        "contradictions": "137/270"
+      }
+    },
+    "fixed1k": {
+      "macro_case_acc": 54.07,
+      "micro_field_acc": 91.3,
+      "ece": 0.0279,
+      "brier": 0.1152,
+      "n_ok": 1000
+    }
+  },
+  "after_cf_proof_500s": {
+    "cf_overall": {
+      "n_triplets": 360,
+      "n_requests": 1080,
+      "base_acc": 0.6611,
+      "flip_acc": 0.8083,
+      "joint_decisive_flip_pair_acc": 0.5944,
+      "irrelevant_top1_invariance": 0.9361,
+      "irrelevant_mean_kl": 0.004654,
+      "whole_case_exact_acc": 0.7102,
+      "contradiction_rate": 0.1093,
+      "contradictions": "59/540"
+    },
+    "cf_per_family": {
+      "unseen_clinical_protocol_override": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.7889,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.7889,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.003598,
+        "whole_case_exact_acc": 0.8593
+      },
+      "unseen_contract_clause_precedence_cf": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.7556,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.7556,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.003524,
+        "whole_case_exact_acc": 0.837
+      },
+      "unseen_multistep_routing_transition_cf": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.8333,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.8333,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.003768,
+        "whole_case_exact_acc": 0.8889,
+        "contradiction_rate": 0.1111,
+        "contradictions": "30/270"
+      },
+      "unseen_warehouse_automation_transitions": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.2667,
+        "flip_acc": 0.2333,
+        "joint_decisive_flip_pair_acc": 0.0,
+        "irrelevant_top1_invariance": 0.7444,
+        "irrelevant_mean_kl": 0.006633,
+        "whole_case_exact_acc": 0.2556,
+        "contradiction_rate": 0.1074,
+        "contradictions": "29/270"
+      }
+    },
+    "fixed1k": {
+      "macro_case_acc": 54.61,
+      "micro_field_acc": 91.33,
+      "ece": 0.0277,
+      "brier": 0.1168,
+      "n_ok": 1000
+    }
+  },
+  "after_cf_soup5050": {
+    "cf_overall": {
+      "n_triplets": 360,
+      "n_requests": 1080,
+      "base_acc": 0.6611,
+      "flip_acc": 0.8111,
+      "joint_decisive_flip_pair_acc": 0.6556,
+      "irrelevant_top1_invariance": 0.9528,
+      "irrelevant_mean_kl": 0.005772,
+      "whole_case_exact_acc": 0.7213,
+      "contradiction_rate": 0.2111,
+      "contradictions": "114/540"
+    },
+    "cf_per_family": {
+      "unseen_clinical_protocol_override": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.7889,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.7889,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.00088,
+        "whole_case_exact_acc": 0.8593
+      },
+      "unseen_contract_clause_precedence_cf": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.7556,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.7556,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.003494,
+        "whole_case_exact_acc": 0.837
+      },
+      "unseen_multistep_routing_transition_cf": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.8333,
+        "flip_acc": 1.0,
+        "joint_decisive_flip_pair_acc": 0.8333,
+        "irrelevant_top1_invariance": 1.0,
+        "irrelevant_mean_kl": 0.007037,
+        "whole_case_exact_acc": 0.8889,
+        "contradiction_rate": 0.1111,
+        "contradictions": "30/270"
+      },
+      "unseen_warehouse_automation_transitions": {
+        "n_triplets": 90,
+        "n_requests": 270,
+        "base_acc": 0.2667,
+        "flip_acc": 0.2444,
+        "joint_decisive_flip_pair_acc": 0.2444,
+        "irrelevant_top1_invariance": 0.8111,
+        "irrelevant_mean_kl": 0.008093,
+        "whole_case_exact_acc": 0.3,
+        "contradiction_rate": 0.3111,
+        "contradictions": "84/270"
+      }
+    },
+    "fixed1k": {
+      "macro_case_acc": 54.86,
+      "micro_field_acc": 91.41,
+      "ece": 0.028,
+      "brier": 0.1161,
+      "n_ok": 1000
+    }
+  }
+}
