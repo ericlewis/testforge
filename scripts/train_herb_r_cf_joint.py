@@ -296,6 +296,7 @@ def main() -> int:
     ap.add_argument("--enable-state-cosine-residual", action="store_true")
     ap.add_argument("--state-cosine-proj-dim", type=int, default=128)
     ap.add_argument("--kl-anchor-weight", type=float, default=0.0)
+    ap.add_argument("--kl-anchor-model", type=Path, default=None)
     ap.add_argument("--freeze-lower-layers", type=int, default=0)
     ap.add_argument("--seed", type=int, default=2001)
     args = ap.parse_args()
@@ -334,8 +335,9 @@ def main() -> int:
 
     anchor_model: HerbV2DualEncoder | None = None
     if args.kl_anchor_weight > 0.0:
+        anchor_path = args.kl_anchor_model if args.kl_anchor_model is not None else args.init_model
         anchor_model, _, _ = load_herb_bundle_auto(
-            args.init_model,
+            anchor_path,
             device=device,
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
         )
