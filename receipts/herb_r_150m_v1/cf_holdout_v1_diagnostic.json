@@ -1,0 +1,41 @@
+{
+  "model_repo": "ericlewis/herb-r-150m",
+  "model_revision": "d613fadaf50c4d598cf3167a6d1afd9020810023",
+  "dataset": "sealed_cf_holdout_v1 (disjoint from training curriculum)",
+  "overall": {
+    "n_triplets": 180,
+    "n_requests": 540,
+    "base_acc": 0.5167,
+    "flip_acc": 0.6167,
+    "joint_decisive_flip_pair_acc": 0.3667,
+    "irrelevant_top1_invariance": 0.9722,
+    "irrelevant_mean_kl": 0.003349,
+    "whole_case_exact_acc": 0.5463,
+    "action_outcome_contradiction_rate": 0.5,
+    "action_outcome_contradictions": "135/270"
+  },
+  "per_family": {
+    "unseen_clinical_protocol_override": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.7333,
+      "flip_acc": 1.0,
+      "joint_decisive_flip_pair_acc": 0.7333,
+      "irrelevant_top1_invariance": 1.0,
+      "irrelevant_mean_kl": 0.000956,
+      "whole_case_exact_acc": 0.8222
+    },
+    "unseen_warehouse_automation_transitions": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.3,
+      "flip_acc": 0.2333,
+      "joint_decisive_flip_pair_acc": 0.0,
+      "irrelevant_top1_invariance": 0.9444,
+      "irrelevant_mean_kl": 0.004546,
+      "whole_case_exact_acc": 0.2704,
+      "action_outcome_contradiction_rate": 0.5,
+      "action_outcome_contradictions": "135/270"
+    }
+  }
+}

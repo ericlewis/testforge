@@ -30,5 +30,7 @@
     "preflight_loop_guard_calib": true,
     "preflight_loop_guard_di_run": true,
     "package_di_submission": true
-  }
+  },
+  "space_discussion_num": 130,
+  "space_discussion_url": "https://huggingface.co/spaces/multimodalart/jev-decision-index/discussions/130"
 }

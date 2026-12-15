@@ -219,33 +219,10 @@ done
 wait
 
 echo "[cluster-b] Stage 3: Selecting #1 GO Winner & Running Official 8-GPU DI 0.3 Kit (run_di03_8gpu_official.py)..."
-WINNER_DIR=$("$PY_BIN" - << 'PYEOF'
-import json
-from pathlib import Path
-grades_dir = Path("/dev/shm/v115_8gpu/out/grades")
-ranked = []
-for p in sorted(grades_dir.glob("*.json")):
-    d = json.loads(p.read_text())
-    passed = bool(d.get("passed") or d.get("verdict") == "GO" or (d.get("gates") or {}).get("all_passed"))
-    cm = d.get("candidate") or d.get("candidate_metrics") or d.get("metrics") or {}
-    h2 = float((cm.get("h2_knowledge") or cm.get("h2_holdout") or {}).get("macro_acc", 0.0))
-    ent_block = cm.get("entity_other_v1") or {}
-    ent = float(ent_block.get("decisive_pair_acc", ent_block.get("overall_acc", 0.0)))
-    rt_fp = float(((ent_block.get("by_workflow") or {}).get("repair_triage") or {}).get("other_fp_rate", 0.0))
-    v11 = float((cm.get("v11_val") or {}).get("acc", 0.0))
-    fp_pen = max(0.0, rt_fp - 0.10) * 1.5
-    score = (10.0 if passed else 0.0) + h2 + ent + 0.5 * v11 - fp_pen
-    cand_dir = d.get("candidate_ref") or d.get("candidate_dir") or ""
-    ranked.append((score, passed, p.stem, cand_dir, h2, ent, v11, rt_fp))
-ranked.sort(reverse=True)
-summary = [
-    {"rank": i + 1, "score": round(r[0], 4), "go": r[1], "tag": r[2], "dir": r[3], "h2": round(r[4], 4), "ent": round(r[5], 4), "v11": round(r[6], 4), "rt_other_fp": round(r[7], 4)}
-    for i, r in enumerate(ranked)
-]
-Path("/dev/shm/v115_8gpu/out/cluster_b_leaderboard.json").write_text(json.dumps(summary, indent=2) + "\n")
-print(ranked[0][3] if ranked and ranked[0][3] else "/dev/shm/v115_8gpu/data/init_winner")
-PYEOF
-)
+WINNER_DIR=$("$PY_BIN" "$REPO_DIR/scripts/select_v115_cluster_b_winner.py" \
+  --grades-dir "$OUT_DIR/grades" \
+  --out-leaderboard "$OUT_DIR/cluster_b_leaderboard.json" \
+  --fallback-dir "/dev/shm/v115_8gpu/data/init_winner")
 echo "[cluster-b] Selected Winner for Official 8-GPU DI 0.3: $WINNER_DIR"
 
 # Sync training + grading outputs BEFORE DI 0.3 so all checkpoints & grades are already safe in HF Bucket!
