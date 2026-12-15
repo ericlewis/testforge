@@ -1,0 +1,12 @@
+{
+  "bundle": "/root/runs/arm_e_kl_top8",
+  "params": 157846676,
+  "params_m": 157.85,
+  "seq_len": 254,
+  "batch_size": 1,
+  "dtype": "bfloat16",
+  "eager_p50_ms": 16.31,
+  "eager_p95_ms": 16.518,
+  "cudagraph_compile_p50_ms": 2.65,
+  "cudagraph_compile_p95_ms": 2.671
+}

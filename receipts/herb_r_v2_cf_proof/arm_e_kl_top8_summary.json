@@ -1,0 +1,243 @@
+{
+  "arm_name": "arm_e_kl_top8",
+  "latency_and_params": {
+    "params": 157846676,
+    "params_m": 157.85,
+    "eager_p50_ms": 16.508,
+    "cudagraph_p50_ms": -1.0,
+    "cudagraph_p95_ms": -1.0
+  },
+  "variants": {
+    "arm_e_kl_top8_raw": {
+      "bundle": "/root/runs/arm_e_kl_top8",
+      "calib": {
+        "choice": {
+          "T": 1.0
+        },
+        "noul": {
+          "T": 2.8,
+          "b": 0.0
+        }
+      },
+      "cf_overall": {
+        "n_triplets": 360,
+        "n_requests": 1080,
+        "base_acc": 0.6861,
+        "flip_acc": 0.8583,
+        "joint_decisive_flip_pair_acc": 0.5556,
+        "irrelevant_top1_invariance": 0.9667,
+        "irrelevant_mean_kl": 0.006541,
+        "whole_case_exact_acc": 0.7426,
+        "contradiction_rate": 0.1537,
+        "contradictions": "83/540"
+      },
+      "cf_per_family": {
+        "unseen_clinical_protocol_override": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.7889,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.7889,
+          "irrelevant_top1_invariance": 1.0,
+          "irrelevant_mean_kl": 0.002815,
+          "whole_case_exact_acc": 0.8593
+        },
+        "unseen_contract_clause_precedence_cf": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.7556,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.7556,
+          "irrelevant_top1_invariance": 1.0,
+          "irrelevant_mean_kl": 0.004757,
+          "whole_case_exact_acc": 0.837
+        },
+        "unseen_multistep_routing_transition_cf": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.6556,
+          "flip_acc": 0.9556,
+          "joint_decisive_flip_pair_acc": 0.6556,
+          "irrelevant_top1_invariance": 0.8778,
+          "irrelevant_mean_kl": 0.009402,
+          "whole_case_exact_acc": 0.7556,
+          "contradiction_rate": 0.0704,
+          "contradictions": "19/270"
+        },
+        "unseen_warehouse_automation_transitions": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.5444,
+          "flip_acc": 0.4778,
+          "joint_decisive_flip_pair_acc": 0.0222,
+          "irrelevant_top1_invariance": 0.9889,
+          "irrelevant_mean_kl": 0.006436,
+          "whole_case_exact_acc": 0.5185,
+          "contradiction_rate": 0.237,
+          "contradictions": "64/270"
+        }
+      },
+      "fixed1k": {
+        "macro_case_acc": 55.49,
+        "micro_field_acc": 91.47,
+        "ece": 0.0285,
+        "brier": 0.1151,
+        "n_ok": 1000
+      }
+    },
+    "arm_e_kl_top8_soup7030": {
+      "bundle": "/root/runs/arm_e_kl_top8_soup7030",
+      "calib": {
+        "choice": {
+          "T": 0.9
+        },
+        "noul": {
+          "T": 2.8,
+          "b": 0.0
+        }
+      },
+      "cf_overall": {
+        "n_triplets": 360,
+        "n_requests": 1080,
+        "base_acc": 0.7222,
+        "flip_acc": 0.8694,
+        "joint_decisive_flip_pair_acc": 0.6556,
+        "irrelevant_top1_invariance": 0.9611,
+        "irrelevant_mean_kl": 0.003894,
+        "whole_case_exact_acc": 0.7713,
+        "contradiction_rate": 0.1722,
+        "contradictions": "93/540"
+      },
+      "cf_per_family": {
+        "unseen_clinical_protocol_override": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.7889,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.7889,
+          "irrelevant_top1_invariance": 1.0,
+          "irrelevant_mean_kl": 0.000746,
+          "whole_case_exact_acc": 0.8593
+        },
+        "unseen_contract_clause_precedence_cf": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.7556,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.7556,
+          "irrelevant_top1_invariance": 1.0,
+          "irrelevant_mean_kl": 0.002006,
+          "whole_case_exact_acc": 0.837
+        },
+        "unseen_multistep_routing_transition_cf": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.8333,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.8333,
+          "irrelevant_top1_invariance": 0.8778,
+          "irrelevant_mean_kl": 0.005404,
+          "whole_case_exact_acc": 0.8889,
+          "contradiction_rate": 0.0704,
+          "contradictions": "19/270"
+        },
+        "unseen_warehouse_automation_transitions": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.5111,
+          "flip_acc": 0.4778,
+          "joint_decisive_flip_pair_acc": 0.2444,
+          "irrelevant_top1_invariance": 0.9667,
+          "irrelevant_mean_kl": 0.004903,
+          "whole_case_exact_acc": 0.5,
+          "contradiction_rate": 0.2741,
+          "contradictions": "74/270"
+        }
+      },
+      "fixed1k": {
+        "macro_case_acc": 54.51,
+        "micro_field_acc": 91.33,
+        "ece": 0.0302,
+        "brier": 0.1154,
+        "n_ok": 1000
+      }
+    },
+    "arm_e_kl_top8_soup5050": {
+      "bundle": "/root/runs/arm_e_kl_top8_soup5050",
+      "calib": {
+        "choice": {
+          "T": 0.9
+        },
+        "noul": {
+          "T": 2.8,
+          "b": 0.0
+        }
+      },
+      "cf_overall": {
+        "n_triplets": 360,
+        "n_requests": 1080,
+        "base_acc": 0.7028,
+        "flip_acc": 0.8556,
+        "joint_decisive_flip_pair_acc": 0.5944,
+        "irrelevant_top1_invariance": 0.9111,
+        "irrelevant_mean_kl": 0.003707,
+        "whole_case_exact_acc": 0.7583,
+        "contradiction_rate": 0.3037,
+        "contradictions": "164/540"
+      },
+      "cf_per_family": {
+        "unseen_clinical_protocol_override": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.7889,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.7889,
+          "irrelevant_top1_invariance": 1.0,
+          "irrelevant_mean_kl": 0.000764,
+          "whole_case_exact_acc": 0.8593
+        },
+        "unseen_contract_clause_precedence_cf": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.7556,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.7556,
+          "irrelevant_top1_invariance": 1.0,
+          "irrelevant_mean_kl": 0.001881,
+          "whole_case_exact_acc": 0.837
+        },
+        "unseen_multistep_routing_transition_cf": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.8333,
+          "flip_acc": 1.0,
+          "joint_decisive_flip_pair_acc": 0.8333,
+          "irrelevant_top1_invariance": 0.8778,
+          "irrelevant_mean_kl": 0.004849,
+          "whole_case_exact_acc": 0.8889,
+          "contradiction_rate": 0.0704,
+          "contradictions": "19/270"
+        },
+        "unseen_warehouse_automation_transitions": {
+          "n_triplets": 90,
+          "n_requests": 270,
+          "base_acc": 0.4333,
+          "flip_acc": 0.4222,
+          "joint_decisive_flip_pair_acc": 0.0,
+          "irrelevant_top1_invariance": 0.7667,
+          "irrelevant_mean_kl": 0.004948,
+          "whole_case_exact_acc": 0.4481,
+          "contradiction_rate": 0.537,
+          "contradictions": "145/270"
+        }
+      },
+      "fixed1k": {
+        "macro_case_acc": 54.63,
+        "micro_field_acc": 91.35,
+        "ece": 0.0297,
+        "brier": 0.1155,
+        "n_ok": 1000
+      }
+    }
+  }
+}
