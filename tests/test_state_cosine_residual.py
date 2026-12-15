@@ -58,6 +58,8 @@ def test_herb_r_enable_state_cosine_residual_zero_init_and_t4() -> None:
         intermediate_size=128,
         num_hidden_layers=2,
         num_attention_heads=4,
+        num_key_value_heads=4,
+        head_dim=16,
         vocab_size=49160,
         max_position_embeddings=64,
         rope_theta=(10000.0,),
