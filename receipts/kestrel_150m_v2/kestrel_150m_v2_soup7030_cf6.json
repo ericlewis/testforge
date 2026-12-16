@@ -1,0 +1,82 @@
+{
+  "overall": {
+    "n_triplets": 540,
+    "n_requests": 1620,
+    "base_acc": 0.6204,
+    "flip_acc": 0.7111,
+    "joint_decisive_flip_pair_acc": 0.4537,
+    "irrelevant_top1_invariance": 0.9167,
+    "irrelevant_mean_kl": 0.009464,
+    "whole_case_exact_acc": 0.6537,
+    "contradiction_rate": 0.3358,
+    "contradictions": "272/810"
+  },
+  "per_family": {
+    "unseen_clinical_protocol_override": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.7667,
+      "flip_acc": 1.0,
+      "joint_decisive_flip_pair_acc": 0.7667,
+      "irrelevant_top1_invariance": 1.0,
+      "irrelevant_mean_kl": 0.00068,
+      "whole_case_exact_acc": 0.8444
+    },
+    "unseen_contract_clause_precedence_cf": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.7778,
+      "flip_acc": 1.0,
+      "joint_decisive_flip_pair_acc": 0.7778,
+      "irrelevant_top1_invariance": 1.0,
+      "irrelevant_mean_kl": 0.007357,
+      "whole_case_exact_acc": 0.8519
+    },
+    "unseen_finance_covenant_breach_cf": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.6444,
+      "flip_acc": 0.9111,
+      "joint_decisive_flip_pair_acc": 0.5556,
+      "irrelevant_top1_invariance": 1.0,
+      "irrelevant_mean_kl": 0.005757,
+      "whole_case_exact_acc": 0.7333
+    },
+    "unseen_grid_dispatch_consequence_cf": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.3556,
+      "flip_acc": 0.0,
+      "joint_decisive_flip_pair_acc": 0.0,
+      "irrelevant_top1_invariance": 0.6889,
+      "irrelevant_mean_kl": 0.018885,
+      "whole_case_exact_acc": 0.2593,
+      "contradiction_rate": 0.7407,
+      "contradictions": "200/270"
+    },
+    "unseen_multistep_routing_transition_cf": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.6222,
+      "flip_acc": 0.9111,
+      "joint_decisive_flip_pair_acc": 0.6222,
+      "irrelevant_top1_invariance": 0.8111,
+      "irrelevant_mean_kl": 0.008824,
+      "whole_case_exact_acc": 0.7148,
+      "contradiction_rate": 0.0296,
+      "contradictions": "8/270"
+    },
+    "unseen_warehouse_automation_transitions": {
+      "n_triplets": 90,
+      "n_requests": 270,
+      "base_acc": 0.5556,
+      "flip_acc": 0.4444,
+      "joint_decisive_flip_pair_acc": 0.0,
+      "irrelevant_top1_invariance": 1.0,
+      "irrelevant_mean_kl": 0.007984,
+      "whole_case_exact_acc": 0.5185,
+      "contradiction_rate": 0.237,
+      "contradictions": "64/270"
+    }
+  }
+}

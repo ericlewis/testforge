@@ -1,0 +1,36 @@
+{
+  "baseline": {
+    "name": "kestrel_150m_v1",
+    "f1k_case": 55.49,
+    "f1k_micro": 91.47,
+    "ece": 0.0285,
+    "cf_whole": 0.6907,
+    "irrel_inv": 0.9593,
+    "contra_rate": 0.2815,
+    "contras": "228/810"
+  },
+  "ranked": [
+    {
+      "name": "kestrel_150m_v2_soup7030",
+      "f1k_case": 55.94,
+      "f1k_micro": 91.53,
+      "ece": 0.026,
+      "cf_whole": 0.6537,
+      "irrel_inv": 0.9167,
+      "contra_rate": 0.3358,
+      "contras": "272/810"
+    },
+    {
+      "name": "kestrel_150m_v2",
+      "f1k_case": 56.17,
+      "f1k_micro": 91.58,
+      "ece": 0.0248,
+      "cf_whole": 0.6407,
+      "irrel_inv": 0.9519,
+      "contra_rate": 0.3506,
+      "contras": "284/810"
+    }
+  ],
+  "winner": "kestrel_150m_v2_soup7030",
+  "qualifies_for_di03": false
+}
