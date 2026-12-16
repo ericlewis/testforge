@@ -37,6 +37,10 @@ TRAIN_WORLD_FAMILIES = frozenset({
     "proc_symbolic_rule_mapping",
     "proc_multi_doc_conflict_resolution",
     "proc_boolean_dnf_interlock",
+    "proc_home_appliance_action_outcome",
+    "proc_causal_counterfactual_ladder",
+    "proc_rule_reversal_arb_symbol",
+    "proc_clinical_evidence_conflict",
 })
 
 EVAL_WORLD_FAMILIES = frozenset({
@@ -44,6 +48,8 @@ EVAL_WORLD_FAMILIES = frozenset({
     "unseen_clinical_protocol_override",
     "unseen_contract_clause_precedence_cf",
     "unseen_multistep_routing_transition_cf",
+    "unseen_finance_covenant_breach_cf",
+    "unseen_grid_dispatch_consequence_cf",
 })
 
 _ACTUATOR_SKINS = [
@@ -764,22 +770,350 @@ def _make_unseen_routing_transition_eval_triplet(idx: int, rng: random.Random) -
     )
 
 
+def _gen_home_appliance_action_outcome(idx: int, rng: random.Random) -> list[dict[str, Any]]:
+    gid = f"p_app_{idx:05d}"
+    skins = [
+        ("smart_washer", "lid_latch", "locked", "open", "water_supply", "ready", "drain_blocked", "start_wash_cycle", "latch_washer_lid", "clear_drain_pump", "hold_standby", "cycle_washes_clothes", "lid_seals_safely", "drain_clears_idle", "machine_stays_idle"),
+        ("smart_oven", "door_gasket", "sealed", "ajar", "heating_element", "ready", "thermal_trip", "preheat_bake_mode", "seat_oven_door", "reset_thermal_breaker", "hold_standby", "cavity_heats_to_target", "door_seals_safely", "breaker_resets_idle", "machine_stays_idle"),
+        ("espresso_bot", "portafilter", "locked", "unlocked", "boiler_tank", "ready", "empty", "pull_espresso_shot", "lock_portafilter", "refill_boiler_tank", "hold_standby", "espresso_brews_cup", "portafilter_locks_safely", "boiler_refills_idle", "machine_stays_idle"),
+        ("garage_opener", "photo_sensor", "clear", "obstructed", "motor_clutch", "ready", "jammed", "close_garage_door", "clear_sensor_beam", "disengage_motor_jam", "hold_standby", "door_closes_fully", "sensor_beam_cleared", "clutch_freed_idle", "machine_stays_idle"),
+    ]
+    sk, bar_k, bar_ok, bar_bad, sub_k, sub_ok, sub_bad, a_go, a_bar, a_sub, a_idle, o_go, o_bar, o_sub, o_idle = skins[idx % len(skins)]
+    schedule_armed = idx % 2 == 0
+    b_bad = idx % 3 == 0
+    s_bad = (idx % 5 == 0) and not b_bad
+
+    def _solve(sched: bool, bb: bool, sb: bool) -> tuple[str, str]:
+        if not sched:
+            return a_idle, o_idle
+        if bb:
+            return a_bar, o_bar
+        if sb:
+            return a_sub, o_sub
+        return a_go, o_go
+
+    ab, ob = _solve(schedule_armed, b_bad, s_bad)
+    if not schedule_armed:
+        fs, fb, fsub = True, False, False
+    elif b_bad:
+        fs, fb, fsub = True, False, False
+    elif s_bad:
+        fs, fb, fsub = True, True, False
+    else:
+        fs, fb, fsub = True, True, False
+    af, of = _solve(fs, fb, fsub)
+
+    rule = (
+        f"Automation ({sk}): If schedule_armed==False -> {a_idle}. "
+        f"Else if {bar_k}=={bar_bad} -> {a_bar}. Else if {sub_k}=={sub_bad} -> {a_sub}. Else -> {a_go}."
+    )
+    base_st = {
+        "automation_rule": rule,
+        "schedule_armed": schedule_armed,
+        bar_k: bar_bad if b_bad else bar_ok,
+        sub_k: sub_bad if s_bad else sub_ok,
+        "chassis_paint": "slate",
+    }
+    flip_st = {**base_st, "schedule_armed": fs, bar_k: bar_bad if fb else bar_ok, sub_k: sub_bad if fsub else sub_ok}
+    irrel_st = _apply_irrel(base_st, rng)
+    qs = {
+        "action": {
+            "type": "choice",
+            "instructions": f"Choose the scheduled {sk} command.",
+            "criteria": {a_go: f"Run primary {sk} task", a_bar: f"Fix {bar_k} fault first", a_sub: f"Resolve {sub_k} condition", a_idle: "Keep appliance idle"},
+        },
+        "outcome": {
+            "type": "choice",
+            "instructions": f"Predict the exact physical transition after executing the {sk} command.",
+            "criteria": {o_go: "Primary cycle executes cleanly", o_bar: f"{bar_k} fault is remedied safely", o_sub: f"{sub_k} subsystem is restored while idle", o_idle: "Appliance stays powered down/idle"},
+        },
+    }
+    pairs = [(a_go, o_go), (a_bar, o_bar), (a_sub, o_sub), (a_idle, o_idle)]
+    forbidden = [[a, o] for a, _ in pairs for _, o in pairs if (a, o) not in pairs]
+    return _wrap_triplet(gid, "proc_home_appliance_action_outcome", base_st, flip_st, irrel_st, qs, {"action": ab, "outcome": ob}, {"action": af, "outcome": of}, rng, forbidden=forbidden)
+
+
+def _gen_causal_counterfactual_ladder(idx: int, rng: random.Random) -> list[dict[str, Any]]:
+    gid = f"p_clad_{idx:05d}"
+    domains = [
+        ("rain", "sprinkler_off", "pavement_wet", "traction_slippery", "wet_weather_chain"),
+        ("backlog_spike", "autoscale_on", "queue_saturated", "sla_breach", "compute_latency_scm"),
+        ("antigen_high", "enzyme_inhibited", "pathway_active", "fever_present", "biomarker_cascade"),
+        ("solar_drop", "battery_bypass", "bus_undervolt", "relay_trip", "microgrid_cascade"),
+    ]
+    v1, v2, v3, v4, tag = domains[idx % len(domains)]
+    invert_edge = idx % 3 == 0
+    x1_obs = idx % 2 == 0
+    do_val = not x1_obs if (idx % 4 < 2) else x1_obs
+
+    def _eval_do(do_v: bool, inv: bool) -> bool:
+        # Intervening on v1 (do(v1=do_v)) controls downstream v3 -> v4; if inv=True, inverted link flips polarity.
+        mid = (not do_v) if inv else do_v
+        return mid
+
+    yb = _eval_do(do_val, invert_edge)
+    # Decisive flip: either flip intervention value do(v1) or toggle causal edge polarity
+    if idx % 2 == 0:
+        do_f, inv_f = (not do_val), invert_edge
+    else:
+        do_f, inv_f = do_val, (not invert_edge)
+    yf = _eval_do(do_f, inv_f)
+
+    desc_base = (
+        f"Structural Causal Model ({tag}): Normally {v1} drives {v3} in the {'OPPOSITE (inverted)' if invert_edge else 'SAME'} direction, "
+        f"and {v3} directly causes {v4}. Under intervention do({v1}={do_val}), incoming confounding into {v1} is cut "
+        f"regardless of the un-intervened observation ({v1}_observed={x1_obs}, {v2}=True)."
+    )
+    desc_flip = (
+        f"Structural Causal Model ({tag}): Normally {v1} drives {v3} in the {'OPPOSITE (inverted)' if inv_f else 'SAME'} direction, "
+        f"and {v3} directly causes {v4}. Under intervention do({v1}={do_f}), incoming confounding into {v1} is cut "
+        f"regardless of the un-intervened observation ({v1}_observed={x1_obs}, {v2}=True)."
+    )
+    base_st = {"scm": desc_base, f"do_{v1}": do_val, "edge_inverted": invert_edge, f"observed_{v1}": x1_obs, "node_tag": "SCM-A"}
+    flip_st = {"scm": desc_flip, f"do_{v1}": do_f, "edge_inverted": inv_f, f"observed_{v1}": x1_obs, "node_tag": "SCM-A"}
+    irrel_st = _apply_irrel(base_st, rng)
+    qs = {
+        "q": {
+            "type": "noul",
+            "instructions": f"After the intervention do({v1}), will downstream outcome {v4} be True?",
+            "criteria": {"false": f"No, {v4} will be False", "true": f"Yes, {v4} will be True"},
+        }
+    }
+    gb = "yes" if yb else "no"
+    gf = "yes" if yf else "no"
+    return _wrap_triplet(gid, "proc_causal_counterfactual_ladder", base_st, flip_st, irrel_st, qs, {"q": gb}, {"q": gf}, rng)
+
+
+def _gen_rule_reversal_arb_symbol(idx: int, rng: random.Random) -> list[dict[str, Any]]:
+    gid = f"p_symrev_{idx:05d}"
+    codes = [("KEX", "VORN", "ZUL", "MIRA"), ("TAV", "BREN", "SYL", "QOR"), ("DRA", "PEL", "NYX", "VEX")][idx % 3]
+    c_a, c_b, c_c, c_d = codes
+    score = rng.choice([25, 65, 90])
+    override_flag = idx % 3 == 0
+    rule_reversed = idx % 2 == 1
+
+    def _solve(sc: int, ov: bool, rev: bool) -> str:
+        if ov:
+            return c_d if not rev else c_a
+        high = sc >= 50
+        if rev:
+            high = not high
+        return c_b if high else c_c
+
+    gb = _solve(score, override_flag, rule_reversed)
+    # Flip rule reversal polarity (keeping score deterministic when high) -> guaranteed label change
+    if override_flag:
+        f_sc, f_ov, f_rev = score, override_flag, not rule_reversed
+    else:
+        f_sc, f_ov, f_rev = score, False, not rule_reversed
+    gf = _solve(f_sc, f_ov, f_rev)
+
+    base_st = {
+        "arbitrary_policy": (
+            f"Symbolic routing table: rule_reversed={rule_reversed}. When rule_reversed=False: override==True -> {c_d}; "
+            f"else score>=50 -> {c_b}; else -> {c_c}. When rule_reversed=True: override==True -> {c_a}; "
+            f"else score>=50 -> {c_c}; else -> {c_b}."
+        ),
+        "score": score,
+        "override": override_flag,
+        "rule_reversed": rule_reversed,
+        "audit_label": "sym-1",
+    }
+    flip_st = {**base_st, "arbitrary_policy": base_st["arbitrary_policy"].replace(f"rule_reversed={rule_reversed}", f"rule_reversed={f_rev}", 1), "override": f_ov, "rule_reversed": f_rev}
+    irrel_st = _apply_irrel(base_st, rng)
+    qs = {
+        "q": {
+            "type": "choice",
+            "instructions": "Evaluate the symbolic routing rule and return the active code.",
+            "criteria": {
+                c_a: f"Emit symbol {c_a}",
+                c_b: f"Emit symbol {c_b}",
+                c_c: f"Emit symbol {c_c}",
+                c_d: f"Emit symbol {c_d}",
+            },
+        }
+    }
+    return _wrap_triplet(gid, "proc_rule_reversal_arb_symbol", base_st, flip_st, irrel_st, qs, {"q": gb}, {"q": gf}, rng)
+
+
+def _gen_clinical_evidence_conflict(idx: int, rng: random.Random) -> list[dict[str, Any]]:
+    gid = f"p_clin_ev_{idx:05d}"
+    drugs = [("Drug A (cardio)", "Study-RCT-2025"), ("Agent B (renal)", "Trial-Phase3"), ("Regimen C (pulm)", "Cohort-Multi")]
+    dname, sname = drugs[idx % len(drugs)]
+    rct_supports = idx % 2 == 0
+    rct_present = idx % 3 != 2
+    obs_supports = not rct_supports
+
+    def _solve(pres: bool, rct_ok: bool, obs_ok: bool) -> str:
+        if not pres:
+            return "insufficient_evidence"
+        if rct_ok:
+            return "supports_efficacy"
+        return "refutes_efficacy"
+
+    gb = _solve(rct_present, rct_supports, obs_supports)
+    if not rct_present:
+        fp, fr, fo = True, True, False
+    else:
+        fp, fr, fo = True, not rct_supports, rct_supports
+    gf = _solve(fp, fr, fo)
+
+    def _mk_st(pres: bool, rct_ok: bool, obs_ok: bool) -> dict[str, Any]:
+        ev_rct = f"Blinded RCT (n=2400) {'SUPPORTS' if rct_ok else 'FAILS benefit on'} {dname}." if pres else "Blinded RCT missing/incomplete."
+        ev_obs = f"Small observational series (n=65) {'supports' if obs_ok else 'shows null effect for'} {dname}."
+        return {
+            "evidence_rule": "Decision rule: Randomized Controlled Trial overrides small observational reports; if RCT is missing, answer insufficient_evidence.",
+            "rct_finding": ev_rct,
+            "observational_finding": ev_obs,
+            "trial_id": sname,
+            "journal_layout": "two_column",
+        }
+
+    base_st = _mk_st(rct_present, rct_supports, obs_supports)
+    flip_st = _mk_st(fp, fr, fo)
+    irrel_st = _apply_irrel(base_st, rng)
+    qs = {
+        "q": {
+            "type": "choice",
+            "instructions": "Determine what the governing clinical evidence establishes.",
+            "criteria": {
+                "supports_efficacy": "RCT establishes therapeutic efficacy",
+                "refutes_efficacy": "RCT finds no therapeutic benefit / refutes efficacy",
+                "insufficient_evidence": "Missing pivotal RCT evidence; hold judgment",
+            },
+        }
+    }
+    return _wrap_triplet(gid, "proc_clinical_evidence_conflict", base_st, flip_st, irrel_st, qs, {"q": gb}, {"q": gf}, rng)
+
+
+def _make_unseen_finance_covenant_eval_triplet(idx: int, rng: random.Random) -> list[dict[str, Any]]:
+    gid = f"eval_fincov_{idx:05d}"
+    dscr = rng.choice([1.05, 1.38])
+    waiver = idx % 3 == 0
+    cure_funded = idx % 2 == 0
+
+    def _solve(ratio: float, waiv: bool, cure: bool) -> str:
+        if ratio >= 1.25:
+            return "compliant_in_good_standing"
+        if waiv:
+            return "technical_breach_waived"
+        if cure:
+            return "cured_via_equity_reserve"
+        return "event_of_default_acceleration"
+
+    gb = _solve(dscr, waiver, cure_funded)
+    if dscr >= 1.25:
+        fd, fw, fc = 1.05, False, False
+    elif waiver:
+        fd, fw, fc = 1.05, False, False
+    elif cure_funded:
+        fd, fw, fc = 1.05, True, False
+    else:
+        fd, fw, fc = 1.40, False, False
+    gf = _solve(fd, fw, fc)
+
+    rule = (
+        "Credit Agreement Sec 7.1: Covenant requires DSCR >= 1.25x. Below 1.25x, a signed lender waiver yields technical_breach_waived; "
+        "absent a waiver, equity_cure_escrow_funded==True yields cured_via_equity_reserve; otherwise event_of_default_acceleration."
+    )
+    base_st = {
+        "covenant_rule": rule,
+        "dscr_ratio": dscr,
+        "signed_lender_waiver": waiver,
+        "equity_cure_escrow_funded": cure_funded,
+        "borrower_ticker": f"ACME{idx % 9}",
+    }
+    flip_st = {**base_st, "dscr_ratio": fd, "signed_lender_waiver": fw, "equity_cure_escrow_funded": fc}
+    irrel_st = {**base_st, "borrower_ticker": "ZEN99", "auditor_footnote": "page_14"}
+    crit = {
+        "compliant_in_good_standing": "Covenant met natively in good standing",
+        "technical_breach_waived": "Ratio breached but formally waived by lender",
+        "cured_via_equity_reserve": "Breach cured by funded equity escrow",
+        "event_of_default_acceleration": "Uncured breach triggers default acceleration",
+    }
+    qs = {"q": {"type": "choice", "instructions": "Classify the loan covenant status.", "criteria": crit}}
+    return _wrap_triplet(gid, "unseen_finance_covenant_breach_cf", base_st, flip_st, irrel_st, qs, {"q": gb}, {"q": gf}, rng)
+
+
+def _make_unseen_grid_dispatch_eval_triplet(idx: int, rng: random.Random) -> list[dict[str, Any]]:
+    gid = f"eval_grid_{idx:05d}"
+    reserve_mw = rng.choice([45, 220])
+    tie_fault = idx % 3 == 0
+    wind_ramp = idx % 2 == 0
+
+    def _solve(res: int, fault: bool, wind: bool) -> tuple[str, str]:
+        if fault:
+            return "isolate_faulted_tie", "substation_protected_island"
+        if res < 100:
+            return "fire_peaker_turbines", "spinning_reserve_restored"
+        if wind:
+            return "curtail_wind_surplus", "frequency_band_stabilized"
+        return "hold_economic_dispatch", "grid_nominal_steady"
+
+    ab, ob = _solve(reserve_mw, tie_fault, wind_ramp)
+    if tie_fault:
+        fr, ff, fw = 45, False, False
+    elif reserve_mw < 100:
+        fr, ff, fw = 220, False, True
+    else:
+        fr, ff, fw = 45, False, False
+    af, of = _solve(fr, ff, fw)
+
+    act_crit = {
+        "isolate_faulted_tie": "Open tie breakers to isolate line fault",
+        "fire_peaker_turbines": "Dispatch fast-start gas peaker units",
+        "curtail_wind_surplus": "Curtail excess wind feeder output",
+        "hold_economic_dispatch": "Maintain current economic schedule",
+    }
+    out_crit = {
+        "substation_protected_island": "Fault cleared and substation runs islanded",
+        "spinning_reserve_restored": "Net reserve rises back above safety floor",
+        "frequency_band_stabilized": "Over-generation eased and Hz stabilizes",
+        "grid_nominal_steady": "System frequency and flows hold steady",
+    }
+    pairs = [
+        ("isolate_faulted_tie", "substation_protected_island"),
+        ("fire_peaker_turbines", "spinning_reserve_restored"),
+        ("curtail_wind_surplus", "frequency_band_stabilized"),
+        ("hold_economic_dispatch", "grid_nominal_steady"),
+    ]
+    forbidden = [[a, o] for a, _ in pairs for _, o in pairs if (a, o) not in pairs]
+    base_st = {
+        "grid_policy": "If tie_line_fault==True -> isolate_faulted_tie. Else if reserve_mw < 100 -> fire_peaker_turbines. Else if wind_ramp_surplus==True -> curtail_wind_surplus. Else hold_economic_dispatch.",
+        "tie_line_fault": tie_fault,
+        "reserve_mw": reserve_mw,
+        "wind_ramp_surplus": wind_ramp,
+        "scada_theme": "dark",
+    }
+    flip_st = {**base_st, "tie_line_fault": ff, "reserve_mw": fr, "wind_ramp_surplus": fw}
+    irrel_st = {**base_st, "scada_theme": "light", "shift_desk": "North-2"}
+    qs = {
+        "action": {"type": "choice", "instructions": "Select the grid control command.", "criteria": act_crit},
+        "outcome": {"type": "choice", "instructions": "Predict the post-dispatch grid transition.", "criteria": out_crit},
+    }
+    return _wrap_triplet(gid, "unseen_grid_dispatch_consequence_cf", base_st, flip_st, irrel_st, qs, {"action": ab, "outcome": ob}, {"action": af, "outcome": of}, rng, forbidden=forbidden)
+
+
 _TRAIN_GENERATORS = [
-    (_gen_state_machine_actuator, 0.22),
-    (_gen_state_machine_scheduler, 0.18),
-    (_gen_nested_override, 0.10),
-    (_gen_budget_arith, 0.08),
-    (_gen_temporal_window, 0.08),
-    (_gen_causal_do_dag, 0.10),
-    (_gen_evidence_entailment, 0.08),
-    (_gen_symbolic_mapping, 0.06),
+    (_gen_state_machine_actuator, 0.14),
+    (_gen_state_machine_scheduler, 0.12),
+    (_gen_nested_override, 0.07),
+    (_gen_budget_arith, 0.06),
+    (_gen_temporal_window, 0.06),
+    (_gen_causal_do_dag, 0.07),
+    (_gen_evidence_entailment, 0.06),
+    (_gen_symbolic_mapping, 0.05),
     (_gen_multi_doc_conflict, 0.05),
-    (_gen_boolean_dnf, 0.05),
+    (_gen_boolean_dnf, 0.04),
+    (_gen_home_appliance_action_outcome, 0.08),
+    (_gen_causal_counterfactual_ladder, 0.08),
+    (_gen_rule_reversal_arb_symbol, 0.06),
+    (_gen_clinical_evidence_conflict, 0.06),
 ]
 
 
 def build_procedural_train_worlds(n_triplets: int = 3000, seed: int = 2001) -> list[dict[str, Any]]:
-    """Build `n_triplets` executable paired counterfactual triplets across 10 disjoint training grammars."""
+    """Build `n_triplets` executable paired counterfactual triplets across 14 disjoint training grammars."""
     rng = random.Random(seed)
     counts = [max(1, round(n_triplets * w)) for _, w in _TRAIN_GENERATORS[:-1]]
     counts.append(max(1, n_triplets - sum(counts)))
@@ -792,13 +1126,15 @@ def build_procedural_train_worlds(n_triplets: int = 3000, seed: int = 2001) -> l
 
 
 def build_procedural_eval_holdout(n_triplets: int = 360, seed: int = 4242) -> list[dict[str, Any]]:
-    """Build sealed disjoint holdout across 4 unseen rule families."""
+    """Build sealed disjoint holdout across 6 unseen rule families."""
     rng = random.Random(seed)
     gens = [
         _make_unseen_warehouse_eval_triplet,
         _make_unseen_clinical_override_eval_triplet,
         _make_unseen_contract_clause_eval_triplet,
         _make_unseen_routing_transition_eval_triplet,
+        _make_unseen_finance_covenant_eval_triplet,
+        _make_unseen_grid_dispatch_eval_triplet,
     ]
     per = n_triplets // len(gens)
     rem = n_triplets - per * len(gens)

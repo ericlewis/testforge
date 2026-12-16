@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Kestrel-150M · Decision Intelligence Console</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #080c14;
+      --surface: #101725;
+      --surface-2: #151e30;
+      --surface-3: #1b263d;
+      --border: #24324a;
+      --border-strong: #344767;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --subtle: #64748b;
+      --accent: #6366f1;
+      --accent-soft: rgba(99, 102, 241, 0.16);
+      --accent-hover: #818cf8;
+      --emerald: #34d399;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-border: rgba(52, 211, 153, 0.35);
+      --amber: #fbbf24;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.15);
+      --cyan: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.08), transparent 42%), var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+    .container { max-width: 1360px; margin: 0 auto; padding: 22px 24px 48px; }
+
+    .topbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px;
+      padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+    }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .logo {
+      width: 44px; height: 44px; border-radius: 12px;
+      background: linear-gradient(135deg, #6366f1 0%, #10b981 100%);
+      display: flex; align-items: center; justify-content: center;
+      color: #fff; font-weight: 700; font-size: 16px; letter-spacing: -0.02em;
+      box-shadow: 0 8px 20px -6px rgba(99, 102, 241, 0.55);
+      flex-shrink: 0;
+    }
+    .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand p { margin: 3px 0 0; font-size: 13px; color: var(--muted); }
+    .pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+      border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+      text-decoration: none;
+    }
+    .pill strong { color: var(--text); font-weight: 600; }
+    .pill.live { background: var(--emerald-soft); border-color: var(--emerald-border); color: var(--emerald); font-weight: 600; }
+    .pill.link:hover { border-color: var(--accent); color: var(--text); }
+    .dot {
+      width: 8px; height: 8px; border-radius: 999px; background: var(--emerald);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.6); }
+      70% { box-shadow: 0 0 0 8px rgba(52, 211, 153, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+    }
+
+    .preset-bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 18px;
+    }
+    .preset-list { display: flex; flex-wrap: wrap; gap: 8px; }
+    .preset-btn {
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+      padding: 7px 12px; border-radius: 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 7px; transition: all 0.15s ease;
+    }
+    .preset-btn:hover { border-color: var(--accent); color: var(--text); }
+    .preset-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--text); font-weight: 600; }
+    .tag {
+      font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em;
+      padding: 2px 6px; border-radius: 6px; background: var(--surface-3); color: var(--cyan);
+    }
+
+    .mode-switch {
+      display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; padding: 3px; gap: 4px;
+    }
+    .mode-btn {
+      border: none; background: transparent; color: var(--muted); font-size: 12px; font-weight: 600;
+      padding: 6px 12px; border-radius: 7px; cursor: pointer;
+    }
+    .mode-btn.active { background: var(--accent); color: #fff; }
+
+    .grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 18px; align-items: start; }
+    @media (max-width: 1020px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px; box-shadow: 0 12px 28px -14px rgba(0, 0, 0, 0.65);
+    }
+    .card-hdr {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px;
+    }
+    .card-hdr h2 { margin: 0; font-size: 14px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    label.field-lbl { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    textarea, input[type="text"], select {
+      width: 100%; background: var(--surface-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+      font-family: inherit; font-size: 13px; line-height: 1.45; resize: vertical;
+    }
+    textarea:focus, input[type="text"]:focus, select:focus { outline: none; border-color: var(--accent); }
+    .state-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .state-grid.two { grid-template-columns: 1fr 1fr; }
+    @media (max-width: 720px) { .state-grid.two { grid-template-columns: 1fr; } }
+
+    .q-card {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; margin-top: 10px;
+    }
+    .q-row { display: grid; grid-template-columns: 110px 110px 1fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+    .opt-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .opt-row { display: grid; grid-template-columns: 150px 1fr auto; gap: 6px; align-items: center; }
+    .btn {
+      border: 1px solid var(--border); background: var(--surface-3); color: var(--text);
+      border-radius: 9px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary {
+      background: linear-gradient(135deg, #6366f1 0%, #4f46e5 100%);
+      border-color: transparent; color: #fff; padding: 10px 18px; font-size: 13px;
+    }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .btn.danger { color: var(--rose); background: transparent; border-color: rgba(251, 113, 133, 0.3); padding: 5px 9px; }
+
+    .actions { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 14px; }
+    .summary-banner {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+      padding: 12px 14px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .flip-badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+    }
+    .flip-badge.yes { background: var(--emerald-soft); color: var(--emerald); border: 1px solid var(--emerald-border); }
+    .flip-badge.no { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.3); }
+
+    .res-block {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px; margin-bottom: 12px;
+    }
+    .res-hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 10px; }
+    .res-q { font-size: 14px; font-weight: 600; line-height: 1.35; }
+    .res-meta { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 4px; font-size: 11px; color: var(--muted); }
+    .pred-chip {
+      font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 8px;
+      background: var(--accent-soft); color: var(--accent-hover); border: 1px solid rgba(99, 102, 241, 0.35);
+    }
+
+    .bar-row { margin-top: 8px; }
+    .bar-top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 4px; gap: 8px; }
+    .bar-label { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bar-vals { font-family: "JetBrains Mono", monospace; font-size: 12px; color: var(--muted); flex-shrink: 0; }
+    .bar-track { height: 9px; border-radius: 999px; background: var(--surface-3); overflow: hidden; position: relative; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #6366f1, #38bdf8); transition: width 0.25s ease; }
+    .bar-fill.win { background: linear-gradient(90deg, #10b981, #34d399); }
+    .delta-pos { color: var(--emerald); }
+    .delta-neg { color: var(--rose); }
+    .compare-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
+    @media (max-width: 640px) { .compare-cols { grid-template-columns: 1fr; } }
+    .subpanel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .subpanel-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div class="brand">
+        <div class="logo">K1</div>
+        <div>
+          <h1>Kestrel-150M · Decision Intelligence Console</h1>
+          <p>Zero-token recurrent encoder · State-conditioned evidence cross-attention &amp; calibrated classification</p>
+        </div>
+      </div>
+      <div class="pills">
+        <span class="pill live"><span class="dot"></span> LIVE GPU</span>
+        <span class="pill">DI 0.3 <strong id="hdrDi">49.20</strong></span>
+        <span class="pill">Params <strong id="hdrParams">157.85M</strong></span>
+        <span class="pill">Warmup p50 <strong id="hdrWarmup">-- ms</strong></span>
+        <span class="pill">Tokens <strong>0 generated</strong></span>
+        <a class="pill link" href="https://huggingface.co/ericlewis/kestrel-150m" target="_blank" rel="noreferrer">HF Model ↗</a>
+      </div>
+    </div>
+
+    <div class="preset-bar">
+      <div class="preset-list" id="presetList"></div>
+      <div class="mode-switch">
+        <button class="mode-btn active" id="btnModeCompare" onclick="setMode('compare')">Counterfactual A vs B</button>
+        <button class="mode-btn" id="btnModeSingle" onclick="setMode('single')">Single State</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-hdr">
+          <h2>Decision Input &amp; Criteria</h2>
+          <span class="mono" style="font-size:11px;color:var(--subtle)" id="revText">ericlewis/kestrel-150m</span>
+        </div>
+
+        <div class="state-grid two" id="stateGrid">
+          <div>
+            <label class="field-lbl" id="lblStateA">State A (Baseline)</label>
+            <textarea id="stateA" rows="5"></textarea>
+          </div>
+          <div id="wrapStateB">
+            <label class="field-lbl">State B (Counterfactual Intervention)</label>
+            <textarea id="stateB" rows="5"></textarea>
+          </div>
+        </div>
+
+        <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;">
+          <label class="field-lbl" style="margin:0;">Questions &amp; Option Criteria</label>
+          <button class="btn" onclick="addQuestion()">+ Add Question</button>
+        </div>
+        <div id="questionsBox"></div>
+
+        <div class="actions">
+          <span style="font-size:12px;color:var(--subtle)" id="statusMsg">Ready</span>
+          <button class="btn primary" onclick="runInference()" id="runBtn">Evaluate Kestrel-150M</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <h2>Calibrated Predictions &amp; Attribution</h2>
+          <span class="mono" style="font-size:12px;color:var(--emerald)" id="lastLatency">-- ms</span>
+        </div>
+        <div id="outputBox">
+          <div style="color:var(--muted);font-size:13px;">Loading presets and running initial evaluation…</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let PRESETS = [];
+    let activePresetId = null;
+    let mode = "compare";
+    let questions = [];
+
+    function esc(s) {
+      return String(s ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+    }
+
+    function setMode(m) {
+      mode = m;
+      document.getElementById("btnModeCompare").classList.toggle("active", m === "compare");
+      document.getElementById("btnModeSingle").classList.toggle("active", m === "single");
+      const wrapB = document.getElementById("wrapStateB");
+      const grid = document.getElementById("stateGrid");
+      const lblA = document.getElementById("lblStateA");
+      if (m === "compare") {
+        wrapB.style.display = "block";
+        grid.classList.add("two");
+        lblA.textContent = "State A (Baseline)";
+      } else {
+        wrapB.style.display = "none";
+        grid.classList.remove("two");
+        lblA.textContent = "Decision Context / State";
+      }
+      runInference();
+    }
+
+    function renderPresets() {
+      const box = document.getElementById("presetList");
+      box.innerHTML = PRESETS.map(p => `
+        <button class="preset-btn ${p.id === activePresetId ? "active" : ""}" onclick="selectPreset('${esc(p.id)}')">
+          <span>${esc(p.label)}</span>
+          <span class="tag">${esc(p.tag)}</span>
+        </button>
+      `).join("");
+    }
+
+    function selectPreset(pid) {
+      const p = PRESETS.find(x => x.id === pid);
+      if (!p) return;
+      activePresetId = pid;
+      document.getElementById("stateA").value = p.state_a || "";
+      document.getElementById("stateB").value = p.state_b || "";
+      questions = structuredClone(p.questions || []);
+      renderPresets();
+      renderQuestions();
+      runInference();
+    }
+
+    function renderQuestions() {
+      const box = document.getElementById("questionsBox");
+      box.innerHTML = questions.map((q, qi) => {
+        const entries = Object.entries(q.options || {});
+        return `
+          <div class="q-card">
+            <div class="q-row">
+              <input type="text" value="${esc(q.qid)}" onchange="questions[${qi}].qid=this.value" placeholder="qid" />
+              <select onchange="changeKind(${qi}, this.value)">
+                <option value="choice" ${q.kind === "choice" ? "selected" : ""}>choice</option>
+                <option value="noul" ${q.kind === "noul" ? "selected" : ""}>noul (yes/no)</option>
+              </select>
+              <input type="text" value="${esc(q.question)}" onchange="questions[${qi}].question=this.value" placeholder="Question prompt" />
+              <button class="btn danger" onclick="removeQuestion(${qi})">✕</button>
+            </div>
+            <div class="opt-list">
+              ${entries.map(([k, v]) => `
+                <div class="opt-row">
+                  <input type="text" class="mono" value="${esc(k)}" onchange="renameOpt(${qi}, '${esc(k)}', this.value)" ${q.kind === "noul" ? "readonly" : ""} />
+                  <input type="text" value="${esc(v)}" onchange="questions[${qi}].options['${esc(k)}']=this.value" />
+                  ${q.kind === "noul" ? "<span></span>" : `<button class="btn danger" onclick="removeOpt(${qi}, '${esc(k)}')">✕</button>`}
+                </div>
+              `).join("")}
+            </div>
+            ${q.kind === "noul" ? "" : `<div style="margin-top:6px;"><button class="btn" onclick="addOpt(${qi})">+ Option</button></div>`}
+          </div>
+        `;
+      }).join("");
+    }
+
+    function changeKind(qi, kind) {
+      questions[qi].kind = kind;
+      if (kind === "noul") {
+        questions[qi].options = {"false": "No / False", "true": "Yes / True"};
+      } else if (Object.keys(questions[qi].options || {}).length < 2) {
+        questions[qi].options = {"opt_a": "Option A", "opt_b": "Option B"};
+      }
+      renderQuestions();
+    }
+    function addQuestion() {
+      questions.push({qid: `q${questions.length + 1}`, kind: "choice", question: "Select the best option.", options: {"opt_a": "Option A", "opt_b": "Option B"}});
+      renderQuestions();
+    }
+    function removeQuestion(qi) {
+      if (questions.length <= 1) return;
+      questions.splice(qi, 1);
+      renderQuestions();
+    }
+    function renameOpt(qi, oldK, newK) {
+      newK = newK.trim();
+      if (!newK || newK === oldK) return;
+      const next = {};
+      for (const [k, v] of Object.entries(questions[qi].options)) {
+        next[k === oldK ? newK : k] = v;
+      }
+      questions[qi].options = next;
+      renderQuestions();
+    }
+    function addOpt(qi) {
+      const n = Object.keys(questions[qi].options).length + 1;
+      questions[qi].options[`opt_${n}`] = `Option ${n}`;
+      renderQuestions();
+    }
+    function removeOpt(qi, k) {
+      if (Object.keys(questions[qi].options).length <= 2) return;
+      delete questions[qi].options[k];
+      renderQuestions();
+    }
+
+    async function runInference() {
+      const btn = document.getElementById("runBtn");
+      const st = document.getElementById("statusMsg");
+      btn.disabled = true;
+      st.textContent = "Running forward pass…";
+      try {
+        const stateA = document.getElementById("stateA").value;
+        const stateB = document.getElementById("stateB").value;
+        if (mode === "compare") {
+          const r = await fetch("/api/compare", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({state_a: stateA, state_b: stateB, questions}),
+          });
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.detail || "Request failed");
+          renderCompare(data);
+        } else {
+          const r = await fetch("/api/score", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({state: stateA, questions}),
+          });
+          const data = await r.json();
+          if (!r.ok) throw new Error(data.detail || "Request failed");
+          renderSingle(data);
+        }
+        st.textContent = "Evaluated (0 generated tokens)";
+      } catch (e) {
+        st.textContent = "Error: " + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function renderBars(res, deltas = null) {
+      const entries = Object.entries(res.probabilities || {}).sort((a, b) => b[1] - a[1]);
+      return entries.map(([k, p]) => {
+        const pct = (p * 100).toFixed(1);
+        const isWin = k === res.predicted;
+        let deltaHtml = "";
+        if (deltas && Object.prototype.hasOwnProperty.call(deltas, k)) {
+          const dp = (deltas[k] * 100).toFixed(1);
+          const sign = deltas[k] >= 0 ? "+" : "";
+          const cls = deltas[k] >= 0 ? "delta-pos" : "delta-neg";
+          deltaHtml = `<span class="${cls}">(${sign}${dp}pp)</span>`;
+        }
+        const optTxt = (res.options && res.options[k]) ? ` · ${res.options[k]}` : "";
+        return `
+          <div class="bar-row">
+            <div class="bar-top">
+              <span class="bar-label"><strong class="mono">${esc(k)}</strong>${esc(optTxt)}</span>
+              <span class="bar-vals">${pct}% ${deltaHtml}</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill ${isWin ? "win" : ""}" style="width:${Math.max(2, p * 100)}%"></div></div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderSingle(data) {
+      document.getElementById("lastLatency").textContent = `${data.latency_ms} ms (${data.input_tokens} tok)`;
+      document.getElementById("outputBox").innerHTML = data.results.map(r => `
+        <div class="res-block">
+          <div class="res-hdr">
+            <div>
+              <div class="res-q">${esc(r.question)}</div>
+              <div class="res-meta"><span class="mono">${esc(r.qid)}</span><span>·</span><span>${esc(r.kind)}</span><span>·</span><span>entropy ${r.entropy_nats} nats</span></div>
+            </div>
+            <span class="pred-chip mono">${esc(r.predicted)} (${(r.confidence * 100).toFixed(1)}%)</span>
+          </div>
+          ${renderBars(r)}
+        </div>
+      `).join("");
+    }
+
+    function renderCompare(data) {
+      document.getElementById("lastLatency").textContent = `A: ${data.latency_ms_a} ms · B: ${data.latency_ms_b} ms`;
+      const banner = `
+        <div class="summary-banner">
+          <div>
+            <strong style="font-size:13px;">Counterfactual Sensitivity</strong>
+            <div style="font-size:12px;color:var(--muted);margin-top:2px;">Tokens: A=${data.input_tokens_a}, B=${data.input_tokens_b} · latency ${data.latency_ms_a} ms / ${data.latency_ms_b} ms</div>
+          </div>
+          <span class="flip-badge ${data.any_flipped ? "yes" : "no"}">${data.any_flipped ? "Decision Flipped A → B" : "Decision Invariant A = B"}</span>
+        </div>
+      `;
+      const body = data.comparisons.map(c => `
+        <div class="res-block">
+          <div class="res-hdr">
+            <div>
+              <div class="res-q">${esc(c.question)}</div>
+              <div class="res-meta"><span class="mono">${esc(c.qid)}</span><span>·</span><span>${c.flipped ? "FLIPPED: " + esc(c.a.predicted) + " → " + esc(c.b.predicted) : "INVARIANT: " + esc(c.a.predicted)}</span></div>
+            </div>
+            <span class="flip-badge ${c.flipped ? "yes" : "no"}">${c.flipped ? "FLIPPED" : "SAME"}</span>
+          </div>
+          <div class="compare-cols">
+            <div class="subpanel">
+              <div class="subpanel-title"><span>State A</span><span class="mono" style="color:var(--text)">${esc(c.a.predicted)} (${(c.a.confidence*100).toFixed(1)}%)</span></div>
+              ${renderBars(c.a)}
+            </div>
+            <div class="subpanel">
+              <div class="subpanel-title"><span>State B</span><span class="mono" style="color:var(--text)">${esc(c.b.predicted)} (${(c.b.confidence*100).toFixed(1)}%)</span></div>
+              ${renderBars(c.b, c.delta_p)}
+            </div>
+          </div>
+        </div>
+      `).join("");
+      document.getElementById("outputBox").innerHTML = banner + body;
+    }
+
+    async function boot() {
+      const [h, pr] = await Promise.all([fetch("/health").then(r => r.json()), fetch("/api/presets").then(r => r.json())]);
+      document.getElementById("hdrWarmup").textContent = `${h.warmup_p50_ms} ms`;
+      document.getElementById("hdrParams").textContent = `${(h.params / 1e6).toFixed(2)}M`;
+      document.getElementById("revText").textContent = `${h.model_repo} @ ${String(h.revision || "").slice(0, 8)} (${h.device})`;
+      PRESETS = pr.presets || [];
+      if (PRESETS.length) selectPreset(PRESETS[0].id);
+    }
+    boot();
+  </script>
+</body>
+</html>

@@ -38,7 +38,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from testforge.modeling.herb_r_recurrent import HerbRRecurrentEncoder
+from testforge.modeling.herb_r_recurrent import HerbRRecurrentEncoder, load_herb_bundle_auto
 from testforge.modeling.herb_v2_dual_encoder import (
     DEFAULT_MARKER_IDS,
     FULL_VOCAB_SIZE,
@@ -374,6 +374,8 @@ def compute_batch_loss(
     kd_temp: float = 1.25,
     bf16: bool = True,
     deep_sup_weights: Sequence[float] | None = None,
+    anchor_model: nn.Module | None = None,
+    kl_anchor_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float]:
     max_w = max(len(r["ids"]) for r in batch)
     x = torch.full((len(batch), max_w), pad_id, dtype=torch.long)
@@ -383,37 +385,38 @@ def compute_batch_loss(
         x[i, :l] = torch.tensor(r["ids"], dtype=torch.long)
         msk[i, :l] = 1
 
+    x_dev = x.to(device, non_blocking=True)
+    msk_dev = msk.to(device, non_blocking=True)
+    q_pos = [r["q_pos"] for r in batch]
+    opt_pos = [r["opt_pos"] for r in batch]
+    pool = [r["pool"] for r in batch]
+    q_types = [r.get("qtype", "choice") for r in batch]
+
+    raw_mod = model.module if hasattr(model, "module") else model
+    use_q_types = bool(getattr(raw_mod, "use_state_cosine_residual", False))
+    fwd_kwargs: dict[str, Any] = {"q_types": q_types} if use_q_types else {}
+
     use_deep = bool(deep_sup_weights)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16 and device.type == "cuda"):
-        if use_deep:
-            raw_mod = model.module if hasattr(model, "module") else model
-            if isinstance(raw_mod, HerbRRecurrentEncoder):
-                out_steps = model(
-                    x.to(device, non_blocking=True),
-                    msk.to(device, non_blocking=True),
-                    [r["q_pos"] for r in batch],
-                    [r["opt_pos"] for r in batch],
-                    [r["pool"] for r in batch],
-                    return_all_steps=True,
-                )
-            else:
-                out_steps = [
-                    model(
-                        x.to(device, non_blocking=True),
-                        msk.to(device, non_blocking=True),
-                        [r["q_pos"] for r in batch],
-                        [r["opt_pos"] for r in batch],
-                        [r["pool"] for r in batch],
-                    )
-                ]
+        if use_deep and isinstance(raw_mod, HerbRRecurrentEncoder):
+            out_steps = model(
+                x_dev,
+                msk_dev,
+                q_pos,
+                opt_pos,
+                pool,
+                return_all_steps=True,
+                **fwd_kwargs,
+            )
         else:
             out_steps = [
                 model(
-                    x.to(device, non_blocking=True),
-                    msk.to(device, non_blocking=True),
-                    [r["q_pos"] for r in batch],
-                    [r["opt_pos"] for r in batch],
-                    [r["pool"] for r in batch],
+                    x_dev,
+                    msk_dev,
+                    q_pos,
+                    opt_pos,
+                    pool,
+                    **fwd_kwargs,
                 )
             ]
 
@@ -465,6 +468,21 @@ def compute_batch_loss(
             step_losses.append(step_weights[step_idx] * torch.stack(losses).mean())
 
     loss = sum(step_losses) if step_losses else torch.tensor(0.0, device=device, requires_grad=True)
+    if anchor_model is not None and kl_anchor_weight > 0.0 and out_steps and out_steps[-1]:
+        anc_kwargs: dict[str, Any] = {"q_types": q_types} if getattr(anchor_model, "use_state_cosine_residual", False) else {}
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16 and device.type == "cuda"):
+            anc_out = anchor_model(x_dev, msk_dev, q_pos, opt_pos, pool, **anc_kwargs)
+            anchor_lg = anc_out[-1] if isinstance(anc_out, list) and anc_out and isinstance(anc_out[0], list) else anc_out
+        kl_items = [
+            F.kl_div(
+                F.log_softmax(lg.float(), dim=-1),
+                F.softmax(alg.float(), dim=-1),
+                reduction="sum",
+            )
+            for lg, alg in zip(out_steps[-1], anchor_lg)
+        ]
+        if kl_items:
+            loss = loss + float(kl_anchor_weight) * torch.stack(kl_items).mean()
     acc = (correct / total_acc) if total_acc > 0 else 0.0
     return loss, acc
 
@@ -493,6 +511,11 @@ def main() -> int:
     ap.add_argument("--unshared-recurrence", action="store_true")
     ap.add_argument("--freeze-backbone", action="store_true")
     ap.add_argument("--freeze-base-head", action="store_true")
+    ap.add_argument("--enable-state-cosine-residual", action="store_true")
+    ap.add_argument("--state-cosine-proj-dim", type=int, default=128)
+    ap.add_argument("--freeze-lower-layers", type=int, default=0)
+    ap.add_argument("--kl-anchor-weight", type=float, default=0.0)
+    ap.add_argument("--kl-anchor-model", default=None)
     ap.add_argument("--deep-sup-weights", default="0.1,0.2,0.3,1.0", help="Comma-separated weights for recurrence step supervision")
     ap.add_argument("--option-shuffle-prob", type=float, default=0.0, help="Randomly shuffle categorical option order during pretokenization")
     ap.add_argument("--head-warmup-steps", type=int, default=0, help="Hold encoder LR at 0 for first N opt steps before unfreezing")
@@ -554,9 +577,18 @@ def main() -> int:
     else:
         model = HerbV2DualEncoder(cfg, proj_dim=256, use_scalar_mix=args.use_scalar_mix)
     init_stats = model.initialize_from_backbone(args.init_model, seed=args.seed)
+    if args.enable_state_cosine_residual and isinstance(model, HerbRRecurrentEncoder):
+        if not getattr(model, "use_state_cosine_residual", False):
+            model.enable_state_cosine_residual(proj_dim=args.state_cosine_proj_dim)
     if args.freeze_backbone:
         for p in model.encoder.parameters():
             p.requires_grad = False
+    elif args.freeze_lower_layers > 0:
+        for p in model.encoder.embed_tokens.parameters():
+            p.requires_grad = False
+        for layer in model.encoder.layers[: int(args.freeze_lower_layers)]:
+            for p in layer.parameters():
+                p.requires_grad = False
     if args.freeze_base_head:
         for attr in ("norm", "w_o", "w_q", "w_p", "cls_mlp", "log_tau"):
             mod = getattr(model, attr, None)
@@ -568,12 +600,27 @@ def main() -> int:
     if args.gradient_checkpointing and not args.freeze_backbone:
         model.encoder.enable_gradient_checkpointing(True)
     model = model.to(device)
+
+    anchor_model: nn.Module | None = None
+    if args.kl_anchor_weight > 0.0:
+        anchor_ref = args.kl_anchor_model or args.init_model
+        anchor_model, _, _ = load_herb_bundle_auto(
+            anchor_ref,
+            device=device,
+            dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+        )
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad = False
+
     if rank == 0:
         n_tot = sum(p.numel() for p in model.parameters())
         n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(
             f"[INIT] arch={args.arch} model={args.init_model} scalar_mix={args.use_scalar_mix} "
-            f"freeze={args.freeze_backbone} params={n_tot:,} trainable={n_tr:,} stats={init_stats}",
+            f"freeze={args.freeze_backbone} freeze_lower={args.freeze_lower_layers} "
+            f"sc_res={getattr(model, 'use_state_cosine_residual', False)} kl_anchor={args.kl_anchor_weight} "
+            f"params={n_tot:,} trainable={n_tr:,} stats={init_stats}",
             flush=True,
         )
 
@@ -667,6 +714,8 @@ def main() -> int:
                     alpha_kd=args.alpha_kd,
                     kd_temp=args.kd_temp,
                     deep_sup_weights=deep_w if args.arch == "herb_r" else None,
+                    anchor_model=anchor_model,
+                    kl_anchor_weight=args.kl_anchor_weight,
                 )
                 (loss / float(args.grad_accum)).backward()
             running_loss += float(loss.detach().item())

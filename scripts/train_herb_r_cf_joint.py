@@ -162,6 +162,28 @@ def load_cf_triplets(
     return triplets
 
 
+def _extract_soft_probs(tp: Any, names: Sequence[str], qtype: str) -> list[float] | None:
+    if isinstance(tp, Mapping):
+        vals = []
+        for nm in names:
+            if qtype == "noul" and nm == "yes":
+                v = tp.get("yes", tp.get("true", tp.get("True")))
+            elif qtype == "noul" and nm == "no":
+                v = tp.get("no", tp.get("false", tp.get("False")))
+            else:
+                v = tp.get(nm)
+            vals.append(float(v) if v is not None else 0.0)
+        sm = sum(vals)
+        if sm > 1e-6:
+            return [v / sm for v in vals]
+    elif isinstance(tp, Sequence) and not isinstance(tp, (str, bytes)) and len(tp) == len(names):
+        vals = [max(0.0, float(v)) for v in tp]
+        sm = sum(vals)
+        if sm > 1e-6:
+            return [v / sm for v in vals]
+    return None
+
+
 def load_replay_items(
     paths: Sequence[Path],
     tok: Any,
@@ -170,6 +192,7 @@ def load_replay_items(
     cap: int = 8000,
     max_len: int = 2048,
     seed: int = 2001,
+    shuffle_pool: bool = False,
 ) -> list[dict[str, Any]]:
     """Reservoir-sample clean replay examples across one or more JSONL files."""
     rng = random.Random(seed)
@@ -190,28 +213,24 @@ def load_replay_items(
                     j = rng.randrange(seen)
                     if j < cap:
                         pool[j] = row
+    if shuffle_pool and pool:
+        rng.shuffle(pool)
 
     items: list[dict[str, Any]] = []
     for row in pool:
         state = _parse_json_maybe(row.get("state"))
         qs = _parse_json_maybe(row.get("questions"))
         gold_map = _parse_json_maybe(row.get("gold")) or _parse_json_maybe(row.get("expected")) or {}
-        tp_map = _parse_json_maybe(row.get("teacher_probs")) or {}
+        tp_raw = _parse_json_maybe(row.get("teacher_probs"))
         if isinstance(qs, Mapping):
+            tp_map = tp_raw if isinstance(tp_raw, Mapping) else {}
             for qk, qspec in qs.items():
                 if not isinstance(qspec, Mapping):
                     continue
                 rec = _encode_item(tok, marker_ids, state, qspec, gold_map.get(qk), max_len=max_len)
                 if rec is None:
                     continue
-                tp = tp_map.get(qk) if isinstance(tp_map, Mapping) else None
-                soft = None
-                if isinstance(tp, Mapping):
-                    vals = [float(tp.get(nm, 0.0) or 0.0) for nm in rec["names"]]
-                    sm = sum(vals)
-                    if sm > 1e-6:
-                        soft = [v / sm for v in vals]
-                rec["soft_probs"] = soft
+                rec["soft_probs"] = _extract_soft_probs(tp_map.get(qk), rec["names"], rec["qtype"])
                 items.append(rec)
         else:
             qspec = row.get("question") if isinstance(row.get("question"), Mapping) else {
@@ -221,7 +240,7 @@ def load_replay_items(
             }
             rec = _encode_item(tok, marker_ids, state, qspec, row.get("gold"), max_len=max_len)
             if rec is not None:
-                rec["soft_probs"] = None
+                rec["soft_probs"] = _extract_soft_probs(tp_raw, rec["names"], rec["qtype"])
                 items.append(rec)
     return items
 
@@ -298,6 +317,9 @@ def main() -> int:
     ap.add_argument("--kl-anchor-weight", type=float, default=0.0)
     ap.add_argument("--kl-anchor-model", type=Path, default=None)
     ap.add_argument("--freeze-lower-layers", type=int, default=0)
+    ap.add_argument("--replay-shuffle", action="store_true")
+    ap.add_argument("--replay-kd-alpha", type=float, default=0.0)
+    ap.add_argument("--replay-kd-temp", type=float, default=1.25)
     ap.add_argument("--seed", type=int, default=2001)
     args = ap.parse_args()
 
@@ -353,7 +375,15 @@ def main() -> int:
     if not all_triplets:
         raise RuntimeError(f"Zero valid counterfactual triplets loaded from {args.cf_train_jsonl}")
     all_replay = (
-        load_replay_items(args.replay_jsonl, tok, raw_model.marker_ids, cap=args.replay_cap, max_len=args.max_len, seed=args.seed)
+        load_replay_items(
+            args.replay_jsonl,
+            tok,
+            raw_model.marker_ids,
+            cap=args.replay_cap,
+            max_len=args.max_len,
+            seed=args.seed,
+            shuffle_pool=bool(args.replay_shuffle),
+        )
         if args.replay_jsonl is not None
         else []
     )
@@ -495,10 +525,17 @@ def main() -> int:
                         lg.float().unsqueeze(0),
                         torch.tensor([rec["gold_idx"]], device=device, dtype=torch.long),
                     )
-                    if rec["soft_probs"] is not None:
-                        tp = torch.tensor(rec["soft_probs"], device=device, dtype=torch.float32)
-                        kd_i = -(tp * F.log_softmax(lg.float() / 1.5, dim=-1)).sum() * 2.25
-                        r_items.append(0.30 * ce_i + 0.70 * kd_i)
+                    if rec["soft_probs"] is not None and args.replay_kd_alpha > 0.0:
+                        tp = torch.tensor(rec["soft_probs"], device=device, dtype=torch.float32).clamp(min=1e-8)
+                        tp = tp / tp.sum()
+                        t_kd = float(args.replay_kd_temp)
+                        if t_kd != 1.0:
+                            t_dist = F.softmax(torch.log(tp) / t_kd, dim=-1)
+                            kd_i = F.kl_div(F.log_softmax(lg.float() / t_kd, dim=-1), t_dist, reduction="sum") * (t_kd * t_kd)
+                        else:
+                            kd_i = F.kl_div(F.log_softmax(lg.float(), dim=-1), tp, reduction="sum")
+                        a_kd = float(args.replay_kd_alpha)
+                        r_items.append((1.0 - a_kd) * ce_i + a_kd * kd_i)
                     else:
                         r_items.append(ce_i)
                 loss_rep = loss_rep + s_wt * torch.stack(r_items).mean()
