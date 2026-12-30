@@ -67,11 +67,79 @@ __all__ = [
     "apply_rotary_pos_emb",
     "assemble_system_one_ids",
     "build_2d_window_mask",
+    "build_layer_schedule",
     "export_herb_bundle",
     "has_flash_attn_varlen",
     "load_herb_bundle",
+    "parse_recurrence_blocks",
+    "parse_recurrence_steps",
     "repeat_kv",
 ]
+
+
+def parse_recurrence_blocks(spec: str | Sequence[Sequence[int]] | None) -> list[list[int]]:
+    """Parse ``'6-9,9-12,12-15'`` or ``[[6, 9], ...]`` into ``[[start, stop], ...]``."""
+    if not spec:
+        return []
+    if isinstance(spec, str):
+        blocks: list[list[int]] = []
+        for part in spec.split(","):
+            s = part.strip()
+            if not s:
+                continue
+            if "-" not in s:
+                raise ValueError(f"Invalid recurrence block {s!r}; expected 'start-stop'")
+            a, b = s.split("-", 1)
+            blocks.append([int(a.strip()), int(b.strip())])
+        return blocks
+    return [[int(blk[0]), int(blk[1])] for blk in spec]
+
+
+def parse_recurrence_steps(spec: str | Sequence[float] | None) -> list[float]:
+    """Parse ``'0.5,0.5'`` or ``[0.5, 0.5]`` into a list of Euler damping floats."""
+    if not spec:
+        return []
+    if isinstance(spec, str):
+        return [float(x.strip()) for x in spec.split(",") if x.strip()]
+    return [float(x) for x in spec]
+
+
+def build_layer_schedule(
+    num_layers: int,
+    recurrence_blocks: Sequence[Sequence[int]] = (),
+    recurrence_steps: Sequence[float] = (),
+) -> list[tuple[list[int], list[float]]]:
+    """Build ordered execution segments ``(layer_indices, damping_steps)``.
+
+    Non-looped layers emit ``([i], [])``. Each configured block ``[start, stop)``
+    emits ``(list(range(start, stop)), list(recurrence_steps))`` so every block
+    runs ``len(recurrence_steps)`` damped laps with ``0`` extra parameters.
+    """
+    n = int(num_layers)
+    blocks = [[int(b[0]), int(b[1])] for b in recurrence_blocks]
+    steps = [float(s) for s in recurrence_steps]
+    if not blocks or not steps:
+        return [([i], []) for i in range(n)]
+
+    ordered = sorted(blocks, key=lambda pair: (pair[0], pair[1]))
+    prev_stop = 0
+    for start, stop in ordered:
+        if start < 0 or stop <= start or stop > n:
+            raise ValueError(f"Invalid recurrence block [{start}, {stop}) for num_hidden_layers={n}")
+        if start < prev_stop:
+            raise ValueError(f"Overlapping recurrence block [{start}, {stop}) overlaps previous stop={prev_stop}")
+        prev_stop = stop
+
+    segs: list[tuple[list[int], list[float]]] = []
+    cursor = 0
+    for start, stop in ordered:
+        for i in range(cursor, start):
+            segs.append(([i], []))
+        segs.append((list(range(start, stop)), steps))
+        cursor = stop
+    for i in range(cursor, n):
+        segs.append(([i], []))
+    return segs
 
 
 HERB_SPECIAL_TOKENS: dict[str, Any] = {
@@ -252,6 +320,10 @@ class HerbFoundationConfig:
     use_scalar_mix: bool = True
     per_type_scalar_mix: bool = True
 
+    # Mid-backbone MOBIUS-style Euler-damped block recurrence (0 extra params)
+    recurrence_blocks: list[list[int]] = field(default_factory=list)
+    recurrence_steps: list[float] = field(default_factory=list)
+
     # Runtime flags (not required by Rust UltrabertConfig)
     attn_implementation: Literal["auto", "sdpa", "flash_attention_2"] = "auto"
     use_cache: bool = False
@@ -307,6 +379,20 @@ class HerbFoundationConfig:
             )
         else:
             self.rope_theta = [float(t) for t in self.rope_theta]
+
+        self.recurrence_blocks = parse_recurrence_blocks(self.recurrence_blocks)
+        self.recurrence_steps = parse_recurrence_steps(self.recurrence_steps)
+        if bool(self.recurrence_blocks) != bool(self.recurrence_steps):
+            if self.recurrence_blocks and not self.recurrence_steps:
+                self.recurrence_steps = [0.5, 0.5]
+            elif self.recurrence_steps and not self.recurrence_blocks:
+                raise ValueError("recurrence_steps provided without recurrence_blocks")
+        for s in self.recurrence_steps:
+            if not math.isfinite(s) or s <= 0.0:
+                raise ValueError(f"recurrence_steps entries must be finite floats > 0, got {s!r}")
+        if self.recurrence_blocks:
+            # Validate non-overlapping bounds eagerly.
+            build_layer_schedule(self.num_hidden_layers, self.recurrence_blocks, self.recurrence_steps)
 
     @property
     def num_kv_groups(self) -> int:
@@ -815,16 +901,41 @@ class HerbFoundationModel(nn.Module):
         n_layers = len(self.layers)
         layer_taps: dict[int, torch.Tensor] = {}
         all_hidden: list[torch.Tensor] | None = [hidden_states] if output_hidden_states else None
+        schedule = build_layer_schedule(
+            n_layers,
+            self.config.recurrence_blocks,
+            self.config.recurrence_steps,
+        )
 
-        for i, layer in enumerate(self.layers):
-            cos, sin = rope_by_theta[self._theta_key(self.config.rope_theta[i])]
-            w = self.config.attention_windows[i]
-            mask_4d = global_mask_4d if w is None else local_masks_4d[w]
-            hidden_states = self._run_layer(layer, hidden_states, cos, sin, attn_mask_4d=mask_4d)
-            if all_hidden is not None and i < n_layers - 1:
-                all_hidden.append(hidden_states)
-            if i < n_layers - 1 and i in wanted:
-                layer_taps[i] = hidden_states
+        for seg_indices, seg_steps in schedule:
+            if not seg_steps:
+                i = seg_indices[0]
+                cos, sin = rope_by_theta[self._theta_key(self.config.rope_theta[i])]
+                w = self.config.attention_windows[i]
+                mask_4d = global_mask_4d if w is None else local_masks_4d[w]
+                hidden_states = self._run_layer(self.layers[i], hidden_states, cos, sin, attn_mask_4d=mask_4d)
+                if all_hidden is not None and i < n_layers - 1:
+                    all_hidden.append(hidden_states)
+                if i < n_layers - 1 and i in wanted:
+                    layer_taps[i] = hidden_states
+            else:
+                x = hidden_states
+                n_laps = len(seg_steps)
+                for lap_idx, step in enumerate(seg_steps):
+                    is_final_lap = lap_idx == (n_laps - 1)
+                    y = x
+                    for i in seg_indices:
+                        cos, sin = rope_by_theta[self._theta_key(self.config.rope_theta[i])]
+                        w = self.config.attention_windows[i]
+                        mask_4d = global_mask_4d if w is None else local_masks_4d[w]
+                        y = self._run_layer(self.layers[i], y, cos, sin, attn_mask_4d=mask_4d)
+                        if is_final_lap:
+                            if all_hidden is not None and i < n_layers - 1:
+                                all_hidden.append(y)
+                            if i < n_layers - 1 and i in wanted:
+                                layer_taps[i] = y
+                    x = (x.float() + float(step) * (y.float() - x.float())).to(x.dtype)
+                hidden_states = x
 
         last_hidden = self.norm(hidden_states)
         if all_hidden is not None:
@@ -876,19 +987,47 @@ class HerbFoundationModel(nn.Module):
         layer_taps: dict[int, torch.Tensor] = {}
 
         fa_flag = bool(use_flash_attn and self.config.attn_implementation != "sdpa")
-        for i, layer in enumerate(self.layers):
-            cos, sin = rope_by_theta[self._theta_key(self.config.rope_theta[i])]
-            hidden_states = self._run_layer(
-                layer,
-                hidden_states,
-                cos,
-                sin,
-                cu_seqlens=cu_seqlens,
-                max_seqlen=int(max_seqlen),
-                use_flash_attn=fa_flag,
-            )
-            if i < n_layers - 1 and i in wanted:
-                layer_taps[i] = hidden_states
+        schedule = build_layer_schedule(
+            n_layers,
+            self.config.recurrence_blocks,
+            self.config.recurrence_steps,
+        )
+        for seg_indices, seg_steps in schedule:
+            if not seg_steps:
+                i = seg_indices[0]
+                cos, sin = rope_by_theta[self._theta_key(self.config.rope_theta[i])]
+                hidden_states = self._run_layer(
+                    self.layers[i],
+                    hidden_states,
+                    cos,
+                    sin,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=int(max_seqlen),
+                    use_flash_attn=fa_flag,
+                )
+                if i < n_layers - 1 and i in wanted:
+                    layer_taps[i] = hidden_states
+            else:
+                x = hidden_states
+                n_laps = len(seg_steps)
+                for lap_idx, step in enumerate(seg_steps):
+                    is_final_lap = lap_idx == (n_laps - 1)
+                    y = x
+                    for i in seg_indices:
+                        cos, sin = rope_by_theta[self._theta_key(self.config.rope_theta[i])]
+                        y = self._run_layer(
+                            self.layers[i],
+                            y,
+                            cos,
+                            sin,
+                            cu_seqlens=cu_seqlens,
+                            max_seqlen=int(max_seqlen),
+                            use_flash_attn=fa_flag,
+                        )
+                        if is_final_lap and i < n_layers - 1 and i in wanted:
+                            layer_taps[i] = y
+                    x = (x.float() + float(step) * (y.float() - x.float())).to(x.dtype)
+                hidden_states = x
 
         last_hidden = self.norm(hidden_states)
         if (n_layers - 1) in wanted:

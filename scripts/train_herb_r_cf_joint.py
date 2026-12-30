@@ -32,6 +32,7 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
 from preflight_loop_guard import is_toxic_row  # noqa: E402
+from testforge.modeling.herb_foundation import parse_recurrence_blocks, parse_recurrence_steps  # noqa: E402
 from testforge.modeling.herb_r_recurrent import HerbRRecurrentEncoder, load_herb_bundle_auto  # noqa: E402
 from testforge.modeling.herb_v2_dual_encoder import (  # noqa: E402
     HerbV2DualEncoder,
@@ -317,6 +318,8 @@ def main() -> int:
     ap.add_argument("--kl-anchor-weight", type=float, default=0.0)
     ap.add_argument("--kl-anchor-model", type=Path, default=None)
     ap.add_argument("--freeze-lower-layers", type=int, default=0)
+    ap.add_argument("--mid-loop-blocks", default="", help="Optional MOBIUS-style mid-backbone recurrence blocks, e.g. '6-9,9-12,12-15'")
+    ap.add_argument("--mid-loop-steps", default="0.5,0.5", help="Comma-separated Euler damping steps per looped block")
     ap.add_argument("--replay-shuffle", action="store_true")
     ap.add_argument("--replay-kd-alpha", type=float, default=0.0)
     ap.add_argument("--replay-kd-temp", type=float, default=1.25)
@@ -342,6 +345,12 @@ def main() -> int:
     rng = random.Random(args.seed + rank * 997)
 
     raw_model, tok, _ = load_herb_bundle_auto(args.init_model, device=device)
+    if args.mid_loop_blocks:
+        raw_model.cfg.recurrence_blocks = parse_recurrence_blocks(args.mid_loop_blocks)
+        raw_model.cfg.recurrence_steps = parse_recurrence_steps(args.mid_loop_steps)
+        raw_model.cfg.__post_init__()
+        raw_model.encoder.config.recurrence_blocks = list(raw_model.cfg.recurrence_blocks)
+        raw_model.encoder.config.recurrence_steps = list(raw_model.cfg.recurrence_steps)
     if args.override_recurrence_steps > 0 and isinstance(raw_model, HerbRRecurrentEncoder):
         raw_model.set_recurrence_steps(args.override_recurrence_steps)
     if args.enable_state_cosine_residual and isinstance(raw_model, HerbRRecurrentEncoder):

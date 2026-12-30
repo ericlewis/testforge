@@ -152,6 +152,10 @@ def build_herb_v2_config(
         kwargs["attention_windows"] = list(src_cfg["attention_windows"])
     if src_cfg.get("rope_theta"):
         kwargs["rope_theta"] = list(src_cfg["rope_theta"])
+    if src_cfg.get("recurrence_blocks"):
+        kwargs["recurrence_blocks"] = list(src_cfg["recurrence_blocks"])
+    if src_cfg.get("recurrence_steps"):
+        kwargs["recurrence_steps"] = list(src_cfg["recurrence_steps"])
     return HerbFoundationConfig(**kwargs)
 
 
@@ -418,6 +422,14 @@ class HerbV2DualEncoder(nn.Module):
             "eos_token_id": self.cfg.eos_token_id,
             "pad_token_id": self.cfg.pad_token_id,
             "dtype": "bfloat16" if dtype == torch.bfloat16 else "float32",
+            **(
+                {
+                    "recurrence_blocks": [list(b) for b in self.cfg.recurrence_blocks],
+                    "recurrence_steps": [float(s) for s in self.cfg.recurrence_steps],
+                }
+                if getattr(self.cfg, "recurrence_blocks", None)
+                else {}
+            ),
             "herb_v2_dual": {
                 "format": "herb-v2-qf-dual/1",
                 "marker_ids": self.marker_ids,

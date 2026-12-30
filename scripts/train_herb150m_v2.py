@@ -38,6 +38,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
+from testforge.modeling.herb_foundation import parse_recurrence_blocks, parse_recurrence_steps
 from testforge.modeling.herb_r_recurrent import HerbRRecurrentEncoder, load_herb_bundle_auto
 from testforge.modeling.herb_v2_dual_encoder import (
     DEFAULT_MARKER_IDS,
@@ -514,6 +515,8 @@ def main() -> int:
     ap.add_argument("--enable-state-cosine-residual", action="store_true")
     ap.add_argument("--state-cosine-proj-dim", type=int, default=128)
     ap.add_argument("--freeze-lower-layers", type=int, default=0)
+    ap.add_argument("--mid-loop-blocks", default="", help="Optional MOBIUS-style mid-backbone recurrence blocks, e.g. '6-9,9-12,12-15'")
+    ap.add_argument("--mid-loop-steps", default="0.5,0.5", help="Comma-separated Euler damping steps per looped block")
     ap.add_argument("--kl-anchor-weight", type=float, default=0.0)
     ap.add_argument("--kl-anchor-model", default=None)
     ap.add_argument("--deep-sup-weights", default="0.1,0.2,0.3,1.0", help="Comma-separated weights for recurrence step supervision")
@@ -562,6 +565,10 @@ def main() -> int:
     tok = AutoTokenizer.from_pretrained(tok_src, trust_remote_code=True)
     src_cfg = AutoConfig.from_pretrained(args.init_model, trust_remote_code=True).to_dict()
     cfg = build_herb_v2_config(src_cfg, vocab_size=FULL_VOCAB_SIZE)
+    if args.mid_loop_blocks:
+        cfg.recurrence_blocks = parse_recurrence_blocks(args.mid_loop_blocks)
+        cfg.recurrence_steps = parse_recurrence_steps(args.mid_loop_steps)
+        cfg.__post_init__()
 
     if args.arch == "herb_r":
         model: HerbV2DualEncoder = HerbRRecurrentEncoder(

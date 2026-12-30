@@ -240,6 +240,36 @@ def build_dense_tree_mask_np(
     return mask
 
 
+def format_question_list_header(
+    questions: Sequence[str] | dict[str, Any],
+    *,
+    max_listed: int = 64,
+) -> str:
+    """Build a lightweight MOBIUS-style question-list header for shared-state branching.
+
+    Returns ``""`` when ``max_listed <= 0``, there are fewer than 2 questions,
+    or the count exceeds ``max_listed`` (matching MOBIUS ``beyond: "none"``).
+    """
+    if int(max_listed) <= 0:
+        return ""
+    if isinstance(questions, dict):
+        items: list[str] = []
+        for qk, qspec in questions.items():
+            if isinstance(qspec, dict):
+                txt = qspec.get("instructions") or qspec.get("question") or qk
+            else:
+                txt = qk
+            items.append(" ".join(str(txt).split()))
+    else:
+        items = [" ".join(str(q).split()) for q in questions]
+    if len(items) < 2 or len(items) > int(max_listed):
+        return ""
+    lines = ["Questions in this request:"]
+    for idx, text in enumerate(items, 1):
+        lines.append(f"{idx}. {text}")
+    return "\n".join(lines) + "\n\n"
+
+
 def slice_option_chunks(
     option_ids: Sequence[Sequence[int]],
     max_options_per_chunk: int,

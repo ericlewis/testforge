@@ -18,23 +18,78 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from testforge.eval.di_herb_v2_engine import HerbV2Engine, Unsupported
+from testforge.eval.di_herb_v2_engine import HerbV2Engine, Unsupported, choice_option_bucket
+
+
+def _mean_choice_nll(logits_list: list[np.ndarray], golds: list[int], T: float) -> float:
+    if not logits_list:
+        return 0.0
+    nll = 0.0
+    for lg, g in zip(logits_list, golds):
+        z = lg / float(T)
+        z -= np.max(z)
+        nll -= float(z[g] - math.log(np.sum(np.exp(z))))
+    return nll / float(len(logits_list))
 
 
 def _optimize_choice_T(logits_list: list[np.ndarray], golds: list[int]) -> float:
     best_t = 1.0
     best_nll = 1e9
     for T in np.linspace(0.5, 3.0, 51):
-        nll = 0.0
-        for lg, g in zip(logits_list, golds):
-            z = lg / float(T)
-            z -= np.max(z)
-            lsm = z[g] - math.log(np.sum(np.exp(z)))
-            nll -= float(lsm)
+        nll = _mean_choice_nll(logits_list, golds, float(T))
         if nll < best_nll:
             best_nll = nll
             best_t = float(T)
     return round(best_t, 4)
+
+
+def fit_choice_calibration(
+    choice_logits: list[np.ndarray],
+    choice_golds: list[int],
+    *,
+    bucket_choice: bool = False,
+    min_bucket_samples: int = 30,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fit global choice temperature and optional option-count-bucketed temperatures."""
+    flat_t = _optimize_choice_T(choice_logits, choice_golds)
+    out: dict[str, Any] = {"T": flat_t}
+    stats: dict[str, Any] = {
+        "n": len(choice_logits),
+        "nll_before": round(_mean_choice_nll(choice_logits, choice_golds, 1.0), 5),
+        "nll_flat": round(_mean_choice_nll(choice_logits, choice_golds, flat_t), 5),
+    }
+    if bucket_choice:
+        grouped: dict[str, tuple[list[np.ndarray], list[int]]] = {
+            "2": ([], []),
+            "3-4": ([], []),
+            "5-9": ([], []),
+            "10+": ([], []),
+        }
+        for lg, g in zip(choice_logits, choice_golds):
+            bk = choice_option_bucket(len(lg))
+            grouped[bk][0].append(lg)
+            grouped[bk][1].append(g)
+        buckets: dict[str, float] = {}
+        b_stats: dict[str, Any] = {}
+        for bk in ("2", "3-4", "5-9", "10+"):
+            lgs, gds = grouped[bk]
+            if len(lgs) >= int(min_bucket_samples):
+                bt = _optimize_choice_T(lgs, gds)
+                source = "fitted"
+            else:
+                bt = flat_t
+                source = "fallback_flat"
+            buckets[bk] = bt
+            b_stats[bk] = {
+                "n": len(lgs),
+                "T": bt,
+                "source": source,
+                "nll_before": round(_mean_choice_nll(lgs, gds, 1.0), 5) if lgs else None,
+                "nll_after": round(_mean_choice_nll(lgs, gds, bt), 5) if lgs else None,
+            }
+        out["buckets"] = buckets
+        stats["buckets"] = b_stats
+    return out, stats
 
 
 def _optimize_binary_tb(margins: list[float], ys: list[float], *, zero_bias: bool = True) -> dict[str, float]:
@@ -87,6 +142,8 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--limit", type=int, default=2000)
     ap.add_argument("--allow-bias", action="store_true", help="Allow non-zero binary log-odds bias (disabled by default to protect binary F1 thresholds like RAGTruth).")
+    ap.add_argument("--bucket-choice", action="store_true", help="Fit per-option-count-bucket pure temperatures (2, 3-4, 5-9, 10+) for choice questions.")
+    ap.add_argument("--min-bucket-samples", type=int, default=30, help="Minimum samples required to fit a bucket temperature before falling back to flat T.")
     args = ap.parse_args()
 
     import pyarrow.parquet as pq
@@ -130,9 +187,15 @@ def main() -> int:
                         choice_logits.append(np.array([math.log(max(float(pr[k]), 1e-12)) for k in ks]))
                         choice_golds.append(ks.index(match_k))
 
-    cal = {}
+    cal: dict[str, Any] = {}
+    choice_stats: dict[str, Any] = {}
     if choice_logits:
-        cal["choice"] = {"T": _optimize_choice_T(choice_logits, choice_golds)}
+        cal["choice"], choice_stats = fit_choice_calibration(
+            choice_logits,
+            choice_golds,
+            bucket_choice=bool(args.bucket_choice),
+            min_bucket_samples=int(args.min_bucket_samples),
+        )
     if yn_margins:
         cal["yesno"] = _optimize_binary_tb(yn_margins, yn_ys, zero_bias=not args.allow_bias)
     if noul_margins:
@@ -140,7 +203,17 @@ def main() -> int:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(cal, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"out": str(args.out), "cal": cal, "counts": {"choice": len(choice_logits), "yesno": len(yn_margins), "noul": len(noul_margins)}}, indent=2))
+    print(
+        json.dumps(
+            {
+                "out": str(args.out),
+                "cal": cal,
+                "counts": {"choice": len(choice_logits), "yesno": len(yn_margins), "noul": len(noul_margins)},
+                "choice_stats": choice_stats,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 

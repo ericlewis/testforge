@@ -173,7 +173,7 @@ def render_modeling_kestrel(repo_root: Path, *, model_repo: str = "ericlewis/kes
     )
     cal_part = _slice_between(
         src / "eval" / "di_herb_v2_engine.py",
-        "def apply_calibration",
+        "def choice_option_bucket",
         "class HerbV2Engine",
     )
 

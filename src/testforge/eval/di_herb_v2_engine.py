@@ -41,8 +41,20 @@ from testforge.modeling.herb_v2_dual_encoder import (
 )
 
 
+def choice_option_bucket(n_options: int) -> str:
+    """Bucket a choice question's option count matching MOBIUS-1 Flash calibration."""
+    n = int(n_options)
+    if n <= 2:
+        return "2"
+    if n <= 4:
+        return "3-4"
+    if n <= 9:
+        return "5-9"
+    return "10+"
+
+
 def apply_calibration(answers: dict[str, dict[str, Any]], cal: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Apply post-hoc temperature/bias calibration per question type."""
+    """Apply post-hoc temperature/bias calibration per question type (with optional choice option-count buckets)."""
     for a in answers.values():
         qt = a.get("type")
         if qt == "noul" and "noul" in cal:
@@ -61,8 +73,13 @@ def apply_calibration(answers: dict[str, dict[str, Any]], cal: Mapping[str, Any]
                 a["probabilities"] = {k: (py if k == "yes" else 1.0 - py) for k in pr}
                 a["choice"] = "yes" if py >= 0.5 else "no"
             elif "choice" in cal:
-                T = float(cal["choice"]["T"])
+                c_cfg = cal["choice"]
+                buckets = c_cfg.get("buckets")
                 ks = list(pr.keys())
+                if isinstance(buckets, Mapping) and choice_option_bucket(len(ks)) in buckets:
+                    T = float(buckets[choice_option_bucket(len(ks))])
+                else:
+                    T = float(c_cfg["T"])
                 zs = [math.log(max(float(pr[k]), 1e-30)) / T for k in ks]
                 mx = max(zs)
                 ex = [math.exp(v - mx) for v in zs]

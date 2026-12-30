@@ -127,6 +127,20 @@ def check_calib_json(path: Path) -> tuple[bool, dict[str, Any]]:
                 b_val = float(entry["b"])
                 if not math.isfinite(b_val) or abs(b_val) != 0.0:
                     errors.append(f"{k}: non-zero bias b={b_val!r} violates zero_bias invariant")
+            if k == "choice" and "buckets" in entry:
+                buckets = entry["buckets"]
+                if not isinstance(buckets, Mapping):
+                    errors.append("choice.buckets: must be a mapping")
+                else:
+                    for bname, bt in buckets.items():
+                        if (
+                            bt is None
+                            or isinstance(bt, bool)
+                            or not isinstance(bt, (int, float))
+                            or not math.isfinite(float(bt))
+                            or float(bt) <= 0.0
+                        ):
+                            errors.append(f"choice.buckets[{bname!r}]: invalid temperature T={bt!r}")
     ok = len(errors) == 0
     return ok, {"check": "calib", "path": str(path), "cal": cal, "errors": errors, "ok": ok}
 
