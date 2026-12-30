@@ -1,0 +1,154 @@
+{
+  "control": {
+    "effective_layers": 24,
+    "latency": {
+      "params": 157846676,
+      "params_m": 157.85,
+      "seq_len": 512,
+      "batch_size": 1,
+      "recurrence_blocks": [],
+      "recurrence_steps": [],
+      "eager_p50_ms": 9.921,
+      "eager_p95_ms": 10.175,
+      "encoder_cudagraph_p50_ms": 4.049,
+      "encoder_cudagraph_p95_ms": 4.053
+    },
+    "fixed1k": {
+      "n_cases": 999,
+      "skipped": 1,
+      "total_fields": 6528,
+      "macro_case_acc": 58.959,
+      "micro_field_acc": 91.391,
+      "ece_15": 0.0274,
+      "brier": 0.11514,
+      "nll": 0.2286,
+      "choice_buckets": {
+        "2": {
+          "n": 602,
+          "nll": 0.27577,
+          "ece": 0.0479
+        },
+        "3-4": {
+          "n": 633,
+          "nll": 0.73696,
+          "ece": 0.08645
+        },
+        "5-9": {
+          "n": 95,
+          "nll": 1.42827,
+          "ece": 0.24468
+        },
+        "10+": {
+          "n": 205,
+          "nll": 1.84325,
+          "ece": 0.12597
+        }
+      }
+    },
+    "cf_6fam": {
+      "n_triplets": 360,
+      "n_requests": 1080,
+      "base_acc": 0.6778,
+      "flip_acc": 0.7694,
+      "joint_decisive_flip_pair_acc": 0.5083,
+      "irrelevant_top1_invariance": 0.9611,
+      "irrelevant_mean_kl": 0.015875,
+      "whole_case_exact_acc": 0.7083,
+      "contradiction_rate": 0.2611,
+      "contradictions": "141/540"
+    }
+  },
+  "mid_loop": {
+    "effective_layers": 33,
+    "blocks": [
+      [
+        6,
+        9
+      ],
+      [
+        9,
+        12
+      ],
+      [
+        12,
+        15
+      ]
+    ],
+    "steps": [
+      0.5,
+      0.5
+    ],
+    "latency": {
+      "params": 157846676,
+      "params_m": 157.85,
+      "seq_len": 512,
+      "batch_size": 1,
+      "recurrence_blocks": [
+        [
+          6,
+          9
+        ],
+        [
+          9,
+          12
+        ],
+        [
+          12,
+          15
+        ]
+      ],
+      "recurrence_steps": [
+        0.5,
+        0.5
+      ],
+      "eager_p50_ms": 12.248,
+      "eager_p95_ms": 12.822,
+      "encoder_cudagraph_p50_ms": 5.392,
+      "encoder_cudagraph_p95_ms": 5.395
+    },
+    "fixed1k": {
+      "n_cases": 999,
+      "skipped": 1,
+      "total_fields": 6528,
+      "macro_case_acc": 58.959,
+      "micro_field_acc": 91.452,
+      "ece_15": 0.02165,
+      "brier": 0.11286,
+      "nll": 0.22664,
+      "choice_buckets": {
+        "2": {
+          "n": 602,
+          "nll": 0.26924,
+          "ece": 0.0381
+        },
+        "3-4": {
+          "n": 633,
+          "nll": 0.73458,
+          "ece": 0.07469
+        },
+        "5-9": {
+          "n": 95,
+          "nll": 1.46641,
+          "ece": 0.22382
+        },
+        "10+": {
+          "n": 205,
+          "nll": 1.897,
+          "ece": 0.15735
+        }
+      }
+    },
+    "cf_6fam": {
+      "n_triplets": 360,
+      "n_requests": 1080,
+      "base_acc": 0.7472,
+      "flip_acc": 0.8694,
+      "joint_decisive_flip_pair_acc": 0.6389,
+      "irrelevant_top1_invariance": 0.9472,
+      "irrelevant_mean_kl": 0.006695,
+      "whole_case_exact_acc": 0.7796,
+      "contradiction_rate": 0.1481,
+      "contradictions": "80/540"
+    }
+  }
+}

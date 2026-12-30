@@ -72,7 +72,7 @@ def compute_core_fingerprint(model: nn.Module) -> str:
         meta = f"{name}|{tuple(t.shape)}|{t.dtype}|".encode("utf-8")
         h.update(meta)
         if t.numel() > 0:
-            h.update(t.view(torch.uint8).numpy().tobytes())
+            h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
     return h.hexdigest()
 
 

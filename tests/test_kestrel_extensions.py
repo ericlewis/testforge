@@ -33,6 +33,7 @@ class _ToyCore(nn.Module):
         self.v_proj = nn.Linear(hidden, hidden, bias=False)
         self.o_proj = nn.Linear(hidden, hidden, bias=False)
         self.out = nn.Linear(hidden, 4)
+        self.log_tau = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
     def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.embed(ids)

@@ -1,0 +1,52 @@
+{
+  "state_tokens_approx": 1793,
+  "cross_q_leak_b1_b2_fp32": 0.0,
+  "cross_q_leak_vs_solo_fp32": 0.0,
+  "bench": [
+    {
+      "M": 1,
+      "shared_tokens": 1818,
+      "mpass_tokens": 1820,
+      "token_reduction_x": 1.0,
+      "shared_p50_ms": 35.231,
+      "mpass_p50_ms": 18.809,
+      "speedup_x": 0.53
+    },
+    {
+      "M": 8,
+      "shared_tokens": 1963,
+      "mpass_tokens": 14544,
+      "token_reduction_x": 7.41,
+      "shared_p50_ms": 47.325,
+      "mpass_p50_ms": 84.775,
+      "speedup_x": 1.79
+    },
+    {
+      "M": 16,
+      "shared_tokens": 2137,
+      "mpass_tokens": 29094,
+      "token_reduction_x": 13.61,
+      "shared_p50_ms": 58.017,
+      "mpass_p50_ms": 186.304,
+      "speedup_x": 3.21
+    },
+    {
+      "M": 32,
+      "shared_tokens": 2489,
+      "mpass_tokens": 58198,
+      "token_reduction_x": 23.38,
+      "shared_p50_ms": 83.599,
+      "mpass_p50_ms": 381.045,
+      "speedup_x": 4.56
+    },
+    {
+      "M": 64,
+      "shared_tokens": 3193,
+      "mpass_tokens": 116406,
+      "token_reduction_x": 36.46,
+      "shared_p50_ms": 152.279,
+      "mpass_p50_ms": 763.054,
+      "speedup_x": 5.01
+    }
+  ]
+}
